@@ -3741,7 +3741,11 @@ fn run_command(app: App) -> Result<()> {
                     // holds are carried up to the session responsible for it
                     // first, once, so the holds read what is left: without
                     // `--force` an entry not carried refuses, and with it the
-                    // warning names each one the removal loses.
+                    // warning names each one the removal loses. The carry runs
+                    // before the pin and the other refusals too, so a session
+                    // they keep may already have put envelopes upward. That's
+                    // harmless: every put is create-only, and a later carry
+                    // finds them present and writes nothing again.
                     let valid = crate::session::validate::validate_session_id(&name).is_ok();
                     if valid {
                         crate::decisions::children::carry::carry_on_stop(

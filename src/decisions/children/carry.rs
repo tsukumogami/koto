@@ -32,7 +32,8 @@ use serde::{Deserialize, Serialize};
 
 use super::read::{self, Accepted, CopyKey, CopySource, PointerRead, Standing};
 use super::{
-    parse_envelope, reception, Aim, Deliver, Envelope, Holder, Put, Reception, Sender, Sent, Target,
+    parse_envelope, reception, Aim, Deliver, Envelope, Holder, Put, Receiving, Reception, Sender,
+    Sent, Target,
 };
 use crate::decisions::route::Place;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
@@ -64,16 +65,32 @@ pub struct Mark {
     pub target_prefix: String,
     /// The target's session name.
     pub target: String,
+    /// The target's session id. A session started again under the same
+    /// name has another id and holds none of the entries the old one took,
+    /// so a mark is told by name and id together.
+    pub target_session_id: String,
     /// How many of the holder's entries the target holds.
     pub count: usize,
 }
 
 impl Mark {
-    /// Whether the mark names `target`. Told by name: a reader on another
-    /// backend resolves the same session under another prefix form.
-    fn names(&self, target: &Place) -> bool {
-        self.target == target.name
+    /// Whether the mark names `target`. Told by name and session id, not by
+    /// prefix: a reader on another backend resolves the same session under
+    /// another prefix form. A target whose id couldn't be read matches no
+    /// mark, which keeps the holder rather than taking a stranger's word.
+    fn names(&self, target: &Place, sid: Option<&str>) -> bool {
+        self.target == target.name && sid == Some(self.target_session_id.as_str())
     }
+}
+
+/// The session id of `r`'s receiver: the first holder of its owner chain,
+/// which starts at the receiver itself. `None` when its session couldn't be
+/// read there.
+fn receiver_sid(r: &Receiving) -> Option<String> {
+    r.owner_chain
+        .first()
+        .filter(|h| h.name == r.receiver.name)
+        .map(|h| h.session_id.clone())
 }
 
 /// Parse a mark's bytes.
@@ -163,17 +180,20 @@ pub(crate) fn pending(
     if count == 0 {
         return Ok(None);
     }
-    let target = match reception(host, holder)
+    let (target, sid) = match reception(host, holder)
         .map_err(|e| format!("the session responsible for it can't be told: {e}"))?
     {
-        Reception::Receiving(r) => r.receiver,
+        Reception::Receiving(r) => {
+            let sid = receiver_sid(&r);
+            (r.receiver, sid)
+        }
         Reception::Unreached { .. } | Reception::Unplaced => return Ok(None),
     };
     if target.name == holder {
         return Ok(None);
     }
     let carried = match read_mark(source)? {
-        Some(mark) if mark.names(&target) => mark.count,
+        Some(mark) if mark.names(&target, sid.as_deref()) => mark.count,
         _ => 0,
     };
     Ok((carried < count).then_some(Pending {
@@ -315,6 +335,7 @@ pub(crate) fn carry_up(
         return Ok(Carry::TopLevel);
     }
     let target = receiving.receiver.clone();
+    let target_sid = receiver_sid(&receiving);
     let source = read::source_for(backend, holder)?;
     let standing = Standing {
         receiver: holder.to_string(),
@@ -329,7 +350,7 @@ pub(crate) fn carry_up(
     let mark = read_mark(source.as_ref())?;
     let before = mark
         .as_ref()
-        .filter(|m| m.names(&target))
+        .filter(|m| m.names(&target, target_sid.as_deref()))
         .map_or(0, |m| m.count);
     if before >= entries.len() {
         return Ok(Carry::UpToDate {
@@ -403,12 +424,16 @@ pub(crate) fn carry_up(
     let marked = report.delivered.max(before);
     let unchanged = mark
         .as_ref()
-        .is_some_and(|m| m.names(&target) && m.count == marked);
-    if marked > 0 && !unchanged {
+        .is_some_and(|m| m.names(&target, target_sid.as_deref()) && m.count == marked);
+    // A target whose session id couldn't be read gets no mark: one without
+    // an id would match no reader, and the entries stay owed until a carry
+    // that can read it.
+    if let (true, false, Some(sid)) = (marked > 0, unchanged, target_sid.as_ref()) {
         let new = Mark {
             v: MARK_VERSION,
             target_prefix: target.prefix.clone(),
             target: target.name.clone(),
+            target_session_id: sid.clone(),
             count: marked,
         };
         match write_mark(backend, holder, &new) {

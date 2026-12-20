@@ -541,7 +541,7 @@ Plain cleanup refuses such a holder; `--force` removes it, and a pin still refus
 
 *Carry-up.* A stopped holder with an accepted area and a responsible session other than itself is
 carried up by `koto session ensure`, its own terminal tick and anchor close, all through the same
-create-only routine. Each records `koto/children-carried` (target and entry count), and a read-only
+create-only routine. Each records `koto/children-carried` (target, its session id and entry count), and a read-only
 carry-pending keeper holds the session while the area's count is above that mark and a responsible
 session is reachable. A top-level line has no responsible session, so its area ends with its last
 run. Cleanup carries first without `--force`; with it, it tries once and names what it couldn't
@@ -710,7 +710,7 @@ redirects, carry-up, the start-copy retry, and `on_unreached`.
 **Retention.** `src/session/hierarchy/facts.rs` stops the facts walk at `koto/children/` and records
 `holds_child_copies`. `src/session/hierarchy/judge.rs` gains two `Keeper` fields: the orphaned-copy
 keeper, and the carry-pending keeper, which holds a stopped holder while its area's entry count is
-above its `koto/children-carried` mark (target and entry count) and a responsible session is
+above its `koto/children-carried` mark (target, its session id and entry count) and a responsible session is
 reachable. `tick_hold` and `sweep_hold` in `src/decisions/questions.rs`, cleanup's `orphans`, and
 `bucket_keepers` in `src/session/continues_bucket.rs` call the same functions.
 
@@ -757,7 +757,7 @@ where it requires `--supersede`. It doesn't change.
 | `koto/children/<P-prefix>/<P>/<P-session-id>/carried/<D-session-id>/<record-id>` | a carried envelope | koto, for the parent being torn down |
 | `koto/children/<pred-prefix>/<pred>/<pred-session-id>/carried/<D-session-id>/<record-id>` | a successor's start-copy, as an envelope whose `via` names the predecessor | the successor, in itself |
 | `koto/children-start-complete/<P-session-id>` | start-copy completion marker | the successor, in itself |
-| `koto/children-carried` | carry-up high-water mark: target and entry count | the holder, in itself |
+| `koto/children-carried` | carry-up high-water mark: target, its session id and entry count; a same-name replacement of the target matches no mark | the holder, in itself |
 | `koto/adopted/<new id>` | the original's history, frozen at inherit | the inheriting session, in itself |
 
 Local files under `<koto root>/fleet/`: `owed-copies/<D>/<record-id>` (spooled bundle bytes and

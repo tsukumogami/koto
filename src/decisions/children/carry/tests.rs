@@ -428,3 +428,38 @@ fn all_five_keeper_sites_hold_and_release_for_the_carry_alike() {
     report(carry(&t, "parent"));
     assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
 }
+
+/// A session started again under its old name holds none of what the old
+/// one took: the mark names the old session's id, so the holder is owed
+/// again at every keeper site and the next carry puts the entry in the new
+/// session.
+#[test]
+fn a_same_name_replacement_above_still_receives_the_copy() {
+    let t = Tree::new();
+    let old_sid = t.anchor("grand", None);
+    let p_sid = t.anchor("parent", Some("grand"));
+    let c_sid = t.anchor("child", Some("parent"));
+    let raised = t.write("child", "raise").unwrap();
+    report(carry(&t, "parent"));
+    assert_eq!(mark_of(&t, "parent").unwrap().target_session_id, old_sid);
+
+    t.remove("grand");
+    // The replacement is started by a later command, which never saw the
+    // old session's id.
+    crate::session::id_check::forget_id(&t.local().state_path("grand"));
+    let new_sid = t.anchor("grand", None);
+    assert_ne!(new_sid, old_sid);
+    let path = carried_path(&t, "grand", "parent", &p_sid, &c_sid, &raised.id);
+    assert!(!path.exists());
+
+    assert_eq!(
+        carry_at_every_site(&t, "parent"),
+        everywhere(owed("grand", 1, 0))
+    );
+    let r = report(carry(&t, "parent"));
+    assert_eq!((r.delivered, r.marked), (1, 1));
+    assert!(path.exists(), "the replacement holds the carried copy");
+    let mark = mark_of(&t, "parent").unwrap();
+    assert_eq!((mark.target_session_id, mark.count), (new_sid, 1));
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
+}
