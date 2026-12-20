@@ -2039,8 +2039,43 @@ pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // A write this command applied before it failed is still owed: the
     // push object says so in place of the error, exit 3.
     write_contract::before_print(&error);
+    // A replaced name this command couldn't follow to its live session is
+    // the caller's to settle, exit 2, whatever text the command made of it.
+    let (error, code) = with_follow_refusal(error, code);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
     crate::exit::exit(code);
+}
+
+/// `error`, with the fields of the follow refusal its text carries
+/// ([`crate::session::cloud::FollowRefused`]) and exit 2, or as it is.
+/// `koto next`'s error is an object: its `code` becomes the refusal's, and
+/// the other fields go beside it at the top, as a superseded refusal's do.
+fn with_follow_refusal(mut error: serde_json::Value, code: i32) -> (serde_json::Value, i32) {
+    let printed = match &error["error"] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(next) => next
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        _ => return (error, code),
+    };
+    let Some(refused) = crate::session::cloud::follow_refusal_in(&printed) else {
+        return (error, code);
+    };
+    let mut fields = refused.fields();
+    if error["error"].is_object() {
+        error["error"]["code"] = fields["code"].take();
+        if let Some(f) = fields.as_object_mut() {
+            f.remove("code");
+        }
+    }
+    if let (Some(out), Some(fields)) = (error.as_object_mut(), fields.as_object()) {
+        for (k, v) in fields {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    (error, EXIT_CALLER_ERROR)
 }
 
 /// Refuse, exit 2, before `command` reads or writes `session`, when under
@@ -2166,6 +2201,9 @@ fn refuse_unlocated(e: &anyhow::Error, command: &str) -> ! {
         "error": e.to_string(),
         "command": command
     });
+    if crate::session::cloud::follow_refused(e).is_some() {
+        exit_with_error_code(error, EXIT_CALLER_ERROR);
+    }
     if let Some(unlocated) = e.downcast_ref::<crate::session::Unlocated>() {
         error["code"] = "session_unlocated".into();
         error["session"] = unlocated.session.clone().into();
@@ -2430,6 +2468,10 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
     // object, whatever error the command then met.
     if let Some(code) = write_contract::on_failure(e) {
         return code;
+    }
+    if let Some(refused) = crate::session::cloud::follow_refused(e) {
+        eprintln!("{refused}");
+        return EXIT_CALLER_ERROR;
     }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
@@ -3066,7 +3108,12 @@ fn mark_write_target(command: &Command) {
         _ => {}
     }
     match store_guard::classify(command) {
-        store_guard::Guard::Writes(name) => write_contract::set_target(&name),
+        store_guard::Guard::Writes(name) => {
+            write_contract::set_target(&name);
+            // The session the verb writes is the name it was given: its
+            // first pull follows a replace that kept the name.
+            crate::session::cloud::note_named(&name);
+        }
         store_guard::Guard::ReadOnly => crate::session::store_context::set_read_only_process(),
         store_guard::Guard::Unguarded | store_guard::Guard::Unfloored => {}
     }

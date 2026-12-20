@@ -1039,6 +1039,11 @@ impl CloudBackend {
     /// the session's own when not.
     fn check_located_with(&self, id: &str, pull: bool) -> anyhow::Result<()> {
         self.local_guard(id)?;
+        // The command names `id`: its first pull may follow a replace that
+        // kept the name to the live session.
+        if pull {
+            follow::note_named(id);
+        }
         // No request under `--offline` or `--allow-store-mismatch`: this
         // host's copy is the one written, or there is none to write.
         if offline(id) {
@@ -3223,6 +3228,22 @@ impl CloudBackend {
     /// that guard instead of taking the lock again, which would wait on the
     /// guard itself and come back busy.
     fn sync_pull_state_held(
+        &self,
+        id: &str,
+        held: Option<&crate::engine::persistence::HeldLogLock>,
+    ) -> anyhow::Result<()> {
+        // The first pull of a name the command named follows a replace seal
+        // it leaves here to the live session (`cloud_follow.rs`).
+        let named = follow::take_named(id);
+        self.pull_state(id, held)?;
+        if named {
+            self.follow_named(id, held)?;
+        }
+        Ok(())
+    }
+
+    /// [`CloudBackend::sync_pull_state_held`]'s pull, with no follow.
+    fn pull_state(
         &self,
         id: &str,
         held: Option<&crate::engine::persistence::HeldLogLock>,
@@ -8485,6 +8506,10 @@ mod supersede;
 
 #[path = "cloud_replace.rs"]
 mod replace;
+
+#[path = "cloud_follow.rs"]
+mod follow;
+pub use follow::{follow_refused, note_named, refusal_in as follow_refusal_in, FollowRefused};
 pub(crate) use replace::{ListedObject, PutIf};
 pub(crate) use supersede::{
     check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,

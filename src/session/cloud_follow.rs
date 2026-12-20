@@ -1,0 +1,728 @@
+//! Following a replaced name to its live session
+//! (DESIGN-session-replace.md, Decision 1, "Resolving the name").
+//!
+//! A command that names a session marks the name when its locate check runs
+//! ([`note_named`]), and the first pull of that name takes the mark
+//! ([`take_named`]). When the log that pull leaves here holds a replace seal
+//! that kept the name, the pull goes on to the live session: it reads the
+//! seal's `place`, or the newest `name_forwarded` line on the name's first
+//! log, checks the place ([`check_place`]) and swaps the live log in for this
+//! host's copy. A seal met by any other pull, or by a read of a session
+//! nobody named, is left as it is, so koto's own reads of other sessions and
+//! a command that already read the name half-way see the seal.
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+use super::CloudBackend;
+use crate::engine::persistence::{superseded_by_in_log, HeldLogLock, SupersedeFence};
+use crate::engine::types::{NameForwarded, SessionPlace, NAME_FORWARDED, PENDING_SCHEMA_VERSION};
+use crate::session::links::MAX_SUPERSEDE_HOPS;
+use crate::session::replace::cloud::synthetic_prefix;
+use crate::session::{state_file_name, SessionBackend};
+
+/// The names commands in this process named and whose first pull hasn't
+/// run yet.
+static NAMED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// Mark `id` as named by the running command: its next pull may follow a
+/// replace seal.
+pub fn note_named(id: &str) {
+    NAMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_string());
+}
+
+/// Take the mark [`note_named`] left on `id`, if any.
+pub(super) fn take_named(id: &str) -> bool {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).remove(id)
+}
+
+/// A command that names a replaced session couldn't be brought to the live
+/// one. Nothing on this host was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowRefused {
+    /// The name the command was given.
+    pub session: String,
+    /// The place the walk stopped at, when there is one.
+    pub place: Option<SessionPlace>,
+    /// The command that finishes a replace still in progress there: set only
+    /// when the place holds a pending successor.
+    pub next: Option<String>,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl FollowRefused {
+    /// The refusal's code: `session_replace_pending` for a successor a
+    /// replace hasn't released, `session_follow_refused` otherwise.
+    pub fn code(&self) -> &'static str {
+        if self.next.is_some() {
+            "session_replace_pending"
+        } else {
+            "session_follow_refused"
+        }
+    }
+
+    /// The JSON fields a refusal prints beside `error` and `command`.
+    pub fn fields(&self) -> Value {
+        let mut fields = serde_json::json!({
+            "code": self.code(),
+            "session": self.session,
+        });
+        if let Some(place) = &self.place {
+            fields["place"] = serde_json::json!({"prefix": place.prefix, "name": place.name});
+        }
+        if let Some(next) = &self.next {
+            fields["next"] = next.clone().into();
+        }
+        fields
+    }
+}
+
+impl std::fmt::Display for FollowRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code(), self.message)
+    }
+}
+
+impl std::error::Error for FollowRefused {}
+
+/// The [`FollowRefused`] in `e`'s chain of causes, if there is one.
+pub fn follow_refused(e: &anyhow::Error) -> Option<&FollowRefused> {
+    e.chain().find_map(|c| c.downcast_ref::<FollowRefused>())
+}
+
+/// The refusal this process met, kept for a command that prints its error
+/// as text of its own ([`refusal_in`]).
+static MET: Mutex<Option<FollowRefused>> = Mutex::new(None);
+
+fn met(refused: FollowRefused) -> anyhow::Error {
+    *MET.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused.clone());
+    anyhow::Error::new(refused)
+}
+
+/// The refusal this process met, when the error text `printed` carries it:
+/// a command that turned the error into its own JSON still exits with the
+/// refusal's code and fields.
+pub fn refusal_in(printed: &str) -> Option<FollowRefused> {
+    MET.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|r| printed.contains(&r.message))
+}
+
+/// One step of a walk: the place a seal or a forward names, and what the
+/// session there has to show for it.
+#[derive(Debug, Clone)]
+struct Hop {
+    place: SessionPlace,
+    /// The session id the seal or forward names.
+    sid: String,
+    /// The package digest it carries.
+    package: Option<String>,
+    /// The session the seal was read from; for a forward, the root's.
+    from: String,
+    /// Whether the hop came from a forward on the root.
+    forward: bool,
+}
+
+/// What a place holds once it checks out.
+#[derive(Debug)]
+enum Checked {
+    /// The live session.
+    Live,
+    /// A successor replaced since, with its own seal.
+    Sealed(Box<SupersedeFence>),
+    /// A successor its replace hasn't released.
+    Pending,
+}
+
+/// The header line of a log.
+fn header_of(log: &[u8]) -> Option<Value> {
+    let end = log.iter().position(|b| *b == b'\n').unwrap_or(log.len());
+    serde_json::from_slice(&log[..end]).ok()
+}
+
+fn place_of(v: &Value) -> Option<SessionPlace> {
+    serde_json::from_value(v.clone()).ok()
+}
+
+/// The newest `name_forwarded` line of a log.
+fn last_forward(log: &[u8]) -> Option<NameForwarded> {
+    String::from_utf8_lossy(log)
+        .lines()
+        .skip(1)
+        .filter(|line| line.contains(NAME_FORWARDED))
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|e| e["type"] == NAME_FORWARDED)
+        .filter_map(|e| serde_json::from_value::<NameForwarded>(e["payload"].clone()).ok())
+        .last()
+}
+
+fn shown(place: &SessionPlace) -> String {
+    format!("{}/{}", place.prefix, place.name)
+}
+
+/// Check the log `log` read at `hop`'s place before it's taken: the prefix
+/// is the hash of the session id the hop names, or this workspace's own
+/// prefix `own`; the header carries that id and `root` as its root; its last
+/// absorbed entry carries the hop's package digest and names the session the
+/// hop was read from (for a forward, `root_sid` anywhere in `absorbed`). The
+/// error says which of these failed. A place that passes is live, sealed
+/// again, or pending.
+fn check_place(
+    own: &str,
+    root: &SessionPlace,
+    root_sid: Option<&str>,
+    hop: &Hop,
+    log: &[u8],
+) -> Result<Checked, String> {
+    if hop.place.prefix != synthetic_prefix(&hop.sid) && hop.place.prefix != own {
+        return Err(format!(
+            "its prefix is neither the hash of session id {} nor this workspace's",
+            hop.sid
+        ));
+    }
+    let Some(header) = header_of(log) else {
+        return Err("its log has no header koto can read".to_string());
+    };
+    let found = header["session_id"].as_str().unwrap_or_default();
+    if found != hop.sid {
+        return Err(format!(
+            "its log holds session id '{found}', not {}",
+            hop.sid
+        ));
+    }
+    if place_of(&header["root"]).as_ref() != Some(root) {
+        return Err(format!(
+            "its log doesn't name {} as the name's first place",
+            shown(root)
+        ));
+    }
+    let absorbed = header["absorbed"].as_array().cloned().unwrap_or_default();
+    let Some(last) = absorbed.last() else {
+        return Err("its log names no session it was replaced from".to_string());
+    };
+    if hop.package.is_none() || last["package"].as_str() != hop.package.as_deref() {
+        return Err("its package isn't the one the seal names".to_string());
+    }
+    let from_ok = if hop.forward {
+        root_sid.is_some_and(|sid| absorbed.iter().any(|e| e["session_id"] == sid))
+    } else {
+        last["session_id"] == hop.from.as_str()
+    };
+    if !from_ok {
+        return Err(format!(
+            "it wasn't replaced from session {}",
+            if hop.forward {
+                root_sid.unwrap_or("the name's first")
+            } else {
+                hop.from.as_str()
+            }
+        ));
+    }
+    if header["schema_version"].as_u64() == Some(u64::from(PENDING_SCHEMA_VERSION)) {
+        return Ok(Checked::Pending);
+    }
+    Ok(match superseded_by_in_log(&String::from_utf8_lossy(log)) {
+        Some(fence) => Checked::Sealed(Box::new(fence)),
+        None => Checked::Live,
+    })
+}
+
+/// Read the log at a place: its bytes and ETag, or `None` when it holds
+/// none.
+type Fetch<'a> = &'a mut dyn FnMut(&SessionPlace) -> anyhow::Result<Option<(Vec<u8>, String)>>;
+
+/// The live session a walk reached.
+#[derive(Debug)]
+struct Live {
+    place: SessionPlace,
+    bytes: Vec<u8>,
+    etag: String,
+}
+
+/// Why a walk stopped short of a live session.
+#[derive(Debug)]
+enum Stop {
+    /// A place didn't check out.
+    Broken(SessionPlace, String),
+    /// A place a seal names holds no log.
+    Gone(SessionPlace),
+    /// A place came round again.
+    Loop(SessionPlace),
+    /// More than [`MAX_SUPERSEDE_HOPS`] hops.
+    TooLong(SessionPlace),
+    /// A successor its replace hasn't released, with the seal that names it.
+    Pending(SessionPlace, Box<SupersedeFence>),
+    /// A log couldn't be read.
+    Unread(SessionPlace, anyhow::Error),
+}
+
+/// Walk from the sealed log `start`, read at `at`, to the live session that
+/// holds `name` now. `None` when there is nothing to follow: `start` holds no
+/// replace seal, or one that gave the name to another session name.
+///
+/// Each seal's `place` is the next hop. The name's first log is read once a
+/// place turns out sealed again (or at once, when `start` is it), and its
+/// newest forward taken when it leads somewhere not seen yet; a forward to a
+/// place that's gone falls back to the seals.
+fn walk(
+    name: &str,
+    own: &str,
+    at: &SessionPlace,
+    start: &[u8],
+    fetch: Fetch<'_>,
+) -> Result<Option<Live>, Stop> {
+    let Some(header) = header_of(start) else {
+        return Ok(None);
+    };
+    let Some(mut fence) = superseded_by_in_log(&String::from_utf8_lossy(start))
+        .filter(|f| f.is_replace_seal() && f.by == name)
+        .map(Box::new)
+    else {
+        return Ok(None);
+    };
+    let root = place_of(&header["root"]).unwrap_or_else(|| at.clone());
+    let mut from = header["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut root_sid = (*at == root).then(|| from.clone());
+    let mut forward = (*at == root).then(|| last_forward(start)).flatten();
+    let mut root_read = *at == root;
+    let mut seen = HashSet::from([at.clone()]);
+    let mut hops = 0;
+    loop {
+        // The root's newest forward, when it leads somewhere new.
+        if let Some(fw) = forward.take().filter(|fw| !seen.contains(&fw.place)) {
+            let hop = Hop {
+                place: fw.place.clone(),
+                sid: fw.by_session_id.clone(),
+                package: fw.package.clone(),
+                from: root_sid.clone().unwrap_or_default(),
+                forward: true,
+            };
+            seen.insert(hop.place.clone());
+            match try_hop(fetch, own, &root, root_sid.as_deref(), &hop, &mut hops)? {
+                None => {}
+                Some((Checked::Live, bytes, etag)) => {
+                    return Ok(Some(Live {
+                        place: hop.place,
+                        bytes,
+                        etag,
+                    }))
+                }
+                Some((Checked::Pending, _, _)) => return Err(Stop::Pending(hop.place, fence)),
+                Some((Checked::Sealed(next), _, _)) => {
+                    if !(next.is_replace_seal() && next.by == name) {
+                        return Ok(None);
+                    }
+                    fence = next;
+                    from = hop.sid;
+                }
+            }
+        }
+        let Some(place) = fence.place.clone() else {
+            return Ok(None);
+        };
+        let hop = Hop {
+            place: place.clone(),
+            sid: fence.by_session_id.clone(),
+            package: fence.package.clone(),
+            from: from.clone(),
+            forward: false,
+        };
+        if !seen.insert(place.clone()) {
+            return Err(Stop::Loop(place));
+        }
+        match try_hop(fetch, own, &root, root_sid.as_deref(), &hop, &mut hops)? {
+            None => return Err(Stop::Gone(place)),
+            Some((Checked::Live, bytes, etag)) => return Ok(Some(Live { place, bytes, etag })),
+            Some((Checked::Pending, _, _)) => return Err(Stop::Pending(place, fence)),
+            Some((Checked::Sealed(next), _, _)) => {
+                if !(next.is_replace_seal() && next.by == name) {
+                    return Ok(None);
+                }
+                if !root_read {
+                    root_read = true;
+                    if let Some((bytes, _)) =
+                        fetch(&root).map_err(|e| Stop::Unread(root.clone(), e))?
+                    {
+                        root_sid = header_of(&bytes)
+                            .and_then(|h| h["session_id"].as_str().map(str::to_string));
+                        forward = last_forward(&bytes);
+                    }
+                }
+                fence = next;
+                from = hop.sid;
+            }
+        }
+    }
+}
+
+/// Read `hop`'s place and check it: `None` when it holds no log.
+fn try_hop(
+    fetch: Fetch<'_>,
+    own: &str,
+    root: &SessionPlace,
+    root_sid: Option<&str>,
+    hop: &Hop,
+    hops: &mut usize,
+) -> Result<Option<(Checked, Vec<u8>, String)>, Stop> {
+    *hops += 1;
+    if *hops > MAX_SUPERSEDE_HOPS {
+        return Err(Stop::TooLong(hop.place.clone()));
+    }
+    let Some((bytes, etag)) = fetch(&hop.place).map_err(|e| Stop::Unread(hop.place.clone(), e))?
+    else {
+        return Ok(None);
+    };
+    let checked = check_place(own, root, root_sid, hop, &bytes)
+        .map_err(|why| Stop::Broken(hop.place.clone(), why))?;
+    Ok(Some((checked, bytes, etag)))
+}
+
+impl Stop {
+    fn refusal(self, name: &str) -> FollowRefused {
+        let refused = |place: SessionPlace, message: String| FollowRefused {
+            session: name.to_string(),
+            place: Some(place),
+            next: None,
+            message,
+        };
+        match self {
+            Stop::Broken(place, why) => {
+                let message = format!(
+                    "session '{name}' was replaced, and the place its replace names, {}, \
+                     doesn't check out: {why}; nothing on this host was changed",
+                    shown(&place)
+                );
+                refused(place, message)
+            }
+            Stop::Gone(place) => {
+                let message = format!(
+                    "session '{name}' was replaced, and the place its replace names, {}, \
+                     holds no log; nothing on this host was changed",
+                    shown(&place)
+                );
+                refused(place, message)
+            }
+            Stop::Loop(place) => {
+                let message = format!(
+                    "session '{name}' was replaced, and its replaces lead back to {}; \
+                     nothing on this host was changed",
+                    shown(&place)
+                );
+                refused(place, message)
+            }
+            Stop::TooLong(place) => {
+                let message = format!(
+                    "session '{name}' was replaced more than {MAX_SUPERSEDE_HOPS} times in a \
+                     row without a forward koto could use, so koto stopped at {}; nothing on \
+                     this host was changed",
+                    shown(&place)
+                );
+                refused(place, message)
+            }
+            Stop::Unread(place, e) => {
+                let message = format!(
+                    "session '{name}' was replaced, and the log at {} couldn't be read: {e:#}; \
+                     nothing on this host was changed, so run the command again",
+                    shown(&place)
+                );
+                refused(place, message)
+            }
+            Stop::Pending(place, fence) => {
+                let host = fence.actor.host.clone().unwrap_or_default();
+                let on = if host.is_empty() {
+                    "the host that started it".to_string()
+                } else {
+                    format!("host '{host}', which started it")
+                };
+                let next = format!("koto session replace {name}");
+                FollowRefused {
+                    session: name.to_string(),
+                    message: format!(
+                        "a replace of session '{name}' is in progress: its successor at {} \
+                         hasn't been released yet; run `{next}` again on {on}, then this \
+                         command again; nothing on this host was changed",
+                        shown(&place)
+                    ),
+                    place: Some(place),
+                    next: Some(next),
+                }
+            }
+        }
+    }
+}
+
+impl CloudBackend {
+    /// Follow `id` to its live session when this host's copy, as the pull
+    /// just left it, is sealed by a replace that kept the name. Nothing is
+    /// changed unless the walk reaches a live session that checks out and
+    /// this host's copy holds nothing it never pushed.
+    pub(super) fn follow_named(&self, id: &str, held: Option<&HeldLogLock>) -> anyhow::Result<()> {
+        if super::offline(id) || self.journal(id).is_open() {
+            return Ok(());
+        }
+        let Some(local) = self.read_local_state_bytes(id) else {
+            return Ok(());
+        };
+        let Ok(home) = self.home_prefix(id) else {
+            return Ok(());
+        };
+        let at = SessionPlace {
+            prefix: home.prefix.clone(),
+            name: id.to_string(),
+        };
+        let live = walk(id, &self.prefix, &at, &local, &mut |place| {
+            self.replace_get_etag(&format!(
+                "{}/{}/{}",
+                place.prefix,
+                place.name,
+                state_file_name(&place.name)
+            ))
+        })
+        .map_err(|stop| met(stop.refusal(id)))?;
+        let Some(live) = live else {
+            return Ok(());
+        };
+        self.adopt_followed(id, &local, live, held)
+    }
+
+    /// Swap `live`'s log in for this host's copy of `id`, which read `local`,
+    /// under the copy's append lock. The live log is staged in a directory
+    /// with nothing else, so the old copy's context isn't left beside it.
+    fn adopt_followed(
+        &self,
+        id: &str,
+        local: &[u8],
+        live: Live,
+        held: Option<&HeldLogLock>,
+    ) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        let state_path = dir.join(state_file_name(id));
+        let refused = |message: String| {
+            met(FollowRefused {
+                session: id.to_string(),
+                place: Some(live.place.clone()),
+                next: None,
+                message,
+            })
+        };
+        // Writes this host made and never pushed would go with the old copy.
+        if !self.stamp(id).is_some_and(|s| s.matches(local)) {
+            return Err(refused(format!(
+                "session '{id}' was replaced by the session at {}, and this host's copy holds \
+                 writes it never pushed; they were kept, and nothing was changed",
+                shown(&live.place)
+            )));
+        }
+        let local_sid = header_of(local)
+            .and_then(|h| h["session_id"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let staging = tempfile::Builder::new()
+            .prefix(&format!(".follow-{id}-"))
+            .tempdir_in(self.local.base_dir())?;
+        let staged = staging.path().join(id);
+        std::fs::create_dir_all(&staged)?;
+        std::fs::write(staged.join(state_file_name(id)), &live.bytes)?;
+        // A tick that holds the old copy's tick lock still holds the new
+        // one's.
+        let tick = dir.join("tick.lock");
+        if tick.is_file() {
+            let _ = std::fs::hard_link(&tick, staged.join("tick.lock"));
+        }
+        let swap = || {
+            if std::fs::read(&state_path).ok().as_deref() != Some(local) {
+                return Err(refused(format!(
+                    "session '{id}' was replaced, and this host's copy changed while koto was \
+                     reaching the session at {}; nothing was changed, so run the command again",
+                    shown(&live.place)
+                )));
+            }
+            let adopted = self.replace_adopt_mirror(
+                id,
+                &staged,
+                &live.bytes,
+                Some(&live.etag),
+                std::slice::from_ref(&local_sid),
+            )?;
+            if !adopted {
+                return Err(refused(format!(
+                    "session '{id}' was replaced, and another session took its name on this host \
+                     while koto was reaching the session at {}; nothing was changed",
+                    shown(&live.place)
+                )));
+            }
+            Ok(())
+        };
+        match held {
+            Some(held) => crate::engine::persistence::with_held_log_lock(held, &state_path, swap),
+            None => crate::engine::persistence::with_log_replace_lock(
+                &state_path,
+                crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
+                swap,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const PKG: &str = "sha256:aa";
+
+    fn place(prefix: &str, name: &str) -> SessionPlace {
+        SessionPlace {
+            prefix: prefix.to_string(),
+            name: name.to_string(),
+        }
+    }
+
+    fn log(header: Value, events: &[Value]) -> Vec<u8> {
+        let mut out = serde_json::to_string(&header).unwrap();
+        for e in events {
+            out.push('\n');
+            out.push_str(&serde_json::to_string(e).unwrap());
+        }
+        out.push('\n');
+        out.into_bytes()
+    }
+
+    fn seal(by_sid: &str, at: &SessionPlace, root: &SessionPlace) -> Value {
+        json!({"seq": 9, "timestamp": "t", "type": "session_superseded", "payload": {
+            "by": "n", "by_session_id": by_sid, "actor": {"host": "h1"}, "at": "t",
+            "replaced": true, "place": at, "root": root, "package": PKG}})
+    }
+
+    fn successor(sid: &str, root: &SessionPlace, from: &[&str]) -> Value {
+        let absorbed: Vec<Value> = from
+            .iter()
+            .map(|s| json!({"name": "n", "session_id": s, "kind": "replaced", "package": PKG}))
+            .collect();
+        json!({"schema_version": 1, "workflow": "n", "session_id": sid,
+               "root": root, "absorbed": absorbed})
+    }
+
+    fn hop(sid: &str, from: &str) -> Hop {
+        Hop {
+            place: place(&synthetic_prefix(sid), "n"),
+            sid: sid.to_string(),
+            package: Some(PKG.to_string()),
+            from: from.to_string(),
+            forward: false,
+        }
+    }
+
+    #[test]
+    fn a_place_checks_out_only_when_every_condition_holds() {
+        let root = place("p0000000000000000", "n");
+        let good = log(successor("s1", &root, &["s0"]), &[]);
+        let h = hop("s1", "s0");
+        assert!(matches!(
+            check_place("own", &root, None, &h, &good),
+            Ok(Checked::Live)
+        ));
+
+        let mut wrong_prefix = h.clone();
+        wrong_prefix.place.prefix = "ffffffffffffffff".into();
+        assert!(check_place("own", &root, None, &wrong_prefix, &good)
+            .unwrap_err()
+            .contains("prefix"));
+        // This workspace's own prefix is a place too (--from).
+        let mut own = h.clone();
+        own.place.prefix = "own".into();
+        assert!(check_place("own", &root, None, &own, &good).is_ok());
+
+        let other_id = log(successor("s9", &root, &["s0"]), &[]);
+        assert!(check_place("own", &root, None, &h, &other_id)
+            .unwrap_err()
+            .contains("session id"));
+        let other_root = log(successor("s1", &place("q", "n"), &["s0"]), &[]);
+        assert!(check_place("own", &root, None, &h, &other_root)
+            .unwrap_err()
+            .contains("first place"));
+        let other_from = log(successor("s1", &root, &["s7"]), &[]);
+        assert!(check_place("own", &root, None, &h, &other_from)
+            .unwrap_err()
+            .contains("replaced from"));
+        let mut other_pkg = h.clone();
+        other_pkg.package = Some("sha256:bb".into());
+        assert!(check_place("own", &root, None, &other_pkg, &good)
+            .unwrap_err()
+            .contains("package"));
+
+        let mut pending = successor("s1", &root, &["s0"]);
+        pending["schema_version"] = json!(u64::from(PENDING_SCHEMA_VERSION));
+        assert!(matches!(
+            check_place("own", &root, None, &h, &log(pending, &[])),
+            Ok(Checked::Pending)
+        ));
+    }
+
+    #[test]
+    fn a_forward_needs_the_roots_id_anywhere_in_absorbed() {
+        let root = place("p0000000000000000", "n");
+        let newest = log(successor("s3", &root, &["s0", "s1", "s2"]), &[]);
+        let mut h = hop("s3", "s0");
+        h.forward = true;
+        assert!(check_place("own", &root, Some("s0"), &h, &newest).is_ok());
+        assert!(check_place("own", &root, Some("s5"), &h, &newest).is_err());
+        // The same hop read from a seal needs the last entry.
+        h.forward = false;
+        assert!(check_place("own", &root, None, &h, &newest).is_err());
+    }
+
+    #[test]
+    fn a_walk_follows_seals_and_stops_at_a_loop() {
+        let root = place("p0000000000000000", "n");
+        let a = place(&synthetic_prefix("s1"), "n");
+        let b = place(&synthetic_prefix("s2"), "n");
+        let start = log(
+            json!({"schema_version": 1, "session_id": "s0"}),
+            &[seal("s1", &a, &root)],
+        );
+        let at_a = log(successor("s1", &root, &["s0"]), &[seal("s2", &b, &root)]);
+        let at_b = log(successor("s2", &root, &["s0", "s1"]), &[]);
+        let mut asked = Vec::new();
+        let live = walk("n", "own", &root, &start, &mut |p| {
+            asked.push(p.clone());
+            Ok(if *p == a {
+                Some((at_a.clone(), "ea".into()))
+            } else if *p == b {
+                Some((at_b.clone(), "eb".into()))
+            } else {
+                None
+            })
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(live.place, b);
+        assert_eq!(asked, [a.clone(), b.clone()]);
+
+        // b sealed back to a: a loop.
+        let looped = log(
+            successor("s2", &root, &["s0", "s1"]),
+            &[seal("s1", &a, &root)],
+        );
+        let stop = walk("n", "own", &root, &start, &mut |p| {
+            Ok(if *p == a {
+                Some((at_a.clone(), "ea".into()))
+            } else if *p == b {
+                Some((looped.clone(), "eb".into()))
+            } else {
+                None
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(stop, Stop::Loop(_) | Stop::Broken(..)));
+    }
+}

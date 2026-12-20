@@ -478,3 +478,323 @@ fn a_root_that_is_gone_or_anothers_gets_no_forward() {
         assert_eq!(h.header(&next.prefix, "n")["schema_version"], 1);
     }
 }
+
+// ---- another host follows the name ----
+
+impl Hosts {
+    /// Run `args` on `host` in W1 and count the requests it made.
+    fn counted(&self, host: u8, args: &[&str]) -> (Output, Asked) {
+        let before = self.s3.requests().len();
+        let out = self.run(host, &self.w1, args);
+        let asked = self.s3.requests()[before..]
+            .iter()
+            .map(|r| match &r.list_prefix {
+                Some(p) => format!("LIST {p}"),
+                None => format!("{} {}", r.method, r.key),
+            })
+            .collect();
+        (out, Asked(asked))
+    }
+
+    /// `host`'s copy of `name`'s log.
+    fn local_log(&self, host: u8, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(
+            self.local_dir(host, name)
+                .join(format!("koto-{name}.state.jsonl")),
+        )
+        .ok()
+    }
+
+    fn local_dir(&self, host: u8, name: &str) -> PathBuf {
+        self.root.join(format!("koto-home{host}/sessions/{name}"))
+    }
+
+    fn local_id(&self, host: u8, name: &str) -> String {
+        let log = self.local_log(host, name).expect("no local copy");
+        let line = log.split(|b| *b == b'\n').next().unwrap();
+        str_of(&serde_json::from_slice::<Value>(line).unwrap()["session_id"])
+    }
+
+    fn context_add(&self, host: u8, name: &str, key: &str) {
+        let file = self.root.join(format!("{key}.txt"));
+        std::fs::write(&file, "v").unwrap();
+        let file = file.to_str().unwrap().to_string();
+        self.ok(
+            host,
+            &self.w1,
+            &["context", "add", name, key, "--from-file", &file],
+        );
+    }
+
+    fn advance(&self, host: u8, name: &str, go: &str) {
+        let data = format!(r#"{{"go":"{go}"}}"#);
+        self.ok(
+            host,
+            &self.w1,
+            &["next", name, "--no-cleanup", "--with-data", &data],
+        );
+    }
+
+    /// Rewrite the log at `key` through `edit`, which gets every line.
+    fn rewrite(&self, key: &str, edit: impl FnOnce(&mut Vec<Value>)) {
+        let mut lines = self.lines(key);
+        edit(&mut lines);
+        let body: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        self.s3
+            .put(key, format!("{}\n", body.join("\n")).as_bytes());
+    }
+}
+
+/// The requests one command made, compared by count and printed whole.
+#[derive(Debug)]
+struct Asked(Vec<String>);
+
+impl Asked {
+    /// At most `extra` requests beyond what `base` (the same command on
+    /// `plain`) asked and beyond the pull of the copy this host held, at
+    /// `held` (a prefix).
+    fn at_most(&self, base: &Asked, held: &str, extra: usize, what: &str) {
+        let base: Vec<String> = base.0.iter().map(|r| r.replace("plain", "n")).collect();
+        let own = format!("{held}/n/");
+        let beyond: Vec<&String> = self
+            .0
+            .iter()
+            .filter(|r| !base.contains(r) && !r.split(' ').nth(1).unwrap_or("").starts_with(&own))
+            .collect();
+        assert!(
+            beyond.len() <= extra,
+            "{what}: {beyond:?} beyond the pull, more than {extra}\nall: {:#?}\nplain: {base:#?}",
+            self.0
+        );
+    }
+}
+
+/// `n` and `plain`, both at `middle` on host 1. `plain` is never replaced:
+/// the same commands on it are what a name costs with no replace.
+fn two_sessions() -> Hosts {
+    let h = Hosts::new();
+    for name in ["n", "plain"] {
+        h.init(name);
+        h.advance(1, name, "yes");
+    }
+    h
+}
+
+fn assert_live(out: &Output) {
+    let v = parse(out);
+    assert_eq!(v["current_state"], "middle", "{}", text(out));
+    assert!(v.get("replaced_by").is_none(), "{}", text(out));
+}
+
+#[test]
+fn a_host_with_no_copy_reaches_the_live_session_after_one_replace_and_after_three() {
+    for replaces in [1, 3] {
+        let h = two_sessions();
+        let mut live = h.replaced(&["n"]);
+        for _ in 1..replaces {
+            live = h.replaced(&["n"]);
+        }
+
+        let (_, plain) = h.counted(2, &["status", "plain"]);
+        let (out, n) = h.counted(2, &["status", "n"]);
+        assert_live(&out);
+        assert_eq!(h.local_id(2, "n"), live.id);
+        n.at_most(
+            &plain,
+            &h.p(),
+            2,
+            &format!("status after {replaces} replaces"),
+        );
+
+        let (_, plain) = h.counted(2, &["next", "plain"]);
+        let (out, n) = h.counted(2, &["next", "n"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        n.at_most(
+            &plain,
+            &live.prefix,
+            0,
+            &format!("next after {replaces} replaces"),
+        );
+
+        // A write goes to the live session's place.
+        h.advance(2, "n", "on");
+        let lines = h.lines(&log_key(&live.prefix, "n"));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l["type"] == "transitioned" && l["payload"]["to"] == "done"),
+            "{lines:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_host_holding_the_root_or_the_last_source_reaches_the_live_session() {
+    let h = two_sessions();
+    h.context_add(1, "n", "old-key");
+    h.ok(2, &h.w1, &["context", "get", "n", "old-key"]);
+    h.ok(2, &h.w1, &["status", "plain"]);
+
+    // Host 2 holds the root. `plain` moves too, so both are stale.
+    let a = h.replaced(&["n"]);
+    h.ok(1, &h.w1, &["rewind", "plain"]);
+    let (_, plain) = h.counted(2, &["status", "plain"]);
+    let (out, n) = h.counted(2, &["status", "n"]);
+    assert_live(&out);
+    assert_eq!(h.local_id(2, "n"), a.id);
+    n.at_most(&plain, &h.p(), 2, "root");
+    // The old copy's context went with it.
+    let ctx = h.local_dir(2, "n").join("ctx");
+    assert!(
+        !ctx.join("old-key").exists(),
+        "{:?}",
+        std::fs::read_dir(&ctx).ok().map(|d| d.count())
+    );
+
+    // Host 2 holds the last source.
+    let b = h.replaced(&["n"]);
+    h.advance(1, "plain", "yes");
+    let (_, plain) = h.counted(2, &["status", "plain"]);
+    let (out, n) = h.counted(2, &["status", "n"]);
+    assert_live(&out);
+    assert_eq!(h.local_id(2, "n"), b.id);
+    n.at_most(&plain, &a.prefix, 2, "last source");
+}
+
+#[test]
+fn a_host_holding_an_older_successor_reaches_the_live_session() {
+    let h = two_sessions();
+    let first = h.replaced(&["n"]);
+    h.ok(2, &h.w1, &["status", "n"]);
+    h.ok(2, &h.w1, &["status", "plain"]);
+    h.replaced(&["n"]);
+    let c = h.replaced(&["n"]);
+    h.advance(1, "plain", "on");
+
+    let (_, plain) = h.counted(2, &["status", "plain"]);
+    let (out, n) = h.counted(2, &["status", "n"]);
+    assert_live(&out);
+    assert_eq!(h.local_id(2, "n"), c.id);
+    n.at_most(&plain, &first.prefix, 4, "older successor");
+}
+
+#[test]
+fn with_no_forwards_the_seals_lead_to_the_same_session() {
+    let h = two_sessions();
+    h.replaced(&["n"]);
+    h.replaced(&["n"]);
+    let c = h.replaced(&["n"]);
+    h.rewrite(&log_key(&h.p(), "n"), |lines| {
+        lines.retain(|l| l["type"] != "name_forwarded");
+    });
+    assert!(h.forwards("n").is_empty());
+    let out = h.ok(2, &h.w1, &["status", "n"]);
+    assert_live(&out);
+    assert_eq!(h.local_id(2, "n"), c.id);
+}
+
+#[test]
+fn a_chain_that_leads_back_refuses_and_changes_no_copy() {
+    let h = two_sessions();
+    let a = h.replaced(&["n"]);
+    let b = h.replaced(&["n"]);
+    h.rewrite(&log_key(&h.p(), "n"), |lines| {
+        lines.retain(|l| l["type"] != "name_forwarded");
+    });
+    // b's log sealed back to a.
+    let seal = h
+        .lines(&log_key(&a.prefix, "n"))
+        .into_iter()
+        .find(|l| l["type"] == "session_superseded")
+        .unwrap();
+    let mut back = seal.clone();
+    back["payload"]["by_session_id"] = a.id.clone().into();
+    back["payload"]["place"] = json!({"prefix": a.prefix, "name": "n"});
+    h.rewrite(&log_key(&b.prefix, "n"), |lines| {
+        back["seq"] = (lines.len() as u64).into();
+        lines.push(back);
+    });
+    h.ok(2, &h.w1, &["status", "plain"]);
+    let out = h.run(2, &h.w1, &["status", "n"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let v = parse(&out);
+    assert_eq!(v["code"], "session_follow_refused", "{v}");
+    // Host 2 holds the root's sealed log, as the pull left it.
+    assert_eq!(h.local_log(2, "n"), h.s3.object(&log_key(&h.p(), "n")));
+}
+
+#[test]
+fn a_pending_successor_is_refused_and_adopted_nowhere() {
+    let h = two_sessions();
+    let a = h.replaced(&["n"]);
+    h.rewrite(&log_key(&a.prefix, "n"), |lines| {
+        lines[0]["schema_version"] = json!(u32::MAX);
+    });
+    for args in [&["next", "n"][..], &["status", "n"][..]] {
+        let out = h.run(2, &h.w1, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", text(&out));
+        let v = parse(&out);
+        let code = if v["error"].is_object() {
+            &v["error"]["code"]
+        } else {
+            &v["code"]
+        };
+        assert_eq!(code, "session_replace_pending", "{v}");
+        assert_eq!(v["place"]["prefix"], a.prefix.as_str(), "{v}");
+        assert_eq!(v["next"], "koto session replace n", "{v}");
+        assert_ne!(h.local_id(2, "n"), a.id);
+    }
+}
+
+#[test]
+fn a_place_that_breaks_one_condition_is_refused_naming_it() {
+    type Edit = fn(&mut Value, &Place);
+    let cases: [(&str, Edit); 4] = [
+        ("session id", |hdr, _| {
+            hdr["session_id"] = "someone-else".into()
+        }),
+        ("first place", |hdr, _| hdr["root"]["name"] = "other".into()),
+        ("replaced from", |hdr, _| {
+            hdr["absorbed"].as_array_mut().unwrap().last_mut().unwrap()["session_id"] =
+                "someone-else".into()
+        }),
+        ("package", |hdr, _| {
+            hdr["absorbed"].as_array_mut().unwrap().last_mut().unwrap()["package"] =
+                "sha256:00".into()
+        }),
+    ];
+    for (why, edit) in cases {
+        let h = two_sessions();
+        let a = h.replaced(&["n"]);
+        h.rewrite(&log_key(&a.prefix, "n"), |lines| edit(&mut lines[0], &a));
+        let out = h.run(2, &h.w1, &["status", "n"]);
+        assert_eq!(out.status.code(), Some(2), "{why}: {}", text(&out));
+        let v = parse(&out);
+        assert_eq!(v["code"], "session_follow_refused", "{why}: {v}");
+        assert_eq!(v["place"]["prefix"], a.prefix.as_str(), "{why}: {v}");
+        assert!(v["error"].as_str().unwrap().contains(why), "{why}: {v}");
+        assert_eq!(
+            h.local_log(2, "n"),
+            h.s3.object(&log_key(&h.p(), "n")),
+            "{why}"
+        );
+    }
+
+    // A seal naming a prefix that isn't the hash of the id it names.
+    let h = two_sessions();
+    let a = h.replaced(&["n"]);
+    let forged = "0123456789abcdef";
+    let log = h.s3.object(&log_key(&a.prefix, "n")).unwrap();
+    h.s3.put(&log_key(forged, "n"), &log);
+    h.rewrite(&log_key(&h.p(), "n"), |lines| {
+        let seal = lines
+            .iter_mut()
+            .find(|l| l["type"] == "session_superseded")
+            .unwrap();
+        seal["payload"]["place"]["prefix"] = forged.into();
+    });
+    let out = h.run(2, &h.w1, &["status", "n"]);
+    let v = parse(&out);
+    assert_eq!(v["code"], "session_follow_refused", "{v}");
+    assert!(v["error"].as_str().unwrap().contains("prefix"), "{v}");
+}
