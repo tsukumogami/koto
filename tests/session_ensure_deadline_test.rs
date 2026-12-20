@@ -199,6 +199,7 @@ fn ensure_then_needed_on_a_silent_bucket_end_inside_ten_seconds() {
     assert_eq!(out.code, Some(1), "{}\n{}", out.stdout, out.stderr);
     let needed = home.run(&["session", "needed", home.ws.to_str().unwrap()]);
     let took = started.elapsed();
+    eprintln!("ensure then needed on a silent bucket: {took:?}");
     assert_ne!(needed.code, Some(0), "{}\n{}", needed.stdout, needed.stderr);
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
@@ -226,11 +227,13 @@ fn runs_to_finish(children: usize, latency: Duration, at_most: usize) -> Option<
     None
 }
 
-/// A slow bucket that answers every request doesn't keep a path for good:
-/// one run lands every copy, however many children there are.
+/// A slow bucket that answers every request doesn't keep these paths for
+/// good: one run lands every copy. Twelve children fit in a run only when
+/// their sessions don't wait for each other.
 #[test]
 fn a_slow_bucket_is_finished_in_one_run() {
     let slow = Duration::from_millis(300);
     assert_eq!(runs_to_finish(3, slow, 3), Some(1));
     assert_eq!(runs_to_finish(6, slow, 3), Some(1));
+    assert_eq!(runs_to_finish(12, slow, 3), Some(1));
 }

@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::session::gated::{is_cut_off, GatedBucket};
 use anyhow::Context;
@@ -485,7 +485,10 @@ pub struct CloudBackend {
     /// Each answer is kept with whether a listing this process made (or a
     /// tick check its local copy still matches) confirmed it, rather than a
     /// read borrowing it (koto#439); a write asks again for a borrowed one.
-    migration_checks: Mutex<HashMap<String, (Option<SessionMigrated>, bool)>>,
+    /// Each session has a lock of its own, held while its request runs:
+    /// threads asking for one session make one request between them, and
+    /// threads asking for different sessions don't wait for each other.
+    migration_checks: Mutex<HashMap<String, Arc<Mutex<MigrationCheck>>>>,
     /// Per-process answers of the local half of the migration check
     /// ([`CloudBackend::local_guard`]): `Some` when the local copy at the
     /// name is a session imported from this very workspace's copy, which a
@@ -505,6 +508,11 @@ pub struct CloudBackend {
     /// `local_migration_checks`.
     probes: Box<Probes>,
 }
+
+/// A session's migration answer, and whether a listing this process made
+/// confirmed it; `None` until it is asked for
+/// ([`CloudBackend::check_migration`]).
+type MigrationCheck = Option<(Option<SessionMigrated>, bool)>;
 
 /// One probe answer: the listing, and whether it was another koto
 /// process's, reused for the check window, which only a read takes.
@@ -742,15 +750,25 @@ impl CloudBackend {
     /// unchanged by this.
     fn confirm_borrowed_migration_check(&self, id: &str) -> anyhow::Result<()> {
         let borrowed = self
-            .migration_checks
+            .migration_check_of(id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(id)
+            .as_ref()
             .is_some_and(|(_, confirmed)| !confirmed);
         if borrowed {
             self.check_not_migrated_to_write(id)?;
         }
         Ok(())
+    }
+
+    /// The place `id`'s migration answer is kept.
+    fn migration_check_of(&self, id: &str) -> Arc<Mutex<MigrationCheck>> {
+        self.migration_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// The migration check behind [`CloudBackend::check_not_migrated`] and
@@ -775,12 +793,10 @@ impl CloudBackend {
         if self.home_prefix(id).is_err() {
             return Ok(());
         }
-        let mut checks = self
-            .migration_checks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let cached = checks
-            .get(id)
+        let check = self.migration_check_of(id);
+        let mut check = check.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = check
+            .as_ref()
             .filter(|(_, confirmed)| *confirmed || !write)
             .map(|(answer, _)| answer.clone());
         let answer = match cached {
@@ -824,7 +840,7 @@ impl CloudBackend {
                         None
                     }
                 };
-                checks.insert(id.to_string(), (answer.clone(), confirmed));
+                *check = Some((answer.clone(), confirmed));
                 answer
             }
         };

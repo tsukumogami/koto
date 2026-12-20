@@ -449,6 +449,15 @@ on stderr, and the run exits 1, so a session that couldn't be read never looks l
 to copy. A put cut off that way may still land. It was marked first and is create-only, so the next
 run finds it in place and clears it.
 
+One run has to check every session before ensure exits 0, so what a run can check inside its
+deadline bounds the paths ensure can finish. Sessions at one depth are therefore checked side by
+side, 16 at once, and the depth above starts once they are all done. Every run checks every session
+itself; none relies on what an earlier run found. On 2026-12-20, against a stand-in bucket taking
+300 ms a request, with every copy missing, one run finished 16 dispatched children with a parent
+each, 24 took four runs, and 48 weren't finished after five. The sessions in `unread` that were
+already marked before the run began are also listed under `stuck` and named on stderr, with a line
+saying another run may not finish them either unless the bucket answers faster.
+
 *No reachable session.* The check exits 1 with a line ending `for no reachable session`, and
 `on_unreached` writes nothing beyond a note on stderr. The way out is a person's `niwa --force`. A
 live session may adopt the child and become responsible, but nothing requires it to.

@@ -1,9 +1,9 @@
 //! Tests for `koto session ensure`'s walk and steps, over a temporary local
 //! store and a counting store in front of it.
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use super::*;
 use crate::decisions::children::tests::{
@@ -15,6 +15,27 @@ use crate::decisions::DecisionError;
 use crate::session::needed::items;
 
 // ===== Harness =====
+
+/// A value the threads of a run share.
+struct Shared<T>(Mutex<T>);
+
+impl<T: Clone> Shared<T> {
+    fn new(value: T) -> Self {
+        Shared(Mutex::new(value))
+    }
+
+    fn get(&self) -> T {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Change the value with `f`, returning what it was.
+    fn update(&self, f: impl FnOnce(&mut T)) -> T {
+        let mut held = self.0.lock().unwrap();
+        let was = held.clone();
+        f(&mut held);
+        was
+    }
+}
 
 /// A clock that stands still.
 struct Still {
@@ -30,14 +51,12 @@ impl Clock for Still {
 /// A clock whose every reading is a minute later than the last, so any
 /// deadline made from it has passed by the first check.
 struct Racing {
-    at: Cell<Instant>,
+    at: Shared<Instant>,
 }
 
 impl Clock for Racing {
     fn now(&self) -> Instant {
-        let now = self.at.get();
-        self.at.set(now + Duration::from_secs(60));
-        now
+        self.at.update(|at| *at += Duration::from_secs(60))
     }
 }
 
@@ -45,8 +64,8 @@ impl Clock for Racing {
 /// LISTs on request.
 struct Counting<'b> {
     inner: BackendStore<'b>,
-    lists: Cell<usize>,
-    puts: RefCell<Vec<String>>,
+    lists: Shared<usize>,
+    puts: Shared<Vec<String>>,
     fail_puts: bool,
     fail_lists: bool,
 }
@@ -55,8 +74,8 @@ impl<'b> Counting<'b> {
     fn new(backend: &'b Backend) -> Self {
         Counting {
             inner: BackendStore(backend),
-            lists: Cell::new(0),
-            puts: RefCell::new(Vec::new()),
+            lists: Shared::new(0),
+            puts: Shared::new(Vec::new()),
             fail_puts: false,
             fail_lists: false,
         }
@@ -70,13 +89,13 @@ impl<'b> Counting<'b> {
     }
 
     fn puts(&self) -> usize {
-        self.puts.borrow().len()
+        self.puts.get().len()
     }
 }
 
 impl CopyStore for Counting<'_> {
     fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
-        self.lists.set(self.lists.get() + 1);
+        self.lists.update(|n| *n += 1);
         if self.fail_lists {
             return Err("the store can't be reached".to_string());
         }
@@ -97,7 +116,7 @@ impl CopyStore for Counting<'_> {
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
-        self.puts.borrow_mut().push(target.key().to_string());
+        self.puts.update(|p| p.push(target.key().to_string()));
         if self.fail_puts {
             return Err("the store refused the put".to_string());
         }
@@ -121,7 +140,7 @@ fn walk(t: &Tree, store: &dyn CopyStore, sessions: &[&str], clock: &dyn Clock) -
         &names,
         &deadline,
         false,
-        &mut [&mut RetryOwed, &mut WriteMissing],
+        &[&RetryOwed, &WriteMissing],
         &mut |child, climbed| unreached.push((child.to_string(), climbed.to_vec())),
     );
     Ran { report, unreached }
@@ -713,7 +732,7 @@ fn a_clock_past_the_deadline_puts_nothing_and_exits_non_zero() {
 
     let store = Counting::new(&t.backend);
     let clock = Racing {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let ran = walk(&t, &store, &["child", "parent"], &clock);
     assert!(ran.report.stopped);
@@ -733,12 +752,12 @@ fn the_run_deadline_is_inside_the_teardown_budget() {
 
 /// A clock a test moves by hand.
 struct Stepped {
-    at: Cell<Instant>,
+    at: Shared<Instant>,
 }
 
 impl Stepped {
     fn pass_the_deadline(&self) {
-        self.at.set(self.at.get() + RUN_DEADLINE);
+        self.at.update(|at| *at += RUN_DEADLINE);
     }
 }
 
@@ -751,7 +770,7 @@ impl Clock for Stepped {
 /// The tree's store, running `on_list` before each LIST answers.
 struct OnList<'b> {
     inner: BackendStore<'b>,
-    on_list: &'b dyn Fn(),
+    on_list: &'b (dyn Fn() + Sync),
 }
 
 impl CopyStore for OnList<'_> {
@@ -837,7 +856,7 @@ fn a_failed_list_keeps_the_path_for_a_settled_decision() {
 fn a_deadline_passed_before_the_visit_keeps_the_path_for_a_settled_decision() {
     let t = settled_and_uncopied();
     let clock = Racing {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let store = Counting::new(&t.backend);
     let ran = walk(&t, &store, &["child", "parent"], &clock);
@@ -851,7 +870,7 @@ fn a_deadline_passed_before_the_visit_keeps_the_path_for_a_settled_decision() {
 fn a_deadline_passed_during_the_list_keeps_the_path_for_a_settled_decision() {
     let t = settled_and_uncopied();
     let clock = Stepped {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let store = OnList {
         inner: BackendStore(&t.backend),
@@ -960,14 +979,15 @@ fn every_session_not_checked_by_the_deadline_is_unread() {
     }
     forget_copies(&t, "parent");
     let clock = Stepped {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let store = OnList {
         inner: BackendStore(&t.backend),
         on_list: &|| clock.pass_the_deadline(),
     };
     let ran = walk(&t, &store, &["a", "b", "c", "parent"], &clock);
-    assert_eq!(ran.report.visited, ["a"]);
+    // They are visited side by side, so how many had begun varies.
+    assert!(!ran.report.visited.is_empty());
     assert_eq!(ran.report.unread, ["a", "b", "c"]);
     assert!(ran.report.failed.is_empty(), "{:?}", ran.report);
     assert_eq!(
@@ -975,6 +995,33 @@ fn every_session_not_checked_by_the_deadline_is_unread() {
         serde_json::json!(["a", "b", "c"])
     );
     assert_eq!(ran.report.exit_code(), 1);
+}
+
+/// A run that ends with sessions an earlier one had left unchecked too names
+/// them as stuck; the first run to leave them doesn't.
+#[test]
+fn a_session_two_runs_did_not_finish_checking_is_stuck() {
+    let t = settled_and_uncopied();
+    let stopped_run = || {
+        let clock = Stepped {
+            at: Shared::new(Instant::now()),
+        };
+        let store = OnList {
+            inner: BackendStore(&t.backend),
+            on_list: &|| clock.pass_the_deadline(),
+        };
+        walk(&t, &store, &["child", "parent"], &clock).report
+    };
+    let first = stopped_run();
+    assert_eq!(first.unread, ["child"]);
+    assert!(first.stuck.is_empty(), "{first:?}");
+    let second = stopped_run();
+    assert_eq!(second.unread, ["child"]);
+    assert_eq!(second.stuck, ["child"]);
+    assert_eq!(second.summary()["stuck"], serde_json::json!(["child"]));
+    let third = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+    assert!(third.report.landed(), "{:?}", third.report);
+    assert!(third.report.stuck.is_empty());
 }
 
 /// A session no one dispatched has no copies to land, so a mark left on it
