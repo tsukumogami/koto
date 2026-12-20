@@ -20,9 +20,12 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/refused_addr.rs"]
+mod refused_addr;
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
+use refused_addr::refused_endpoint;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1186,14 +1189,6 @@ fn once_by_name_prints_both_machines_same_named_sessions() {
 /// The host of every endpoint these tests stand up.
 const HOST: &str = "127.0.0.1";
 
-/// An endpoint that refuses connections: a port bound and let go.
-fn refusing() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
-    endpoint
-}
-
 impl Machine {
     /// `--once` with `args` appended, against the bucket at `endpoint`
     /// instead of the fake one, and how long it took.
@@ -1307,7 +1302,7 @@ fn a_refused_denied_or_throttled_bucket_leaves_local_rows_and_one_classed_line()
     b.start_blocked("mine");
     let top_level = |class: &str| format!("{class} at {HOST}: the bucket couldn't be listed");
 
-    let refused = refusing();
+    let refused = refused_endpoint();
     let (out, _) = b.once_at(&refused, &["--all"]);
     assert_local_rows_and_note(&out, "unreachable");
     assert_tui_status(&refused, &b, &top_level("unreachable"));
