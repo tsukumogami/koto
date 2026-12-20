@@ -761,7 +761,14 @@ impl CloudBackend {
         Ok(())
     }
 
-    /// The place `id`'s migration answer is kept.
+    /// The place `id`'s migration answer is kept, behind `id`'s own lock.
+    ///
+    /// The map's lock is dropped before the session's is taken, and nothing
+    /// run under a session's lock may check a migration again, for that
+    /// session (it would wait for itself) or for another: a thread never
+    /// holds two, so there is no order to take them in. The lock guards
+    /// this process's answer only, not anything a check or a caller writes;
+    /// what sessions share, such as a parent's copies, has its own rules.
     fn migration_check_of(&self, id: &str) -> Arc<Mutex<MigrationCheck>> {
         self.migration_checks
             .lock()
