@@ -747,6 +747,38 @@ fn a_pending_successor_is_refused_and_adopted_nowhere() {
 }
 
 #[test]
+fn the_command_a_pending_refusal_names_releases_the_successor() {
+    // After one replace the root's seal names the successor; after two, the
+    // root's forward does.
+    for replaces in [1, 2] {
+        let h = two_sessions();
+        let mut a = h.replaced(&["n"]);
+        for _ in 1..replaces {
+            a = h.replaced(&["n"]);
+        }
+        h.rewrite(&log_key(&a.prefix, "n"), |lines| {
+            lines[0]["schema_version"] = json!(u32::MAX);
+        });
+        let out = h.run(2, &h.w1, &["status", "n"]);
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+        let next = str_of(&parse(&out)["next"]);
+        let args: Vec<&str> = next.split(' ').skip(1).collect();
+
+        // Run where the refusal says, it releases the successor it names
+        // and makes no other.
+        let out = h.run(1, &h.w1, &args);
+        assert_eq!(out.status.code(), Some(0), "{replaces}: {}", text(&out));
+        let v = parse(&out);
+        assert_eq!(v["successor"]["id"], a.id.as_str(), "{v}");
+        assert_eq!(v["resumed"], true, "{v}");
+        assert_eq!(h.header(&a.prefix, "n")["schema_version"], 1);
+        let out = h.ok(2, &h.w1, &["status", "n"]);
+        assert_live(&out);
+        assert_eq!(h.local_id(2, "n"), a.id);
+    }
+}
+
+#[test]
 fn a_place_that_breaks_one_condition_is_refused_naming_it() {
     type Edit = fn(&mut Value, &Place);
     let cases: [(&str, Edit); 4] = [

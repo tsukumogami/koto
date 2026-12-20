@@ -290,6 +290,113 @@ fn finish_taken_here(
     Ok(None)
 }
 
+/// Release a successor whose log at the name's place reads pending though
+/// the name's first log carries the seal that gave the name to it, at that
+/// place: a replace that sealed and never released, with no record of its
+/// attempt left (or whose header was set back to pending after it). The seal
+/// already committed the name to that session, so the one If-Match PUT that
+/// releases it is all that is left, and other hosts refuse the session until
+/// it runs (`session_replace_pending`). `None` when the log there isn't
+/// pending or no seal names it; a run asking for another successor name
+/// leaves it for the run that finishes it.
+fn release_left_pending(run: &Run<'_>) -> Result<Option<ReplaceOutcome>, ReplaceError> {
+    if run.target != run.name {
+        return Ok(None);
+    }
+    let cloud = run.cloud;
+    let key = format!("{}{}", run.src(), state_file_name(&run.name));
+    let unread_log = |what: &str, e: &anyhow::Error| {
+        unread(e, format!("{what} can't be read from the bucket: {e:#}"))
+    };
+    let Some(header) = cloud
+        .replace_get(&key)
+        .map_err(|e| unread_log(&format!("'{}''s log", run.name), &e))?
+        .and_then(|b| header_of(&b))
+    else {
+        return Ok(None);
+    };
+    if header["schema_version"].as_u64() != Some(PENDING_SCHEMA_VERSION as u64) {
+        return Ok(None);
+    }
+    let sid = header["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let root = |field: &str| {
+        header["root"][field]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (root_prefix, root_name) = (root("prefix"), root("name"));
+    if sid.is_empty() || root_name.is_empty() {
+        return Ok(None);
+    }
+    let root_key = format!("{root_prefix}/{root_name}/{}", state_file_name(&root_name));
+    let Some(root_log) = cloud
+        .replace_get(&root_key)
+        .map_err(|e| unread_log("the log the name began with", &e))?
+    else {
+        return Ok(None);
+    };
+    let here = SessionPlace {
+        prefix: run.src_prefix.clone(),
+        name: run.name.clone(),
+    };
+    // The seal on the root names the first successor; a later one is named
+    // by the root's last forward, or by the seal on the place before it.
+    // Either names this session at this place.
+    let root_text = String::from_utf8_lossy(&root_log);
+    let sealed_for = |fence: &SupersedeFence| {
+        fence.is_replace_seal()
+            && fence.by == run.name
+            && fence.by_session_id == sid
+            && fence.place.as_ref() == Some(&here)
+    };
+    let forwarded = root_text.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        if v["type"] != NAME_FORWARDED {
+            return None;
+        }
+        serde_json::from_value::<NameForwarded>(v["payload"].clone()).ok()
+    });
+    let named = crate::engine::persistence::superseded_by_in_log(&root_text)
+        .is_some_and(|f| sealed_for(&f))
+        || forwarded.is_some_and(|f| f.by_session_id == sid && f.place == here);
+    if !named {
+        return Ok(None);
+    }
+    eprintln!(
+        "koto session replace: releasing '{}' ({sid}), which the name's seal names and which \
+         was left pending",
+        run.name
+    );
+    release(cloud, &key)?;
+    let absorbed: Vec<AbsorbedSession> =
+        serde_json::from_value(header["absorbed"].clone()).unwrap_or_default();
+    eprintln!(
+        "koto session replace: successor {} {sid} at {}/{}",
+        run.name, here.prefix, here.name
+    );
+    Ok(Some(ReplaceOutcome {
+        successor_name: run.name.clone(),
+        successor_id: sid,
+        place: json!({"prefix": here.prefix, "name": here.name}),
+        source_name: run.name.clone(),
+        source_id: absorbed
+            .last()
+            .map(|a| a.session_id.clone())
+            .unwrap_or_default(),
+        sealed_at: format!("{root_prefix}/{root_name}"),
+        restart: false,
+        template: "unchanged".to_string(),
+        resumed: true,
+        swept: 0,
+        winner: false,
+        children_gone: Vec::new(),
+    }))
+}
+
 /// The command that finishes an attempt on `name` into `target`.
 fn rerun(name: &str, target: &str) -> String {
     if target == name {
@@ -417,6 +524,10 @@ pub fn replace(
         machine: machine_id()?,
         options: options_digest(req, opts),
     };
+
+    if let Some(done) = release_left_pending(&run)? {
+        return Ok(done);
+    }
 
     // ---- the source, read once ----
     let pulled = cloud
