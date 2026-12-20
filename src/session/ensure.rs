@@ -9,6 +9,9 @@
 //! and a run has to finish every visit before `needed` releases the path, so
 //! visits made in turn would never get through a path on a slow bucket.
 //!
+//! Ahead of the walk, a successor start-copy that `koto init --supersede`
+//! left owed is finished ([`finish_start_copies`]).
+//!
 //! The default steps retry the session's owed copies through the spool
 //! routine its next decision command would use ([`RetryOwed`]), then write
 //! the copies its records are missing, after one LIST of the receiving
@@ -50,8 +53,8 @@ use std::time::{Duration, Instant};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::children::read::{self, CopyKey, CopySource, Judge, Voucher};
 use crate::decisions::children::{
-    self, carry, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving,
-    Reception, Sent, Target, AREA,
+    self, carry, spool, start_copy, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put,
+    Receiving, Reception, Sent, Target, AREA,
 };
 use crate::decisions::route::Place;
 use crate::decisions::store::{self, key_path, Found};
@@ -507,22 +510,26 @@ pub(crate) fn run(
     report
 }
 
-/// [`run`] with the default steps over the command's store.
+/// [`finish_start_copies`], then [`run`] with the default steps, over the
+/// command's store.
 pub(crate) fn ensure(
     backend: &Backend,
     sessions: &[String],
     deadline: &Deadline<'_>,
     owner_ended: bool,
 ) -> Report {
-    run(
+    let store = BackendStore(backend);
+    let mut report = finish_start_copies(backend, &store, sessions, deadline, owner_ended);
+    report.absorb(run(
         backend,
-        &BackendStore(backend),
+        &store,
         sessions,
         deadline,
         owner_ended,
         &[&RetryOwed, &WriteMissing, &CarryUp],
         &mut |child, climbed| on_unreached(child, climbed),
-    )
+    ));
+    report
 }
 
 /// What the command does for `sessions`, the ones of this process's store,
@@ -766,6 +773,60 @@ fn is_copied(found: &Found) -> bool {
 }
 
 // ===== The default steps =====
+
+/// Finish the successor start-copies `koto init --supersede` left owed among
+/// `sessions` ([`start_copy::finish_with`]), before the walk.
+///
+/// This is a pass of its own rather than a [`Step`] because the walk visits
+/// only sessions that report to someone, and a successor is often a
+/// top-level coordinator that reports to no one. It runs ahead of the walk,
+/// so the copies the predecessor held are in the successor before the steps
+/// judge the successor's records and carry its area up. A session with no
+/// owed mark costs one `stat`. Its puts go through `store` and the run's
+/// deadline like every other put; an entry not copied stays owed and the
+/// run exits 1, and a mark it couldn't act on is a failure.
+pub(crate) fn finish_start_copies(
+    backend: &Backend,
+    store: &dyn CopyStore,
+    sessions: &[String],
+    deadline: &Deadline<'_>,
+    owner_ended: bool,
+) -> Report {
+    deadline.bound(backend);
+    let owed: Vec<&String> = sessions
+        .iter()
+        .filter(|s| start_copy::has_mark(local_of(backend), s))
+        .collect();
+    let mut report = Report::default();
+    let reports = fan_out(&owed, AT_ONCE, |s| {
+        let mut cx = Cx {
+            backend,
+            store,
+            deadline,
+            owner_ended,
+            report: Report::default(),
+        };
+        if cx.late() {
+            cx.report.leave_unread(s);
+            return cx.report;
+        }
+        match start_copy::finish_with(backend, s, &mut cx, &|| deadline.passed()) {
+            Ok(_) => {}
+            Err(start_copy::StartCopyError::Incomplete { failed }) => {
+                for (key, why) in failed {
+                    cx.report.owed.push((s.to_string(), key, why));
+                }
+                cx.late();
+            }
+            Err(e) => cx.not_read(s, format!("its start-copy isn't finished: {e}")),
+        }
+        cx.report
+    });
+    for one in reports {
+        report.absorb(one);
+    }
+    report
+}
 
 /// Retry the session's owed copies, under its lock once its records are
 /// repaired, as its next decision command would: a spool whose record

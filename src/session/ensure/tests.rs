@@ -1259,3 +1259,129 @@ fn a_listed_copy_from_an_unlinked_position_is_written_again() {
     walk(&t, &store, &["child", "parent"], &now());
     assert_eq!(store.puts(), 0, "and only once");
 }
+
+// ===== An owed start-copy =====
+
+/// `parent`, with a child that raised two questions to it, and its
+/// successor `succ`, a top-level session whose start-copy is owed: the mark
+/// is written and nothing is copied yet.
+fn an_owed_start_copy(t: &Tree) -> start_copy::Line {
+    let p_sid = t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+    t.write("child", "raise").unwrap();
+    let s_sid = t.anchor("succ", None);
+    let line = start_copy::Line {
+        pred: Place::new("", "parent"),
+        pred_sid: p_sid,
+        succ: Place::new("", "succ"),
+        succ_sid: s_sid,
+    };
+    start_copy::owe(&t.backend, &line).unwrap();
+    line
+}
+
+fn names(sessions: &[&str]) -> Vec<String> {
+    sessions.iter().map(|s| s.to_string()).collect()
+}
+
+/// The pass finishes the copy of a successor the walk itself never visits
+/// (it reports to no one), through the run's store, and clears the mark.
+#[test]
+fn finish_start_copies_finishes_an_owed_copy() {
+    let t = Tree::new();
+    let line = an_owed_start_copy(&t);
+    let store = Counting::new(&t.backend);
+    let clock = now();
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let report = finish_start_copies(
+        &t.backend,
+        &store,
+        &names(&["child", "parent", "succ"]),
+        &deadline,
+        false,
+    );
+    assert!(report.landed(), "{report:?}");
+    assert_eq!(store.puts(), 2);
+    assert_eq!(report.written.len(), 2);
+    assert_eq!(t.children_files("succ").len(), 2);
+    assert!(!start_copy::has_mark(t.local(), "succ"));
+    let marker = key_path(
+        &t.ctx("succ"),
+        &start_copy::complete_key(&line.pred_sid).unwrap(),
+    );
+    assert!(marker.is_file());
+
+    // A second pass has no mark to act on and puts nothing.
+    let store = Counting::new(&t.backend);
+    let report = finish_start_copies(&t.backend, &store, &names(&["succ"]), &deadline, false);
+    assert!(report.landed(), "{report:?}");
+    assert_eq!(store.puts(), 0);
+}
+
+/// Past the deadline the pass puts nothing, the successor is unread, the
+/// mark stays, and the run exits 1.
+#[test]
+fn finish_start_copy_respects_the_deadline() {
+    let t = Tree::new();
+    an_owed_start_copy(&t);
+    let store = Counting::new(&t.backend);
+    let clock = Racing {
+        at: Shared::new(Instant::now()),
+    };
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let report = finish_start_copies(&t.backend, &store, &names(&["succ"]), &deadline, false);
+    assert!(report.stopped);
+    assert_eq!(report.unread, ["succ"]);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(store.puts(), 0);
+    assert!(t.children_files("succ").is_empty());
+    assert!(start_copy::has_mark(t.local(), "succ"));
+}
+
+/// A deadline that passes after the first put leaves the rest owed: the
+/// entry not put is reported, and the mark stays for the next run.
+#[test]
+fn finish_start_copy_cut_off_midway_stays_owed() {
+    let t = Tree::new();
+    an_owed_start_copy(&t);
+    let clock = Stepped {
+        at: Shared::new(Instant::now()),
+    };
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    struct PassOnPut<'b> {
+        inner: Counting<'b>,
+        clock: &'b Stepped,
+    }
+    impl CopyStore for PassOnPut<'_> {
+        fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
+            self.inner.list_area(receiver, area)
+        }
+        fn admit(
+            &self,
+            aim: Option<&Aim>,
+            receiver: &Place,
+            holder: &Holder,
+        ) -> Result<Admission, String> {
+            self.inner.admit(aim, receiver, holder)
+        }
+        fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+            self.inner.source(receiver)
+        }
+        fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+            let put = self.inner.put(target, bytes);
+            self.clock.pass_the_deadline();
+            put
+        }
+    }
+    let store = PassOnPut {
+        inner: Counting::new(&t.backend),
+        clock: &clock,
+    };
+    let report = finish_start_copies(&t.backend, &store, &names(&["succ"]), &deadline, false);
+    assert_eq!(store.inner.puts(), 1);
+    assert!(report.stopped);
+    assert_eq!(report.owed.len(), 1, "{report:?}");
+    assert_eq!(report.exit_code(), 1);
+    assert!(start_copy::has_mark(t.local(), "succ"));
+}

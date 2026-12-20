@@ -578,6 +578,71 @@ fn init_supersede_writes_the_owed_mark_before_listing() {
     assert!(env.area("coord-s2").is_empty());
 }
 
+/// `coord-s2` superseding `coord`, with four entries, left as a crash
+/// after two puts leaves it: half the entries, no completion marker, the
+/// owed mark. Returns `coord`'s session id.
+fn a_half_done_start_copy(env: &Env) -> String {
+    a_coordinator(env, 4);
+    let csid = env.session_id("coord");
+    env.supersede("coord-s2", "coord");
+    let entries: Vec<PathBuf> = env.area("coord-s2").into_keys().collect();
+    assert_eq!(entries.len(), 4);
+    for p in &entries[2..] {
+        std::fs::remove_file(p).unwrap();
+    }
+    std::fs::remove_file(env.marker("coord-s2", &csid)).unwrap();
+    env.write_owed_mark("coord-s2", "coord");
+    csid
+}
+
+/// The successor's next tick finishes a start-copy init left owed.
+#[test]
+fn start_copy_tick_finishes_a_half_done_copy() {
+    let env = Env::new();
+    let csid = a_half_done_start_copy(&env);
+    let out = env.ok(&["next", "coord-s2"]);
+    assert!(!out.stderr.contains("start-copy"), "{}", out.stderr);
+    assert_eq!(env.area("coord-s2").len(), 4);
+    assert!(env.marker("coord-s2", &csid).is_file());
+    assert!(!env.owed_mark("coord-s2").exists());
+}
+
+/// A tick whose start-copy fails again warns and still runs: the mark
+/// stays for the next one.
+#[test]
+fn start_copy_tick_that_fails_warns_and_keeps_the_mark() {
+    if is_root() {
+        return;
+    }
+    let env = Env::new();
+    a_half_done_start_copy(&env);
+    let area = env.sessions().join("coord").join(AREA);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = env.run(&["next", "coord-s2"]);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("start-copy"), "{}", out.stderr);
+    assert!(env.owed_mark("coord-s2").is_file());
+    assert_eq!(env.area("coord-s2").len(), 2);
+}
+
+/// `koto session ensure` finishes an owed start-copy of a successor that
+/// reports to no one, which its walk alone never visits.
+#[test]
+fn start_copy_ensure_finishes_an_owed_copy() {
+    let env = Env::new();
+    let csid = a_half_done_start_copy(&env);
+    let out = env.run(&["session", "ensure", "--owner-ended", &env.ws()]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    // The four entries nested under the predecessor. The walk's
+    // missing-copy step may also write the worker's records straight into
+    // the successor, now responsible for it; that is the walk's doing, not
+    // the start-copy's, so only the nested entries are counted here.
+    assert_eq!(env.nested("coord-s2", "coord").len(), 4);
+    assert!(env.marker("coord-s2", &csid).is_file());
+    assert!(!env.owed_mark("coord-s2").exists());
+}
+
 /// A line of three runs: `coord-s3`'s area lists the copies first written
 /// into `coord` and into `coord-s2`, every one nested under `coord-s2`,
 /// the nearest predecessor, with flat keys; `coord`'s carry `via` both.
