@@ -189,10 +189,10 @@ created and records `unrecorded` with `malformed: not an anchor name` as its rea
 An empty value records `none`. When the dispatched-by link write fails after
 the anchor exists, `open` appends an `origin_unrecorded` event with the
 error and still prints its `anchor=` line, instead of failing. An open killed
-between the event and the link writes neither the link nor that event; the next
-open of the anchor writes the link to the dispatcher its creating event names,
-or the `origin_unrecorded` event when it can't, and leaves a dispatcher changed
-since alone. The hook stops
+between the event and the link writes neither the link nor that event. The next
+open that continues the anchor writes the link to the dispatcher its creating
+event names, as its last step, and leaves a dispatcher changed since alone. When
+it can't, it records nothing, so the open after it tries again. The hook stops
 discarding inherited values that miss its own anchor pattern and passes any
 non-empty value through, so koto, not the hook, decides what is malformed.
 

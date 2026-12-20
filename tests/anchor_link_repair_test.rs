@@ -140,14 +140,18 @@ impl Local {
         assert!(self.events(anchor, "origin_unrecorded").is_empty());
     }
 
-    /// Continue the anchor of `harness` from an environment that names
-    /// `by`; what the open printed.
-    fn reopen(&self, harness: &str, by: &str) -> String {
+    /// Continue the anchor of `harness` from an environment that names `by`.
+    fn reopen_out(&self, harness: &str, by: &str) -> Out {
         let args = open_args(harness, "resume", by);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let out = self.ok(&args).stdout;
-        assert!(out.contains("opened=continued\n"), "{out}");
+        let out = self.ok(&args);
+        assert!(out.stdout.contains("opened=continued\n"), "{}", out.stdout);
         out
+    }
+
+    /// [`Local::reopen_out`]'s stdout.
+    fn reopen(&self, harness: &str, by: &str) -> String {
+        self.reopen_out(harness, by).stdout
     }
 
     fn origin(&self, session: &str) -> Value {
@@ -387,11 +391,14 @@ fn a_correction_racing_the_repairing_open_wins() {
             drop(lock);
         });
         assert_eq!(l.origin(&anchor), changed("anchor-D", "correction"));
-        // An open that ran after the correction must not have linked the
-        // old dispatcher; one that ran before it had nothing to keep.
-        let seq = |ty: &str| l.events(&anchor, ty).last().unwrap()["seq"].as_u64();
-        let open_was_first = seq("anchor_started") < seq("dispatcher_corrected");
-        assert_eq!(l.link(&anchor, "anchor-C").exists(), open_was_first);
+        // The old dispatcher's link may be there only from before the
+        // correction: a repair that ran after it had nothing to write.
+        let corrected = &l.events(&anchor, "dispatcher_corrected")[0]["seq"];
+        let links = l.links(&anchor);
+        assert_eq!(l.link(&anchor, "anchor-C").exists(), !links.is_empty());
+        for link in links {
+            assert!(link["seq"].as_u64() < corrected.as_u64(), "{link}");
+        }
     }
 }
 
@@ -413,27 +420,74 @@ fn opens_at_once_write_one_link() {
     assert_eq!(body["via"], "anchor");
 }
 
-/// A repair whose link can't be written leaves the reason in the log, once,
-/// and doesn't fail the open.
+/// A repair whose link can't be written fails nothing and settles nothing:
+/// the open warns, the log gains no `origin_unrecorded`, and the first open
+/// that can write the link does.
 #[test]
-fn a_repair_that_fails_records_why() {
+fn a_repair_that_fails_is_tried_again_at_the_next_open() {
     let l = Local::new();
     let w = l.cut("w");
     // A file where the links directory has to go fails that one write.
     let links = l.dir(&w).join("ctx/koto/links");
     std::fs::create_dir_all(&links).unwrap();
     std::fs::write(links.join("dispatched-by"), "not a directory").unwrap();
-    let out = l.reopen("w", "anchor-C");
-    assert!(out.contains("origin=unrecorded\n"), "{out}");
-    let failed = json!({
-        "state": "unrecorded", "named": "anchor-C",
-        "reason": "link write failed: store error",
-    });
-    assert_eq!(l.origin(&w), failed);
+    for _ in 0..2 {
+        let out = l.reopen_out("w", "anchor-C");
+        assert!(!out.stdout.contains("origin="), "{}", out.stdout);
+        assert!(
+            out.stderr.contains("dispatched-by link; the next open"),
+            "{}",
+            out.stderr
+        );
+        l.assert_lost(&w);
+    }
 
+    std::fs::remove_file(links.join("dispatched-by")).unwrap();
     l.reopen("w", "anchor-C");
-    assert_eq!(l.events(&w, "origin_unrecorded").len(), 1);
-    assert_eq!(l.origin(&w), failed);
+    assert_eq!(l.origin(&w), dispatched("anchor-C"));
+}
+
+/// A context manifest that can't be read at one open says nothing of the
+/// link: neither an anchor whose link is there nor one that lost it is
+/// changed, and both read right once the manifest does.
+#[test]
+fn an_open_that_cannot_read_the_manifest_settles_nothing() {
+    let l = Local::new();
+    l.home
+        .anchor("whole", &[LOCAL, ("KOTO_DISPATCHER_ANCHOR", "anchor-C")]);
+    assert_eq!(l.origin("anchor-whole"), dispatched("anchor-C"));
+    l.cut("cut");
+
+    for harness in ["whole", "cut"] {
+        let anchor = format!("anchor-{harness}");
+        let manifest = l.dir(&anchor).join("ctx/manifest.json");
+        let held = std::fs::read(&manifest).ok();
+        let links = l.links(&anchor).len();
+        std::fs::write(&manifest, "{").unwrap();
+        let out = l.reopen(harness, "anchor-C");
+        assert!(!out.contains("origin="), "{out}");
+        assert!(l.events(&anchor, "origin_unrecorded").is_empty());
+        assert_eq!(l.links(&anchor).len(), links);
+        match held {
+            Some(bytes) => std::fs::write(&manifest, bytes).unwrap(),
+            None => std::fs::remove_file(&manifest).unwrap(),
+        }
+        l.reopen(harness, "anchor-C");
+        assert_eq!(l.origin(&anchor), dispatched("anchor-C"), "{harness}");
+    }
+}
+
+/// `koto session link` on a link already there writes nothing and exits 0,
+/// with a manifest it can't read too.
+#[test]
+fn linking_again_under_an_unreadable_manifest_changes_nothing() {
+    let l = Local::new();
+    let link = ["session", "link", "anchor-D", "--dispatched-by", "anchor-C"];
+    assert_eq!(l.ok(&link).json()["written"], true);
+    let manifest = l.dir("anchor-D").join("ctx/manifest.json");
+    std::fs::write(&manifest, "{").unwrap();
+    assert_eq!(l.ok(&link).json()["written"], false);
+    assert_eq!(std::fs::read(&manifest).unwrap(), b"{");
 }
 
 // ===== The cloud backend =====
@@ -490,6 +544,74 @@ fn on_the_cloud_backend_the_next_open_writes_the_link() {
     );
     assert!(p.s3.object(&key).is_some(), "the link isn't in the bucket");
     assert!(identities(&p.a.fleet_read(&p.top)).contains(&asked));
+}
+
+/// Another machine's newer `version.json` refuses the repair's write. The
+/// open has already done its own work, so it still exits 0, records nothing
+/// about the link, and leaves it to the next open.
+#[test]
+fn a_version_conflict_at_the_repair_does_not_fail_the_open() {
+    let p = pair();
+    let w = cut_on_cloud(&p, "cut");
+    let version = format!("{}/{w}/version.json", workspace_prefix(&p.b.ws));
+    let before = p.s3.object(&version);
+    p.s3.put(
+        &version,
+        br#"{"version":9,"last_sync_base":9,"machine_id":"otherhost"}"#,
+    );
+    let out = reopen_on_cloud(&p.b, "cut", &p.top);
+    assert!(out.stdout.contains("opened=continued\n"), "{}", out.stdout);
+    assert!(
+        out.stderr.contains("dispatched-by link; the next open"),
+        "{}",
+        out.stderr
+    );
+    let log =
+        p.b.home
+            .join(format!(".koto/sessions/{w}/koto-{w}.state.jsonl"));
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(!log.contains("origin_unrecorded"), "{log}");
+
+    match before {
+        Some(bytes) => p.s3.put(&version, &bytes),
+        None => p.s3.remove(&version),
+    }
+    reopen_on_cloud(&p.b, "cut", &p.top);
+    assert_eq!(
+        p.b.ok(&["session", "origin", &w])["origin"],
+        dispatched(&p.top)
+    );
+}
+
+/// The open prints its answer before it repairs, so a start hook that kills
+/// one whose repair waits on a slow bucket still has the anchor's name.
+#[test]
+fn the_anchor_is_printed_before_a_slow_repair() {
+    let p = pair();
+    let w = cut_on_cloud(&p, "cut");
+    let link = format!(
+        "{}/{w}/ctx/koto/links/dispatched-by/{}",
+        workspace_prefix(&p.b.ws),
+        p.top
+    );
+    p.s3.hold("PUT", &link, 2 * REACH);
+    let args = open_args("cut", "resume", &p.top);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let open =
+        p.b.command_env(&[], &args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+    wait_for("the open never reached its repair", || {
+        p.s3.object(&link).is_some()
+    });
+    let mut open = open;
+    open.kill().unwrap();
+    let out = String::from_utf8(open.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.starts_with(&format!("anchor={w}\n")), "{out}");
+    assert!(out.contains("\nprefix="), "{out}");
+    assert!(!out.contains("origin="), "{out}");
 }
 
 fn requests_of(s3: &FakeS3, f: impl FnOnce()) -> Vec<String> {
