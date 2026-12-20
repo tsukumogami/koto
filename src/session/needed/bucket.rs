@@ -46,6 +46,23 @@ pub(super) enum Found {
     Unchecked,
 }
 
+/// What a walk answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Walked {
+    pub found: Found,
+    /// The listing of the session's whole prefix was read and shows no copy
+    /// in its reserved area, so the copies rule needn't list it again.
+    pub no_copies: bool,
+}
+
+impl Walked {
+    /// A walk that didn't end.
+    pub(super) const UNCHECKED: Walked = Walked {
+        found: Found::Unchecked,
+        no_copies: false,
+    };
+}
+
 /// A later member the walk read: its anchor, and its session id, which its
 /// own successors' relations must name.
 struct Member {
@@ -55,13 +72,28 @@ struct Member {
 
 /// Walk the bucket from session `name` under workspace prefix `prefix`,
 /// whose header id is `id`, and say whether a later member is anchored
-/// outside `target`.
+/// outside `target`, and whether the session's own listing shows no copy.
 pub(super) fn walk(
     reads: &dyn BucketReads,
     prefix: &str,
     name: &str,
     id: Option<&str>,
     target: &Path,
+) -> Walked {
+    let mut no_copies = false;
+    let found = follow(reads, prefix, name, id, target, &mut no_copies);
+    Walked { found, no_copies }
+}
+
+/// [`walk`], setting `no_copies` from the listing of the session itself,
+/// the first one made.
+fn follow(
+    reads: &dyn BucketReads,
+    prefix: &str,
+    name: &str,
+    id: Option<&str>,
+    target: &Path,
+    no_copies: &mut bool,
 ) -> Found {
     let mut requests = 0usize;
     let mut members = 0usize;
@@ -72,7 +104,7 @@ pub(super) fn walk(
     };
     let mut visited: BTreeSet<Pointer> = BTreeSet::from([start.clone()]);
     let mut queue: VecDeque<(Pointer, Option<String>)> =
-        VecDeque::from([(start, id.map(str::to_string))]);
+        VecDeque::from([(start.clone(), id.map(str::to_string))]);
 
     while let Some((pred, pred_id)) = queue.pop_front() {
         if requests >= MAX_REQUESTS {
@@ -95,6 +127,9 @@ pub(super) fn walk(
         // Each later member, and whether a verified marker named it.
         let mut next: Vec<(Pointer, bool)> = Vec::new();
         let ctx = CtxListing::parse(&session, &listed.objects);
+        if pred == start {
+            *no_copies = !ctx.holds_child_copies;
+        }
         if ctx.pointer_count() > MAX_POINTERS || !ctx.invalid_pointers.is_empty() {
             unchecked = true;
         }

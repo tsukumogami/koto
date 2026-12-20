@@ -62,6 +62,7 @@ use crate::session::fleet::{
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
+pub mod carry;
 pub mod orphaned;
 pub mod owed;
 pub mod read;
@@ -1387,9 +1388,6 @@ pub(crate) fn retry_spooled_with(
         let key = target.key().to_string();
         match sender.send(aim, &target, &spooled.bytes) {
             Ok(Sent::Delivered(_)) => spool::remove(local, decider_session_id, &record),
-            // Nothing can build a carried copy again from this session's own
-            // records, so its spool is the only one left: it stays owed.
-            Ok(Sent::Refused(why)) if target.kind() == Kind::Envelope => owed.push((key, why)),
             Ok(Sent::Refused(why)) => {
                 match refuse_copy(local, session, decider_session_id, &record) {
                     Ok(()) => refused.push((key, why)),

@@ -3175,10 +3175,12 @@ Appended to an anchor by the `koto session anchor open` that created it,
 when the dispatched-by link its creating `anchor_started` called for couldn't
 be written. At most one per anchor. The open still succeeds and prints
 `origin=unrecorded`. The store's error is never recorded.
+The event only explains a missing link: while the link is missing,
 `koto session origin` reads the anchor as `unrecorded` with this event's
-`named` and `reason`, and as `unrecorded` with `link not found` when the
-creating event names a dispatcher with no link beside it and this event is
-missing too.
+`named` and `reason`, and as `unrecorded` with `link not found` when this
+event is missing too. The next open that continues the anchor, or
+`koto session link`, writes the link without a further event, and from then
+on the anchor reads `dispatched`.
 
 ```json
 {

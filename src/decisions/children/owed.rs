@@ -1,6 +1,8 @@
 //! What a session still owes the session responsible for it: the copies
-//! spooled but not put, and the mark that says its copies were never
-//! checked.
+//! spooled but not put, the mark that says its copies were never checked,
+//! and the entries of its reserved area not carried up yet
+//! ([`super::carry`], filled in by [`super::orphaned`], which reads the
+//! area).
 //!
 //! Removing a session that owes a copy loses the copy's way to the parent,
 //! so every place that decides whether a session may go asks here: the
@@ -12,6 +14,7 @@
 //! Both facts are this host's alone, the spool keyed by session id and the
 //! mark in the session's directory, so nothing here asks the bucket.
 
+use super::carry::Pending;
 use super::orphaned::HeldCopies;
 use super::{spool, unchecked};
 use crate::decisions::store::is_target_id;
@@ -113,6 +116,7 @@ pub(crate) fn held(local: &LocalBackend, session: &str) -> HeldCopies {
                 .collect(),
             unchecked: read.unchecked,
             anchor: read.anchor,
+            carry: None,
         },
         unreadable: read.unread,
         ..HeldCopies::EMPTY
@@ -129,6 +133,9 @@ pub struct Owed {
     pub unchecked: bool,
     /// The directory it is anchored at, when its header records one.
     pub anchor: Option<String>,
+    /// The entries of its reserved area not carried up yet to the session
+    /// responsible for it ([`super::carry::pending`]).
+    pub carry: Option<Pending>,
 }
 
 impl Owed {
@@ -136,11 +143,12 @@ impl Owed {
         copies: Vec::new(),
         unchecked: false,
         anchor: None,
+        carry: None,
     };
 
     /// Whether the session is kept for them.
     pub fn keeps(&self) -> bool {
-        !self.copies.is_empty() || self.unchecked
+        !self.copies.is_empty() || self.unchecked || self.carry.is_some()
     }
 
     /// Add `other`'s: both are reads of one session.
@@ -150,6 +158,7 @@ impl Owed {
         self.copies.dedup();
         self.unchecked |= other.unchecked;
         self.anchor = self.anchor.take().or(other.anchor);
+        self.carry = self.carry.take().or(other.carry);
     }
 
     /// The command that delivers them: `koto session ensure <path>`. `None`
@@ -172,6 +181,9 @@ impl Owed {
                 "may owe copies that were never checked ({})",
                 unchecked::MARK
             ));
+        }
+        if let Some(carry) = &self.carry {
+            each.push(carry.text());
         }
         each.join(" and ")
     }

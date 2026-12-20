@@ -17,6 +17,7 @@ use std::time::Duration;
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
 
+use super::refused_addr::refused_endpoint;
 use super::test_support::{seed_session, PREFIX};
 use super::*;
 use crate::session::batch::Journal;
@@ -67,17 +68,11 @@ impl Endpoint {
 
 fn endpoint(kind: Broken) -> Endpoint {
     match kind {
-        Broken::Refused => {
-            let port = {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                listener.local_addr().unwrap().port()
-            };
-            Endpoint {
-                url: format!("http://127.0.0.1:{port}"),
-                timeout: ANSWER_TIMEOUT,
-                _s3: None,
-            }
-        }
+        Broken::Refused => Endpoint {
+            url: refused_endpoint(),
+            timeout: ANSWER_TIMEOUT,
+            _s3: None,
+        },
         Broken::Silent => {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
