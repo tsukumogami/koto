@@ -496,3 +496,52 @@ fn the_top_of_a_line_gets_no_mark_and_is_never_held_for_a_carry() {
         .collect();
     assert!(carried.is_empty(), "{carried:?}");
 }
+
+/// `koto session anchor close` stops a holder too: an anchor `grand`
+/// dispatched, holding the copies of a worker it dispatched, carries them
+/// up to `grand` when it is closed, and its mark counts them.
+#[test]
+fn closing_an_anchor_carries_its_copies_up() {
+    const HARNESS: &str = "3f1e2a9c-0b7d-4e55-a1b2-c3d4e5f60711";
+    let env = Env::new();
+    env.init("grand", None);
+    let opened = env.ok(&[
+        "session",
+        "anchor",
+        "open",
+        "--harness-session",
+        HARNESS,
+        "--source",
+        "startup",
+        "--dispatched-by=grand",
+    ]);
+    let anchor = opened
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("anchor="))
+        .unwrap_or_else(|| panic!("no anchor: {}", opened.stdout))
+        .to_string();
+    env.init("worker", Some(&anchor));
+    let id = env.raise("worker", "q1", &anchor);
+    env.moot("worker", &id);
+    let wsid = env.session_id("worker");
+    assert!(!env.area(&anchor).is_empty(), "the anchor holds no copies");
+    assert!(env.carried("grand").is_empty());
+
+    let anchor_arg = format!("--anchor={anchor}");
+    let harness = format!("--harness-session={HARNESS}");
+    env.ok(&["session", "anchor", "observe", &anchor_arg, "--key=k1"]);
+    env.ok(&["session", "anchor", "close", "--key=k1", &harness]);
+
+    let carried = env.carried("grand");
+    let question = format!("/carried/{wsid}/{id}");
+    assert!(
+        carried
+            .iter()
+            .any(|p| p.starts_with(&format!("{anchor}/")) && p.ends_with(&question)),
+        "{carried:?}"
+    );
+    let mark = env.mark(&anchor).expect("the anchor's carry mark");
+    assert_eq!(mark["target"], "grand");
+    assert_eq!(mark["count"], carried.len());
+}
