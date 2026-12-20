@@ -806,7 +806,12 @@ pub enum SessionCommand {
     /// current addressee rests on) is refused with exit 2, code
     /// `holds_question`, and nothing removed, unless `--force` is passed.
     /// So is one holding a person's answer that reads `verified` on this
-    /// host, whatever became of its question (held `person_answer`).
+    /// host, whatever became of its question (held `person_answer`). So is
+    /// a superseded run that a later session of its run holds the answer in
+    /// effect for a question through, or a pass-up or carry an open
+    /// question's addressee rests on, counting only because that session
+    /// continues it (held `continued_answer` or `continued_pass_up`, with
+    /// `by` naming that session).
     /// So is one holding the only copy of a removed child's undecided
     /// question or need, listed in `orphaned_copies`: take each over with
     /// `koto decisions inherit` or close it with `koto decisions dismiss`.
