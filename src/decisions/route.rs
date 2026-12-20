@@ -692,6 +692,9 @@ impl<'a> StoreReads<'a> {
             seen.handed_to = marker::read(&local.ctx_path(&place.name))
                 .map_err(|e| format!("'{}' can't be read: {e}", place.name))?
                 .map(|m| m.successor);
+            if seen.handed_to.is_none() {
+                seen.handed_to = self.bucket_marker(place, &events)?;
+            }
         }
         let peers = links::read_links(local, &place.name)
             .map_err(|e| format!("reading the links of '{}' failed: {e:#}", place.name))?;
@@ -714,6 +717,35 @@ impl<'a> StoreReads<'a> {
 
     fn bucket(&self) -> Option<&crate::session::cloud::CloudBackend> {
         self.backend.as_cloud()
+    }
+
+    /// The successor a locally held workflow's supersede marker names, read
+    /// from the bucket. Under the cloud backend a session's context lives
+    /// in the bucket, so this host's copy of a fenced session usually holds
+    /// no marker. Only a session whose log here holds the supersede fence is
+    /// asked about: `init --supersede` appends the fence before it writes
+    /// the marker, so every other workflow read costs no request. The marker
+    /// is listed before it is read ([`get_if_listed`]). A read that fails, or
+    /// a marker that doesn't check out, makes the session unreadable.
+    fn bucket_marker(&self, place: &Place, events: &[Event]) -> Result<Option<Successor>, String> {
+        let Some(cloud) = self.bucket() else {
+            return Ok(None);
+        };
+        if crate::engine::persistence::superseded_by(events).is_none() {
+            return Ok(None);
+        }
+        let prefix = if fleet::is_workspace_prefix(&place.prefix) {
+            place.prefix.clone()
+        } else {
+            cloud.home(&place.name)
+        };
+        let key = format!("{prefix}/{}/ctx/{}", place.name, marker::SUPERSEDED_BY_KEY);
+        match get_if_listed(cloud, &key, MAX_MARKER_BYTES)? {
+            None => Ok(None),
+            Some(bytes) => SupersedeMarker::parse(&bytes)
+                .map(|m| Some(m.successor))
+                .map_err(|e| format!("the supersede marker of {} {e}", place.name)),
+        }
     }
 
     fn read_remote(&self, place: &Place) -> Result<Option<Seen>, String> {

@@ -184,6 +184,49 @@ impl Host {
         body["id"].as_str().unwrap().to_string()
     }
 
+    /// Raise a question in `raiser` naming no recipient, so routing picks
+    /// the live owner; the recipient stored on it.
+    fn raise_to_owner(&self, raiser: &str, question: &str) -> String {
+        let q = format!("question={question}");
+        let t = format!("text=what about {question}?");
+        let out = self.ok(&[
+            "decisions",
+            "record",
+            raiser,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &t,
+            "--by",
+            "session",
+        ]);
+        let body: Value = serde_json::from_str(out.stdout.trim())
+            .unwrap_or_else(|e| panic!("not JSON: {e}\n{}", out.stdout));
+        let id = body["id"].as_str().unwrap().to_string();
+        let show = self.ok(&["decisions", "show", raiser, &id]);
+        let show: Value = serde_json::from_str(show.stdout.trim())
+            .unwrap_or_else(|e| panic!("not JSON: {e}\n{}", show.stdout));
+        show["decision"]["subject"]["recipient"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no recipient: {show}"))
+            .to_string()
+    }
+
+    /// The requests about `session`'s supersede marker: a GET of it or a
+    /// listing of its exact key.
+    fn asked_about_marker(&self, session: &str) -> Vec<fake_s3::Request> {
+        let marker = self.ctx(session, "koto/superseded-by");
+        self.s3
+            .requests()
+            .into_iter()
+            .filter(|r| r.key == marker || r.list_prefix.as_deref() == Some(marker.as_str()))
+            .collect()
+    }
+
     fn moot(&self, raiser: &str, id: &str) {
         self.ok(&[
             "decisions",
@@ -297,6 +340,45 @@ fn put_copy_without_a_marker_costs_one_get() {
         .map(|r| r.key)
         .collect();
     assert!(elsewhere.is_empty(), "{elsewhere:#?}");
+}
+
+/// A question with no recipient, raised under a dispatcher this host holds
+/// that was superseded, goes to the successor. Under the cloud backend the
+/// dispatcher's supersede marker lives only in the bucket, so routing reads
+/// it there once the dispatcher's log here shows the fence.
+#[test]
+fn live_owner_passes_a_fenced_local_dispatcher_under_cloud() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    h.supersede("coord-s2", "coord");
+    assert!(
+        h.s3.object(&h.ctx("coord", "koto/superseded-by")).is_some(),
+        "the marker isn't in the bucket"
+    );
+
+    h.s3.clear_requests();
+    assert_eq!(h.raise_to_owner("worker", "q1"), "session:coord-s2");
+    let asked = h.asked_about_marker("coord");
+    assert!(!asked.is_empty(), "the marker wasn't read from the bucket");
+}
+
+/// Routing past a local workflow whose log holds no supersede fence asks
+/// the bucket nothing about its marker: the raiser's marker isn't asked
+/// about at all, and the dispatcher's only once, by the copy put's own
+/// re-check (see `put_copy_without_a_marker_costs_one_get`).
+#[test]
+fn live_owner_reads_of_an_unfenced_local_workflow_ask_the_bucket_nothing() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+
+    h.s3.clear_requests();
+    assert_eq!(h.raise_to_owner("worker", "q1"), "session:coord");
+    let worker = h.asked_about_marker("worker");
+    assert!(worker.is_empty(), "{worker:#?}");
+    let coord = h.asked_about_marker("coord");
+    assert_eq!(coord.len(), 1, "{coord:#?}");
 }
 
 /// With this host's copy of the completion marker gone, only the bucket
