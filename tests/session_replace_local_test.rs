@@ -1195,8 +1195,9 @@ fn a_same_name_replace_never_takes_a_retaken_name_for_its_successor() {
     let env = Env::new();
     source_with_keys(&env);
     killed_after_the_seal(&env, &["n"]);
-    // The sealed source is removed, and another session takes its name.
-    env.ok(&["session", "cleanup", "n"]);
+    // The sealed source is removed (cleanup refuses it without --force), and
+    // another session takes its name.
+    env.ok(&["session", "cleanup", "n", "--force"]);
     let theirs = stranger(&env, "n");
     let out = env.replace(&["n"]);
     assert_taken_after_the_seal(&env, &out, "n", &theirs);
@@ -1216,11 +1217,44 @@ fn a_rerun_finishes_when_the_sealed_source_is_gone() {
         let env = Env::new();
         source_with_keys(&env);
         killed_after_the_seal(&env, args);
-        env.ok(&["session", "cleanup", "n"]);
+        env.ok(&["session", "cleanup", "n", "--force"]);
         let v = env.replaced(args);
         assert_eq!(v["resumed"], true, "{target}: {v:#}");
         assert_eq!(env.get(target, "notes/a"), "alpha");
         assert_eq!(env.get(target, "notes/b"), "beta");
         assert!(staged(&env, "n").is_empty(), "{target}: staging left");
+    }
+}
+
+/// Killed while the sealed source is being moved aside, with the successor
+/// removed since: staging holds the only copy of the sealed source, under
+/// whichever name its log had reached, and a re-run moves it out.
+#[test]
+fn a_sealed_source_still_in_staging_is_never_swept() {
+    for renamed in [false, true] {
+        let env = Env::new();
+        source_with_keys(&env);
+        let id = env.id("n");
+        let out = env
+            .cmd()
+            .args(["session", "replace", "n"])
+            .env("KOTO_TEST_REPLACE_FAULT", "after-exchange")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+        let kept = staged(&env, "n").remove(0).join("n");
+        if renamed {
+            std::fs::rename(
+                kept.join("koto-n.state.jsonl"),
+                kept.join("koto-n_r1.state.jsonl"),
+            )
+            .unwrap();
+        }
+        std::fs::remove_dir_all(env.dir("n")).unwrap();
+
+        let out = env.replace(&["n"]);
+        assert_ne!(out.status.code(), Some(0), "{renamed}: {}", text(&out));
+        assert_eq!(env.id("n_r1"), id, "{renamed}: {}", text(&out));
+        assert!(env.dir("n_r1").join("ctx/notes/a").is_file(), "{renamed}");
     }
 }
