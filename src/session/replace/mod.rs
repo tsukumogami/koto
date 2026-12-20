@@ -34,8 +34,10 @@ pub const FAULT_ENV: &str = "KOTO_TEST_REPLACE_FAULT";
 /// are `cut` (the source read, no lock taken on the local backend; under
 /// the cloud backend, the source's log and listing read), `locked` (local:
 /// the source's locks held, nothing sealed), `sealed` (local: the source
-/// sealed and marked, the successor not yet at its name) and `seal` (cloud:
-/// the floor read, the seal's PUT not yet made).
+/// sealed and marked, the successor not yet at its name), `placing` (cloud:
+/// the attempt recorded, the successor's log not yet placed), `seal` (cloud:
+/// the floor read, the seal's PUT not yet made) and `mirror` (cloud: the
+/// successor released, not yet at its name on this host).
 pub const PAUSE_ENV: &str = "KOTO_TEST_REPLACE_PAUSE";
 
 /// Stop dead at `point` when [`FAULT_ENV`] names it (debug builds only).

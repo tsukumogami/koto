@@ -339,8 +339,9 @@ prefix still holds the tombstone, and `audit --prune` keeps it (read:
 **The order.**
 
 1. Read the package at the source log's ETag E and copy it whole, with
-   Decision 2's checks. The successor's log goes last, create-only, with
-   `schema_version = u32::MAX` as the pending marker.
+   Decision 2's checks. The successor's log goes first, create-only, with
+   `schema_version = u32::MAX` as the pending marker. It takes the place, so
+   no part is written over a session that got to `(P, NEW)` before it.
 2. The seal.
 3. A create-only `<source>/ctx/koto/packs/replaced`.
 4. Re-list the source's decision areas and carry any late record verbatim.
@@ -659,15 +660,34 @@ It's never deleted on a changed ETag or on age.
 
 For `--as NEW`, the run first writes a create-only claim
 `<P>/NEW/replace-target.json`. A claim held by another `sid` refuses
-`replace_name_taken`.
+`replace_name_taken`. Only replace reads the claim, so it keeps two replaces
+apart and not a session started at NEW. These rules cover those:
+
+- The run refuses `replace_name_taken` when `<P>/NEW/` holds anything but a
+  claim.
+- The pending log is create-only and goes before any part. Files that turn
+  up beside a log just created belong to a session whose own log hasn't
+  landed, so the run deletes its log, and only that, and refuses.
+- A session can also exist on this host alone, its upload still owed. The
+  run reads the id of whatever this host holds at the successor's name
+  before the record, again just before the seal, and as its mirror is
+  swapped in. The swap may drop only the source, a session the source
+  absorbed, or this attempt's own successor. Any other session there refuses
+  `replace_name_taken` and is left as it is. After the seal the refusal says
+  `sealed: true` and the record stays, so the same command finishes once the
+  name is free on this host. A kept name gets the same check.
+- `koto session cleanup` is how a person frees that name, so it deletes the
+  bucket's copy only when that is the session this host held as the command
+  started. It also leaves a pending successor, and a source sealed for one,
+  in the bucket: the re-run finishes from them.
 
 **Crash points (cloud).**
 
 | Killed after | What's left | A re-run | Cleanup and prune |
 |---|---|---|---|
 | Attempt record | the record; source untouched | resumes if machine, cut and options match | delete it once the source moves past its cut |
-| Some parts at P' | the record and part of P' | PUTs only missing or wrong parts | as above, P' objects first, then the record |
-| Pending log | a whole pending successor nothing names | runs the checks and seals | as above |
+| Pending log | the record and a pending log nothing names | keeps the log, or replaces it when the package differs | as above, P' objects first, then the record |
+| Some or all parts at P' | the same, with part of P' | PUTs only missing or wrong parts, then runs the checks and seals | as above |
 | Seal sent, response lost | source sealed, successor pending | its own retry gets a 412; the fence carries its attempt id, so it continues | keep the source's bulk while the successor is pending |
 | Seal, before release | sealed source, steps 3-6 partly done | any host finishes from the fence's `place` | same |
 | Release, records left | finished | sees its own seal: exit 0, `resumed: true`; deletes the records | deletes the records |
@@ -1029,9 +1049,9 @@ required: replace never copies from a mirror.
 1. Check that N stands alone, then take a per-name host lock.
 2. Write an attempt record beside N, then cut a package from N at the
    version E it just read.
-3. Place the package at a new place, P' or `(P, NEW)`, check it against the
-   package index, and write the successor's log last, create-only and
-   pending.
+3. Check the package against its index, then place it at a new place, P' or
+   `(P, NEW)`: the successor's log first, create-only and pending, then the
+   parts.
 4. Seal N: one If-Match PUT on N's log at E, adding a `replaced` fence.
 5. Write the packs marker, carry late decision records, and write the root
    forward when this isn't the name's first replace.
@@ -1181,7 +1201,7 @@ The objects:
 |---|---|---|---|
 | Attempt record `replace/<sid>.json` | `<P>/N/` (local: the staging directory's name) | create-only, the run's first write | until the deletion rule or the run's release |
 | Target claim `replace-target.json` | `<P>/NEW/`, `--as` only | create-only | until release |
-| Successor log, pending | `<P'>/N/` or `<P>/NEW/` | create-only, last part | released by an If-Match header-only PUT |
+| Successor log, pending | `<P'>/N/` or `<P>/NEW/` | create-only, before any part | released by an If-Match header-only PUT |
 | Seal (`session_superseded`, `replaced: true`) | the source log | If-Match E | for good, as the tombstone |
 | `ctx/koto/packs/replaced` | the source | create-only | for good, as the tombstone |
 | `name_forwarded` line | the root log | If-Match on the root's ETag | for good |
@@ -1203,11 +1223,11 @@ attempt record (create-only) ─── the only pointer to P' until the log land
   │
 cut at E: package index from N's log, ctx, decision areas, aimed index, template
   │
-place parts at P' (hash before PUT; Content-MD5) ── resume skips good parts
-  │
 verify checks 1-6 against the receiving store
   │
 successor log, create-only, schema_version = MAX (pending)
+  │
+place parts at P' (hash before PUT; Content-MD5) ── resume skips good parts
   │
 LIST migrated.json ── SEAL: If-Match E on N's log ── 412: re-read, own fence? continue : refuse
   │
