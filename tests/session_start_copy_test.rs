@@ -651,6 +651,52 @@ fn init_supersede_refuses_a_start_copy_it_cant_record_and_a_rerun_finishes_it() 
     assert_eq!(env.area("coord-s2").len(), 2);
 }
 
+/// When the owed signal is written but the owed mark isn't, and the copy
+/// fails with it, the copy is owed in `coord-s2` but queued nowhere: the
+/// tick and `koto session ensure` act on the mark alone, so nothing would
+/// finish it. init refuses `start_copy_unrecorded`, exit 1, rather than
+/// exit 0 with the copy owed; the same command run again finishes it. The
+/// test seam makes every write of the mark fail.
+#[test]
+fn init_supersede_refuses_a_start_copy_it_cant_queue_and_a_rerun_finishes_it() {
+    let env = Env::new();
+    a_coordinator(&env, 2);
+    let csid = env.session_id("coord");
+    let out = env.supersede_env(
+        "coord-s2",
+        "coord",
+        &[("KOTO_TEST_DECISIONS_FAULT", "start_copy_mark_unwritable")],
+    );
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    let body = out.json();
+    assert_eq!(body["code"], "start_copy_unrecorded", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    let message = body["error"].as_str().unwrap();
+    assert!(message.contains("queued for retry"), "{body}");
+    assert!(message.contains("Run the same command again"), "{body}");
+    assert!(
+        out.stderr.contains("owed start-copy mark"),
+        "{}",
+        out.stderr
+    );
+    let signal = env
+        .sessions()
+        .join("coord-s2/ctx/koto/children-start-owed")
+        .join(&csid);
+    assert!(signal.is_file(), "the signal went in");
+    assert!(!env.owed_mark("coord-s2").exists());
+    assert!(!env.marker("coord-s2", &csid).exists());
+    assert!(env.area("coord-s2").is_empty());
+
+    let out = env.supersede("coord-s2", "coord");
+    assert_eq!(out["outcome"], "unchanged", "{out}");
+    assert_eq!(out["start_copy"]["entries"], 2, "{out}");
+    assert_eq!(out["start_copy"]["written"], 2, "{out}");
+    assert!(env.marker("coord-s2", &csid).is_file());
+    assert!(!env.owed_mark("coord-s2").exists());
+    assert_eq!(env.area("coord-s2").len(), 2);
+}
+
 /// `coord-s2` superseding `coord`, with four entries, left as a crash
 /// after two puts leaves it: half the entries, no completion marker, the
 /// owed mark. Returns `coord`'s session id.

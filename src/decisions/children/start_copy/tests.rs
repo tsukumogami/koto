@@ -277,9 +277,9 @@ fn with_signal_unwritable<R>(t: &Tree, succ: &str, f: impl FnOnce() -> R) -> R {
     got
 }
 
-/// With the owed signal unwritable and no mark here, nothing records the
-/// copy as owed: `owe` says so, the start-copy fails as `Unrecorded`
-/// before it lists anything, and no mark is left behind.
+/// With the owed signal unwritable and no mark here, the copy isn't
+/// queued: `owe` fails, the start-copy fails as `Unrecorded` before it
+/// lists anything, and no mark is left behind.
 #[test]
 fn an_unwritable_signal_with_no_mark_leaves_the_copy_unrecorded() {
     if is_root() {
@@ -288,7 +288,7 @@ fn an_unwritable_signal_with_no_mark_leaves_the_copy_unrecorded() {
     let t = Tree::new();
     let (line, _, _) = a_parent(&t, 1);
     let owed = with_signal_unwritable(&t, "succ", || owe(&t.backend, &line));
-    assert!(matches!(&owed, Err(f) if !f.recorded), "{owed:?}");
+    assert!(owed.is_err(), "{owed:?}");
     assert!(!has_mark(t.local(), "succ"), "no mark without the signal");
 
     let mut by = Counting::new(&t.backend);
@@ -303,13 +303,14 @@ fn an_unwritable_signal_with_no_mark_leaves_the_copy_unrecorded() {
     assert!(marker_path(&t, &line).is_file());
 }
 
-/// This line's mark already here records the copy as owed (the run that
-/// wrote it wrote the signal first), so `owe` asks nothing more and
-/// succeeds even while the signal can't be written. A mark naming another
-/// session is no record of this copy: the signal is still written, and the
-/// failure that follows says the copy is recorded.
+/// This line's mark already here queues the copy (the run that wrote it
+/// wrote the signal first), so `owe` asks nothing more and succeeds even
+/// while the signal can't be written. A mark naming another session
+/// doesn't queue this copy: the signal is still written, but `owe` fails
+/// and the start-copy reports `Unrecorded`, since nothing on this host
+/// would retry it.
 #[test]
-fn owe_counts_only_this_lines_mark_or_the_signal_as_a_record() {
+fn owe_counts_only_this_lines_mark_as_queued() {
     if is_root() {
         return;
     }
@@ -326,12 +327,11 @@ fn owe_counts_only_this_lines_mark_or_the_signal_as_a_record() {
         ..line.clone()
     };
     let got = owe(&t.backend, &other);
-    assert!(matches!(&got, Err(f) if f.recorded), "{got:?}");
+    assert!(got.is_err(), "{got:?}");
     assert!(signal.is_file(), "the signal records the other line's copy");
-    // The start-copy tells the same apart: recorded, so `Failed`, not
-    // `Unrecorded`, and the mark it couldn't replace is left as it is.
+    // The mark it couldn't replace is left as it is.
     let got = run(&t.backend, &other);
-    assert!(matches!(got, Err(StartCopyError::Failed(_))), "{got:?}");
+    assert!(matches!(got, Err(StartCopyError::Unrecorded(_))), "{got:?}");
     assert_eq!(
         read_mark(t.local(), "succ")
             .unwrap()
@@ -359,10 +359,11 @@ fn a_mark_naming_another_session_is_refused_and_stays() {
         finish_with(&t.backend, "succ", &mut Direct(&t.backend), &|| false),
         Err(StartCopyError::Failed(_))
     ));
-    // And a run for this session leaves the other's mark as it is.
+    // And a run for this session leaves the other's mark as it is; with no
+    // mark of its own here, its copy isn't queued.
     assert!(matches!(
         run(&t.backend, &line),
-        Err(StartCopyError::Failed(_))
+        Err(StartCopyError::Unrecorded(_))
     ));
     assert_eq!(std::fs::read(mark_path(t.local(), "succ")).unwrap(), held);
 }

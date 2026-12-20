@@ -520,9 +520,10 @@ Key assumptions:
 *Start-copy.* A new step in `init_supersede::run`, after the fence and the create, first records
 the copy as owed: it writes the owed signal `koto/children-start-owed/<P-session-id>` in the
 successor (write-once, never removed, superseded by the completion marker), then the owed mark
-`<koto root>/fleet/owed-start-copy/<S>` on this host. If the copy then doesn't finish and neither
-could be written, init refuses `start_copy_unrecorded` (exit 1) rather than report the copy owed
-with nothing to finish it; running the same command again records and finishes it.
+`<koto root>/fleet/owed-start-copy/<S>` on this host. The mark is what the successor's tick and
+`koto session ensure` act on, so if the copy then doesn't finish and the mark couldn't be written,
+whether or not the signal was, init refuses `start_copy_unrecorded` (exit 1) rather than report
+the copy owed with nothing to finish it; running the same command again finishes it.
 
 The successor then waits, owed, with nothing listed and no completion marker, while its
 predecessor P still owes its own start-copy: P holds an owed signal with no completion marker
@@ -535,7 +536,9 @@ P's segments, and only P's delivery link for that run vouches for it; P's own st
 that link, and S writes only in itself. A re-run puts only what's missing. An unfinished
 start-copy is retried on the successor's next tick, after `ensure_backref`, and by
 `koto session ensure`, which finishes a line oldest first, in rounds: a successor left waiting runs
-again once its predecessor's copy lands, up to `MAX_SUPERSEDE_HOPS` rounds.
+again once its predecessor's copy lands, up to `MAX_SUPERSEDE_HOPS` rounds. Ensure finishes only
+the sessions it is given, so a waiting successor whose predecessor isn't among them stays
+unfinished until the predecessor's own copy finishes on its host.
 
 A known gap follows from waiting only on a recorded owed copy. A run made by a koto that had no
 start-copy writes no owed signal, so when such a run sits in the middle of a line, its successor
@@ -887,8 +890,8 @@ session's aimed area and counts the item closed.
 **At a successor start.** `koto init <S> --continues <P> --supersede` fences P and writes its
 `superseded-by` marker, creates S, and then runs the start-copy. It writes the owed signal
 `koto/children-start-owed/<P-session-id>` in S, then the owed mark `fleet/owed-start-copy/<S>`; if
-neither can be written and the copy doesn't finish, it refuses `start_copy_unrecorded` so the same
-command is run again. S waits while P holds an owed signal with no completion marker or P's mark is
+the mark can't be written and the copy doesn't finish, it refuses `start_copy_unrecorded` so the
+same command is run again. S waits while P holds an owed signal with no completion marker or P's mark is
 on this host. Then it lists P's position area alone, which holds the whole line once P's own copy is
 done, writes each accepted entry create-only into S nested under P's name, writes
 `koto/children-start-complete/<P-session-id>`, and clears the mark. A copy a worker writes for P

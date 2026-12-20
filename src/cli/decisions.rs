@@ -1252,7 +1252,8 @@ pub struct ReverseArgs {
 /// `handoff_closed_unseen` hides another close from check 2, and
 /// `adopted_cap_small` lowers the frozen-history cap to 1024 bytes.
 /// `start_copy_cap_small` lowers a successor's start-copy cap to 2 entries,
-/// and `start_copy_owed_unwritable` makes its owed signal fail to write.
+/// `start_copy_owed_unwritable` makes its owed signal fail to write, and
+/// `start_copy_mark_unwritable` its owed mark.
 /// The seam itself lives in the decisions layer ([`crate::decisions::fault`]),
 /// which reads it without depending on the CLI.
 pub(crate) fn fault(point: &str) -> bool {

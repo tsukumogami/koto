@@ -25,8 +25,9 @@
 //!    leaves a mark the next tick of S or `koto session ensure` finishes
 //!    from. The mark is this host's; the signal is in S's own store, where a
 //!    later successor of S, and `koto session needed`, read it from any
-//!    host. When neither can be written nothing records the copy as owed
-//!    ([`StartCopyError::Unrecorded`]), and `koto init --supersede` refuses
+//!    host. When the mark isn't written (it, or the signal before it,
+//!    failed), nothing on this host would retry the copy
+//!    ([`StartCopyError::Unrecorded`]), so `koto init --supersede` refuses
 //!    rather than report the copy as owed.
 //! 2. P's area is listed once and S's once. A line whose entries would put
 //!    more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
@@ -124,8 +125,13 @@ const MAX_MARK_BYTES: usize = 4096;
 const CAP_FAULT: &str = "start_copy_cap_small";
 
 /// The test seam that makes every write of the owed signal fail, so a test
-/// can reach a start-copy that couldn't be recorded as owed.
+/// can reach a start-copy that couldn't be queued.
 const OWED_FAULT: &str = "start_copy_owed_unwritable";
+
+/// The test seam that makes every write of the owed mark fail while the
+/// signal still goes in, so a test can reach a start-copy recorded as owed
+/// in S but not queued for retry on this host.
+const MARK_FAULT: &str = "start_copy_mark_unwritable";
 
 /// The cap [`CAP_FAULT`] sets.
 const SMALL_CAP: usize = 2;
@@ -185,23 +191,6 @@ pub(crate) struct Done {
     pub already_complete: bool,
 }
 
-/// Why [`owe`] failed, and whether the copy is recorded as owed anyway.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OweFailed {
-    /// The owed signal is in S (this run wrote it, or found it there), or
-    /// this host already held this line's mark: something a later tick,
-    /// `koto session ensure` or `koto session needed` reads still says the
-    /// copy is owed. False when nothing was recorded at all.
-    pub recorded: bool,
-    pub why: String,
-}
-
-impl std::fmt::Display for OweFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.why)
-    }
-}
-
 /// Why a start-copy didn't finish. The owed mark stays in every case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StartCopyError {
@@ -215,9 +204,11 @@ pub(crate) enum StartCopyError {
     /// may still lack entries of the line: nothing was listed or put, and
     /// no completion marker was written. Why, naming the session.
     Waiting(String),
-    /// Neither the owed signal nor the mark could be written, so nothing
-    /// records that the copy is owed: no tick, `ensure` or `needed` would
-    /// know to finish it or to keep P. Nothing was listed or put.
+    /// This line's owed mark isn't on this host: it, or the owed signal
+    /// that comes first, couldn't be written. The mark is what S's tick and
+    /// `koto session ensure` act on, so nothing would retry the copy (and
+    /// with no signal either, `needed` wouldn't keep P). Nothing was listed
+    /// or put.
     Unrecorded(String),
     /// A read or a write the copy needs failed before any entry was judged.
     Failed(String),
@@ -308,6 +299,9 @@ fn sync_mark_dir(local: &LocalBackend) {
 fn write_mark(local: &LocalBackend, succ: &str, mark: &OwedMark) -> Result<(), String> {
     mark.check()
         .map_err(|e| format!("the owed start-copy mark can't be written: {e}"))?;
+    if crate::decisions::fault(MARK_FAULT) {
+        return Err("the owed start-copy mark can't be written: refused by the test seam".into());
+    }
     let mut parent = spool::koto_root(local);
     spool::private_dir(&parent).map_err(|e| e.to_string())?;
     for part in MARK_ROOT {
@@ -597,13 +591,11 @@ fn mark_of(line: &Line, holder: &Holder) -> OwedMark {
 /// Write `line`'s owed signal in S and its owed mark, and nothing else:
 /// `koto init --supersede` writes them right after the create, so a carry
 /// or a crash between there and the start-copy still leaves the copy owed
-/// and visible. On failure, [`OweFailed::recorded`] says whether the copy is
-/// recorded as owed all the same.
-pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), OweFailed> {
-    let holder = pred_holder(backend, line).map_err(|why| OweFailed {
-        recorded: false,
-        why,
-    })?;
+/// and visible. `Ok` means this line's mark is on this host, so the copy is
+/// queued: S's tick and `koto session ensure` act on the mark alone. `Err`
+/// means it isn't, even when the signal went in.
+pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), String> {
+    let holder = pred_holder(backend, line)?;
     owe_as(backend, line, &holder)
 }
 
@@ -612,22 +604,16 @@ pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), OweFailed> {
 /// host go on without waiting. When this line's mark is already here, the
 /// run that wrote it wrote the signal first, so nothing more is asked of
 /// the bucket. A mark naming another line (or one that can't be read) is
-/// no record of this copy, so the signal is still written; the mark's own
-/// write then refuses, and the signal alone records the copy as owed.
-fn owe_as(backend: &Backend, line: &Line, holder: &Holder) -> Result<(), OweFailed> {
+/// no mark of this copy, so the signal is still written and the mark's own
+/// write then refuses: the copy is owed in S but not queued here.
+fn owe_as(backend: &Backend, line: &Line, holder: &Holder) -> Result<(), String> {
     let local = local_of(backend);
     let mark = mark_of(line, holder);
     if read_mark(local, &line.succ.name).ok().flatten().as_ref() == Some(&mark) {
         return Ok(());
     }
-    write_owed(backend, line).map_err(|why| OweFailed {
-        recorded: false,
-        why,
-    })?;
-    write_mark(local, &line.succ.name, &mark).map_err(|why| OweFailed {
-        recorded: true,
-        why,
-    })
+    write_owed(backend, line)?;
+    write_mark(local, &line.succ.name, &mark)
 }
 
 // ===== Late copies =====
@@ -848,18 +834,12 @@ pub(crate) fn run_with(
     let failed = StartCopyError::Failed;
     let local = local_of(backend);
     // Nothing is written before the holder is built, so its failure leaves
-    // the copy unrecorded, as a failed signal write does.
+    // the copy unqueued, as a failed signal or mark write does.
     let holder = pred_holder(backend, line).map_err(StartCopyError::Unrecorded)?;
-    // 1. The signal and the mark, before anything is listed or put. The
-    // caller is told apart whether anything recorded the copy as owed:
-    // `koto init --supersede` refuses when nothing did.
-    owe_as(backend, line, &holder).map_err(|f| {
-        if f.recorded {
-            StartCopyError::Failed(f.why)
-        } else {
-            StartCopyError::Unrecorded(f.why)
-        }
-    })?;
+    // 1. The signal and the mark, before anything is listed or put. Any
+    // failure here leaves no mark of this line on this host, so nothing
+    // would retry the copy: `koto init --supersede` refuses on it.
+    owe_as(backend, line, &holder).map_err(StartCopyError::Unrecorded)?;
 
     // 2. Already finished: a crash came between the marker and the mark's
     // removal.
