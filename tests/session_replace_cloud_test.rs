@@ -2134,3 +2134,364 @@ fn the_printed_next_command_keeps_every_option() {
         assert_eq!(header["execution_dir"], dir.to_str().unwrap(), "{failing}");
     }
 }
+
+// ---- a successor's name held by another session ----
+
+/// Every file under `dir` but koto's lock files, as (relative path, bytes),
+/// sorted.
+fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, at: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(at).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else if path.extension().is_none_or(|e| e != "lock") {
+                let rel = path.strip_prefix(root).unwrap().display().to_string();
+                out.push((rel, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Start a session `name` this host holds and the bucket doesn't: its
+/// upload is refused, so it's still owed. Returns its files.
+fn local_only(h: &Hosts, name: &str) -> Vec<(String, Vec<u8>)> {
+    let key = Hosts::log_key(&h.p(), name);
+    h.s3.fail("PUT", &key, 403);
+    let out = h.run(
+        1,
+        &h.w1,
+        &["init", name, "--template", h.template.to_str().unwrap()],
+    );
+    h.s3.clear_faults();
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert!(h.s3.object(&key).is_none());
+    files_under(&h.sessions(1).join(name))
+}
+
+/// Make this host's `name` another session's: one started here under the
+/// local backend, which the bucket never sees. Whatever held the name here is
+/// dropped. Returns the stranger's files.
+fn take_here(h: &Hosts, name: &str) -> Vec<(String, Vec<u8>)> {
+    let dir = h.sessions(1).join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let theirs = h.root.join("theirs.txt");
+    std::fs::write(&theirs, "theirs").unwrap();
+    for args in [
+        &["init", name, "--template", h.template.to_str().unwrap()][..],
+        &[
+            "context",
+            "add",
+            name,
+            "notes/a",
+            "--from-file",
+            theirs.to_str().unwrap(),
+        ][..],
+    ] {
+        let out = h
+            .cmd(1, &h.w1)
+            .args(args)
+            .env("KOTO_SESSION_BACKEND", "local")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    }
+    files_under(&dir)
+}
+
+/// The log of a session `name` that is neither the source nor a successor.
+fn stranger_log(h: &Hosts, name: &str) -> Vec<u8> {
+    let mut lines = h.lines(&Hosts::log_key(&h.p(), "n"));
+    lines.truncate(2);
+    lines[0]["workflow"] = json!(name);
+    lines[0]["session_id"] = json!("5c0a7f5e-0000-4000-8000-00000000beef");
+    lines
+        .iter()
+        .map(|l| format!("{l}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+/// Run a replace on host 1 that stops at `point`, do `then`, let it go on.
+fn while_paused(
+    h: &Hosts,
+    point: &str,
+    args: &[&str],
+    then: impl FnOnce(),
+) -> std::process::Output {
+    let pause = h.root.join(format!("{point}.pause"));
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace"])
+        .args(args)
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("{point}:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    then();
+    std::fs::remove_file(&pause).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// `replace_name_taken` with nothing sealed and nothing of the attempt left.
+fn assert_taken_before_the_seal(h: &Hosts, out: &std::process::Output) {
+    let v = refusal(out, "replace_name_taken", 2);
+    assert_ne!(v["error"]["sealed"], true, "{v:#}");
+    assert!(h.fences("n").is_empty(), "{:#?}", h.fences("n"));
+    assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+    assert!(h
+        .s3
+        .object(&format!("{}/new/replace-target.json", h.p()))
+        .is_none());
+}
+
+#[test]
+fn an_as_name_only_this_host_holds_refuses_and_is_left_as_it_is() {
+    let h = Hosts::new();
+    h.source();
+    let theirs = local_only(&h, "new");
+    let before = h.bucket();
+    let out = h.replace(&["n", "--as", "new"]);
+    assert_taken_before_the_seal(&h, &out);
+    assert_eq!(files_under(&h.sessions(1).join("new")), theirs);
+    assert_eq!(h.bucket(), before, "something was written");
+
+    // The source is as it was, and is replaced under a free name.
+    let v = h.replaced(&["n", "--as", "other"]);
+    assert_eq!(v["replaced"], true, "{v:#}");
+    assert_eq!(h.get(1, "other", "notes/a"), "alpha");
+}
+
+#[test]
+fn a_name_taken_here_before_the_seal_refuses_and_the_attempt_is_removed() {
+    for (args, target) in [(&["n", "--as", "new"][..], "new"), (&["n"][..], "n")] {
+        let h = Hosts::new();
+        h.source();
+        let before = h.bucket();
+        let mut theirs = Vec::new();
+        let out = while_paused(&h, "seal", args, || theirs = take_here(&h, target));
+        assert_taken_before_the_seal(&h, &out);
+        assert_eq!(files_under(&h.sessions(1).join(target)), theirs, "{target}");
+        let mut after = h.bucket();
+        // The name index keeps `new`'s entry for this workspace: it may be
+        // the other session's by now.
+        after.retain(|(k, _)| !(k.starts_with("koto-names/") && k.contains("/new/")));
+        assert_eq!(after, before, "{target}");
+    }
+}
+
+/// The refusal once the source is sealed: the session holding the name here
+/// is untouched, and the attempt is still there to finish.
+fn assert_taken_after_the_seal(
+    h: &Hosts,
+    out: &std::process::Output,
+    target: &str,
+    theirs: &[(String, Vec<u8>)],
+) {
+    let v = refusal(out, "replace_name_taken", 2);
+    assert_eq!(v["error"]["sealed"], true, "{v:#}");
+    let said = text(out);
+    assert!(
+        said.contains(&format!("koto session cleanup {target}")),
+        "{said}"
+    );
+    assert_eq!(files_under(&h.sessions(1).join(target)), theirs);
+    assert_eq!(h.fences("n").len(), 1);
+    assert_eq!(h.records("n").len(), 1, "{:?}", h.records("n"));
+}
+
+#[test]
+fn a_name_taken_here_after_the_seal_keeps_both_sessions_and_a_rerun_finishes() {
+    // Taken between a kill and the re-run, and taken while the first run is
+    // about to put the successor in place on this host.
+    for killed in [true, false] {
+        for (args, target) in [(&["n", "--as", "new"][..], "new"), (&["n"][..], "n")] {
+            let h = Hosts::new();
+            h.source();
+            let mut theirs = Vec::new();
+            let out = if killed {
+                let out = h
+                    .cmd(1, &h.w1)
+                    .args(["session", "replace"])
+                    .args(args)
+                    .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+                theirs = take_here(&h, target);
+                h.replace(args)
+            } else {
+                while_paused(&h, "mirror", args, || theirs = take_here(&h, target))
+            };
+            assert_taken_after_the_seal(&h, &out, target, &theirs);
+
+            // Again, with the name still taken: the same refusal.
+            let out = h.replace(args);
+            assert_taken_after_the_seal(&h, &out, target, &theirs);
+
+            // The advice frees the name on this machine and leaves the
+            // successor in the bucket, and the re-run finishes.
+            let sid = h.fences("n")[0]["payload"]["by_session_id"].clone();
+            let before = h.bucket();
+            h.ok(1, &h.w1, &["session", "cleanup", target]);
+            assert_eq!(h.bucket(), before, "{target}");
+            let v = h.replaced(args);
+            assert_eq!(v["resumed"], true, "{target}: {v:#}");
+            assert_eq!(v["successor"]["id"], sid, "{target}: {v:#}");
+            assert_eq!(h.get(1, target, "notes/a"), "alpha", "{target}");
+            assert_eq!(h.state(1, target), "middle", "{target}");
+            assert!(h.records("n").is_empty(), "{:?}", h.records("n"));
+            h.advance(1, target);
+        }
+    }
+}
+
+#[test]
+fn a_session_taking_the_as_name_in_the_bucket_keeps_every_object_it_has() {
+    // Its log and a key are there before the successor's log; then only the
+    // key, its log still to come. The key is the size of the successor's own.
+    for with_log in [true, false] {
+        let h = Hosts::new();
+        h.source();
+        let p = h.p();
+        let log = Hosts::log_key(&p, "new");
+        let key = format!("{p}/new/ctx/notes/a");
+        let theirs = stranger_log(&h, "new");
+        let out = while_paused(&h, "placing", &["n", "--as", "new"], || {
+            h.s3.put(&key, b"omega");
+            if with_log {
+                h.s3.put(&log, &theirs);
+            }
+        });
+        assert_taken_before_the_seal(&h, &out);
+        let mut held = h.s3.keys_under(&format!("{p}/new/"));
+        held.sort();
+        let expected = if with_log {
+            vec![key.clone(), log.clone()]
+        } else {
+            vec![key.clone()]
+        };
+        assert_eq!(held, expected, "with_log {with_log}");
+        assert_eq!(h.s3.object(&key).unwrap(), b"omega");
+        if with_log {
+            assert_eq!(h.s3.object(&log).unwrap(), theirs);
+        }
+        // The same from the start, with the name already held.
+        let before = h.bucket();
+        let out = h.replace(&["n", "--as", "new"]);
+        assert_taken_before_the_seal(&h, &out);
+        assert_eq!(h.bucket(), before, "with_log {with_log}");
+    }
+}
+
+#[test]
+fn an_as_name_is_free_again_once_its_session_is_cleaned_up() {
+    let h = Hosts::new();
+    h.source();
+    h.init("new");
+    h.add("new", "notes/a", "theirs");
+    let out = h.replace(&["n", "--as", "new"]);
+    assert_taken_before_the_seal(&h, &out);
+    h.ok(1, &h.w1, &["session", "cleanup", "new"]);
+    let v = h.replaced(&["n", "--as", "new"]);
+    assert_eq!(v["replaced"], true, "{v:#}");
+    assert_eq!(h.get(1, "new", "notes/a"), "alpha");
+}
+
+#[test]
+fn the_successors_log_is_placed_before_any_of_its_parts() {
+    for args in [&["n"][..], &["n", "--as", "new"][..]] {
+        let h = Hosts::new();
+        h.source();
+        h.s3.clear_requests();
+        let v = h.replaced(args);
+        let place = format!(
+            "{}/{}/",
+            v["successor"]["place"]["prefix"].as_str().unwrap(),
+            v["successor"]["place"]["name"].as_str().unwrap()
+        );
+        let puts: Vec<_> =
+            h.s3.requests()
+                .into_iter()
+                .filter(|r| {
+                    r.method == "PUT"
+                        && r.key.starts_with(&place)
+                        && !r.key.ends_with("replace-target.json")
+                })
+                .collect();
+        assert!(puts[0].key.ends_with(".state.jsonl"), "{puts:#?}");
+        assert_eq!(puts[0].if_none_match.as_deref(), Some("*"), "{puts:#?}");
+        assert!(puts.len() > 1, "{puts:#?}");
+    }
+}
+
+#[test]
+fn a_replace_whose_source_still_owes_the_bucket_writes_keeps_them_here() {
+    let h = Hosts::new();
+    h.source();
+    let log = Hosts::log_key(&h.p(), "n");
+    h.s3.fail("PUT", &log, 403);
+    let go = r#"{"go":"yes"}"#;
+    let out = h.run(1, &h.w1, &["next", "n", "--no-cleanup", "--with-data", go]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let here = h.sessions(1).join("n/koto-n.state.jsonl");
+    let kept = std::fs::read(&here).unwrap();
+    let out = h.replace(&["n"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(std::fs::read(&here).unwrap(), kept);
+    assert!(h.fences("n").is_empty());
+
+    // Once the bucket takes them, the successor carries them.
+    h.s3.clear_faults();
+    h.replaced(&["n"]);
+    assert_eq!(h.state(1, "n"), "done");
+}
+
+/// The advice koto gives for a taken name is to clean it up. While a sealed
+/// attempt waits for its re-run, that must not delete what it finishes from.
+#[test]
+fn a_cleanup_leaves_an_unfinished_replace_in_the_bucket() {
+    for (args, target) in [(&["n", "--as", "new"][..], "new"), (&["n"][..], "n")] {
+        for cleaned in ["n", "new"] {
+            let h = Hosts::new();
+            h.source();
+            let out = h
+                .cmd(1, &h.w1)
+                .args(["session", "replace"])
+                .args(args)
+                .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+            let before = h.bucket();
+            let out = h.run(1, &h.w1, &["session", "cleanup", cleaned]);
+            let said = text(&out);
+            assert_eq!(h.bucket(), before, "cleanup {cleaned}: {said}");
+            if cleaned == "n" || target == "new" {
+                assert!(said.contains("hasn't finished"), "{cleaned}: {said}");
+            }
+            let v = h.replaced(args);
+            assert_eq!(v["resumed"], true, "{v:#}");
+            assert_eq!(h.state(1, target), "middle");
+
+            // Finished, the source and its successor can both be removed.
+            h.ok(1, &h.w1, &["session", "cleanup", target, "--force"]);
+            let place = format!(
+                "{}/{target}/",
+                v["successor"]["place"]["prefix"].as_str().unwrap()
+            );
+            assert_eq!(h.s3.keys_under(&place), Vec::<String>::new());
+        }
+    }
+}

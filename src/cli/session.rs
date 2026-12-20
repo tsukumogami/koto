@@ -2218,12 +2218,10 @@ pub(crate) fn holds_way_out(
     if !orphans.holds.is_empty() {
         first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
     }
-    if !orphans.copies.orphaned.is_empty() {
-        first.push(
-            "Take each removed child's item over with koto decisions inherit or close it with \
-             koto decisions dismiss first"
-                .to_string(),
-        );
+    if let Some((inherit, dismiss)) = orphans.copies.settle_commands(name) {
+        first.push(format!(
+            "Take each removed child's item over with {inherit} or close it with {dismiss} first"
+        ));
     }
     if let Some(command) = orphans.copies.owed.command() {
         first.push(format!("Deliver the copies it owes with {command} first"));
@@ -2736,6 +2734,16 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
     // and on a name koto already removed itself the record is the answer
     // `koto status` gives, so it must stay.
     let had_session = backend.session_dir(name).is_dir();
+    // The session to remove is the one here now. The reads below can pull the
+    // bucket's log over it, and that may be another session's: one a replace
+    // put under this name, say. Its copy in the bucket isn't this one's to
+    // delete.
+    let state_path = backend
+        .session_dir(name)
+        .join(crate::session::state_file_name(name));
+    if let Ok(header) = crate::engine::persistence::read_header(&state_path) {
+        crate::session::id_check::note_id(&state_path, &header.session_id);
+    }
     // A session about to be removed stops its live background runner and
     // leaves any pool queue first (PRD R23); with no log left afterwards,
     // the events that would record it are dropped. A pinned session is

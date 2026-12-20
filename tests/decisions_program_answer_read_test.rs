@@ -646,3 +646,47 @@ fn without_the_note_a_program_answer_counts_for_nothing() {
     );
     assert_eq!(need(&env.raised(RAISER), &other)["state"], "open");
 }
+
+/// A person's answer this host checked still counts once the session
+/// holding it is renamed along with its parent: koto's own rename carries
+/// the host's note.
+#[test]
+fn a_child_renamed_with_its_parent_keeps_its_verified_answer() {
+    const CHILD: &str = "cp.w";
+    let env = Env::new();
+    let template = env.root.join("work.md");
+    let init = |name: &str, extra: &[&str]| {
+        let mut args = vec!["init", name, "--template", template.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        env.ok(&args);
+    };
+    let go = env.root.join("go.json");
+    std::fs::write(&go, r#"{"go": "go"}"#).unwrap();
+    let go = format!("@{}", go.display());
+    init("cp", &[]);
+    init(CHILD, &["--parent", "cp", "--dispatched-by", "cp"]);
+    let attempt = env.attempt(CHILD);
+    let q = env.raise(CHILD, "Ship the default?", "ship", &attempt);
+    env.plant_program_answer(&q, "ship");
+    for name in [CHILD, "cp"] {
+        env.ok(&["next", name, "--no-cleanup", "--with-data", &go]);
+    }
+    init("cp", &["--replace-terminal"]);
+    // Another session has the child's old name now, and raised nothing.
+    init(CHILD, &["--parent", "cp"]);
+
+    let needs = env.raised("cp_r1.w");
+    let e = need(&needs, &q);
+    assert_eq!(e["state"], "settled", "{e}");
+    assert_program(e, "raised, after the rename");
+    assert_eq!(env.raised(CHILD), Vec::<Value>::new());
+    // The question's content is read from the session that raised it.
+    let history = env.ok(&["decisions", "history", &q.identity()]).json();
+    assert_eq!(history["question"]["content_stored"], true, "{history}");
+    assert_eq!(history["answer"]["id"], PLANTED, "{history}");
+    let fed = env.fed(&Rec {
+        session: "cp_r1.w".to_string(),
+        ..q.clone()
+    });
+    assert!(matches!(fed.status, Status::Closed(_)), "{fed:?}");
+}

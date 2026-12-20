@@ -10,7 +10,8 @@
 //! written without a condition: the attempt record, the claim, the marker
 //! and the successor's log are created only where nothing is, and the seal,
 //! the revocation and the release are PUT on the ETag they were read at.
-//! Only parts at the successor's own place are PUT without one.
+//! Only parts at the successor's own place are PUT without one, after its
+//! create-only log has taken the place.
 
 use std::path::Path;
 
@@ -41,6 +42,20 @@ pub(crate) enum PutIf {
     Unsupported,
     /// Any other failure, with the bucket's message.
     Failed(String),
+}
+
+/// Whether `dir` holds no session, or the session `name` under one of
+/// `ids`.
+fn mirror_free(dir: &Path, name: &str, ids: &[String]) -> bool {
+    let log = match std::fs::read(dir.join(crate::session::state_file_name(name))) {
+        Ok(log) => log,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let line = log.split(|b| *b == b'\n').next().unwrap_or_default();
+    serde_json::from_slice::<serde_json::Value>(line)
+        .ok()
+        .and_then(|h| h["session_id"].as_str().map(str::to_string))
+        .is_some_and(|id| ids.contains(&id))
 }
 
 impl super::PulledState {
@@ -176,10 +191,22 @@ impl CloudBackend {
         crate::session::floor::floor_effect(&self.bucket, required)
     }
 
+    /// Whether this host holds nothing at `name`, or a session whose id is
+    /// one of `ids`. A directory with no state log is no session; one whose
+    /// log has no header koto can read could be anyone's, so it isn't free.
+    pub(crate) fn replace_mirror_free(&self, name: &str, ids: &[String]) -> bool {
+        mirror_free(&self.local.session_dir(name), name, ids)
+    }
+
     /// Make this host's mirror of `name` the successor staged at `staged`:
     /// the staged directory takes the name in one step, the old mirror, if
     /// any, is dropped, and the sync stamp records `log` at `etag`, so the
     /// next command reads the successor at its place with no extra request.
+    ///
+    /// Returns `false`, with nothing changed, when the name holds a session
+    /// whose id isn't one of `ids`. It is read again after the swap, since
+    /// another session can take the name up to that moment; one that did is
+    /// swapped back.
     ///
     /// The old mirror is dropped, not renamed: a renamed mirror would work
     /// out a home of its own and a cloud move-aside would delete remote
@@ -190,20 +217,30 @@ impl CloudBackend {
         staged: &Path,
         log: &[u8],
         etag: Option<&str>,
-    ) -> anyhow::Result<()> {
+        ids: &[String],
+    ) -> anyhow::Result<bool> {
+        use crate::engine::atomic_fs::{atomic_rename_dir, exchange_dirs, AtomicCreateError};
         let dest = self.local.session_dir(name);
         if dest.is_dir() {
-            crate::engine::atomic_fs::exchange_dirs(staged, &dest)?;
+            exchange_dirs(staged, &dest)?;
+            if !mirror_free(staged, name, ids) {
+                exchange_dirs(staged, &dest)?;
+                return Ok(false);
+            }
             std::fs::remove_dir_all(staged)?;
         } else {
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            crate::engine::atomic_fs::atomic_rename_dir(staged, &dest)?;
+            match atomic_rename_dir(staged, &dest) {
+                Ok(()) => {}
+                Err(AtomicCreateError::Collision) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
         }
         self.forget_probe(name);
         self.record_synced(name, etag, log, true);
-        Ok(())
+        Ok(true)
     }
 
     /// Bring this host's mirror of the sealed source `name` up to the
