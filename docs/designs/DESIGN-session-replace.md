@@ -676,6 +676,12 @@ For `--as NEW`, the run first writes a create-only claim
 the fence under the source's locks, then swaps and renames. A crash before
 the fence leaves only staging. After the fence, the fence names the `sid`,
 so the re-run knows the staging name and finishes the swap or the rename.
+Until the successor is at its name, staging holds its only copy. It's
+removed only once the session at that name has the attempt's `sid`. The
+name is checked again under the source's locks, just before the fence, and
+another session there refuses `replace_name_taken` with nothing sealed. One
+that takes the name after the fence is left as it is: the run refuses the
+same code with `sealed: true`, and a re-run finishes once the name is free.
 `exchange_dirs` can't be torn by a process crash. It isn't fsync-durable,
 so after a power loss either side can surface, and each maps to a row above.
 

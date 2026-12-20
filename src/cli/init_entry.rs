@@ -674,10 +674,9 @@ fn refuse_replaced(backend: &Backend, entry: &EntryFlags, name: &str, events: &[
 /// in effect for one, or a pass-up its current addressee rests on) or the
 /// only copy of a removed child's open item, or when its decisions can't be
 /// read to tell: code `holds_question`, exit 2, nothing judged, moved or
-/// removed. Either way the replace would lose it: moving the session aside
-/// renames it, and its decisions, which name the session, stop reading;
-/// removing it loses them outright. Under the cloud backend the copies cost
-/// one listing ([`super::session::question_holds`]).
+/// removed. Moved aside, the session would leave what is open with a run
+/// nobody drives any more; removed, it loses it outright. Under the cloud
+/// backend the copies cost one listing ([`super::session::question_holds`]).
 fn refuse_question_holder(backend: &Backend, entry: &EntryFlags, name: &str) {
     use crate::session::hierarchy::display_text;
     let orphans = super::session::question_holds(backend, backend.local_base_dir(), name);

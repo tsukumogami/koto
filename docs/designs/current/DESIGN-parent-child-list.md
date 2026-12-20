@@ -282,8 +282,10 @@ scheduler read only the current epoch's registrations. The epoch filter on
 `ChildCompleted` (`last_rewind_seq`) is replaced by the `epoch` on the
 registration, which is the same boundary stated on the thing it filters.
 `koto workflows --children <parent>` lists the current epoch;
-`--epoch <N>` lists an earlier one, from the registrations. The
-`superseded_branch` and `children_relocated` fields of the `rewind`
+`--epoch <N>` lists an earlier one, from the registrations. A child is
+matched by its registered id, not its name: a same-name replace that moves
+a finished parent aside renames its children and leaves its log as it was.
+The `superseded_branch` and `children_relocated` fields of the `rewind`
 response go away; it reports `epoch` (the new number) instead.
 
 Rejected:
@@ -362,6 +364,18 @@ It then appends a `ChildListBegun { epoch, source: "backfill" }` marker. A
 parent whose log holds the marker never lists again. The registrations
 carry the child's actual session id, read from its header. Legacy
 `ChildCompleted` events in the parent's log count as collected, by `child_name`.
+
+On the cloud backend the listing shows only the name of a session this host
+holds no copy of, so the backfill reads the header of each such session named
+`<parent>.<something>` before it applies the conditions. It reads every child
+before it registers the first. When the bucket can't be listed, or a header
+can't be read, it fails with nothing written and the next advance tries again:
+a marker written over a missing child would have the scheduler start that
+child a second time, under the next free name. The same holds for the backfill
+a rewind makes and the one a first `koto init --parent` makes. A child only the
+bucket holds under a name outside `<parent>.` isn't found, since that would
+take reading every session in the bucket; the header scan didn't find it
+either.
 
 Condition 3 is what rejects a lookalike created after the batch started
 (its header has no parent, or another parent). It can't reject a lookalike

@@ -87,7 +87,9 @@ fn shapes(kind: &str) -> &'static [SubjectShape] {
     // and the escalation's id, as an answer is.
     const CARRIED: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "from", "to", "reason"],
-        optional: &[],
+        // `stood_for`: the anchor koto judged the writer to stand for
+        // because its run took that anchor over (koto#1007).
+        optional: &["stood_for"],
     }];
     const MOOT: &[SubjectShape] = &[SubjectShape {
         required: &["session", "id", "reason"],

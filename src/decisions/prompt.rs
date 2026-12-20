@@ -444,6 +444,39 @@ pub fn verified_here(
     String::from_utf8_lossy(&bytes).lines().any(|l| l == want)
 }
 
+/// Carry the notes of the session whose directory `session_dir` koto just
+/// renamed from `from` to `to`: each answer stored there that reads
+/// verified here under `from` gets a line sealed to `to`. The old lines
+/// stay, so a rename undone reads as it did. A line that doesn't check out
+/// under `from` is left alone, so a directory copied by hand gains nothing
+/// from being renamed.
+pub fn carry_verified_here(
+    koto_home: &Path,
+    session_dir: &Path,
+    from: &str,
+    to: &str,
+) -> std::io::Result<()> {
+    let note = session_dir.join(VERIFIED_HERE_FILE);
+    if note.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    for found in super::store::list_local(&session_dir.join("ctx")).found {
+        let Some(Ok(bytes)) = found.bytes else {
+            continue;
+        };
+        let Ok(body) = DecisionBody::parse(&bytes) else {
+            continue;
+        };
+        if verified_here(Some(koto_home), session_dir, from, &body)
+            && !verified_here(Some(koto_home), session_dir, to, &body)
+        {
+            result = note_verified_here(koto_home, session_dir, to, &body).and(result);
+        }
+    }
+    result
+}
+
 /// The marker that holds one call position for one answer on this host.
 /// While an answer is being written its process holds an exclusive `flock`
 /// on the marker. Dropping it without [`UseMarker::keep`] removes it, so a
