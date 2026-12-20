@@ -42,3 +42,14 @@ fn a_long_name_and_reason_never_push_out_the_count_or_the_limit() {
     );
     assert!(line.contains("...: rrr"), "{line}");
 }
+
+#[test]
+fn a_reason_with_line_breaks_stays_on_one_line() {
+    let mut unchecked = Unchecked::default();
+    unchecked.add("a", "answered 503:\n<Error>\r\n\tSlowDown\n\n".to_string());
+    assert_eq!(
+        line(unchecked.answer(1, None)),
+        "can't decide: 1 of 1 sessions' bucket copies weren't checked; session a: answered 503: \
+         <Error> SlowDown"
+    );
+}

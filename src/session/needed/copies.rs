@@ -218,9 +218,17 @@ struct Unchecked {
 }
 
 impl Unchecked {
+    /// Count `name` as unchecked for `why`, kept on one line: a bucket's
+    /// error body can hold line breaks, and the verb prints one line.
     fn add(&mut self, name: &str, why: String) {
         self.count += 1;
-        self.first.get_or_insert_with(|| (name.to_string(), why));
+        self.first.get_or_insert_with(|| {
+            let why: Vec<&str> = why
+                .split(|c: char| c.is_whitespace() || c.is_control())
+                .filter(|word| !word.is_empty())
+                .collect();
+            (name.to_string(), why.join(" "))
+        });
     }
 
     /// The answer, when any session wasn't checked. `limit` is given when it
