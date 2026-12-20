@@ -60,7 +60,7 @@ fn a_spool_reads_back_the_exact_bytes_and_target() {
     write(&local, "s-c", &t, &bytes).unwrap();
     assert!(path(&local, "s-c", "000000000001")
         .starts_with(tmp.path().join("fleet").join("owed-copies")));
-    let back = read(&local, "s-c", "000000000001").unwrap();
+    let back = read(&local, "s-c", "000000000001").unwrap().unwrap();
     assert_eq!(back.bytes, bytes);
     assert_eq!(back.target, t);
     assert_eq!(back.holder, pos);
@@ -124,4 +124,27 @@ fn a_decider_id_that_cannot_name_a_directory_is_refused() {
     let bytes = bundle(&pos, "s-c", "000000000001");
     let t = target(&pos, "s-c", "000000000001");
     assert!(write(&local, "..", &t, &bytes).is_err());
+}
+
+#[test]
+fn a_spool_that_is_gone_reads_as_none_and_anything_else_there_is_an_error() {
+    let (tmp, local) = store();
+    let pos = holder("child", "s-c");
+    let bytes = bundle(&pos, "s-c", "000000000001");
+    write(&local, "s-c", &target(&pos, "s-c", "000000000001"), &bytes).unwrap();
+    let p = path(&local, "s-c", "000000000001");
+
+    // Nothing there: the copy was settled and its spool removed.
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&p, &moved).unwrap();
+    assert_eq!(read(&local, "s-c", "000000000001"), Ok(None));
+    // A symlink, to the real spool or to nothing, is refused either way.
+    std::os::unix::fs::symlink(&moved, &p).unwrap();
+    assert!(read(&local, "s-c", "000000000001").is_err());
+    std::fs::remove_file(&moved).unwrap();
+    assert!(read(&local, "s-c", "000000000001").is_err());
+    std::fs::remove_file(&p).unwrap();
+    // Bytes that don't parse are refused.
+    std::fs::write(&p, b"no head").unwrap();
+    assert!(read(&local, "s-c", "000000000001").is_err());
 }
