@@ -62,7 +62,8 @@ pub use koto_session_reader::decisions::questions::{
     need_kind_anomaly, need_kind_of, need_of, options_of, person_handle, person_in_effect,
     question_of, raised_by, reasons, recipient_of, resolve, sequence_of, settle_basis, settled,
     settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
-    NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, ROUTED_ON_TREE,
+    NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, Takeovers, ROUTED_ON_TREE,
+    STOOD_FOR,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -79,6 +80,14 @@ impl QuestionHost for Backend {
             }
         }
         out
+    }
+
+    fn takeovers(&self) -> Takeovers {
+        let local = match self {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        chain::takeovers(local, &read::local_sessions(self)).1
     }
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
@@ -106,6 +115,44 @@ impl QuestionHost for Backend {
     }
 }
 
+/// koto's host reads over a listing of the local store the caller already
+/// made: the takeovers are worked out from it, when a rule first needs
+/// them, rather than from a second listing (koto#1007).
+pub struct Listed<'a> {
+    pub backend: &'a Backend,
+    pub sessions: &'a [String],
+}
+
+impl QuestionHost for Listed<'_> {
+    fn run_predecessors(&self, session: &str) -> Vec<String> {
+        self.backend.run_predecessors(session)
+    }
+
+    fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
+        self.backend.verified_in(holder, body)
+    }
+
+    fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        self.backend.attestation_verified(body, question)
+    }
+
+    fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
+        self.backend.raiser_tree(raiser)
+    }
+
+    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+        self.backend.in_raiser_tree(raiser, name)
+    }
+
+    fn takeovers(&self) -> Takeovers {
+        let local = match self.backend {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        chain::takeovers(local, self.sessions).1
+    }
+}
+
 /// koto's host reads with places to look for a raiser this host's store
 /// doesn't hold: a raiser on another machine is found under the prefixes
 /// of `near`, then among the children of each place of `near`
@@ -118,6 +165,10 @@ pub struct Placed<'a> {
 impl QuestionHost for Placed<'_> {
     fn run_predecessors(&self, session: &str) -> Vec<String> {
         self.backend.run_predecessors(session)
+    }
+
+    fn takeovers(&self) -> Takeovers {
+        self.backend.takeovers()
     }
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
@@ -624,17 +675,19 @@ pub fn open(backend: &Backend, person: &str) -> Value {
 /// relation here would be: it waits on the run that replaced the position
 /// and is listed there, as `addressee`.
 pub fn open_at(backend: &Backend, position: &str) -> Value {
-    let index = Index::scan(backend, false);
+    // One listing of the store serves the index, the lane and the
+    // takeovers.
+    let sessions = read::local_sessions(backend);
+    let index = Index::scan_listed(backend, false, sessions.clone());
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     };
     // The position, the runs and anchors it took over, and what sits below
     // them (koto#1006).
-    let sessions = read::local_sessions(backend);
-    let taken = chain::taken_over(local, &sessions);
+    let (taken, takeovers) = chain::takeovers(local, &sessions);
     let chain::Lane { at, below } = chain::lane(local, &sessions, &taken, position);
-    let runs = Runs::new(backend);
+    let runs = Runs::with_takeovers(backend, takeovers);
     let questions: Vec<Value> = open_questions(&index, &runs)
         .iter()
         .filter_map(|(b, h)| {
