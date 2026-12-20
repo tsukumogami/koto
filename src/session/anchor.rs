@@ -939,6 +939,7 @@ fn count_clear_scan(listings: usize, stats: usize, opens: usize, bytes: usize) {
             bytes: io.bytes + bytes,
         });
     });
+    // A non-test build counts nothing; this keeps the arguments used there.
     let _ = (listings, stats, opens, bytes);
 }
 

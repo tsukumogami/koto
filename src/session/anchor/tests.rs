@@ -739,14 +739,17 @@ fn the_clear_scan_skips_anchors_not_changed_since_the_process_started() {
 
 /// The scan's work grows with the anchors changed since the process
 /// started, not with the sessions beside them, and it reads each of those
-/// anchors once. The test counts that work against bounds taken from the
-/// fixture instead of timing the scan, so a busy or instrumented runner
-/// can't fail it. A scan gone worse than linear shows as extra listings,
-/// metadata reads or opens; one that touches the workflow sessions, or
-/// reads an anchor twice, shows as more metadata reads, opens or bytes than
-/// the anchors account for. Only counted file work is bounded: a new file
-/// call the scan makes without counting it, or a slowdown in memory alone,
-/// would pass.
+/// anchors once. The test pins that work to counts taken from the fixture
+/// instead of timing the scan, so a busy or instrumented runner can't fail
+/// it. A scan gone worse than linear shows as extra listings, metadata
+/// reads or opens; one that touches the workflow sessions, or reads an
+/// anchor twice, shows as more metadata reads, opens or bytes than the
+/// anchors account for. The counts are exact, so a change meant to do less
+/// (reading only part of each log, say) fails here too and updates the
+/// expected count. Only counted file work is bounded: a new file call the
+/// scan makes without counting it, or a slowdown in memory alone, would
+/// pass. The counter is per thread, so a scan moved off the test thread
+/// reads as zero work.
 #[test]
 fn the_clear_scan_reads_each_anchor_once_on_2000_sessions_and_400_anchors() {
     const SESSIONS: usize = 2000;
@@ -795,11 +798,14 @@ fn the_clear_scan_reads_each_anchor_once_on_2000_sessions_and_400_anchors() {
     let io = CLEAR_SCAN_IO.with(|c| c.get());
     assert_eq!(found, None);
     assert_eq!(io.listings, 1, "one listing of the sessions: {io:?}");
-    assert_eq!(io.stats, ANCHORS, "only the anchors' metadata read: {io:?}");
+    assert_eq!(
+        io.stats, ANCHORS,
+        "metadata read for the anchors only: {io:?}"
+    );
     assert_eq!(io.opens, ANCHORS, "each anchor opened once: {io:?}");
     assert_eq!(
         io.bytes, anchor_bytes,
-        "the anchor logs read once, no workflow log read: {io:?}"
+        "each anchor log read whole once and no workflow log read: {io:?}"
     );
 }
 
