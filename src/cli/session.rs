@@ -2229,12 +2229,10 @@ pub(crate) fn holds_way_out(
     if !orphans.holds.is_empty() {
         first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
     }
-    if !orphans.copies.orphaned.is_empty() {
-        first.push(
-            "Take each removed child's item over with koto decisions inherit or close it with \
-             koto decisions dismiss first"
-                .to_string(),
-        );
+    if let Some((inherit, dismiss)) = orphans.copies.settle_commands(name) {
+        first.push(format!(
+            "Take each removed child's item over with {inherit} or close it with {dismiss} first"
+        ));
     }
     if let Some(command) = orphans.copies.owed.command() {
         first.push(format!("Deliver the copies it owes with {command} first"));

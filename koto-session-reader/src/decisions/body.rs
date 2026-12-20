@@ -76,7 +76,7 @@ pub const LIFECYCLE_KINDS: [&str; 3] = ["carried", "moot", "settled-on-intent"];
 /// `session` and `id`, and the ones it may carry.
 pub fn lifecycle_fields(kind: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     match kind {
-        "carried" => Some((&["from", "to", "reason"], &[])),
+        "carried" => Some((&["from", "to", "reason"], &["stood_for"])),
         "moot" => Some((
             &["reason"],
             &["superseded_by", "disposition", "responsible", "released"],

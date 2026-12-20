@@ -27,6 +27,7 @@ use crate::session::links::{
     LinkBody, LinkKind, LINKS_PREFIX, MAX_LINK_BODY_BYTES, MAX_SUPERSEDE_HOPS,
 };
 use crate::session::SessionBackend;
+pub use koto_session_reader::decisions::questions::Takeovers;
 
 /// The most sessions a walk lists before it stops and marks the chain
 /// incomplete, so a hostile link chain can't run a command past its limit.
@@ -592,11 +593,27 @@ pub fn taken_over(
     local: &crate::session::local::LocalBackend,
     sessions: &[String],
 ) -> BTreeMap<String, String> {
-    let held = |s: &str| -> BTreeSet<String> {
-        peers(local, s, LinkKind::HeldBy)
-            .map(|p| p.into_iter().map(|(name, _)| name).collect())
-            .unwrap_or_default()
-    };
+    taken_over_chains(local, sessions)
+        .0
+        .into_iter()
+        .map(|(anchor, (newest, _))| (anchor, newest))
+        .collect()
+}
+
+/// Each anchor's newest run and later members, by [`taken_over`]'s rule,
+/// and the anchors once taken over.
+type Chains = (
+    BTreeMap<String, (String, BTreeSet<String>)>,
+    BTreeMap<String, BTreeSet<String>>,
+);
+
+/// [`taken_over`], with every later member of the runs each anchor handed
+/// over: the anchor's newest run, and the members of the run from the
+/// first hop on, newest included. Beside it, every anchor some run of
+/// which was handed, through confirmed hops, to a run under another anchor,
+/// with that run's later members, whatever the anchor still holds.
+fn taken_over_chains(local: &crate::session::local::LocalBackend, sessions: &[String]) -> Chains {
+    let held = |s: &str| held_by(local, s);
     // Each anchor's held runs, and each superseded run's later members.
     let mut holds: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut handed: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -628,6 +645,19 @@ pub fn taken_over(
             SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced
         )
     };
+    let mut once: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (anchor, runs) in &holds {
+        for successors in runs.iter().filter_map(|s| handed.get(s)) {
+            if successors
+                .first()
+                .is_some_and(|d| !held(d).contains(anchor))
+            {
+                once.entry(anchor.clone())
+                    .or_default()
+                    .extend(successors.iter().cloned());
+            }
+        }
+    }
     let mut out = BTreeMap::new();
     for (anchor, runs) in &holds {
         let mut newest: BTreeSet<&str> = BTreeSet::new();
@@ -658,9 +688,69 @@ pub fn taken_over(
         if live && !crate::session::anchor::close_check(local, anchor).is_closed() {
             continue;
         }
-        out.insert(anchor.clone(), only.to_string());
+        let members: BTreeSet<String> = runs
+            .iter()
+            .filter_map(|s| handed.get(s))
+            .flatten()
+            .cloned()
+            .collect();
+        out.insert(anchor.clone(), (only.to_string(), members));
     }
-    out
+    (out, once)
+}
+
+/// [`taken_over`] and the names standing for each anchor taken over, now
+/// and ever ([`Takeovers`]), from one listing of the store (koto#1007). A
+/// read that already lists the store for [`lane`] hands the takeovers to
+/// its [`crate::decisions::questions::Runs`], so judging an answer, pass-up
+/// or carry for a taken-over anchor lists it no more.
+///
+/// The names standing for an anchor are every later member of a run it
+/// handed over, from the first hop to the newest, and the anchor holding
+/// each, which is the writer koto stamps on an entry that run records. A
+/// member a later hand-over superseded keeps standing for the anchor, so an
+/// answer or carry it recorded still counts after the lane moves on. That
+/// grants a superseded run nothing new, since koto refuses its writes. It
+/// does grant the anchors in the set something, as an anchor isn't fenced:
+/// after a second hand-over the middle anchor can still record an answer
+/// that counts for the first anchor's question. And since koto names a
+/// held run's anchor as the writer of its carry, a carry by any run under
+/// one of these anchors counts, one outside the succession included; such
+/// a run's answer or pass-up is still refused. The old anchor still
+/// answers for itself, as for any question waiting on it.
+/// `now` uses [`taken_over`]'s rule, the read's own, so the read and the
+/// writers agree on it. Reads only.
+pub fn takeovers(
+    local: &crate::session::local::LocalBackend,
+    sessions: &[String],
+) -> (BTreeMap<String, String>, Takeovers) {
+    let (chains, once) = taken_over_chains(local, sessions);
+    let with_holders = |members: BTreeSet<String>| {
+        let mut names = BTreeSet::new();
+        for m in members {
+            names.extend(held_by(local, &m));
+            names.insert(m);
+        }
+        names
+    };
+    let mut taken = BTreeMap::new();
+    let mut now = BTreeMap::new();
+    for (anchor, (newest, members)) in chains {
+        taken.insert(anchor.clone(), newest);
+        now.insert(anchor, with_holders(members));
+    }
+    let once = once
+        .into_iter()
+        .map(|(anchor, members)| (anchor, with_holders(members)))
+        .collect();
+    (taken, Takeovers { now, once })
+}
+
+/// The anchors holding `session`.
+fn held_by(local: &crate::session::local::LocalBackend, session: &str) -> BTreeSet<String> {
+    peers(local, session, LinkKind::HeldBy)
+        .map(|p| p.into_iter().map(|(name, _)| name).collect())
+        .unwrap_or_default()
 }
 
 /// What a read at `position` covers in this host's store: the names it

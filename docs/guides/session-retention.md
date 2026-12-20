@@ -278,6 +278,56 @@ dismiss <id> --in <session>`, or answered by a person in an accepted copy. An
 inherit makes the item the session's own, so that session is then kept for its
 own open item until that one is closed. No prune or age removes the copy.
 
+**Who decides a removed child's item.** The session responsible for the child
+does. `koto init <name> --replace-terminal` can leave that session without a
+copy: the finished session that received it moves aside to `<name>_r<N>`, and
+the new session under the name is now the responsible one. So once the child
+is gone, another session holding an accepted copy may inherit or dismiss the
+item too, as long as the responsible session holds no copy. When both hold
+one, the responsible session decides, the other is refused with a message
+naming it, and its inherit or dismissal releases the other's copy. koto reads
+that decision where it was made and writes nothing into the moved session. So
+if the session that decided is removed later, the item reads as open again in
+the moved one, which may then settle it.
+
+The responsible session may be on another machine. Under the cloud backend
+koto reads it, and whether it holds a copy, from the bucket, and refuses when
+that read fails. Its decision releases a copy only on its own machine, though.
+A moved session on another machine stays, and is still refused, after the item
+is decided there, until
+[koto#1104](https://github.com/tsukumogami/koto/issues/1104) is fixed or the
+responsible session is removed from its machine. After that removal the moved
+session may settle the item itself.
+
+When no responsible session can be reached, as when the bucket doesn't hold
+it, a session holding a copy may settle the item. Two machines could then each
+settle the same one. The other's copy stays open until it is settled there.
+
+While the child exists, only the responsible session may act, and the child
+has to have finished, or the caller has to pass `--owner-ended`. koto judges
+whether it exists by its session id, not its name: a child renamed along with
+its parent (`cp.w` to `cp_r1.w`) is still there, and a later session that took
+a removed child's name isn't the child. Under the cloud backend a child this
+host doesn't hold may be on another machine, so koto asks the bucket:
+
+- The bucket doesn't hold it: the child is gone.
+- The bucket holds it and its pushed log shows it finished or was cancelled:
+  it is treated like a child that finished here.
+- The bucket holds it and its log doesn't show that: refused as still
+  running, unless `--owner-ended` is passed.
+- The bucket, or the child's log in it, can't be read: refused, with or
+  without `--owner-ended`, and nothing is written. A child that
+  `koto session import` moved to another workspace is refused the same way,
+  since koto doesn't follow it there. Once the copy left in its old workspace
+  has been cleaned up, the bucket no longer holds it there, and the child
+  reads as gone.
+
+Two more cases are refused as unreadable, under any flag. One is a session on
+this host whose name a rename could have given the child and whose header can't
+be read, since it may be the child. The other is a bucket holding more than 64
+sessions with such names: koto reads each one's header to find the child, and
+stops at 64.
+
 **A copy a session still owes keeps it too.** A copy is written to a spool on
 this host, `fleet/owed-copies/`, before its record is committed, and removed
 from it once the copy is in place. When the put fails, the copy stays there,
@@ -376,8 +426,8 @@ holding session's id and the answer's decision id), and the message names
 both the answer and the question it answered. A session holding the only copy
 of a removed child's open item is refused with the same code; the error
 carries `orphaned_copies` (and `copies_unreadable`), and the message says to
-take each item over with `koto decisions inherit` or close it with `koto
-decisions dismiss` first. So is a session that owes a copy or carries
+take each item over with `koto decisions inherit <identity> --in <session>` or
+close it with `koto decisions dismiss <identity> --in <session>` first. So is a session that owes a copy or carries
 `.copies-unchecked`: the error carries `owed_copies`, `copies_unchecked` and
 `ensure_command`, and the message says to run that command first. A pin is
 refused first, with code `pinned`, whatever the flags. `koto cancel <name> --cleanup`
