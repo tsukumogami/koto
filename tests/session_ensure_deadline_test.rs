@@ -202,3 +202,35 @@ fn ensure_then_needed_on_a_silent_bucket_end_inside_ten_seconds() {
     assert_ne!(needed.code, Some(0), "{}\n{}", needed.stdout, needed.stderr);
     assert!(took < Duration::from_secs(10), "{took:?}");
 }
+
+/// How many runs of `ensure` it takes to land `children`'s lost copies and
+/// exit 0 on a bucket that answers each request after `latency`; `None` when
+/// `at_most` runs don't.
+fn runs_to_finish(children: usize, latency: Duration, at_most: usize) -> Option<usize> {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    for i in 0..children {
+        pair(&home, &format!("k{i}-up"), &format!("k{i}"));
+    }
+    let missing = lose_copies(&s3);
+    assert_eq!(missing.len(), children, "{missing:?}");
+    s3.set_latency(latency);
+    for run in 1..=at_most {
+        let (out, took) = ensure_within(&home, ENDED_BY);
+        eprintln!("{children} children, run {run}: {:?} in {took:?}", out.code);
+        if out.code == Some(0) {
+            assert_eq!(copies(&s3), missing);
+            return Some(run);
+        }
+    }
+    None
+}
+
+/// A slow bucket that answers every request doesn't keep a path for good:
+/// one run lands every copy, however many children there are.
+#[test]
+fn a_slow_bucket_is_finished_in_one_run() {
+    let slow = Duration::from_millis(300);
+    assert_eq!(runs_to_finish(3, slow, 3), Some(1));
+    assert_eq!(runs_to_finish(6, slow, 3), Some(1));
+}
