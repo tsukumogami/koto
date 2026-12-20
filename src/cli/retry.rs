@@ -37,9 +37,10 @@
 //! loop fires the template-declared transition on
 //! `when: evidence.retry_failed: present`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cli::batch_error::{BatchError, ChildEligibility, ChildOutcome, InvalidRetryReason};
+use crate::cli::child_list::{self, RegisteredChild};
 use crate::cli::init_child::{
     init_child_as_skip_marker_from_parent, init_child_as_skip_marker_from_parent_with_id,
     init_child_from_parent, init_child_from_parent_with_id, TemplateCompileCache,
@@ -176,14 +177,27 @@ pub(crate) fn validate_retry_request(
     let mut batch_parents: Vec<String> = Vec::new();
     let mut ineligible: Vec<ChildEligibility> = Vec::new();
 
-    // Each task's child is at its registered name on the child list, and
-    // at `<parent>.<task>` otherwise.
-    let registered_names = backend
+    // On the child list each task's child is the session carrying its
+    // registered id. A parent a same-name replace moved aside holds it under
+    // another name than the registered one, which a child of the new run may
+    // have taken. Off the list it is the session at `<parent>.<task>`.
+    let registered: HashMap<String, RegisteredChild> = backend
         .read_events(parent_name)
-        .map(|(_, events)| crate::cli::child_list::registered_names(&events))
-        .unwrap_or_default();
+        .map(|(_, events)| child_list::registered_children(&events))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| !child_list::is_unbatched(c))
+        .map(|c| (c.task_name.clone(), c))
+        .collect();
     for task in &names {
-        let composed = crate::cli::child_list::name_for(&registered_names, parent_name, task);
+        let held = match registered.get(task) {
+            Some(child) => child_list::present_name(backend, parent_name, child),
+            None => Some(format!("{}.{}", parent_name, task)),
+        };
+        let Some(composed) = held else {
+            unknown.push(task.clone());
+            continue;
+        };
         let (_, events) = match backend.read_events(&composed) {
             Ok(x) => x,
             Err(_) => {

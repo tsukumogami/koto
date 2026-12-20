@@ -11568,8 +11568,11 @@ enum EpochChildren {
 /// header links them to `parent_name` (DESIGN-parent-child-list.md,
 /// Decision 3). A rewind moves no child, so a parent on the child list has
 /// every epoch's children linked to it; it lists only the epoch asked for
-/// (the current one by default), and only a session that still carries the
-/// id its registration names. A parent off the list keeps the link filter.
+/// (the current one by default), and only a session whose header carries an
+/// id that epoch registered. The registered name isn't compared: a
+/// same-name replace moves a finished parent aside, renames its children
+/// with it and leaves its log as it was, so the log names them as they were.
+/// A parent off the list keeps the link filter.
 fn children_by_epoch(
     backend: &dyn SessionBackend,
     parent_name: &str,
@@ -11592,21 +11595,22 @@ fn children_by_epoch(
     let registered: HashMap<String, child_list::RegisteredChild> =
         child_list::registered_children_in(&events, wanted)
             .into_iter()
-            .filter(|c| child_list::holds_registered(backend, c))
-            .map(|c| (c.name.clone(), c))
+            .map(|c| (c.session_id.clone(), c))
             .collect();
     let mut kept: Vec<_> = linked
         .into_iter()
-        .filter(|wf| registered.contains_key(&wf.name))
+        .filter_map(|wf| {
+            let header = backend.read_header(&wf.name).ok()?;
+            Some((wf, registered.get(&header.session_id)?))
+        })
         .collect();
     if wanted == current {
-        return EpochChildren::Current(kept);
+        return EpochChildren::Current(kept.into_iter().map(|(wf, _)| wf).collect());
     }
-    kept.sort_by(|a, b| a.name.cmp(&b.name));
+    kept.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
     let rows = kept
         .into_iter()
-        .filter_map(|wf| {
-            let child = registered.get(&wf.name)?;
+        .filter_map(|(wf, child)| {
             let state = backend
                 .read_events(&wf.name)
                 .ok()

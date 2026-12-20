@@ -1506,14 +1506,25 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 /// `KOTO_SESSIONS_BASE` when set. Under the cloud backend the bucket is
 /// read through a read-only reader ([`CloudBackend::bucket_reader`]),
 /// which is only listed and read. A reader that can't be made keeps every
-/// running session it would have been asked about. A configuration that
-/// can't be loaded or checked exits 2, like any other undecided answer.
+/// running session it would have been asked about, and leaves a path
+/// nothing else keeps undecided. Every bucket read of the call ends within
+/// [`BUCKET_LIMIT`]. A configuration that can't be loaded or checked exits
+/// 2, like any other undecided answer.
 /// `owner_ended` is `--owner-ended`, passed through to the judgment.
 ///
 /// [`CloudBackend::bucket_reader`]: crate::session::cloud::CloudBackend::bucket_reader
+/// [`BUCKET_LIMIT`]: crate::session::needed::BUCKET_LIMIT
 pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::cloud::CloudBackend;
-    use crate::session::needed::{needed_noted, Answer, Bucket};
+    use crate::session::needed::{needed_noted, Answer, Bucket, Limit, BUCKET_LIMIT};
+    use std::sync::Arc;
+
+    let limit = Limit::from_now(BUCKET_LIMIT);
+    // rust-s3 asks every request that didn't succeed again, a second later,
+    // an object that isn't there included, through one process-wide setting.
+    // Under the limit that second is most of the time there is. This process
+    // only answers this question, and asks a failed read again itself.
+    s3::set_retries(0);
 
     let (answer, notice) = match needed_store() {
         Ok((base, None)) => needed_noted(
@@ -1526,7 +1537,7 @@ pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
             Ok(reader) => needed_noted(
                 &base,
                 std::path::Path::new(path),
-                &Bucket::Reads(&reader),
+                &Bucket::Reads(Arc::new(reader), limit),
                 owner_ended,
             ),
             Err(_) => needed_noted(

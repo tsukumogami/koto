@@ -40,9 +40,9 @@ use crate::session::sync_stamp::{
     self, clear_summary_owed, mark_summary_owed, summary_owed, Stamp,
 };
 use crate::session::{
-    state_file_name, Fallback, Home, HomeSource, LookupFailed, LookupFailedReason, LookupIndex,
-    ObjectsNotMoved, RemovalReason, RemovalUnconfirmed, SessionBackend, SessionError, SessionInfo,
-    SessionLock, SessionMigrated, Unlocated, UnlocatedReason,
+    state_file_name, CheckedListing, Fallback, Home, HomeSource, LookupFailed, LookupFailedReason,
+    LookupIndex, ObjectsNotMoved, RemovalReason, RemovalUnconfirmed, SessionBackend, SessionError,
+    SessionInfo, SessionLock, SessionMigrated, Unlocated, UnlocatedReason,
 };
 
 /// File name of the marker `koto session import` leaves beside a source
@@ -6550,6 +6550,29 @@ impl SessionBackend for CloudBackend {
 
         local_sessions.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(local_sessions)
+    }
+
+    /// A bucket that can't be listed is an error here, where
+    /// [`list`](SessionBackend::list) warns and returns this host's own.
+    fn list_checked(&self) -> anyhow::Result<CheckedListing> {
+        if crate::session::store_context::offline() {
+            anyhow::bail!(
+                "no request is sent to the bucket under --offline, so the sessions it holds \
+                 can't be listed; run the command once without --offline"
+            );
+        }
+        let mut listing = self.local.list_checked()?;
+        let here: std::collections::HashSet<String> = listing
+            .sessions
+            .iter()
+            .map(|s| s.id.clone())
+            .chain(listing.unread.iter().cloned())
+            .collect();
+        let only_remote = self.try_list_sessions()?;
+        listing
+            .unread
+            .extend(only_remote.into_iter().filter(|id| !here.contains(id)));
+        Ok(listing)
     }
 
     fn append_header(
