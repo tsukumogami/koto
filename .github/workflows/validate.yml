@@ -39,7 +39,10 @@ jobs:
   tests:
     name: Tests and Coverage
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Headroom, not a fix: passing runs reached 41 to 44 minutes (runs
+    # 50668669805 and 50676376446), so a slow runner hit the old 45-minute
+    # limit with no test failed. Cutting the job's time is tracked in #1144.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
