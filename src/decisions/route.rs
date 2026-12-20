@@ -761,7 +761,7 @@ impl<'a> StoreReads<'a> {
                 place.name,
                 marker::SUPERSEDED_BY_KEY
             );
-            if let Some(bytes) = get(cloud, &key, MAX_MARKER_BYTES)? {
+            if let Some(bytes) = get_if_listed(cloud, &key, MAX_MARKER_BYTES)? {
                 let parsed = SupersedeMarker::parse(&bytes)
                     .map_err(|e| format!("the supersede marker of {} {e}", place.name))?;
                 seen.handed_to = Some(parsed.successor);
@@ -1010,6 +1010,27 @@ fn cancelled(events: &[Event]) -> bool {
 }
 
 fn get<B: FleetBucket>(bucket: &B, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+    bucket
+        .fleet_get_within(key, max, REQUEST_WAIT)
+        .map_err(|e| format!("reading {key} from the bucket failed: {e}"))
+}
+
+/// GET `key`, an object that is usually absent (a supersede marker, a
+/// start-copy completion marker), asking for it by listing its exact key
+/// first: rust-s3 retries a 404 GET after a one-second sleep, so an absent
+/// object costs one listing instead of two GETs and a second. `Ok(None)`
+/// when it isn't listed, or was removed between the two.
+pub(crate) fn get_if_listed<B: FleetBucket + ?Sized>(
+    bucket: &B,
+    key: &str,
+    max: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let listed = bucket
+        .fleet_list_within(key, REQUEST_WAIT)
+        .map_err(|e| format!("listing {key} in the bucket failed: {e}"))?;
+    if !listed.iter().any(|l| l.key == key) {
+        return Ok(None);
+    }
     bucket
         .fleet_get_within(key, max, REQUEST_WAIT)
         .map_err(|e| format!("reading {key} from the bucket failed: {e}"))

@@ -45,9 +45,9 @@ use super::{
     Target, AREA, CARRIED,
 };
 use crate::decisions::marker::{self, SupersedeMarker, MAX_MARKER_BYTES, SUPERSEDED_BY_KEY};
-use crate::decisions::route::{Place, StoreReads, TreeReads, REQUEST_WAIT};
+use crate::decisions::route::{get_if_listed, Place, StoreReads, TreeReads};
 use crate::decisions::store::is_target_id;
-use crate::session::fleet::{is_session_name, is_workspace_prefix, shown, FleetBucket};
+use crate::session::fleet::{is_session_name, is_workspace_prefix, shown};
 use crate::session::local::LocalBackend;
 use crate::session::{Backend, SessionBackend};
 
@@ -310,7 +310,7 @@ pub(crate) fn complete_in(backend: &Backend, succ: &Place, pred_sid: &str) -> Co
         return Complete::Unread(format!("'{}' has no workspace prefix", shown(&succ.name)));
     };
     let object = format!("{prefix}/{}/ctx/{key}", succ.name);
-    match cloud.fleet_get_within(&object, MAX_MARK_BYTES, REQUEST_WAIT) {
+    match get_if_listed(cloud, &object, MAX_MARK_BYTES) {
         Ok(Some(_)) => Complete::Present,
         Ok(None) => Complete::Absent,
         Err(e) => Complete::Unread(format!("{object} can't be read: {e}")),
@@ -459,7 +459,9 @@ fn marker_of(backend: &Backend, receiver: &Place) -> Result<Option<SupersedeMark
                 "{}/{}/ctx/{SUPERSEDED_BY_KEY}",
                 receiver.prefix, receiver.name
             );
-            match cloud.fleet_get_within(&object, MAX_MARKER_BYTES, REQUEST_WAIT)? {
+            // Listed first: a supersede marker is usually absent, and a GET
+            // of an absent object costs two requests and a second.
+            match get_if_listed(cloud, &object, MAX_MARKER_BYTES)? {
                 None => Ok(None),
                 Some(bytes) => SupersedeMarker::parse(&bytes)
                     .map(Some)

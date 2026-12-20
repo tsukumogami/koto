@@ -6,7 +6,8 @@
 //! in the successor. Until that marker is there, the predecessor's copies
 //! may exist nowhere else, so removing its directory could lose an open
 //! item. [`look`] reads, for each session under the path, its supersede
-//! marker; when the marker names a successor this host holds under the id
+//! marker, here or else in the bucket (under the cloud backend a session's
+//! context lives there); when the marker names a successor this host holds under the id
 //! it records, the completion marker is looked for in the successor, here
 //! first and then in the bucket.
 //!
@@ -21,8 +22,10 @@ use std::path::Path;
 use super::{read_header, read_prefix, Answer, Bucket};
 use crate::decisions::children::start_copy::complete_key;
 use crate::decisions::marker;
-use crate::decisions::route::REQUEST_WAIT;
+use crate::decisions::route::get_if_listed;
+use crate::engine::persistence::superseded_by_in_log;
 use crate::session::fleet::shown;
+use crate::session::state_file_name;
 
 /// The most bytes of a completion marker read from the bucket.
 const MAX_COMPLETE_BYTES: usize = 4096;
@@ -69,8 +72,12 @@ pub(super) fn look(base: &Path, under: &[String], bucket: &Bucket) -> Option<Ans
 fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
     let ctx = base.join(pred).join("ctx");
     let found = match marker::read(&ctx) {
-        Ok(None) => return Seen::Clear,
         Ok(Some(found)) => found,
+        Ok(None) => match bucket_marker(base, pred, bucket) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Seen::Clear,
+            Err(why) => return Seen::Unread(why),
+        },
         Err(why) => return Seen::Unread(why),
     };
     let succ = found.successor.name;
@@ -116,11 +123,53 @@ fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
                 return Seen::Owed { succ };
             };
             let object = format!("{prefix}/{succ}/ctx/{key}");
-            match reads.fleet_get_within(&object, MAX_COMPLETE_BYTES, REQUEST_WAIT) {
+            match get_if_listed(reads.as_ref(), &object, MAX_COMPLETE_BYTES) {
                 Ok(Some(_)) => Seen::Clear,
                 Ok(None) => Seen::Owed { succ },
                 Err(why) => Seen::Unread(why),
             }
         }
+    }
+}
+
+/// `pred`'s supersede marker as the bucket holds it, when this host's copy
+/// has none. Under the cloud backend a session's context lives in the
+/// bucket, so the local copy usually holds no marker even once it is
+/// fenced. Asked by listing the exact key first, so a session with no
+/// marker (the usual case) costs one listing. With no bucket there is
+/// nothing more to ask; with one that can't be read, nothing is known.
+fn bucket_marker(
+    base: &Path,
+    pred: &str,
+    bucket: &Bucket,
+) -> Result<Option<marker::SupersedeMarker>, String> {
+    if matches!(bucket, Bucket::None) {
+        return Ok(None);
+    }
+    // Only a session whose log here holds the supersede fence is asked
+    // about: `init --supersede` appends the fence before it writes the
+    // marker, so a log with no fence has no marker, and every other session
+    // under the path costs no request. That keeps this check out of the
+    // call's bucket limit, which the copies look shares out.
+    let log = base.join(pred).join(state_file_name(pred));
+    let fenced = std::fs::read_to_string(&log)
+        .ok()
+        .is_some_and(|content| superseded_by_in_log(&content).is_some());
+    if !fenced {
+        return Ok(None);
+    }
+    let reads = match bucket {
+        Bucket::Reads(reads, _) => reads,
+        _ => return Err("the bucket can't be read".to_string()),
+    };
+    let Some(prefix) = read_prefix(base, pred) else {
+        return Ok(None);
+    };
+    let object = format!("{prefix}/{pred}/ctx/{}", marker::SUPERSEDED_BY_KEY);
+    match get_if_listed(reads.as_ref(), &object, marker::MAX_MARKER_BYTES)? {
+        None => Ok(None),
+        Some(bytes) => marker::SupersedeMarker::parse(&bytes)
+            .map(Some)
+            .map_err(|e| format!("its supersede marker in the bucket {e}")),
     }
 }
