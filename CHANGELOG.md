@@ -10,6 +10,27 @@ to `0.9.x`).
 
 ### Compatibility
 
+- **Mixed versions don't get the start-copy keep
+  ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
+  `koto init --supersede` now writes a write-once record,
+  `koto/start-copy-owed`, in the predecessor's store before its supersede
+  marker, and `koto session needed` keeps the predecessor while that record is
+  there and the successor has no completion marker. The record is its own key
+  rather than a marker field because 0.58.0 and 0.59.x parse the marker
+  strictly and would refuse one with an unknown field. Older releases never
+  read the record and ignore it, so they read new lines as before. Their
+  `needed` still clears the predecessor as it always has, which loses nothing
+  compared with those releases, since they copied nothing either. The keep
+  holds only once every host that runs `koto session needed` against the same
+  bucket runs this release or later.
+- **A start-copy owed on a host that's gone stays owed
+  ([koto#1143](https://github.com/tsukumogami/koto/issues/1143)).** The tick
+  and `koto session ensure` finish an owed start-copy only from the owed mark
+  on the host that wrote it. If that host is gone, or init stopped after the
+  owed record and before the successor existed, the predecessor is kept and
+  its successor waits. Running the same `koto init <successor> --continues
+  <predecessor> --supersede` from another host finishes it.
+
 - **`koto session chain` and `koto session reports` read through
   `koto_session_reader`
   ([koto#895](https://github.com/tsukumogami/koto/issues/895)).** Over every
@@ -147,6 +168,20 @@ to `0.9.x`).
   file, gets no anchor its shells can see; set the backend in a config file.
 
 ### Added
+
+- **A superseding run starts with its predecessor's decision copies
+  ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
+  `koto init --supersede` copies the predecessor's reserved area into the
+  successor and reports `start_copy` in its JSON: the counts, `"owed"` when
+  a transient failure left the copy for the next tick or `koto session ensure`,
+  or `already_complete`. Over 100,000 entries it exits 3 with
+  `start_copy_over_cap`. When the copy didn't finish and couldn't be queued on
+  this host, it refuses with the retryable `start_copy_unrecorded`, and the same
+  command run again finishes it. A successor waits while its predecessor's own
+  start-copy is owed, so a line is copied oldest first, and a copy that reaches
+  a fenced run later is passed along the line to the current run.
+  `koto session needed` keeps a predecessor until its successor holds the
+  completion marker, including on a host that never pulled the successor.
 
 - **A host program can attest that it ends a wait
   ([koto#1028](https://github.com/tsukumogami/koto/issues/1028)).**
