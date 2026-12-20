@@ -334,6 +334,16 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     );
                 }
             }
+            // A closed anchor has stopped: the decision copies it holds go
+            // up to the session responsible for it. A warning names what
+            // didn't go, which keeps the anchor.
+            for closed in outcome.recorded.iter().chain(&outcome.already) {
+                crate::decisions::children::carry::carry_on_stop(
+                    backend,
+                    closed,
+                    "session anchor close",
+                );
+            }
             if let Some((open, reason)) = anchor::close_left_open(backend, &key, &harness_session) {
                 let why = "was observed with a different reap key";
                 super::exit_with_error_code(

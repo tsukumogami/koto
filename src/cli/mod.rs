@@ -3737,8 +3737,20 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Cleanup { name, force } => {
                     // A session holding what an open question depends on, or
                     // whose decisions can't be read to tell, is refused before
-                    // anything is stopped or removed.
-                    let holds = if crate::session::validate::validate_session_id(&name).is_ok() {
+                    // anything is stopped or removed. The decision copies it
+                    // holds are carried up to the session responsible for it
+                    // first, once, so the holds read what is left: without
+                    // `--force` an entry not carried refuses, and with it the
+                    // warning names each one the removal loses.
+                    let valid = crate::session::validate::validate_session_id(&name).is_ok();
+                    if valid {
+                        crate::decisions::children::carry::carry_on_stop(
+                            &backend,
+                            &name,
+                            "session cleanup",
+                        );
+                    }
+                    let holds = if valid {
                         session::question_holds(&backend, backend.local_base_dir(), &name)
                     } else {
                         Default::default()
@@ -6340,6 +6352,12 @@ fn terminal_retention(
         Guard::BucketUnchecked { .. } => Some(next_types::RetentionReason::BucketUnchecked),
         _ => Some(next_types::RetentionReason::Pinned),
     };
+    // The session has stopped: what its reserved area holds goes up to the
+    // session responsible for it first, whatever keeps it below, so a
+    // removal later finds it carried. Bounded, and a warning names what
+    // didn't go; that keeps the session (`orphaned_copy`, through the
+    // copies check).
+    crate::decisions::children::carry::carry_on_stop(backend, name, "next");
     let mut guard = local_guard(backend, name);
     if project_terminal_outcome(compiled, final_state) == TerminalOutcome::Failure {
         return (Some(next_types::RetentionReason::FailureTerminal), guard);

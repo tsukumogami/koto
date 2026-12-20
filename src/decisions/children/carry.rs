@@ -36,7 +36,13 @@ use super::{parse_envelope, reception, Aim, Deliver, Envelope, Holder, Put, Rece
 use crate::decisions::route::Place;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::fleet::{parse_pointer_body, shown, PointerBody};
-use crate::session::Backend;
+use std::time::{Duration, Instant};
+
+use super::orphaned::holds_child_copies;
+use super::Direct;
+use crate::session::ensure::local_of;
+use crate::session::inventory::{self, SessionStatus, TemplateCache};
+use crate::session::{Backend, SessionBackend};
 
 #[cfg(test)]
 mod tests;
@@ -178,6 +184,74 @@ pub(crate) fn pending(
         count,
         carried,
     }))
+}
+
+/// How long a carry made on the way to a terminal or a close may spend
+/// before it puts nothing more.
+pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(5);
+
+/// Carry `holder` up as it stops (its terminal tick, its anchor's close),
+/// within [`STOP_BUDGET`], warning on stderr about each entry left behind.
+/// Under the local backend a session with nothing in its area makes no read
+/// past one directory listing. Under the cloud backend a child's copy is
+/// written to the bucket only, so this host's files can't say the area is
+/// empty and the carry always reads it. The budget is checked between
+/// entries only: the bucket's own request cut-off would stay set for the
+/// rest of the command, so one request may run past it. What isn't carried
+/// keeps the session.
+pub(crate) fn carry_on_stop(backend: &dyn SessionBackend, holder: &str, command: &str) {
+    let Some(backend) = backend.as_backend() else {
+        return;
+    };
+    if matches!(backend, Backend::Local(_))
+        && !holds_child_copies(&local_of(backend).ctx_path(holder))
+    {
+        return;
+    }
+    let until = Instant::now() + STOP_BUDGET;
+    let carried = carry_up(backend, holder, &mut Direct(backend), &|| {
+        Instant::now() >= until
+    });
+    warn_uncarried(command, holder, &carried);
+}
+
+/// One stderr line per entry `carried` left behind, or one saying why the
+/// carry couldn't start; nothing when everything went up.
+pub(crate) fn warn_uncarried(command: &str, holder: &str, carried: &Result<Carry, String>) {
+    match carried {
+        Err(why) => eprintln!(
+            "koto: warning: {command}: session {}'s decision copies weren't carried up: {why}; \
+             they keep the session until a carry puts them",
+            shown(holder)
+        ),
+        Ok(Carry::Carried(report)) => {
+            for (key, why) in &report.failed {
+                eprintln!(
+                    "koto: warning: {command}: session {}'s entry {key} wasn't carried up to \
+                     '{}': {why}; it keeps the session until a carry puts it",
+                    shown(holder),
+                    shown(&report.target.name)
+                );
+            }
+        }
+        Ok(_) => {}
+    }
+}
+
+/// Whether `holder` has stopped, so what it holds goes up now: its run
+/// reached a terminal state, was cancelled or replaced, or it is an anchor
+/// a recorded close ended. A session that can't be read counts as still
+/// running.
+pub(crate) fn stopped(backend: &Backend, holder: &str) -> bool {
+    let local = local_of(backend);
+    if crate::session::anchor::close_check(local, holder).is_closed() {
+        return true;
+    }
+    let mut templates = TemplateCache::new();
+    matches!(
+        inventory::inspect(local.base_dir(), holder, &mut templates).status,
+        SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced
+    )
 }
 
 // ===== The writer =====

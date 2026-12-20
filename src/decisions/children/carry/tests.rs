@@ -292,3 +292,124 @@ fn a_refused_envelope_keeps_the_entry_and_the_carrier_still_records() {
     assert!(t.copy_path("parent", "child", &c, &raised.id).is_file());
     assert!(pending_of(&t, "parent").is_some(), "the carrier is still kept");
 }
+
+/// `holder`'s files as the bucket holds them: every file under its `ctx/`
+/// at `<prefix>/<holder>/ctx/<key>`.
+struct Mirror(std::collections::BTreeMap<String, Vec<u8>>);
+
+impl Mirror {
+    fn of(t: &Tree, holder: &str) -> Mirror {
+        let root = t.ctx(holder);
+        let mut objects = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let key = path.strip_prefix(&root).unwrap().to_str().unwrap();
+                    let at = format!("{}/{holder}/ctx/{key}", t.prefix());
+                    objects.insert(at, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        Mirror(objects)
+    }
+}
+
+impl crate::session::fleet::FleetBucket for Mirror {
+    fn fleet_list(&self, prefix: &str) -> Result<Vec<crate::session::fleet::Listed>, String> {
+        Ok(self
+            .0
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| crate::session::fleet::Listed {
+                key: k.clone(),
+                size: v.len() as u64,
+            })
+            .collect())
+    }
+
+    fn fleet_get(&self, key: &str, _max: usize) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.0.get(key).cloned())
+    }
+
+    fn fleet_create(&self, _key: &str, _bytes: &[u8]) -> Result<bool, String> {
+        panic!("a keeper check writes nothing")
+    }
+}
+
+/// What each of the five places that keep a session says of `holder`'s
+/// carry: the hierarchy's judgment, the terminal tick, a parent's sweep,
+/// an explicit cleanup and the bucket's removal check. Reading them writes
+/// nothing.
+fn carry_at_every_site(t: &Tree, holder: &str) -> Vec<(&'static str, Option<Pending>)> {
+    use crate::decisions::questions::{orphans, sweep_hold, tick_hold, TickHold};
+    let before = store_hash(t);
+    let of_hold = |hold: Option<TickHold>| match hold {
+        Some(TickHold::Copies(held)) => held.owed.carry,
+        None => None,
+        Some(other) => panic!("held for something else: {other:?}"),
+    };
+    let base = t.local().base_dir().to_path_buf();
+    let hierarchy = super::super::orphaned::OrphanedCopies::new(&base)
+        .held(holder, true)
+        .owed
+        .carry;
+    let bucket = super::super::orphaned::OrphanedCopies::new(&base)
+        .orphaned_open_in(&Mirror::of(t, holder), &t.prefix(), holder, true)
+        .owed
+        .carry;
+    let out = vec![
+        ("hierarchy", hierarchy),
+        ("tick", of_hold(tick_hold(&t.backend, holder))),
+        ("sweep", of_hold(sweep_hold(&t.backend, holder))),
+        ("cleanup", orphans(&t.backend, holder).copies.owed.carry),
+        ("bucket", bucket),
+    ];
+    assert_eq!(store_hash(t), before, "a keeper check wrote to the store");
+    out
+}
+
+fn everywhere(owed: Option<Pending>) -> Vec<(&'static str, Option<Pending>)> {
+    ["hierarchy", "tick", "sweep", "cleanup", "bucket"]
+        .into_iter()
+        .map(|site| (site, owed.clone()))
+        .collect()
+}
+
+fn owed(target: &str, count: usize, carried: usize) -> Option<Pending> {
+    Some(Pending {
+        target: target.to_string(),
+        count,
+        carried,
+    })
+}
+
+/// Every place that keeps a session holds it for copies not carried up,
+/// releases it once the mark covers them, and holds it again for a new
+/// entry and for a new session above it.
+#[test]
+fn all_five_keeper_sites_hold_and_release_for_the_carry_alike() {
+    let t = Tree::new();
+    t.anchor("grand", None);
+    t.anchor("other", None);
+    t.anchor("parent", Some("grand"));
+    t.anchor("child", Some("parent"));
+    t.write("child", "raise").unwrap();
+
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(owed("grand", 1, 0)));
+    report(carry(&t, "parent"));
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
+
+    t.write("child", "settle").unwrap();
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(owed("grand", 2, 1)));
+    report(carry(&t, "parent"));
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
+
+    t.reparent("parent", "grand", "other");
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(owed("other", 2, 0)));
+    report(carry(&t, "parent"));
+    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
+}

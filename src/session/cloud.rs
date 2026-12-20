@@ -13565,6 +13565,42 @@ mod tests {
         assert!(!is_migration_marker("p/wf/", "p/other/migrated.json"));
     }
 
+    /// A removed holder's carry mark and the entries carried into its own
+    /// area go with it, like any context key: the carry keeps nothing back
+    /// from a delete, and only the migration marker stays.
+    #[test]
+    fn a_delete_takes_the_carry_mark_and_carried_entries_with_the_session() {
+        let object = |key: &str| s3::serde_types::Object {
+            last_modified: String::new(),
+            e_tag: None,
+            storage_class: None,
+            key: key.to_string(),
+            owner: None,
+            size: 0,
+        };
+        let keys = [
+            "p/wf/koto-wf.state.jsonl",
+            "p/wf/ctx/koto/children-carried",
+            "p/wf/ctx/koto/children/0123456789abcdef/w/s-1/000000000001",
+            "p/wf/ctx/koto/children/0123456789abcdef/mid/s-2/carried/s-1/000000000001",
+            "p/wf/migrated.json",
+        ];
+        let page = s3::serde_types::ListBucketResult {
+            name: "b".to_string(),
+            delimiter: None,
+            max_keys: None,
+            prefix: None,
+            continuation_token: None,
+            encoding_type: None,
+            is_truncated: false,
+            next_continuation_token: None,
+            contents: keys.iter().map(|k| object(k)).collect(),
+            common_prefixes: None,
+        };
+        let pages = [page];
+        assert_eq!(deletable_keys("p/wf/", &pages), keys[..4].to_vec());
+    }
+
     #[test]
     fn a_marker_target_prefix_must_be_sixteen_lowercase_hex() {
         assert!(is_workspace_prefix("0123456789abcdef"));
