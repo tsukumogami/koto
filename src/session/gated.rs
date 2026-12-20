@@ -26,7 +26,9 @@
 //! each request then runs on a thread of its own, and koto stops waiting at
 //! the end time. That covers writes too, and one may land after koto
 //! stopped waiting: only a command whose writes are create-only, and owed
-//! until they're seen to land, may set an end time.
+//! until they're seen to land, may set an end time. Once set it can't be
+//! moved or lifted, and it cuts off every later request of the backend, so
+//! a command that does more bucket work afterwards mustn't set one.
 
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};

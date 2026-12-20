@@ -58,9 +58,9 @@ use crate::session::SessionBackend;
 
 /// How long one run may spend before it starts no new write and waits on no
 /// bucket request. niwa runs `ensure` and then `needed` inside the 10 s a
-/// teardown waits; 6 s leaves `needed` the rest. What a run cut off here
+/// teardown waits; 5 s leaves `needed` the rest. What a run cut off here
 /// didn't write stays owed, the run exits 1, and `needed` keeps the path.
-pub const RUN_DEADLINE: Duration = Duration::from_secs(6);
+pub const RUN_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The reason an owed copy carries when the deadline stopped its put.
 const STOPPED: &str = "the run's deadline passed before it was put";

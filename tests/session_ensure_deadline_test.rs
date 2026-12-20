@@ -1,4 +1,4 @@
-//! `koto session ensure` keeps to its 6 s run deadline when the bucket
+//! `koto session ensure` keeps to its 5 s run deadline when the bucket
 //! doesn't answer (issue 1113). niwa runs it and then `koto session needed`
 //! inside 10 s, so a run that waits on the bucket past its deadline is
 //! killed before it can say what it left.
@@ -25,8 +25,8 @@ use fleet_home::{workspace_prefix, Home, Out, BUCKET, TEMPLATE};
 /// comes as far as the command can tell.
 const NEVER: Duration = Duration::from_secs(120);
 
-/// The run's 6 s deadline, with room for a loaded host.
-const ENDED_BY: Duration = Duration::from_secs(8);
+/// The run's 5 s deadline, with room for a loaded host.
+const ENDED_BY: Duration = Duration::from_secs(7);
 
 /// Start `name` in `home`'s workspace, with `env` set.
 fn init(home: &Home, env: &[(&str, &str)], name: &str) {
