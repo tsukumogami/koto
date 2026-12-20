@@ -853,7 +853,11 @@ array, so one run shows them all. The ties:
   refuses. A child whose result the source collected is read as well, and
   refuses when it can't be read or has been taken back out of its end. An
   import moves a session without its children, so the children are also
-  looked for under the workspace each `session_imported` event names.
+  looked for under the workspace each `session_imported` event names. A
+  source that a later run of its name moved aside (`run` to `run_r1`) took
+  its children with it, while its log keeps the names they were registered
+  under. A child whose session id isn't at its registered name is looked
+  for at the name the move gave it, which costs one more read per prefix.
 - **A child the bucket has no log for** (`child_missing`, cloud backend
   only). A child's registration is written before the child exists, and a
   spawn counts as done even when the child's upload was refused. So a

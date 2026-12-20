@@ -209,7 +209,8 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         let mut gone = Gone::default();
         if let (Some(cloud), Some(prefix)) = (cloud, prefix) {
             gone.prefixes = child_prefixes(cloud, cut, prefix);
-            let found = survey(cloud, &gone.prefixes, &cut.events);
+            let found = survey(cloud, &gone.prefixes, &req.name, &cut.events);
+            gone.source = req.name.clone();
             gone.children = accept_gone(&child_gone, &found, &ties, &req.name)?;
             let open: Vec<&(String, Found)> = found
                 .iter()

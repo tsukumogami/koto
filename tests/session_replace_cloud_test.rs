@@ -2495,3 +2495,63 @@ fn a_cleanup_leaves_an_unfinished_replace_in_the_bucket() {
         }
     }
 }
+
+#[test]
+fn a_moved_aside_parents_children_are_found_under_their_present_names() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    let finalize = json!({"tasks": [{"name": "a"}], "finalize": "yes"}).to_string();
+    h.ok(
+        2,
+        &h.w1,
+        &["next", "par", "--no-cleanup", "--with-data", &finalize],
+    );
+    // Pinned, so the next run of the same name moves it aside, its child
+    // with it. Its log still registers `par.a`.
+    h.ok(2, &h.w1, &["session", "pin", "par", "--reason", "keep"]);
+    let parent = h.root.join("parent.md");
+    let v = h.json(
+        2,
+        &h.w1,
+        &[
+            "init",
+            "par",
+            "--template",
+            parent.to_str().unwrap(),
+            "--attach-live",
+            "--replace-terminal",
+        ],
+    );
+    assert_eq!(v["moved_to"], "par_r1", "{v:#}");
+    let p = h.p();
+    assert!(h.s3.object(&Hosts::log_key(&p, "par.a")).is_none());
+    assert!(h.s3.object(&Hosts::log_key(&p, "par_r1.a")).is_some());
+
+    // The new run starts a child at the name the moved parent registered.
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": [{"name": "a"}]}).to_string(),
+        ],
+    );
+    assert!(h.s3.object(&Hosts::log_key(&p, "par.a")).is_some());
+
+    // Taken back out of its end on host 2, the moved child runs again, and
+    // host 1 has no copy of it.
+    h.ok(2, &h.w1, &["rewind", "par_r1.a"]);
+    h.ok(1, &h.w1, &["status", "par_r1"]);
+    assert!(!h.sessions(1).join("par_r1.a").exists());
+    let v = refusal(&h.replace(&["par_r1"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    assert_eq!(ties.len(), 1, "only the moved parent's own child: {v:#}");
+    assert_eq!(ties[0].0, "par_r1.a");
+    assert!(ties[0].1.contains("'middle'"), "{v:#}");
+
+    // Finished again, it's no tie, though the new run's child still runs.
+    h.advance(2, "par_r1.a");
+    h.replaced(&["par_r1"]);
+}

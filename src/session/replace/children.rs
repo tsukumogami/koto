@@ -25,6 +25,11 @@
 //! is given out again when neither the host that does it nor the bucket has
 //! a session there, which doesn't show that the earlier one stopped: it may
 //! be running on a host that couldn't upload it.
+//!
+//! A parent moved aside by a later run of its name (`run` to `run_r1`) takes
+//! its children with it, and its log still registers them under the names
+//! they had. A child whose registered name doesn't hold its id is looked
+//! for at the name the move gave it, and reported under that one.
 
 use std::collections::{HashMap, HashSet};
 
@@ -76,6 +81,8 @@ impl Unread {
 /// reads once more before it seals.
 #[derive(Debug, Clone, Default)]
 pub struct Gone {
+    /// The session being replaced.
+    pub source: String,
     /// The workspace prefixes they were looked for under.
     pub prefixes: Vec<String>,
     /// Each one's registered name and session id.
@@ -94,12 +101,11 @@ impl Gone {
     /// the bucket says about it now.
     pub(super) fn back(&self, cloud: &CloudBackend) -> Option<(String, Found)> {
         self.children.iter().find_map(|(name, id)| {
-            let found = match read(cloud, &self.prefixes, name, id) {
-                Ok(None) => return None,
-                Ok(Some(child)) => child.found(cloud),
-                Err(e) => Found::Unreadable(e),
-            };
-            Some((name.clone(), found))
+            match read(cloud, &self.prefixes, &self.source, name, id) {
+                Ok(None) => None,
+                Ok(Some(child)) => Some((name.clone(), child.found(cloud))),
+                Err(e) => Some((name.clone(), Found::Unreadable(e))),
+            }
         })
     }
 }
@@ -123,10 +129,15 @@ pub fn refused_name(name: &str, found: Option<&Found>) -> Value {
     json!({"name": name, "status": status, "detail": detail})
 }
 
-/// Every child registered in `events`, at any depth and in any epoch, with
-/// what the bucket says about it. `prefixes` are the workspace prefixes a
-/// child can live under, the likeliest first.
-pub fn survey(cloud: &CloudBackend, prefixes: &[String], events: &[Event]) -> Vec<(String, Found)> {
+/// Every child registered in `events`, the log of `source`, at any depth and
+/// in any epoch, with what the bucket says about it. `prefixes` are the
+/// workspace prefixes a child can live under, the likeliest first.
+pub fn survey(
+    cloud: &CloudBackend,
+    prefixes: &[String],
+    source: &str,
+    events: &[Event],
+) -> Vec<(String, Found)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut todo = registered(events);
@@ -136,16 +147,19 @@ pub fn survey(cloud: &CloudBackend, prefixes: &[String], events: &[Event]) -> Ve
             if !seen.insert(child.id.clone()) {
                 continue;
             }
-            let found = match read(cloud, prefixes, &child.name, &child.id) {
+            let mut name = child.name;
+            let found = match read(cloud, prefixes, source, &name, &child.id) {
                 Ok(None) if child.collected => Found::Finished,
                 Ok(None) => Found::Missing { id: child.id },
                 Ok(Some(log)) => {
                     below.extend(registered(&log.events));
-                    log.found(cloud)
+                    let found = log.found(cloud);
+                    name = log.name;
+                    found
                 }
                 Err(e) => Found::Unreadable(e),
             };
-            out.push((child.name, found));
+            out.push((name, found));
         }
         todo = below;
     }
@@ -196,15 +210,49 @@ fn registered(events: &[Event]) -> Vec<Registered> {
 
 /// A child's log as the bucket holds it.
 struct Child {
+    /// The name it was found under.
+    name: String,
     /// `<prefix>/<name>/`.
     place: String,
     header: StateFileHeader,
     events: Vec<Event>,
 }
 
-/// The registered child `name` with session id `id`, from the first of
-/// `prefixes` that holds it, or `None` when none does.
+/// The name a child registered as `name` has once the top-level session
+/// above it is called `source`: a move renames the part before the first
+/// `.` and nothing else. `None` when that is the name it already has.
+fn moved_name(source: &str, name: &str) -> Option<String> {
+    let (top, rest) = name.split_once('.')?;
+    (top != source).then(|| format!("{source}.{rest}"))
+}
+
+/// The child registered as `name` with session id `id` below `source`: under
+/// that name or, when no prefix holds the id there, under the name a move of
+/// `source` gave it. `None` when neither does. A read that failed counts
+/// only when the child wasn't found.
 fn read(
+    cloud: &CloudBackend,
+    prefixes: &[String],
+    source: &str,
+    name: &str,
+    id: &str,
+) -> Result<Option<Child>, Unread> {
+    let registered = read_at(cloud, prefixes, name, id);
+    if matches!(registered, Ok(Some(_))) {
+        return registered;
+    }
+    let Some(moved) = moved_name(source, name) else {
+        return registered;
+    };
+    match read_at(cloud, prefixes, &moved, id) {
+        Ok(None) => registered,
+        found => found,
+    }
+}
+
+/// The session named `name` with session id `id`, from the first of
+/// `prefixes` that holds it, or `None` when none does.
+fn read_at(
     cloud: &CloudBackend,
     prefixes: &[String],
     name: &str,
@@ -230,6 +278,7 @@ fn read(
         };
         if header.session_id == id {
             return Ok(Some(Child {
+                name: name.to_string(),
                 place: format!("{prefix}/{name}/"),
                 header,
                 events: pulled.events,
@@ -331,6 +380,16 @@ mod tests {
             .into_iter()
             .map(|c| (c.id, c.collected))
             .collect()
+    }
+
+    #[test]
+    fn a_move_renames_only_the_top_of_a_childs_name() {
+        assert_eq!(moved_name("run", "run.a"), None);
+        assert_eq!(moved_name("run_r1", "run.a").as_deref(), Some("run_r1.a"));
+        assert_eq!(
+            moved_name("run_r1", "run.a.b").as_deref(),
+            Some("run_r1.a.b")
+        );
     }
 
     #[test]
