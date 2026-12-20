@@ -526,6 +526,16 @@ fn init_supersede_rerun_finishes_a_crashed_start_copy() {
         }
         let written = out["start_copy"]["written"].as_u64().unwrap() as usize;
         assert_eq!(written, 4 - survivors.len(), "{state}: {out}");
+        // A run that found the copy already finished says so, rather than
+        // reading as a copy of an empty area.
+        let already = state == "marker";
+        assert_eq!(
+            out["start_copy"]["already_complete"]
+                .as_bool()
+                .unwrap_or(false),
+            already,
+            "{state}: {out}"
+        );
         assert!(env.marker("coord-s2", &csid).is_file(), "{state}");
         assert!(!env.owed_mark("coord-s2").exists(), "{state}");
     }
@@ -592,6 +602,53 @@ fn init_supersede_writes_the_owed_mark_before_listing() {
         env.session_id("coord-s2").as_str()
     );
     assert!(env.area("coord-s2").is_empty());
+}
+
+/// When the owed signal can't be written, no mark is written either, and
+/// the copy fails with it: nothing would record the copy as owed, so
+/// `koto session needed` would clear `coord` with its entries never copied.
+/// init refuses `start_copy_unrecorded`, exit 1, with `coord` fenced and
+/// `coord-s2` created; the same command run again records and finishes the
+/// copy. The test seam makes every write of the signal fail.
+#[test]
+fn init_supersede_refuses_a_start_copy_it_cant_record_and_a_rerun_finishes_it() {
+    let env = Env::new();
+    a_coordinator(&env, 2);
+    let csid = env.session_id("coord");
+    let out = env.supersede_env(
+        "coord-s2",
+        "coord",
+        &[("KOTO_TEST_DECISIONS_FAULT", "start_copy_owed_unwritable")],
+    );
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    let body = out.json();
+    assert_eq!(body["code"], "start_copy_unrecorded", "{body}");
+    assert_eq!(body["retryable"], true, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Run the same command again"),
+        "{body}"
+    );
+    assert!(out.stderr.contains("owed signal"), "{}", out.stderr);
+    assert!(!env.marker("coord-s2", &csid).exists());
+    assert!(!env.owed_mark("coord-s2").exists());
+    assert!(env.area("coord-s2").is_empty());
+    let signal = env
+        .sessions()
+        .join("coord-s2/ctx/koto/children-start-owed")
+        .join(&csid);
+    assert!(!signal.exists());
+
+    let out = env.supersede("coord-s2", "coord");
+    assert_eq!(out["outcome"], "unchanged", "{out}");
+    assert_eq!(out["start_copy"]["entries"], 2, "{out}");
+    assert_eq!(out["start_copy"]["written"], 2, "{out}");
+    assert!(env.marker("coord-s2", &csid).is_file());
+    assert!(signal.is_file());
+    assert!(!env.owed_mark("coord-s2").exists());
+    assert_eq!(env.area("coord-s2").len(), 2);
 }
 
 /// `coord-s2` superseding `coord`, with four entries, left as a crash

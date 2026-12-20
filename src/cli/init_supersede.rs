@@ -26,8 +26,10 @@
 //!    re-run writes it.
 //! 3. **Create.** SUCC is created with the minted id and its continues
 //!    relation, unless an earlier run of this command already created it.
-//!    Then the start-copy's owed mark, `<koto root>/fleet/owed-start-copy/
-//!    SUCC`, is written, so the copy of step 6 is owed from here on.
+//!    Then the start-copy's owed record is written: the owed signal
+//!    `koto/children-start-owed/<PRED session id>` in SUCC, then the owed
+//!    mark `<koto root>/fleet/owed-start-copy/SUCC`, so the copy of step 6
+//!    is owed from here on.
 //! 4. **Carry.** Every key under each `--carry` prefix is copied from PRED
 //!    into SUCC, skipping keys SUCC already holds with the same value, and
 //!    then `koto/superseded-carry-complete` is written in SUCC. A re-run
@@ -38,10 +40,15 @@
 //!    area is put in SUCC, nested under PRED's name, then
 //!    `koto/children-start-complete/<PRED session id>` is written in SUCC
 //!    and the owed mark removed ([`crate::decisions::children::start_copy`]).
-//!    A re-run puts only what is missing. A line whose area would pass
-//!    100,000 entries refuses `start_copy_over_cap`, exit 3, with the mark
-//!    left; any other failure is a warning, the output's `start_copy` is
-//!    `"owed"`, and SUCC's next tick or `koto session ensure` finishes it.
+//!    A re-run puts only what is missing; one that finds the completion
+//!    marker already there reports `"already_complete": true`. A line whose
+//!    area would pass 100,000 entries refuses `start_copy_over_cap`, exit 3,
+//!    with the mark left. A copy that didn't finish while neither the owed
+//!    signal nor the mark could be written refuses `start_copy_unrecorded`,
+//!    exit 1: nothing else would finish it or keep PRED, and running the
+//!    same command again does both. Any other failure is a warning, the
+//!    output's `start_copy` is `"owed"`, and SUCC's next tick or `koto
+//!    session ensure` finishes it.
 //!
 //! Nothing is created before the fence, so every refusal writes nothing.
 //!
@@ -654,12 +661,22 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
     // command: from here on the copy is owed, and the successor's next tick
     // or `koto session ensure` finishes it if this run doesn't.
     let line = start_copy_line(backend, pred, name, &session_id, pulled.as_ref());
+    // Whether the copy is recorded as owed: the owed signal is in S, or this
+    // line's mark is on this host. Tracked here, from what the writes
+    // answered, because step 6 must refuse when the copy didn't finish and
+    // nothing recorded it: `koto session needed` would then clear P, and no
+    // tick or `ensure` would know to finish the copy.
+    let mut owed_recorded = false;
     if let Ok(line) = &line {
-        if let Err(e) = start_copy::owe(backend, line) {
-            eprintln!(
-                "koto: warning: init: the start-copy's owed mark for '{name}' couldn't be \
-                 written: {e}"
-            );
+        match start_copy::owe(backend, line) {
+            Ok(()) => owed_recorded = true,
+            Err(e) => {
+                owed_recorded = e.recorded;
+                eprintln!(
+                    "koto: warning: init: the start-copy's owed record for '{name}' couldn't be \
+                     written: {e}"
+                );
+            }
         }
     }
 
@@ -690,14 +707,21 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         }
     }
 
-    // 6. Start-copy, after the ring so a refusal here never skips it. Only
-    // the cap refuses: the successor exists and works, and any other
+    // 6. Start-copy, after the ring so a refusal here never skips it. The
+    // cap refuses, and so does a copy that didn't finish with nothing
+    // recording it as owed. The successor exists and works, and any other
     // failure is finished by its next tick or `koto session ensure`, so it
     // is reported and the command succeeds.
+    let line_read = line.is_ok();
     let start_copy = match line
         .map_err(StartCopyError::Failed)
         .and_then(|line| start_copy::run(backend, &line))
     {
+        Ok(done) if done.already_complete => serde_json::json!({
+            "entries": done.entries,
+            "written": done.written,
+            "already_complete": true,
+        }),
         Ok(done) => serde_json::json!({"entries": done.entries, "written": done.written}),
         Err(StartCopyError::OverCap { entries, cap }) => refuse(
             "start_copy_over_cap",
@@ -711,6 +735,14 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
             serde_json::json!({"cap": cap, "entries": entries}),
         ),
         Err(e) => {
+            // `run` writes the signal and the mark first, so any failure
+            // past that step leaves them written; only `Unrecorded` (or a
+            // line that couldn't be built, so `run` never ran) says it
+            // didn't get that far.
+            let run_recorded = line_read && !matches!(e, StartCopyError::Unrecorded(_));
+            if !owed_recorded && !run_recorded {
+                refuse_start_copy_unrecorded(pred, name, &e);
+            }
             start_copy::warn_owed("init", name, &e);
             serde_json::json!("owed")
         }
@@ -918,6 +950,29 @@ fn start_copy_line(
         succ: StoreReads::new(backend).local_place(name),
         succ_sid: session_id.to_string(),
     })
+}
+
+/// The refusal for a start-copy that didn't finish when nothing recorded it
+/// as owed: neither the owed signal in the successor nor the mark on this
+/// host was written. Left as a warning, `koto session needed` would find no
+/// signal and clear the predecessor while entries of its area are missing
+/// from the successor, and no tick or `ensure` would finish the copy. A
+/// re-run finds the fence naming the successor, skips the create and the
+/// finished carry, and writes the record and the copy again. Exit 1: the
+/// same command clears it once the write that failed succeeds. The cause
+/// goes to stderr only, since it may hold the bucket's own text.
+fn refuse_start_copy_unrecorded(pred: &str, name: &str, e: &StartCopyError) -> ! {
+    eprintln!("koto: init: the start-copy of '{name}' couldn't be recorded as owed: {e}");
+    refuse(
+        "start_copy_unrecorded",
+        format!(
+            "--supersede: '{pred}' is fenced and '{name}' exists, but the start-copy didn't \
+             finish and couldn't be recorded as owed, so nothing would finish it later. Run the \
+             same command again to record and finish it"
+        ),
+        EXIT_RETRYABLE,
+        serde_json::json!({"superseded": pred, "name": name, "retryable": true}),
+    )
 }
 
 /// The refusal for a marker that couldn't be written once the fence is in

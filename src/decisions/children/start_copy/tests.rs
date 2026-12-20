@@ -107,7 +107,8 @@ fn each_entry_lands_under_the_predecessor_create_only() {
         done,
         Done {
             entries: 1,
-            written: 1
+            written: 1,
+            already_complete: false,
         }
     );
 
@@ -138,7 +139,8 @@ fn completion_then_mark_removed() {
         run_counting(&t, &line, &mut by).unwrap(),
         Done {
             entries: 0,
-            written: 0
+            written: 0,
+            already_complete: true,
         }
     );
     assert_eq!((by.admits, by.puts), (0, 0));
@@ -157,7 +159,8 @@ fn an_unlinked_entry_is_not_copied() {
         done,
         Done {
             entries: 0,
-            written: 0
+            written: 0,
+            already_complete: false,
         }
     );
     assert!(t.children_files("succ").is_empty());
@@ -183,7 +186,8 @@ fn a_failed_put_writes_no_completion_marker() {
         done,
         Done {
             entries: 2,
-            written: 1
+            written: 1,
+            already_complete: false,
         }
     );
     assert!(marker_path(&t, &line).is_file());
@@ -210,7 +214,8 @@ fn a_rerun_puts_only_missing_keys() {
         done,
         Done {
             entries: 3,
-            written: 2
+            written: 2,
+            already_complete: false,
         }
     );
     assert_eq!(by.puts, 2, "only the missing keys are put");
@@ -258,6 +263,82 @@ fn the_mark_comes_before_the_listing() {
     assert_eq!(mark.pred_session_id, line.pred_sid);
     assert_eq!(mark.successor_session_id, line.succ_sid);
     assert!(t.children_files("succ").is_empty());
+}
+
+/// Make S's `ctx/koto` read-only (so the owed signal can't be written),
+/// run `f`, and restore it.
+fn with_signal_unwritable<R>(t: &Tree, succ: &str, f: impl FnOnce() -> R) -> R {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = t.ctx(succ).join("koto");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let got = f();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    got
+}
+
+/// With the owed signal unwritable and no mark here, nothing records the
+/// copy as owed: `owe` says so, the start-copy fails as `Unrecorded`
+/// before it lists anything, and no mark is left behind.
+#[test]
+fn an_unwritable_signal_with_no_mark_leaves_the_copy_unrecorded() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 1);
+    let owed = with_signal_unwritable(&t, "succ", || owe(&t.backend, &line));
+    assert!(matches!(&owed, Err(f) if !f.recorded), "{owed:?}");
+    assert!(!has_mark(t.local(), "succ"), "no mark without the signal");
+
+    let mut by = Counting::new(&t.backend);
+    let got = with_signal_unwritable(&t, "succ", || run_counting(&t, &line, &mut by));
+    assert!(matches!(got, Err(StartCopyError::Unrecorded(_))), "{got:?}");
+    assert_eq!((by.admits, by.puts), (0, 0));
+    assert!(!has_mark(t.local(), "succ"));
+    assert!(!marker_path(&t, &line).exists());
+
+    // Once the signal can be written, the same run records and finishes it.
+    run(&t.backend, &line).unwrap();
+    assert!(marker_path(&t, &line).is_file());
+}
+
+/// This line's mark already here records the copy as owed (the run that
+/// wrote it wrote the signal first), so `owe` asks nothing more and
+/// succeeds even while the signal can't be written. A mark naming another
+/// session is no record of this copy: the signal is still written, and the
+/// failure that follows says the copy is recorded.
+#[test]
+fn owe_counts_only_this_lines_mark_or_the_signal_as_a_record() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (line, _, _) = a_parent(&t, 1);
+    owe(&t.backend, &line).unwrap();
+    let signal = key_path(&t.ctx("succ"), &owed_key(&line.pred_sid).unwrap());
+    std::fs::remove_file(&signal).unwrap();
+    let again = with_signal_unwritable(&t, "succ", || owe(&t.backend, &line));
+    assert_eq!(again, Ok(()));
+
+    let other = Line {
+        succ_sid: "s-a-later-succ".to_string(),
+        ..line.clone()
+    };
+    let got = owe(&t.backend, &other);
+    assert!(matches!(&got, Err(f) if f.recorded), "{got:?}");
+    assert!(signal.is_file(), "the signal records the other line's copy");
+    // The start-copy tells the same apart: recorded, so `Failed`, not
+    // `Unrecorded`, and the mark it couldn't replace is left as it is.
+    let got = run(&t.backend, &other);
+    assert!(matches!(got, Err(StartCopyError::Failed(_))), "{got:?}");
+    assert_eq!(
+        read_mark(t.local(), "succ")
+            .unwrap()
+            .unwrap()
+            .successor_session_id,
+        line.succ_sid
+    );
 }
 
 #[test]
@@ -314,7 +395,8 @@ fn a_tick_finishes_from_the_mark() {
         done,
         Some(Done {
             entries: 2,
-            written: 1
+            written: 1,
+            already_complete: false,
         })
     );
     assert!(marker_path(&t, &line).is_file());
@@ -474,7 +556,8 @@ fn put_copy_window_listing_first() {
         run(&t.backend, &line).unwrap(),
         Done {
             entries: 0,
-            written: 0
+            written: 0,
+            already_complete: false,
         }
     );
     let id = t.write("child", "raise").unwrap().id;
@@ -496,7 +579,8 @@ fn put_copy_window_recheck_first() {
         done,
         Done {
             entries: 1,
-            written: 0
+            written: 0,
+            already_complete: false,
         }
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -583,7 +667,8 @@ fn start_copy_doesnt_wait_on_a_predecessor_never_owed_a_copy() {
         done,
         Done {
             entries: 0,
-            written: 0
+            written: 0,
+            already_complete: false,
         }
     );
     assert!(marker_path(&t, &second).is_file());

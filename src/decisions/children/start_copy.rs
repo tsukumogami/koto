@@ -24,7 +24,10 @@
 //!    written before anything is listed or put, so a crash past this point
 //!    leaves a mark the next tick of S or `koto session ensure` finishes
 //!    from. The mark is this host's; the signal is in S's own store, where a
-//!    later successor of S reads it from any host.
+//!    later successor of S, and `koto session needed`, read it from any
+//!    host. When neither can be written nothing records the copy as owed
+//!    ([`StartCopyError::Unrecorded`]), and `koto init --supersede` refuses
+//!    rather than report the copy as owed.
 //! 2. P's area is listed once and S's once. A line whose entries would put
 //!    more than [`MAX_START_COPY_ENTRIES`] in S is refused before any copy
 //!    is read; the mark stays, so the refusal stays visible.
@@ -33,20 +36,25 @@
 //! 4. Once every entry is in S, `koto/children-start-complete/<P-session-id>`
 //!    is written in S, create-only, and only then is the mark removed. The
 //!    completion marker is never written while an entry is missing; `koto
-//!    session needed` keeps P until it exists.
+//!    session needed` keeps P while S holds the owed signal without it.
 //!
 //! # Earlier runs of the line
 //!
-//! The design has S list the areas of every earlier member of P's line as
-//! well as P's own. This module uses a simpler rule that loses nothing
-//! either: S's start-copy waits, owed and with no completion marker, while
-//! P's own start-copy of its predecessor is owed and unfinished
-//! ([`StartCopyError::Waiting`]): P's owed mark is on this host, or P holds
-//! an owed signal with no completion marker beside it. Once P's is
-//! finished, P's area holds every entry of the line (P waited for its own
-//! predecessor in turn), so listing P's area alone is enough. A P with no
-//! owed signal and no mark was never owed a start-copy (a line from a koto
-//! that had none), so S doesn't wait for it.
+//! S lists only P's area. Its start-copy waits, owed, with nothing listed
+//! and no completion marker, while P's own start-copy of its predecessor is
+//! owed and unfinished ([`StartCopyError::Waiting`]): P's owed mark is on
+//! this host, or P holds an owed signal with no completion marker beside
+//! it. Once P's is finished, P's area holds every entry of the line (P
+//! waited for its own predecessor in turn), so listing P's area alone is
+//! enough. A P with no owed signal and no mark was never owed a start-copy,
+//! so S doesn't wait for it.
+//!
+//! That last rule leaves one known gap. A run made by a koto that had no
+//! start-copy writes no owed signal, so when such a run sits in the middle
+//! of a line, its successor doesn't wait and lists only that run's area:
+//! entries still sitting in an earlier run's area aren't copied. Only a
+//! line that crossed a koto version without the start-copy is affected; a
+//! line made wholly by a koto with it always leaves the signal.
 //!
 //! Copying an earlier run's entries straight into S isn't something S can
 //! do on its own. Such an entry belongs in S under P's segments with `via`
@@ -56,8 +64,9 @@
 //! a record P's finished area later offers, so the record would be held
 //! twice under hash-suffixed keys.
 //!
-//! While S waits nothing is lost: `koto session needed` keeps P until S's
-//! completion marker exists, and keeps P's predecessor until P's does. P's
+//! While S waits nothing is lost: `koto session needed` keeps P while S's
+//! owed signal has no completion marker beside it, and keeps P's
+//! predecessor while P's signal has none. P's
 //! start-copy is finished from its own owed mark (P's tick or `koto session
 //! ensure`, which runs a waiting successor again once its predecessor's
 //! copy lands), and S's next try then copies P's whole area. A copy written
@@ -111,8 +120,12 @@ const VERSION: u32 = 1;
 const MAX_MARK_BYTES: usize = 4096;
 
 /// The test seam that lowers the cap to [`SMALL_CAP`], read only by a
-/// debug build ([`crate::cli::decisions::fault`]).
+/// debug build ([`crate::decisions::fault`]).
 const CAP_FAULT: &str = "start_copy_cap_small";
+
+/// The test seam that makes every write of the owed signal fail, so a test
+/// can reach a start-copy that couldn't be recorded as owed.
+const OWED_FAULT: &str = "start_copy_owed_unwritable";
 
 /// The cap [`CAP_FAULT`] sets.
 const SMALL_CAP: usize = 2;
@@ -166,6 +179,27 @@ pub(crate) struct Done {
     pub entries: usize,
     /// How many this run put (a key already holding the entry isn't one).
     pub written: usize,
+    /// S already held the completion marker, so this run listed and put
+    /// nothing: an earlier run finished the copy. `entries` and `written`
+    /// are then 0 and say nothing about P's area.
+    pub already_complete: bool,
+}
+
+/// Why [`owe`] failed, and whether the copy is recorded as owed anyway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OweFailed {
+    /// The owed signal is in S (this run wrote it, or found it there), or
+    /// this host already held this line's mark: something a later tick,
+    /// `koto session ensure` or `koto session needed` reads still says the
+    /// copy is owed. False when nothing was recorded at all.
+    pub recorded: bool,
+    pub why: String,
+}
+
+impl std::fmt::Display for OweFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// Why a start-copy didn't finish. The owed mark stays in every case.
@@ -181,6 +215,10 @@ pub(crate) enum StartCopyError {
     /// may still lack entries of the line: nothing was listed or put, and
     /// no completion marker was written. Why, naming the session.
     Waiting(String),
+    /// Neither the owed signal nor the mark could be written, so nothing
+    /// records that the copy is owed: no tick, `ensure` or `needed` would
+    /// know to finish it or to keep P. Nothing was listed or put.
+    Unrecorded(String),
     /// A read or a write the copy needs failed before any entry was judged.
     Failed(String),
 }
@@ -202,14 +240,16 @@ impl std::fmt::Display for StartCopyError {
                     if failed.len() == 1 { "y" } else { "ies" }
                 )
             }
-            StartCopyError::Waiting(why) | StartCopyError::Failed(why) => f.write_str(why),
+            StartCopyError::Waiting(why)
+            | StartCopyError::Unrecorded(why)
+            | StartCopyError::Failed(why) => f.write_str(why),
         }
     }
 }
 
 /// The cap a start-copy is held to.
 pub(crate) fn cap() -> usize {
-    if crate::cli::decisions::fault(CAP_FAULT) {
+    if crate::decisions::fault(CAP_FAULT) {
         SMALL_CAP
     } else {
         MAX_START_COPY_ENTRIES
@@ -416,6 +456,9 @@ pub(crate) fn owed_key(pred_sid: &str) -> Option<String> {
 fn write_owed(backend: &Backend, line: &Line) -> Result<(), String> {
     let key = owed_key(&line.pred_sid)
         .ok_or_else(|| "the predecessor's session id can't name a key".to_string())?;
+    if crate::decisions::fault(OWED_FAULT) {
+        return Err("the owed signal can't be written: refused by the test seam".to_string());
+    }
     let body = serde_json::to_vec(&serde_json::json!({
         "v": VERSION,
         "pred": line.pred.name,
@@ -554,29 +597,46 @@ fn mark_of(line: &Line, holder: &Holder) -> OwedMark {
 /// Write `line`'s owed signal in S and its owed mark, and nothing else:
 /// `koto init --supersede` writes them right after the create, so a carry
 /// or a crash between there and the start-copy still leaves the copy owed
-/// and visible.
-pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), String> {
-    let holder = pred_holder(backend, line)?;
+/// and visible. On failure, [`OweFailed::recorded`] says whether the copy is
+/// recorded as owed all the same.
+pub(crate) fn owe(backend: &Backend, line: &Line) -> Result<(), OweFailed> {
+    let holder = pred_holder(backend, line).map_err(|why| OweFailed {
+        recorded: false,
+        why,
+    })?;
     owe_as(backend, line, &holder)
 }
 
 /// [`owe`] with P's holder already built. The signal comes first: a mark on
 /// this host with no signal in S would let a later successor on another
-/// host go on without waiting. When the mark is already here, the run that
-/// wrote it wrote the signal first, so nothing more is asked of the bucket.
-fn owe_as(backend: &Backend, line: &Line, holder: &Holder) -> Result<(), String> {
+/// host go on without waiting. When this line's mark is already here, the
+/// run that wrote it wrote the signal first, so nothing more is asked of
+/// the bucket. A mark naming another line (or one that can't be read) is
+/// no record of this copy, so the signal is still written; the mark's own
+/// write then refuses, and the signal alone records the copy as owed.
+fn owe_as(backend: &Backend, line: &Line, holder: &Holder) -> Result<(), OweFailed> {
     let local = local_of(backend);
-    if !has_mark(local, &line.succ.name) {
-        write_owed(backend, line)?;
+    let mark = mark_of(line, holder);
+    if read_mark(local, &line.succ.name).ok().flatten().as_ref() == Some(&mark) {
+        return Ok(());
     }
-    write_mark(local, &line.succ.name, &mark_of(line, holder))
+    write_owed(backend, line).map_err(|why| OweFailed {
+        recorded: false,
+        why,
+    })?;
+    write_mark(local, &line.succ.name, &mark).map_err(|why| OweFailed {
+        recorded: true,
+        why,
+    })
 }
 
 // ===== Late copies =====
 
-/// `receiver`'s supersede marker, with one `stat` locally or one GET in the
-/// bucket. `Ok(None)` when it has none. A marker that is there and can't be
-/// read or checked is `Err`, never taken as absent.
+/// `receiver`'s supersede marker: one `stat` locally (and a read when the
+/// file is there); in the bucket, one listing of the marker's exact key,
+/// and a GET only when that listing names it. `Ok(None)` when it has none.
+/// A marker that is there and can't be read or checked is `Err`, never
+/// taken as absent.
 fn marker_of(backend: &Backend, receiver: &Place) -> Result<Option<SupersedeMarker>, String> {
     match backend {
         Backend::Local(local) => marker::read(&local.ctx_path(&receiver.name)),
@@ -627,7 +687,8 @@ fn sender_of(key: &CopyKey, bytes: &[u8]) -> Result<Holder, String> {
 /// put into the successor too, create-only. It is built as the start-copy
 /// builds it (an envelope under the predecessor's segments, at the same
 /// carried key, with the same bytes), so a copy both of them reach lands
-/// once. With no marker this is one `stat` or one GET. A missing
+/// once. With no marker this is one `stat` locally, or in the bucket one
+/// listing of the marker's exact key and no GET. A missing
 /// successor, or one under another id, hands nothing over and nothing is
 /// put.
 ///
@@ -786,9 +847,19 @@ pub(crate) fn run_with(
 ) -> Result<Done, StartCopyError> {
     let failed = StartCopyError::Failed;
     let local = local_of(backend);
-    let holder = pred_holder(backend, line).map_err(failed)?;
-    // 1. The signal and the mark, before anything is listed or put.
-    owe_as(backend, line, &holder).map_err(failed)?;
+    // Nothing is written before the holder is built, so its failure leaves
+    // the copy unrecorded, as a failed signal write does.
+    let holder = pred_holder(backend, line).map_err(StartCopyError::Unrecorded)?;
+    // 1. The signal and the mark, before anything is listed or put. The
+    // caller is told apart whether anything recorded the copy as owed:
+    // `koto init --supersede` refuses when nothing did.
+    owe_as(backend, line, &holder).map_err(|f| {
+        if f.recorded {
+            StartCopyError::Failed(f.why)
+        } else {
+            StartCopyError::Unrecorded(f.why)
+        }
+    })?;
 
     // 2. Already finished: a crash came between the marker and the mark's
     // removal.
@@ -798,6 +869,7 @@ pub(crate) fn run_with(
             return Ok(Done {
                 entries: 0,
                 written: 0,
+                already_complete: true,
             });
         }
         Complete::Absent => {}
@@ -910,6 +982,7 @@ pub(crate) fn run_with(
     Ok(Done {
         entries: wanted.len(),
         written,
+        already_complete: false,
     })
 }
 
