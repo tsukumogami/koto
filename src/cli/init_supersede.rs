@@ -641,6 +641,9 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
             // nothing records its copies as owed, so a marker seen before
             // the record (between here and the signal of step 3b) would
             // let it clear the predecessor while its copies are only here.
+            // A stop between the fence and the record leaves the fence
+            // alone, which `needed` reads as undecided and names this
+            // command to run again.
             owe_record(backend, pred, name, pulled.as_ref(), &fence);
             // 2b. The marker, after the record and before the create.
             let marker = SupersedeMarker::new(&fence, through);
@@ -1044,9 +1047,11 @@ fn owe_record(
 ///
 /// A record already there is left unread: only a run of this command writes
 /// one, after the fence, naming the successor that fence names, which is
-/// this one. Asking with a `stat` or one listing ([`start_copy::has_record`])
-/// keeps a re-run from reading `pred`'s context in the bucket again; one
-/// that can't answer goes on to the create-only write, which settles it.
+/// this one. It is asked about with a `stat` or one listing of its key
+/// ([`start_copy::has_record`]) rather than read, because a re-run is how a
+/// stopped carry finishes, and it should read again only the keys that
+/// carry still lacks, not `pred`'s context in the bucket. A check that
+/// can't answer goes on to the create-only write, which settles it.
 fn owe_record_on_rerun(
     backend: &Backend,
     pred: &str,

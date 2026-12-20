@@ -608,8 +608,10 @@ pub(crate) fn read_record(ctx_dir: &std::path::Path) -> Result<Option<OwedRecord
 /// Whether P at `pred` holds an owed record, without reading it: one
 /// `stat` in this host's store, or in the bucket (when `pred` names a
 /// workspace prefix under the cloud backend) one listing of its exact key.
-/// A re-run of `koto init --supersede` asks this first, so a record its
-/// earlier run wrote costs no GET.
+/// A re-run of `koto init --supersede` asks this first, so finding the
+/// record its earlier run wrote doesn't read P's context in the bucket
+/// again: a re-run is how a stopped carry finishes, and it reads only what
+/// that carry still lacks.
 pub(crate) fn has_record(backend: &Backend, pred: &Place) -> Result<bool, String> {
     match backend {
         Backend::Cloud(cloud) if !pred.prefix.is_empty() => {

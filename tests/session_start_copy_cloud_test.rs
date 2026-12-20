@@ -608,6 +608,56 @@ fn session_needed_keeps_a_predecessor_on_its_owed_record_alone() {
     assert!(!said.contains("successor"), "{said}");
 }
 
+/// A host whose copy of the predecessor predates its fence still keeps it:
+/// the fence, the owed record and the marker went into the bucket from the
+/// host that ran `init --supersede`, and this host never pulled them. Its
+/// log here shows no fence, so the owed record is asked of the bucket
+/// anyway, and with the successor's completion marker missing the
+/// predecessor is kept. Once the marker is there, it is released.
+#[test]
+fn session_needed_keeps_a_predecessor_whose_copy_here_predates_its_fence() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.init("worker", Some("coord"));
+    let id = h.raise("worker", "q1", "coord");
+    h.moot("worker", &id);
+    let csid = h.session_id("coord");
+    let log = h.sessions().join("coord").join("koto-coord.state.jsonl");
+    let unfenced = std::fs::read(&log).unwrap();
+    h.supersede("coord-s2", "coord");
+    let record = h.ctx("coord", RECORD);
+    assert!(
+        h.s3.object(&record).is_some(),
+        "no owed record in the bucket"
+    );
+    let done = h.ctx("coord-s2", &format!("koto/children-start-complete/{csid}"));
+    let bytes = h.s3.object(&done).expect("the marker isn't in the bucket");
+    h.s3.remove(&done);
+    // This host as one that never pulled the fence or the successor.
+    std::fs::remove_dir_all(h.sessions().join("coord-s2")).unwrap();
+    std::fs::write(&log, &unfenced).unwrap();
+    for key in [RECORD, "koto/superseded-by"] {
+        let _ = std::fs::remove_file(h.sessions().join("coord/ctx").join(key));
+    }
+    let ws = h.ws.to_str().unwrap();
+
+    h.s3.clear_requests();
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains(KEPT), "{}\n{}", out.stdout, out.stderr);
+    let asked: Vec<fake_s3::Request> =
+        h.s3.requests()
+            .into_iter()
+            .filter(|r| r.list_prefix.as_deref() == Some(record.as_str()))
+            .collect();
+    assert_eq!(asked.len(), 1, "{asked:#?}");
+
+    h.s3.put(&done, &bytes);
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(!said.contains("successor"), "{said}");
+}
+
 /// The owed record is put beside the predecessor's state object with
 /// `If-None-Match: *`, after the fence and before the supersede marker.
 #[test]

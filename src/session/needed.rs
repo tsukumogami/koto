@@ -423,7 +423,7 @@ fn judge(
     // decision copies: until then they may be nowhere else. A kept one
     // answers before anything undecided does, as every keeper above does.
     let handover = start_copy::look(base, &under, bucket);
-    if let Some(answer @ Answer::Needed(_)) = handover {
+    if let Some(answer @ Answer::Needed(_)) = handover.answer {
         return answer;
     }
     if let Some(first) = undecided.first() {
@@ -441,10 +441,15 @@ fn judge(
         };
         return Answer::Undecided(format!("can't decide{count}: {why}"));
     }
-    if let Some(answer) = handover {
+    if let Some(answer) = handover.answer {
         return answer;
     }
-    copies::look(base, &under, &no_copies, bucket).unwrap_or(Answer::NotNeeded)
+    // A session whose copy here shows no fence, and whose owed record the
+    // bucket couldn't be asked about, is undecided only once the open
+    // copies keep nothing and leave nothing undecided themselves.
+    copies::look(base, &under, &no_copies, bucket)
+        .or(handover.unchecked)
+        .unwrap_or(Answer::NotNeeded)
 }
 
 /// One session under the path, in the order the line names them.

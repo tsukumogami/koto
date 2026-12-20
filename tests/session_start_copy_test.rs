@@ -1071,9 +1071,16 @@ fn session_needed_keeps_a_predecessor_whose_owed_signal_failed() {
 
 /// An owed record that can't be written refuses `persistence_error`, exit
 /// 3, with the predecessor fenced and neither its marker nor the successor
-/// written; the same command run again writes both and finishes.
+/// written. `koto session needed` can't release a predecessor fenced with
+/// neither record nor marker: it is undecided, exit 2, and the line names
+/// the command to run again. That run writes both; here its copy can't read
+/// the predecessor's area, so the copy stays owed and the predecessor kept
+/// until the successor's next tick finishes it, and then it is released.
 #[test]
 fn init_supersede_refuses_an_owed_record_it_cant_write() {
+    if is_root() {
+        return;
+    }
     let env = Env::new();
     let csid = a_settled_coordinator(&env);
     let out = env.supersede_env(
@@ -1086,12 +1093,35 @@ fn init_supersede_refuses_an_owed_record_it_cant_write() {
     assert!(!env.record("coord").exists());
     assert!(!env.sessions().join("coord/ctx/koto/superseded-by").exists());
     assert!(!env.sessions().join("coord-s2").exists());
+    let log = std::fs::read_to_string(env.sessions().join("coord/koto-coord.state.jsonl")).unwrap();
+    assert!(log.contains("session_superseded"), "coord isn't fenced");
 
-    let out = env.supersede("coord-s2", "coord");
-    assert_eq!(out["outcome"], "unchanged", "{out}");
-    assert_eq!(out["marker"], "written", "{out}");
+    let stopped = env.needed();
+    assert_eq!(stopped.code, 2, "{}\n{}", stopped.stdout, stopped.stderr);
+    let said = format!("{}{}", stopped.stdout, stopped.stderr);
+    assert!(
+        said.contains("koto init coord-s2 --continues coord --supersede again"),
+        "{said}"
+    );
+
+    let area = env.sessions().join("coord").join(AREA);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = env.supersede_env("coord-s2", "coord", &[]);
+    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let body = out.json();
+    assert_eq!(body["outcome"], "unchanged", "{body}");
+    assert_eq!(body["marker"], "written", "{body}");
+    assert_eq!(body["start_copy"], "owed", "{body}");
     assert!(env.record("coord").is_file());
+    let kept = env.needed();
+    assert!(kept_for_the_copy(&kept), "{}\n{}", kept.stdout, kept.stderr);
+
+    env.ok(&["next", "coord-s2"]);
     assert!(env.marker("coord-s2", &csid).is_file());
+    let released = env.needed();
+    assert!(!released.stdout.contains(KEPT), "{}", released.stdout);
+    assert_ne!(released.code, 2, "{}\n{}", released.stdout, released.stderr);
 }
 
 /// `coord-s2`'s own start-copy is left owed when `coord-s3` supersedes it:

@@ -28,6 +28,30 @@
 //! successor, here first and then in the bucket, and when it is missing,
 //! the owed signal the same way.
 //!
+//! With neither record nor marker, P's log is read for its fence. A fence
+//! with neither is an `init --supersede` that stopped between the fence and
+//! the record (a crash, or the `persistence_error` refusal of a record it
+//! couldn't write): its copies are owed and nothing else says so, so P is
+//! undecided, and the line says to run the same `koto init <S> --continues
+//! <P> --supersede` again, which writes the record and the marker and
+//! finishes. A koto from before the marker leaves a fence with neither as
+//! well, and nothing tells the two apart, so that P reads undecided too
+//! rather than be released while a run may still owe its copies. A fence a
+//! replace wrote, and no fence at all, clear.
+//!
+//! Under the cloud backend this host's copy of P can predate its fence: the
+//! fence went into the bucket from the host that ran `init --supersede`,
+//! and the record and marker live only there. So each session whose log
+//! here shows no fence is asked for its owed record in the bucket anyway,
+//! all of them together inside the call's limit: one listing of the
+//! record's exact key per session, a GET only of one that is there. A
+//! session the bucket couldn't answer for is undecided, answered only when
+//! nothing else, the open copies included, keeps the path or is undecided.
+//! What this doesn't see is a fence on such a host with no record behind it
+//! yet, or an older koto's marker with no record: only the bucket's copy of
+//! P's log shows the first, and reading every session's log to find it
+//! costs more than the one listing.
+//!
 //! A successor this host doesn't hold is judged by what backend this is.
 //! Under the cloud backend it may have been made on another host and never
 //! pulled here, its start-copy of P still owed, and nothing may be dropped
@@ -54,17 +78,19 @@
 //! read, a completion marker the bucket couldn't be asked about, a bucket
 //! that can't be read at all.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::asks::{self, Limit, Missed};
+use super::copies::AT_ONCE;
 use super::{read_header, read_prefix, Answer, Bucket, PathReads};
 use crate::decisions::children::start_copy::{
     complete_key, owed_key, read_record, OwedRecord, MAX_RECORD_BYTES, OWED_RECORD_KEY,
 };
 use crate::decisions::marker;
 use crate::decisions::route::{get_if_listed, REQUEST_WAIT};
-use crate::engine::persistence::superseded_by_in_log;
+use crate::engine::persistence::{read_fence, SupersedeFence};
 use crate::session::continues_bucket;
 use crate::session::fleet::shown;
 use crate::session::state_file_name;
@@ -85,23 +111,68 @@ enum Seen {
     Owed { succ: String },
     /// Whether it is owed can't be told: why.
     Unread(String),
+    /// Its log holds a supersede fence naming `succ`, with neither the owed
+    /// record nor the supersede marker the same run writes after it: that
+    /// run stopped before its marker ([`unmarked`]).
+    Stopped { succ: String },
+    /// Its log here shows no fence, and the bucket couldn't be asked whether
+    /// it holds an owed record ([`asked_records`]): why.
+    Unchecked(String),
 }
 
-/// `Needed` for the first session under the path whose successor hasn't
-/// copied its decision copies yet, else `Undecided` for the first that
-/// couldn't be judged, else `None`. Every read is local or a bucket read
-/// inside the call's shared limit ([`get_within`]); nothing is written.
-pub(super) fn look(base: &Path, under: &[String], bucket: &Bucket) -> Option<Answer> {
+/// What [`look`] found.
+pub(super) struct Handover {
+    /// `Needed` for the first session under the path whose successor hasn't
+    /// copied its decision copies yet, else `Undecided` for the first that
+    /// couldn't be judged.
+    pub(super) answer: Option<Answer>,
+    /// `Undecided` when the only thing not known is whether the bucket holds
+    /// an owed record for a session whose log here shows no fence. The
+    /// caller answers it last, once nothing else (the open copies included)
+    /// keeps the path or is undecided: those reads share the call's limit,
+    /// and the line about them says more than one about a listing that ran
+    /// out of time with them.
+    pub(super) unchecked: Option<Answer>,
+}
+
+/// What session `pred`'s log here says of a supersede fence: `Ok(None)`
+/// when it holds none or there is no log.
+type FenceRead = Result<Option<SupersedeFence>, String>;
+
+/// Each session's owed record as the bucket answered, by name: asked of the
+/// sessions whose log here shows no fence ([`asked_records`]).
+type Asked = BTreeMap<String, Result<Option<Vec<u8>>, String>>;
+
+/// The successors' handover for the sessions under the path ([`Handover`]).
+/// Every read is local or a bucket read inside the call's shared limit
+/// ([`get_within`]); nothing is written.
+pub(super) fn look(base: &Path, under: &[String], bucket: &Bucket) -> Handover {
+    // Under the cloud backend each log here is read once for its fence,
+    // which says whether to ask the bucket for the session's owed record
+    // all together up front, or one at a time as the fenced path does.
+    let fences: Vec<Option<FenceRead>> = under
+        .iter()
+        .map(|pred| match bucket {
+            Bucket::None => None,
+            _ => Some(fence_here(base, pred)),
+        })
+        .collect();
+    let asked = asked_records(base, under, &fences, bucket);
     let mut unread: Option<String> = None;
-    for pred in under {
-        match judge(base, pred, bucket) {
+    let mut unchecked: Option<String> = None;
+    for (pred, fence) in under.iter().zip(&fences) {
+        match judge(base, pred, bucket, fence.as_ref(), &asked) {
             Seen::Clear => {}
             Seen::Owed { succ } => {
-                return Some(Answer::Needed(format!(
-                    "needed: session {}'s decision copies aren't copied into its successor {} yet",
-                    shown(pred),
-                    shown(&succ)
-                )));
+                return Handover {
+                    answer: Some(Answer::Needed(format!(
+                        "needed: session {}'s decision copies aren't copied into its successor \
+                         {} yet",
+                        shown(pred),
+                        shown(&succ)
+                    ))),
+                    unchecked: None,
+                };
             }
             Seen::Unread(why) => {
                 unread.get_or_insert(format!(
@@ -110,26 +181,116 @@ pub(super) fn look(base: &Path, under: &[String], bucket: &Bucket) -> Option<Ans
                     shown(pred)
                 ));
             }
+            // The command comes before anything a cut could drop it for.
+            Seen::Stopped { succ } => {
+                unread.get_or_insert(format!(
+                    "can't decide: session {pred}'s supersede stopped before its marker; run koto \
+                     init {succ} --continues {pred} --supersede again to finish it",
+                    pred = shown(pred),
+                    succ = shown(&succ)
+                ));
+            }
+            Seen::Unchecked(why) => {
+                unchecked.get_or_insert(format!(
+                    "can't decide: whether session {} holds a start-copy owed record in the \
+                     bucket isn't known: {why}",
+                    shown(pred)
+                ));
+            }
         }
     }
-    unread.map(Answer::Undecided)
+    Handover {
+        answer: unread.map(Answer::Undecided),
+        unchecked: unchecked.map(Answer::Undecided),
+    }
 }
 
-fn judge(base: &Path, pred: &str, bucket: &Bucket) -> Seen {
+/// The owed record of each session under the path whose log here shows no
+/// fence, asked of the bucket under the cloud backend, at most [`AT_ONCE`]
+/// at a time inside the call's shared limit: one listing of the record's
+/// exact key per session, and a GET only of a record the listing shows
+/// ([`get_if_listed`]).
+///
+/// This host's copy of a session can predate its fence: the fence went into
+/// the bucket from the host that ran `koto init --supersede`, and this one
+/// hasn't pulled since. Its owed record and marker live only in the bucket,
+/// so asking only once the log here shows the fence would never see them,
+/// and a cleanup here would delete copies the successor never got. The
+/// record is the one to ask for: it lands no later than the marker, so a
+/// fence whose run got as far as the marker has one, and the listing that
+/// finds none costs one request. A session whose log here shows the fence
+/// is asked for its record one at a time, as before, along with its
+/// marker; one whose own prefix isn't recorded here can't be asked about,
+/// and one whose local copy holds the record needs no asking.
+fn asked_records(
+    base: &Path,
+    under: &[String],
+    fences: &[Option<FenceRead>],
+    bucket: &Bucket,
+) -> Asked {
+    let Bucket::Reads(reads, limit) = bucket else {
+        return Asked::new();
+    };
+    let tasks: Vec<(String, String)> = under
+        .iter()
+        .zip(fences)
+        .filter(|(_, fence)| !matches!(fence, Some(Ok(Some(_)))))
+        .filter(|(pred, _)| matches!(read_record(&base.join(pred).join("ctx")), Ok(None)))
+        .filter_map(|(pred, _)| {
+            read_prefix(base, pred).map(|prefix| {
+                (
+                    pred.clone(),
+                    format!("{prefix}/{pred}/ctx/{OWED_RECORD_KEY}"),
+                )
+            })
+        })
+        .collect();
+    let reads = Arc::clone(reads);
+    let got = asks::run(
+        tasks.clone(),
+        AT_ONCE,
+        *limit,
+        move |(_, key): &(String, String)| get_if_listed(reads.as_ref(), key, MAX_RECORD_BYTES),
+    );
+    tasks
+        .into_iter()
+        .zip(got)
+        .map(|((pred, _), got)| {
+            let answer = match got {
+                Ok(answer) => answer,
+                Err(Missed::Ended) => Err("the bucket read ended without an answer".to_string()),
+                Err(Missed::Late) => Err(format!(
+                    "the bucket didn't answer within the {}s limit",
+                    limit.whole().as_secs_f64()
+                )),
+            };
+            (pred, answer)
+        })
+        .collect()
+}
+
+fn judge(
+    base: &Path,
+    pred: &str,
+    bucket: &Bucket,
+    fence: Option<&FenceRead>,
+    asked: &Asked,
+) -> Seen {
     let ctx = base.join(pred).join("ctx");
+    let fenced = matches!(fence, Some(Ok(Some(_))));
     // The owed record first: it lands no later than the marker, so a
     // predecessor it keeps is kept whatever its marker says or whether it
     // has one yet.
-    match owed_record(base, pred, bucket) {
+    match owed_record(base, pred, bucket, fenced, asked) {
         Ok(Some(record)) => return judge_owed(base, pred, &record.successor, bucket),
         Ok(None) => {}
-        Err(why) => return Seen::Unread(why),
+        Err(seen) => return seen,
     }
     let found = match marker::read(&ctx) {
         Ok(Some(found)) => found,
-        Ok(None) => match bucket_marker(base, pred, bucket) {
+        Ok(None) => match bucket_marker(base, pred, bucket, fenced) {
             Ok(Some(found)) => found,
-            Ok(None) => return Seen::Clear,
+            Ok(None) => return unmarked(base, pred, fence),
             Err(why) => return Seen::Unread(why),
         },
         Err(why) => return Seen::Unread(why),
@@ -430,41 +591,88 @@ fn judge_owed(base: &Path, pred: &str, successor: &marker::Successor, bucket: &B
     }
 }
 
-/// Whether `pred`'s log here holds the supersede fence. `init --supersede`
-/// appends the fence before it writes the owed record or the marker, so a
-/// log with no fence has neither, and a session under the path whose log
-/// shows none costs no bucket request.
-fn fenced_here(base: &Path, pred: &str) -> bool {
-    let log = base.join(pred).join(state_file_name(pred));
-    std::fs::read_to_string(&log)
-        .ok()
-        .is_some_and(|content| superseded_by_in_log(&content).is_some())
+/// The supersede fence `pred`'s log here holds ([`FenceRead`]). A log that
+/// can't be read is `Err`.
+fn fence_here(base: &Path, pred: &str) -> FenceRead {
+    read_fence(&base.join(pred).join(state_file_name(pred)))
+        .map_err(|e| format!("its log can't be read for a supersede fence: {e:#}"))
+}
+
+/// `pred`, with neither an owed record nor a supersede marker, here or in
+/// the bucket. `init --supersede` appends the fence first and then writes
+/// the record and the marker, so a fence with neither is a run that stopped
+/// between the fence and the record: a crash, or the `persistence_error`
+/// refusal of a record it couldn't write. Its start-copy is owed and no
+/// record says so, so `pred` can't be released; the same command run again
+/// writes the record and the marker and finishes. A koto from before the
+/// marker leaves a fence with neither too, and it can't be told apart, so
+/// that one reads undecided as well. A fence a replace wrote (`replaced`)
+/// hands no copies over and isn't followed by a marker, and with no fence
+/// nothing was superseded: both clear. A log that can't be read can't say
+/// which, so it is undecided.
+///
+/// `fence` is what [`look`] already read under the cloud backend; under the
+/// local backend the log is read here, only for a session that reaches this
+/// point.
+fn unmarked(base: &Path, pred: &str, fence: Option<&FenceRead>) -> Seen {
+    let read = match fence {
+        Some(read) => read.clone(),
+        None => fence_here(base, pred),
+    };
+    match read {
+        Ok(Some(fence)) if !fence.replaced => Seen::Stopped { succ: fence.by },
+        Ok(_) => Seen::Clear,
+        Err(why) => Seen::Unread(why),
+    }
 }
 
 /// `pred`'s start-copy owed record: this host's copy first, then, when that
 /// has none, the bucket's (under the cloud backend a session's context
-/// lives there), asked only once `pred`'s log here shows the fence and by
-/// listing the exact key first, as [`bucket_marker`] asks. `Ok(None)` when
-/// there is none; a record that is there and doesn't check is `Err`.
-fn owed_record(base: &Path, pred: &str, bucket: &Bucket) -> Result<Option<OwedRecord>, String> {
-    if let Some(record) = read_record(&base.join(pred).join("ctx"))? {
+/// lives there). A session whose log here shows the fence is asked one at a
+/// time, by listing the exact key first, as [`bucket_marker`] asks; for one
+/// whose log here shows none, [`look`] already asked ([`asked_records`]).
+/// `Ok(None)` when there is none; a record that is there and doesn't check
+/// is undecided, and so is one the bucket couldn't be asked about.
+fn owed_record(
+    base: &Path,
+    pred: &str,
+    bucket: &Bucket,
+    fenced: bool,
+    asked: &Asked,
+) -> Result<Option<OwedRecord>, Seen> {
+    if let Some(record) = read_record(&base.join(pred).join("ctx")).map_err(Seen::Unread)? {
         return Ok(Some(record));
+    }
+    let parse = |bytes: &[u8]| {
+        OwedRecord::parse(bytes)
+            .map(Some)
+            .map_err(|e| Seen::Unread(format!("its start-copy owed record in the bucket {e}")))
+    };
+    if !fenced {
+        return match (bucket, asked.get(pred)) {
+            (Bucket::None, _) => Ok(None),
+            (Bucket::Unavailable, _) => {
+                Err(Seen::Unchecked("the bucket can't be read".to_string()))
+            }
+            (_, Some(Ok(Some(bytes)))) => parse(bytes),
+            (_, Some(Ok(None))) => Ok(None),
+            (_, Some(Err(why))) => Err(Seen::Unchecked(why.clone())),
+            // Its own prefix isn't recorded here, so it wasn't asked about.
+            (_, None) => Ok(None),
+        };
     }
     let (reads, limit) = match bucket {
         Bucket::None => return Ok(None),
-        _ if !fenced_here(base, pred) => return Ok(None),
-        Bucket::Unavailable => return Err("the bucket can't be read".to_string()),
+        Bucket::Unavailable => return Err(Seen::Unread("the bucket can't be read".to_string())),
         Bucket::Reads(reads, limit) => (reads, *limit),
     };
     let Some(prefix) = read_prefix(base, pred) else {
         return Ok(None);
     };
     let object = format!("{prefix}/{pred}/ctx/{OWED_RECORD_KEY}");
-    match get_within(reads, limit, object, MAX_RECORD_BYTES)? {
+    match get_within(reads, limit, object, MAX_RECORD_BYTES).map_err(Seen::Unread)? {
         None => Ok(None),
-        Some(bytes) => OwedRecord::parse(&bytes)
-            .map(Some)
-            .map_err(|e| format!("its start-copy owed record in the bucket {e}")),
+        Some(bytes) => parse(&bytes),
     }
 }
 
@@ -478,13 +686,16 @@ fn bucket_marker(
     base: &Path,
     pred: &str,
     bucket: &Bucket,
+    fenced: bool,
 ) -> Result<Option<marker::SupersedeMarker>, String> {
     if matches!(bucket, Bucket::None) {
         return Ok(None);
     }
     // Only a session whose log here holds the supersede fence is asked
-    // about ([`fenced_here`]).
-    if !fenced_here(base, pred) {
+    // about. One whose copy here predates its fence was asked for its owed
+    // record ([`asked_records`]), which every marker this koto writes has
+    // beside it.
+    if !fenced {
         return Ok(None);
     }
     let (reads, limit) = match bucket {
