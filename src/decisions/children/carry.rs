@@ -31,8 +31,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::read::{self, Accepted, CopyKey, CopySource, PointerRead, Standing};
-use super::{parse_envelope, reception, Aim, Deliver, Envelope, Holder, Put, Reception, Sender,
-    Sent, Target};
+use super::{
+    parse_envelope, reception, Aim, Deliver, Envelope, Holder, Put, Reception, Sender, Sent, Target,
+};
 use crate::decisions::route::Place;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::fleet::{parse_pointer_body, shown, PointerBody};
@@ -77,8 +78,8 @@ impl Mark {
 
 /// Parse a mark's bytes.
 pub fn parse_mark(bytes: &[u8]) -> Result<Mark, String> {
-    let mark: Mark = serde_json::from_slice(bytes)
-        .map_err(|e| format!("the carry mark doesn't parse: {e}"))?;
+    let mark: Mark =
+        serde_json::from_slice(bytes).map_err(|e| format!("the carry mark doesn't parse: {e}"))?;
     if mark.v != MARK_VERSION {
         return Err(format!(
             "the carry mark's version {} isn't {MARK_VERSION}",
@@ -105,11 +106,7 @@ fn write_mark(backend: &Backend, holder: &str, mark: &Mark) -> Result<(), String
     store
         .add_with_writer(holder, MARK_KEY, &bytes, WRITER_KOTO)
         .map_err(|e| format!("the carry mark can't be written: {e:#}"))?;
-    append_to_session_best_effort(
-        backend,
-        holder,
-        &added_event(MARK_KEY, &bytes, WRITER_KOTO),
-    );
+    append_to_session_best_effort(backend, holder, &added_event(MARK_KEY, &bytes, WRITER_KOTO));
     Ok(())
 }
 
@@ -179,7 +176,7 @@ pub(crate) fn pending(
         Some(mark) if mark.names(&target) => mark.count,
         _ => 0,
     };
-    Ok((carried < count).then(|| Pending {
+    Ok((carried < count).then_some(Pending {
         target: target.name,
         count,
         carried,

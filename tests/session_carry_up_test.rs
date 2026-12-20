@@ -143,7 +143,13 @@ impl Env {
 
     /// Move `name` to its terminal state, kept.
     fn finish(&self, name: &str) -> Out {
-        self.ok(&["next", name, "--with-data", r#"{"go":"go"}"#, "--no-cleanup"])
+        self.ok(&[
+            "next",
+            name,
+            "--with-data",
+            r#"{"go":"go"}"#,
+            "--no-cleanup",
+        ])
     }
 
     /// Raise a question in `raiser` to `recipient`; its decision id.
@@ -218,7 +224,12 @@ impl Env {
         let root = self.sessions().join(holder).join("ctx/koto/children");
         self.area(holder)
             .keys()
-            .map(|p| p.strip_prefix(&root).unwrap().to_string_lossy().into_owned())
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .filter(|p| p.contains("/carried/"))
             .map(|p| p.split_once('/').unwrap().1.to_string())
             .collect()
@@ -329,7 +340,9 @@ fn keys_stay_flat_after_two_hops() {
     }
     assert_eq!(env.mark("grand").unwrap()["target"], "top");
 
-    let doc = env.ok(&["decisions", "copies", "--in", "top", "--json"]).json();
+    let doc = env
+        .ok(&["decisions", "copies", "--in", "top", "--json"])
+        .json();
     let accepted = doc["accepted"].as_array().unwrap();
     let listed = accepted
         .iter()
@@ -367,7 +380,9 @@ fn a_new_entry_holds_the_holder_until_ensure_carries_it() {
     let needed = env.needed();
     assert_ne!(needed.code, 0, "{}\n{}", needed.stdout, needed.stderr);
     assert!(
-        needed.stdout.contains("session mid has undecided uncarried copies"),
+        needed
+            .stdout
+            .contains("session mid has undecided uncarried copies"),
         "{}",
         needed.stdout
     );
@@ -411,7 +426,10 @@ fn cleanup_refuses_an_uncarried_holder_and_force_names_what_it_loses() {
     let refused = env.run(&["session", "cleanup", "mid"]);
     if refused.code == 0 {
         restore();
-        panic!("plain cleanup removed mid: {}\n{}", refused.stdout, refused.stderr);
+        panic!(
+            "plain cleanup removed mid: {}\n{}",
+            refused.stdout, refused.stderr
+        );
     }
     assert!(env.sessions().join("mid").exists(), "mid was removed");
     assert!(

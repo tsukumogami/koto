@@ -186,8 +186,11 @@ only its own current position, never one read from a spool, and only under the s
 *Delivered means accepted.* A copy is delivered once the receiving session's own rule, below,
 accepts it. When the pointer or the link can't be read or written, the copy stays owed. When the
 answer is no, the spool goes and the child is marked `.copies-unchecked`: sending the same bytes
-again changes nothing, and a spool left in place would refuse the child's next record. A refused
-carried envelope stays owed, since the carrier's own records can't rebuild it.
+again changes nothing, and a spool left in place would refuse the child's next record. A carried
+envelope is never spooled: the carrier's own records can't rebuild it, and its entry in the
+holder's area is already the bytes. One the target refuses, or that can't be put, stays in that
+area above the holder's `koto/children-carried` mark, so the carry-pending keeper keeps the holder
+until a later carry puts it, and the carrier still records meanwhile.
 
 *Acceptance.* The reader lists `ctx/koto/children/` from the bucket and this host, groups by
 `<C-prefix>/<C>`, validates the segments with `is_workspace_prefix` and `is_session_name`, and
@@ -714,8 +717,13 @@ reachable. `tick_hold` and `sweep_hold` in `src/decisions/questions.rs`, cleanup
 **Carry-up writers.** Three callers carry a holder's area up through `children::put_copy` and
 advance `koto/children-carried`: ensure, the holder's own terminal tick (the tick path in
 `src/cli/mod.rs` that calls `tick_hold`), and anchor close (`AnchorCommand::Close` in
-`src/cli/session_anchor.rs`). `handle_cleanup` in `src/cli/session.rs` carries first and refuses on
-failure unless `--force` is given.
+`src/cli/session_anchor.rs`). The terminal tick and anchor close spend at most five seconds and
+warn on stderr about each entry left behind. Under the cloud backend a child's copy is in the
+bucket only, so these read the area there rather than skipping on an empty local directory. An
+entry that lands after the holder's carry is carried by the next ensure. Cleanup's dispatch arm
+in `src/cli/mod.rs` carries once before it reads the holds, so an entry still owed refuses plain
+cleanup through the carry-pending keeper, and `--force` removes the session and names each entry
+it couldn't carry. A pin still refuses `--force`, in `handle_cleanup`.
 
 **The start-copy.** `src/cli/init_supersede.rs` gains the start-copy step in `run`, after the fence
 and the create. The `--continues` flag itself is declared on `Command::Init` in `src/cli/mod.rs`,
@@ -726,8 +734,8 @@ where it requires `--supersede`. It doesn't change.
   `Dismiss`, `Copies` and `BackfillCopies`, with their dispatch arms beside `Record`, `Answer`,
   `Moot` and `History`.
 - `src/cli/store_guard.rs`: classify `Ensure` as a writer. `Needed` stays `ReadOnly`.
-- `src/cli/session.rs`: `handle_ensure` beside `handle_needed`, and the carry-first rule in
-  `handle_cleanup`.
+- `src/cli/session.rs`: `handle_ensure` beside `handle_needed`. Cleanup's carry-first step sits in
+  its dispatch arm in `src/cli/mod.rs`.
 - `src/cli/decisions.rs`: `handle_record` (the raise path) surfaces the cap, owed and secret
   refusals. `handle_answer` lets a verified person answer through after a session's close. `handle_history` prints
   `late: true` with the successor or disposition, and `overtaken` and `through_original`. The new `handle_copies` and
@@ -864,9 +872,10 @@ call `orphaned_open`, and keep the holder while an accepted undecided copy's chi
 cloud backend, `bucket_keepers` judges a child in another prefix by its session id before the
 delete, with one listing and a header read per candidate. A stopped holder whose area holds entries
 past its `koto/children-carried` mark, with a reachable responsible session, is kept by the
-carry-pending keeper until ensure, its own terminal tick or anchor close carries it up. `cleanup`
-without `--force` carries first and refuses if that fails. `--force` tries once and names what it
-couldn't carry. `deletable_keys` is unchanged, so the area goes with its session once nothing keeps
+carry-pending keeper until ensure, its own terminal tick or anchor close carries it up; an entry
+that lands after that carry waits for the next ensure. `cleanup` carries first and, without
+`--force`, refuses while an entry is still owed. `--force` tries once and names what it couldn't
+carry. `deletable_keys` is unchanged, so the area goes with its session once nothing keeps
 it. A top-level line has no responsible session, so its area ends with its last run.
 
 ### No reachable session

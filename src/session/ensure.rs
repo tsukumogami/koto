@@ -50,8 +50,8 @@ use std::time::{Duration, Instant};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::children::read::{self, CopyKey, CopySource, Judge, Voucher};
 use crate::decisions::children::{
-    self, carry, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving, Reception,
-    Sent, Target, AREA,
+    self, carry, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving,
+    Reception, Sent, Target, AREA,
 };
 use crate::decisions::route::Place;
 use crate::decisions::store::{self, key_path, Found};
@@ -819,7 +819,9 @@ impl Step for CarryUp {
         match carry::carry_up(backend, s, cx, &|| deadline.passed()) {
             Ok(carried) => {
                 for (key, why) in carried.failed() {
-                    cx.report.owed.push((s.to_string(), key.clone(), why.clone()));
+                    cx.report
+                        .owed
+                        .push((s.to_string(), key.clone(), why.clone()));
                 }
                 cx.late();
             }

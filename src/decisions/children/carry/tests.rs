@@ -249,7 +249,10 @@ fn pending_follows_the_count_and_the_target() {
     t.write("child", "raise").unwrap();
 
     let owed = pending_of(&t, "parent").unwrap();
-    assert_eq!((owed.target.as_str(), owed.count, owed.carried), ("grand", 1, 0));
+    assert_eq!(
+        (owed.target.as_str(), owed.count, owed.carried),
+        ("grand", 1, 0)
+    );
     assert_eq!(owed.text(), "holds 1 decision copy not carried up to grand");
     report(carry(&t, "parent"));
     assert_eq!(pending_of(&t, "parent"), None);
@@ -290,7 +293,10 @@ fn a_refused_envelope_keeps_the_entry_and_the_carrier_still_records() {
     let recorded = t.write("parent", "raise").unwrap();
     assert!(!recorded.id.is_empty());
     assert!(t.copy_path("parent", "child", &c, &raised.id).is_file());
-    assert!(pending_of(&t, "parent").is_some(), "the carrier is still kept");
+    assert!(
+        pending_of(&t, "parent").is_some(),
+        "the carrier is still kept"
+    );
 }
 
 /// `holder`'s files as the bucket holds them: every file under its `ctx/`
@@ -399,17 +405,26 @@ fn all_five_keeper_sites_hold_and_release_for_the_carry_alike() {
     t.anchor("child", Some("parent"));
     t.write("child", "raise").unwrap();
 
-    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(owed("grand", 1, 0)));
+    assert_eq!(
+        carry_at_every_site(&t, "parent"),
+        everywhere(owed("grand", 1, 0))
+    );
     report(carry(&t, "parent"));
     assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
 
     t.write("child", "settle").unwrap();
-    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(owed("grand", 2, 1)));
+    assert_eq!(
+        carry_at_every_site(&t, "parent"),
+        everywhere(owed("grand", 2, 1))
+    );
     report(carry(&t, "parent"));
     assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
 
     t.reparent("parent", "grand", "other");
-    assert_eq!(carry_at_every_site(&t, "parent"), everywhere(owed("other", 2, 0)));
+    assert_eq!(
+        carry_at_every_site(&t, "parent"),
+        everywhere(owed("other", 2, 0))
+    );
     report(carry(&t, "parent"));
     assert_eq!(carry_at_every_site(&t, "parent"), everywhere(None));
 }
