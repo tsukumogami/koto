@@ -254,6 +254,7 @@ fn finish_taken_here(
         if !adopted_here(&run, &rec) {
             continue;
         }
+        refuse_other_target(&run, &rec)?;
         eprintln!("koto session replace: finishing the replace of '{name}' an earlier run sealed");
         return Ok(Some(ReplaceOutcome {
             resumed: true,
@@ -261,6 +262,35 @@ fn finish_taken_here(
         }));
     }
     Ok(None)
+}
+
+/// The command that finishes an attempt on `name` into `target`.
+fn rerun(name: &str, target: &str) -> String {
+    if target == name {
+        format!("koto session replace {name}")
+    } else {
+        format!("koto session replace {name} --as {target}")
+    }
+}
+
+/// Refuse to finish the earlier attempt `rec` for a run that asked for
+/// another successor, so its result is never reported as this run's. A re-run
+/// may leave out the `--as` the attempt was given.
+fn refuse_other_target(run: &Run<'_>, rec: &Record) -> Result<(), ReplaceError> {
+    match &run.req.as_name {
+        Some(asked) if *asked != rec.target => Err(ReplaceError::new(
+            ReplaceErrorCode::SourceSealed,
+            format!(
+                "an earlier replace of '{}' into '{}' (session id {}) hasn't finished, and this \
+                 run asks for '{asked}'; finish that one first, then run this one again",
+                run.name, rec.target, rec.sid
+            ),
+        )
+        .successor(rec.target.clone())
+        .sealed()
+        .next(rerun(&run.name, &rec.target))),
+        _ => Ok(()),
+    }
 }
 
 /// P': the first 16 hex characters of the SHA-256 of the successor's id.
@@ -407,6 +437,7 @@ pub fn replace(
                     .successor(f.by.clone())
                     .sealed());
                 }
+                refuse_other_target(&run, &rec)?;
                 eprintln!(
                     "koto session replace: finishing the replace of '{name}' an earlier run sealed"
                 );
@@ -1830,18 +1861,27 @@ fn adopted_here(run: &Run<'_>, rec: &Record) -> bool {
 }
 
 /// The end of a replace whose successor is released and is this host's copy
-/// of its name: the claim, the record and the staging directory go.
+/// of its name: the claim, the record and the staging directory go. The
+/// staging directory holds the record's copy, which after a kept name is the
+/// only way back to the record, so it goes only once the claim and the record
+/// have; otherwise the next replace of the name finishes from it.
 fn released_here(
     run: &Run<'_>,
     rec: &Record,
     staging: &Path,
     template: Option<&str>,
 ) -> ReplaceOutcome {
-    if rec.claim {
-        let _ = run.cloud.replace_delete(&run.claim_key(rec));
+    let claim_gone = !rec.claim || run.cloud.replace_delete(&run.claim_key(rec)).is_ok();
+    let record_gone = run.cloud.replace_delete(&run.record_key(&rec.sid)).is_ok();
+    if claim_gone && record_gone {
+        let _ = std::fs::remove_dir_all(staging);
+    } else {
+        eprintln!(
+            "koto session replace: the attempt's record couldn't be deleted from the bucket; \
+             run `{}` again to delete it",
+            rerun(&run.name, &rec.target)
+        );
     }
-    let _ = run.cloud.replace_delete(&run.record_key(&rec.sid));
-    let _ = std::fs::remove_dir_all(staging);
 
     eprintln!(
         "koto session replace: successor {} {} at {}/{}",

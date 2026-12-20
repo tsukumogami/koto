@@ -188,6 +188,9 @@ pub struct ReplaceError {
     /// Whether running the same command again is what to do next. Reported
     /// as `next`, the command with every option the caller gave.
     pub again: bool,
+    /// What to run next when it isn't this command, reported as `next` in
+    /// its place.
+    pub next: Option<String>,
     /// What the refusal lists: every tie, for `replace_not_alone`, reported
     /// as `ties`; each name `--child-gone` can't take, with what it is
     /// instead of missing, for any other code, reported as `children`.
@@ -209,6 +212,7 @@ impl ReplaceError {
             stage: "checking",
             successor: None,
             again: false,
+            next: None,
             listed: Vec::new(),
             import_unfinished: false,
             network: false,
@@ -249,6 +253,11 @@ impl ReplaceError {
         self
     }
 
+    pub fn next(mut self, next: impl Into<String>) -> Self {
+        self.next = Some(next.into());
+        self
+    }
+
     pub fn failed(stage: &'static str, sealed: bool, message: impl Into<String>) -> Self {
         let mut e = Self::new(ReplaceErrorCode::Failed, message).stage(stage);
         e.sealed = sealed;
@@ -267,7 +276,9 @@ impl ReplaceError {
         if let Some(s) = &self.successor {
             error["successor"] = s.clone().into();
         }
-        if self.again {
+        if let Some(next) = &self.next {
+            error["next"] = next.clone().into();
+        } else if self.again {
             error["next"] = command.into();
         }
         if !self.listed.is_empty() {
