@@ -9,7 +9,7 @@ use super::*;
 use crate::decisions::children::tests::{
     body, is_root, plant_wrong_link, read_bundle, store_hash, stored, Tree,
 };
-use crate::decisions::children::{parse_bundle, Bundle};
+use crate::decisions::children::{owed, parse_bundle, Bundle};
 use crate::decisions::store::Area;
 use crate::decisions::DecisionError;
 use crate::session::needed::items;
@@ -113,13 +113,12 @@ struct Ran {
 
 fn walk(t: &Tree, store: &dyn CopyStore, sessions: &[&str], clock: &dyn Clock) -> Ran {
     let names: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
-    let enumeration = items::enumerate(&t.backend, &names);
     let deadline = Deadline::new(clock, RUN_DEADLINE);
     let mut unreached = Vec::new();
     let report = run(
         &t.backend,
         store,
-        &enumeration,
+        &names,
         &deadline,
         false,
         &mut [&mut RetryOwed, &mut WriteMissing],
@@ -681,9 +680,7 @@ fn a_store_that_fails_after_the_mark_leaves_the_mark() {
     assert_eq!(spool_entries(&t, &c_sid), vec![written.id.clone()]);
 
     // What `needed` reads: the copy is owed.
-    let names = vec!["child".to_string(), "parent".to_string()];
-    let enumeration = items::enumerate(&t.backend, &names);
-    assert_eq!(enumeration.owed["child"].1, vec![written.id]);
+    assert_eq!(owed::read(t.local(), "child").records, vec![written.id]);
 }
 
 #[test]
@@ -720,6 +717,7 @@ fn a_clock_past_the_deadline_puts_nothing_and_exits_non_zero() {
     };
     let ran = walk(&t, &store, &["child", "parent"], &clock);
     assert!(ran.report.stopped);
+    assert_eq!(ran.report.unread, ["child", "parent"]);
     assert_eq!(ran.report.exit_code(), 1);
     assert_eq!(store.puts(), 0);
     assert!(copies_in(&t, "parent").is_empty());
@@ -926,9 +924,57 @@ fn an_unreached_child_with_only_settled_decisions_gets_no_mark() {
     assert_eq!(ran.report.unreached, ["child"]);
     assert!(!unchecked::is_marked(t.local(), "child").unwrap());
 
-    let report = mark_refused(&t.backend, vec!["child".to_string()]);
+    let clock = now();
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let report = mark_refused(&t.backend, &["child".to_string()], &deadline);
     assert_eq!(report.unreached, ["child"]);
     assert!(!unchecked::is_marked(t.local(), "child").unwrap());
+}
+
+/// An unreached child whose records can't be listed isn't taken for one with
+/// nothing to copy: it is reported, the run fails, and it keeps its mark.
+#[test]
+fn an_unreached_child_whose_records_cannot_be_listed_is_reported() {
+    let t = settled_and_uncopied();
+    t.remove("parent");
+    let dir = t.ctx("child").join("koto/decisions");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"").unwrap();
+    let ran = walk(&t, &Counting::new(&t.backend), &["child"], &now());
+    assert_eq!(ran.report.unreached, ["child"]);
+    assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
+    assert!(ran.report.failed[0].1.contains("can't be listed"));
+    assert_eq!(ran.report.exit_code(), 1);
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+}
+
+/// The sessions the run didn't finish checking are named and counted, the
+/// one it stopped at included.
+#[test]
+fn every_session_not_checked_by_the_deadline_is_unread() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    for child in ["a", "b", "c"] {
+        t.anchor(child, Some("parent"));
+        t.write(child, "settle").unwrap();
+    }
+    forget_copies(&t, "parent");
+    let clock = Stepped {
+        at: Cell::new(Instant::now()),
+    };
+    let store = OnList {
+        inner: BackendStore(&t.backend),
+        on_list: &|| clock.pass_the_deadline(),
+    };
+    let ran = walk(&t, &store, &["a", "b", "c", "parent"], &clock);
+    assert_eq!(ran.report.visited, ["a"]);
+    assert_eq!(ran.report.unread, ["a", "b", "c"]);
+    assert!(ran.report.failed.is_empty(), "{:?}", ran.report);
+    assert_eq!(
+        ran.report.summary()["unread"],
+        serde_json::json!(["a", "b", "c"])
+    );
+    assert_eq!(ran.report.exit_code(), 1);
 }
 
 /// A session no one dispatched has no copies to land, so a mark left on it

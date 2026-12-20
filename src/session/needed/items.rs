@@ -79,21 +79,6 @@ pub struct Verdict {
     pub unread_count: usize,
 }
 
-/// The sessions, spools and reserved areas a path's removal would lose,
-/// as the item rule reads them: what the ensure command (#1050) will walk.
-#[derive(Debug, Default)]
-pub struct Enumeration {
-    /// Every session anchored under the path, whatever its kind or status,
-    /// in name order.
-    pub sessions: Vec<String>,
-    /// The spooled copies each of them still owes, by session: its session
-    /// id (which names its spool directory) and the record ids.
-    pub owed: BTreeMap<String, (String, Vec<String>)>,
-    /// The accepted copies each holds in its reserved area, by session, as
-    /// copy keys.
-    pub copies: BTreeMap<String, Vec<String>>,
-}
-
 fn probe(what: &str, session: &str) {
     if cfg!(debug_assertions) && std::env::var_os(READ_PROBE_ENV).is_some() {
         eprintln!("koto: needed: read {what} {session}");
@@ -469,27 +454,6 @@ fn fit(lead: &str, session: &str, mid: &str, identity: &str, tail: &str, whom: &
         cut(identity),
         cut(whom)
     )
-}
-
-/// What [`Enumeration`] says for the sessions `under`.
-pub fn enumerate(backend: &Backend, under: &[String]) -> Enumeration {
-    let mut out = Enumeration {
-        sessions: under.to_vec(),
-        ..Enumeration::default()
-    };
-    for s in under {
-        let owes = owed_by(backend, s);
-        if !owes.records.is_empty() {
-            out.owed.insert(s.clone(), (owes.session_id, owes.records));
-        }
-        if let Ok(copies) = children::enumerate_in(backend, s, None) {
-            let keys: Vec<String> = copies.accepted.iter().map(|i| i.copy.key.clone()).collect();
-            if !keys.is_empty() {
-                out.copies.insert(s.clone(), keys);
-            }
-        }
-    }
-    out
 }
 
 /// The sessions anchored under `path`, whatever their kind or status, from

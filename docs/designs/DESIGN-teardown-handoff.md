@@ -422,6 +422,13 @@ the chain can be reached any more. A path that also holds another store's sessio
 exit 3: ensure marks this store's sessions first, puts nothing, and leaves the other store's
 sessions alone. A second run puts nothing and leaves the store as it was.
 
+The deadline covers the bucket's answers too, not only the writes: a request still waiting when it
+passes is cut off, the client's own retry included, and none is sent after it. The sessions whose
+copies ensure hadn't finished checking by then are listed under `unread` in its summary and counted
+on stderr, and the run exits 1, so a session that couldn't be read never looks like one with nothing
+to copy. A put cut off that way may still land. It was marked first and is create-only, so the next
+run finds it in place and clears it.
+
 *No reachable session.* The check exits 1 with a line ending `for no reachable session`, and
 `on_unreached` writes nothing beyond a note on stderr. The way out is a person's `niwa --force`. A
 live session may adopt the child and become responsible, but nothing requires it to.

@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::session::gated::GatedBucket;
+use crate::session::gated::{is_cut_off, GatedBucket};
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -3610,6 +3610,12 @@ impl CloudBackend {
     /// The local store this backend keeps its copies in.
     pub(crate) fn local(&self) -> &LocalBackend {
         &self.local
+    }
+
+    /// End every bucket request of this backend at `until`
+    /// ([`GatedBucket::end_requests_at`]).
+    pub(crate) fn end_requests_at(&self, until: std::time::Instant) {
+        self.bucket.end_requests_at(until);
     }
 
     /// Whether this host's copy of `id` was ever pushed to or pulled from
@@ -9818,9 +9824,10 @@ fn is_answered_failure(e: &S3Error) -> bool {
 /// Whether a failed request is worth asking again: the bucket answered it
 /// with a [throttle or a failure on its side](is_answered_failure), or the
 /// connection failed. A refusal such as a 403, or an answer koto can't
-/// parse, would only fail again.
+/// parse, would only fail again, and so would a request the command's
+/// deadline [cut off](is_cut_off).
 pub(crate) fn is_transient(e: &S3Error) -> bool {
-    is_answered_failure(e) || matches!(e, S3Error::Atto(_) | S3Error::Io(_))
+    is_answered_failure(e) || (matches!(e, S3Error::Atto(_) | S3Error::Io(_)) && !is_cut_off(e))
 }
 
 /// A failed listing of `prefix`, with the request's error kept whole so a
