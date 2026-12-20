@@ -8,12 +8,13 @@
 //! no policy of its own. The order, the checks between requests and every
 //! refusal are the engine's. No log, attempt record, claim or marker is
 //! written without a condition: the attempt record, the claim, the marker
-//! and the successor's log are created only where nothing is, and the seal,
-//! the revocation and the release are PUT on the ETag they were read at.
+//! and the successor's log are created only where nothing is, and the note
+//! the record gains, the seal, the revocation and the release are PUT on the
+//! ETag they were read at.
 //! Only parts at the successor's own place are PUT without one, after its
 //! create-only log has taken the place.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{
     is_not_found, is_precondition_failed, response_etag, without_url_userinfo, BucketRequestFailed,
@@ -56,6 +57,31 @@ fn mirror_free(dir: &Path, name: &str, ids: &[String]) -> bool {
         .ok()
         .and_then(|h| h["session_id"].as_str().map(str::to_string))
         .is_some_and(|id| ids.contains(&id))
+}
+
+/// The file in a staging directory that says which swap it is for
+/// ([`SwapNote`]).
+const SWAP_NOTE: &str = ".swap.json";
+
+/// What [`CloudBackend::replace_adopt_mirror`] is about to swap, written
+/// before it does. The swap puts whatever held the name in the staging
+/// directory until it is checked, and a run killed there would leave a
+/// session's only copy where the next run expects its own.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SwapNote {
+    name: String,
+    /// The SHA-256 of the successor's log as it was swapped in.
+    log: String,
+    /// The sessions whose copy the successor may take the place of.
+    ids: Vec<String>,
+}
+
+impl SwapNote {
+    /// Whether `dir` holds the successor's copy just as it was staged.
+    fn is_successor(&self, dir: &Path) -> bool {
+        std::fs::read(dir.join(crate::session::state_file_name(&self.name)))
+            .is_ok_and(|log| crate::session::sync_stamp::sha256_hex(&log) == self.log)
+    }
 }
 
 impl super::PulledState {
@@ -222,6 +248,14 @@ impl CloudBackend {
         use crate::engine::atomic_fs::{atomic_rename_dir, exchange_dirs, AtomicCreateError};
         let dest = self.local.session_dir(name);
         if dest.is_dir() {
+            if let Some(staging) = staged.parent() {
+                let note = SwapNote {
+                    name: name.to_string(),
+                    log: crate::session::sync_stamp::sha256_hex(log),
+                    ids: ids.to_vec(),
+                };
+                std::fs::write(staging.join(SWAP_NOTE), serde_json::to_vec(&note)?)?;
+            }
             exchange_dirs(staged, &dest)?;
             if !mirror_free(staged, name, ids) {
                 exchange_dirs(staged, &dest)?;
@@ -241,6 +275,47 @@ impl CloudBackend {
         self.forget_probe(name);
         self.record_synced(name, etag, log, true);
         Ok(true)
+    }
+
+    /// Finish or undo the swap a run of
+    /// [`replace_adopt_mirror`](Self::replace_adopt_mirror) stopped in, from
+    /// its staging directory. A copy the successor may take the place of is
+    /// dropped; another session's goes back to its name, as the run was about
+    /// to do.
+    ///
+    /// Returns the directory that holds the other session when it can't go
+    /// back: the copy at the name isn't the one the run put there, so it has
+    /// been used or replaced since. Nothing is changed then.
+    pub(crate) fn replace_settle_swap(&self, staging: &Path) -> anyhow::Result<Option<PathBuf>> {
+        use crate::engine::atomic_fs::{atomic_rename_dir, exchange_dirs, AtomicCreateError};
+        // A note cut short was never followed by its swap.
+        let Some(note) = std::fs::read(staging.join(SWAP_NOTE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<SwapNote>(&b).ok())
+        else {
+            return Ok(None);
+        };
+        crate::session::validate::validate_session_id(&note.name)?;
+        let staged = staging.join(&note.name);
+        if !staged.is_dir() || note.is_successor(&staged) {
+            return Ok(None);
+        }
+        if mirror_free(&staged, &note.name, &note.ids) {
+            std::fs::remove_dir_all(&staged)?;
+            return Ok(None);
+        }
+        let dest = self.local.session_dir(&note.name);
+        if note.is_successor(&dest) {
+            exchange_dirs(&staged, &dest)?;
+        } else {
+            match atomic_rename_dir(&staged, &dest) {
+                Ok(()) => {}
+                Err(AtomicCreateError::Collision) => return Ok(Some(staged)),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.forget_probe(&note.name);
+        Ok(None)
     }
 
     /// Bring this host's mirror of the sealed source `name` up to the
