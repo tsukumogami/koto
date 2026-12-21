@@ -638,6 +638,64 @@ fn attempts(base: &Path, name: &str) -> Vec<(PathBuf, Attempt)> {
     out
 }
 
+/// What [`sweep_dead_attempts`] did with the staging left beside a name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StagingSweep {
+    /// The target of an unfinished attempt whose seal is in the session now
+    /// at the name: that session is half of a pending pair.
+    pub pairs_with: Option<String>,
+    /// A replace of the name holds its lock, so nothing was looked at.
+    pub busy: bool,
+}
+
+/// Remove the staging of every attempt on `name` that can never finish, as
+/// replace's own sweep does: an attempt whose run ended unsealed, or one
+/// sealed with nothing left to place. A sealed attempt with its successor
+/// still to place stays, and is named. Nothing is touched while a replace
+/// of the name holds its lock, and a staging directory a cloud replace
+/// keeps (with its swap note or its record copy) is never touched here.
+/// Costs one read of the sessions directory when no staging exists, and
+/// takes no lock then.
+pub fn sweep_dead_attempts(local: &LocalBackend, name: &str) -> StagingSweep {
+    let base = local.base_dir();
+    let mut out = StagingSweep::default();
+    let found: Vec<_> = attempts(base, name)
+        .into_iter()
+        .filter(|(staging, _)| {
+            !staging.join(crate::session::cloud::SWAP_NOTE).exists()
+                && !staging.join(super::cloud::RECORD_COPY).exists()
+        })
+        .collect();
+    if found.is_empty() {
+        return out;
+    }
+    let Ok(_lock) = lock_name(base, name, Duration::ZERO) else {
+        out.busy = true;
+        return out;
+    };
+    for (staging, attempt) in found {
+        if attempt_dead(base, &staging, &attempt) {
+            // A staging directory that won't go is tried again next time.
+            let _ = std::fs::remove_dir_all(&staging);
+        } else {
+            let at_name = log_of(&base.join(name), name);
+            if fence_of(&at_name).is_some_and(|f| f.by_session_id == attempt.sid) {
+                out.pairs_with.get_or_insert_with(|| attempt.target.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Whether `attempt` can never finish: [`finish_attempt`]'s `None`, without
+/// finishing anything.
+fn attempt_dead(base: &Path, staging: &Path, attempt: &Attempt) -> bool {
+    let target = attempt.target.as_str();
+    target.is_empty()
+        || !attempt_sealed(base, staging, attempt)
+        || (!staging.join(target).exists() && !holds_id(&base.join(target), target, &attempt.sid))
+}
+
 /// Whether `attempt`'s seal is in place: in N's log, in the sealed source
 /// the swap moved into staging, or past the swap with the successor at its
 /// name. Before that, the attempt is dead and N is as it was.
@@ -670,19 +728,11 @@ fn finish_attempt(
     staging: &Path,
     attempt: &Attempt,
 ) -> Result<Option<ReplaceOutcome>, ReplaceError> {
-    if attempt.target.is_empty() {
-        return Ok(None);
-    }
-    if !attempt_sealed(local.base_dir(), staging, attempt) {
-        return Ok(None);
-    }
-    // Nothing is left to place, and the successor isn't at its name either:
-    // an earlier run placed it, and it was removed or replaced since. The
-    // directory holds no session, so it can go.
-    let target = attempt.target.as_str();
-    if !staging.join(target).exists()
-        && !holds_id(&local.base_dir().join(target), target, &attempt.sid)
-    {
+    // An unsealed attempt, or one with nothing left to place and its
+    // successor not at its name either (an earlier run placed it, and it was
+    // removed or replaced since): the directory holds no session, so it can
+    // go.
+    if attempt_dead(local.base_dir(), staging, attempt) {
         return Ok(None);
     }
     eprintln!(

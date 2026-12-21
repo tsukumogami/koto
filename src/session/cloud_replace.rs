@@ -61,7 +61,7 @@ fn mirror_free(dir: &Path, name: &str, ids: &[String]) -> bool {
 
 /// The file in a staging directory that says which swap it is for
 /// ([`SwapNote`]).
-const SWAP_NOTE: &str = ".swap.json";
+pub(crate) const SWAP_NOTE: &str = ".swap.json";
 
 /// What [`CloudBackend::replace_adopt_mirror`] is about to swap, written
 /// before it does. The swap puts whatever held the name in the staging

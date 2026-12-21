@@ -89,7 +89,7 @@ const CLAIM_OBJECT: &str = "replace-target.json";
 /// before this host takes the successor until the record is deleted. After a
 /// replace that keeps the name, the name leads to the successor, and the copy
 /// is what still says where the source and its record are.
-const RECORD_COPY: &str = "record.json";
+pub(crate) const RECORD_COPY: &str = "record.json";
 
 /// The packs marker, under the source's `ctx/`.
 fn marker_rel() -> String {
@@ -556,6 +556,8 @@ pub fn replace(
     // ---- earlier attempts ----
     progress("sweeping");
     let fence = superseded_by(&pulled.events);
+    // The root a pending successor of this source names in its header.
+    let root = root_of(pulled.bytes(), &run.src_prefix, &name);
     let records = read_records(&run, &listing);
     let mut swept = 0;
     let mut resume: Option<Record> = None;
@@ -590,7 +592,7 @@ pub fn replace(
         }
         let last_seq = pulled.events.last().map(|e| e.seq).unwrap_or(0);
         if rec.through_seq < last_seq {
-            if remove_attempt(&run, &rec) {
+            if remove_attempt(&run, &rec, &root) {
                 swept += 1;
             }
             continue;
@@ -639,7 +641,7 @@ pub fn replace(
     // The kept attempt's log already says which children the caller was told
     // had stopped, so one that says otherwise is built again from the start.
     if let Some(told_of_others) = resume.take_if(|r| r.children_gone != gone.names()) {
-        if remove_attempt(&run, &told_of_others) {
+        if remove_attempt(&run, &told_of_others, &root) {
             swept += 1;
         }
     }
@@ -718,7 +720,7 @@ pub fn replace(
     if rec.claim {
         if let Err(e) = claim(&run, &rec) {
             // Another attempt holds the name: this one can never place.
-            remove_attempt(&run, &rec);
+            remove_attempt(&run, &rec, &root);
             return Err(e);
         }
     }
@@ -742,7 +744,7 @@ pub fn replace(
             })
         }
         Ok(Sealed::Winner(fence)) => {
-            remove_attempt(&run, &rec);
+            remove_attempt(&run, &rec, &root);
             let _ = std::fs::remove_dir_all(&staging);
             Ok(ReplaceOutcome {
                 successor_name: fence.by.clone(),
@@ -766,7 +768,7 @@ pub fn replace(
         Err(failed) => {
             let (e, keep) = *failed;
             if !keep {
-                remove_attempt(&run, &rec);
+                remove_attempt(&run, &rec, &root);
             }
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
@@ -1189,66 +1191,514 @@ fn unsupported_conditional() -> ReplaceError {
 /// Delete an attempt that will never seal, and say whether all of it went.
 /// When something couldn't be read or deleted the record stays, and the next
 /// replace of the name sweeps the rest.
-fn remove_attempt(run: &Run<'_>, rec: &Record) -> bool {
-    let log_key = format!("{}{}", rec.place_prefix(), state_file_name(&rec.place.name));
-    // A place another session holds is never touched: only a pending log
-    // with this attempt's id makes it this attempt's. The log goes up before
-    // any part, so with none there is nothing of this attempt's to delete,
-    // except at a prefix made from its own id. Until a listing has shown the
-    // place clean, no part of it went up either, and what is beside the log
-    // is another session's.
-    let ours = match run.cloud.replace_get(&log_key) {
-        Ok(Some(bytes)) => header_of(&bytes).is_some_and(|h| {
-            h["session_id"] == rec.sid.as_str()
-                && h["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64)
-        }),
-        Ok(None) => rec.place.prefix == synthetic_prefix(&rec.sid),
-        Err(_) => return false,
+fn remove_attempt(run: &Run<'_>, rec: &Record, root: &SessionPlace) -> bool {
+    let at = Source {
+        cloud: run.cloud,
+        prefix: &run.src_prefix,
+        name: &run.name,
+        root,
     };
-    delete_attempt(run, rec, ours).is_ok()
+    at.remove(rec).is_ok()
 }
 
-/// Delete what `rec`'s attempt put in the bucket: with `place`, its parts,
-/// its log and its index entry, then its claim, then its record. It stops at
-/// the first thing that can't be read or deleted, so the record outlives
-/// everything it leads to, and the log, which shows the place is the
-/// attempt's, outlives the parts.
-fn delete_attempt(run: &Run<'_>, rec: &Record, place: bool) -> anyhow::Result<()> {
-    let cloud = run.cloud;
-    if place {
-        let at = rec.place_prefix();
-        let log_key = format!("{at}{}", state_file_name(&rec.place.name));
-        if rec.owns_place() {
-            let mut keys: Vec<String> = cloud
-                .replace_list(&at)?
-                .into_iter()
-                .map(|o| o.key)
-                .filter(|k| k != &log_key && !k.ends_with(CLAIM_OBJECT))
-                .collect();
-            keys.sort();
-            for key in keys {
+/// A source whose attempt records a sweep reads: the bucket, the source's
+/// workspace prefix and name, and the chain's root, which a pending
+/// successor's header names.
+struct Source<'a> {
+    cloud: &'a CloudBackend,
+    prefix: &'a str,
+    name: &'a str,
+    root: &'a SessionPlace,
+}
+
+impl Source<'_> {
+    /// `<P>/N/`.
+    fn src(&self) -> String {
+        format!("{}/{}/", self.prefix, self.name)
+    }
+
+    fn record_key(&self, sid: &str) -> String {
+        format!("{}{RECORD_AREA}{sid}.json", self.src())
+    }
+
+    /// Whether `rec`'s place is one koto itself would have chosen for it, so
+    /// a record can't steer a removal anywhere else: the prefix made from its
+    /// id, the source's own workspace for an `--as` successor, or this
+    /// directory's workspace, always under the record's own target name.
+    fn place_derived(&self, rec: &Record) -> bool {
+        rec.place.name == rec.target
+            && crate::session::validate::validate_session_id(&rec.target).is_ok()
+            && (rec.place.prefix == synthetic_prefix(&rec.sid)
+                || (rec.target != self.name && rec.place.prefix == self.prefix)
+                || rec.place.prefix == self.cloud.replace_own_prefix())
+    }
+
+    /// Delete an attempt that will never seal. A place koto didn't derive
+    /// for it is never touched, and its record stays. At a derived place,
+    /// only a pending log with the attempt's id and the source's root makes
+    /// the place the attempt's; with no log, only a prefix made from its own
+    /// id is. Otherwise the claim and the record go, and the place is left.
+    fn remove(&self, rec: &Record) -> Result<(), String> {
+        if !self.place_derived(rec) {
+            return Err(format!(
+                "its record names {}/{}, which isn't a place a replace of '{}' into '{}' \
+                 would use, so nothing there was touched",
+                rec.place.prefix, rec.place.name, self.name, rec.target
+            ));
+        }
+        let log_key = format!("{}{}", rec.place_prefix(), state_file_name(&rec.place.name));
+        // A place another session holds is never touched: only a pending log
+        // with this attempt's id makes it this attempt's. The log goes up
+        // before any part, so with none there is nothing of this attempt's to
+        // delete, except at a prefix made from its own id. Until a listing
+        // has shown the place clean, no part of it went up either, and what
+        // is beside the log is another session's.
+        let ours = match self.cloud.replace_get(&log_key) {
+            Ok(Some(bytes)) => header_of(&bytes).is_some_and(|h| {
+                h["session_id"] == rec.sid.as_str()
+                    && h["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64)
+                    && h["root"]["prefix"] == self.root.prefix.as_str()
+                    && h["root"]["name"] == self.root.name.as_str()
+            }),
+            Ok(None) => rec.place.prefix == synthetic_prefix(&rec.sid),
+            Err(e) => return Err(format!("its place can't be read: {e:#}")),
+        };
+        self.delete(rec, ours)
+            .map_err(|e| format!("it couldn't all be deleted: {e:#}"))
+    }
+
+    /// Delete what `rec`'s attempt put in the bucket: with `place`, its
+    /// parts, its log and its index entry, then its claim, then its record.
+    /// It stops at the first thing that can't be read or deleted, so the
+    /// record outlives everything it leads to, and the log, which shows the
+    /// place is the attempt's, outlives the parts.
+    fn delete(&self, rec: &Record, place: bool) -> anyhow::Result<()> {
+        let cloud = self.cloud;
+        if place {
+            let at = rec.place_prefix();
+            let log_key = format!("{at}{}", state_file_name(&rec.place.name));
+            if rec.owns_place() {
+                let mut keys: Vec<String> = cloud
+                    .replace_list(&at)?
+                    .into_iter()
+                    .map(|o| o.key)
+                    .filter(|k| k != &log_key && !k.ends_with(CLAIM_OBJECT))
+                    .collect();
+                keys.sort();
+                for key in keys {
+                    cloud.replace_delete(&key)?;
+                }
+            }
+            cloud.replace_delete(&log_key)?;
+            if rec.place.prefix == synthetic_prefix(&rec.sid) {
+                if let Ok(entry) =
+                    crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
+                {
+                    cloud.replace_delete(&entry)?;
+                }
+            }
+        }
+        if rec.claim {
+            let key = rec.claim_key();
+            let held = cloud
+                .replace_get(&key)?
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            if held.as_ref().and_then(|v| v["sid"].as_str()) == Some(rec.sid.as_str()) {
                 cloud.replace_delete(&key)?;
             }
         }
-        cloud.replace_delete(&log_key)?;
-        if rec.place.prefix == synthetic_prefix(&rec.sid) {
-            if let Ok(entry) =
-                crate::session::name_index::entry_key(&rec.place.name, &rec.place.prefix)
-            {
-                cloud.replace_delete(&entry)?;
+        cloud.replace_delete(&self.record_key(&rec.sid))
+    }
+}
+
+/// Delete what `rec`'s attempt put in the bucket ([`Source::delete`]).
+fn delete_attempt(run: &Run<'_>, rec: &Record, place: bool) -> anyhow::Result<()> {
+    let root = SessionPlace {
+        prefix: run.src_prefix.clone(),
+        name: run.name.clone(),
+    };
+    Source {
+        cloud: run.cloud,
+        prefix: &run.src_prefix,
+        name: &run.name,
+        root: &root,
+    }
+    .delete(rec, place)
+}
+
+/// The place a log's header names as its chain's root, or the log's own
+/// place when it names none (a session never replaced).
+fn root_of(log: &[u8], prefix: &str, name: &str) -> SessionPlace {
+    let header = header_of(log).unwrap_or(Value::Null);
+    match (
+        header["root"]["prefix"].as_str(),
+        header["root"]["name"].as_str(),
+    ) {
+        (Some(p), Some(n)) => SessionPlace {
+            prefix: p.to_string(),
+            name: n.to_string(),
+        },
+        _ => SessionPlace {
+            prefix: prefix.to_string(),
+            name: name.to_string(),
+        },
+    }
+}
+
+/// What a prune or a cleanup may remove of the attempts recorded beside a
+/// source (DESIGN-session-replace.md, Decision 3's deletion rule).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttemptRule {
+    /// The rule's two cases only: a cut strictly behind the last seq of the
+    /// source's unsealed log, or an attempt whose own run released.
+    Rule,
+    /// The source itself is going. Once its log is gone no attempt on it
+    /// can seal, so every unsealed one goes too.
+    SourceGoing,
+}
+
+/// What [`sweep_attempts`] did with the records beside a source.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AttemptSweep {
+    /// Each record left in the bucket, by key, with why. The source's own
+    /// delete leaves them where they are.
+    pub left: Vec<(String, String)>,
+    /// Set when an attempt on the source may still seal, or the source's
+    /// successor is still pending: the source has to stay as it is.
+    pub holds_source: bool,
+}
+
+/// Apply the deletion rule to the attempt records `keys` shows beside the
+/// source `name` at `prefix`, given the source's log as just read. The
+/// sealed seal's own attempt loses only its claim and record, and only once
+/// its successor is released; every other attempt on a sealed source can
+/// never seal and goes. On an unsealed log an attempt goes when its cut is
+/// behind the last seq, or, under [`AttemptRule::SourceGoing`], always.
+///
+/// A record is read only when its key is `<uuid>.json` in the record area
+/// and its body names that id and this source; anything else is left, and
+/// nothing it names is touched. Each removal goes as [`Source::remove`]
+/// says.
+pub(crate) fn sweep_attempts(
+    cloud: &CloudBackend,
+    prefix: &str,
+    name: &str,
+    keys: &[&str],
+    log: &[u8],
+    rule: AttemptRule,
+) -> AttemptSweep {
+    let root = root_of(log, prefix, name);
+    let at = Source {
+        cloud,
+        prefix,
+        name,
+        root: &root,
+    };
+    let area = format!("{}{RECORD_AREA}", at.src());
+    let text = String::from_utf8_lossy(log);
+    let seal = crate::engine::persistence::superseded_by_in_log(&text)
+        .filter(SupersedeFence::is_replace_seal);
+    let last_seq = text
+        .lines()
+        .skip(1)
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok()?["seq"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let mut out = AttemptSweep::default();
+    let records = keys.iter().filter(|k| k.starts_with(&area));
+    // A seal whose successor isn't released is a pending pair: every record
+    // beside it stays, read or not, until the replace run again releases it.
+    if let Some(f) = &seal {
+        let pending = match f.attempt.as_deref().map(|sid| released(cloud, f, sid)) {
+            Some(Ok(true)) => None,
+            Some(Ok(false)) => Some(
+                "a replace sealed the session and its successor isn't released yet".to_string(),
+            ),
+            Some(Err(e)) => Some(format!(
+                "the successor a replace sealed the session for can't be read: {e:#}"
+            )),
+            None => None,
+        };
+        if let Some(why) = pending {
+            out.left = records.map(|k| (k.to_string(), why.clone())).collect();
+            out.holds_source = true;
+            return out;
+        }
+    }
+    for key in records {
+        let mut leave = |why: String, holds: bool| {
+            out.left.push((key.to_string(), why));
+            out.holds_source |= holds;
+        };
+        let sid = key[area.len()..].strip_suffix(".json").unwrap_or_default();
+        if !crate::session::continues_bucket::is_session_id(sid) {
+            leave("it isn't named as an attempt record".to_string(), false);
+            continue;
+        }
+        let rec = match cloud.replace_get(key) {
+            Ok(Some(bytes)) => serde_json::from_slice::<Record>(&bytes).ok(),
+            Ok(None) => continue,
+            Err(e) => {
+                leave(format!("it can't be read: {e:#}"), true);
+                continue;
             }
+        };
+        let Some(rec) =
+            rec.filter(|r| r.sid == sid && r.source == name && r.source_prefix == prefix)
+        else {
+            leave(
+                "it doesn't read as an attempt on this session".to_string(),
+                false,
+            );
+            continue;
+        };
+        if let Some(f) = &seal {
+            if f.attempt.as_deref() == Some(sid) {
+                // The seal's own attempt, released above: its place holds the
+                // live successor, so only the claim and the record go.
+                if !at.place_derived(&rec) {
+                    leave(
+                        "its place isn't one this replace would choose".to_string(),
+                        false,
+                    );
+                } else {
+                    if let Err(e) = at.delete(&rec, false) {
+                        leave(format!("it couldn't be deleted: {e:#}"), false);
+                    }
+                }
+                continue;
+            }
+        } else if rec.through_seq >= last_seq && rule == AttemptRule::Rule {
+            leave(
+                format!(
+                    "its cut is the session's last event, so it may still seal into '{}'",
+                    rec.target
+                ),
+                true,
+            );
+            continue;
+        }
+        if let Err(why) = at.remove(&rec) {
+            leave(why, false);
         }
     }
-    if rec.claim {
-        let key = rec.claim_key();
-        let held = cloud
-            .replace_get(&key)?
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        if held.as_ref().and_then(|v| v["sid"].as_str()) == Some(rec.sid.as_str()) {
-            cloud.replace_delete(&key)?;
+    out
+}
+
+/// A place a live session absorbed through a replace, old enough for prune
+/// to cut to its tombstone ([`absorbed_places`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbsorbedPlace {
+    /// The live session whose header names the place.
+    pub session: String,
+    /// The id of the session sealed there.
+    pub session_id: String,
+    pub prefix: String,
+    pub name: String,
+    /// The id the seal there must name: the next session in the chain.
+    pub successor_id: String,
+    /// The prefix of the chain's root, as the live session's header names
+    /// it.
+    pub root: String,
+    /// When the session there was cut, which is when its successor took
+    /// over its name.
+    pub until: String,
+}
+
+impl AbsorbedPlace {
+    /// `<prefix>/<name>`, how the place is named in output and in a plan.
+    pub fn at(&self) -> String {
+        format!("{}/{}", self.prefix, self.name)
+    }
+}
+
+/// What prune did at one [`AbsorbedPlace`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlaceStripped {
+    pub session: String,
+    pub session_id: String,
+    pub place: String,
+    /// `stripped`, `tombstone` (nothing left to remove), `skipped` or
+    /// `failed`.
+    pub outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The places the session `session`, whose log is at `log`, absorbed
+/// through a replace in this backend's bucket and whose cut is more than
+/// `keep` before `now`. Reads the local header only, so it makes no
+/// request. A session still pending names none: its places stay while it
+/// is being built. Each entry's successor is the next replaced entry, or
+/// the session itself for the last.
+pub fn absorbed_places(
+    cloud: &CloudBackend,
+    session: &str,
+    log: &Path,
+    keep: std::time::Duration,
+    now: std::time::SystemTime,
+) -> Vec<AbsorbedPlace> {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(log) else {
+        return Vec::new();
+    };
+    let mut line = String::new();
+    if std::io::BufReader::new(file).read_line(&mut line).is_err() {
+        return Vec::new();
+    }
+    let Ok(header) = serde_json::from_str::<Value>(&line) else {
+        return Vec::new();
+    };
+    if header["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64) {
+        return Vec::new();
+    }
+    let Some(own_id) = header["session_id"].as_str() else {
+        return Vec::new();
+    };
+    let replaced: Vec<AbsorbedSession> = header["absorbed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| serde_json::from_value::<AbsorbedSession>(e.clone()).ok())
+        .filter(|e| e.kind == crate::engine::types::ABSORBED_KIND_REPLACED)
+        .collect();
+    let bucket = cloud.replace_store_at("").and_then(|s| s.bucket);
+    let root = header["root"]["prefix"].as_str().unwrap_or_default();
+    let mut out = Vec::new();
+    for (i, entry) in replaced.iter().enumerate() {
+        let successor_id = replaced
+            .get(i + 1)
+            .map_or(own_id, |next| next.session_id.as_str());
+        let Some(store) = &entry.store else { continue };
+        let Some(prefix) = &store.prefix else {
+            continue;
+        };
+        if store.kind != "cloud" || (store.bucket.is_some() && store.bucket != bucket) {
+            continue;
+        }
+        let old_enough = crate::engine::wake::parse_rfc3339_millis(&entry.until)
+            .is_some_and(|cut| now.duration_since(cut).is_ok_and(|age| age > keep));
+        if !old_enough {
+            continue;
+        }
+        out.push(AbsorbedPlace {
+            session: session.to_string(),
+            session_id: entry.session_id.clone(),
+            prefix: prefix.clone(),
+            name: entry.name.clone(),
+            successor_id: successor_id.to_string(),
+            root: root.to_string(),
+            until: entry.until.clone(),
+        });
+    }
+    out
+}
+
+/// Cut the place `p` to its tombstone: every object but the sealed log,
+/// `ctx/koto/packs/replaced`, a migration marker and the back-references
+/// beside it, with the attempt records there handled by the deletion rule.
+///
+/// The place is touched only when its prefix is the one made from the
+/// sealed session's id, the chain's root prefix or this directory's
+/// workspace prefix, and its log carries that id and a replace seal naming
+/// `p`'s successor. A place already cut costs the one listing.
+pub fn strip_absorbed(cloud: &CloudBackend, p: &AbsorbedPlace) -> PlaceStripped {
+    let done = |outcome: &'static str, reason: Option<String>| PlaceStripped {
+        session: p.session.clone(),
+        session_id: p.session_id.clone(),
+        place: p.at(),
+        outcome,
+        reason,
+    };
+    if p.prefix != synthetic_prefix(&p.session_id)
+        && p.prefix != p.root
+        && p.prefix != cloud.replace_own_prefix()
+    {
+        return done(
+            "skipped",
+            Some(format!(
+                "the prefix {} isn't one a replace of '{}' would use, so nothing there was touched",
+                p.prefix, p.name
+            )),
+        );
+    }
+    if crate::session::validate::validate_session_id(&p.name).is_err() {
+        return done(
+            "skipped",
+            Some(format!("'{}' isn't a session name", p.name)),
+        );
+    }
+    let at = format!("{}/{}/", p.prefix, p.name);
+    let state = format!("{at}{}", state_file_name(&p.name));
+    let listed: Vec<String> = match cloud.replace_list(&at) {
+        Ok(listed) => listed.into_iter().map(|o| o.key).collect(),
+        Err(e) => return done("failed", Some(format!("{e:#}"))),
+    };
+    let records = format!("{at}{RECORD_AREA}");
+    let has_records = listed.iter().any(|k| k.starts_with(&records));
+    let mut bulk: Vec<&str> = listed
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !crate::session::cloud::kept_on_delete(&at, &state, true, k))
+        .collect();
+    if bulk.is_empty() && !has_records {
+        return done("tombstone", None);
+    }
+    let log = match cloud.replace_get(&state) {
+        Ok(Some(log)) => log,
+        Ok(None) => return done("skipped", Some("the place holds no log".to_string())),
+        Err(e) => return done("failed", Some(format!("{e:#}"))),
+    };
+    let carries_id = header_of(&log).is_some_and(|h| h["session_id"] == p.session_id.as_str());
+    let seal = crate::engine::persistence::superseded_by_in_log(&String::from_utf8_lossy(&log))
+        .filter(|f| f.is_replace_seal() && f.by_session_id == p.successor_id);
+    if !carries_id || seal.is_none() {
+        return done(
+            "skipped",
+            Some(format!(
+                "its log isn't session {} sealed by a replace into session {}, so nothing \
+                 there was touched",
+                p.session_id, p.successor_id
+            )),
+        );
+    }
+    if has_records {
+        let keys: Vec<&str> = listed.iter().map(String::as_str).collect();
+        let swept = sweep_attempts(cloud, &p.prefix, &p.name, &keys, &log, AttemptRule::Rule);
+        if swept.holds_source {
+            return done(
+                "skipped",
+                Some("a replace that takes it in hasn't finished".to_string()),
+            );
         }
     }
-    cloud.replace_delete(&run.record_key(&rec.sid))
+    bulk.sort_unstable();
+    for key in bulk {
+        if let Err(e) = cloud.replace_delete(key) {
+            return done("failed", Some(format!("deleting {key}: {e:#}")));
+        }
+    }
+    done("stripped", None)
+}
+
+/// Whether the successor the replace seal `f` names, at its place, is
+/// released with the id `sid`.
+fn released(cloud: &CloudBackend, f: &SupersedeFence, sid: &str) -> anyhow::Result<bool> {
+    let Some(place) = &f.place else {
+        return Ok(false);
+    };
+    let key = format!(
+        "{}/{}/{}",
+        place.prefix,
+        place.name,
+        state_file_name(&place.name)
+    );
+    Ok(cloud.replace_get(&key)?.is_some_and(|log| {
+        header_of(&log).is_some_and(|h| {
+            h["session_id"] == sid
+                && h["schema_version"].as_u64() != Some(PENDING_SCHEMA_VERSION as u64)
+        })
+    }))
 }
 
 fn header_of(log: &[u8]) -> Option<Value> {

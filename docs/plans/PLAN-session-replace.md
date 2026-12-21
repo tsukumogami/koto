@@ -54,8 +54,8 @@ release by itself, which the design's rollout order requires.
 Step 2 makes `koto session replace` produce that pair for real on the local
 backend, with its refusals, `--restart` and crash recovery. Steps 3 to 5 take
 it to cloud storage, to a second host that follows the name, and to prune and
-cleanup. The cloud verb stays behind `replace_floor_unmet` until all three
-have landed, as the design says.
+cleanup. The cloud verb reaches users only in the release that carries all
+three, as the design says: no code switch holds it back before then.
 
 Docs and skill changes go with the step whose behaviour they describe. A doc
 names `koto session replace` only once the verb exists, so `tests/doc_names`
@@ -420,11 +420,97 @@ pass, and `cargo clippy --all-targets -- -D warnings` clean.
 
 ### Step 5: prune and cleanup remove what a replace leaves behind
 
-Prune and cleanup delete unsealed attempts by the deletion rule, keep a sealed source's bulk while its successor is pending, and remove the bulk at absorbed places once retention passes; cloud prune keeps a sealed source's `ctx/koto/packs/replaced` out of its deletable keys, as local prune already does.
+**Goal**: Everything a replace leaves in the store is removed by prune or
+cleanup by a rule, never on age, and the tombstone stays for good. Steps 2 to 4
+leave these behind: attempt records under `<P>/N/replace/`, the place each
+unsealed attempt wrote, `--as` claims, name-index entries, local
+`.replace-<N>-<sid>/` staging directories, and the bulk at every sealed place.
+Today none of them goes. Prune and cleanup skip records and staging. Cloud
+prune deletes a sealed source's whole prefix, tombstone included. A sealed
+place no host holds a copy of, which after step 4 is every older successor,
+is never judged at all. The deletion rule, the replace sweep's
+`through_seq` check, and the attempt removal that goes parts, log, index
+entry, claim, record all exist in `src/session/replace/`. What's new is prune
+and cleanup applying them, and prune reaching absorbed places through the live
+session.
+
+**Acceptance Criteria**:
+
+- [ ] Cloud prune of a replaced source past `retention.keep` leaves exactly
+  its tombstone at its place: the sealed log and `ctx/koto/packs/replaced`.
+  Everything else at that prefix goes, as local prune already does. The
+  name's index entry stays. The host's local copy is stripped the same way,
+  as today.
+- [ ] Whenever prune considers the live session, it also removes the bulk at
+  each place its `absorbed` list names, once `retention.keep` has passed
+  since that session was cut, so a sealed older successor that no host holds
+  a copy of is stripped to its tombstone too. That sweep runs when prune
+  keeps the live session (inside retention or still active) as well as when
+  it deletes it, so a long-lived successor doesn't hold every older place's
+  bulk for as long as it lives. A scenario pins it: the live session is
+  inside retention, its absorbed places are past it, and after one prune
+  those places hold only tombstones. A place is touched only when its prefix is
+  the hash of that entry's session id or the name's workspace prefix, and
+  its log carries that id and a replace seal by this name. A place that
+  fails is skipped and reported, with nothing deleted there. A place already
+  stripped costs one LIST and nothing more.
+- [ ] While a successor is pending, prune and cleanup delete nothing at its
+  sealed source's place or at the successor's place, past retention or not,
+  and the replace run again finishes from them.
+- [ ] Prune and cleanup delete an unsealed attempt in only the deletion
+  rule's two cases: its cut's `through_seq` is strictly below the last seq
+  of a source log just read unsealed, or its own run has released (the
+  source's seal carries its attempt id and the successor is released). An
+  attempt at the source's current cut, one whose record changed, and an old
+  one all stay. Removal goes parts, log, index entry, claim, record and
+  stops at the first thing it can't read or delete, so the next run deletes
+  the rest.
+- [ ] A planted record can't steer a deletion. A record is read only when its
+  key ends in `<uuid>.json`. P' is computed from that `sid`, never read from
+  the body. Objects at P' are deleted only when P' holds no log, or a
+  pending log whose header names that `sid` and `root = (P, N)`. A claim is
+  deleted only when it holds that `sid`. Tests plant a record naming another
+  session's prefix, one with a body that disagrees with its key, and a claim
+  held by another `sid`, and each is left as it was along with what it names.
+- [ ] `koto session cleanup N` removes each of N's unsealed attempts by the
+  same checks before N's own objects, because once N's log is gone none of
+  them can seal. A pending successor and the source sealed for it stay, as
+  they do today, and cleanup still deletes the bucket's copy only when it is
+  the session this host held.
+- [ ] On the local backend, prune and cleanup remove a `.replace-<N>-<sid>/`
+  staging directory whose attempt can't seal, by the same two cases. One
+  whose `sid` N's fence names holds the successor's only copy and stays.
+  Neither command ever removes `.kept-follow`, a `.swap.json`, or a
+  directory that isn't an attempt's.
+- [ ] A prune or cleanup of a session never replaced makes the requests it
+  made before this step. Records are read only when the prefix listing
+  prune and cleanup already make shows one, and the existing request pins
+  pass unedited.
+- [ ] The cli guide's prune and cleanup sections, `docs/guides/session-retention.md`
+  and the `koto-user` skill (its command reference included) say what each command removes after a replace
+  and what it keeps: the tombstone, a pending pair, `.kept-follow`.
+  `cargo test --test doc_names` passes.
+
+**Check**: Run `cargo test --test session_replace_prune_test` and see each
+scenario above pass on fake S3 with two hosts and on the local backend, every
+home and workflows directory a temp one. That includes a chain of three
+replaces whose older places hold only tombstones after one prune past
+retention. Then run `session_replace_cloud_test`, `session_replace_follow_test`,
+`session_replace_local_test`, `replace_readers_test`, `session_prune_test`
+and `cloud_read_cost_test`, see them still pass, and see
+`cargo clippy --all-targets -- -D warnings` clean.
+
+**Dependencies**: Step 4
+
+**Files**: `src/cli/session_prune.rs`, `src/cli/session.rs`,
+`src/session/cloud.rs`, `src/session/local.rs`, `src/session/tombstone.rs`,
+`src/session/replace/cloud.rs`, `src/session/replace/local.rs`,
+`tests/session_replace_prune_test.rs`, `docs/guides/cli-usage.md`,
+`docs/guides/session-retention.md`, `plugins/koto-skills/skills/koto-user/`
 
 ## Implementation Sequence
 
 Step 1 opens alone and has to ship in a koto release before step 2 merges,
 because the floor replace checks names that release. Steps 2 to 5 follow in
-order, each stacked on the one before. Steps 3, 4 and 5 ship in one release;
-until step 5 lands, the cloud verb stays behind `replace_floor_unmet`.
+order, each stacked on the one before. Steps 3, 4 and 5 ship in one release,
+and the cloud verb reaches users only in that release.
