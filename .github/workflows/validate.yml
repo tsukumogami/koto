@@ -34,17 +34,25 @@ concurrency:
 # scripts/ci/check-needs.sh.
 jobs:
   # The suite runs once, under coverage instrumentation, with nextest giving
-  # each test its own process. The nextest `ci` profile in .config/nextest.toml
-  # forbids retries and filters; `validate` fails unless this job succeeded.
-  tests:
-    name: Tests and Coverage
+  # each test its own process, split across the partitions below by nextest's
+  # --partition: every test runs in exactly one partition. The nextest `ci`
+  # profile in .config/nextest.toml forbids retries and filters. The `tests`
+  # job after it gathers the partitions under the one check name, Tests and
+  # Coverage, which `validate` and prepare-release.yml read.
+  tests-partition:
+    name: Tests and Coverage partition ${{ matrix.partition }}
     runs-on: ubuntu-latest
-    # Headroom, not a fix: passing runs reached 41 to 44 minutes (runs
-    # 50668669805 and 50676376446), so a slow runner hit the old 45-minute
-    # limit with no test failed. Cutting the job's time is tracked in #1144.
-    timeout-minutes: 75
+    timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # The partition count is the length of this list; strategy.job-total
+        # carries it into --partition. To raise it, add the next number here.
+        # The numbers start at 1: doctests run in partition 1, and each
+        # partition's artifacts are named lcov-<i> and junit-<i>.
+        partition: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,28 +80,110 @@ jobs:
       # version bump that skips the lock file can't reach a tag.
       # Without -p, cargo runs only the root package, so koto-session-reader
       # is named beside koto and its tests count toward coverage.
+      # hash:<i>/<n> puts each test in the partition its name hashes to, so a
+      # test stays in the same partition from run to run.
       - name: Run tests with coverage
-        run: cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --lcov --output-path lcov.info
+        run: cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:${{ matrix.partition }}/${{ strategy.job-total }} --lcov --output-path lcov.info
 
-      # nextest doesn't run doctests; this runs any that are added.
+      # nextest doesn't run doctests; this runs any that are added. They run
+      # once, in the first partition.
       # One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
       # Locally it is the same command, without --all-features.
       - name: Run doctests
+        if: matrix.partition == 1
         run: cargo test --locked --all-features --doc -p koto -p koto-session-reader
 
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit
+          name: junit-${{ matrix.partition }}
           path: target/**/nextest/ci/junit.xml
           retention-days: 7
           if-no-files-found: warn
 
+      # Coverage doesn't gate the check: a fault here leaves this partition's
+      # report out of the merge, which the merge summary shows.
+      - name: Upload coverage report
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-${{ matrix.partition }}
+          path: lcov.info
+          retention-days: 7
+          if-no-files-found: warn
+
+  # The check `validate` needs and prepare-release.yml names: it passes only
+  # when every partition succeeded. A failed, cancelled or skipped partition
+  # makes the matrix's result something other than `success`, and the first
+  # step fails on it. The steps after it merge the partitions' coverage and
+  # report it; each has continue-on-error, so a fault in them never turns this
+  # check red when the tests passed.
+  tests:
+    name: Tests and Coverage
+    needs: [tests-partition]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check the partitions
+        run: |
+          result='${{ needs.tests-partition.result }}'
+          echo "Test partitions: $result"
+          if [ "$result" != success ]; then
+            echo "::error::A test partition did not succeed (result: $result)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+
+      # The pattern takes lcov-<i> from every partition; the merged report
+      # below is uploaded as `lcov`, which it doesn't match.
+      - name: Download coverage reports
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lcov-*
+          path: coverage
+
+      # Warn-only: a fault in the merge shows here as a warning.
+      - name: Test the coverage merge
+        continue-on-error: true
+        run: bash scripts/ci/merge-lcov_test.sh
+
+      # The merged figure, with each partition's, goes to the step summary.
+      - name: Merge coverage
+        continue-on-error: true
+        run: bash scripts/ci/merge-lcov.sh --out lcov.info coverage/lcov-*/lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload merged coverage report
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov
+          path: lcov.info
+          retention-days: 7
+          if-no-files-found: warn
+
+      # Codecov merges the partitions' reports itself; this names every one
+      # that was downloaded, whatever the partition count.
+      - name: List coverage reports
+        id: reports
+        continue-on-error: true
+        run: |
+          files=(coverage/lcov-*/lcov.info)
+          (IFS=,; echo "files=${files[*]}") >> "$GITHUB_OUTPUT"
+
       - name: Upload to Codecov
+        continue-on-error: true
         uses: codecov/codecov-action@v4
         with:
-          files: lcov.info
+          files: ${{ steps.reports.outputs.files }}
           fail_ci_if_error: false
 
   # The checks that need no test build: a checkout, the stable toolchain
@@ -148,7 +238,7 @@ jobs:
           SUITE_EVENT: ${{ github.event_name == 'pull_request' && 'pr' || 'push' }}
         run: bash scripts/ci/run-suites.sh --list scripts/ci/static-checks.list --report-not-run
 
-  # The suites that build koto in the debug profile outside the `tests` job:
+  # The suites that build koto in the debug profile outside the test partitions:
   # the stability tests, the v0.23.0 pin test and the exported-function
   # reproduction, which is last in scripts/ci/debug-suites.list because it
   # links /bin/sh to bash. `validate` fails unless this job succeeded.
@@ -168,7 +258,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Same pinned, retried install as the `tests` job.
+      # Same pinned, retried install as the `tests-partition` job.
       - name: Install cargo-nextest
         uses: ./.github/actions/ci-download
         with:
