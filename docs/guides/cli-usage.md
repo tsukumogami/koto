@@ -795,7 +795,7 @@ Every row also carries `execution_dir`, the directory the session's ticks run in
 
 A row for a session koto keeps for its own bookkeeping also carries `kind`: `anchor` for an agent session's anchor and `anchor-close` for an anchor's close session (see [session anchor](#session-anchor)). Ordinary sessions have no `kind`.
 
-A session on this machine whose directory or header can't be read has no row. Each one gets a line on stderr, `warning: the directory of session <name> can't be read, so it isn't listed`, and the rest are still listed. `koto workflows` warns the same way. Under the cloud backend, one that has a copy in the bucket is listed from there, with no line.
+A session on this machine whose directory or header can't be read has no row. Each one gets a line on stderr, `warning: the directory of session <name> can't be read, so it isn't listed` (or `the header of`), and the rest are still listed. `koto workflows` warns the same way. Under the cloud backend, one that has a copy in the bucket is listed from there, with no line.
 
 **Optional flags:**
 - `--state` -- Add where each session stands: `state` (the current state's name), `status` (`running`, `terminal`, `cancelled` or `unreadable`), `failure` (`true` for a terminal declared `failure: true`) and `finished_at` (the time of the last event in its log, which for a finished session is when it finished). This reads every session's log, where the plain listing reads only headers. A session is `cancelled` when its log records a cancellation that no later transition or rewind follows, and `unreadable` when its log or template can't be read; `state` is `null` for an unreadable session. All four are `null` on a remote-only placeholder row.

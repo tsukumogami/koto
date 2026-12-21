@@ -114,7 +114,7 @@ pub struct Graph {
 }
 
 /// The names of every session under `base`: each directory entry whose
-/// name is a valid session id and that holds its state file. Dot entries
+/// name is a valid session id and that [`is_session_entry`] counts. Dot entries
 /// (stored plans, close staging) are never sessions. A missing directory
 /// holds none; one that can't be listed is an error.
 pub(crate) fn session_names(base: &Path) -> anyhow::Result<Vec<String>> {
