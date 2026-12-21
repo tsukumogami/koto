@@ -935,6 +935,25 @@ fn a_settled_coordinator(env: &Env) -> String {
     env.session_id("coord")
 }
 
+/// A line a koto from before the supersede marker made: the predecessor is
+/// fenced with neither the owed record nor the marker, and the successor the
+/// fence names exists under the fence's session id. That koto owed no copy,
+/// so the predecessor isn't kept or left undecided.
+#[test]
+fn session_needed_clears_an_older_kotos_fence_whose_successor_exists() {
+    let env = Env::new();
+    a_settled_handover(&env);
+    std::fs::remove_file(env.record("coord")).unwrap();
+    std::fs::remove_file(env.sessions().join("coord/ctx/koto/superseded-by")).unwrap();
+    let log = std::fs::read_to_string(env.sessions().join("coord/koto-coord.state.jsonl")).unwrap();
+    assert!(log.contains("session_superseded"), "coord isn't fenced");
+    let out = env.needed();
+    assert_ne!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(!said.contains("successor"), "{said}");
+    assert!(!said.contains("supersede"), "{said}");
+}
+
 /// Whether `out` says `coord` is kept for its start-copy.
 fn kept_for_the_copy(out: &Out) -> bool {
     out.code == 1

@@ -658,6 +658,38 @@ fn session_needed_keeps_a_predecessor_whose_copy_here_predates_its_fence() {
     assert!(!said.contains("successor"), "{said}");
 }
 
+/// A line a koto from before the supersede marker made, with its successor
+/// only in the bucket: the predecessor is fenced with neither the owed
+/// record nor the marker, and this host doesn't hold the successor. The
+/// bucket lists the successor's state at the prefix its back-reference
+/// names, so the predecessor clears. With no back-reference (as a run that
+/// stopped before the create leaves it) the successor isn't found, and the
+/// predecessor is undecided, naming the command to run again.
+#[test]
+fn session_needed_clears_an_older_kotos_fence_whose_successor_is_in_the_bucket() {
+    let h = Host::new();
+    let (_, _, pointer) = an_unpulled_successor_owing_its_copy(&h);
+    for key in [RECORD, "koto/superseded-by"] {
+        h.s3.remove(&h.ctx("coord", key));
+        let _ = std::fs::remove_file(h.sessions().join("coord/ctx").join(key));
+    }
+    let ws = h.ws.to_str().unwrap();
+
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_ne!(out.code, 2, "{said}");
+    assert!(!said.contains("successor"), "{said}");
+
+    h.s3.remove(&pointer);
+    let out = h.run(&["session", "needed", "--owner-ended", ws]);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code, 2, "{said}");
+    assert!(
+        said.contains("koto init coord-s2 --continues coord --supersede again"),
+        "{said}"
+    );
+}
+
 /// The owed record is put beside the predecessor's state object with
 /// `If-None-Match: *`, after the fence and before the supersede marker.
 #[test]

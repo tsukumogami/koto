@@ -28,15 +28,21 @@
 //! successor, here first and then in the bucket, and when it is missing,
 //! the owed signal the same way.
 //!
-//! With neither record nor marker, P's log is read for its fence. A fence
-//! with neither is an `init --supersede` that stopped between the fence and
-//! the record (a crash, or the `persistence_error` refusal of a record it
-//! couldn't write): its copies are owed and nothing else says so, so P is
-//! undecided, and the line says to run the same `koto init <S> --continues
-//! <P> --supersede` again, which writes the record and the marker and
-//! finishes. A koto from before the marker leaves a fence with neither as
-//! well, and nothing tells the two apart, so that P reads undecided too
-//! rather than be released while a run may still owe its copies. A fence a
+//! With neither record nor marker, P's log is read for its fence, and a
+//! fence with neither is told apart by whether the successor it names
+//! exists. This koto creates S only after the marker, so a run that stopped
+//! between the fence and the record (a crash, or the `persistence_error`
+//! refusal of a record it couldn't write) never made S: its copies are
+//! owed and nothing else says so, so P is undecided, and the line says to
+//! run the same `koto init <S> --continues <P> --supersede` again, which
+//! writes the record and the marker and finishes. A koto from before the
+//! marker created S right after the fence, under the session id the fence
+//! names, and owed no copy: S exists, and P clears. S exists when this host
+//! holds it under that id or, under the cloud backend, when the bucket
+//! lists its state at the prefix its `continued-by` back-reference beside P
+//! names; no back-reference means no create ran, so it doesn't. What can't
+//! be read is undecided. An older line whose successor was since removed
+//! now reads undecided too: rare, and it keeps rather than drops. A fence a
 //! replace wrote, and no fence at all, clear.
 //!
 //! Under the cloud backend this host's copy of P can predate its fence: the
@@ -290,7 +296,7 @@ fn judge(
         Ok(Some(found)) => found,
         Ok(None) => match bucket_marker(base, pred, bucket, fenced) {
             Ok(Some(found)) => found,
-            Ok(None) => return unmarked(base, pred, fence),
+            Ok(None) => return unmarked(base, pred, fence, bucket),
             Err(why) => return Seen::Unread(why),
         },
         Err(why) => return Seen::Unread(why),
@@ -599,31 +605,98 @@ fn fence_here(base: &Path, pred: &str) -> FenceRead {
 }
 
 /// `pred`, with neither an owed record nor a supersede marker, here or in
-/// the bucket. `init --supersede` appends the fence first and then writes
-/// the record and the marker, so a fence with neither is a run that stopped
-/// between the fence and the record: a crash, or the `persistence_error`
-/// refusal of a record it couldn't write. Its start-copy is owed and no
-/// record says so, so `pred` can't be released; the same command run again
-/// writes the record and the marker and finishes. A koto from before the
-/// marker leaves a fence with neither too, and it can't be told apart, so
-/// that one reads undecided as well. A fence a replace wrote (`replaced`)
-/// hands no copies over and isn't followed by a marker, and with no fence
-/// nothing was superseded: both clear. A log that can't be read can't say
-/// which, so it is undecided.
+/// the bucket. A fence with neither is one of two things, told apart by
+/// whether the successor it names exists:
+///
+/// - A run of this koto that stopped between the fence and the record (a
+///   crash, or the `persistence_error` refusal of a record it couldn't
+///   write). It creates the successor only after the marker, so here the
+///   successor doesn't exist yet. Its start-copy is owed and nothing says
+///   so: undecided, and the same command run again writes the record and
+///   the marker, creates the successor and finishes.
+/// - A run of a koto from before the marker (2026-10-27 to 2026-11-23),
+///   which created the successor right after the fence, under the session
+///   id the fence names, and had no start-copy to owe. Its successor
+///   exists: clear, as before.
+///
+/// The successor exists when this host holds it under the fence's session
+/// id ([`successor_listed`] otherwise). A fence a replace wrote
+/// (`replaced`) hands no copies over and isn't followed by a marker, and
+/// with no fence nothing was superseded: both clear. What can't be read
+/// (the log, the successor's header, the bucket) is undecided.
 ///
 /// `fence` is what [`look`] already read under the cloud backend; under the
 /// local backend the log is read here, only for a session that reaches this
 /// point.
-fn unmarked(base: &Path, pred: &str, fence: Option<&FenceRead>) -> Seen {
+fn unmarked(base: &Path, pred: &str, fence: Option<&FenceRead>, bucket: &Bucket) -> Seen {
     let read = match fence {
         Some(read) => read.clone(),
         None => fence_here(base, pred),
     };
-    match read {
-        Ok(Some(fence)) if !fence.replaced => Seen::Stopped { succ: fence.by },
-        Ok(_) => Seen::Clear,
-        Err(why) => Seen::Unread(why),
+    let fence = match read {
+        Ok(Some(fence)) if !fence.replaced => fence,
+        Ok(_) => return Seen::Clear,
+        Err(why) => return Seen::Unread(why),
+    };
+    let succ = &fence.by;
+    if base.join(succ).exists() {
+        match read_header(base, succ) {
+            Ok(h) if h["session_id"].as_str() == Some(fence.by_session_id.as_str()) => {
+                return Seen::Clear
+            }
+            // Another session under the successor's name: the one the fence
+            // names may still exist elsewhere, as one this host doesn't hold.
+            Ok(_) => {}
+            Err(why) => return Seen::Unread(format!("its successor {} {why}", shown(succ))),
+        }
     }
+    let successor = marker::Successor {
+        name: fence.by.clone(),
+        id: fence.by_session_id.clone(),
+    };
+    match successor_listed(base, pred, &successor, bucket) {
+        Ok(true) => Seen::Clear,
+        Ok(false) => Seen::Stopped { succ: fence.by },
+        Err(why) => Seen::Unread(format!(
+            "its successor {} isn't on this host, and {why}",
+            shown(succ)
+        )),
+    }
+}
+
+/// Whether the bucket lists the state of `successor`, a session this host
+/// doesn't hold, at the prefix its `continued-by` back-reference beside
+/// `pred` names ([`successor_prefix`]): the back-reference's listing and
+/// GET, then one listing of the successor's state key, all inside the
+/// call's shared limit. With no back-reference naming it, `false`: the
+/// successor's create writes it, so a run that stopped before the create
+/// left none, and an older koto's create wrote one too. Under the local
+/// backend a successor not held here doesn't exist. A bucket that can't be
+/// read, or an ambiguous back-reference, is `Err`.
+fn successor_listed(
+    base: &Path,
+    pred: &str,
+    successor: &marker::Successor,
+    bucket: &Bucket,
+) -> Result<bool, String> {
+    let (reads, limit) = match bucket {
+        Bucket::None => return Ok(false),
+        Bucket::Unavailable => return Err("the bucket can't be read".to_string()),
+        Bucket::Reads(reads, limit) => (reads, *limit),
+    };
+    let Some(prefix) = successor_prefix(base, pred, successor, reads, limit)? else {
+        return Ok(false);
+    };
+    let succ = &successor.name;
+    let state = format!("{prefix}/{succ}/{}", state_file_name(succ));
+    let listed = ask_within(reads, limit, {
+        let state = state.clone();
+        move |r| {
+            r.fleet_list_within(&state, REQUEST_WAIT)
+                .map_err(|e| format!("listing {state} in the bucket failed: {e}"))
+        }
+    })?;
+    Ok(listed.iter().any(|l| l.key == state))
 }
 
 /// `pred`'s start-copy owed record: this host's copy first, then, when that

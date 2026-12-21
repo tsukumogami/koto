@@ -573,12 +573,16 @@ whether or not the successor exists yet; the record is read locally, else from t
 predecessor with no record (one superseded by an older koto) is kept while the successor holds the
 owed signal without its completion marker, and a plain `--continues`, with neither, clears as
 before. A predecessor whose log holds a supersede fence with neither the record nor the marker is
-undecided, and the line names the same `koto init <S> --continues <P> --supersede` to run again:
-that is a run stopped between the fence and the record (a crash, or its `persistence_error`
-refusal of a record it couldn't write), whose copies are owed with nothing else to say so. A koto
-from before the marker leaves a fence with neither too, and the two can't be told apart, so that
-predecessor reads undecided as well rather than being released while a run may still owe its
-copies. A fence a replace wrote, and no fence, clear.
+told apart by whether the successor the fence names exists. This koto creates the successor only
+after the marker, so a run stopped between the fence and the record (a crash, or its
+`persistence_error` refusal of a record it couldn't write) never made it: that predecessor is
+undecided, and the line names the same `koto init <S> --continues <P> --supersede` to run again.
+A koto from before the marker (2026-10-27 to 2026-11-23) created the successor right after the
+fence, under the session id the fence names, and owed no copy, so its predecessor clears. The
+successor exists when this host holds it under that id or, under the cloud backend, when the
+bucket lists its state at the prefix its `continued-by` back-reference names; with no
+back-reference no create ran, so it doesn't, and a read that fails is undecided. A fence a replace
+wrote, and no fence, clear.
 
 Under the cloud backend this host's copy of the predecessor can predate its fence: the fence, the
 record and the marker went into the bucket from the host that ran `init --supersede`. So `needed`
@@ -1307,9 +1311,10 @@ already written stay as the record.
   `koto init --supersede` is run again elsewhere or the predecessor is forced out. And a crash after
   the owed record and before the successor exists keeps the predecessor until `koto init
   --supersede` is run again, which creates the successor and finishes the copy.
-- A predecessor fenced with neither the owed record nor the marker reads undecided until the same
-  `koto init --supersede` is run again. A predecessor an older koto fenced before the marker
-  existed looks the same and stays undecided until it is forced out.
+- A predecessor fenced with neither the owed record nor the marker, whose successor doesn't exist,
+  reads undecided until the same `koto init --supersede` is run again. An older koto's line from
+  before the marker clears because its successor exists; one whose successor was since removed
+  reads undecided too. That's rare, and it keeps rather than drops.
 - Every keeper site must call the new orphaned-copy function, or one removal path will release a
   holder the others keep.
 - Records written before the feature by a session that's already removed are gone, and a forced
