@@ -1004,7 +1004,9 @@ fn session_replace_refuses_a_session_holding_start_copy_state() {
         let before = std::fs::read(&log).unwrap();
         let out = env.run(&["session", "replace", "coord-s2"]);
         assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
-        assert!(out.stdout.contains("replace_not_alone") || out.stderr.contains("replace_not_alone"));
+        assert!(
+            out.stdout.contains("replace_not_alone") || out.stderr.contains("replace_not_alone")
+        );
         assert_eq!(copies_ties(&out), [area], "{}\n{}", out.stdout, out.stderr);
         assert_eq!(std::fs::read(&log).unwrap(), before, "the replace wrote");
     };

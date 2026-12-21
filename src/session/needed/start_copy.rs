@@ -653,9 +653,7 @@ fn unmarked(base: &Path, pred: &str, fence: Option<&FenceRead>, bucket: &Bucket)
     let succ = &fence.by;
     if base.join(succ).exists() {
         match read_header(base, succ) {
-            Ok(h) if is_or_absorbed(&h, &fence.by_session_id) => {
-                return Seen::Clear
-            }
+            Ok(h) if is_or_absorbed(&h, &fence.by_session_id) => return Seen::Clear,
             // Another session under the successor's name: the one the fence
             // names may still exist elsewhere, as one this host doesn't hold.
             Ok(_) => {}

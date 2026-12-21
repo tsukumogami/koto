@@ -739,10 +739,7 @@ fn session_replace_refuses_a_session_holding_start_copy_state_in_the_bucket() {
             let _ = std::fs::remove_dir_all(h.sessions().join("coord-s2/ctx/koto").join(area));
         }
     };
-    let state = format!(
-        "{}/coord-s2/koto-coord-s2.state.jsonl",
-        prefix_of(&h.ws)
-    );
+    let state = format!("{}/coord-s2/koto-coord-s2.state.jsonl", prefix_of(&h.ws));
     for (key, area) in [
         (
             format!("koto/children-start-complete/{csid}"),
