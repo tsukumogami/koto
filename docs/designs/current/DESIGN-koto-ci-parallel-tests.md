@@ -7,10 +7,13 @@ problem: |
   directory or process environment, and parallel threads in one process would
   race on them. Each run takes 34 to 41 minutes, and coverage is not gated.
 decision: |
-  Run tests under cargo-nextest, one process per test, in a single `tests` job
-  that runs `cargo llvm-cov nextest --locked --all-features --profile ci`,
-  runs doctests, and uploads lcov to Codecov without letting the upload fail
-  the job. `validate` gates on that job's success. A `ci` profile in
+  Run tests under cargo-nextest, one process per test, under
+  `cargo llvm-cov nextest --locked --all-features --profile ci`, split by
+  nextest's `--partition` across the jobs of a `tests-partition` matrix, each
+  test in exactly one of them; doctests run in the first. A `tests` job named
+  Tests and Coverage gathers the partitions, fails unless every one
+  succeeded, merges their lcov reports and uploads them to Codecov without
+  letting the upload fail the job. `validate` gates on that job's success. A `ci` profile in
   `.config/nextest.toml` forbids retries, the same file names any serialized
   test, and
   `scripts/run-tests.sh` gives the verification map the same isolation with a
@@ -185,6 +188,33 @@ and a new id makes a stale reference fail loudly (`needs` on a missing job makes
 the workflow invalid) instead of pointing at a job that now does something
 else.
 
+#### Revised: the run split across partitions and gathered
+
+The single job grew to 41 to 44 minutes against its 45-minute limit, about 34
+of them in nextest, limited by the runner's four test slots rather than by its
+longest test (issue #1144). The run is now split, and still one run: every
+test runs once, instrumented, and verdict and coverage come from the same
+executions.
+
+- A `tests-partition` matrix job, name `Tests and Coverage partition <i>`,
+  runs steps 1 to 3 above with `--partition hash:<i>/<n>` added, where `<n>`
+  is the length of the matrix's `partition` list (two today). Each test lands
+  in the partition its name hashes to, so it stays there from run to run. The
+  doctest step runs in partition 1 only. Each partition uploads its JUnit
+  (`junit-<i>`) and its lcov report (`lcov-<i>`) as artifacts.
+- The `tests` job keeps the id and the name `Tests and Coverage`, which
+  `validate`, `scripts/ci/check-needs.sh` and prepare-release.yml's
+  required-checks list read. It needs `tests-partition`, runs on
+  `if: always()`, and its first step fails unless
+  `needs.tests-partition.result` is `success`, so a failed, cancelled or
+  skipped partition fails the check. The steps after it have
+  `continue-on-error` and can't change the result: they merge the partitions'
+  lcov reports with `scripts/ci/merge-lcov.sh` (a line is covered when any
+  partition covers it), write each partition's and the merged line coverage
+  to the step summary, keep the merged report as the `lcov` artifact, and
+  send the partitions' reports to Codecov in one upload, with
+  `fail_ci_if_error: false` as before.
+
 #### Alternatives Considered
 
 **Two jobs: fast plain nextest for the verdict, instrumented nextest for
@@ -219,6 +249,8 @@ nextest reads `.config/nextest.toml` at the workspace root. The file defines:
   never killed into a pass or fail by the runner;
 - `[profile.ci.junit]` writing `junit.xml`, which the job uploads as an
   artifact so the executed test names can be diffed against the baseline (R5);
+  since Decision 2's revision each partition uploads its own, `junit-<i>`, and
+  the run's test names are their union;
 - `[test-groups]`, empty at first. A test is added to a group with
   `max-threads = 1` only when it fails under parallel runs or inspection shows
   it writes a shared fixed location, and each `[[profile.default.overrides]]`
@@ -275,11 +307,13 @@ story names. Rejected.
 
 Tests run under cargo-nextest, one process per test, so the process-wide state
 that `--test-threads=1` protected is private to each test without editing any
-test (Decision 1). CI gets one `tests` job that runs `cargo llvm-cov nextest`
-with `--locked --all-features` under a `ci` profile that forbids retries,
-writes the result and the lcov report, runs doctests separately, and uploads to
-Codecov without letting an upload fault fail the job; `validate` gates on it
-with a strict `success` check (Decision 2). The profile, the JUnit output used
+test (Decision 1). CI runs `cargo llvm-cov nextest` with `--locked
+--all-features` under a `ci` profile that forbids retries, split by
+`--partition` across the jobs of a matrix, each writing its result and lcov
+report, with doctests run once; a `tests` job gathers them, fails unless every
+partition succeeded, merges the coverage and uploads it to Codecov without
+letting an upload fault fail the job, and `validate` gates on that job with a
+strict `success` check (Decision 2). The profile, the JUnit output used
 for the test-name parity check and any serialization group live in
 `.config/nextest.toml`, where a reviewer sees every exception by name (Decision
 3). Locally, `scripts/run-tests.sh` gives the same isolation when nextest is
@@ -299,7 +333,11 @@ mention `--test-threads=1` are updated. No Rust code changes outside comments.
 
 ### Components
 
-- **`tests` job** (`validate.yml`, replaces `unit-tests` and `coverage`):
+- **`tests` job** (`validate.yml`, replaces `unit-tests` and `coverage`), as
+  first built. Decision 2's revision has since moved these steps into the
+  `tests-partition` matrix, with `--partition`, per-partition artifacts and
+  doctests in partition 1, and made `tests` the job that gathers them;
+  validate.yml is the current text.
 
   ```yaml
   tests:
@@ -389,12 +427,14 @@ mention `--test-threads=1` are updated. No Rust code changes outside comments.
 
 ### Data Flow
 
-A push starts the workflow. The `tests` job builds the instrumented test
-binaries once, nextest lists every test in them and runs each in its own
-process, up to four at a time, writing per-process coverage data. `cargo
-llvm-cov` merges it into `lcov.info`. The doctest step runs. JUnit and lcov are
-uploaded. `validate` reads `needs.tests.result` and fails unless it is
-`success`.
+A push starts the workflow. Each `tests-partition` job builds the instrumented
+test binaries, nextest lists every test in them, keeps the tests of its
+partition and runs each in its own process, up to four at a time, writing
+per-process coverage data. `cargo llvm-cov` merges it into that partition's
+`lcov.info`. The doctest step runs in partition 1. Each partition uploads its
+JUnit and lcov. The `tests` job fails unless every partition succeeded, then
+merges the lcov reports and uploads them. `validate` reads
+`needs.tests.result` and fails unless it is `success`.
 
 For the parity check (R5), the PR author takes the test names from the last
 `main` run of the old `coverage` job (its log lists each test) and from the new

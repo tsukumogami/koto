@@ -1,20 +1,41 @@
 //! Tests for `koto session ensure`'s walk and steps, over a temporary local
 //! store and a counting store in front of it.
 
-use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use super::*;
 use crate::decisions::children::tests::{
     body, is_root, plant_wrong_link, read_bundle, store_hash, stored, Tree,
 };
-use crate::decisions::children::{parse_bundle, Bundle};
+use crate::decisions::children::{owed, parse_bundle, Bundle};
 use crate::decisions::store::Area;
 use crate::decisions::DecisionError;
 use crate::session::needed::items;
 
 // ===== Harness =====
+
+/// A value the threads of a run share.
+struct Shared<T>(Mutex<T>);
+
+impl<T: Clone> Shared<T> {
+    fn new(value: T) -> Self {
+        Shared(Mutex::new(value))
+    }
+
+    fn get(&self) -> T {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// Change the value with `f`, returning what it was.
+    fn update(&self, f: impl FnOnce(&mut T)) -> T {
+        let mut held = self.0.lock().unwrap();
+        let was = held.clone();
+        f(&mut held);
+        was
+    }
+}
 
 /// A clock that stands still.
 struct Still {
@@ -30,14 +51,12 @@ impl Clock for Still {
 /// A clock whose every reading is a minute later than the last, so any
 /// deadline made from it has passed by the first check.
 struct Racing {
-    at: Cell<Instant>,
+    at: Shared<Instant>,
 }
 
 impl Clock for Racing {
     fn now(&self) -> Instant {
-        let now = self.at.get();
-        self.at.set(now + Duration::from_secs(60));
-        now
+        self.at.update(|at| *at += Duration::from_secs(60))
     }
 }
 
@@ -45,8 +64,8 @@ impl Clock for Racing {
 /// LISTs on request.
 struct Counting<'b> {
     inner: BackendStore<'b>,
-    lists: Cell<usize>,
-    puts: RefCell<Vec<String>>,
+    lists: Shared<usize>,
+    puts: Shared<Vec<String>>,
     fail_puts: bool,
     fail_lists: bool,
 }
@@ -55,8 +74,8 @@ impl<'b> Counting<'b> {
     fn new(backend: &'b Backend) -> Self {
         Counting {
             inner: BackendStore(backend),
-            lists: Cell::new(0),
-            puts: RefCell::new(Vec::new()),
+            lists: Shared::new(0),
+            puts: Shared::new(Vec::new()),
             fail_puts: false,
             fail_lists: false,
         }
@@ -70,13 +89,13 @@ impl<'b> Counting<'b> {
     }
 
     fn puts(&self) -> usize {
-        self.puts.borrow().len()
+        self.puts.get().len()
     }
 }
 
 impl CopyStore for Counting<'_> {
     fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
-        self.lists.set(self.lists.get() + 1);
+        self.lists.update(|n| *n += 1);
         if self.fail_lists {
             return Err("the store can't be reached".to_string());
         }
@@ -97,7 +116,7 @@ impl CopyStore for Counting<'_> {
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
-        self.puts.borrow_mut().push(target.key().to_string());
+        self.puts.update(|p| p.push(target.key().to_string()));
         if self.fail_puts {
             return Err("the store refused the put".to_string());
         }
@@ -113,16 +132,15 @@ struct Ran {
 
 fn walk(t: &Tree, store: &dyn CopyStore, sessions: &[&str], clock: &dyn Clock) -> Ran {
     let names: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
-    let enumeration = items::enumerate(&t.backend, &names);
     let deadline = Deadline::new(clock, RUN_DEADLINE);
     let mut unreached = Vec::new();
     let report = run(
         &t.backend,
         store,
-        &enumeration,
+        &names,
         &deadline,
         false,
-        &mut [&mut RetryOwed, &mut WriteMissing],
+        &[&RetryOwed, &WriteMissing],
         &mut |child, climbed| unreached.push((child.to_string(), climbed.to_vec())),
     );
     Ran { report, unreached }
@@ -177,7 +195,7 @@ fn owed_copy(t: &Tree) -> (String, String, PathBuf, Vec<u8>) {
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
     let first = t.write("child", "raise").unwrap();
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap();
+    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap().unwrap();
     let path = t.copy_path("parent", "child", &c_sid, &first.id);
     (c_sid, first.id, path, spooled.bytes)
 }
@@ -497,7 +515,9 @@ fn with_the_parent_gone_an_owed_copy_is_reaimed_with_the_same_bytes() {
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
     let written = t.write("leaf", "raise").unwrap();
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let spooled = spool::read(t.local(), &l_sid, &written.id).unwrap();
+    let spooled = spool::read(t.local(), &l_sid, &written.id)
+        .unwrap()
+        .unwrap();
     t.remove("mid");
 
     let store = Counting::new(&t.backend);
@@ -681,9 +701,7 @@ fn a_store_that_fails_after_the_mark_leaves_the_mark() {
     assert_eq!(spool_entries(&t, &c_sid), vec![written.id.clone()]);
 
     // What `needed` reads: the copy is owed.
-    let names = vec!["child".to_string(), "parent".to_string()];
-    let enumeration = items::enumerate(&t.backend, &names);
-    assert_eq!(enumeration.owed["child"].1, vec![written.id]);
+    assert_eq!(owed::read(t.local(), "child").records, vec![written.id]);
 }
 
 #[test]
@@ -716,10 +734,11 @@ fn a_clock_past_the_deadline_puts_nothing_and_exits_non_zero() {
 
     let store = Counting::new(&t.backend);
     let clock = Racing {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let ran = walk(&t, &store, &["child", "parent"], &clock);
     assert!(ran.report.stopped);
+    assert_eq!(ran.report.unread, ["child", "parent"]);
     assert_eq!(ran.report.exit_code(), 1);
     assert_eq!(store.puts(), 0);
     assert!(copies_in(&t, "parent").is_empty());
@@ -735,12 +754,12 @@ fn the_run_deadline_is_inside_the_teardown_budget() {
 
 /// A clock a test moves by hand.
 struct Stepped {
-    at: Cell<Instant>,
+    at: Shared<Instant>,
 }
 
 impl Stepped {
     fn pass_the_deadline(&self) {
-        self.at.set(self.at.get() + RUN_DEADLINE);
+        self.at.update(|at| *at += RUN_DEADLINE);
     }
 }
 
@@ -753,7 +772,7 @@ impl Clock for Stepped {
 /// The tree's store, running `on_list` before each LIST answers.
 struct OnList<'b> {
     inner: BackendStore<'b>,
-    on_list: &'b dyn Fn(),
+    on_list: &'b (dyn Fn() + Sync),
 }
 
 impl CopyStore for OnList<'_> {
@@ -795,9 +814,14 @@ fn settled_and_uncopied() -> Tree {
 /// What `needed`'s item rule keeps the path for: the sessions named.
 /// `needed` exits 1 exactly when there is one.
 fn kept(t: &Tree) -> Vec<String> {
-    let names = vec!["child".to_string(), "parent".to_string()];
-    let names: Vec<String> = names
-        .into_iter()
+    kept_among(t, &["child", "parent"])
+}
+
+/// [`kept`] for a path holding those of `sessions` that still exist.
+fn kept_among(t: &Tree, sessions: &[&str]) -> Vec<String> {
+    let names: Vec<String> = sessions
+        .iter()
+        .map(|n| n.to_string())
         .filter(|n| t.session_dir(n).exists())
         .collect();
     let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
@@ -839,7 +863,7 @@ fn a_failed_list_keeps_the_path_for_a_settled_decision() {
 fn a_deadline_passed_before_the_visit_keeps_the_path_for_a_settled_decision() {
     let t = settled_and_uncopied();
     let clock = Racing {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let store = Counting::new(&t.backend);
     let ran = walk(&t, &store, &["child", "parent"], &clock);
@@ -853,7 +877,7 @@ fn a_deadline_passed_before_the_visit_keeps_the_path_for_a_settled_decision() {
 fn a_deadline_passed_during_the_list_keeps_the_path_for_a_settled_decision() {
     let t = settled_and_uncopied();
     let clock = Stepped {
-        at: Cell::new(Instant::now()),
+        at: Shared::new(Instant::now()),
     };
     let store = OnList {
         inner: BackendStore(&t.backend),
@@ -900,6 +924,75 @@ fn a_record_that_cannot_be_read_keeps_the_path_and_is_reported() {
     assert_eq!(kept(&t), ["child"]);
 }
 
+/// [`Counting`], failing only the LISTs of `receiver`'s area.
+struct FailingAt<'b> {
+    inner: BackendStore<'b>,
+    receiver: &'b str,
+}
+
+impl CopyStore for FailingAt<'_> {
+    fn list_area(&self, receiver: &Place, area: &str) -> Result<BTreeSet<String>, String> {
+        if receiver.name == self.receiver {
+            return Err("the store can't be reached".to_string());
+        }
+        self.inner.list_area(receiver, area)
+    }
+
+    fn admit(
+        &self,
+        aim: Option<&Aim>,
+        receiver: &Place,
+        holder: &Holder,
+    ) -> Result<Admission, String> {
+        self.inner.admit(aim, receiver, holder)
+    }
+
+    fn source<'s>(&'s self, receiver: &Place) -> Result<Box<dyn CopySource + 's>, String> {
+        self.inner.source(receiver)
+    }
+
+    fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
+        self.inner.put(target, bytes)
+    }
+}
+
+/// The child's check fails and its parent's, made after it, doesn't: the
+/// run still fails and the path holding both is still kept, for the child.
+/// The parent's own good check says nothing for its child, whose copy goes
+/// to the next session up when the parent is removed anyway.
+#[test]
+fn a_parent_checked_after_its_child_failed_does_not_release_the_path() {
+    let t = Tree::new();
+    t.anchor("top", None);
+    t.anchor("parent", Some("top"));
+    t.anchor("child", Some("parent"));
+    t.write("child", "settle").unwrap();
+    t.write("parent", "settle").unwrap();
+    forget_copies(&t, "parent");
+    forget_copies(&t, "top");
+    let all = ["child", "parent", "top"];
+    let store = FailingAt {
+        inner: BackendStore(&t.backend),
+        receiver: "parent",
+    };
+    let ran = walk(&t, &store, &all, &now());
+    assert_eq!(ran.report.visited, ["child", "parent"]);
+    assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
+    assert_eq!(ran.report.failed[0].0, "child");
+    assert_eq!(ran.report.exit_code(), 1);
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+    assert!(!unchecked::is_marked(t.local(), "parent").unwrap());
+    assert_eq!(kept_among(&t, &all), ["child"]);
+
+    t.remove("parent");
+    assert_eq!(kept_among(&t, &all), ["child"]);
+    let before = copies_in(&t, "top").len();
+    let ran = walk(&t, &Counting::new(&t.backend), &["child", "top"], &now());
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(copies_in(&t, "top").len(), before + 1);
+    assert_eq!(kept_among(&t, &all), Vec::<String>::new());
+}
+
 /// The parent goes after a run that never got to check the child: the
 /// child's mark stays, though there is no session left to copy to.
 #[test]
@@ -926,9 +1019,85 @@ fn an_unreached_child_with_only_settled_decisions_gets_no_mark() {
     assert_eq!(ran.report.unreached, ["child"]);
     assert!(!unchecked::is_marked(t.local(), "child").unwrap());
 
-    let report = mark_refused(&t.backend, vec!["child".to_string()]);
+    let clock = now();
+    let deadline = Deadline::new(&clock, RUN_DEADLINE);
+    let report = mark_refused(&t.backend, &["child".to_string()], &deadline);
     assert_eq!(report.unreached, ["child"]);
     assert!(!unchecked::is_marked(t.local(), "child").unwrap());
+}
+
+/// An unreached child whose records can't be listed isn't taken for one with
+/// nothing to copy: it is reported, the run fails, and it keeps its mark.
+#[test]
+fn an_unreached_child_whose_records_cannot_be_listed_is_reported() {
+    let t = settled_and_uncopied();
+    t.remove("parent");
+    let dir = t.ctx("child").join("koto/decisions");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"").unwrap();
+    let ran = walk(&t, &Counting::new(&t.backend), &["child"], &now());
+    assert_eq!(ran.report.unreached, ["child"]);
+    assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
+    assert!(ran.report.failed[0].1.contains("can't be listed"));
+    assert_eq!(ran.report.exit_code(), 1);
+    assert!(unchecked::is_marked(t.local(), "child").unwrap());
+}
+
+/// The sessions the run didn't finish checking are named and counted, the
+/// one it stopped at included.
+#[test]
+fn every_session_not_checked_by_the_deadline_is_unread() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    for child in ["a", "b", "c"] {
+        t.anchor(child, Some("parent"));
+        t.write(child, "settle").unwrap();
+    }
+    forget_copies(&t, "parent");
+    let clock = Stepped {
+        at: Shared::new(Instant::now()),
+    };
+    let store = OnList {
+        inner: BackendStore(&t.backend),
+        on_list: &|| clock.pass_the_deadline(),
+    };
+    let ran = walk(&t, &store, &["a", "b", "c", "parent"], &clock);
+    // They are visited side by side, so how many had begun varies.
+    assert!(!ran.report.visited.is_empty());
+    assert_eq!(ran.report.unread, ["a", "b", "c"]);
+    assert!(ran.report.failed.is_empty(), "{:?}", ran.report);
+    assert_eq!(
+        ran.report.summary()["unread"],
+        serde_json::json!(["a", "b", "c"])
+    );
+    assert_eq!(ran.report.exit_code(), 1);
+}
+
+/// A run that ends with sessions an earlier one had left unchecked too names
+/// them as stuck; the first run to leave them doesn't.
+#[test]
+fn a_session_two_runs_did_not_finish_checking_is_stuck() {
+    let t = settled_and_uncopied();
+    let stopped_run = || {
+        let clock = Stepped {
+            at: Shared::new(Instant::now()),
+        };
+        let store = OnList {
+            inner: BackendStore(&t.backend),
+            on_list: &|| clock.pass_the_deadline(),
+        };
+        walk(&t, &store, &["child", "parent"], &clock).report
+    };
+    let first = stopped_run();
+    assert_eq!(first.unread, ["child"]);
+    assert!(first.stuck.is_empty(), "{first:?}");
+    let second = stopped_run();
+    assert_eq!(second.unread, ["child"]);
+    assert_eq!(second.stuck, ["child"]);
+    assert_eq!(second.summary()["stuck"], serde_json::json!(["child"]));
+    let third = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
+    assert!(third.report.landed(), "{:?}", third.report);
+    assert!(third.report.stuck.is_empty());
 }
 
 /// A session no one dispatched has no copies to land, so a mark left on it
@@ -1091,4 +1260,30 @@ fn a_listed_copy_from_an_unlinked_position_is_written_again() {
     let store = Counting::new(&t.backend);
     walk(&t, &store, &["child", "parent"], &now());
     assert_eq!(store.puts(), 0, "and only once");
+}
+
+/// koto#1110: a spool another command delivers and removes between the
+/// retry's list and its read isn't reported as owed.
+#[test]
+fn a_spool_delivered_between_the_list_and_the_read_is_not_reported_owed() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, id, path, bytes) = owed_copy(&t);
+    crate::decisions::children::tests::deliver_after_the_list(
+        spool::path(t.local(), &c_sid, &id),
+        path.clone(),
+        bytes.clone(),
+    );
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(
+        crate::decisions::children::AFTER_SPOOL_LIST.with(|h| h.borrow().is_none()),
+        "the hook ran"
+    );
+    assert!(ran.report.owed.is_empty(), "{:?}", ran.report.owed);
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(spool_entries(&t, &c_sid).is_empty());
 }

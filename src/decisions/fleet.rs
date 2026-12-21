@@ -680,15 +680,18 @@ fn holds<B: FleetBucket>(bucket: &B, node: &Node, clock: Clock) -> Vec<Found> {
     out
 }
 
+/// A session's state file as the walk read it: its header, its events and
+/// its bytes.
+type Read = (crate::engine::types::StateFileHeader, Vec<Event>, Vec<u8>);
+
 /// The state file of `<prefix>/<name>`, parsed, or why it isn't a member:
 /// `Ok(None)` when it is gone.
-#[allow(clippy::type_complexity)]
 fn state_of<B: FleetBucket>(
     bucket: &B,
     clock: &Clock,
     prefix: &str,
     name: &str,
-) -> Result<Option<(crate::engine::types::StateFileHeader, Vec<Event>)>, String> {
+) -> Result<Option<Read>, String> {
     let state = format!("{prefix}/{name}/{}", state_file_name(name));
     let log = match get(bucket, clock, &state, MAX_STATE_BYTES) {
         Ok(None) => return Ok(None),
@@ -696,9 +699,43 @@ fn state_of<B: FleetBucket>(
         Ok(Some(log)) => log,
         Err(miss) => return Err(miss.reason(reasons::CHILD_READ)),
     };
-    crate::engine::persistence::parse_state_log(&log)
-        .map(Some)
-        .map_err(|_| reasons::CHILD_PARSE.to_string())
+    parsed(log).map(Some)
+}
+
+fn parsed(log: Vec<u8>) -> Result<Read, String> {
+    let (header, events) = crate::engine::persistence::parse_state_log(&log)
+        .map_err(|_| reasons::CHILD_PARSE.to_string())?;
+    Ok((header, events, log))
+}
+
+/// Where the session a pointer reached at `<prefix>/<name>` lives now: the
+/// same place, unless a replace that kept the name sealed its log there,
+/// when the walk follows the seals (and the name's forward) to the live
+/// session, as a command naming it would
+/// ([`crate::session::cloud::live_place`]). The pointer was checked against
+/// the log it named; the node is the live session. `Err` names why the live
+/// session couldn't be reached.
+fn followed<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    prefix: String,
+    name: &str,
+    read: Read,
+) -> Result<(String, Read), String> {
+    let at = crate::engine::types::SessionPlace {
+        prefix: prefix.clone(),
+        name: name.to_string(),
+    };
+    let mut fetch = |key: &str| match get(bucket, clock, key, MAX_STATE_BYTES) {
+        Ok(Some(log)) if log.len() > MAX_STATE_BYTES => Err(reasons::CHILD_SIZE.to_string()),
+        Ok(found) => Ok(found),
+        Err(miss) => Err(miss.reason(reasons::CHILD_READ)),
+    };
+    match crate::session::cloud::live_place(name, &prefix, &at, &read.2, &mut fetch) {
+        Ok(None) => Ok((prefix, read)),
+        Ok(Some((place, log))) => Ok((place.prefix, parsed(log)?)),
+        Err(why) => Err(format!("{}: {why}", reasons::REPLACED_UNREACHED)),
+    }
 }
 
 fn cancelled(events: &[Event]) -> bool {
@@ -734,21 +771,25 @@ fn child<B: FleetBucket>(
         Err(reason) => return unread(MACHINE_NOT_KNOWN, reason.to_string()),
     };
     let machine = shown(&body.machine);
-    let (header, events) = match state_of(bucket, &clock, &prefix, &name) {
+    let read = match state_of(bucket, &clock, &prefix, &name) {
         // The child is gone: the pointer outlived it.
         Ok(None) => return Found::Ignored,
         Ok(Some(read)) => read,
         Err(reason) => return unread(&machine, reason),
     };
-    if header.session_id != body.holder_session_id {
+    if read.0.session_id != body.holder_session_id {
         return Found::Ignored;
     }
-    let Some(record) = fleet::current(&events) else {
+    let Some(record) = fleet::current(&read.1) else {
         return Found::Ignored;
     };
     if !record.names(&node.prefix, &node.name, &prefix) {
         return Found::Ignored;
     }
+    let (prefix, (header, events, _)) = match followed(bucket, &clock, prefix, &name, read) {
+        Ok(found) => found,
+        Err(reason) => return unread(&machine, reason),
+    };
     Found::Member(
         Node {
             prefix,
@@ -790,12 +831,12 @@ fn held<B: FleetBucket>(
         Ok(body) => body,
         Err(reason) => return unread(reason.to_string()),
     };
-    let (header, events) = match state_of(bucket, &clock, &prefix, &name) {
+    let read = match state_of(bucket, &clock, &prefix, &name) {
         Ok(None) => return Found::Ignored,
         Ok(Some(read)) => read,
         Err(reason) => return unread(reason),
     };
-    if header.session_id != body.holder_session_id {
+    if read.0.session_id != body.holder_session_id {
         return Found::Ignored;
     }
     // The workflow's own record of being held: its held-by link to this
@@ -814,6 +855,10 @@ fn held<B: FleetBucket>(
         Ok(None) => return Found::Ignored,
         Err(miss) => return unread(miss.reason(reasons::HELD_LINK_READ)),
     }
+    let (prefix, (header, events, _)) = match followed(bucket, &clock, prefix, &name, read) {
+        Ok(found) => found,
+        Err(reason) => return unread(reason),
+    };
     Found::Held(
         Node {
             prefix,
@@ -1656,7 +1701,7 @@ pub fn question_in_tree(
             position_node(backend, &root.name, &root.prefix, &this_machine)
         } else {
             match state_of(cloud, &clock, &root.prefix, &root.name) {
-                Ok(Some((header, events))) => Node {
+                Ok(Some((header, events, _))) => Node {
                     prefix: root.prefix.clone(),
                     name: root.name.clone(),
                     machine: MACHINE_NOT_KNOWN.to_string(),

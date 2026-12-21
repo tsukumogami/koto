@@ -448,12 +448,16 @@ fn prune_keeps_a_writer_that_counts_through_its_own_hop() {
 
 /// Once the question closes, nothing keeps the hop's ends: the old
 /// director and the new one go under the usual rules, with the rest of
-/// what finished, and only the pinned lane stays.
+/// what finished, and only the pinned lane stays. The moot's copy reaches
+/// `l2` after `l2` finished, so `koto session ensure` carries it up first,
+/// as it does before a teardown; until then the copy keeps `l2`.
 #[test]
 fn a_closed_question_releases_both_ends_of_the_hop() {
     let env = Env::new();
     let q = old_lane_carry(&env);
     env.moot(&q);
+    let ws = env.root.join("ws");
+    env.ok(&["session", "ensure", ws.to_str().unwrap()]);
 
     let kept = env.prune();
 

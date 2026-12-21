@@ -113,10 +113,10 @@ Five of the checks `.github/workflows/validate.yml` runs on every PR, which poin
 change both together. Its other checks (audit, the tsuku install, cloud integration,
 leftover-artifact checks) are left out on purpose. The two test commands run through
 `scripts/run-tests.sh`, which uses cargo-nextest's `ci` profile from `.config/nextest.toml` (one
-process per test, as the `tests` job and the `stability-tests` entry of the `debug-suites` job do) when a cargo-nextest at or above
+process per test, as the `tests-partition` jobs and the `stability-tests` entry of the `debug-suites` job do) when a cargo-nextest at or above
 that file's `nextest-version` is installed, and otherwise says so on stderr and falls back to
 `cargo test --locked --no-fail-fast ... -- --test-threads=1`, which runs every test binary even
-after one fails. CI's `tests` job also adds coverage and
+after one fails. CI's `tests-partition` jobs also add coverage and
 `--all-features`; locally the suite runs without either. Like CI, the test, doctest and clippy
 commands name `koto` and `koto-session-reader`, since cargo without `-p` runs only the root
 package, and the test and clippy commands name `koto-session-list` too, which has no library and

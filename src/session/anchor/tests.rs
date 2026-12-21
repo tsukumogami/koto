@@ -7,7 +7,6 @@
 use super::*;
 use crate::engine::types::SessionKind;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 // ===== Harness =====
 
@@ -386,6 +385,52 @@ fn open_refuses_bad_ids_and_names_held_by_other_sessions() {
     assert_eq!(hashes(tmp.path()), before);
 }
 
+/// An anchor created before koto recorded `origin`, whose open was cut off
+/// before its link, gets the link from the older `dispatched_by` field.
+#[test]
+fn a_repair_writes_the_link_a_legacy_creating_event_names() {
+    let (_tmp, b) = backend();
+    open_with(
+        &b,
+        OpenRequest {
+            dispatched_by: Some("anchor-parent".to_string()),
+            ..req("s1", Source::Startup)
+        },
+    );
+    b.remove(
+        "anchor-s1",
+        &links::link_key(LinkKind::DispatchedBy, "anchor-parent"),
+    )
+    .unwrap();
+    // The log an older koto's cut-off open left: the creating event alone,
+    // with no `origin`.
+    let path = state_path(&b, "anchor-s1");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let mut lines = log.lines();
+    let header = lines.next().unwrap();
+    let mut creating: serde_json::Value = lines
+        .map(|l| serde_json::from_str(l).unwrap())
+        .find(|e: &serde_json::Value| e["type"] == ANCHOR_STARTED)
+        .unwrap();
+    creating["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("origin")
+        .unwrap();
+    creating["seq"] = 1.into();
+    std::fs::write(&path, format!("{header}\n{creating}\n")).unwrap();
+
+    let repaired = repair_dispatcher_link(&b, "anchor-s1").unwrap();
+    assert_eq!(repaired.as_deref(), Some("anchor-parent"));
+    assert!(has_link(
+        &b,
+        "anchor-s1",
+        LinkKind::DispatchedBy,
+        "anchor-parent"
+    ));
+    assert_eq!(repair_dispatcher_link(&b, "anchor-s1").unwrap(), None);
+}
+
 #[test]
 fn the_dispatched_by_link_is_written_only_when_an_anchor_is_created() {
     let (_tmp, b) = backend();
@@ -692,8 +737,23 @@ fn the_clear_scan_skips_anchors_not_changed_since_the_process_started() {
     assert_eq!(find_clear_predecessor(&base_dir(&b), "no-start-time"), None);
 }
 
+/// The scan's work grows with the anchors changed since the process
+/// started, not with the sessions beside them, and it reads each of those
+/// anchors once. The test pins that work to counts taken from the fixture
+/// instead of timing the scan, so a busy or instrumented runner can't fail
+/// it. A scan gone worse than linear shows as extra listings, metadata
+/// reads or opens; one that touches the workflow sessions, or reads an
+/// anchor twice, shows as more metadata reads, opens or bytes than the
+/// anchors account for. The counts are exact, so a change meant to do less
+/// (reading only part of each log, say) fails here too and updates the
+/// expected count. Only counted file work is bounded: a new file call the
+/// scan makes without counting it, or a slowdown in memory alone, would
+/// pass. The counter is per thread, so a scan moved off the test thread
+/// reads as zero work.
 #[test]
-fn the_clear_scan_stays_under_250ms_on_2000_sessions_and_400_anchors() {
+fn the_clear_scan_reads_each_anchor_once_on_2000_sessions_and_400_anchors() {
+    const SESSIONS: usize = 2000;
+    const ANCHORS: usize = 400;
     let (_tmp, b) = backend();
     let base = base_dir(&b);
     std::fs::create_dir_all(&base).unwrap();
@@ -711,30 +771,42 @@ fn the_clear_scan_stays_under_250ms_on_2000_sessions_and_400_anchors() {
     let write = |name: &str, body: String| {
         let dir = base.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(state_file_name(name)), body).unwrap();
+        std::fs::write(dir.join(state_file_name(name)), &body).unwrap();
+        body.len()
     };
-    for i in 0..2000 {
+    for i in 0..SESSIONS {
         let name = format!("wf-{i}");
         write(&name, header(&name, None) + "\n");
     }
-    for i in 0..400 {
+    let mut anchor_bytes = 0;
+    for i in 0..ANCHORS {
         let name = format!("anchor-a{i}");
         let started = serde_json::json!({
             "seq": 3, "timestamp": "2026-01-01T00:00:00.000Z", "type": "anchor_started",
             "payload": {"source": "startup", "harness_session": format!("a{i}"),
                         "opened": "new", "process": digest(&format!("other:{i}:{start}"))}
         });
-        write(
+        anchor_bytes += write(
             &name,
             format!("{}\n{}\n", header(&name, Some("anchor")), started),
         );
     }
-    // The worst case: no anchor matches, so every recent one is read.
-    let t = Instant::now();
+    // The worst case: every anchor changed since the start and none
+    // matches, so each one is read through to the end.
+    CLEAR_SCAN_IO.with(|c| c.set(ClearScanIo::default()));
     let found = find_clear_predecessor(&base, &token(start));
-    let took = t.elapsed();
+    let io = CLEAR_SCAN_IO.with(|c| c.get());
     assert_eq!(found, None);
-    assert!(took < Duration::from_millis(250), "scan took {took:?}");
+    assert_eq!(io.listings, 1, "one listing of the sessions: {io:?}");
+    assert_eq!(
+        io.stats, ANCHORS,
+        "metadata read for the anchors only: {io:?}"
+    );
+    assert_eq!(io.opens, ANCHORS, "each anchor opened once: {io:?}");
+    assert_eq!(
+        io.bytes, anchor_bytes,
+        "each anchor log read whole once and no workflow log read: {io:?}"
+    );
 }
 
 // ===== observe =====

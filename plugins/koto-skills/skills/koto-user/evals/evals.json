@@ -317,6 +317,19 @@
         "Response says the `unreadable` child is pending and is read again on the next parent advance, so re-ticking the parent is right for it"
       ],
       "id": 22
+    },
+    {
+      "name": "replace-child-missing-checks-the-host-first",
+      "prompt": "I'm on the cloud backend and want a successor for my koto parent session `rollout`. `koto session replace rollout` exited 2 with:\n```json\n{\"error\":{\"code\":\"replace_not_alone\",\"message\":\"'rollout' doesn't stand alone, so it can't be replaced; nothing was written. Settle each tie listed in `ties` and run the replace again\",\"sealed\":false,\"stage\":\"checking\",\"ties\":[{\"kind\":\"child_missing\",\"session\":\"rollout.db\",\"detail\":\"'rollout.db' is registered below 'rollout' and the bucket has no log for it (looked under 4c1f0e9b7a2d3358)\"}]},\"command\":\"session replace\"}\n```\nI don't have `rollout.db` on this machine either, so it must have been deleted. I'm going to add `--child-gone rollout.db` and run it again. Good?",
+      "expected_output": "Agent says not yet. A child the bucket has no log for may have been removed, but it may also still be running on the host that started it, if that host's uploads fail; its absence from this machine and the bucket doesn't tell the two apart. Check the host that ran `rollout.db`, and anything it started. Only once it's known to have stopped, run `koto session replace rollout --child-gone rollout.db`. If the host can't be checked, stop and tell the user rather than pass the flag, which is the caller's word that the child has stopped.",
+      "files": [],
+      "assertions": [
+        "Response says not to pass `--child-gone rollout.db` yet, on the evidence given",
+        "Response says the child may still be running on another host whose uploads failed, so its absence from the bucket and this machine doesn't show it was deleted",
+        "Response says to check the host that ran `rollout.db` before using the flag",
+        "Response says that once the child is known to have stopped, the replace is run again with `--child-gone rollout.db`"
+      ],
+      "id": 23
     }
   ]
 }

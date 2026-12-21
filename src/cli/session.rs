@@ -1506,14 +1506,25 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 /// `KOTO_SESSIONS_BASE` when set. Under the cloud backend the bucket is
 /// read through a read-only reader ([`CloudBackend::bucket_reader`]),
 /// which is only listed and read. A reader that can't be made keeps every
-/// running session it would have been asked about. A configuration that
-/// can't be loaded or checked exits 2, like any other undecided answer.
+/// running session it would have been asked about, and leaves a path
+/// nothing else keeps undecided. Every bucket read of the call ends within
+/// [`BUCKET_LIMIT`]. A configuration that can't be loaded or checked exits
+/// 2, like any other undecided answer.
 /// `owner_ended` is `--owner-ended`, passed through to the judgment.
 ///
 /// [`CloudBackend::bucket_reader`]: crate::session::cloud::CloudBackend::bucket_reader
+/// [`BUCKET_LIMIT`]: crate::session::needed::BUCKET_LIMIT
 pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
     use crate::session::cloud::CloudBackend;
-    use crate::session::needed::{needed_noted, Answer, Bucket};
+    use crate::session::needed::{needed_noted, Answer, Bucket, Limit, BUCKET_LIMIT};
+    use std::sync::Arc;
+
+    let limit = Limit::from_now(BUCKET_LIMIT);
+    // rust-s3 asks every request that didn't succeed again, a second later,
+    // an object that isn't there included, through one process-wide setting.
+    // Under the limit that second is most of the time there is. This process
+    // only answers this question, and asks a failed read again itself.
+    s3::set_retries(0);
 
     let (answer, notice) = match needed_store() {
         Ok((base, None)) => needed_noted(
@@ -1526,7 +1537,7 @@ pub fn handle_needed(path: &str, owner_ended: bool) -> Result<()> {
             Ok(reader) => needed_noted(
                 &base,
                 std::path::Path::new(path),
-                &Bucket::Reads(&reader),
+                &Bucket::Reads(Arc::new(reader), limit),
                 owner_ended,
             ),
             Err(_) => needed_noted(
@@ -1590,12 +1601,11 @@ pub fn handle_ensure(backend: &Backend, path: &str, owner_ended: bool) -> Result
             }
         }
         if let Some(mismatch) = refused {
-            ensure::mark_refused(backend, ours).complain("session ensure");
+            ensure::mark_refused(backend, &ours, &deadline).complain("session ensure");
             super::store_guard::exit_with_store_mismatch(&mismatch);
         }
     }
-    let enumeration = items::enumerate(backend, &sessions);
-    let report = ensure::ensure(backend, &enumeration, &deadline, owner_ended);
+    let report = ensure::ensure(backend, &sessions, &deadline, owner_ended);
     report.complain("session ensure");
     println!("{}", report.summary());
     crate::exit::exit(report.exit_code());
@@ -2140,7 +2150,8 @@ pub(crate) fn question_holds(
 /// The `orphaned_questions` a forced removal prints: one object per
 /// question, its identity and what the removed session held of it, with
 /// `answer` (`<holder session id>/<answer decision id>`) for a
-/// `person_answer`.
+/// `person_answer`, and `by` (the later session of its run holding the
+/// entry) and `raiser` for a `continued_answer` or `continued_pass_up`.
 pub(crate) fn orphaned_json(holds: &[crate::decisions::questions::Hold]) -> serde_json::Value {
     use crate::session::hierarchy::sanitize;
     serde_json::Value::Array(
@@ -2153,6 +2164,10 @@ pub(crate) fn orphaned_json(holds: &[crate::decisions::questions::Hold]) -> serd
                 });
                 if let Some(a) = &h.answer {
                     v["answer"] = serde_json::json!(sanitize(a));
+                }
+                if let Some(by) = &h.by {
+                    v["by"] = serde_json::json!(sanitize(by));
+                    v["raiser"] = serde_json::json!(sanitize(&h.raiser));
                 }
                 v
             })
@@ -2216,7 +2231,7 @@ pub(crate) fn holds_way_out(
     );
     let mut first = Vec::new();
     if !orphans.holds.is_empty() {
-        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
+        first.push(crate::decisions::questions::way_out(&orphans.holds));
     }
     if let Some((inherit, dismiss)) = orphans.copies.settle_commands(name) {
         first.push(format!(
@@ -2734,6 +2749,16 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
     // and on a name koto already removed itself the record is the answer
     // `koto status` gives, so it must stay.
     let had_session = backend.session_dir(name).is_dir();
+    // The session to remove is the one here now. The reads below can pull the
+    // bucket's log over it, and that may be another session's: one a replace
+    // put under this name, say. Its copy in the bucket isn't this one's to
+    // delete.
+    let state_path = backend
+        .session_dir(name)
+        .join(crate::session::state_file_name(name));
+    if let Ok(header) = crate::engine::persistence::read_header(&state_path) {
+        crate::session::id_check::note_id(&state_path, &header.session_id);
+    }
     // A session about to be removed stops its live background runner and
     // leaves any pool queue first (PRD R23); with no log left afterwards,
     // the events that would record it are dropped. A pinned session is

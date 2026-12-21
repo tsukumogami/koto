@@ -19,9 +19,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::session::gated::GatedBucket;
+use crate::session::gated::{is_cut_off, GatedBucket};
+use crate::session::replace::cloud::AttemptRule;
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -391,6 +392,9 @@ const PROBE_LIVE_REQUESTS: usize = 16;
 /// [`PROBE_LIVE_REQUESTS`].
 static PROBE_SLOTS: RequestSlots = RequestSlots::new(PROBE_LIVE_REQUESTS);
 
+/// Where a source holds its replace attempts' records, under its own prefix.
+pub(crate) const REPLACE_RECORD_AREA: &str = "replace/";
+
 /// How much of a state object a delete reads to compare its header's
 /// `session_id`: a header line is far shorter.
 const DELETE_HEADER_BYTES: u64 = 64 * 1024;
@@ -415,26 +419,51 @@ struct DeleteTarget {
 }
 
 /// The keys under `prefix` a delete of the session removes: all but its
-/// migration marker and the back-references its successors keep beside it.
+/// migration marker, the back-references its successors keep beside it, the
+/// records of replace attempts on it (each goes only by the deletion rule,
+/// [`crate::session::replace::cloud::sweep_attempts`]), and, when the session
+/// was replaced, its tombstone: the state object at `state` and
+/// `ctx/koto/packs/replaced`, kept for good (DESIGN-session-replace.md,
+/// Decision 1).
 fn deletable_keys<'a>(
     prefix: &str,
+    state: &str,
     pages: &'a [s3::serde_types::ListBucketResult],
 ) -> Vec<&'a str> {
-    pages
-        .iter()
-        .flat_map(|page| page.contents.iter())
+    let listed = || pages.iter().flat_map(|page| page.contents.iter());
+    let marker = format!("{prefix}ctx/{}", crate::decisions::REPLACED_MARKER);
+    let replaced = listed().any(|obj| obj.key == marker);
+    listed()
         .map(|obj| obj.key.as_str())
-        .filter(|key| {
-            !is_migration_marker(prefix, key)
-                && !crate::session::continues_bucket::in_backref_area(prefix, key)
-        })
+        .filter(|key| !kept_on_delete(prefix, state, replaced, key))
         .collect()
+}
+
+/// Whether a delete of the session at `prefix`, whose state object is
+/// `state`, leaves `key` in the bucket ([`deletable_keys`]). `replaced`
+/// says the session was sealed by a replace, so its tombstone stays.
+pub(crate) fn kept_on_delete(prefix: &str, state: &str, replaced: bool, key: &str) -> bool {
+    let marker = format!("{prefix}ctx/{}", crate::decisions::REPLACED_MARKER);
+    is_migration_marker(prefix, key)
+        || crate::session::continues_bucket::in_backref_area(prefix, key)
+        || key.starts_with(&format!("{prefix}{REPLACE_RECORD_AREA}"))
+        || (replaced && (key == marker || key == state))
+}
+
+/// Whether `line` is the header of a replace's successor before its release.
+fn is_pending_header(line: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|h| {
+        h["schema_version"].as_u64()
+            == Some(u64::from(crate::engine::types::PENDING_SCHEMA_VERSION))
+    })
 }
 
 /// A delete refused because the bucket's copy under the session's home
 /// isn't the session's own: its state object carries another
-/// `session_id`, or there is none to compare. Neither copy is removed;
-/// `koto session prune` reports the session as skipped.
+/// `session_id`, or there is none to compare. Or the copy belongs to a
+/// `koto session replace` that hasn't finished, and may be the only one the
+/// re-run can finish from. Neither copy is removed; `koto session prune`
+/// reports the session as skipped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyNotOwn {
     /// The session being removed.
@@ -444,10 +473,21 @@ pub struct CopyNotOwn {
     /// The `session_id` the copy carries; `None` when it has no state
     /// object or no readable id.
     pub found: Option<String>,
+    /// The copy is a replace's successor before its release, or a source
+    /// sealed by one whose successor isn't released yet.
+    pub replacing: bool,
 }
 
 impl std::fmt::Display for CopyNotOwn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.replacing {
+            return write!(
+                f,
+                "a replace that takes in '{}' hasn't finished, so the bucket's copy under {} was \
+                 left as it is; run the replace again to finish it",
+                self.session, self.prefix
+            );
+        }
         match &self.found {
             Some(id) => write!(
                 f,
@@ -485,7 +525,10 @@ pub struct CloudBackend {
     /// Each answer is kept with whether a listing this process made (or a
     /// tick check its local copy still matches) confirmed it, rather than a
     /// read borrowing it (koto#439); a write asks again for a borrowed one.
-    migration_checks: Mutex<HashMap<String, (Option<SessionMigrated>, bool)>>,
+    /// Each session has a lock of its own, held while its request runs:
+    /// threads asking for one session make one request between them, and
+    /// threads asking for different sessions don't wait for each other.
+    migration_checks: Mutex<HashMap<String, Arc<Mutex<MigrationCheck>>>>,
     /// Per-process answers of the local half of the migration check
     /// ([`CloudBackend::local_guard`]): `Some` when the local copy at the
     /// name is a session imported from this very workspace's copy, which a
@@ -505,6 +548,11 @@ pub struct CloudBackend {
     /// `local_migration_checks`.
     probes: Box<Probes>,
 }
+
+/// A session's migration answer, and whether a listing this process made
+/// confirmed it; `None` until it is asked for
+/// ([`CloudBackend::check_migration`]).
+type MigrationCheck = Option<(Option<SessionMigrated>, bool)>;
 
 /// One probe answer: the listing, and whether it was another koto
 /// process's, reused for the check window, which only a read takes.
@@ -742,15 +790,32 @@ impl CloudBackend {
     /// unchanged by this.
     fn confirm_borrowed_migration_check(&self, id: &str) -> anyhow::Result<()> {
         let borrowed = self
-            .migration_checks
+            .migration_check_of(id)
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(id)
+            .as_ref()
             .is_some_and(|(_, confirmed)| !confirmed);
         if borrowed {
             self.check_not_migrated_to_write(id)?;
         }
         Ok(())
+    }
+
+    /// The place `id`'s migration answer is kept, behind `id`'s own lock.
+    ///
+    /// The map's lock is dropped before the session's is taken, and nothing
+    /// run under a session's lock may check a migration again, for that
+    /// session (it would wait for itself) or for another: a thread never
+    /// holds two, so there is no order to take them in. The lock guards
+    /// this process's answer only, not anything a check or a caller writes;
+    /// what sessions share, such as a parent's copies, has its own rules.
+    fn migration_check_of(&self, id: &str) -> Arc<Mutex<MigrationCheck>> {
+        self.migration_checks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// The migration check behind [`CloudBackend::check_not_migrated`] and
@@ -775,12 +840,10 @@ impl CloudBackend {
         if self.home_prefix(id).is_err() {
             return Ok(());
         }
-        let mut checks = self
-            .migration_checks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let cached = checks
-            .get(id)
+        let check = self.migration_check_of(id);
+        let mut check = check.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = check
+            .as_ref()
             .filter(|(_, confirmed)| *confirmed || !write)
             .map(|(answer, _)| answer.clone());
         let answer = match cached {
@@ -824,7 +887,7 @@ impl CloudBackend {
                         None
                     }
                 };
-                checks.insert(id.to_string(), (answer.clone(), confirmed));
+                *check = Some((answer.clone(), confirmed));
                 answer
             }
         };
@@ -1015,6 +1078,11 @@ impl CloudBackend {
     /// the session's own when not.
     fn check_located_with(&self, id: &str, pull: bool) -> anyhow::Result<()> {
         self.local_guard(id)?;
+        // The command names `id`: its first pull may follow a replace that
+        // kept the name to the live session.
+        if pull {
+            follow::note_named(id);
+        }
         // No request under `--offline` or `--allow-store-mismatch`: this
         // host's copy is the one written, or there is none to write.
         if offline(id) {
@@ -1121,10 +1189,22 @@ impl CloudBackend {
                 }
             }
             let mut index = LookupIndex::Unknown;
-            return match self.held_elsewhere(id, run, bucket, &mut index) {
+            let mut indexed = IndexSeen::default();
+            return match self.held_elsewhere(id, run, bucket, &mut index, &mut indexed) {
+                // The index still names this workspace's prefix, which holds
+                // no log: a root removed by hand. A successor under its own
+                // prefix whose root is this workspace's is the session.
+                Ok(true)
+                    if pull
+                        && indexed.own_listed
+                        && self.adopt_by_index(id, &indexed.prefixes)? =>
+                {
+                    self.sync_pull_state(id)
+                }
                 Ok(true) => Err(anyhow::Error::new(Unlocated {
                     session: id.to_string(),
                     reason: UnlocatedReason::NoLocalCopy {
+                        live: self.live_places_elsewhere(id, &indexed.prefixes),
                         prefix: home.prefix,
                     },
                 })),
@@ -1337,6 +1417,7 @@ impl CloudBackend {
         run: LookupRun,
         bucket: &GatedBucket,
         read_as: &mut LookupIndex,
+        indexed: &mut IndexSeen,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
 
@@ -1398,6 +1479,8 @@ impl CloudBackend {
             // listing changes nothing unless the sweep needs it.
             let read = index?;
             if !read.capped {
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 return any_holds(run, bucket, id, &read.prefixes);
             }
             return Self::sweep(run, bucket, id, &top_level()?, &[]);
@@ -1412,6 +1495,8 @@ impl CloudBackend {
         // would turn a lookup the sweep can still answer into "can't tell".
         let confirmed_absent = match index {
             Ok(read) if !read.capped => {
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 if any_holds(run, bucket, id, &read.prefixes)? {
                     return Ok(true);
                 }
@@ -3203,6 +3288,42 @@ impl CloudBackend {
         id: &str,
         held: Option<&crate::engine::persistence::HeldLogLock>,
     ) -> anyhow::Result<()> {
+        // The first pull of a name the command named follows a replace seal
+        // it leaves here to the live session (`cloud_follow.rs`).
+        let named = follow::take_named(id);
+        // Inside its own tick or write window the session was settled by the
+        // tick's first pull, and its batch is this process's own: the follow
+        // asks the bucket nothing then (koto#548's one pull per tick).
+        let settled = named
+            && ((self.ticks(id) && self.has_pulled(id))
+                || (self.defers_to_another(id)
+                    && (reentrancy::runs_inside_tick_of(id) || self.journal(id).is_open())));
+        let pulled = self.pull_state(id, held);
+        if !named {
+            return pulled;
+        }
+        // A batch this host never pushed meets the seal when the pull
+        // flushes it: the follow still goes on, from the bucket's copy.
+        let mut seal_reported = false;
+        if let Err(e) = &pulled {
+            seal_reported = crate::engine::persistence::session_superseded(e)
+                .is_some_and(|s| s.fence.is_replace_seal() && s.fence.by == id);
+            if !seal_reported {
+                return pulled;
+            }
+        }
+        if self.follow_named(id, held, seal_reported, settled)? {
+            return Ok(());
+        }
+        pulled
+    }
+
+    /// [`CloudBackend::sync_pull_state_held`]'s pull, with no follow.
+    fn pull_state(
+        &self,
+        id: &str,
+        held: Option<&crate::engine::persistence::HeldLogLock>,
+    ) -> anyhow::Result<()> {
         // This host's copy is the one written, with no request.
         if offline(id) {
             return Ok(());
@@ -3440,67 +3561,119 @@ impl CloudBackend {
 
     /// What a delete of `id`'s bucket copy needs from its local copy, read
     /// before the local copy goes: the session prefix of its home, and the
-    /// `session_id` its header records.
+    /// `session_id` its header records. When the log held another id as this
+    /// process first read it, that one counts: a pull since then brought in
+    /// the bucket's session, which isn't the one being removed.
     fn delete_target(&self, id: &str) -> DeleteTarget {
         let path = self.local.session_dir(id).join(state_file_name(id));
         DeleteTarget {
             prefix: self.session_prefix(id),
             session_id: first_line(&path)
                 .and_then(|line| header_session_id(line.as_bytes()))
-                .filter(|s| !s.is_empty()),
+                .filter(|s| !s.is_empty())
+                .map(|here| crate::session::id_check::noted_id(&path).unwrap_or(here)),
         }
     }
 
     /// Before any object of `id` under `target`'s prefix is deleted: the
-    /// copy there must be the session's own. The state object's header is
-    /// read (one ranged GET) and compared with the local header's
-    /// `session_id`; another `session_id`, or objects to delete with no
-    /// state object among them, is [`CopyNotOwn`] and nothing is deleted.
-    /// A prefix holding nothing to delete passes, as does a local header
-    /// recording no `session_id` (a session from before koto recorded it).
+    /// copy there must be the session's own, and no part of a replace that
+    /// hasn't finished. The state object's header is read (one ranged GET).
+    /// A pending successor, a source sealed for one, a `session_id` other
+    /// than the local header's, or objects to delete with no state object
+    /// among them, is [`CopyNotOwn`] and nothing is deleted. A prefix
+    /// holding nothing to delete passes, as does a local header recording no
+    /// `session_id` (a session from before koto recorded it) when no replace
+    /// is under way.
     fn check_copy_to_delete(
         &self,
         id: &str,
         target: &DeleteTarget,
+        listed: &[&str],
         deletable: &[&str],
     ) -> anyhow::Result<()> {
-        let Some(local_id) = target.session_id.as_deref() else {
-            return Ok(());
-        };
-        if deletable.is_empty() {
+        let records = format!("{}{}", target.prefix, REPLACE_RECORD_AREA);
+        let has_records = listed.iter().any(|k| k.starts_with(&records));
+        if deletable.is_empty() && !has_records {
             return Ok(());
         }
-        let not_own = |found: Option<String>| {
+        let not_own = |found: Option<String>, replacing: bool| {
             anyhow::Error::new(CopyNotOwn {
                 session: id.to_string(),
                 prefix: target.prefix.clone(),
                 found,
+                replacing,
             })
         };
+        let local_id = target.session_id.as_deref();
         let state = format!("{}{}", target.prefix, state_file_name(id));
-        if !deletable.contains(&state.as_str()) {
-            return Err(not_own(None));
+        if !listed.contains(&state.as_str()) {
+            return match local_id {
+                Some(_) => Err(not_own(None, false)),
+                None => Ok(()),
+            };
         }
-        let response = self
-            .bucket
-            .get_object_range(&state, 0, Some(DELETE_HEADER_BYTES))
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "reading the header of {} failed: {}",
-                    state,
-                    without_url_userinfo(&e.to_string())
-                )
-            })?;
-        let bytes = match response.status_code() {
-            200 | 206 => response.bytes().to_vec(),
-            404 => return Err(not_own(None)),
-            status => anyhow::bail!("reading the header of {} answered {}", state, status),
+        let Some(line) = self.header_line_at(&state)? else {
+            return Err(not_own(None, false));
         };
-        let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
-        match header_session_id(line).filter(|s| !s.is_empty()) {
-            Some(found) if found == local_id => Ok(()),
-            found => Err(not_own(found)),
+        let found = header_session_id(&line).filter(|s| !s.is_empty());
+        if is_pending_header(&line)
+            || (has_records && self.sealed_for_a_pending_successor(&state)?)
+        {
+            return Err(not_own(found, true));
         }
+        match (local_id, found) {
+            (None, _) => Ok(()),
+            (Some(local), Some(found)) if found == local => Ok(()),
+            (_, found) => Err(not_own(found, false)),
+        }
+    }
+
+    /// The header line of the state object at `key`, from one ranged GET;
+    /// `None` when it isn't there.
+    fn header_line_at(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let response = match self
+            .bucket
+            .get_object_range(key, 0, Some(DELETE_HEADER_BYTES))
+        {
+            Ok(response) => response,
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) => anyhow::bail!(
+                "reading the header of {} failed: {}",
+                key,
+                without_url_userinfo(&e.to_string())
+            ),
+        };
+        match response.status_code() {
+            200 | 206 => {
+                let bytes = response.bytes();
+                let line = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+                Ok(Some(line.to_vec()))
+            }
+            404 => Ok(None),
+            status => anyhow::bail!("reading the header of {} answered {}", key, status),
+        }
+    }
+
+    /// Whether the log at `key` was sealed by a replace whose successor is
+    /// still pending at the place the seal names.
+    fn sealed_for_a_pending_successor(&self, key: &str) -> anyhow::Result<bool> {
+        let Some(log) = self.get_object_if_present(key)? else {
+            return Ok(false);
+        };
+        let fence =
+            crate::engine::persistence::superseded_by_in_log(&String::from_utf8_lossy(&log));
+        let Some(place) = fence.filter(|f| f.is_replace_seal()).and_then(|f| f.place) else {
+            return Ok(false);
+        };
+        let successor = format!(
+            "{}/{}/{}",
+            place.prefix,
+            place.name,
+            state_file_name(&place.name)
+        );
+        Ok(self
+            .header_line_at(&successor)?
+            .is_some_and(|line| is_pending_header(&line)))
     }
 
     /// Whether this host's copy of `id` may be removed, before any request:
@@ -3527,7 +3700,8 @@ impl CloudBackend {
     }
 
     /// Delete every object under the session's prefix except its migration
-    /// marker and its successors' back-references, and fail unless the
+    /// marker, its successors' back-references and, for a replaced session,
+    /// its tombstone, and fail unless the
     /// bucket confirmed each delete. Every delete is tried; a failure, or a
     /// listing that couldn't be made, is [`RemovalUnconfirmed`] naming the
     /// keys still there. Removals delete the bucket's copy first and this
@@ -3549,7 +3723,21 @@ impl CloudBackend {
     /// The prefix deleted under is the one this backend computes for the
     /// session's home; the local header only says which session the copy
     /// there must be ([`CloudBackend::check_copy_to_delete`]).
+    ///
+    /// This is prune's delete: the attempts a replace left beside the
+    /// session go by the deletion rule's own two cases
+    /// ([`AttemptRule::Rule`]), and one that may still seal keeps the
+    /// session ([`CopyNotOwn`] with `replacing`).
     pub fn delete_remote_session_checked(&self, id: &str) -> anyhow::Result<()> {
+        self.delete_remote_session(id, AttemptRule::Rule)
+    }
+
+    /// [`CloudBackend::delete_remote_session_checked`], with the attempts a
+    /// replace left beside the session removed under `rule`, before any of
+    /// the session's own objects. The records are read only when the
+    /// listing the delete makes anyway shows one, so a session never
+    /// replaced makes the same requests as before.
+    fn delete_remote_session(&self, id: &str, rule: AttemptRule) -> anyhow::Result<()> {
         let unconfirmed = |reason: RemovalReason, remaining: Vec<String>| {
             anyhow::Error::new(RemovalUnconfirmed {
                 session: id.to_string(),
@@ -3578,8 +3766,14 @@ impl CloudBackend {
                 return Err(unconfirmed(RemovalReason::ListingFailed, Vec::new()));
             }
         };
-        let deletable = deletable_keys(prefix, &results);
-        if let Err(e) = self.check_copy_to_delete(id, &target, &deletable) {
+        let listed: Vec<&str> = results
+            .iter()
+            .flat_map(|page| page.contents.iter())
+            .map(|obj| obj.key.as_str())
+            .collect();
+        let state = format!("{prefix}{}", state_file_name(id));
+        let deletable = deletable_keys(prefix, &state, &results);
+        if let Err(e) = self.check_copy_to_delete(id, &target, &listed, &deletable) {
             if e.downcast_ref::<CopyNotOwn>().is_some() {
                 return Err(e);
             }
@@ -3587,6 +3781,32 @@ impl CloudBackend {
             // none is reported failed.
             eprintln!("koto: {e:#}");
             return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
+        }
+        let records = format!("{prefix}{REPLACE_RECORD_AREA}");
+        if listed.iter().any(|k| k.starts_with(&records)) {
+            let log = match self.get_object_if_present(&state) {
+                Ok(log) => log.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("koto: {e:#}");
+                    return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
+                }
+            };
+            let home = prefix
+                .strip_suffix(&format!("/{id}/"))
+                .unwrap_or(prefix.as_str());
+            let swept =
+                crate::session::replace::cloud::sweep_attempts(self, home, id, &listed, &log, rule);
+            for (key, why) in &swept.left {
+                eprintln!("koto: the replace attempt record {key} was left: {why}");
+            }
+            if swept.holds_source {
+                return Err(anyhow::Error::new(CopyNotOwn {
+                    session: id.to_string(),
+                    prefix: prefix.clone(),
+                    found: None,
+                    replacing: true,
+                }));
+            }
         }
         self.drop_own_backref(id);
         let mut remaining = self.delete_local_header_pointers(id);
@@ -3610,6 +3830,12 @@ impl CloudBackend {
     /// The local store this backend keeps its copies in.
     pub(crate) fn local(&self) -> &LocalBackend {
         &self.local
+    }
+
+    /// End every bucket request of this backend at `until`
+    /// ([`GatedBucket::end_requests_at`]).
+    pub(crate) fn end_requests_at(&self, until: std::time::Instant) {
+        self.bucket.end_requests_at(until);
     }
 
     /// Whether this host's copy of `id` was ever pushed to or pulled from
@@ -6503,7 +6729,7 @@ impl SessionBackend for CloudBackend {
             // A session of another store that `koto session prune
             // --allow-store-mismatch` removes: this host's copy only, with
             // no request to a bucket that isn't the session's.
-            return self.local.cleanup(id);
+            return self.local.remove_dir(id);
         }
         // Nothing required owed, then the bucket's delete, then the local
         // copy (DESIGN-koto-cloud-write-integrity, Decision 6). The local
@@ -6513,18 +6739,31 @@ impl SessionBackend for CloudBackend {
         // bucket hadn't confirmed. Each step returns its own refusal, with
         // both copies kept or only bucket objects gone.
         self.check_removable(id)?;
-        match self.delete_remote_session_checked(id) {
+        // Once this session's log is gone no replace of it can seal, so
+        // every unsealed attempt on it goes first.
+        match self.delete_remote_session(id, AttemptRule::SourceGoing) {
             Ok(()) => {}
             // The bucket's copy under this name is another session's: there
             // is nothing of this one's there to delete, and the copy there
             // is left alone. This host's copy is the one asked to go.
-            Err(e) if e.downcast_ref::<CopyNotOwn>().is_some() => {
-                eprintln!("warning: cloud sync: {e:#}");
-                self.drop_own_backref(id);
-            }
-            Err(e) => return Err(e),
+            Err(e) => match e.downcast::<CopyNotOwn>() {
+                Ok(not_own) if not_own.replacing => eprintln!("warning: cloud sync: {not_own}"),
+                Ok(not_own) => {
+                    eprintln!(
+                        "warning: cloud sync: the bucket's copy under {} {}, so only this \
+                         machine's copy of '{id}' is removed",
+                        not_own.prefix,
+                        match &not_own.found {
+                            Some(found) => format!("is another session's (session_id {found})"),
+                            None => "has no state object naming this session".to_string(),
+                        }
+                    );
+                    self.drop_own_backref(id);
+                }
+                Err(e) => return Err(e),
+            },
         }
-        self.local.cleanup(id)
+        self.local.remove_dir(id)
     }
 
     fn list(&self) -> anyhow::Result<Vec<SessionInfo>> {
@@ -8394,8 +8633,22 @@ mod chain;
 #[path = "cloud_push_tests.rs"]
 mod push_tests;
 
+#[cfg(test)]
+#[path = "../../tests/support/refused_addr.rs"]
+pub(crate) mod refused_addr;
+
 #[path = "cloud_supersede.rs"]
 mod supersede;
+
+#[path = "cloud_replace.rs"]
+mod replace;
+
+#[path = "cloud_follow.rs"]
+mod follow;
+pub use follow::{
+    follow_refused, live_place, note_named, refusal_in as follow_refusal_in, FollowRefused,
+};
+pub(crate) use replace::{ListedObject, PutIf, SWAP_NOTE};
 pub(crate) use supersede::{
     check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,
 };
@@ -9841,9 +10094,10 @@ fn is_answered_failure(e: &S3Error) -> bool {
 /// Whether a failed request is worth asking again: the bucket answered it
 /// with a [throttle or a failure on its side](is_answered_failure), or the
 /// connection failed. A refusal such as a 403, or an answer koto can't
-/// parse, would only fail again.
+/// parse, would only fail again, and so would a request the command's
+/// deadline [cut off](is_cut_off).
 pub(crate) fn is_transient(e: &S3Error) -> bool {
-    is_answered_failure(e) || matches!(e, S3Error::Atto(_) | S3Error::Io(_))
+    is_answered_failure(e) || (matches!(e, S3Error::Atto(_) | S3Error::Io(_)) && !is_cut_off(e))
 }
 
 /// A failed listing of `prefix`, with the request's error kept whole so a
@@ -10356,6 +10610,17 @@ struct IndexRead {
     /// [`name_index::MAX_ENTRIES_PER_LOOKUP`] entries: the name is treated
     /// as polluted and no entry of it is confirmed.
     capped: bool,
+    /// Whether the listing holds `own`'s entry too.
+    own_listed: bool,
+}
+
+/// What [`CloudBackend::held_elsewhere`] read of the name index, for the
+/// refusal that follows it: the other prefixes an uncapped listing named,
+/// and whether it named this workspace's own.
+#[derive(Debug, Default)]
+pub(super) struct IndexSeen {
+    pub(super) prefixes: Vec<String>,
+    pub(super) own_listed: bool,
 }
 
 /// Read `koto-names/<id>/`, at most up to the page that reaches
@@ -10375,9 +10640,15 @@ fn read_index(
             without_url_userinfo(&e.to_string())
         )
     })?;
+    let own_key = name_index::entry_key(id, own).ok();
+    let own_listed = pages
+        .iter()
+        .flat_map(|page| page.contents.iter())
+        .any(|obj| Some(&obj.key) == own_key.as_ref());
     Ok(IndexRead {
         prefixes: name_index::prefixes_from(&pages, id, own),
         capped,
+        own_listed,
     })
 }
 
@@ -10661,12 +10932,14 @@ pub(crate) fn push_refusal_of(
         return Some(PushRefusal {
             code: "session_migrated",
             message: migrated.to_string(),
+            fields: serde_json::Value::Null,
         });
     }
     if let Some(superseded) = crate::engine::persistence::session_superseded(e) {
         return Some(PushRefusal {
             code: "session_superseded",
             message: superseded.to_string(),
+            fields: crate::engine::persistence::superseded_fields(&superseded.fence),
         });
     }
     None
@@ -10731,6 +11004,17 @@ impl PushReason {
                         .map(|b| b.reason)
                 })
         })
+    }
+}
+
+/// Whether `e` is a bucket request that got no usable answer (no
+/// connection, a timeout, a throttle or a 5xx), which a retry can clear,
+/// rather than refused credentials or an object that was read and is wrong.
+pub(crate) fn is_network_failure(e: &anyhow::Error) -> bool {
+    use crate::session::remote_feed::FailureClass;
+    match e.chain().find_map(|c| c.downcast_ref::<BucketReadFailed>()) {
+        Some(read) => read.class() != FailureClass::Denied,
+        None => PushReason::in_chain(e) == Some(PushReason::Unreachable),
     }
 }
 
@@ -13375,6 +13659,111 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
+    /// A bucket in which every session carries a migration marker, answering
+    /// each request on a thread of its own: `on_list` runs with the prefix
+    /// before a listing is answered. Returns its URL.
+    fn all_migrated(on_list: impl Fn(&str) + Send + Sync + 'static) -> String {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let on_list = Arc::new(on_list);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let on_list = Arc::clone(&on_list);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request_line = String::new();
+                    let _ = reader.read_line(&mut request_line);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let target = request_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = match listing_prefix(target) {
+                        Some(prefix) => {
+                            on_list(&prefix);
+                            list_body(&[format!("{prefix}{MIGRATED_MARKER}")])
+                        }
+                        None => marker_bytes("wf", "/srv/ws-b"),
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// Threads asking about one session at once, reads and writes together,
+    /// share one listing and all get its answer.
+    #[test]
+    fn threads_checking_one_session_make_one_listing_between_them() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listings = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&listings);
+        let url = all_migrated(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Time for the other threads to ask too, were they able to.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        });
+        let tmp = TempDir::new().unwrap();
+        let backend = cloud_backend_at(tmp.path(), url);
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (backend, together) = (&backend, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    let asked = if i % 2 == 0 {
+                        backend.check_not_migrated("wf")
+                    } else {
+                        backend.check_not_migrated_to_write("wf")
+                    };
+                    let err = asked.unwrap_err();
+                    assert!(err.downcast_ref::<SessionMigrated>().is_some(), "{err}");
+                });
+            }
+        });
+        assert_eq!(listings.load(Ordering::SeqCst), 1);
+    }
+
+    /// Threads asking about different sessions don't wait for each other:
+    /// the bucket answers neither listing until it has both.
+    #[test]
+    fn threads_checking_two_sessions_list_side_by_side() {
+        let asked = Arc::new((Mutex::new(HashSet::new()), std::sync::Condvar::new()));
+        let seen = Arc::clone(&asked);
+        let url = all_migrated(move |prefix| {
+            let (prefixes, both) = &*seen;
+            let mut prefixes = prefixes.lock().unwrap();
+            prefixes.insert(prefix.to_string());
+            both.notify_all();
+            let _unused = both.wait_while(prefixes, |p| p.len() < 2).unwrap();
+        });
+        let tmp = TempDir::new().unwrap();
+        let backend = cloud_backend_at(tmp.path(), url);
+        std::thread::scope(|scope| {
+            for id in ["wf-a", "wf-b"] {
+                let backend = &backend;
+                scope.spawn(move || {
+                    // An unanswered listing lets a read through with a
+                    // warning, so only an answered one refuses here.
+                    let err = backend.check_not_migrated(id).unwrap_err();
+                    assert!(err.downcast_ref::<SessionMigrated>().is_some(), "{err}");
+                });
+            }
+        });
+    }
+
     #[test]
     fn a_missing_marker_costs_one_listing_and_no_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13428,6 +13817,85 @@ mod tests {
         // deletes it like any other.
         assert!(!is_migration_marker("p/wf/", "p/wf/ctx/migrated.json"));
         assert!(!is_migration_marker("p/wf/", "p/other/migrated.json"));
+    }
+
+    /// A removed holder's carry mark and the entries carried into its own
+    /// area go with it, like any context key: the carry keeps nothing back
+    /// from a delete, and only the migration marker stays.
+    #[test]
+    fn a_delete_takes_the_carry_mark_and_carried_entries_with_the_session() {
+        let object = |key: &str| s3::serde_types::Object {
+            last_modified: String::new(),
+            e_tag: None,
+            storage_class: None,
+            key: key.to_string(),
+            owner: None,
+            size: 0,
+        };
+        let keys = [
+            "p/wf/koto-wf.state.jsonl",
+            "p/wf/ctx/koto/children-carried",
+            "p/wf/ctx/koto/children/0123456789abcdef/w/s-1/000000000001",
+            "p/wf/ctx/koto/children/0123456789abcdef/mid/s-2/carried/s-1/000000000001",
+            "p/wf/migrated.json",
+        ];
+        let page = s3::serde_types::ListBucketResult {
+            name: "b".to_string(),
+            delimiter: None,
+            max_keys: None,
+            prefix: None,
+            continuation_token: None,
+            encoding_type: None,
+            is_truncated: false,
+            next_continuation_token: None,
+            contents: keys.iter().map(|k| object(k)).collect(),
+            common_prefixes: None,
+        };
+        let pages = [page];
+        assert_eq!(
+            deletable_keys("p/wf/", "p/wf/koto-wf.state.jsonl", &pages),
+            keys[..4].to_vec()
+        );
+    }
+
+    /// A replaced session's delete keeps its tombstone (the sealed log and
+    /// the packs marker) and the attempt records beside it; the same keys
+    /// with no marker listed all go but the records.
+    #[test]
+    fn a_replaced_sessions_delete_keeps_its_tombstone_and_records() {
+        let object = |key: &str| s3::serde_types::Object {
+            last_modified: String::new(),
+            e_tag: None,
+            storage_class: None,
+            key: key.to_string(),
+            owner: None,
+            size: 0,
+        };
+        let page = |keys: &[&str]| s3::serde_types::ListBucketResult {
+            name: "b".to_string(),
+            delimiter: None,
+            max_keys: None,
+            prefix: None,
+            continuation_token: None,
+            encoding_type: None,
+            is_truncated: false,
+            next_continuation_token: None,
+            contents: keys.iter().map(|k| object(k)).collect(),
+            common_prefixes: None,
+        };
+        let state = "p/wf/koto-wf.state.jsonl";
+        let record = "p/wf/replace/00000001-0000-4000-8000-000000000000.json";
+        let bulk = ["p/wf/ctx/notes/a", "p/wf/summary.json"];
+        let mut keys = vec![state, "p/wf/ctx/koto/packs/replaced", record];
+        keys.extend(bulk);
+        let pages = [page(&keys)];
+        assert_eq!(deletable_keys("p/wf/", state, &pages), bulk.to_vec());
+        let mut unreplaced = vec![state, record];
+        unreplaced.extend(bulk);
+        let pages = [page(&unreplaced)];
+        let mut all = vec![state];
+        all.extend(bulk);
+        assert_eq!(deletable_keys("p/wf/", state, &pages), all);
     }
 
     #[test]

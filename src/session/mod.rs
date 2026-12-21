@@ -233,6 +233,10 @@ pub enum UnlocatedReason {
     NoLocalCopy {
         /// The prefix that was asked.
         prefix: String,
+        /// The live sessions a replace left the name to, reached from a
+        /// sealed copy of it under another directory's prefix: read only to
+        /// say where the session lives now.
+        live: Vec<crate::engine::types::SessionPlace>,
     },
     /// The session was created before koto recorded its prefix, the
     /// command runs outside the directory its records name, and its
@@ -317,8 +321,10 @@ impl UnlocatedReason {
     /// `locations` field.
     pub fn locations(&self) -> Vec<String> {
         match self {
-            UnlocatedReason::NoLocalCopy { prefix }
-            | UnlocatedReason::PointerMismatch { prefix, .. }
+            UnlocatedReason::NoLocalCopy { prefix, live } => std::iter::once(prefix.clone())
+                .chain(live.iter().map(|p| p.prefix.clone()))
+                .collect(),
+            UnlocatedReason::PointerMismatch { prefix, .. }
             | UnlocatedReason::RecordedCopyMismatch { prefix, .. } => vec![prefix.clone()],
             UnlocatedReason::NoRecordedPrefix { fallback, .. } => match fallback {
                 Fallback::NoCopy { candidates } => candidates.clone(),
@@ -335,12 +341,26 @@ impl fmt::Display for Unlocated {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = &self.session;
         match &self.reason {
-            UnlocatedReason::NoLocalCopy { prefix } => write!(
-                f,
-                "session_unlocated: session '{name}' has no copy on this host and the bucket \
-                 holds none under this directory's prefix {prefix}, so nothing was read; run \
-                 the command from the directory the session was started in"
-            ),
+            UnlocatedReason::NoLocalCopy { prefix, live } => {
+                write!(
+                    f,
+                    "session_unlocated: session '{name}' has no copy on this host and the \
+                     bucket holds none under this directory's prefix {prefix}, so nothing was \
+                     read; run the command from the directory the session was started in"
+                )?;
+                if !live.is_empty() {
+                    let places: Vec<String> = live
+                        .iter()
+                        .map(|p| format!("{}/{}", p.prefix, p.name))
+                        .collect();
+                    write!(
+                        f,
+                        " (it was replaced, and the live session is at {})",
+                        places.join(", ")
+                    )?;
+                }
+                Ok(())
+            }
             UnlocatedReason::NoRecordedPrefix { anchor, fallback } => {
                 write!(
                     f,

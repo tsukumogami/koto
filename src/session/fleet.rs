@@ -247,6 +247,8 @@ pub mod reasons {
     pub const CHILDREN_READ: &str = "the dispatched pointers couldn't be listed";
     pub const CHILD_READ: &str = "the child's state file couldn't be read from the bucket";
     pub const CHILD_PARSE: &str = "the child's state file couldn't be parsed";
+    pub const REPLACED_UNREACHED: &str =
+        "the child was replaced, and its live session couldn't be reached";
     pub const CHILD_SIZE: &str = "the child's state file is over the size cap";
     pub const DECISIONS_READ: &str = "the session's decisions couldn't be read from the bucket";
     pub const ANSWERS_READ: &str =

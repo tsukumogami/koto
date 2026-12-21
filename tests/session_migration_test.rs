@@ -19,6 +19,8 @@ mod host_session;
 mod koto_command;
 #[path = "support/migration_carrier.rs"]
 mod migration_carrier;
+#[path = "support/refused_addr.rs"]
+mod refused_addr;
 
 use ::s3::creds::Credentials;
 use ::s3::{Bucket, Region};
@@ -28,6 +30,7 @@ use koto::session::context::ContextStore;
 use koto::session::local::LocalBackend;
 use koto::session::{SessionBackend, SessionMigrated};
 use migration_carrier::{ensure, sha256_hex, Carrier, Cloud, Host, Run};
+use refused_addr::{refused_addr, refused_endpoint};
 
 const BUCKET: &str = "koto-migration";
 
@@ -1688,8 +1691,11 @@ fn with_the_endpoint_stopped_status_works_on_the_local_copy() {
     let template = a.ws.join(migration_carrier::TEMPLATE_FILE);
     let run = a.koto(&["init", "plain", "--template", template.to_str().unwrap()]);
     assert!(run.ok(), "init: {}", run.describe());
-    drop(s3);
 
+    // The same host, its endpoint now an address that refuses connections.
+    let mut stopped = cloud(&s3);
+    stopped.endpoint = refused_endpoint();
+    let a = Host::new(root.path(), "a", &stopped);
     let run = a.koto(&["status", "plain"]);
     assert!(run.ok(), "status: {}", run.describe());
     assert_eq!(run.json["current_state"], "start", "{}", run.describe());
@@ -1839,11 +1845,8 @@ fn credentials_never_reach_import_output_errors_or_the_marker() {
     runs.push(run);
 
     // An endpoint that can't be reached, with credentials in its URL.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
     let mut unreachable = cloud.clone();
-    unreachable.endpoint = format!("http://{URL_USER}:{URL_PASSWORD}@127.0.0.1:{port}");
+    unreachable.endpoint = format!("http://{URL_USER}:{URL_PASSWORD}@{}", refused_addr());
     let e = Host::new(root.path(), "e", &unreachable);
     let run = import(&e, "other", &a, &[]);
     assert!(!run.ok(), "{}", run.describe());

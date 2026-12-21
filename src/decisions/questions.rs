@@ -1054,6 +1054,15 @@ pub enum Held {
     /// ([`verified_answers_in`]). It keeps the session whether or not the
     /// question is open and whether or not its raiser is still here.
     PersonAnswer,
+    /// A later session of its run ([`Hold::by`]) holds the closing entry in
+    /// effect for the question, and that entry counts only because the
+    /// later session continues this one: removing it cuts the succession
+    /// the entry counts through ([`succession_holds`]).
+    ContinuedAnswer,
+    /// A later session of its run ([`Hold::by`]) holds a pass-up or carry
+    /// the open question's current addressee rests on, and it counts only
+    /// because the later session continues this one.
+    ContinuedPassUp,
 }
 
 impl Held {
@@ -1064,6 +1073,8 @@ impl Held {
             Held::Answer => "answer",
             Held::PassUp => "pass_up",
             Held::PersonAnswer => "person_answer",
+            Held::ContinuedAnswer => "continued_answer",
+            Held::ContinuedPassUp => "continued_pass_up",
         }
     }
 
@@ -1076,6 +1087,18 @@ impl Held {
             Held::PersonAnswer => {
                 "a person's answer that counts on this host only (verified against its prompt, \
                  or entered through a program and noted here): no other copy of it counts here"
+            }
+            Held::ContinuedAnswer => {
+                "the succession that answer counts through: the question reads open again, \
+                 waiting on this session, which is then gone, so the later sessions of its run \
+                 are refused as not its addressee and only its raiser can close it or pass it \
+                 to a person"
+            }
+            Held::ContinuedPassUp => {
+                "the succession that pass-up counts through: the question waits on this \
+                 session again, which is then gone, so the later sessions of its run are \
+                 refused as not its addressee and only its raiser can close it or pass it to a \
+                 person"
             }
         }
     }
@@ -1092,6 +1115,14 @@ impl Held {
             Held::PersonAnswer => {
                 format!("holds a verified person answer to the question {identity}")
             }
+            Held::ContinuedAnswer => format!(
+                "is continued by the session holding the answer in effect for the question \
+                 {identity}"
+            ),
+            Held::ContinuedPassUp => format!(
+                "is continued by the session holding a pass-up that the current addressee of \
+                 the question {identity} rests on"
+            ),
         }
     }
 }
@@ -1107,6 +1138,10 @@ pub struct Hold {
     /// For [`Held::PersonAnswer`], the answer: `<holder's session
     /// id>/<answer decision id>`. `None` for every other hold.
     pub answer: Option<String>,
+    /// For [`Held::ContinuedAnswer`] and [`Held::ContinuedPassUp`], the
+    /// later session of the run that holds the entry. `None` for every
+    /// other hold.
+    pub by: Option<String>,
 }
 
 impl Hold {
@@ -1128,6 +1163,20 @@ impl Hold {
     pub fn describe(&self) -> String {
         use crate::session::hierarchy::sanitize;
         let identity = sanitize(&self.identity);
+        if let Some(by) = &self.by {
+            let (by, raiser) = (sanitize(by), sanitize(&self.raiser));
+            return match self.held {
+                Held::ContinuedPassUp => format!(
+                    "is continued by {by}, which holds a pass-up or carry that the current \
+                     addressee of the question {identity}, raised by {raiser}, rests on; that \
+                     entry counts only through this session"
+                ),
+                _ => format!(
+                    "is continued by {by}, which holds the answer in effect for the question \
+                     {identity}, raised by {raiser}; that entry counts only through this session"
+                ),
+            };
+        }
         match &self.answer {
             Some(a) if self.own_question() => format!(
                 "holds the person's answer {}, entered through a program, to its own question \
@@ -1145,13 +1194,47 @@ impl Hold {
 
 /// The way out a refusal for `holds` names before `--force`: answering,
 /// reversing or passing the question, except when every hold is a verified
-/// person answer, which nothing but a forced removal ends.
-pub fn way_out(holds: &[Hold]) -> &'static str {
+/// person answer, which nothing but a forced removal ends. A hold through
+/// the run's succession ([`Held::ContinuedAnswer`],
+/// [`Held::ContinuedPassUp`]) isn't lifted by answering or passing the
+/// question again, since what is written next counts through the same
+/// succession: it lifts by itself once the raiser is removed, and a
+/// continued pass-up also when the raiser withdraws the question, which a
+/// closed question can't be.
+pub fn way_out(holds: &[Hold]) -> String {
     if !holds.is_empty() && holds.iter().all(|h| h.held == Held::PersonAnswer) {
-        "A verified person answer is kept until its session is removed"
-    } else {
-        "Answer, reverse or pass the question first"
+        return "A verified person answer is kept until its session is removed".to_string();
     }
+    let answer = holds.iter().any(|h| h.held == Held::ContinuedAnswer);
+    let pass_up = holds.iter().any(|h| h.held == Held::ContinuedPassUp);
+    let other = holds.iter().any(|h| {
+        !matches!(
+            h.held,
+            Held::ContinuedAnswer | Held::ContinuedPassUp | Held::PersonAnswer
+        )
+    });
+    if !answer && !pass_up {
+        return "Answer, reverse or pass the question first".to_string();
+    }
+    let mut text = String::new();
+    if other {
+        text.push_str("Answer, reverse or pass the other questions first. ");
+    }
+    text.push_str(
+        "A hold through the run's succession lifts by itself once the question's raiser is \
+         removed; answering or passing the question again doesn't lift it, since that counts \
+         through the same succession",
+    );
+    if pass_up {
+        text.push_str(
+            "; the raiser withdrawing a question still open also lifts it, and the question \
+             then reads withdrawn",
+        );
+    }
+    if answer {
+        text.push_str("; a question already answered can't be withdrawn");
+    }
+    text
 }
 
 /// Whether `b`, read from session directory `holder`, is a person's answer
@@ -1269,6 +1352,7 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
             held: Held::Raised,
             raiser: session.to_string(),
             answer: None,
+            by: None,
         })
         .collect();
     for b in decisions_in(index, session) {
@@ -1281,6 +1365,7 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
                 held: Held::PersonAnswer,
                 raiser: t.name.clone(),
                 answer: Some(identity(b)),
+                by: None,
             });
             continue;
         }
@@ -1314,7 +1399,9 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
                 is_open(index, runs, q)
                     && resolve(index, runs, q).applied.iter().any(|r| same(r, b))
             }
-            Held::Raised | Held::PersonAnswer => false,
+            Held::Raised | Held::PersonAnswer | Held::ContinuedAnswer | Held::ContinuedPassUp => {
+                false
+            }
         };
         if holds {
             out.push(Hold {
@@ -1322,8 +1409,184 @@ pub fn holds_of(index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
                 held,
                 raiser: q.session.name.clone(),
                 answer: None,
+                by: None,
             });
         }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// koto's host reads as they would be once session directory `gone` is
+/// removed: every run chain ends before it, since each supersede hop from
+/// it or through it is confirmed by its marker, and the takeovers lose the
+/// names that stood for an anchor only through it (`gone`, the later
+/// members of its run, and the anchors holding those). Everything else is
+/// the store's own read. Only the succession is taken away: the decisions
+/// `gone` holds stay in the index, as [`holds_of`] counts those itself.
+struct Without<'a> {
+    backend: &'a Backend,
+    gone: &'a str,
+    takeovers: Takeovers,
+}
+
+impl<'a> Without<'a> {
+    fn new(backend: &'a Backend, gone: &'a str, later: &[String]) -> Self {
+        let local = match backend {
+            Backend::Local(l) => l,
+            Backend::Cloud(c) => c.local(),
+        };
+        // The anchors whose takeover goes through `gone`: those holding it
+        // or a run it continues.
+        let mut through: BTreeSet<String> = chain::held_by(local, gone);
+        for p in chain::run_predecessors(backend, gone) {
+            through.extend(chain::held_by(local, &p));
+        }
+        let cut = standing_through(local, gone, later);
+        let mut takeovers = backend.takeovers();
+        for (anchor, names) in takeovers.now.iter_mut().chain(takeovers.once.iter_mut()) {
+            if through.contains(anchor) {
+                names.retain(|n| !cut.contains(n));
+            }
+        }
+        Without {
+            backend,
+            gone,
+            takeovers,
+        }
+    }
+}
+
+/// The names whose entries count for `gone`'s run only through `gone`:
+/// itself, the later members of its run and the anchors holding those.
+fn standing_through(
+    local: &crate::session::local::LocalBackend,
+    gone: &str,
+    later: &[String],
+) -> BTreeSet<String> {
+    let mut cut: BTreeSet<String> = BTreeSet::from([gone.to_string()]);
+    for s in later {
+        cut.insert(s.clone());
+        cut.extend(chain::held_by(local, s));
+    }
+    cut
+}
+
+impl QuestionHost for Without<'_> {
+    fn run_predecessors(&self, session: &str) -> Vec<String> {
+        let mut out = chain::run_predecessors(self.backend, session);
+        if let Some(at) = out.iter().position(|p| p == self.gone) {
+            out.truncate(at);
+        }
+        for (name, _) in super::read::absorbed_pairs(self.backend, session) {
+            if name != session && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
+    fn takeovers(&self) -> Takeovers {
+        self.takeovers.clone()
+    }
+
+    fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
+        self.backend.verified_in(holder, body)
+    }
+
+    fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        self.backend.attestation_verified(body, question)
+    }
+
+    fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
+        self.backend.raiser_tree(raiser)
+    }
+
+    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+        self.backend.in_raiser_tree(raiser, name)
+    }
+}
+
+/// The questions an explicit removal of session directory `session` would
+/// change through its run alone (koto#1101): a later session of its run
+/// ([`chain::run_successors`]) holds an entry aimed at the question that
+/// counts only because it continues `session`, the way an answer to a
+/// question waiting on a superseded run, or on an anchor its run took
+/// over, counts from the successor. Removing `session` cuts that
+/// succession, so the question would read open again
+/// ([`Held::ContinuedAnswer`]), or an open one would go back to the
+/// addressee it had before a later member's pass-up or carry
+/// ([`Held::ContinuedPassUp`]). Each question a later member aimed an entry
+/// at is resolved twice, with the store as it is and as [`Without`] reads
+/// it, and only a question in effect that `session` didn't raise is
+/// judged. A session no later session continues pays one look for its
+/// supersede marker and reads nothing else. Read from the local store only.
+pub fn succession_holds(backend: &Backend, index: &Index, runs: &Runs, session: &str) -> Vec<Hold> {
+    let later = chain::run_successors(backend, session);
+    if later.is_empty() {
+        return Vec::new();
+    }
+    let mut questions: Vec<&DecisionBody> = Vec::new();
+    for s in &later {
+        for b in decisions_in(index, s) {
+            let Some(q) = b.target.as_ref().and_then(|t| aimed_question(index, t)) else {
+                continue;
+            };
+            if q.session.name != session
+                && index.status(q) == "in-effect"
+                && !questions.iter().any(|seen| same(seen, q))
+            {
+                questions.push(q);
+            }
+        }
+    }
+    if questions.is_empty() {
+        return Vec::new();
+    }
+    let without = Without::new(backend, session, &later);
+    let cut = Runs::with_takeovers(&without, without.takeovers.clone());
+    let local = match backend {
+        Backend::Local(l) => l,
+        Backend::Cloud(c) => c.local(),
+    };
+    let members = standing_through(local, session, &later);
+    let mut out = Vec::new();
+    for q in questions {
+        let now = resolve(index, runs, q);
+        let then = resolve(index, &cut, q);
+        let held = match (now.in_effect, then.in_effect) {
+            (Some(_), None) => Held::ContinuedAnswer,
+            (None, None) if now.history.last() != then.history.last() => Held::ContinuedPassUp,
+            _ => continue,
+        };
+        // The hold rests on the first entry a later member of the run wrote
+        // that stops counting: an answer in effect written by a session the
+        // member passed the question up to rests on the member's pass-up.
+        let lost: Vec<&DecisionBody> = now
+            .applied
+            .iter()
+            .copied()
+            .chain(now.in_effect)
+            .filter(|e| {
+                !then.applied.iter().any(|b| same(e, b))
+                    && then.in_effect.is_none_or(|b| !same(e, b))
+            })
+            .collect();
+        let Some(entry) = lost
+            .iter()
+            .find(|e| members.contains(&e.session.name))
+            .or(lost.first())
+        else {
+            continue;
+        };
+        out.push(Hold {
+            identity: identity(q),
+            held,
+            raiser: q.session.name.clone(),
+            answer: None,
+            by: Some(entry.session.name.clone()),
+        });
     }
     out.sort();
     out.dedup();
@@ -1464,10 +1727,12 @@ fn session_with_id(
 }
 
 /// What an explicit removal of session `session` would orphan
-/// ([`holds_of`]) and what couldn't be read to tell, from the local store
-/// only: nothing, at the cost of a read of its own decisions and a look
-/// for the copies' directory, when every entry of its own reads, none is a
-/// question or an aimed answer or pass-up, and it holds no copy of a
+/// ([`holds_of`], and [`succession_holds`] for what a later session of its
+/// run holds through it) and what couldn't be read to tell, from the local
+/// store only: nothing, at the cost of a read of its own decisions, a look
+/// for its supersede marker and a look for the copies' directory, when
+/// every entry of its own reads, none is a question or an aimed answer or
+/// pass-up, no later session continues it, and it holds no copy of a
 /// child's record.
 pub fn orphans(backend: &Backend, session: &str) -> Orphans {
     let own = read::read_session_with(backend, session, false);
@@ -1488,12 +1753,16 @@ pub fn orphans(backend: &Backend, session: &str) -> Orphans {
         Entry::Decision(b) => may_count(b),
         Entry::Unreadable { .. } => false,
     });
-    if !counts {
+    if !counts && chain::run_successors(backend, session).is_empty() {
         return out;
     }
     let index = Index::scan(backend, false);
     let runs = Runs::new(backend);
     out.holds = holds_of(&index, &runs, session);
+    out.holds
+        .extend(succession_holds(backend, &index, &runs, session));
+    out.holds.sort();
+    out.holds.dedup();
     // An aimed entry whose question can't be read, in the session the store
     // holds under that question's session id, may rest on an open question.
     for b in decisions_in(&index, session) {
@@ -1525,16 +1794,23 @@ pub fn orphans(backend: &Backend, session: &str) -> Orphans {
 /// that question ([`holds_of`]), and a member kept here keeps the holders
 /// that rest on it, to a fixed point. Asker and answerer removed together
 /// both go. A holder of a person's answer that reads verified here
-/// ([`Held::PersonAnswer`]) is kept whatever is removed with it. `may_hold`
-/// says which members could hold anything (those with an aimed answer or
-/// pass-up); when none could, nothing is read. Read from the local store
-/// only.
+/// ([`Held::PersonAnswer`]) is kept whatever is removed with it. A
+/// superseded run a later member of its run counts an entry through
+/// ([`succession_holds`]) is kept while both the question's raiser and that
+/// later member stay, as an explicit removal refuses it (koto#1101).
+/// `may_hold` says which members could hold anything (those with an aimed
+/// answer or pass-up), and `continued` which a later session continues;
+/// when none could, nothing is read. Read from the local store only.
 pub fn kept_for_raisers(
     backend: &Backend,
     removing: &BTreeSet<String>,
     may_hold: impl Fn(&str) -> bool,
+    continued: impl Fn(&str) -> bool,
 ) -> BTreeMap<String, Vec<Hold>> {
-    let holders: Vec<&String> = removing.iter().filter(|n| may_hold(n)).collect();
+    let holders: Vec<&String> = removing
+        .iter()
+        .filter(|n| may_hold(n) || continued(n))
+        .collect();
     let mut kept: BTreeMap<String, Vec<Hold>> = BTreeMap::new();
     if holders.is_empty() {
         return kept;
@@ -1543,7 +1819,17 @@ pub fn kept_for_raisers(
     let runs = Runs::new(backend);
     let holds: Vec<(&String, Vec<Hold>)> = holders
         .into_iter()
-        .map(|h| (h, holds_of(&index, &runs, h)))
+        .map(|h| {
+            let mut held = if may_hold(h) {
+                holds_of(&index, &runs, h)
+            } else {
+                Vec::new()
+            };
+            if continued(h) {
+                held.extend(succession_holds(backend, &index, &runs, h));
+            }
+            (h, held)
+        })
         .filter(|(_, holds)| !holds.is_empty())
         .collect();
     loop {
@@ -1555,9 +1841,13 @@ pub fn kept_for_raisers(
             let apart: Vec<Hold> = held
                 .iter()
                 .filter(|h| {
-                    h.held == Held::PersonAnswer
-                        || !removing.contains(&h.raiser)
-                        || kept.contains_key(&h.raiser)
+                    let stays = |n: &String| !removing.contains(n) || kept.contains_key(n);
+                    match &h.by {
+                        // A succession hold needs the later member holding
+                        // the entry as well as the raiser.
+                        Some(by) => stays(&h.raiser) && stays(by),
+                        None => h.held == Held::PersonAnswer || stays(&h.raiser),
+                    }
                 })
                 .cloned()
                 .collect();

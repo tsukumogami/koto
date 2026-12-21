@@ -2100,6 +2100,7 @@ fn a_verdict_kept_for_copies_renders_them_without_a_relation() {
             copies: vec!["s-2/000000000002".to_string()],
             unchecked: true,
             anchor: Some("/work/a b".to_string()),
+            carry: None,
         },
         unreadable: vec!["copy k can't be read".to_string()],
     };

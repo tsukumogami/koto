@@ -150,6 +150,9 @@ pub(crate) struct OpenCopies {
     pub open: Vec<OpenCopy>,
     /// `copy <key> <reason>`, one per copy or pointer that couldn't be read.
     pub unread: Vec<String>,
+    /// How many entries a carry takes from the area, open or not
+    /// ([`super::carry::carried_entries`]).
+    pub entries: usize,
 }
 
 /// The one open-copy rule: every accepted open copy `source` reads, every
@@ -182,7 +185,12 @@ pub(crate) fn open_copies(
         .chain(&copies.unreadable)
         .map(|r| format!("copy {} {}", r.key, r.reason))
         .collect();
-    Ok(OpenCopies { open, unread })
+    let entries = super::carry::carried_entries(&copies).len();
+    Ok(OpenCopies {
+        open,
+        unread,
+        entries,
+    })
 }
 
 // ===== Orphaned copies =====
@@ -474,6 +482,16 @@ impl OrphanedCopies {
             unreadable: copies.unread,
             ..HeldCopies::EMPTY
         };
+        // Whatever it holds stays owed upward until a carry puts it in the
+        // session responsible for it, answered and settled items included.
+        match super::carry::pending(&self.host, source, holder, copies.entries) {
+            Ok(None) => {}
+            Ok(Some(carry)) => {
+                out.owed.anchor = anchor_of(&self.host, holder);
+                out.owed.carry = Some(carry);
+            }
+            Err(why) => out.unreadable.push(why),
+        }
         // The entries of the session responsible for the holder, where an
         // inherit or dismissal of what it holds is recorded once the holder
         // has stopped. Read only when an item is left to ask about.
@@ -505,6 +523,16 @@ impl OrphanedCopies {
         out.normalize();
         out
     }
+}
+
+/// The directory `holder` is anchored at, for the command that carries its
+/// entries; `None` when this host doesn't hold it or its header records none.
+fn anchor_of(host: &Backend, holder: &str) -> Option<String> {
+    local_of(host)
+        .read_header(holder)
+        .ok()
+        .and_then(|h| h.execution_dir)
+        .map(|dir| dir.to_string_lossy().into_owned())
 }
 
 fn unlisted(why: &str) -> HeldCopies {

@@ -1031,7 +1031,11 @@ impl std::fmt::Display for SessionSupersededError {
             "superseded"
         };
         let id = if self.fence.is_replace_seal() {
-            format!(" (session {})", self.fence.by_session_id)
+            format!(
+                " (session {}{})",
+                self.fence.by_session_id,
+                superseded_at(&self.fence)
+            )
         } else {
             String::new()
         };
@@ -1045,6 +1049,31 @@ impl std::fmt::Display for SessionSupersededError {
 }
 
 impl std::error::Error for SessionSupersededError {}
+
+/// The fields a `session_superseded` refusal prints for `fence`: the
+/// successor's name and id, who wrote the fence, and for a replace seal
+/// the place the successor was put at.
+pub fn superseded_fields(fence: &SupersedeFence) -> serde_json::Value {
+    let mut fields = serde_json::json!({
+        "superseded_by": fence.by,
+        "superseded_by_session_id": fence.by_session_id,
+        "actor": fence.actor,
+    });
+    if let Some(place) = &fence.place {
+        fields["place"] = serde_json::json!({"prefix": place.prefix, "name": place.name});
+    }
+    fields
+}
+
+/// ` at <prefix>/<name>` for a fence that names the successor's place,
+/// empty otherwise.
+pub fn superseded_at(fence: &SupersedeFence) -> String {
+    fence
+        .place
+        .as_ref()
+        .map(|p| format!(" at {}/{}", p.prefix, p.name))
+        .unwrap_or_default()
+}
 
 /// The [`SessionSupersededError`] `e` failed with, whatever context was
 /// added to it since.

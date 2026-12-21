@@ -994,3 +994,39 @@ fn replacement_reads_the_same_before_and_after_the_raiser_is_forced_out() {
         }
     }
 }
+
+/// koto#1126: an anchor whose dispatched-by link write failed stands in its
+/// dispatcher's chain all the same, so an owner's answer to a question
+/// raised there is precedent from the root and from a sibling, and the
+/// sibling's answer is precedent from it.
+#[test]
+fn an_anchor_whose_link_write_failed_is_in_its_dispatchers_chain() {
+    let env = Env::new();
+    let root = env.open_anchor("r", &[]);
+    let by = format!("--dispatched-by={root}");
+    let sibling = env.open_anchor("e", &[&by]);
+    // A file where the links directory has to go fails the link's write.
+    let block = env.sessions().join("anchor-f/ctx/koto/links/dispatched-by");
+    std::fs::create_dir_all(block.parent().unwrap()).unwrap();
+    std::fs::write(&block, "").unwrap();
+    let unlinked = env.open_anchor("f", &[&by]);
+    std::fs::remove_file(&block).unwrap();
+    let origin = env.ok(&["session", "origin", &unlinked]).json();
+    assert_eq!(
+        origin["origin"]["reason"], "link write failed: store error",
+        "{origin}"
+    );
+
+    env.init("desk", &[]);
+    let below = env.raise(&unlinked, "below", "person:owner", &["label=cache"]);
+    let a_below = env.person(&below, "desk");
+    let beside = env.raise(&sibling, "beside", "person:owner", &["label=cache"]);
+    let a_beside = env.person(&beside, "desk");
+    let mut want = vec![(below.identity(), a_below), (beside.identity(), a_beside)];
+    want.sort();
+    for at in [&root, &sibling, &unlinked] {
+        let mut got = found(&env, at, Some("cache"));
+        got.sort();
+        assert_eq!(got, want, "from {at}");
+    }
+}

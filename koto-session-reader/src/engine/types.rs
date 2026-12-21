@@ -1044,6 +1044,11 @@ pub struct SessionAbsorbedEvent {
     /// Under `--restart`, the archived log's SHA-256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_log_sha256: Option<String>,
+    /// The registered children that were missing from the bucket and that
+    /// the caller said have stopped, by name. Additive: left out when empty,
+    /// and an older build ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children_gone: Vec<String>,
 }
 
 /// The payload of a `name_forwarded` line on a name's root log.
@@ -1476,8 +1481,11 @@ pub struct AnchorStarted {
     /// creating event's origin stands, and on every event written before
     /// koto recorded it. It is written before the dispatched-by link, so a
     /// `dispatched` origin whose link then failed is followed by an
-    /// [`ORIGIN_UNRECORDED`] event; a reader takes the two together, or a
-    /// `dispatched` origin with no link beside it, as unrecorded.
+    /// [`ORIGIN_UNRECORDED`] event. A reader takes a `dispatched` origin as
+    /// dispatched only with the dispatched-by link to it beside it, and as
+    /// unrecorded without one, the event giving the reason; a link written
+    /// later, by the next open or `koto session link`, settles it as
+    /// dispatched whatever the event said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<AnchorOrigin>,
 }
@@ -1515,7 +1523,8 @@ impl AnchorOrigin {
 }
 
 /// The payload of an [`ORIGIN_UNRECORDED`] event: the anchor's creating
-/// event named a dispatcher, and its dispatched-by link wasn't written.
+/// event named a dispatcher, and the open's write of its dispatched-by link
+/// failed. It explains a missing link and says nothing once one is there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OriginUnrecorded {
     /// A bounded preview of the dispatcher named.

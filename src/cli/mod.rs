@@ -685,6 +685,10 @@ pub enum ConfigCommand {
     },
 }
 
+/// How long `koto session replace` waits for a lock when `--wait` isn't given,
+/// in seconds.
+const REPLACE_WAIT_SECS: u64 = 10;
+
 #[derive(Subcommand)]
 pub enum SessionCommand {
     /// Start a child session under `--parent` that awaits agent dispatch.
@@ -806,7 +810,14 @@ pub enum SessionCommand {
     /// current addressee rests on) is refused with exit 2, code
     /// `holds_question`, and nothing removed, unless `--force` is passed.
     /// So is one holding a person's answer that reads `verified` on this
-    /// host, whatever became of its question (held `person_answer`).
+    /// host, whatever became of its question (held `person_answer`). So is
+    /// a superseded run that a later session of its run holds the answer in
+    /// effect for a question through, or a pass-up or carry an open
+    /// question's addressee rests on, counting only because that session
+    /// continues it (held `continued_answer` or `continued_pass_up`, with
+    /// `by` naming the run member whose entry the hold rests on). That hold
+    /// lifts once the question's raiser is removed; answering or passing the
+    /// question again doesn't lift it. Prunes keep such a run the same way.
     /// So is one holding the only copy of a removed child's undecided
     /// question or need, listed in `orphaned_copies`: take each over with
     /// `koto decisions inherit` or close it with `koto decisions dismiss`.
@@ -1176,8 +1187,9 @@ pub enum SessionCommand {
     /// `dispatched` is a claim the starting environment made, not a proof.
     ///
     /// For an anchor, reads the origin its creating `anchor_started` event
-    /// recorded, with its dispatched-by link and any `origin_unrecorded`
-    /// event; `via` is the anchor. For a workflow session, a dispatched-by
+    /// recorded, with its dispatched-by link: a named dispatcher with no
+    /// link reads `unrecorded`, with the reason an `origin_unrecorded`
+    /// event gives or `link not found`; `via` is the anchor. For a workflow session, a dispatched-by
     /// link of its own comes first (`dispatcher_kind: workflow`, `via:
     /// null`); otherwise the anchor its first held-by link names is read
     /// (`via` names it). Reads through the configured store backend and
@@ -1321,8 +1333,11 @@ pub enum SessionCommand {
     /// `.copies-unchecked` in the directory of each session that holds a
     /// decision or whose decisions it can't list, and removes it once that
     /// session's copies are all in place or spooled; `needed` keeps the path
-    /// while it is there. The run starts no put after 6 seconds
-    /// (`RUN_DEADLINE`); what it didn't write or check stays owed.
+    /// while it is there. The run starts no put after 5 seconds
+    /// (`RUN_DEADLINE`), and a request the bucket hasn't answered by then is
+    /// cut off; what it didn't write or check stays owed. The sessions whose
+    /// copies it hadn't finished checking are listed under `unread` on
+    /// stdout and counted on stderr.
     /// Exits 0 when every copy it tried landed, 1 when something is still
     /// owed, couldn't be read, or the deadline stopped it, 2 when PATH or
     /// the sessions directory can't be read, and 3 when a session under PATH
@@ -1449,8 +1464,14 @@ pub enum SessionCommand {
     /// another run already replaced the same point exits 0 naming the
     /// `winner`.
     ///
-    /// Local backend only in this build: --from and --trust-template are
-    /// refused with `replace_unsupported`.
+    /// Under the cloud backend it also reads every child OLD's log registers
+    /// from the bucket. One with no log there refuses as `child_missing`,
+    /// since it may still be running on a host that couldn't upload it;
+    /// --child-gone says it has stopped, for every missing session of that
+    /// name.
+    ///
+    /// --from, --trust-template and --child-gone need the cloud backend, and
+    /// refuse `replace_unsupported` under the local one.
     Replace {
         /// The session to replace
         old: String,
@@ -1476,6 +1497,12 @@ pub enum SessionCommand {
         #[arg(long)]
         trust_template: bool,
 
+        /// Say that this child, registered by OLD but missing from the
+        /// bucket, has stopped. Check on the host that ran it first. Repeat
+        /// it for each one (cloud backend only)
+        #[arg(long, value_name = "NAME")]
+        child_gone: Vec<String>,
+
         /// Refuse with `stale_state` unless OLD is at this state
         #[arg(long, value_name = "STATE")]
         expect_state: Option<String>,
@@ -1485,7 +1512,7 @@ pub enum SessionCommand {
         execution_dir: Option<std::path::PathBuf>,
 
         /// Seconds to wait for a lock OLD's own commands hold
-        #[arg(long, value_name = "SECS", default_value_t = 10)]
+        #[arg(long, value_name = "SECS", default_value_t = REPLACE_WAIT_SECS)]
         wait: u64,
     },
 
@@ -2023,8 +2050,43 @@ pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // A write this command applied before it failed is still owed: the
     // push object says so in place of the error, exit 3.
     write_contract::before_print(&error);
+    // A replaced name this command couldn't follow to its live session is
+    // the caller's to settle, exit 2, whatever text the command made of it.
+    let (error, code) = with_follow_refusal(error, code);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
     crate::exit::exit(code);
+}
+
+/// `error`, with the fields of the follow refusal its text carries
+/// ([`crate::session::cloud::FollowRefused`]) and exit 2, or as it is.
+/// `koto next`'s error is an object: its `code` becomes the refusal's, and
+/// the other fields go beside it at the top, as a superseded refusal's do.
+fn with_follow_refusal(mut error: serde_json::Value, code: i32) -> (serde_json::Value, i32) {
+    let printed = match &error["error"] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(next) => next
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        _ => return (error, code),
+    };
+    let Some(refused) = crate::session::cloud::follow_refusal_in(&printed) else {
+        return (error, code);
+    };
+    let mut fields = refused.fields();
+    if error["error"].is_object() {
+        error["error"]["code"] = fields["code"].take();
+        if let Some(f) = fields.as_object_mut() {
+            f.remove("code");
+        }
+    }
+    if let (Some(out), Some(fields)) = (error.as_object_mut(), fields.as_object()) {
+        for (k, v) in fields {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    (error, EXIT_CALLER_ERROR)
 }
 
 /// Refuse, exit 2, before `command` reads or writes `session`, when under
@@ -2150,6 +2212,9 @@ fn refuse_unlocated(e: &anyhow::Error, command: &str) -> ! {
         "error": e.to_string(),
         "command": command
     });
+    if crate::session::cloud::follow_refused(e).is_some() {
+        exit_with_error_code(error, EXIT_CALLER_ERROR);
+    }
     if let Some(unlocated) = e.downcast_ref::<crate::session::Unlocated>() {
         error["code"] = "session_unlocated".into();
         error["session"] = unlocated.session.clone().into();
@@ -2214,7 +2279,11 @@ fn superseded_refusal(
     // backend the successor carries the same name at another place, so the
     // name alone doesn't say which session to continue in.
     let id = if superseded.fence.is_replace_seal() {
-        format!(" (session {})", superseded.fence.by_session_id)
+        format!(
+            " (session {}{})",
+            superseded.fence.by_session_id,
+            crate::engine::persistence::superseded_at(&superseded.fence)
+        )
     } else {
         String::new()
     };
@@ -2223,12 +2292,8 @@ fn superseded_refusal(
          was written; continue in '{}'",
         superseded.fence.by, superseded.newest
     );
-    let fields = serde_json::json!({
-        "superseded_by": superseded.fence.by,
-        "superseded_by_session_id": superseded.fence.by_session_id,
-        "newest": superseded.newest,
-        "actor": superseded.fence.actor,
-    });
+    let mut fields = crate::engine::persistence::superseded_fields(&superseded.fence);
+    fields["newest"] = superseded.newest.into();
     Some((message, fields))
 }
 
@@ -2414,6 +2479,10 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
     // object, whatever error the command then met.
     if let Some(code) = write_contract::on_failure(e) {
         return code;
+    }
+    if let Some(refused) = crate::session::cloud::follow_refused(e) {
+        eprintln!("{refused}");
+        return EXIT_CALLER_ERROR;
     }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
@@ -3050,7 +3119,12 @@ fn mark_write_target(command: &Command) {
         _ => {}
     }
     match store_guard::classify(command) {
-        store_guard::Guard::Writes(name) => write_contract::set_target(&name),
+        store_guard::Guard::Writes(name) => {
+            write_contract::set_target(&name);
+            // The session the verb writes is the name it was given: its
+            // first pull follows a replace that kept the name.
+            crate::session::cloud::note_named(&name);
+        }
         store_guard::Guard::ReadOnly => crate::session::store_context::set_read_only_process(),
         store_guard::Guard::Unguarded | store_guard::Guard::Unfloored => {}
     }
@@ -3797,8 +3871,24 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Cleanup { name, force } => {
                     // A session holding what an open question depends on, or
                     // whose decisions can't be read to tell, is refused before
-                    // anything is stopped or removed.
-                    let holds = if crate::session::validate::validate_session_id(&name).is_ok() {
+                    // anything is stopped or removed. The decision copies it
+                    // holds are carried up to the session responsible for it
+                    // first, once, so the holds read what is left: without
+                    // `--force` an entry not carried refuses, and with it the
+                    // warning names each one the removal loses. The carry runs
+                    // before the pin and the other refusals too, so a session
+                    // they keep may already have put envelopes upward. That's
+                    // harmless: every put is create-only, and a later carry
+                    // finds them present and writes nothing again.
+                    let valid = crate::session::validate::validate_session_id(&name).is_ok();
+                    if valid {
+                        crate::decisions::children::carry::carry_on_stop(
+                            &backend,
+                            &name,
+                            "session cleanup",
+                        );
+                    }
+                    let holds = if valid {
                         session::question_holds(&backend, backend.local_base_dir(), &name)
                     } else {
                         Default::default()
@@ -4010,6 +4100,7 @@ fn run_command(app: App) -> Result<()> {
                     restart,
                     template,
                     trust_template,
+                    child_gone,
                     expect_state,
                     execution_dir,
                     wait,
@@ -4022,6 +4113,7 @@ fn run_command(app: App) -> Result<()> {
                         restart,
                         template,
                         trust_template,
+                        child_gone,
                         expect_state,
                         execution_dir,
                         wait,
@@ -6429,6 +6521,12 @@ fn terminal_retention(
         Guard::BucketUnchecked { .. } => Some(next_types::RetentionReason::BucketUnchecked),
         _ => Some(next_types::RetentionReason::Pinned),
     };
+    // The session has stopped: what its reserved area holds goes up to the
+    // session responsible for it first, whatever keeps it below, so a
+    // removal later finds it carried. Bounded, and a warning names what
+    // didn't go; that keeps the session (`orphaned_copy`, through the
+    // copies check).
+    crate::decisions::children::carry::carry_on_stop(backend, name, "next");
     let mut guard = local_guard(backend, name);
     if project_terminal_outcome(compiled, final_state) == TerminalOutcome::Failure {
         return (Some(next_types::RetentionReason::FailureTerminal), guard);
@@ -12226,6 +12324,7 @@ fn handle_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::test_cache::TestCacheDir;
 
     #[test]
     fn a_removal_that_failed_reports_the_session_retained() {
@@ -12613,30 +12712,6 @@ mod tests {
         );
     }
 
-    /// RAII guard pointing XDG_CACHE_HOME at a temp dir for init tests.
-    struct CacheGuard {
-        _tmp: tempfile::TempDir,
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl CacheGuard {
-        fn new() -> Self {
-            let tmp = tempfile::TempDir::new().expect("tmp cache");
-            let prev = std::env::var_os("XDG_CACHE_HOME");
-            std::env::set_var("XDG_CACHE_HOME", tmp.path());
-            Self { _tmp: tmp, prev }
-        }
-    }
-
-    impl Drop for CacheGuard {
-        fn drop(&mut self) {
-            match self.prev.take() {
-                Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-                None => std::env::remove_var("XDG_CACHE_HOME"),
-            }
-        }
-    }
-
     const INTENT_TEMPLATE: &str = r#"---
 name: intent-wf
 version: "1.0"
@@ -12661,7 +12736,7 @@ Done.
 
     #[test]
     fn init_without_intent_records_default_from_description() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = LocalBackend::with_base_dir(sessions.path().to_path_buf());
 
@@ -12689,7 +12764,7 @@ Done.
 
     #[test]
     fn init_with_explicit_intent_wins_over_default() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = LocalBackend::with_base_dir(sessions.path().to_path_buf());
 
@@ -12720,7 +12795,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_none_when_directory_exists() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12750,7 +12825,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_some_when_directory_missing() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12790,7 +12865,7 @@ Done.
 
     #[test]
     fn stale_template_source_dir_clause_none_when_no_recorded_dir() {
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
@@ -12838,7 +12913,7 @@ Done.
         // output -- this is the AC's "verified identical between the
         // two" requirement, proven at the single shared call site both
         // paths route through.
-        let _cache = CacheGuard::new();
+        let _cache = TestCacheDir::new();
         let sessions = tempfile::TempDir::new().expect("sessions dir");
         let backend = Backend::Local(LocalBackend::with_base_dir(sessions.path().to_path_buf()));
 
