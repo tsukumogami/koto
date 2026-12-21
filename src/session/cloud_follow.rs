@@ -499,13 +499,18 @@ impl CloudBackend {
     /// replaced from, as the pull just left it, is sealed by a replace that
     /// kept the name. A copy holding writes the bucket never took (a batch
     /// still open, or a log past its last sync) starts from the bucket's
-    /// copy at its home instead, one GET. `true` when the live session was
-    /// taken; nothing is changed unless the walk reaches one that checks
-    /// out.
+    /// copy at its home instead, one GET. That GET isn't made when the
+    /// session was `settled` by its own tick's or write window's first pull,
+    /// unless the pull just met the seal (`seal_reported`); and a GET that
+    /// fails when the pull didn't meet the seal leaves the local copy in
+    /// use, as the pull does. `true` when the live session was taken; nothing is changed
+    /// unless the walk reaches one that checks out.
     pub(super) fn follow_named(
         &self,
         id: &str,
         held: Option<&HeldLogLock>,
+        seal_reported: bool,
+        settled: bool,
     ) -> anyhow::Result<bool> {
         if super::offline(id) {
             return Ok(false);
@@ -536,9 +541,14 @@ impl CloudBackend {
         };
         let start = if sealed(&local) {
             local.clone()
-        } else if unpushed {
+        } else if seal_reported {
             match fetch(&at)? {
                 Some((bytes, _)) if sealed(&bytes) => bytes,
+                _ => return Ok(false),
+            }
+        } else if unpushed && !settled {
+            match fetch(&at) {
+                Ok(Some((bytes, _))) if sealed(&bytes) => bytes,
                 _ => return Ok(false),
             }
         } else {

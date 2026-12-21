@@ -3275,20 +3275,28 @@ impl CloudBackend {
         // The first pull of a name the command named follows a replace seal
         // it leaves here to the live session (`cloud_follow.rs`).
         let named = follow::take_named(id);
+        // Inside its own tick or write window the session was settled by the
+        // tick's first pull, and its batch is this process's own: the follow
+        // asks the bucket nothing then (koto#548's one pull per tick).
+        let settled = named
+            && ((self.ticks(id) && self.has_pulled(id))
+                || (self.defers_to_another(id)
+                    && (reentrancy::runs_inside_tick_of(id) || self.journal(id).is_open())));
         let pulled = self.pull_state(id, held);
         if !named {
             return pulled;
         }
         // A batch this host never pushed meets the seal when the pull
         // flushes it: the follow still goes on, from the bucket's copy.
+        let mut seal_reported = false;
         if let Err(e) = &pulled {
-            let sealed_here = crate::engine::persistence::session_superseded(e)
+            seal_reported = crate::engine::persistence::session_superseded(e)
                 .is_some_and(|s| s.fence.is_replace_seal() && s.fence.by == id);
-            if !sealed_here {
+            if !seal_reported {
                 return pulled;
             }
         }
-        if self.follow_named(id, held)? {
+        if self.follow_named(id, held, seal_reported, settled)? {
             return Ok(());
         }
         pulled
