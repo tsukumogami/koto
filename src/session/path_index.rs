@@ -996,7 +996,8 @@ pub fn unread_part(base: &Path, name: &str) -> &'static str {
     }
 }
 
-/// The cause `needed`'s notice gives when a session's header can't be read.
+/// Why a session couldn't be read, for `needed`'s notice and the listings'
+/// warnings: its header, or the directory that hides it.
 pub fn unread_cause(base: &Path, name: &str) -> String {
     format!(
         "the {} of session {name} can't be read",

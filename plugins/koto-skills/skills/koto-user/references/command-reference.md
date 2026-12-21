@@ -1004,7 +1004,7 @@ koto session list [--state] [--execution-dir <dir> [--steps]]
 
 Lists all sessions as a JSON array, sorted alphabetically by `id`.
 
-A session whose directory or header can't be read has no row: one stderr line names it (`warning: the directory of session <name> can't be read, so it isn't listed`) and the rest are still listed. `koto workflows` warns the same way.
+A session whose directory or header can't be read has no row: one stderr line names it (`warning: the directory of session <name> can't be read, so it isn't listed`) and the rest are still listed. `koto workflows` warns the same way. Under the cloud backend, one that has a copy in the bucket is listed from there, with no line.
 
 **Success output:**
 ```json
