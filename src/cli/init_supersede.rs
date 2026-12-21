@@ -695,7 +695,7 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
             Ok(()) => owed_queued = true,
             Err(e) => {
                 eprintln!(
-                    "koto: warning: init: the start-copy's owed record for '{name}' couldn't be \
+                    "koto: warning: init: the start-copy's owed signal for '{name}' couldn't be \
                      written: {e}"
                 );
             }
