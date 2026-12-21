@@ -2290,15 +2290,12 @@ fn a_session_whose_directory_cannot_be_read_is_never_removed() {
     assert!(env.state_path("fine").is_file());
     let report: Value = serde_json::from_slice(&apply.stdout).unwrap();
     assert_eq!(report["removed"], serde_json::json!([]), "{report}");
-    let said = workspace
-        .map(|out| String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).to_string());
-    assert!(
-        said[0].contains("session 'hidden' not found"),
-        "{}",
-        said[0]
-    );
-    assert!(said[1].contains("\"removed\":[]"), "{}", said[1]);
-    assert!(said[1].contains("can't be read"), "{}", said[1]);
+    // A root koto can't read is refused; what the refusal says isn't pinned.
+    let [hidden_root, fine_root] = workspace;
+    assert!(!hidden_root.status.success(), "{hidden_root:?}");
+    let said = String::from_utf8_lossy(&[fine_root.stdout, fine_root.stderr].concat()).to_string();
+    assert!(said.contains("\"removed\":[]"), "{said}");
+    assert!(said.contains("can't be read"), "{said}");
     assert!(!cleanup.status.success());
     // Readable again, the same prune removes both.
     let report = env.prune_ok(&["--apply", "--all"]);

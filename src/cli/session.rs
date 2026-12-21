@@ -2556,11 +2556,19 @@ pub fn handle_list(
 
 /// Warn on stderr, one line each, of every session on this host that a
 /// listing of `listed` leaves out because it can't be read, so a listing
-/// never passes over one in silence.
+/// never passes over one in silence. One that reads fine was left out for
+/// another reason (`koto workflows` hides koto's own anchor sessions, and a
+/// listing skips a symlinked directory), so it gets no line.
 pub(super) fn warn_unread<'a>(base: &std::path::Path, listed: impl Iterator<Item = &'a str>) {
     let listed: std::collections::BTreeSet<&str> = listed.collect();
     for name in crate::session::hierarchy::session_names(base).unwrap_or_default() {
-        if !listed.contains(name.as_str()) {
+        if listed.contains(name.as_str()) {
+            continue;
+        }
+        let state = base
+            .join(&name)
+            .join(crate::session::state_file_name(&name));
+        if crate::engine::persistence::read_header(&state).is_err() {
             let cause = crate::session::path_index::unread_cause(base, &name);
             eprintln!("warning: {cause}, so it isn't listed");
         }

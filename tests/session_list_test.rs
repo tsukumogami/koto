@@ -996,3 +996,27 @@ fn a_session_whose_directory_cannot_be_read_is_warned_of_and_the_rest_listed() {
     );
     assert!(out.stderr.is_empty());
 }
+
+/// Neither koto's own anchor sessions, which `koto workflows` hides, nor a
+/// symlinked session directory, which every listing skips, is unreadable, so
+/// no listing warns of one.
+#[test]
+fn a_readable_session_a_listing_leaves_out_is_not_warned_of() {
+    let env = Env::new();
+    let w = env.dir("work");
+    let open = "session anchor open --harness-session h1 --source startup";
+    env.ok(&w, &open.split(' ').collect::<Vec<_>>());
+    env.init(&w, "run");
+    env.init(&w, "linked");
+    let dir = env.state_path("linked").parent().unwrap().to_path_buf();
+    let target = env.dir("elsewhere").join("linked");
+    std::fs::rename(&dir, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &dir).unwrap();
+    for args in [&["workflows"][..], &["session", "list"]] {
+        let out = env.koto(&w, args);
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{stderr}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"run\""));
+        assert_eq!(stderr, "", "{args:?}");
+    }
+}
