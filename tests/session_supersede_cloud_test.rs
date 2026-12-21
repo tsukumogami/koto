@@ -392,8 +392,9 @@ fn a_cross_prefix_supersede_fences_creates_and_carries() {
     assert_eq!(marker["time"], fences[0]["payload"]["at"]);
     assert!(marker["decisions_through"].is_null());
 
-    // Under W1 only p's state file and the marker changed, besides the
-    // back-reference `--continues` puts beside it.
+    // Under W1 only p's state file, its start-copy owed record and the
+    // marker changed, besides the back-reference `--continues` puts beside
+    // it.
     let after = h.bucket();
     for (key, bytes) in &after {
         if !key.starts_with(&format!("{w1}/")) || key == &h.pred_state_key() || key == &marker_key {
