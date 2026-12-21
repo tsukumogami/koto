@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::session::gated::{is_cut_off, GatedBucket};
+use crate::session::replace::cloud::AttemptRule;
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -8644,7 +8645,6 @@ mod replace;
 
 #[path = "cloud_follow.rs"]
 mod follow;
-use crate::session::replace::cloud::AttemptRule;
 pub use follow::{
     follow_refused, live_place, note_named, refusal_in as follow_refusal_in, FollowRefused,
 };

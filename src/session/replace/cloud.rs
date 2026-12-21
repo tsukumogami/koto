@@ -1360,8 +1360,6 @@ pub enum AttemptRule {
 /// What [`sweep_attempts`] did with the records beside a source.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AttemptSweep {
-    /// Attempts removed, records and all.
-    pub removed: usize,
     /// Each record left in the bucket, by key, with why. The source's own
     /// delete leaves them where they are.
     pub left: Vec<(String, String)>,
@@ -1464,9 +1462,8 @@ pub(crate) fn sweep_attempts(
                         false,
                     );
                 } else {
-                    match at.delete(&rec, false) {
-                        Ok(()) => out.removed += 1,
-                        Err(e) => leave(format!("it couldn't be deleted: {e:#}"), false),
+                    if let Err(e) = at.delete(&rec, false) {
+                        leave(format!("it couldn't be deleted: {e:#}"), false);
                     }
                 }
                 continue;
@@ -1481,9 +1478,8 @@ pub(crate) fn sweep_attempts(
             );
             continue;
         }
-        match at.remove(&rec) {
-            Ok(()) => out.removed += 1,
-            Err(why) => leave(why, false),
+        if let Err(why) = at.remove(&rec) {
+            leave(why, false);
         }
     }
     out

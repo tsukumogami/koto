@@ -641,11 +641,6 @@ fn attempts(base: &Path, name: &str) -> Vec<(PathBuf, Attempt)> {
 /// What [`sweep_dead_attempts`] did with the staging left beside a name.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StagingSweep {
-    /// Dead attempts removed.
-    pub removed: usize,
-    /// The target of each sealed attempt not yet finished. Its staging
-    /// stays: running the replace again finishes it.
-    pub unfinished: Vec<String>,
     /// The target of an unfinished attempt whose seal is in the session now
     /// at the name: that session is half of a pending pair.
     pub pairs_with: Option<String>,
@@ -680,15 +675,13 @@ pub fn sweep_dead_attempts(local: &LocalBackend, name: &str) -> StagingSweep {
     };
     for (staging, attempt) in found {
         if attempt_dead(base, &staging, &attempt) {
-            if std::fs::remove_dir_all(&staging).is_ok() {
-                out.removed += 1;
-            }
+            // A staging directory that won't go is tried again next time.
+            let _ = std::fs::remove_dir_all(&staging);
         } else {
             let at_name = log_of(&base.join(name), name);
             if fence_of(&at_name).is_some_and(|f| f.by_session_id == attempt.sid) {
                 out.pairs_with.get_or_insert_with(|| attempt.target.clone());
             }
-            out.unfinished.push(attempt.target.clone());
         }
     }
     out
