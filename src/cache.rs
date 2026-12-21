@@ -13,7 +13,14 @@ use crate::template::compile::compile;
 /// its hash, the file `koto template compile` writes. Under `KOTO_HOME` the
 /// cache moves with the rest of the koto root, so a run isolated by that one
 /// variable writes nothing into the home directory.
+///
+/// In unit tests a `test_cache::TestCacheDir` held by the calling thread
+/// wins over all of these; outside `cfg(test)` that check doesn't exist.
 pub(crate) fn cache_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = test_cache::current() {
+        return dir;
+    }
     if let Some(root) = crate::koto_home::koto_home_override() {
         return root.join("cache");
     }
@@ -112,6 +119,63 @@ pub fn compile_cached(source_path: &Path, strict: bool) -> anyhow::Result<(PathB
     compile_cached_into(source_path, &cache_dir(), strict)
 }
 
+/// A cache directory of a unit test's own, without touching the process
+/// environment.
+///
+/// `cargo test` runs unit tests on parallel threads of one process. A test
+/// that pointed `XDG_CACHE_HOME` at its own directory changed it for every
+/// other test too, and the first to end put back a value another test had
+/// already replaced (koto#1137). The override here lives in a thread-local,
+/// so it belongs to the test that set it. Code under test that reads
+/// [`cache_dir`] from a thread it spawned doesn't see it; no compile path
+/// does that.
+#[cfg(test)]
+pub(crate) mod test_cache {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    use tempfile::TempDir;
+
+    thread_local! {
+        static OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// The calling thread's override, if a [`TestCacheDir`] is held on it.
+    pub(super) fn current() -> Option<PathBuf> {
+        OVERRIDE.with(|o| o.borrow().clone())
+    }
+
+    /// Points [`super::cache_dir`] at a fresh temporary directory for the
+    /// calling thread while it is held, and puts the thread's previous
+    /// override back when dropped. The directory is removed on drop.
+    pub(crate) struct TestCacheDir {
+        tmp: TempDir,
+        prev: Option<PathBuf>,
+    }
+
+    impl TestCacheDir {
+        pub(crate) fn new() -> Self {
+            let tmp = TempDir::new().expect("tmp cache");
+            let dir = tmp.path().join("koto");
+            let prev = OVERRIDE.with(|o| o.borrow_mut().replace(dir));
+            Self { tmp, prev }
+        }
+
+        /// The directory [`super::cache_dir`] returns while this is held.
+        /// It isn't created until something is cached in it.
+        pub(crate) fn path(&self) -> PathBuf {
+            self.tmp.path().join("koto")
+        }
+    }
+
+    impl Drop for TestCacheDir {
+        fn drop(&mut self) {
+            let prev = self.prev.take();
+            OVERRIDE.with(|o| *o.borrow_mut() = prev);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +245,35 @@ Cache test directive.
         let written_bytes = std::fs::read(&cache_path).unwrap();
         let expected = sha256_hex(&written_bytes);
         assert_eq!(hash, expected);
+    }
+
+    #[test]
+    fn a_test_cache_dir_is_what_cache_dir_returns_until_it_is_dropped() {
+        let before = cache_dir();
+        let guard = test_cache::TestCacheDir::new();
+        assert_eq!(cache_dir(), guard.path());
+        assert_ne!(cache_dir(), before);
+        drop(guard);
+        assert_eq!(
+            cache_dir(),
+            before,
+            "dropping the guard restores the lookup"
+        );
+    }
+
+    #[test]
+    fn an_inner_test_cache_dir_ending_restores_the_outer_one() {
+        let outer = test_cache::TestCacheDir::new();
+        let inner = test_cache::TestCacheDir::new();
+        assert_eq!(cache_dir(), inner.path());
+        drop(inner);
+        assert_eq!(cache_dir(), outer.path());
+    }
+
+    #[test]
+    fn a_test_cache_dir_is_not_seen_from_another_thread() {
+        let guard = test_cache::TestCacheDir::new();
+        let elsewhere = std::thread::spawn(cache_dir).join().expect("thread");
+        assert_ne!(elsewhere, guard.path());
     }
 }

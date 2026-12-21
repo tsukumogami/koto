@@ -195,7 +195,7 @@ fn owed_copy(t: &Tree) -> (String, String, PathBuf, Vec<u8>) {
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
     let first = t.write("child", "raise").unwrap();
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap();
+    let spooled = spool::read(t.local(), &c_sid, &first.id).unwrap().unwrap();
     let path = t.copy_path("parent", "child", &c_sid, &first.id);
     (c_sid, first.id, path, spooled.bytes)
 }
@@ -515,7 +515,9 @@ fn with_the_parent_gone_an_owed_copy_is_reaimed_with_the_same_bytes() {
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o500)).unwrap();
     let written = t.write("leaf", "raise").unwrap();
     std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let spooled = spool::read(t.local(), &l_sid, &written.id).unwrap();
+    let spooled = spool::read(t.local(), &l_sid, &written.id)
+        .unwrap()
+        .unwrap();
     t.remove("mid");
 
     let store = Counting::new(&t.backend);
@@ -1384,4 +1386,30 @@ fn finish_start_copy_cut_off_midway_stays_owed() {
     assert_eq!(report.owed.len(), 1, "{report:?}");
     assert_eq!(report.exit_code(), 1);
     assert!(start_copy::has_mark(t.local(), "succ"));
+}
+
+/// koto#1110: a spool another command delivers and removes between the
+/// retry's list and its read isn't reported as owed.
+#[test]
+fn a_spool_delivered_between_the_list_and_the_read_is_not_reported_owed() {
+    if is_root() {
+        return;
+    }
+    let t = Tree::new();
+    let (c_sid, id, path, bytes) = owed_copy(&t);
+    crate::decisions::children::tests::deliver_after_the_list(
+        spool::path(t.local(), &c_sid, &id),
+        path.clone(),
+        bytes.clone(),
+    );
+    let store = Counting::new(&t.backend);
+    let ran = walk(&t, &store, &["child", "parent"], &now());
+    assert!(
+        crate::decisions::children::AFTER_SPOOL_LIST.with(|h| h.borrow().is_none()),
+        "the hook ran"
+    );
+    assert!(ran.report.owed.is_empty(), "{:?}", ran.report.owed);
+    assert!(ran.report.landed(), "{:?}", ran.report);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(spool_entries(&t, &c_sid).is_empty());
 }

@@ -119,6 +119,7 @@ pub(super) fn classify(command: &Command) -> Guard {
                 PathIndexCommand::Rebuild => Unfloored,
             },
             SessionCommand::Import { .. } | SessionCommand::Recover { .. } => Unguarded,
+            SessionCommand::Replace { old, .. } => w(old),
         },
         Command::Context { subcommand } => match subcommand {
             ContextCommand::Add { session, .. } | ContextCommand::Remove { session, .. } => {
@@ -224,7 +225,8 @@ pub(super) enum ExceptionFlags {
 
 /// The exception flags `command` accepts. A writing verb that settles what
 /// is owed itself (`koto session flush`, `koto session resolve`), removes a
-/// session (`koto session cleanup`, `koto workspace prune`) accepts neither: each needs the bucket to do its
+/// session (`koto session cleanup`, `koto workspace prune`) or seals one
+/// (`koto session replace`) accepts neither: each needs the bucket to do its
 /// work, so a flag that keeps it away would leave the work half done.
 ///
 /// `koto session prune` accepts `--allow-store-mismatch` and refuses
@@ -240,6 +242,7 @@ pub(super) fn exception_flags(command: &Command) -> ExceptionFlags {
             subcommand:
                 SessionCommand::Cleanup { .. }
                 | SessionCommand::Flush { .. }
+                | SessionCommand::Replace { .. }
                 | SessionCommand::Resolve { .. },
         }
         | Command::Workspace { .. }
@@ -570,6 +573,7 @@ mod tests {
     const WRITES_WITHOUT_FLAGS: &[&str] = &[
         "session cleanup",
         "session flush",
+        "session replace",
         "session resolve",
         "workspace prune",
     ];

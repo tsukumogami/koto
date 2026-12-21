@@ -1080,6 +1080,22 @@ fn list_xml(
     xml.into_bytes()
 }
 
+/// `at` as an HTTP `Date`: `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn http_date(at: SystemTime) -> String {
+    let stamp = rfc3339_millis(at);
+    let days = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
+    let weekday = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(days % 7) as usize];
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][stamp[5..7].parse::<usize>().unwrap() - 1];
+    format!(
+        "{weekday}, {} {month} {} {} GMT",
+        &stamp[8..10],
+        &stamp[0..4],
+        &stamp[11..19]
+    )
+}
+
 /// `at` as S3 lists a LastModified: `YYYY-MM-DDTHH:MM:SS.sssZ`, UTC.
 pub fn rfc3339_millis(at: SystemTime) -> String {
     let since = at.duration_since(UNIX_EPOCH).unwrap_or_default();
@@ -1135,6 +1151,9 @@ fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply) -> usize {
         reason,
         body.len()
     );
+    // Every S3 answer carries the bucket's clock, which a floor's effect
+    // is judged on.
+    head.push_str(&format!("Date: {}\r\n", http_date(SystemTime::now())));
     for (name, value) in &reply.headers {
         head.push_str(&format!("{}: {}\r\n", name, value));
     }

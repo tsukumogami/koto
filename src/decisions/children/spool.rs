@@ -253,10 +253,24 @@ pub(crate) fn remove_unsynced(local: &LocalBackend, decider: &str, record: &str)
 
 /// Read one spool file: its head checked and its target rebuilt, its bytes
 /// parsed as the target's kind, and its path's segments matching the head.
-pub(crate) fn read(local: &LocalBackend, decider: &str, record: &str) -> Result<Spooled, String> {
+/// `Ok(None)` when nothing is at its path any more: every place that
+/// removes a spool does so once its copy is settled (put, discarded with a
+/// record that never committed, or refused and recorded), so a file listed
+/// and then gone was removed by another command and isn't owed. Anything
+/// else there that can't be read or checked, a symlink included, is an
+/// error, so a damaged or tampered file is never dropped silently.
+pub(crate) fn read(
+    local: &LocalBackend,
+    decider: &str,
+    record: &str,
+) -> Result<Option<Spooled>, String> {
     let p = path(local, decider, record);
-    let raw = super::read_bounded(&p, (MAX_HEAD_BYTES + 1 + MAX_ENVELOPE_BYTES) as u64)
-        .map_err(|e| format!("the spool {} {e}", p.display()))?;
+    let Some(raw) =
+        super::read_bounded_if_present(&p, (MAX_HEAD_BYTES + 1 + MAX_ENVELOPE_BYTES) as u64)
+            .map_err(|e| format!("the spool {} {e}", p.display()))?
+    else {
+        return Ok(None);
+    };
     let cut = raw
         .iter()
         .position(|b| *b == b'\n')
@@ -281,13 +295,13 @@ pub(crate) fn read(local: &LocalBackend, decider: &str, record: &str) -> Result<
         // `rebuild` refused it above.
         Kind::Envelope => return Err(NOT_SPOOLED.to_string()),
     }
-    Ok(Spooled {
+    Ok(Some(Spooled {
         target,
         bytes,
         holder: head.holder,
         decider_session_id: head.decider_session_id,
         record_id: head.record_id,
-    })
+    }))
 }
 
 /// The record ids `decider` has spooled, in order. Names that aren't

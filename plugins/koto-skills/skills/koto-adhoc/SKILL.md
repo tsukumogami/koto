@@ -374,6 +374,8 @@ Rule of thumb: first time, ad-hoc; second time you reach for the same shape, mak
 
 **"session already exists"** — a session with this name is already active. Resume it with `koto next <name>`, or cancel and re-init: `koto cancel <name> --cleanup` then re-pipe.
 
+**Starting a session over without losing its record** — `koto session replace <name> --restart` starts a successor under the same name at the first state, carrying the context keys and decisions; the old session stays sealed as `<name>_r<k>`. Without `--restart` the successor resumes where the old one stood. It refuses with `replace_not_alone` and a `ties` list while the session has a running child, an open question, a wait or a background run. Under the cloud backend it reads everything from the bucket and seals only once the bucket's version floor allows it, refusing `replace_floor_unmet` otherwise.
+
 **A koto command exits 3 with a top-level `code`** — under the cloud backend koto stops rather than guess when the session's store doesn't line up or the bucket doesn't answer. It prints one JSON object on stdout; branch on its `code`, never on the message:
 
 - `push_owed` — the bucket didn't confirm a write. With `"applied": true` the evidence was applied on this host: don't send it again, since koto would evaluate it against the state it already reached. Run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence to get the current directive. `"applied": false` means the tick changed nothing because an earlier write is still owed; flush, then repeat it. A writing command settles what is owed before it writes, so skipping the flush only moves the failure to the next tick.

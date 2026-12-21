@@ -49,8 +49,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-pub(crate) use super::owner_chain::read_bounded;
 pub use super::owner_chain::Holder;
+pub(crate) use super::owner_chain::{read_bounded, read_bounded_if_present};
 
 use super::body::DecisionBody;
 use super::route::{self, Place, Responsible, RouteError, StoreReads, TreeReads};
@@ -1319,7 +1319,9 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
 /// a later record committed with other bytes: that spool came from a
 /// failed attempt, and the record now at the id was written with its own
 /// copy. A spool that can't be read stays owed rather than being deleted,
-/// so nothing is put from, or silently dropped with, a tampered file. A
+/// so nothing is put from, or silently dropped with, a tampered file; one
+/// gone by the time it is read was removed by a command that settled its
+/// copy, and isn't owed. A
 /// copy the receiving session refuses is recorded ([`refuse_copy`]), said on
 /// stderr, and no longer owed. Returns what is still owed: for each, the key
 /// and why it is.
@@ -1345,6 +1347,14 @@ pub(crate) struct Retried {
     pub refused: Vec<(String, String)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by the next retry, between its listing of the spool and
+    /// its reads, so a test can do there what a concurrent command does.
+    pub(crate) static AFTER_SPOOL_LIST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// [`retry_spooled`] through `by`, the routine `koto session ensure`
 /// retries a session's owed copies with: the same discard, re-aim and
 /// removal, with its own writes and its own report.
@@ -1361,9 +1371,16 @@ pub(crate) fn retry_spooled_with(
     } = Retried::default();
     let mut sender = Sender::new(by);
     let mut resolved: Option<Result<Option<Aim>, String>> = None;
-    for record in spool::list(local, decider_session_id) {
+    let records = spool::list(local, decider_session_id);
+    #[cfg(test)]
+    if let Some(hook) = AFTER_SPOOL_LIST.with(|h| h.borrow_mut().take()) {
+        hook();
+    }
+    for record in records {
         let spooled = match spool::read(local, decider_session_id, &record) {
-            Ok(s) => s,
+            Ok(Some(s)) => s,
+            // Removed since the list by a command that settled its copy.
+            Ok(None) => continue,
             Err(e) => {
                 owed.push((
                     spool::path(local, decider_session_id, &record)
