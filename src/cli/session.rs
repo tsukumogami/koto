@@ -2150,7 +2150,8 @@ pub(crate) fn question_holds(
 /// The `orphaned_questions` a forced removal prints: one object per
 /// question, its identity and what the removed session held of it, with
 /// `answer` (`<holder session id>/<answer decision id>`) for a
-/// `person_answer`.
+/// `person_answer`, and `by` (the later session of its run holding the
+/// entry) and `raiser` for a `continued_answer` or `continued_pass_up`.
 pub(crate) fn orphaned_json(holds: &[crate::decisions::questions::Hold]) -> serde_json::Value {
     use crate::session::hierarchy::sanitize;
     serde_json::Value::Array(
@@ -2163,6 +2164,10 @@ pub(crate) fn orphaned_json(holds: &[crate::decisions::questions::Hold]) -> serd
                 });
                 if let Some(a) = &h.answer {
                     v["answer"] = serde_json::json!(sanitize(a));
+                }
+                if let Some(by) = &h.by {
+                    v["by"] = serde_json::json!(sanitize(by));
+                    v["raiser"] = serde_json::json!(sanitize(&h.raiser));
                 }
                 v
             })
@@ -2226,7 +2231,7 @@ pub(crate) fn holds_way_out(
     );
     let mut first = Vec::new();
     if !orphans.holds.is_empty() {
-        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
+        first.push(crate::decisions::questions::way_out(&orphans.holds));
     }
     if let Some((inherit, dismiss)) = orphans.copies.settle_commands(name) {
         first.push(format!(
