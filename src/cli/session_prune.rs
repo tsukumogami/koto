@@ -1680,6 +1680,11 @@ fn remove_member(
                 hierarchy::sanitize(name)
             )));
         }
+        if swept.busy {
+            return Err(Refusal::Skipped(
+                "a replace of it is running; prune again once it has finished".to_string(),
+            ));
+        }
     }
     // The pin guard, under the session's lock, the last thing before the
     // delete: a pin set since the scan keeps the session, and, under the

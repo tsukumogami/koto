@@ -1407,7 +1407,27 @@ pub(crate) fn sweep_attempts(
         .max()
         .unwrap_or(0);
     let mut out = AttemptSweep::default();
-    for key in keys.iter().filter(|k| k.starts_with(&area)) {
+    let records = keys.iter().filter(|k| k.starts_with(&area));
+    // A seal whose successor isn't released is a pending pair: every record
+    // beside it stays, read or not, until the replace run again releases it.
+    if let Some(f) = &seal {
+        let pending = match f.attempt.as_deref().map(|sid| released(cloud, f, sid)) {
+            Some(Ok(true)) => None,
+            Some(Ok(false)) => Some(
+                "a replace sealed the session and its successor isn't released yet".to_string(),
+            ),
+            Some(Err(e)) => Some(format!(
+                "the successor a replace sealed the session for can't be read: {e:#}"
+            )),
+            None => None,
+        };
+        if let Some(why) = pending {
+            out.left = records.map(|k| (k.to_string(), why.clone())).collect();
+            out.holds_source = true;
+            return out;
+        }
+    }
+    for key in records {
         let mut leave = |why: String, holds: bool| {
             out.left.push((key.to_string(), why));
             out.holds_source |= holds;
@@ -1436,14 +1456,18 @@ pub(crate) fn sweep_attempts(
         };
         if let Some(f) = &seal {
             if f.attempt.as_deref() == Some(sid) {
-                // The seal's own attempt: its place holds the successor.
-                match released(cloud, f, sid) {
-                    Ok(true) => match at.delete(&rec, false) {
+                // The seal's own attempt, released above: its place holds the
+                // live successor, so only the claim and the record go.
+                if !at.place_derived(&rec) {
+                    leave(
+                        "its place isn't one this replace would choose".to_string(),
+                        false,
+                    );
+                } else {
+                    match at.delete(&rec, false) {
                         Ok(()) => out.removed += 1,
                         Err(e) => leave(format!("it couldn't be deleted: {e:#}"), false),
-                    },
-                    Ok(false) => leave("its successor isn't released yet".to_string(), true),
-                    Err(e) => leave(format!("its successor can't be read: {e:#}"), true),
+                    }
                 }
                 continue;
             }

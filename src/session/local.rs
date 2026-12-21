@@ -239,10 +239,9 @@ impl SessionBackend for LocalBackend {
     }
 
     /// Remove the session, after the staging of every replace of it that
-    /// can never finish. A sealed attempt still to finish keeps its staging,
-    /// so running the replace again finishes it even once the source is
-    /// gone; `koto session cleanup` refuses a sealed source without
-    /// `--force` before it gets here.
+    /// can never finish. A sealed attempt still to finish keeps its staging:
+    /// the seal already handed the name's writes to the successor there, and
+    /// running the replace again places it even once the source is gone.
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
         validate_session_id(id)?;
         crate::session::replace::local::sweep_dead_attempts(self, id);

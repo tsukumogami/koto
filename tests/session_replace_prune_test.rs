@@ -657,6 +657,59 @@ fn planted_records_never_lead_a_removal_anywhere() {
     assert_eq!(c.state("other"), "start");
 }
 
+/// An `--as` attempt that can't seal loses the claim on its new name only
+/// while that claim holds its own id: a claim another attempt holds stays.
+#[test]
+fn an_attempts_claim_goes_only_while_it_holds_that_attempt() {
+    let c = Cloud::new();
+    c.init("n");
+    c.advance("n");
+    c.advance("n");
+    let p = c.p();
+    let id = c.id_at(&p, "n");
+    let behind = c.last_seq(&p, "n") - 1;
+    let claimed = |key: String| {
+        let mut body: Value = serde_json::from_slice(&c.s3.object(&key).unwrap()).unwrap();
+        body["claim"] = json!(true);
+        c.s3.put(&key, &serde_json::to_vec(&body).unwrap());
+    };
+    let claim_at = |sid: &str, name: &str| format!("{}/{name}/replace-target.json", synthetic(sid));
+
+    let (own, taken, holder) = (uuid(7), uuid(8), uuid(9));
+    claimed(c.plant_record(&own, &own, &id, "m", (&synthetic(&own), "m"), behind));
+    c.s3.put(
+        &claim_at(&own, "m"),
+        &serde_json::to_vec(&json!({"sid": own})).unwrap(),
+    );
+    claimed(c.plant_record(&taken, &taken, &id, "k", (&synthetic(&taken), "k"), behind));
+    c.s3.put(
+        &claim_at(&taken, "k"),
+        &serde_json::to_vec(&json!({"sid": holder})).unwrap(),
+    );
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let v = c.pruned("1s");
+    assert!(
+        v["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "n"),
+        "{v:#}"
+    );
+    assert!(
+        c.s3.object(&claim_at(&own, "m")).is_none(),
+        "own claim left"
+    );
+    assert!(
+        c.s3.object(&claim_at(&taken, "k")).is_some(),
+        "another's claim went"
+    );
+    for sid in [&own, &taken] {
+        assert!(c.s3.object(&format!("{p}/n/replace/{sid}.json")).is_none());
+    }
+}
+
 /// An absorbed place whose prefix isn't one a replace would use, or whose
 /// log is another session's, is skipped and reported, and nothing there is
 /// touched.
