@@ -811,7 +811,9 @@ pub enum SessionCommand {
     /// effect for a question through, or a pass-up or carry an open
     /// question's addressee rests on, counting only because that session
     /// continues it (held `continued_answer` or `continued_pass_up`, with
-    /// `by` naming that session).
+    /// `by` naming the run member whose entry the hold rests on). That hold
+    /// lifts once the question's raiser is removed; answering or passing the
+    /// question again doesn't lift it. Prunes keep such a run the same way.
     /// So is one holding the only copy of a removed child's undecided
     /// question or need, listed in `orphaned_copies`: take each over with
     /// `koto decisions inherit` or close it with `koto decisions dismiss`.
