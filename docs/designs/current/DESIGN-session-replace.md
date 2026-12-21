@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Planned
+status: Current
 problem: |
   koto has no way to continue a session in a new one that holds everything
   the old one held. `koto session import` copies a whole session under a new
@@ -50,7 +50,7 @@ upstream: docs/briefs/BRIEF-session-replace.md
 
 ## Status
 
-Planned
+Current
 
 ## Context and Problem Statement
 

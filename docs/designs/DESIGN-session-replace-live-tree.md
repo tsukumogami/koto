@@ -53,7 +53,7 @@ Proposed
 
 ## Context and Problem Statement
 
-`docs/designs/DESIGN-session-replace.md` (koto#1043) gives koto a
+`docs/designs/current/DESIGN-session-replace.md` (koto#1043) gives koto a
 `koto session replace` for a session that stands alone. It copies the
 session's whole past into a successor with a new id, keeps the name by
 default, puts the successor at a bucket prefix hashed from its own id, and

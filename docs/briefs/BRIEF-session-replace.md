@@ -1,6 +1,6 @@
 ---
 schema: brief/v1
-status: Accepted
+status: Done
 problem: |
   A session can't be continued in a new one that holds everything it held:
   import is cloud-only, loses decisions on a second hop and commits without
@@ -16,9 +16,9 @@ outcome: |
 
 ## Status
 
-Accepted
+Done
 
-This brief frames the need that `docs/designs/DESIGN-session-replace.md`
+This brief frames the need that `docs/designs/current/DESIGN-session-replace.md`
 answers. It restates the gaps koto#560, koto#583, koto#375 and koto#745
 describe, and the import-marker hazard of half-done moves, and adds one
 requirement those issues leave implicit: the name moves to the new session
@@ -84,4 +84,4 @@ atomic pulls (koto#375), which the design recommends but doesn't require.
 
 - koto#560, koto#583, koto#375, koto#745 and koto#669, the issues this brief
   draws on.
-- `docs/designs/DESIGN-session-replace.md`, the design that answers it.
+- `docs/designs/current/DESIGN-session-replace.md`, the design that answers it.
