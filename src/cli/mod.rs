@@ -3640,6 +3640,10 @@ fn run_command(app: App) -> Result<()> {
                     }));
                 }
             };
+            session::warn_unread(
+                backend.local_base_dir(),
+                metadata.iter().map(|wf| wf.name.as_str()),
+            );
             if roots {
                 let filtered: Vec<_> = metadata
                     .into_iter()

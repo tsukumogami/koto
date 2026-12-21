@@ -953,3 +953,46 @@ fn ten_runs_of_five_hundred_events_list_with_steps_in_under_a_second() {
     println!("listed 10 runs of 500 events with steps in {elapsed:?}");
     assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
 }
+
+/// A session whose directory permissions hide is left out with a warning
+/// naming it, and every other session is still listed.
+#[test]
+fn a_session_whose_directory_cannot_be_read_is_warned_of_and_the_rest_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let work = env.dir("work");
+    env.init(&work, "fine");
+    env.init(&work, "hidden");
+    let dir = env.state_path("hidden").parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&dir).is_ok();
+    let listings = [
+        env.koto(&work, &["session", "list"]),
+        env.koto(&work, &["session", "list", "--state"]),
+        env.koto(&work, &["workflows"]),
+    ];
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: permissions don't bind
+    }
+    for out in listings {
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{stderr}");
+        let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rows = rows.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let name = rows[0].get("id").or(rows[0].get("name")).unwrap();
+        assert_eq!(name, "fine");
+        assert_eq!(
+            stderr,
+            "warning: the directory of session hidden can't be read, so it isn't listed\n"
+        );
+    }
+    // Readable again, both are listed and nothing is said.
+    let out = env.koto(&work, &["session", "list"]);
+    assert_eq!(
+        names(&serde_json::from_slice(&out.stdout).unwrap()),
+        ["fine", "hidden"]
+    );
+    assert!(out.stderr.is_empty());
+}
