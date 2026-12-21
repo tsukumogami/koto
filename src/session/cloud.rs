@@ -13858,6 +13858,46 @@ mod tests {
         );
     }
 
+    /// A replaced session's delete keeps its tombstone (the sealed log and
+    /// the packs marker) and the attempt records beside it; the same keys
+    /// with no marker listed all go but the records.
+    #[test]
+    fn a_replaced_sessions_delete_keeps_its_tombstone_and_records() {
+        let object = |key: &str| s3::serde_types::Object {
+            last_modified: String::new(),
+            e_tag: None,
+            storage_class: None,
+            key: key.to_string(),
+            owner: None,
+            size: 0,
+        };
+        let page = |keys: &[&str]| s3::serde_types::ListBucketResult {
+            name: "b".to_string(),
+            delimiter: None,
+            max_keys: None,
+            prefix: None,
+            continuation_token: None,
+            encoding_type: None,
+            is_truncated: false,
+            next_continuation_token: None,
+            contents: keys.iter().map(|k| object(k)).collect(),
+            common_prefixes: None,
+        };
+        let state = "p/wf/koto-wf.state.jsonl";
+        let record = "p/wf/replace/00000001-0000-4000-8000-000000000000.json";
+        let bulk = ["p/wf/ctx/notes/a", "p/wf/summary.json"];
+        let mut keys = vec![state, "p/wf/ctx/koto/packs/replaced", record];
+        keys.extend(bulk);
+        let pages = [page(&keys)];
+        assert_eq!(deletable_keys("p/wf/", state, &pages), bulk.to_vec());
+        let mut unreplaced = vec![state, record];
+        unreplaced.extend(bulk);
+        let pages = [page(&unreplaced)];
+        let mut all = vec![state];
+        all.extend(bulk);
+        assert_eq!(deletable_keys("p/wf/", state, &pages), all);
+    }
+
     #[test]
     fn a_marker_target_prefix_must_be_sixteen_lowercase_hex() {
         assert!(is_workspace_prefix("0123456789abcdef"));
