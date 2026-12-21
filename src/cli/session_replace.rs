@@ -53,7 +53,7 @@ pub fn handle(backend: &Backend, args: Args) -> ! {
         }
         Err(e) => {
             eprintln!("koto session replace: {}", e.message);
-            super::exit_with_error_code(e.to_json(), e.code.exit_code())
+            super::exit_with_error_code(e.to_json(), e.exit_code())
         }
     }
 }
@@ -63,22 +63,17 @@ fn unsupported(message: impl Into<String>) -> ReplaceError {
 }
 
 fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
-    let local = match backend {
-        Backend::Local(l) => l,
-        Backend::Cloud(_) => {
-            return Err(unsupported(
-                "this build replaces sessions on the local backend only; under the cloud \
-                 backend, replace isn't available yet",
-            ))
-        }
+    let (local, cloud) = match backend {
+        Backend::Local(l) => (l, None),
+        Backend::Cloud(c) => (c.local(), Some(c)),
     };
-    if args.from.is_some() {
+    if cloud.is_none() && args.from.is_some() {
         return Err(unsupported(
             "--from replaces a session from another workspace's copy in the bucket, which \
              needs the cloud backend",
         ));
     }
-    if args.trust_template {
+    if cloud.is_none() && args.trust_template {
         return Err(unsupported(
             "--trust-template takes the compiled template from the bucket, which needs the \
              cloud backend; a local replace checks this machine's cache",
@@ -128,7 +123,11 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         wait: std::time::Duration::from_secs(args.wait),
     };
     let check = |cut: &Cut| -> Result<(), ReplaceError> {
-        refuse_if_migrated(backend, local, &req.name)?;
+        // Under the cloud backend the engine reads the migration marker
+        // and the import back-references from the listing it makes anyway.
+        if cloud.is_none() {
+            refuse_if_migrated(backend, local, &req.name)?;
+        }
         let ties = ties(backend, local, &req.name, cut);
         if ties.is_empty() {
             return Ok(());
@@ -148,7 +147,16 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         actor: super::init_supersede::actor(),
         check: &check,
     };
-    let outcome = crate::session::replace::local::replace(local, &req, &ctx)?;
+    let outcome = match cloud {
+        None => crate::session::replace::local::replace(local, &req, &ctx)?,
+        Some(cloud) => {
+            let opts = crate::session::replace::cloud::CloudOptions {
+                from: args.from.map(PathBuf::from),
+                trust_template: args.trust_template,
+            };
+            crate::session::replace::cloud::replace(cloud, &req, &opts, &ctx)?
+        }
+    };
     Ok(outcome.to_json())
 }
 
