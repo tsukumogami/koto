@@ -43,6 +43,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::children::Gone;
 use super::package::{self, Contents, Cut};
 use super::{
     fault, mint_session_id, pause, progress, ReplaceError, ReplaceErrorCode, ReplaceOutcome,
@@ -78,10 +79,15 @@ const MAX_SUFFIX: u32 = 10_000;
 /// sessions, migration).
 pub struct Context<'a> {
     pub actor: SupersedeActor,
-    /// Called under the per-name lock once the source's own states pass;
-    /// refuses with every tie it finds.
-    pub check: &'a dyn Fn(&Cut) -> Result<(), ReplaceError>,
+    /// Called under the per-name lock once the source's own states pass,
+    /// with the workspace prefix the source was read from under the cloud
+    /// backend; refuses with every tie it finds, and returns the missing
+    /// children the caller said have stopped.
+    pub check: &'a Check<'a>,
 }
+
+/// See [`Context::check`].
+pub type Check<'a> = dyn Fn(&Cut, Option<&str>) -> Result<Gone, ReplaceError> + 'a;
 
 pub(super) fn staging_name(name: &str, sid: &str) -> String {
     format!(".replace-{name}-{sid}")
@@ -147,14 +153,11 @@ pub(super) fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameL
         .map_err(|e| io_failed("checking", false, "the replace lock can't be opened", e))?;
     match crate::session::tick_lock::flock_within(&file, wait, Instant::now()) {
         Ok(Some(_)) => Ok(NameLock { _file: file }),
-        Ok(None) => Err(busy(
-            name,
-            format!(
-                "another replace of '{name}' is still running after {} seconds; nothing was \
+        Ok(None) => Err(busy(format!(
+            "another replace of '{name}' is still running after {} seconds; nothing was \
                  written",
-                wait.as_secs()
-            ),
-        )),
+            wait.as_secs()
+        ))),
         Err(e) => Err(io_failed(
             "checking",
             false,
@@ -164,9 +167,8 @@ pub(super) fn lock_name(base: &Path, name: &str, wait: Duration) -> Result<NameL
     }
 }
 
-pub(super) fn busy(name: &str, message: String) -> ReplaceError {
-    ReplaceError::new(ReplaceErrorCode::SessionBusy, message)
-        .next(format!("koto session replace {name}"))
+pub(super) fn busy(message: String) -> ReplaceError {
+    ReplaceError::new(ReplaceErrorCode::SessionBusy, message).run_again()
 }
 
 /// The source's locks, held from the re-check through the swap. Each lock
@@ -190,14 +192,11 @@ fn lock_source(
         match crate::session::tick_lock::flock_within(file, wait, Instant::now()) {
             Ok(Some(_)) => {}
             Ok(None) => {
-                return Err(busy(
-                    name,
-                    format!(
-                        "'{name}' is mid-tick: its tick lock stayed held for {} seconds; \
+                return Err(busy(format!(
+                    "'{name}' is mid-tick: its tick lock stayed held for {} seconds; \
                          nothing was written. Run the replace again once the tick ends",
-                        wait.as_secs()
-                    ),
-                )
+                    wait.as_secs()
+                ))
                 .stage("sealing"))
             }
             Err(e) => {
@@ -213,10 +212,9 @@ fn lock_source(
     let state = match local.lock_state_file(name) {
         Ok(lock) => lock,
         Err(SessionError::Locked { .. }) => {
-            return Err(busy(
-                name,
-                format!("'{name}''s state log is locked by another command; nothing was written"),
-            )
+            return Err(busy(format!(
+                "'{name}''s state log is locked by another command; nothing was written"
+            ))
             .stage("sealing"))
         }
         Err(e) => {
@@ -323,6 +321,7 @@ pub fn replace(
                     resumed: false,
                     swept,
                     winner: true,
+                    children_gone: Vec::new(),
                 });
             }
             return Err(ReplaceError::new(
@@ -337,7 +336,7 @@ pub fn replace(
     }
 
     refuse_states(&base, name, req, &cut)?;
-    (ctx.check)(&cut)?;
+    (ctx.check)(&cut, None)?;
 
     // ---- the package ----
     progress("copying");
@@ -386,17 +385,14 @@ pub fn replace(
         // The log must still be the cut: the package was built from it.
         let now_bytes = std::fs::read(&log)?;
         if now_bytes != cut.log_bytes {
-            return Ok(Err(busy(
-                name,
-                format!(
-                    "'{name}' moved on while it was being copied (its log changed after the \
+            return Ok(Err(busy(format!(
+                "'{name}' moved on while it was being copied (its log changed after the \
                      cut); nothing was sealed. Run the replace again"
-                ),
-            )
+            ))
             .stage("sealing")));
         }
         if let Err(e) = crate::session::id_check::check_id_log(name, &log) {
-            return Ok(Err(busy(name, e.to_string()).stage("sealing")));
+            return Ok(Err(busy(e.to_string()).stage("sealing")));
         }
         // Another session may have taken the `--as` name while the package
         // was built. After the seal the source can't turn back, so this is
@@ -417,13 +413,10 @@ pub fn replace(
             FenceOutcome::Fenced { .. } | FenceOutcome::AlreadyOurs => {}
             FenceOutcome::SupersededByOther(other) => return Ok(Err(sealed_refusal(name, &other))),
             FenceOutcome::Unavailable => {
-                return Ok(Err(busy(
-                    name,
-                    format!(
-                        "'{name}''s log stayed locked for {} seconds; nothing was sealed",
-                        req.wait.as_secs()
-                    ),
-                )
+                return Ok(Err(busy(format!(
+                    "'{name}''s log stayed locked for {} seconds; nothing was sealed",
+                    req.wait.as_secs()
+                ))
                 .stage("sealing")))
             }
         }
@@ -443,14 +436,11 @@ pub fn replace(
         }
         Ok(None) => {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(busy(
-                name,
-                format!(
-                    "'{name}''s context manifest stayed locked for {} seconds; nothing was \
+            return Err(busy(format!(
+                "'{name}''s context manifest stayed locked for {} seconds; nothing was \
                      sealed",
-                    req.wait.as_secs()
-                ),
-            )
+                req.wait.as_secs()
+            ))
             .stage("sealing"));
         }
         Err(e) => {
@@ -520,24 +510,19 @@ fn name_in_use(new: &str) -> ReplaceError {
 /// elsewhere; it waits in staging until the name is free.
 fn name_taken_after_seal(attempt: &Attempt, staging: &Path) -> ReplaceError {
     let (name, target) = (&attempt.source, &attempt.target);
-    let rerun = if target == name {
-        format!("koto session replace {name}")
-    } else {
-        format!("koto session replace {name} --as {target}")
-    };
     ReplaceError::new(
         ReplaceErrorCode::NameTaken,
         format!(
             "'{name}' is sealed, but another session holds the name '{target}' its successor \
              takes; that session was left as it is, and the successor is kept in {}. Free the \
-             name, then run `{rerun}` again to finish. `koto session cleanup {target}` frees \
+             name, then run the replace again to finish. `koto session cleanup {target}` frees \
              it by deleting the session there, so finish or save that one first",
             staging.display()
         ),
     )
     .stage("carrying")
     .sealed()
-    .next(rerun)
+    .run_again()
 }
 
 pub(super) fn sealed_refusal(name: &str, fence: &SupersedeFence) -> ReplaceError {
@@ -897,6 +882,7 @@ fn finish_sealed(
         resumed: false,
         swept: 0,
         winner: false,
+        children_gone: Vec::new(),
     })
 }
 
@@ -1005,6 +991,8 @@ pub(super) struct BuildFrom {
     pub(super) template: Option<(PathBuf, Vec<u8>)>,
     /// The source's context manifest.
     pub(super) manifest: crate::session::context::Manifest,
+    /// The store the source lives in, which its absorbed entry records.
+    pub(super) source_store: Option<SessionStoreIdentity>,
     /// The store the successor records as its origin.
     pub(super) store: Option<SessionStoreIdentity>,
     /// Where the successor lives.
@@ -1014,6 +1002,9 @@ pub(super) struct BuildFrom {
     /// Whether the `during-copy` fault point fires inside the build. A
     /// cloud replace fires it during its upload instead.
     pub(super) copy_fault: bool,
+    /// The missing children the caller said have stopped, for the
+    /// successor's record of the replace.
+    pub(super) children_gone: Vec<String>,
 }
 
 /// The [`BuildFrom`] of a local replace of `name` into `target`.
@@ -1023,10 +1014,12 @@ fn local_from(local: &LocalBackend, name: &str, target: &str) -> BuildFrom {
         others: other_sessions(local, &[name]),
         template: None,
         manifest: local.read_manifest(name).unwrap_or_default(),
+        source_store: local.store_identity(),
         store: local.store_identity(),
         place: place(target),
         root: place_json(name),
         copy_fault: true,
+        children_gone: Vec::new(),
     }
 }
 
@@ -1103,12 +1096,11 @@ pub(super) fn build(
         ))
         .map(str::to_string)
     });
-    let store: Option<SessionStoreIdentity> = from.store.clone();
     let entry = AbsorbedSession {
         name: name.to_string(),
         session_id: cut.session_id().to_string(),
         kind: crate::engine::types::ABSORBED_KIND_REPLACED.to_string(),
-        store: store.clone(),
+        store: from.source_store.clone(),
         from: cut.typed.created_at.clone(),
         until: at.clone(),
         through_seq: cut.through_seq,
@@ -1154,7 +1146,7 @@ pub(super) fn build(
     }
     let exec_dir = std::fs::canonicalize(&req.execution_dir).unwrap_or(req.execution_dir.clone());
     header["execution_dir"] = json!(exec_dir);
-    if let Some(store) = &store {
+    if let Some(store) = &from.store {
         header["origin"] = json!({"anchor": exec_dir, "store": store});
     }
     let (env, _) = crate::engine::command_env::record_from_process(false);
@@ -1171,6 +1163,7 @@ pub(super) fn build(
         restart: req.restart,
         archived_log: None,
         archived_log_sha256: None,
+        children_gone: from.children_gone.clone(),
     };
 
     let (log_bytes, template) = if req.restart {

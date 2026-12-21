@@ -1041,6 +1041,40 @@ fn two_replaces_of_one_name_one_waits_and_refuses_busy_or_names_the_winner() {
     assert!(!env.dir("n_r2").exists(), "the loser replaced again");
 }
 
+#[test]
+fn a_removed_child_doesnt_refuse_and_the_cloud_flags_do() {
+    let env = Env::new();
+    env.init("n");
+    env.ok(&[
+        "init",
+        "n.x",
+        "--parent",
+        "n",
+        "--template",
+        env.template.to_str().unwrap(),
+    ]);
+    let v = refusal(&env.replace(&["n"]), "replace_not_alone", 2);
+    assert_eq!(v["error"]["ties"][0]["kind"], "child", "{v:#}");
+    env.ok(&["session", "cleanup", "n.x"]);
+
+    let before = env.snapshot();
+    for flags in [
+        &["--child-gone", "n.x"][..],
+        &["--from", "/nowhere"],
+        &["--trust-template"],
+    ] {
+        let mut args = vec!["n"];
+        args.extend_from_slice(flags);
+        refusal(&env.replace(&args), "replace_unsupported", 2);
+    }
+    assert_eq!(env.snapshot(), before, "nothing was written");
+
+    // This machine's store is the whole truth: a child it doesn't hold was
+    // removed.
+    let v = env.replaced(&["n"]);
+    assert!(v.get("children_gone").is_none(), "{v:#}");
+}
+
 /// The staging directories left for `name`.
 fn staged(env: &Env, name: &str) -> Vec<PathBuf> {
     let prefix = format!(".replace-{name}-");

@@ -30,8 +30,8 @@
 //!    record notes that it doesn't (`place_clean`), and every part the
 //!    listing doesn't already show follows. Until that is noted, only the
 //!    log counts as this attempt's there.
-//! 7. One listing of N's migration marker, then the floor read, the last
-//!    read before the seal.
+//! 7. One listing of N's migration marker, then the floor read, then one read
+//!    of each child `--child-gone` named, the last reads before the seal.
 //! 8. The seal: N's log as read plus one `session_superseded` line, PUT
 //!    with If-Match E. A 412, or a PUT that failed with no clear answer, is
 //!    settled by reading the log again: this run's own fence means the seal
@@ -60,6 +60,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::children::{refused_name, Found, Gone};
 use super::local::{
     build, busy, io_failed, list_rel, lock_name, now, sealed_refusal, staging_name, write, Attempt,
     BuildFrom, Context,
@@ -121,6 +122,8 @@ struct Record {
     restart: bool,
     #[serde(default)]
     claim: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    children_gone: Vec<String>,
     /// A listing made after this attempt's log took the place showed no
     /// other session's files there. No part is placed before this is
     /// recorded, and until it is, a run looks again and a removal deletes
@@ -261,6 +264,15 @@ fn finish_taken_here(
     Ok(None)
 }
 
+/// The command that finishes an attempt on `name` into `target`.
+fn rerun(name: &str, target: &str) -> String {
+    if target == name {
+        format!("koto session replace {name}")
+    } else {
+        format!("koto session replace {name} --as {target}")
+    }
+}
+
 /// Refuse to finish the earlier attempt `rec` for a run that asked for
 /// another successor, so its result is never reported as this run's. A re-run
 /// may leave out the `--as` the attempt was given.
@@ -311,7 +323,9 @@ fn migrated(why: impl Into<String>) -> ReplaceError {
     ReplaceError::new(ReplaceErrorCode::SourceMigrated, why).import_unfinished()
 }
 
-/// The digest of the options a resume has to match.
+/// The digest of the options a resume has to match. `--child-gone` isn't
+/// among them: what it names is compared once the children are read, and an
+/// attempt told of others is dropped rather than left holding its claim.
 fn options_digest(req: &ReplaceRequest, opts: &CloudOptions) -> String {
     let exec = std::fs::canonicalize(&req.execution_dir).unwrap_or(req.execution_dir.clone());
     let v = json!({
@@ -484,7 +498,14 @@ pub fn replace(
             ));
         }
     }
-    (ctx.check)(&cut)?;
+    let gone = (ctx.check)(&cut, Some(&run.src_prefix))?;
+    // The kept attempt's log already says which children the caller was told
+    // had stopped, so one that says otherwise is built again from the start.
+    if let Some(told_of_others) = resume.take_if(|r| r.children_gone != gone.names()) {
+        if remove_attempt(&run, &told_of_others) {
+            swept += 1;
+        }
+    }
 
     let replaceable = replaceable_here(&run, &run.target, None, &cut.header);
     refuse_taken_here(&run, &run.target, &replaceable)?;
@@ -515,6 +536,7 @@ pub fn replace(
                 options: run.options.clone(),
                 restart: req.restart,
                 claim: req.as_name.is_some(),
+                children_gone: gone.names(),
                 place_clean: false,
             };
             match cloud.replace_put_if(
@@ -570,7 +592,9 @@ pub fn replace(
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)
         .map_err(|e| io_failed("copying", false, "the staging directory can't be made", e))?;
-    let result = place_and_seal(&run, &mut rec, &cut, &listing, &pulled, opts, ctx, &staging);
+    let result = place_and_seal(
+        &run, &mut rec, &cut, &listing, &pulled, opts, ctx, &gone, &staging,
+    );
     match result {
         Ok(Sealed::Ours { etag, template }) => {
             let outcome = finish(&run, &rec, etag.as_deref(), &staging, Some(&template))?;
@@ -599,6 +623,7 @@ pub fn replace(
                 resumed: false,
                 swept,
                 winner: true,
+                children_gone: Vec::new(),
             })
         }
         Err(failed) => {
@@ -897,7 +922,6 @@ fn settle_swaps(cloud: &CloudBackend, base: &Path, name: &str) -> Result<(), Rep
             )
         })?;
         if let Some(held) = held {
-            let target = held.file_name().unwrap_or_default().to_string_lossy();
             return Err(ReplaceError::new(
                 ReplaceErrorCode::NameTaken,
                 format!(
@@ -909,7 +933,7 @@ fn settle_swaps(cloud: &CloudBackend, base: &Path, name: &str) -> Result<(), Rep
                 ),
             )
             .sealed()
-            .next(rerun(name, &target)));
+            .run_again());
         }
     }
     Ok(())
@@ -977,17 +1001,7 @@ fn taken_here_after_seal(run: &Run<'_>, rec: &Record) -> ReplaceError {
     )
     .stage("releasing")
     .sealed()
-    .next(rerun(name, target))
-}
-
-/// The command that finishes a sealed replace of `name` whose successor takes
-/// `target`.
-fn rerun(name: &str, target: &str) -> String {
-    if target == name {
-        format!("koto session replace {name}")
-    } else {
-        format!("koto session replace {name} --as {target}")
-    }
+    .run_again()
 }
 
 /// Write the `--as` claim, or find this attempt's own.
@@ -1117,6 +1131,7 @@ fn place_and_seal(
     pulled: &crate::session::cloud::PulledState,
     opts: &CloudOptions,
     ctx: &Context<'_>,
+    gone: &Gone,
     staging: &Path,
 ) -> Result<Sealed, Failed> {
     let cloud = run.cloud;
@@ -1215,10 +1230,12 @@ fn place_and_seal(
         others,
         template: Some(template),
         manifest,
+        source_store: cloud.replace_store_at(&run.src_prefix),
         store: cloud.replace_store_at(&rec.place.prefix),
         place: rec.place.clone(),
         root: json!({"prefix": run.src_prefix, "name": run.name}),
         copy_fault: false,
+        children_gone: rec.children_gone.clone(),
     };
     let built = build(run.req, cut, &attempt, staging, ctx, &from).map_err(dead)?;
     let _ = std::fs::remove_dir_all(&source_dir);
@@ -1387,6 +1404,7 @@ fn place_and_seal(
     }
 
     pause("seal");
+    still_gone(run, gone)?;
     let replaceable = replaceable_here(run, &rec.target, None, &cut.header);
     refuse_taken_here(run, &rec.target, &replaceable).map_err(|e| dead(e.stage("sealing")))?;
     let mut sealed = pulled.bytes().to_vec();
@@ -1455,21 +1473,47 @@ fn place_and_seal(
         }
         (Some(f), _) => Err(dead(sealed_refusal(&run.name, &f))),
         (None, Some(e)) => Err(keep(
-            bucket_failed("sealing", false, "the seal's conditional PUT failed", e)
-                .next(format!("koto session replace {}", run.name)),
+            bucket_failed("sealing", false, "the seal's conditional PUT failed", e).run_again(),
         )),
         (None, None) => Err(dead(
-            busy(
-                &run.name,
-                format!(
-                    "'{}' moved on while it was being copied (its log changed in the bucket \
+            busy(format!(
+                "'{}' moved on while it was being copied (its log changed in the bucket \
                      after the cut); nothing was sealed. Run the replace again",
-                    run.name
-                ),
-            )
+                run.name
+            ))
             .stage("sealing"),
         )),
     }
+}
+
+/// Read the children the caller said have stopped once more, so one that
+/// uploaded its log since the check refuses. An upload another host still
+/// owes can't be seen, so this narrows the window and doesn't close it.
+fn still_gone(run: &Run<'_>, gone: &Gone) -> Result<(), Box<(ReplaceError, bool)>> {
+    let Some((name, found)) = gone.back(run.cloud) else {
+        return Ok(());
+    };
+    if let Found::Unreadable(e) = found {
+        let mut refusal = unreadable(format!(
+            "'{name}', which --child-gone names, can't be read from the bucket again, so \
+             whether it's still missing isn't known: {}; nothing was sealed",
+            e.why
+        ))
+        .stage("sealing");
+        refusal.network = e.network;
+        return Err(Box::new((refusal, true)));
+    }
+    let mut refusal = ReplaceError::new(
+        ReplaceErrorCode::ChildNotMissing,
+        format!(
+            "'{name}', which --child-gone names, reached the bucket while '{}' was being \
+             copied; nothing was sealed",
+            run.name
+        ),
+    )
+    .stage("sealing");
+    refusal.listed = vec![refused_name(&name, Some(&found))];
+    Err(Box::new((refusal, false)))
 }
 
 fn floor_unmet(run: &Run<'_>, why: String) -> ReplaceError {
@@ -1483,7 +1527,7 @@ fn floor_unmet(run: &Run<'_>, why: String) -> ReplaceError {
         ),
     )
     .stage("sealing")
-    .next(format!("koto session replace {}", run.name))
+    .run_again()
 }
 
 /// The path the first `workflow_initialized` of a log names.
@@ -1641,10 +1685,7 @@ fn finish(
     template: Option<&str>,
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let cloud = run.cloud;
-    let sealed_err = |e: ReplaceError| {
-        e.sealed()
-            .next(format!("koto session replace {}", run.name))
-    };
+    let sealed_err = |e: ReplaceError| e.sealed().run_again();
     // A run stopped after this host took the successor and before its record
     // went had done everything up to and including the release. Fetching the
     // successor again would drop what this host has written to it since,
@@ -1858,6 +1899,7 @@ fn released_here(
         resumed: false,
         swept: 0,
         winner: false,
+        children_gone: rec.children_gone.clone(),
     }
 }
 

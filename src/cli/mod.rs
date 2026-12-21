@@ -685,6 +685,10 @@ pub enum ConfigCommand {
     },
 }
 
+/// How long `koto session replace` waits for a lock when `--wait` isn't given,
+/// in seconds.
+const REPLACE_WAIT_SECS: u64 = 10;
+
 #[derive(Subcommand)]
 pub enum SessionCommand {
     /// Start a child session under `--parent` that awaits agent dispatch.
@@ -1453,8 +1457,14 @@ pub enum SessionCommand {
     /// another run already replaced the same point exits 0 naming the
     /// `winner`.
     ///
-    /// Local backend only in this build: --from and --trust-template are
-    /// refused with `replace_unsupported`.
+    /// Under the cloud backend it also reads every child OLD's log registers
+    /// from the bucket. One with no log there refuses as `child_missing`,
+    /// since it may still be running on a host that couldn't upload it;
+    /// --child-gone says it has stopped, for every missing session of that
+    /// name.
+    ///
+    /// --from, --trust-template and --child-gone need the cloud backend, and
+    /// refuse `replace_unsupported` under the local one.
     Replace {
         /// The session to replace
         old: String,
@@ -1480,6 +1490,12 @@ pub enum SessionCommand {
         #[arg(long)]
         trust_template: bool,
 
+        /// Say that this child, registered by OLD but missing from the
+        /// bucket, has stopped. Check on the host that ran it first. Repeat
+        /// it for each one (cloud backend only)
+        #[arg(long, value_name = "NAME")]
+        child_gone: Vec<String>,
+
         /// Refuse with `stale_state` unless OLD is at this state
         #[arg(long, value_name = "STATE")]
         expect_state: Option<String>,
@@ -1489,7 +1505,7 @@ pub enum SessionCommand {
         execution_dir: Option<std::path::PathBuf>,
 
         /// Seconds to wait for a lock OLD's own commands hold
-        #[arg(long, value_name = "SECS", default_value_t = 10)]
+        #[arg(long, value_name = "SECS", default_value_t = REPLACE_WAIT_SECS)]
         wait: u64,
     },
 
@@ -4030,6 +4046,7 @@ fn run_command(app: App) -> Result<()> {
                     restart,
                     template,
                     trust_template,
+                    child_gone,
                     expect_state,
                     execution_dir,
                     wait,
@@ -4042,6 +4059,7 @@ fn run_command(app: App) -> Result<()> {
                         restart,
                         template,
                         trust_template,
+                        child_gone,
                         expect_state,
                         execution_dir,
                         wait,
