@@ -44,6 +44,20 @@ pub struct LocalBackend {
 }
 
 impl LocalBackend {
+    /// Remove the session's directory and nothing else. The cloud backend's
+    /// cleanup ends here: the staging a cloud replace keeps beside a name is
+    /// that replace's to finish.
+    pub(crate) fn remove_dir(&self, id: &str) -> anyhow::Result<()> {
+        validate_session_id(id)?;
+        let dir = self.base_dir.join(id);
+        if dir.exists() {
+            crate::telemetry::before_session_removal(&dir);
+            crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
+            fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
+
     /// Create a backend rooted at `<koto root>/sessions/` (`~/.koto/sessions/`
     /// unless `KOTO_HOME` moves the root; see [`crate::koto_home`]).
     ///
@@ -224,15 +238,15 @@ impl SessionBackend for LocalBackend {
         self.base_dir.join(id).join(state_file_name(id)).exists()
     }
 
+    /// Remove the session, after the staging of every replace of it that
+    /// can never finish. A sealed attempt still to finish keeps its staging,
+    /// so running the replace again finishes it even once the source is
+    /// gone; `koto session cleanup` refuses a sealed source without
+    /// `--force` before it gets here.
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
         validate_session_id(id)?;
-        let dir = self.base_dir.join(id);
-        if dir.exists() {
-            crate::telemetry::before_session_removal(&dir);
-            crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
-            fs::remove_dir_all(&dir)?;
-        }
-        Ok(())
+        crate::session::replace::local::sweep_dead_attempts(self, id);
+        self.remove_dir(id)
     }
 
     fn list(&self) -> anyhow::Result<Vec<SessionInfo>> {

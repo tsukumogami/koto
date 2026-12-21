@@ -79,6 +79,7 @@ use crate::session::hierarchy::{
 };
 use crate::session::links::LinkKind;
 use crate::session::pin::PinFact;
+use crate::session::replace::cloud::{AbsorbedPlace, PlaceStripped};
 use crate::session::validate::validate_session_id;
 use crate::session::{Backend, SessionBackend, SessionError, SessionLock};
 
@@ -234,6 +235,10 @@ struct StoredPlan {
     #[serde(default)]
     filters: PlanFilters,
     remove: Vec<RemoveEntry>,
+    /// The places a replace left behind that the preview would cut to their
+    /// tombstones; `--apply --plan` cuts only these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tombstones: Vec<AbsorbedPlace>,
 }
 
 /// The filters a plan was previewed with, as given (the directory
@@ -563,6 +568,12 @@ struct Verdict {
     /// Every stale anchor a judgment named as a keeper, by name, as the
     /// query lists it (with its close command when one can be built).
     stale: BTreeMap<String, serde_json::Value>,
+    /// The places live sessions absorbed through a replace that are past
+    /// retention and get cut to their tombstones, whatever happens to the
+    /// sessions themselves.
+    tombstones: Vec<AbsorbedPlace>,
+    /// Every session the filters let through, kept or not.
+    considered: Vec<String>,
     token: String,
 }
 
@@ -571,6 +582,8 @@ fn judge(inv: &Inventory, engine: &Engine<'_>, filters: &Filters, backend: &Back
     let mut remove = Vec::new();
     let mut kept = Vec::new();
     let mut stale = BTreeMap::new();
+    let mut tombstones = Vec::new();
+    let mut considered = Vec::new();
     let mut hierarchies = BTreeMap::new();
     for (name, session) in &inv.sessions {
         let execution_dir = session
@@ -580,6 +593,12 @@ fn judge(inv: &Inventory, engine: &Engine<'_>, filters: &Filters, backend: &Back
         if !filters.pass_dir(execution_dir) {
             continue;
         }
+        // The places this session took in through a replace are judged on
+        // their own cut, whether the session itself is kept or goes: a
+        // long-lived successor would otherwise hold every older place's
+        // bulk for as long as it lives.
+        tombstones.extend(absorbed(backend, &inv.base, name, engine, filters));
+        considered.push(name.clone());
         let judgment = match judge.judge(name, &Scope::Whole) {
             Ok(j) => j,
             Err(e) => {
@@ -713,8 +732,54 @@ fn judge(inv: &Inventory, engine: &Engine<'_>, filters: &Filters, backend: &Back
         remove,
         kept,
         stale,
+        tombstones,
+        considered,
         token,
     }
+}
+
+/// The places the session `name` absorbed through a replace in this
+/// backend's bucket whose cut is past retention (and past `--older-than`,
+/// when given). Reads the session's local header only: no request. A
+/// session of another store, or any session under the local backend, has
+/// none: a local replace's absorbed places are sessions of this store, and
+/// judged as such.
+fn absorbed(
+    backend: &Backend,
+    base: &Path,
+    name: &str,
+    engine: &Engine<'_>,
+    filters: &Filters,
+) -> Vec<AbsorbedPlace> {
+    let Backend::Cloud(cloud) = backend else {
+        return Vec::new();
+    };
+    if crate::session::store_context::offline_for(name) {
+        return Vec::new();
+    }
+    let log = base.join(name).join(crate::session::state_file_name(name));
+    crate::session::replace::cloud::absorbed_places(
+        cloud,
+        name,
+        &log,
+        engine.settings.keep.value,
+        engine.now,
+    )
+    .into_iter()
+    .filter(|p| filters.pass_age(Some(p.until.as_str()), engine.now))
+    .collect()
+}
+
+/// Cut each of `places` to its tombstone, one listing each, and say what
+/// happened at each.
+fn strip_tombstones(backend: &Backend, places: &[AbsorbedPlace]) -> Vec<PlaceStripped> {
+    let Backend::Cloud(cloud) = backend else {
+        return Vec::new();
+    };
+    places
+        .iter()
+        .map(|p| crate::session::replace::cloud::strip_absorbed(cloud, p))
+        .collect()
 }
 
 /// Move each session entry of `remove` that holds what a question rests on
@@ -965,17 +1030,18 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         // asks the bucket once per session, at the delete.
         keep_bucket_pinned(backend, &mut verdict, |_| true);
         store_plan(&base, &verdict, &plan_filters)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "mode": "preview",
-                "plan": verdict.token,
-                "remove": verdict.remove,
-                "kept": verdict.kept,
-                "stale_anchors": stale,
-                "store_exceptions": store_exceptions,
-            }))?
-        );
+        let mut report = json!({
+            "mode": "preview",
+            "plan": verdict.token,
+            "remove": verdict.remove,
+            "kept": verdict.kept,
+            "stale_anchors": stale,
+            "store_exceptions": store_exceptions,
+        });
+        if !verdict.tombstones.is_empty() {
+            report["tombstones"] = serde_json::to_value(&verdict.tombstones)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
@@ -1035,6 +1101,10 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         }
         // Never remove what the preview didn't name, whatever the hash says.
         verdict.remove.retain(|e| named.contains(&e.key()));
+        // Nor cut a place it didn't name.
+        verdict
+            .tombstones
+            .retain(|p| stored.tombstones.iter().any(|q| q == p));
     }
 
     // Each session of another store this run removes records the
@@ -1043,9 +1113,18 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
     record_store_exceptions(&base, &verdict, &store_exceptions);
     // A log of the run says which store it acted on, before anything goes.
     eprintln!("koto session prune: removing from {}", store.describe());
+    // The staging a local replace left beside a session it never finished
+    // goes whether the session is kept or removed.
+    if let Backend::Local(local) = backend {
+        for name in &verdict.considered {
+            crate::session::replace::local::sweep_dead_attempts(local, name);
+        }
+    }
     apply(backend, &inv, &engine, &verdict, &mut outcome);
+    let stripped = strip_tombstones(backend, &verdict.tombstones);
+    let strip_failed = stripped.iter().any(|p| p.outcome == "failed");
     if let Some(token) = args.plan {
-        if outcome.failed.is_empty() {
+        if outcome.failed.is_empty() && !strip_failed {
             remove_plan(&base, token);
         }
     }
@@ -1059,6 +1138,9 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         "stale_anchors": stale,
         "store_exceptions": store_exceptions,
     });
+    if !stripped.is_empty() {
+        report["tombstones"] = serde_json::to_value(&stripped)?;
+    }
     // A removal the bucket didn't confirm makes the run's object a
     // `removal_unconfirmed` refusal, exit 3, naming each session kept; the
     // other removals of the run stand, and are listed as ever.
@@ -1076,7 +1158,7 @@ pub fn handle_prune(backend: &Backend, args: PruneArgs<'_>) -> Result<()> {
         report["unconfirmed"] = outcome.unconfirmed.clone().into();
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
-    if !outcome.failed.is_empty() {
+    if !outcome.failed.is_empty() || strip_failed {
         crate::exit::exit(EXIT_REMOVAL_FAILED);
     }
     Ok(())
@@ -1586,6 +1668,19 @@ fn remove_member(
             fields,
         ));
     }
+    // A local replace that sealed the session and hasn't placed its
+    // successor keeps it: the two are a pending pair.
+    if let Backend::Local(local) = backend {
+        let swept = crate::session::replace::local::sweep_dead_attempts(local, name);
+        if let Some(target) = &swept.pairs_with {
+            return Err(Refusal::Skipped(format!(
+                "a replace of it into '{}' sealed it and hasn't finished; run `koto session \
+                 replace {}` again to finish it",
+                hierarchy::sanitize(target),
+                hierarchy::sanitize(name)
+            )));
+        }
+    }
     // The pin guard, under the session's lock, the last thing before the
     // delete: a pin set since the scan keeps the session, and, under the
     // cloud backend, so does a later session continuing it whose
@@ -1696,6 +1791,7 @@ fn store_plan(base: &Path, verdict: &Verdict, filters: &PlanFilters) -> Result<(
         created_at: crate::engine::types::now_iso8601(),
         filters: filters.clone(),
         remove: verdict.remove.clone(),
+        tombstones: verdict.tombstones.clone(),
     };
     write_plan_file(
         base,
@@ -2170,6 +2266,8 @@ mod tests {
             remove: vec![record],
             kept: Vec::new(),
             stale: BTreeMap::new(),
+            tombstones: Vec::new(),
+            considered: Vec::new(),
             token: String::new(),
         };
         let outcome = applied(&backend, &inv, &engine, &verdict);
