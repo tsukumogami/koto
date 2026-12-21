@@ -819,7 +819,6 @@ const MAX_ELSEWHERE: usize = 8;
 /// writes the bucket never took. Not a session name, so no listing reads it.
 const KEPT_DIR: &str = ".kept-follow";
 
-/// Copy the directory `from` to `to`, replacing what `to` held.
 /// The directory under `.kept-follow` a copy of `id` is kept in:
 /// `<id>-<session id>`. The session id comes from the copy's header, which
 /// may have been pulled from the bucket, so one koto wouldn't generate (a
@@ -838,6 +837,7 @@ fn kept_name(id: &str, local_sid: &str) -> String {
     format!("{id}-unknown-{nanos}-{}", std::process::id())
 }
 
+/// Copy the directory `from` to `to`, replacing what `to` held.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     if to.exists() {
         std::fs::remove_dir_all(to)?;
