@@ -401,11 +401,14 @@ pub(super) fn finish_quiet() {
 fn report_refusal() -> Option<i32> {
     let (refusal, next) = lock(&REFUSAL).take()?;
     if next {
-        let body = serde_json::json!({"error": {
+        let mut body = serde_json::json!({"error": {
             "code": refusal.code,
             "message": refusal.message,
             "details": [],
         }});
+        if let (Some(out), Some(fields)) = (body.as_object_mut(), refusal.fields.as_object()) {
+            out.extend(fields.clone());
+        }
         println!("{}", serde_json::to_string(&body).unwrap_or_default());
         return Some(2);
     }

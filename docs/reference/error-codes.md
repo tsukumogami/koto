@@ -85,6 +85,23 @@ A write checks the bucket's version record and migration marker before it lands.
 
 A command that moves objects in the bucket reports each object it couldn't move rather than reading the move as done. `koto session resolve <name> --keep remote` fetches every object of the bucket's copy before it writes anything here; when one fetch fails it exits 3 with `applied: false` and `objects` naming the keys it couldn't fetch, and this host's copy is left as it was. `koto rewind`, when it renames the children of a rewound state, finishes its move on this host; an object the bucket didn't take under the new name is owed there, and the command exits 3 with `push_owed`, `applied: true`, naming it in `owed`. Run `koto session flush <name>` once the bucket answers.
 
+### session_follow_refused and session_replace_pending
+
+Under the cloud backend a command that names a session another host replaced follows the name to the live session before it reads or writes anything (see [session replace in the CLI guide](../guides/cli-usage.md#session-replace)). When it can't, it changes no copy on this host and prints one of these objects on stdout, exit 2.
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `session_follow_refused` | 2 | A place the name's replaces lead to doesn't check out (its prefix, session id, `root`, package digest or source don't match what the seal names), holds no log, comes round again, lies more than the hop limit away, or couldn't be read. The message says which. | `session`, `place` (`{prefix, name}`, where the walk stopped) | For a log that couldn't be read, run the command again. Otherwise tell the user: the bucket holds a place that wasn't written by a replace of this name. |
+| `session_replace_pending` | 2 | The name's successor hasn't been released by the replace that made it. | `session`, `place`, `next` | Run `next` (`koto session replace <name>`) on the host that started the replace, then this command again. |
+
+```json
+{"error":"session_replace_pending: a replace of session 'coord' is in progress: its successor at 5d1c.../coord hasn't been released yet; run `koto session replace coord` again on host 'build-1', which started it, then this command again; nothing on this host was changed","command":"status","code":"session_replace_pending","session":"coord","place":{"prefix":"5d1c...","name":"coord"},"next":"koto session replace coord"}
+```
+
+`koto next` prints the code and message inside its error envelope, `{"error":{"code","message","details"},...}`, with `session`, `place` and `next` beside it.
+
+A write refused with `session_superseded` because a replace sealed the session names the successor's place as `place` beside `superseded_by` and `superseded_by_session_id`. `session_unlocated` from another workspace names the live session's place in its message and in `locations`, after the prefix it asked.
+
 ### removal_unconfirmed and session_lookup_failed
 
 Under the cloud backend a session is removed from the bucket first and from this host second, and a session is created only once koto knows the name is free. When the bucket doesn't answer, these commands stop instead of guessing, and print one of these objects on stdout, exit 3.

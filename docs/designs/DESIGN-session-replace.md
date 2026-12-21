@@ -1504,9 +1504,22 @@ place only when all of these hold:
 - The header's `session_id` equals the fence's or forward's
   `by_session_id`.
 - The header's `root` is `(P, N)`.
-- Its last absorbed entry names the session the fence or forward was read
-  from, with the same package digest the fence carries.
+- Its last absorbed entry carries the package digest the fence or forward
+  names. For a fence, that entry also names the session the fence was read
+  from. A forward is read from the root, which is the last entry only after
+  one replace, so for a forward the root's session id has to appear somewhere
+  in `absorbed`.
 - It isn't pending.
+
+The same check applies when the root's log is gone and a host finds the name
+through the name index: a copy there is taken only when its prefix is
+`H(session_id)` of its own header, its `root` is `(P, N)`, it lists at least
+one absorbed session and it isn't pending. A sealed copy found that way is
+followed on like any seal. A pending successor is never taken. Running the
+replace again on the host that made it releases the successor, including
+after a pending header was planted on it again once it was released: the
+rerun releases only a successor the root's seal or newest forward names, by
+session id and place.
 
 A planter who writes a matching fence and a matching successor is writing
 sessions directly, which the trust model already allows. #1035's pointer

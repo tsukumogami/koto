@@ -331,7 +331,92 @@ and `cargo test --test replace_readers_test` and see them still pass, and
 
 ### Step 4: a second host follows a replaced name to the live session
 
-A host with no copy, a stale copy or an old successor follows the fence's place and the root forward to the live session, and a stale writer is refused with the successor's name.
+**Goal**: Under the cloud backend, a command that names N reaches the live
+session from any host in N's workspace, however many times N was replaced and
+whatever that host holds: no copy, a copy of a sealed session, or a copy of an
+older successor. Step 3 showed that a replace places the successor and seals
+the source, and that the replacing host goes on from it. Any other host still
+stops at the seal. What's new here is reading the seal's `place` as the way
+forward, one check on a place before it's taken, a `name_forwarded` line on
+the name's first log that saves the hops between, and a second replace of the
+same name, which step 3 never ran.
+
+**Acceptance Criteria**:
+
+- [ ] Replacing N again on the same host puts the new successor at its own
+  synthetic prefix, not at the workspace's, where the first log's tombstone
+  is. Its header keeps the first `root`, and `absorbed` lists both earlier
+  sessions in order. `--as NEW` on a successor puts NEW at `(P, NEW)`, under
+  the name's workspace and not under the successor's synthetic prefix.
+- [ ] From the second replace on, the root's sealed log gains one
+  `name_forwarded` line naming the newest place, its session id and its
+  package digest, PUT with If-Match on the root's ETag before the release. A
+  root that moved is read again. Killed after that line and run again, the
+  replace finishes and the line isn't repeated. The first replace writes
+  none.
+- [ ] With no copy, a second host in N's workspace runs `koto next N` and
+  `koto status N` on the live session, after one replace and after three. The
+  fake bucket's request record shows at most two requests more than the same
+  command on a session never replaced, and none more from the next command on.
+- [ ] A host whose copy is the root's, the last source's or an older
+  successor's reaches the live session too, whether its copy already shows
+  the seal or the bucket's does. The first two pay at most two extra requests
+  and the last at most four. Its old copy's context isn't left beside the
+  live session's log.
+- [ ] With the root's `name_forwarded` lines removed, the same hosts follow
+  each seal's `place` in turn and reach the same session. A chain that loops
+  or is longer than the hop limit refuses, and no copy is changed.
+- [ ] A command that read N before another host replaced it, and then writes,
+  writes nothing to the sealed log or to the successor. It refuses with
+  `session_superseded`, naming the successor's id and its place. The next
+  command on that host runs on the live session. Events this host never
+  pushed aren't dropped without a word: the command refuses and keeps them.
+- [ ] While the successor is pending, a second host's command refuses, says a
+  replace is in progress and names the command that finishes it. It adopts
+  nothing. A pending header planted again after the release is refused the
+  same way, and running the replace again on the machine that made it
+  releases the successor again.
+- [ ] A place is taken only when it checks out: a synthetic prefix is the
+  hash of the session id the seal or forward names; the header there carries
+  that id, and a `root` equal to the name's first place; its last `absorbed`
+  entry carries the same package digest and names the session the seal was
+  read from; and it isn't pending. A forward is read from the root, which is
+  the last entry only after one replace, so for it the root's id has to be
+  somewhere in `absorbed`. One test for each condition plants a place that
+  breaks only that one, and sees the command refuse, name the place and leave
+  the host's copy as it was.
+- [ ] With the root's log deleted by hand, a host with no copy finds the live
+  session through the name index, by a copy at a synthetic prefix whose
+  `root` is this workspace's. A sealed copy found that way is followed on. A
+  name with no such copy reads as it did before.
+- [ ] From another workspace the command still refuses `session_unlocated`,
+  and the message and `locations` name the live session's place.
+- [ ] A fleet walk from a seat shows a replaced session it started or holds
+  as the live one, and `koto decisions answer` delivered to a replaced asker
+  reaches the live one. A read that only reports on another session still
+  shows a sealed log as replaced.
+- [ ] A steady tick, a local-backend command and a lookup of a name never
+  replaced make the requests they made before this step. The existing request
+  pins pass unedited.
+- [ ] `docs/reference/error-codes.md`, the cli guide and the `koto-user` and
+  `koto-adhoc` skills say how a name is followed and what each refusal means,
+  and the design's adoption rule states the check for a forward.
+  `cargo test --test doc_names` passes.
+
+**Check**: Run `cargo test --test session_replace_follow_test` and see each
+scenario above pass with two or more hosts on one fake bucket, every home and
+workflows directory a temp one. Then run `session_replace_cloud_test`,
+`session_replace_local_test` and `replace_readers_test` and see them still
+pass, and `cargo clippy --all-targets -- -D warnings` clean.
+
+**Dependencies**: Step 3
+
+**Files**: `src/session/cloud.rs`, `src/session/cloud_follow.rs`,
+`src/session/cloud_replace.rs`, `src/session/cloud_supersede.rs`,
+`src/session/replace/cloud.rs`, `src/session/mod.rs`, `src/cli/mod.rs`,
+`src/cli/decisions.rs`, `src/decisions/fleet.rs`,
+`tests/session_replace_follow_test.rs`, `docs/reference/error-codes.md`,
+`plugins/koto-skills/skills/koto-user/`, `plugins/koto-skills/skills/koto-adhoc/`
 
 ### Step 5: prune and cleanup remove what a replace leaves behind
 

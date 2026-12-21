@@ -72,9 +72,10 @@ use super::{
 };
 use crate::engine::persistence::{superseded_by, SupersedeFence};
 use crate::engine::types::{
-    Event, EventPayload, SealRevoked, SessionPlace, CURRENT_SCHEMA_VERSION, PENDING_SCHEMA_VERSION,
+    AbsorbedSession, Event, EventPayload, NameForwarded, SealRevoked, SessionPlace,
+    CURRENT_SCHEMA_VERSION, NAME_FORWARDED, PENDING_SCHEMA_VERSION, SEAL_REVOKED,
 };
-use crate::session::cloud::{CloudBackend, PutIf, REPLACE_RECORD_AREA as RECORD_AREA};
+use crate::session::cloud::{CloudBackend, PulledState, PutIf, REPLACE_RECORD_AREA as RECORD_AREA};
 use crate::session::floor::{FloorEffect, FloorUnmet};
 use crate::session::state_file_name;
 
@@ -149,6 +150,11 @@ impl Record {
         format!("{}/{}/", self.place.prefix, self.place.name)
     }
 
+    /// The `--as` claim, beside the log it holds the name for.
+    fn claim_key(&self) -> String {
+        format!("{}{CLAIM_OBJECT}", self.place_prefix())
+    }
+
     fn place_json(&self) -> Value {
         json!({"prefix": self.place.prefix, "name": self.place.name})
     }
@@ -160,7 +166,8 @@ struct Run<'a> {
     req: &'a ReplaceRequest,
     name: String,
     target: String,
-    /// The source's workspace prefix, P.
+    /// The prefix the source lives under: its workspace's, or one of its
+    /// own when a replace placed it.
     src_prefix: String,
     machine: String,
     options: String,
@@ -180,20 +187,15 @@ impl Run<'_> {
         format!("{}{RECORD_AREA}{sid}.json", self.src())
     }
 
-    /// The claim of `rec`'s target. A re-run that finishes a sealed attempt
-    /// may not have been given its `--as`.
-    fn claim_key(&self, rec: &Record) -> String {
-        format!("{}/{}/{CLAIM_OBJECT}", self.src_prefix, rec.target)
-    }
-
-    /// Where a successor with id `sid` of the session `source_id` lives.
-    fn place_for(&self, sid: &str, source_id: &str) -> SessionPlace {
+    /// Where a successor with id `sid` of the session `source_id`, whose
+    /// log's header is `header`, lives.
+    fn place_for(&self, sid: &str, source_id: &str, header: &Value) -> SessionPlace {
         // A successor that kept its name lives at its own P', so replacing it
         // again keeps the name the same way.
         let kept = self.src_prefix == self.cloud.replace_own_prefix()
             || self.src_prefix == synthetic_prefix(source_id);
         let prefix = if self.req.as_name.is_some() {
-            self.src_prefix.clone()
+            name_workspace(&self.src_prefix, header)
         } else if !kept {
             // --from, or a session that lives in another workspace: the
             // successor is this workspace's.
@@ -206,6 +208,30 @@ impl Run<'_> {
             name: self.target.clone(),
         }
     }
+}
+
+/// The prefix of the workspace a session at `prefix` belongs to. A replace
+/// can leave a session at a prefix of its own, which is no workspace's; the
+/// last session it absorbed that lived anywhere else names the workspace.
+fn name_workspace(prefix: &str, header: &Value) -> String {
+    let own = |prefix: &str, sid: &Value| {
+        sid.as_str()
+            .is_some_and(|sid| prefix == synthetic_prefix(sid))
+    };
+    if !own(prefix, &header["session_id"]) {
+        return prefix.to_string();
+    }
+    header["absorbed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter_map(|e| Some((e["store"]["prefix"].as_str()?, &e["session_id"])))
+        .find(|(prefix, sid)| !own(prefix, sid))
+        .map(|(prefix, _)| prefix)
+        .or_else(|| header["root"]["prefix"].as_str())
+        .unwrap_or(prefix)
+        .to_string()
 }
 
 fn machine_id() -> Result<String, ReplaceError> {
@@ -262,6 +288,113 @@ fn finish_taken_here(
         }));
     }
     Ok(None)
+}
+
+/// Release a successor whose log at the name's place reads pending though
+/// the name's first log carries the seal that gave the name to it, at that
+/// place: a replace that sealed and never released, with no record of its
+/// attempt left (or whose header was set back to pending after it). The seal
+/// already committed the name to that session, so the one If-Match PUT that
+/// releases it is all that is left, and other hosts refuse the session until
+/// it runs (`session_replace_pending`). `None` when the log there isn't
+/// pending or no seal names it; a run asking for another successor name
+/// leaves it for the run that finishes it.
+fn release_left_pending(run: &Run<'_>) -> Result<Option<ReplaceOutcome>, ReplaceError> {
+    if run.target != run.name {
+        return Ok(None);
+    }
+    let cloud = run.cloud;
+    let key = format!("{}{}", run.src(), state_file_name(&run.name));
+    let unread_log = |what: &str, e: &anyhow::Error| {
+        unread(e, format!("{what} can't be read from the bucket: {e:#}"))
+    };
+    let Some(header) = cloud
+        .replace_get(&key)
+        .map_err(|e| unread_log(&format!("'{}''s log", run.name), &e))?
+        .and_then(|b| header_of(&b))
+    else {
+        return Ok(None);
+    };
+    if header["schema_version"].as_u64() != Some(PENDING_SCHEMA_VERSION as u64) {
+        return Ok(None);
+    }
+    let sid = header["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let root = |field: &str| {
+        header["root"][field]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let (root_prefix, root_name) = (root("prefix"), root("name"));
+    if sid.is_empty() || root_name.is_empty() {
+        return Ok(None);
+    }
+    let root_key = format!("{root_prefix}/{root_name}/{}", state_file_name(&root_name));
+    let Some(root_log) = cloud
+        .replace_get(&root_key)
+        .map_err(|e| unread_log("the log the name began with", &e))?
+    else {
+        return Ok(None);
+    };
+    let here = SessionPlace {
+        prefix: run.src_prefix.clone(),
+        name: run.name.clone(),
+    };
+    // The seal on the root names the first successor; a later one is named
+    // by the root's last forward, or by the seal on the place before it.
+    // Either names this session at this place.
+    let root_text = String::from_utf8_lossy(&root_log);
+    let sealed_for = |fence: &SupersedeFence| {
+        fence.is_replace_seal()
+            && fence.by == run.name
+            && fence.by_session_id == sid
+            && fence.place.as_ref() == Some(&here)
+    };
+    let forwarded = root_text.lines().rev().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        if v["type"] != NAME_FORWARDED {
+            return None;
+        }
+        serde_json::from_value::<NameForwarded>(v["payload"].clone()).ok()
+    });
+    let named = crate::engine::persistence::superseded_by_in_log(&root_text)
+        .is_some_and(|f| sealed_for(&f))
+        || forwarded.is_some_and(|f| f.by_session_id == sid && f.place == here);
+    if !named {
+        return Ok(None);
+    }
+    eprintln!(
+        "koto session replace: releasing '{}' ({sid}), which the name's seal names and which \
+         was left pending",
+        run.name
+    );
+    release(cloud, &key)?;
+    let absorbed: Vec<AbsorbedSession> =
+        serde_json::from_value(header["absorbed"].clone()).unwrap_or_default();
+    eprintln!(
+        "koto session replace: successor {} {sid} at {}/{}",
+        run.name, here.prefix, here.name
+    );
+    Ok(Some(ReplaceOutcome {
+        successor_name: run.name.clone(),
+        successor_id: sid,
+        place: json!({"prefix": here.prefix, "name": here.name}),
+        source_name: run.name.clone(),
+        source_id: absorbed
+            .last()
+            .map(|a| a.session_id.clone())
+            .unwrap_or_default(),
+        sealed_at: format!("{root_prefix}/{root_name}"),
+        restart: false,
+        template: "unchanged".to_string(),
+        resumed: true,
+        swept: 0,
+        winner: false,
+        children_gone: Vec::new(),
+    }))
 }
 
 /// The command that finishes an attempt on `name` into `target`.
@@ -392,6 +525,10 @@ pub fn replace(
         options: options_digest(req, opts),
     };
 
+    if let Some(done) = release_left_pending(&run)? {
+        return Ok(done);
+    }
+
     // ---- the source, read once ----
     let pulled = cloud
         .pull_for_fence(&run.src_prefix, &name)
@@ -516,7 +653,7 @@ pub fn replace(
         Some(rec) => rec,
         None => {
             let sid = mint_session_id()?;
-            let place = run.place_for(&sid, cut.session_id());
+            let place = run.place_for(&sid, cut.session_id(), &cut.header);
             if place.prefix != synthetic_prefix(&sid) {
                 refuse_taken_place(&run, &place)?;
             }
@@ -1016,12 +1153,12 @@ fn claim(run: &Run<'_>, rec: &Record) -> Result<(), ReplaceError> {
             ),
         )
     };
-    match run.cloud.replace_put_if(&run.claim_key(rec), &body, None) {
+    match run.cloud.replace_put_if(&rec.claim_key(), &body, None) {
         PutIf::Done(_) => Ok(()),
         PutIf::Refused => {
             let held = run
                 .cloud
-                .replace_get(&run.claim_key(rec))
+                .replace_get(&rec.claim_key())
                 .ok()
                 .flatten()
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -1103,7 +1240,7 @@ fn delete_attempt(run: &Run<'_>, rec: &Record, place: bool) -> anyhow::Result<()
         }
     }
     if rec.claim {
-        let key = run.claim_key(rec);
+        let key = rec.claim_key();
         let held = cloud
             .replace_get(&key)?
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -1819,7 +1956,10 @@ fn finish(
     if !cloud.replace_mirror_free(&rec.target, &replaceable) {
         return Err(taken_here_after_seal(run, rec));
     }
-    let (released, etag) = release(cloud, &format!("{place}{log_rel}")).map_err(sealed_err)?;
+    let log_key = format!("{place}{log_rel}");
+    forward(run, rec, &log_key).map_err(sealed_err)?;
+    fault("after-forward");
+    let (released, etag) = release(cloud, &log_key).map_err(sealed_err)?;
 
     // ---- this host's mirror ----
     write(&succ.join(&log_rel), &released, "releasing").map_err(sealed_err)?;
@@ -1871,7 +2011,7 @@ fn released_here(
     staging: &Path,
     template: Option<&str>,
 ) -> ReplaceOutcome {
-    let claim_gone = !rec.claim || run.cloud.replace_delete(&run.claim_key(rec)).is_ok();
+    let claim_gone = !rec.claim || run.cloud.replace_delete(&rec.claim_key()).is_ok();
     let record_gone = run.cloud.replace_delete(&run.record_key(&rec.sid)).is_ok();
     if claim_gone && record_gone {
         let _ = std::fs::remove_dir_all(staging);
@@ -1936,11 +2076,10 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
         .any(|e| matches!(&e.payload, EventPayload::SealRevoked(r) if r.by_session_id == rec.sid));
     let mut note = "";
     if ours && !already {
-        let event = Event {
-            seq: now.last_seq() + 1,
-            timestamp: now_at(),
-            event_type: crate::engine::types::SEAL_REVOKED.to_string(),
-            payload: EventPayload::SealRevoked(SealRevoked {
+        let bytes = with_event(
+            &now,
+            SEAL_REVOKED,
+            EventPayload::SealRevoked(SealRevoked {
                 by_session_id: rec.sid.clone(),
                 reason: format!(
                     "attempt {} found the source migrated after its seal",
@@ -1948,14 +2087,7 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
                 ),
                 at: now_at(),
             }),
-            idempotency_hash: None,
-        };
-        let mut bytes = now.bytes().to_vec();
-        if !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
-        }
-        bytes.extend_from_slice(serde_json::to_string(&event).unwrap_or_default().as_bytes());
-        bytes.push(b'\n');
+        );
         let etag = sealed_etag.unwrap_or(now.etag());
         if matches!(
             cloud.replace_put_if(&run.src_log_key(), &bytes, Some(etag)),
@@ -1973,6 +2105,105 @@ fn revoke(run: &Run<'_>, rec: &Record, sealed_etag: Option<&str>) -> ReplaceErro
 
 fn now_at() -> String {
     now()
+}
+
+/// From a name's second replace on, append a `name_forwarded` line to the
+/// name's root log, so a host that meets the root's seal goes straight to
+/// the newest place instead of through every seal between. The PUT is on the
+/// ETag the root was read at, and a root that moved is read again.
+///
+/// The line goes up while the successor is still pending, so a successor
+/// already released has had its own, and an attempt finished late never
+/// points the name back past a later replace. The forward is a shortcut over
+/// the seals: a root that is gone, or that no longer holds the sealed
+/// session this name began with, gets none.
+fn forward(run: &Run<'_>, rec: &Record, log_key: &str) -> Result<(), ReplaceError> {
+    let cloud = run.cloud;
+    let unread = |what: &str, e: &anyhow::Error| {
+        unread(e, format!("{what} can't be read: {e:#}")).stage("releasing")
+    };
+    let header = cloud
+        .replace_get(log_key)
+        .map_err(|e| unread("the successor's log", &e))?
+        .and_then(|b| header_of(&b))
+        .unwrap_or_default();
+    let root = |field: &str| header["root"][field].as_str().unwrap_or_default();
+    let (prefix, name) = (root("prefix"), root("name"));
+    let pending = header["schema_version"].as_u64() == Some(PENDING_SCHEMA_VERSION as u64);
+    if !pending || name.is_empty() || (prefix == run.src_prefix && name == run.name) {
+        return Ok(());
+    }
+    let absorbed: Vec<AbsorbedSession> =
+        serde_json::from_value(header["absorbed"].clone()).unwrap_or_default();
+    let package = absorbed.last().and_then(|a| a.package.clone());
+
+    let key = format!("{prefix}/{name}/{}", state_file_name(name));
+    for _ in 0..3 {
+        let Some(now) = cloud
+            .pull_for_fence(prefix, name)
+            .map_err(|e| unread("the log the name began with", &e))?
+        else {
+            return Ok(());
+        };
+        let root_id = header_of(now.bytes())
+            .and_then(|h| h["session_id"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let sealed = superseded_by(&now.events).is_some_and(|f| f.is_replace_seal());
+        let ours = absorbed.iter().any(|a| a.session_id == root_id);
+        let already = now.events.iter().any(
+            |e| matches!(&e.payload, EventPayload::NameForwarded(f) if f.by_session_id == rec.sid),
+        );
+        if !sealed || !ours || already {
+            return Ok(());
+        }
+        let bytes = with_event(
+            &now,
+            NAME_FORWARDED,
+            EventPayload::NameForwarded(NameForwarded {
+                place: rec.place.clone(),
+                by_session_id: rec.sid.clone(),
+                package: package.clone(),
+                at: now_at(),
+            }),
+        );
+        match cloud.replace_put_if(&key, &bytes, Some(now.etag())) {
+            PutIf::Done(_) => return Ok(()),
+            PutIf::Refused => continue,
+            PutIf::Unsupported => return Err(unsupported_conditional().stage("releasing")),
+            PutIf::Failed(e) => {
+                return Err(bucket_failed(
+                    "releasing",
+                    true,
+                    "the name's first log can't be pointed at the successor",
+                    e,
+                ))
+            }
+        }
+    }
+    Err(bucket_failed(
+        "releasing",
+        true,
+        "the name's first log can't be pointed at the successor",
+        "it kept changing under the write".to_string(),
+    ))
+}
+
+/// The bytes of `now` with one more event line of `event_type`.
+fn with_event(now: &PulledState, event_type: &str, payload: EventPayload) -> Vec<u8> {
+    let event = Event {
+        seq: now.last_seq() + 1,
+        timestamp: now_at(),
+        event_type: event_type.to_string(),
+        payload,
+        idempotency_hash: None,
+    };
+    let mut bytes = now.bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    bytes.extend_from_slice(serde_json::to_string(&event).unwrap_or_default().as_bytes());
+    bytes.push(b'\n');
+    bytes
 }
 
 /// Set the successor's header from pending to the current schema version

@@ -584,3 +584,89 @@ fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
         "the below walk must read local copies only, but it asked the bucket: {asked:?}"
     );
 }
+
+/// Seal the log of `name` at `prefix` with a replace that kept the name,
+/// and plant its successor `new_sid` under its synthetic prefix, holding
+/// `extra` beside its log. The successor's place.
+fn replace_at(m: &Mem, prefix: &str, name: &str, new_sid: &str, extra: &[&str]) -> String {
+    use crate::session::replace::cloud::synthetic_prefix;
+    let key = format!("{prefix}/{name}/{}", state_file_name(name));
+    let old = String::from_utf8(m.objects.lock().unwrap()[&key].clone()).unwrap();
+    let old_sid = format!("sid-{name}");
+    let live = synthetic_prefix(new_sid);
+    let root = serde_json::json!({"prefix": prefix, "name": name});
+    let place = |p: &str| crate::engine::types::SessionPlace {
+        prefix: p.to_string(),
+        name: name.to_string(),
+    };
+    let seal = serde_json::to_string(&Event {
+        seq: old.lines().count() as u64,
+        timestamp: "2026-12-02T00:00:00.000Z".to_string(),
+        event_type: "session_superseded".to_string(),
+        payload: EventPayload::SessionSuperseded {
+            by: name.to_string(),
+            by_session_id: new_sid.to_string(),
+            actor: Default::default(),
+            at: "2026-12-02T00:00:00.000Z".to_string(),
+            replaced: true,
+            place: Some(place(&live)),
+            root: Some(place(prefix)),
+            attempt: None,
+            package: Some("sha256:aa".to_string()),
+        },
+        idempotency_hash: None,
+    })
+    .unwrap();
+    m.put(&key, format!("{old}{seal}\n").as_bytes());
+    let mut header: serde_json::Value = serde_json::from_str(old.lines().next().unwrap()).unwrap();
+    header["session_id"] = new_sid.into();
+    header["root"] = root;
+    header["absorbed"] = serde_json::json!([{"name": name, "session_id": old_sid,
+        "kind": "replaced", "package": "sha256:aa"}]);
+    m.put(
+        &format!("{live}/{name}/{}", state_file_name(name)),
+        format!("{header}\n").as_bytes(),
+    );
+    for k in extra {
+        m.put(&format!("{live}/{name}/{k}"), b"{}");
+    }
+    live
+}
+
+#[test]
+fn a_replaced_child_or_held_workflow_is_reached_at_its_live_session() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant(&m, PB, "anchor-b", PA, "anchor-a");
+    plant_held(&m, PB, "wf", PA, "anchor-a");
+    let b = replace_at(&m, PB, "anchor-b", "sid-b2", &[]);
+    let wf = replace_at(&m, PB, "wf", "sid-wf2", &[]);
+
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+    let at = |name: &str| tree.nodes.iter().find(|n| n.name == name).unwrap();
+    assert_eq!(at("anchor-b").prefix, b);
+    assert_eq!(at("anchor-b").session_id.as_deref(), Some("sid-b2"));
+    assert_eq!(at("wf").prefix, wf);
+    assert_eq!(at("wf").session_id.as_deref(), Some("sid-wf2"));
+
+    // A successor that doesn't check out is named unread, not taken.
+    let key = format!("{b}/anchor-b/{}", state_file_name("anchor-b"));
+    m.put(
+        &key,
+        br#"{"schema_version":1,"workflow":"anchor-b","session_id":"sid-x"}
+"#,
+    );
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert!(
+        names(&tree).iter().all(|n| *n != "anchor-b"),
+        "{:?}",
+        tree.nodes
+    );
+    assert_eq!(tree.unread.len(), 1, "{:?}", tree.unread);
+    assert!(
+        tree.unread[0].reason.contains("replaced"),
+        "{:?}",
+        tree.unread
+    );
+}

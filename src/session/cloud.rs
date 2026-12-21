@@ -1062,6 +1062,11 @@ impl CloudBackend {
     /// the session's own when not.
     fn check_located_with(&self, id: &str, pull: bool) -> anyhow::Result<()> {
         self.local_guard(id)?;
+        // The command names `id`: its first pull may follow a replace that
+        // kept the name to the live session.
+        if pull {
+            follow::note_named(id);
+        }
         // No request under `--offline` or `--allow-store-mismatch`: this
         // host's copy is the one written, or there is none to write.
         if offline(id) {
@@ -1168,10 +1173,22 @@ impl CloudBackend {
                 }
             }
             let mut index = LookupIndex::Unknown;
-            return match self.held_elsewhere(id, run, bucket, &mut index) {
+            let mut indexed = IndexSeen::default();
+            return match self.held_elsewhere(id, run, bucket, &mut index, &mut indexed) {
+                // The index still names this workspace's prefix, which holds
+                // no log: a root removed by hand. A successor under its own
+                // prefix whose root is this workspace's is the session.
+                Ok(true)
+                    if pull
+                        && indexed.own_listed
+                        && self.adopt_by_index(id, &indexed.prefixes)? =>
+                {
+                    self.sync_pull_state(id)
+                }
                 Ok(true) => Err(anyhow::Error::new(Unlocated {
                     session: id.to_string(),
                     reason: UnlocatedReason::NoLocalCopy {
+                        live: self.live_places_elsewhere(id, &indexed.prefixes),
                         prefix: home.prefix,
                     },
                 })),
@@ -1384,6 +1401,7 @@ impl CloudBackend {
         run: LookupRun,
         bucket: &GatedBucket,
         read_as: &mut LookupIndex,
+        indexed: &mut IndexSeen,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
 
@@ -1445,6 +1463,8 @@ impl CloudBackend {
             // listing changes nothing unless the sweep needs it.
             let read = index?;
             if !read.capped {
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 return any_holds(run, bucket, id, &read.prefixes);
             }
             return Self::sweep(run, bucket, id, &top_level()?, &[]);
@@ -1459,6 +1479,8 @@ impl CloudBackend {
         // would turn a lookup the sweep can still answer into "can't tell".
         let confirmed_absent = match index {
             Ok(read) if !read.capped => {
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 if any_holds(run, bucket, id, &read.prefixes)? {
                     return Ok(true);
                 }
@@ -3246,6 +3268,42 @@ impl CloudBackend {
     /// that guard instead of taking the lock again, which would wait on the
     /// guard itself and come back busy.
     fn sync_pull_state_held(
+        &self,
+        id: &str,
+        held: Option<&crate::engine::persistence::HeldLogLock>,
+    ) -> anyhow::Result<()> {
+        // The first pull of a name the command named follows a replace seal
+        // it leaves here to the live session (`cloud_follow.rs`).
+        let named = follow::take_named(id);
+        // Inside its own tick or write window the session was settled by the
+        // tick's first pull, and its batch is this process's own: the follow
+        // asks the bucket nothing then (koto#548's one pull per tick).
+        let settled = named
+            && ((self.ticks(id) && self.has_pulled(id))
+                || (self.defers_to_another(id)
+                    && (reentrancy::runs_inside_tick_of(id) || self.journal(id).is_open())));
+        let pulled = self.pull_state(id, held);
+        if !named {
+            return pulled;
+        }
+        // A batch this host never pushed meets the seal when the pull
+        // flushes it: the follow still goes on, from the bucket's copy.
+        let mut seal_reported = false;
+        if let Err(e) = &pulled {
+            seal_reported = crate::engine::persistence::session_superseded(e)
+                .is_some_and(|s| s.fence.is_replace_seal() && s.fence.by == id);
+            if !seal_reported {
+                return pulled;
+            }
+        }
+        if self.follow_named(id, held, seal_reported, settled)? {
+            return Ok(());
+        }
+        pulled
+    }
+
+    /// [`CloudBackend::sync_pull_state_held`]'s pull, with no follow.
+    fn pull_state(
         &self,
         id: &str,
         held: Option<&crate::engine::persistence::HeldLogLock>,
@@ -8518,6 +8576,12 @@ mod supersede;
 
 #[path = "cloud_replace.rs"]
 mod replace;
+
+#[path = "cloud_follow.rs"]
+mod follow;
+pub use follow::{
+    follow_refused, live_place, note_named, refusal_in as follow_refusal_in, FollowRefused,
+};
 pub(crate) use replace::{ListedObject, PutIf};
 pub(crate) use supersede::{
     check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,
@@ -10480,6 +10544,17 @@ struct IndexRead {
     /// [`name_index::MAX_ENTRIES_PER_LOOKUP`] entries: the name is treated
     /// as polluted and no entry of it is confirmed.
     capped: bool,
+    /// Whether the listing holds `own`'s entry too.
+    own_listed: bool,
+}
+
+/// What [`CloudBackend::held_elsewhere`] read of the name index, for the
+/// refusal that follows it: the other prefixes an uncapped listing named,
+/// and whether it named this workspace's own.
+#[derive(Debug, Default)]
+pub(super) struct IndexSeen {
+    pub(super) prefixes: Vec<String>,
+    pub(super) own_listed: bool,
 }
 
 /// Read `koto-names/<id>/`, at most up to the page that reaches
@@ -10499,9 +10574,15 @@ fn read_index(
             without_url_userinfo(&e.to_string())
         )
     })?;
+    let own_key = name_index::entry_key(id, own).ok();
+    let own_listed = pages
+        .iter()
+        .flat_map(|page| page.contents.iter())
+        .any(|obj| Some(&obj.key) == own_key.as_ref());
     Ok(IndexRead {
         prefixes: name_index::prefixes_from(&pages, id, own),
         capped,
+        own_listed,
     })
 }
 
@@ -10785,12 +10866,14 @@ pub(crate) fn push_refusal_of(
         return Some(PushRefusal {
             code: "session_migrated",
             message: migrated.to_string(),
+            fields: serde_json::Value::Null,
         });
     }
     if let Some(superseded) = crate::engine::persistence::session_superseded(e) {
         return Some(PushRefusal {
             code: "session_superseded",
             message: superseded.to_string(),
+            fields: crate::engine::persistence::superseded_fields(&superseded.fence),
         });
     }
     None
