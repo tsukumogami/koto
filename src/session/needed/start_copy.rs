@@ -110,9 +110,11 @@ const MAX_POINTER_BYTES: usize = 1024;
 
 /// Whether the session whose header this is is the one `id` names: its own
 /// id, or one it took over through `koto session replace`, which keeps the
-/// name, gives the new session its own id, lists every earlier id in
-/// `absorbed` and carries the context keys (a completion marker and an
-/// owed signal included).
+/// name, gives the new session its own id and lists every earlier id in
+/// `absorbed`. A replace doesn't carry a completion marker or an owed
+/// signal yet, so it refuses a session holding either: what this matches
+/// through a replace is a successor holding neither, such as one replaced
+/// before its start-copy began or one on a line an older koto made.
 fn is_or_absorbed(header: &serde_json::Value, id: &str) -> bool {
     header["session_id"].as_str() == Some(id)
         || header["absorbed"]
