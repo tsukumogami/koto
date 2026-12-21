@@ -54,8 +54,8 @@ release by itself, which the design's rollout order requires.
 Step 2 makes `koto session replace` produce that pair for real on the local
 backend, with its refusals, `--restart` and crash recovery. Steps 3 to 5 take
 it to cloud storage, to a second host that follows the name, and to prune and
-cleanup. The cloud verb stays behind `replace_floor_unmet` until all three
-have landed, as the design says.
+cleanup. The cloud verb reaches users only in the release that carries all
+three, as the design says: no code switch holds it back before then.
 
 Docs and skill changes go with the step whose behaviour they describe. A doc
 names `koto session replace` only once the verb exists, so `tests/doc_names`
@@ -441,10 +441,15 @@ session.
   Everything else at that prefix goes, as local prune already does. The
   name's index entry stays. The host's local copy is stripped the same way,
   as today.
-- [ ] Pruning the live session also removes the bulk at each place its
-  `absorbed` list names, once `retention.keep` has passed since that session
-  was cut, so a sealed older successor that no host holds a copy of is
-  stripped to its tombstone too. A place is touched only when its prefix is
+- [ ] Whenever prune considers the live session, it also removes the bulk at
+  each place its `absorbed` list names, once `retention.keep` has passed
+  since that session was cut, so a sealed older successor that no host holds
+  a copy of is stripped to its tombstone too. That sweep runs when prune
+  keeps the live session (inside retention or still active) as well as when
+  it deletes it, so a long-lived successor doesn't hold every older place's
+  bulk for as long as it lives. A scenario pins it: the live session is
+  inside retention, its absorbed places are past it, and after one prune
+  those places hold only tombstones. A place is touched only when its prefix is
   the hash of that entry's session id or the name's workspace prefix, and
   its log carries that id and a replace seal by this name. A place that
   fails is skipped and reported, with nothing deleted there. A place already
@@ -507,5 +512,5 @@ and `cloud_read_cost_test`, see them still pass, and see
 
 Step 1 opens alone and has to ship in a koto release before step 2 merges,
 because the floor replace checks names that release. Steps 2 to 5 follow in
-order, each stacked on the one before. Steps 3, 4 and 5 ship in one release;
-until step 5 lands, the cloud verb stays behind `replace_floor_unmet`.
+order, each stacked on the one before. Steps 3, 4 and 5 ship in one release,
+and the cloud verb reaches users only in that release.
