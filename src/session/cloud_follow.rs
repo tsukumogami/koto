@@ -308,7 +308,15 @@ fn walk(
                 forward: true,
             };
             seen.insert(hop.place.clone());
-            match try_hop(fetch, own, &root, root_sid.as_deref(), &hop, &mut hops)? {
+            match try_hop(
+                fetch,
+                name,
+                own,
+                &root,
+                root_sid.as_deref(),
+                &hop,
+                &mut hops,
+            )? {
                 None => {}
                 Some((Checked::Live, bytes, etag)) => {
                     return Ok(Some(Live {
@@ -340,7 +348,15 @@ fn walk(
         if !seen.insert(place.clone()) {
             return Err(Stop::Loop(place));
         }
-        match try_hop(fetch, own, &root, root_sid.as_deref(), &hop, &mut hops)? {
+        match try_hop(
+            fetch,
+            name,
+            own,
+            &root,
+            root_sid.as_deref(),
+            &hop,
+            &mut hops,
+        )? {
             None => return Err(Stop::Gone(place)),
             Some((Checked::Live, bytes, etag)) => return Ok(Some(Live { place, bytes, etag })),
             Some((Checked::Pending, _, _)) => return Err(Stop::Pending(place, fence)),
@@ -366,8 +382,15 @@ fn walk(
 }
 
 /// Read `hop`'s place and check it: `None` when it holds no log.
+///
+/// The place comes from bucket text (a seal or a forward), so before any
+/// GET its key is checked: the name has to be `name`, since every replace
+/// the walk follows kept the name, and the prefix has to be the hash of the
+/// session id named or this workspace's. A place that fails either is
+/// refused without being read.
 fn try_hop(
     fetch: Fetch<'_>,
+    name: &str,
     own: &str,
     root: &SessionPlace,
     root_sid: Option<&str>,
@@ -377,6 +400,24 @@ fn try_hop(
     *hops += 1;
     if *hops > MAX_SUPERSEDE_HOPS {
         return Err(Stop::TooLong(hop.place.clone()));
+    }
+    if hop.place.name != name {
+        return Err(Stop::Broken(
+            hop.place.clone(),
+            format!(
+                "it names session {:?}, and a replace that kept the name leads only to '{name}'",
+                hop.place.name
+            ),
+        ));
+    }
+    if hop.place.prefix != synthetic_prefix(&hop.sid) && hop.place.prefix != own {
+        return Err(Stop::Broken(
+            hop.place.clone(),
+            format!(
+                "its prefix is neither the hash of session id {} nor this workspace's",
+                hop.sid
+            ),
+        ));
     }
     let Some((bytes, etag)) = fetch(&hop.place).map_err(|e| Stop::Unread(hop.place.clone(), e))?
     else {
@@ -606,7 +647,7 @@ impl CloudBackend {
             .local
             .base_dir()
             .join(KEPT_DIR)
-            .join(format!("{id}-{local_sid}"));
+            .join(kept_name(id, &local_sid));
         let swap = || {
             if std::fs::read(&state_path).ok().as_deref() != Some(local) {
                 return Err(refused(format!(
@@ -779,6 +820,24 @@ const MAX_ELSEWHERE: usize = 8;
 const KEPT_DIR: &str = ".kept-follow";
 
 /// Copy the directory `from` to `to`, replacing what `to` held.
+/// The directory under `.kept-follow` a copy of `id` is kept in:
+/// `<id>-<session id>`. The session id comes from the copy's header, which
+/// may have been pulled from the bucket, so one koto wouldn't generate (a
+/// `/`, a `..`, nothing at all) is never part of a path: such a copy is
+/// kept under `<id>-unknown-<time>` instead, and its writes are kept all
+/// the same. [`copy_tree`] clears its target first, so this is what keeps
+/// it inside `.kept-follow`.
+fn kept_name(id: &str, local_sid: &str) -> String {
+    if crate::session::continues_bucket::is_session_id(local_sid) {
+        return format!("{id}-{local_sid}");
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("{id}-unknown-{nanos}-{}", std::process::id())
+}
+
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     if to.exists() {
         std::fs::remove_dir_all(to)?;
@@ -947,6 +1006,56 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(stop, Stop::Loop(ref p) if *p == a), "{stop:?}");
+    }
+
+    #[test]
+    fn a_place_with_another_name_or_prefix_is_refused_without_a_read() {
+        let root = place("p0000000000000000", "n");
+        let start_at = |at: &SessionPlace| {
+            log(
+                json!({"schema_version": 1, "session_id": "s0"}),
+                &[seal("s1", at, &root)],
+            )
+        };
+        let good_prefix = synthetic_prefix("s1");
+        for (at, why) in [
+            (place(&good_prefix, "../escape"), "names session"),
+            (place(&good_prefix, "other"), "names session"),
+            (place(&good_prefix, ""), "names session"),
+            (place("ffffffffffffffff/../x", "n"), "prefix"),
+        ] {
+            let mut asked = Vec::new();
+            let stop = walk("n", "own", &root, &start_at(&at), &mut |p| {
+                asked.push(p.clone());
+                Ok(None)
+            })
+            .unwrap_err();
+            assert!(
+                matches!(&stop, Stop::Broken(p, w) if *p == at && w.contains(why)),
+                "{at:?}: {stop:?}"
+            );
+            assert!(asked.is_empty(), "{at:?} was read: {asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_kept_copy_is_named_by_its_session_id_only_when_koto_could_have_made_it() {
+        let sid = "0123abcd-0123-4567-89ab-0123456789ab";
+        assert_eq!(kept_name("n", sid), format!("n-{sid}"));
+        for bad in [
+            "",
+            "../..",
+            "a/b",
+            "../../etc",
+            "0123ABCD-0123-4567-89ab-0123456789ab",
+        ] {
+            let kept = kept_name("n", bad);
+            assert!(kept.starts_with("n-unknown-"), "{bad:?}: {kept}");
+            assert!(
+                !kept.contains('/') && !kept.contains(".."),
+                "{bad:?}: {kept}"
+            );
+        }
     }
 
     #[test]

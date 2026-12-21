@@ -237,7 +237,7 @@ Under the cloud backend you can keep using a session's name after another host r
 - `session_follow_refused`: a place the replaces lead to doesn't check out, holds no log, or the chain loops; `place` says where it stopped. If the message says a log couldn't be read, run the command again. Otherwise tell the user: something in the bucket wasn't written by a replace of this name. Don't edit the bucket to get past it.
 - `session_superseded` naming a successor and its `place`: your command read the session before the replace landed. Nothing was written. Run the next command and it runs on the live session; re-submit what the refused write carried only after reading that session's state.
 
-When this host's copy held writes the bucket never took, koto keeps that copy whole under `.kept-follow/<name>-<session id>` in the sessions directory, says so on stderr, and runs on the live session. Tell the user where it is; don't delete it.
+When this host's copy held writes the bucket never took, koto keeps that copy whole under `.kept-follow/<name>-<session id>` (or `<name>-unknown-<time>`) in the sessions directory, says so on stderr, and runs on the live session. Tell the user where it is; don't delete it.
 
 ## session_unlocated
 
