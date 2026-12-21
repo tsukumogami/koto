@@ -445,6 +445,84 @@ fn a_session_whose_header_cannot_be_read_leaves_the_answer_undecided() {
     );
 }
 
+/// Whether permissions bind this process: root reads everything, so it can't
+/// exercise a file it may not read.
+fn permissions_bind() -> bool {
+    // SAFETY: geteuid takes no arguments and can't fail.
+    unsafe { libc::geteuid() != 0 }
+}
+
+/// Run `f` with `path` at `mode`, then put its mode back.
+fn with_mode<T>(path: &Path, mode: u32, f: impl FnOnce() -> T) -> T {
+    let before = std::fs::metadata(path).unwrap().permissions();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let out = f();
+    std::fs::set_permissions(path, before).unwrap();
+    out
+}
+
+/// The store has no path index, so every answer here is the full scan's.
+#[test]
+fn a_session_that_permissions_hide_leaves_the_answer_undecided_on_the_full_scan() {
+    if !permissions_bind() {
+        return;
+    }
+    let env = Env::new();
+    let repo = env.dir("repo");
+    let elsewhere = env.dir("elsewhere");
+    env.init("held", &repo, &[]);
+    assert_eq!(env.needed(&repo).0, 1);
+    assert_eq!(env.needed(&elsewhere).0, 0);
+
+    let log = env.state_file("held");
+    let dir = log.parent().unwrap().to_path_buf();
+    // The directory with no permission at all, one that can be listed but
+    // not searched, the state file alone, and the sessions directory listed
+    // but not searched, which hides every session in it.
+    for (path, mode, unread) in [
+        (&dir, 0o000, "directory"),
+        (&dir, 0o600, "directory"),
+        (&log, 0o000, "header"),
+        (&env.sessions(), 0o600, "directory"),
+    ] {
+        let what = format!("{} at {mode:o}", path.display());
+        // Where the session is anchored is unknown, so any path is undecided.
+        for asked in [&repo, &elsewhere] {
+            let (plain, flagged) = with_mode(path, mode, || {
+                (env.needed(asked), env.needed_owner_ended(asked))
+            });
+            assert_eq!(plain.0, 2, "{what}: {}", plain.1);
+            assert_eq!(
+                plain.1,
+                format!(
+                    "can't decide: session held's {unread} can't be read, so where it is anchored \
+                     is unknown"
+                ),
+                "{what}"
+            );
+            assert_eq!(flagged, plain, "{what}");
+        }
+    }
+    assert_eq!(env.needed(&repo).0, 1);
+    assert_eq!(env.needed(&elsewhere).0, 0);
+
+    // A session that does need the path still answers 1.
+    env.init("running", &repo, &[]);
+    let (code, line) = with_mode(&dir, 0o000, || env.needed(&repo));
+    assert_eq!(code, 1, "{line}");
+    assert!(line.contains("session running"), "{line}");
+}
+
+#[test]
+fn an_entry_with_no_state_file_is_no_session() {
+    let env = Env::new();
+    let repo = env.dir("repo");
+    std::fs::create_dir_all(env.sessions().join("empty")).unwrap();
+    std::fs::write(env.sessions().join("a-file"), "").unwrap();
+    assert_eq!(env.needed(&repo), (0, "not needed".to_string()));
+    assert_eq!(env.needed_owner_ended(&repo).0, 0);
+}
+
 #[test]
 fn a_store_that_cannot_be_listed_is_undecided() {
     let env = Env::new();
