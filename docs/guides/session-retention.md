@@ -789,6 +789,30 @@ access the verb exits 3 and writes nothing. A removal's walk needs LIST of
 files and `template.json`, on the predecessor's, the other successors' and a
 session's `origin.store.prefix` prefixes.
 
+### What a replace leaves behind
+
+A session `koto session replace` sealed is never removed whole. Prune and
+cleanup cut it to its tombstone, the sealed log and
+`ctx/koto/packs/replaced`, so the name's history and the seal that points at
+its successor still read. Under the cloud backend each place a live session
+took in through a replace is judged on its own cut, not on the live
+session's standing: once the cut is older than `retention.keep`, the next
+`koto session prune --apply` that considers the live session cuts that place
+to its tombstone, even while the live session is running, pinned or inside
+its own retention. A long-lived successor would otherwise keep every older
+place's files for as long as it lives. A place prune can't vouch for, one at
+a prefix no replace would choose or whose log is another session's, is
+reported and left.
+
+The attempts a replace writes beside its source go by one rule. An attempt
+is removed when its cut is behind the source's last event, so it can never
+seal, or when its own run released its successor. It is never removed for
+its age, or because the source's log changed in some other way. A removal
+of the source itself (`koto session cleanup`) also removes every attempt on
+it that hasn't sealed, since none can seal once the log is gone. Either side
+of a replace that sealed and hasn't released its successor is kept
+untouched by both verbs.
+
 ## Which releases honour pins
 
 The first release that honours pins in full is the first release after koto
