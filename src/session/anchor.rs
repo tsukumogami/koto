@@ -908,14 +908,54 @@ fn token_start(token: &str) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
+/// The file work [`find_clear_predecessor`] did: directory listings,
+/// metadata reads, files opened and bytes read.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ClearScanIo {
+    pub listings: usize,
+    pub stats: usize,
+    pub opens: usize,
+    pub bytes: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The clear scan's file work on this thread, for the test that bounds
+    /// the scan by what it reads rather than by how long it takes.
+    pub(crate) static CLEAR_SCAN_IO: std::cell::Cell<ClearScanIo> = const {
+        std::cell::Cell::new(ClearScanIo { listings: 0, stats: 0, opens: 0, bytes: 0 })
+    };
+}
+
+fn count_clear_scan(listings: usize, stats: usize, opens: usize, bytes: usize) {
+    #[cfg(test)]
+    CLEAR_SCAN_IO.with(|c| {
+        let io = c.get();
+        c.set(ClearScanIo {
+            listings: io.listings + listings,
+            stats: io.stats + stats,
+            opens: io.opens + opens,
+            bytes: io.bytes + bytes,
+        });
+    });
+    // A non-test build counts nothing; this keeps the arguments used there.
+    let _ = (listings, stats, opens, bytes);
+}
+
 /// The anchor a `/clear` continues from: among the anchors under `base`
 /// whose log changed since the process start in `token`, newest first, the
 /// first whose `anchor_started` carries the token's digest. A token with no
 /// readable start time finds nothing.
+///
+/// Every listing, metadata read and log read here goes through
+/// `count_clear_scan`: a test bounds the scan by those counts, so a new
+/// file call belongs there too.
 pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
     let start = token_start(token)?;
     let want = digest(token);
     let entries = std::fs::read_dir(base).ok()?;
+    count_clear_scan(1, 0, 0, 0);
     let mut recent: Vec<(SystemTime, String)> = Vec::new();
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -928,6 +968,7 @@ pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
             continue;
         }
         let path = entry.path().join(state_file_name(&name));
+        count_clear_scan(0, 1, 0, 0);
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
         };
@@ -955,7 +996,9 @@ fn log_carries_process(path: &Path, want: &str) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    if file.read_to_string(&mut text).is_err() {
+    let read = file.read_to_string(&mut text);
+    count_clear_scan(0, 0, 1, text.len());
+    if read.is_err() {
         return false;
     }
     let mut lines = text.lines();
