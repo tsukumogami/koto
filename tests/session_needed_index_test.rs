@@ -783,7 +783,7 @@ fn a_session_that_permissions_hide_leaves_the_answer_undecided_through_the_index
     let log = env.log("held");
     let dir = log.parent().unwrap().to_path_buf();
     for rebuild_while_hidden in [false, true] {
-        for hidden in [&dir, &log] {
+        for (hidden, unread) in [(&dir, "directory"), (&log, "header")] {
             let before = std::fs::metadata(hidden).unwrap().permissions();
             std::fs::set_permissions(hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
             if rebuild_while_hidden {
@@ -809,13 +809,11 @@ fn a_session_that_permissions_hide_leaves_the_answer_undecided_through_the_index
             std::fs::set_permissions(hidden, before).unwrap();
             for (run, flagged) in runs {
                 assert_eq!(run.code, 2, "{}: {}", hidden.display(), run.line());
-                assert!(run.line().contains("session held's"), "{}", run.line());
+                let line = format!("can't decide: session held's {unread} can't be read");
+                assert!(run.line().starts_with(&line), "{}", run.line());
                 // The index was read and named the session it couldn't place.
-                assert!(
-                    run.notices()[0].contains("the header of session held can't be read"),
-                    "{:?}",
-                    run.notices()
-                );
+                let cause = format!("the {unread} of session held can't be read");
+                assert!(run.notices()[0].contains(&cause), "{:?}", run.notices());
                 assert_eq!((flagged.code, flagged.line()), (run.code, run.line()));
             }
         }

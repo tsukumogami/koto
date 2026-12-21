@@ -479,11 +479,11 @@ fn a_session_that_permissions_hide_leaves_the_answer_undecided_on_the_full_scan(
     // The directory with no permission at all, one that can be listed but
     // not searched, the state file alone, and the sessions directory listed
     // but not searched, which hides every session in it.
-    for (path, mode) in [
-        (&dir, 0o000),
-        (&dir, 0o600),
-        (&log, 0o000),
-        (&env.sessions(), 0o600),
+    for (path, mode, unread) in [
+        (&dir, 0o000, "directory"),
+        (&dir, 0o600, "directory"),
+        (&log, 0o000, "header"),
+        (&env.sessions(), 0o600, "directory"),
     ] {
         let what = format!("{} at {mode:o}", path.display());
         // Where the session is anchored is unknown, so any path is undecided.
@@ -492,7 +492,14 @@ fn a_session_that_permissions_hide_leaves_the_answer_undecided_on_the_full_scan(
                 (env.needed(asked), env.needed_owner_ended(asked))
             });
             assert_eq!(plain.0, 2, "{what}: {}", plain.1);
-            assert!(plain.1.contains("session held's"), "{what}: {}", plain.1);
+            assert_eq!(
+                plain.1,
+                format!(
+                    "can't decide: session held's {unread} can't be read, so where it is anchored \
+                     is unknown"
+                ),
+                "{what}"
+            );
             assert_eq!(flagged, plain, "{what}");
         }
     }
