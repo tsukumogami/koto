@@ -103,6 +103,27 @@ impl Host {
     }
 
     fn run(&self, args: &[&str]) -> Out {
+        self.run_env(args, &[])
+    }
+
+    /// `koto session replace name`, with the floor a development build is
+    /// below lowered and put in effect in the bucket.
+    fn replace(&self, name: &str) -> Out {
+        let floor = "koto-floor.v1.0.1.0";
+        if self.s3.object(floor).is_none() {
+            self.s3.put(floor, b"{}");
+            self.s3.set_last_modified(
+                floor,
+                std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+            );
+        }
+        self.run_env(
+            &["session", "replace", name],
+            &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+        )
+    }
+
+    fn run_env(&self, args: &[&str], env: &[(&str, &str)]) -> Out {
         let mut cmd = koto_command::koto();
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("KOTO_") {
@@ -124,6 +145,9 @@ impl Host {
             .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
             .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
             .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         let out = cmd.args(args).output().unwrap();
         Out {
             code: out.status.code().unwrap_or(-1),
@@ -688,6 +712,65 @@ fn session_needed_clears_an_older_kotos_fence_whose_successor_is_in_the_bucket()
         said.contains("koto init coord-s2 --continues coord --supersede again"),
         "{said}"
     );
+}
+
+/// Under the cloud backend the copies a start-copy writes land in the
+/// bucket first, so a replace reads them there: an owed signal, a
+/// completion marker or any entry in the children's area, held only in the
+/// bucket, each refuses it with a `copies` tie and nothing written. With
+/// none held, the replace goes ahead.
+#[test]
+fn session_replace_refuses_a_session_holding_start_copy_state_in_the_bucket() {
+    let h = Host::new();
+    h.init("coord", None);
+    h.supersede("coord-s2", "coord");
+    let csid = h.session_id("coord");
+    let under = h.ctx("coord-s2", "koto/children");
+    assert!(
+        h.s3.object(&h.ctx("coord-s2", &format!("koto/children-start-complete/{csid}")))
+            .is_some(),
+        "no completion marker in the bucket"
+    );
+    let clear = || {
+        for key in h.s3.keys_under(&under) {
+            h.s3.remove(&key);
+        }
+        for area in ["children", "children-start-complete", "children-start-owed"] {
+            let _ = std::fs::remove_dir_all(h.sessions().join("coord-s2/ctx/koto").join(area));
+        }
+    };
+    let state = format!(
+        "{}/coord-s2/koto-coord-s2.state.jsonl",
+        prefix_of(&h.ws)
+    );
+    for (key, area) in [
+        (
+            format!("koto/children-start-complete/{csid}"),
+            "koto/children-start-complete",
+        ),
+        (
+            format!("koto/children-start-owed/{csid}"),
+            "koto/children-start-owed",
+        ),
+        ("koto/children/p/coord/entry".to_string(), "koto/children"),
+    ] {
+        clear();
+        h.s3.put(&h.ctx("coord-s2", &key), b"{}");
+        let before = h.s3.object(&state);
+        let out = h.replace("coord-s2");
+        let said = format!("{}{}", out.stdout, out.stderr);
+        assert_eq!(out.code, 2, "{said}");
+        assert!(said.contains("replace_not_alone"), "{said}");
+        assert!(said.contains(&format!("\"area\":\"{area}\"")), "{said}");
+        assert_eq!(said.matches("\"kind\":\"copies\"").count(), 1, "{said}");
+        assert_eq!(h.s3.object(&state), before, "the replace wrote");
+    }
+
+    clear();
+    let old = h.session_id("coord-s2");
+    let out = h.replace("coord-s2");
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert_ne!(h.session_id("coord-s2"), old, "replace kept the id");
 }
 
 /// The owed record is put beside the predecessor's state object with

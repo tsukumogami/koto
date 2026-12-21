@@ -17,7 +17,10 @@
 //! - `waiter`: another session's wait in effect names OLD, or OLD's own
 //!   wait is in effect;
 //! - `background`: a background run is in flight or never settled, or a
-//!   pool queue wait is open.
+//!   pool queue wait is open;
+//! - `copies`: OLD holds an owed start-copy signal, a start-copy's
+//!   completion marker, or any entry in its children's area, none of which
+//!   a replace carries yet.
 
 use std::path::PathBuf;
 
@@ -122,13 +125,15 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         execution_dir,
         wait: std::time::Duration::from_secs(args.wait),
     };
+    let from = args.from.clone();
     let check = |cut: &Cut| -> Result<(), ReplaceError> {
         // Under the cloud backend the engine reads the migration marker
         // and the import back-references from the listing it makes anyway.
         if cloud.is_none() {
             refuse_if_migrated(backend, local, &req.name)?;
         }
-        let ties = ties(backend, local, &req.name, cut);
+        let mut ties = ties(backend, local, &req.name, cut);
+        ties.extend(uncarried(local, cloud, from.as_deref(), &req.name)?);
         if ties.is_empty() {
             return Ok(());
         }
@@ -179,6 +184,53 @@ fn refuse_if_migrated(
         }
     }
     Ok(())
+}
+
+/// The `copies` ties: what `name` holds in the areas a replace doesn't carry
+/// (an owed start-copy signal, a start-copy's completion marker, the
+/// children's area). Both backends run this before anything is written. A
+/// local store is read from disk. Under the cloud backend the copies land in
+/// the bucket first, so its copy of `name`, at the prefix the replace reads
+/// from, is listed once under the areas' shared prefix; a listing that fails
+/// refuses rather than reading as empty.
+fn uncarried(
+    local: &LocalBackend,
+    cloud: Option<&crate::session::cloud::CloudBackend>,
+    from: Option<&str>,
+    name: &str,
+) -> Result<Vec<Value>, ReplaceError> {
+    use crate::session::replace::package::{uncarried_local, uncarried_ties, UNCARRIED_PREFIX};
+    let Some(cloud) = cloud else {
+        let held = uncarried_local(&local.ctx_path(name));
+        return Ok(uncarried_ties(name, held.iter().map(String::as_str)));
+    };
+    let prefix = match from {
+        Some(dir) => match crate::session::local::prefix_for_workspace(std::path::Path::new(dir)) {
+            Ok(prefix) => prefix,
+            // The replace refused a `--from` it can't read before this runs.
+            Err(_) => return Ok(Vec::new()),
+        },
+        None => cloud
+            .home_prefix(name)
+            .map(|h| h.prefix)
+            .unwrap_or_else(|_| cloud.replace_own_prefix().to_string()),
+    };
+    let ctx = format!("{prefix}/{name}/ctx/");
+    let listed = cloud
+        .replace_list(&format!("{ctx}{UNCARRIED_PREFIX}"))
+        .map_err(|e| {
+            ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!(
+                    "whether '{name}' holds decision copies a replace doesn't carry can't be \
+                     read from the bucket: {e:#}; nothing was written"
+                ),
+            )
+        })?;
+    Ok(uncarried_ties(
+        name,
+        listed.iter().filter_map(|o| o.key.strip_prefix(&ctx)),
+    ))
 }
 
 fn tie(kind: &str, session: Option<&str>, detail: String) -> Value {

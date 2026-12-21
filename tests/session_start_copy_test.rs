@@ -954,6 +954,99 @@ fn session_needed_clears_an_older_kotos_fence_whose_successor_exists() {
     assert!(!said.contains("supersede"), "{said}");
 }
 
+/// The `copies` ties `koto session replace coord-s2` refuses with, by area.
+fn copies_ties(out: &Out) -> Vec<String> {
+    let refusal: Value = serde_json::from_str(out.stdout.trim())
+        .or_else(|_| serde_json::from_str(out.stderr.lines().last().unwrap_or_default()))
+        .unwrap_or_else(|_| panic!("no refusal object:\n{}\n{}", out.stdout, out.stderr));
+    let error = refusal.get("error").unwrap_or(&refusal);
+    error["ties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["kind"] == "copies")
+        .map(|t| t["area"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Every file under `dir`, moved to the same place under `aside`.
+fn move_aside(dir: &Path, aside: &Path) {
+    if dir.exists() {
+        std::fs::create_dir_all(aside.parent().unwrap()).unwrap();
+        std::fs::rename(dir, aside).unwrap();
+    }
+}
+
+/// A replace carries none of the areas a start-copy writes, so it refuses a
+/// session holding any of them (`replace_not_alone`, a `copies` tie naming
+/// the area) and writes nothing: the owed signal, the completion marker and
+/// the children's area each refuse alone. With none held the replace goes
+/// ahead, and `needed` follows the successor through it: the new session
+/// has its own id and lists the old one in `absorbed`, so a line an older
+/// koto made, fenced with no marker or record, still clears instead of
+/// reading undecided.
+#[test]
+fn session_replace_refuses_a_session_holding_start_copy_state() {
+    let env = Env::new();
+    let csid = a_settled_handover(&env);
+    let ctx = env.sessions().join("coord-s2/ctx/koto");
+    let aside = env.sessions().join("../aside");
+    let complete = ctx.join("children-start-complete");
+    let owed = ctx.join("children-start-owed");
+    let children = ctx.join("children");
+    assert!(env.marker("coord-s2", &csid).is_file());
+    move_aside(&complete, &aside.join("complete"));
+    move_aside(&owed, &aside.join("owed"));
+    move_aside(&children, &aside.join("children"));
+
+    let refuse = |area: &str| {
+        let log = env.sessions().join("coord-s2/koto-coord-s2.state.jsonl");
+        let before = std::fs::read(&log).unwrap();
+        let out = env.run(&["session", "replace", "coord-s2"]);
+        assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+        assert!(out.stdout.contains("replace_not_alone") || out.stderr.contains("replace_not_alone"));
+        assert_eq!(copies_ties(&out), [area], "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(std::fs::read(&log).unwrap(), before, "the replace wrote");
+    };
+
+    std::fs::create_dir_all(&complete).unwrap();
+    std::fs::write(complete.join(&csid), b"{}").unwrap();
+    refuse("koto/children-start-complete");
+    std::fs::remove_dir_all(&complete).unwrap();
+
+    std::fs::create_dir_all(&owed).unwrap();
+    std::fs::write(owed.join(&csid), b"{}").unwrap();
+    refuse("koto/children-start-owed");
+    std::fs::remove_dir_all(&owed).unwrap();
+
+    std::fs::create_dir_all(children.join("p/coord")).unwrap();
+    std::fs::write(children.join("p/coord/entry"), b"{}").unwrap();
+    refuse("koto/children");
+    std::fs::remove_dir_all(&children).unwrap();
+
+    // None held: the line an older koto made, with the owed record and the
+    // marker gone too.
+    std::fs::remove_file(env.record("coord")).unwrap();
+    std::fs::remove_file(env.sessions().join("coord/ctx/koto/superseded-by")).unwrap();
+    let old = env.session_id("coord-s2");
+    let out = env.run(&["session", "replace", "coord-s2"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let new = env.session_id("coord-s2");
+    assert_ne!(new, old, "replace kept the id");
+
+    // `coord` neither waits on its copy nor reads as a supersede that
+    // stopped. The replaced copy, `coord-s2_r1`, is removed first, as a
+    // prune of it would: while it is there, `needed` is undecided on its own
+    // account (it refuses a replaced session's areas), before this read.
+    std::fs::remove_dir_all(env.sessions().join("coord-s2_r1")).unwrap();
+    let out = env.needed();
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert_ne!(out.code, 2, "{said}");
+    assert!(!kept_for_the_copy(&out), "{said}");
+    assert!(!said.contains("supersede"), "{said}");
+    assert!(!said.contains("session coord's"), "{said}");
+}
+
 /// Whether `out` says `coord` is kept for its start-copy.
 fn kept_for_the_copy(out: &Out) -> bool {
     out.code == 1

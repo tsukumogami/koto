@@ -108,6 +108,18 @@ const MAX_COMPLETE_BYTES: usize = 4096;
 /// its body is only a version and a session id.
 const MAX_POINTER_BYTES: usize = 1024;
 
+/// Whether the session whose header this is is the one `id` names: its own
+/// id, or one it took over through `koto session replace`, which keeps the
+/// name, gives the new session its own id, lists every earlier id in
+/// `absorbed` and carries the context keys (a completion marker and an
+/// owed signal included).
+fn is_or_absorbed(header: &serde_json::Value, id: &str) -> bool {
+    header["session_id"].as_str() == Some(id)
+        || header["absorbed"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|e| e["session_id"].as_str() == Some(id)))
+}
+
 /// What one session under the path says.
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
@@ -309,7 +321,7 @@ fn judge(
         Ok(h) => h,
         Err(why) => return Seen::Unread(format!("its successor {} {why}", shown(&succ))),
     };
-    if succ_header["session_id"].as_str() != Some(found.successor.id.as_str()) {
+    if !is_or_absorbed(&succ_header, &found.successor.id) {
         return Seen::Clear;
     }
     let pred_sid = match read_header(base, pred) {
@@ -541,7 +553,7 @@ fn judge_owed(base: &Path, pred: &str, successor: &marker::Successor, bucket: &B
     };
     let held = if base.join(succ).exists() {
         match read_header(base, succ) {
-            Ok(h) => h["session_id"].as_str() == Some(successor.id.as_str()),
+            Ok(h) => is_or_absorbed(&h, &successor.id),
             Err(why) => return Seen::Unread(format!("its successor {} {why}", shown(succ))),
         }
     } else {
@@ -641,7 +653,7 @@ fn unmarked(base: &Path, pred: &str, fence: Option<&FenceRead>, bucket: &Bucket)
     let succ = &fence.by;
     if base.join(succ).exists() {
         match read_header(base, succ) {
-            Ok(h) if h["session_id"].as_str() == Some(fence.by_session_id.as_str()) => {
+            Ok(h) if is_or_absorbed(&h, &fence.by_session_id) => {
                 return Seen::Clear
             }
             // Another session under the successor's name: the one the fence
