@@ -538,6 +538,9 @@ pub(crate) struct QuestionHolders<'g> {
     backend: crate::session::Backend,
     /// The sessions the scan saw holding a `carried` decision.
     carriers: Vec<String>,
+    /// The sessions a continues link in the scan names: the superseded runs
+    /// a later member may count an entry through (koto#1101).
+    continued: std::collections::BTreeSet<String>,
     hops: std::cell::OnceCell<Vec<(String, crate::decisions::questions::HopHold)>>,
 }
 
@@ -552,6 +555,11 @@ impl<'g> QuestionHolders<'g> {
                 .names()
                 .filter(|n| graph.facts(n).is_some_and(|f| f.holds_carry))
                 .map(str::to_string)
+                .collect(),
+            continued: graph
+                .names()
+                .filter_map(|n| graph.facts(n))
+                .flat_map(|f| f.continues.iter().map(|c| c.peer.clone()))
                 .collect(),
             hops: std::cell::OnceCell::new(),
         }
@@ -570,13 +578,15 @@ impl<'g> QuestionHolders<'g> {
     ) -> std::collections::BTreeMap<String, String> {
         use crate::decisions::questions;
         let graph = self.graph;
-        let mut kept: std::collections::BTreeMap<String, String> =
-            questions::kept_for_raisers(&self.backend, removing, |name| {
-                graph.facts(name).is_some_and(|f| !f.aimed.is_empty())
-            })
-            .into_iter()
-            .map(|(name, holds)| (name, questions::kept_for_raisers_text(&holds)))
-            .collect();
+        let mut kept: std::collections::BTreeMap<String, String> = questions::kept_for_raisers(
+            &self.backend,
+            removing,
+            |name| graph.facts(name).is_some_and(|f| !f.aimed.is_empty()),
+            |name| self.continued.contains(name),
+        )
+        .into_iter()
+        .map(|(name, holds)| (name, questions::kept_for_raisers_text(&holds)))
+        .collect();
         if removing.is_empty() || self.carriers.is_empty() {
             return kept;
         }

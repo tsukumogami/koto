@@ -62,6 +62,49 @@ Work.
 Done.
 "#;
 
+/// A workflow that can end at a failure terminal, which the terminal tick
+/// keeps, so a later run can resume it with `--continues --supersede`.
+const FAILING: &str = r#"---
+name: failing
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: [done, fail]
+    transitions:
+      - target: done
+        when:
+          go: done
+      - target: failed
+        when:
+          go: fail
+  done:
+    terminal: true
+  failed:
+    terminal: true
+    failure: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+
+## failed
+
+Failed.
+"#;
+
+/// A retention short enough for a test to wait out.
+const FAST: [(&str, &str); 1] = [("KOTO_RETENTION_KEEP", "1s")];
+
 struct Out {
     code: i32,
     stdout: String,
@@ -93,6 +136,7 @@ impl Env {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("work.md"), TEMPLATE).unwrap();
+        std::fs::write(root.join("failing.md"), FAILING).unwrap();
         Env {
             _tmp: tmp,
             root,
@@ -330,13 +374,20 @@ fn cleanup_refuses_a_superseded_run_whose_successor_answered_through_it() {
     let out = env.cleanup("old", &[]);
     assert_continued(&env, &out, "old", "continued_answer", &identity, "new");
     let message = out.json()["error"]["message"].as_str().unwrap().to_string();
-    assert!(
-        message.contains("keep the session while the question's raiser is here"),
-        "the refusal says how to keep the question settled: {message}"
-    );
+    for says in [
+        "lifts by itself once the question's raiser is removed",
+        "answering or passing the question again doesn't lift it",
+        "a question already answered can't be withdrawn",
+        "only its raiser can close it or pass it to a person",
+    ] {
+        assert!(
+            message.contains(says),
+            "the refusal says {says:?}: {message}"
+        );
+    }
     assert!(
         !message.contains("Answer, reverse or pass the question first"),
-        "a closed question can't be passed, so the refusal doesn't say to: {message}"
+        "answering or passing again doesn't lift it, so the refusal doesn't say to: {message}"
     );
     assert!(env.open_at("w").is_empty(), "the question stays closed");
 }
@@ -433,9 +484,10 @@ fn addressee(env: &Env, at: &str, identity: &str) -> String {
     )
 }
 
-#[test]
-fn cleanup_refuses_a_superseded_run_whose_successor_passed_the_question_up_through_it() {
-    let env = Env::new();
+/// `old` dispatched by `boss`, a worker `w` asking `old`, and `new`
+/// superseding `old` and passing the question up to `boss`: the question's
+/// id and identity.
+fn passed_up_by_successor(env: &Env) -> (String, String) {
     env.init("boss", None, &[]);
     env.init("old", None, &[]);
     // A session passes a question up to its dispatcher; the successor
@@ -461,9 +513,26 @@ fn cleanup_refuses_a_superseded_run_whose_successor_passed_the_question_up_throu
             "the boss decides this",
         ],
     );
-    assert_eq!(addressee(&env, "w", &identity), "session:boss");
+    assert_eq!(addressee(env, "w", &identity), "session:boss");
+    (id, identity)
+}
+
+#[test]
+fn cleanup_refuses_a_superseded_run_whose_successor_passed_the_question_up_through_it() {
+    let env = Env::new();
+    let (_, identity) = passed_up_by_successor(&env);
     let out = env.cleanup("old", &[]);
     assert_continued(&env, &out, "old", "continued_pass_up", &identity, "new");
+    let message = out.json()["error"]["message"].as_str().unwrap().to_string();
+    for says in [
+        "lifts by itself once the question's raiser is removed",
+        "the raiser withdrawing a question still open also lifts it",
+    ] {
+        assert!(
+            message.contains(says),
+            "the refusal says {says:?}: {message}"
+        );
+    }
     assert_eq!(addressee(&env, "w", &identity), "session:boss");
     let forced = env.cleanup("old", &["--force"]);
     assert_eq!(forced.code, 0, "{}\n{}", forced.stdout, forced.stderr);
@@ -471,6 +540,96 @@ fn cleanup_refuses_a_superseded_run_whose_successor_passed_the_question_up_throu
         addressee(&env, "w", &identity),
         "session:old",
         "forced, the question goes back to the addressee it had before"
+    );
+}
+
+#[test]
+fn an_answer_resting_on_the_successors_pass_up_names_the_successor() {
+    // The session the successor passed the question to answers it, as the
+    // refusal used to advise: the answer counts only through the pass-up,
+    // so the run is still held, for the successor's entry.
+    let env = Env::new();
+    let (id, identity) = passed_up_by_successor(&env);
+    env.answer("w", &id, "boss");
+    assert!(env.open_at("w").is_empty());
+    let out = env.cleanup("old", &[]);
+    assert_continued(&env, &out, "old", "continued_answer", &identity, "new");
+    assert!(env.open_at("w").is_empty());
+}
+
+#[test]
+fn the_raiser_withdrawing_a_passed_up_question_lifts_the_hold() {
+    let env = Env::new();
+    let (id, _) = passed_up_by_successor(&env);
+    env.run(
+        &[],
+        &[
+            "decisions",
+            "answer",
+            "w",
+            &id,
+            "--in",
+            "w",
+            "--outcome",
+            "withdrawn",
+            "--reason",
+            "no longer needed",
+            "--by",
+            "session",
+        ],
+    );
+    let out = env.cleanup("old", &[]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(!env.exists("old"));
+}
+
+#[test]
+fn removing_the_raiser_lifts_the_hold_by_itself() {
+    let env = Env::new();
+    answered_by_successor(&env);
+    let out = env.cleanup("old", &[]);
+    assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+    let raiser = env.cleanup("w", &[]);
+    assert_eq!(raiser.code, 0, "{}\n{}", raiser.stdout, raiser.stderr);
+    let out = env.cleanup("old", &[]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(!env.exists("old"));
+}
+
+#[test]
+fn after_a_forced_removal_the_successor_can_no_longer_act_on_the_question() {
+    let env = Env::new();
+    let (id, identity) = answered_by_successor(&env);
+    let forced = env.cleanup("old", &["--force"]);
+    assert_eq!(forced.code, 0, "{}\n{}", forced.stdout, forced.stderr);
+    assert!(
+        forced
+            .stderr
+            .contains("only its raiser can close it or pass it to a person"),
+        "the warning says who can still act: {}",
+        forced.stderr
+    );
+    assert_eq!(addressee(&env, "w", &identity), "session:old");
+    let again = env.try_run(
+        &[],
+        &[
+            "decisions",
+            "answer",
+            "w",
+            &id,
+            "--in",
+            "new",
+            "--by",
+            "session",
+            "--text",
+            "again",
+        ],
+    );
+    assert_eq!(again.code, 2, "{}\n{}", again.stdout, again.stderr);
+    assert!(
+        again.stdout.contains("isn't the question's addressee"),
+        "{}",
+        again.stdout
     );
 }
 
@@ -538,4 +697,133 @@ fn a_cloud_cleanup_refuses_it_and_deletes_nothing_from_the_bucket() {
     assert!(deletes.is_empty(), "the refusal deleted: {deletes:?}");
     assert_eq!(s3.keys(), keys);
     assert!(env.open_at("w").is_empty(), "the question stays closed");
+}
+
+/// `old` ended at its failure terminal, a worker `w` asking it, and `new`
+/// resuming it with `--continues --supersede`, answering the question and
+/// finishing, with the retention waited out: `old`'s hierarchy is released
+/// from its own stop while `w` is alive. The question's identity.
+fn failed_run_resumed_and_answered(env: &Env) -> String {
+    let failing = env.root.join("failing.md");
+    let failing = failing.to_str().unwrap();
+    env.run(&FAST, &["init", "old", "--template", failing]);
+    env.run(&FAST, &["next", "old", "--with-data", r#"{"go":"fail"}"#]);
+    assert!(
+        env.exists("old"),
+        "a run ended at a failure terminal is kept"
+    );
+    env.init("w", None, &[]);
+    let (id, identity) = env.raise("w", "session:old");
+    env.run(
+        &FAST,
+        &[
+            "init",
+            "new",
+            "--template",
+            failing,
+            "--continues",
+            "old",
+            "--supersede",
+        ],
+    );
+    env.answer("w", &id, "new");
+    env.run(&FAST, &["next", "new", "--with-data", r#"{"go":"done"}"#]);
+    assert!(env.open_at("w").is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    identity
+}
+
+#[test]
+fn session_prune_keeps_a_released_run_its_successor_answered_through() {
+    let env = Env::new();
+    failed_run_resumed_and_answered(&env);
+    let out = env.run(&FAST, &["session", "prune", "--all", "--apply"]);
+    assert!(env.exists("old"), "prune kept old: {}", out.stdout);
+    assert!(
+        out.stdout.contains("is continued by new"),
+        "the prune says why it kept old: {}",
+        out.stdout
+    );
+    assert!(env.open_at("w").is_empty(), "the question stays closed");
+}
+
+#[test]
+fn workspace_prune_keeps_a_released_run_its_successor_answered_through() {
+    let env = Env::new();
+    failed_run_resumed_and_answered(&env);
+    let out = env.try_run(&FAST, &["workspace", "prune", "--root", "old", "--yes"]);
+    assert!(
+        env.exists("old"),
+        "workspace prune kept old: {}\n{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(env.open_at("w").is_empty(), "the question stays closed");
+}
+
+#[test]
+fn prune_removes_the_released_run_once_the_raiser_is_gone() {
+    let env = Env::new();
+    failed_run_resumed_and_answered(&env);
+    let raiser = env.cleanup("w", &[]);
+    assert_eq!(raiser.code, 0, "{}\n{}", raiser.stdout, raiser.stderr);
+    env.run(&FAST, &["session", "prune", "--all", "--apply"]);
+    assert!(!env.exists("old"), "with the raiser gone, old is pruned");
+}
+
+#[test]
+fn cleanup_refuses_the_superseded_run_a_takeover_carry_counts_through() {
+    // The successor under the new anchor carries the worker's question,
+    // waiting on the anchor it took over, to itself: the carry counts only
+    // through the takeover, so removing the old run would send the
+    // question back to the old anchor.
+    let env = Env::new();
+    let top = env.anchor("top", None);
+    let old_anchor = env.anchor("lane", Some(&top));
+    env.init("lanerun", Some(&old_anchor), &[]);
+    let worker_anchor = env.anchor("worker", Some(&old_anchor));
+    env.init("w", Some(&worker_anchor), &[]);
+    let (id, identity) = env.raise("w", &format!("anchor:{old_anchor}"));
+    let new_anchor = env.anchor("lane2", Some(&top));
+    env.init(
+        "lanerun2",
+        Some(&new_anchor),
+        &["--continues", "lanerun", "--supersede"],
+    );
+    env.run(
+        &[],
+        &[
+            "decisions",
+            "carry",
+            "--in",
+            "lanerun2",
+            "--by",
+            "session",
+            "--to",
+            "session:lanerun2",
+            "--reason",
+            "the lane was handed over",
+            "--",
+            "w",
+            &id,
+        ],
+    );
+    assert_eq!(addressee(&env, "w", &identity), "session:lanerun2");
+    let out = env.cleanup("lanerun", &[]);
+    assert_continued(
+        &env,
+        &out,
+        "lanerun",
+        "continued_pass_up",
+        &identity,
+        "lanerun2",
+    );
+    assert_eq!(addressee(&env, "w", &identity), "session:lanerun2");
+    let forced = env.cleanup("lanerun", &["--force"]);
+    assert_eq!(forced.code, 0, "{}\n{}", forced.stdout, forced.stderr);
+    assert_eq!(
+        addressee(&env, "w", &identity),
+        format!("anchor:{old_anchor}"),
+        "forced, the question goes back to the old anchor"
+    );
 }
