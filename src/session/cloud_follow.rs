@@ -946,6 +946,48 @@ mod tests {
             })
         })
         .unwrap_err();
-        assert!(matches!(stop, Stop::Loop(_) | Stop::Broken(..)));
+        assert!(matches!(stop, Stop::Loop(ref p) if *p == a), "{stop:?}");
+    }
+
+    #[test]
+    fn a_walk_past_the_hop_limit_stops_where_it_reached() {
+        let root = place("p0000000000000000", "n");
+        let sids: Vec<String> = (0..=MAX_SUPERSEDE_HOPS + 1)
+            .map(|i| format!("s{i}"))
+            .collect();
+        let at = |i: usize| place(&synthetic_prefix(&sids[i]), "n");
+        // Every place checks out and is sealed on to the next: only the
+        // hop limit stops the walk.
+        let logs: Vec<Vec<u8>> = (1..sids.len())
+            .map(|i| {
+                let from: Vec<&str> = sids[..i].iter().map(String::as_str).collect();
+                let next = (i + 1 < sids.len())
+                    .then(|| seal(&sids[i + 1], &at(i + 1), &root))
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                log(successor(&sids[i], &root, &from), &next)
+            })
+            .collect();
+        let start = log(
+            json!({"schema_version": 1, "session_id": "s0"}),
+            &[seal("s1", &at(1), &root)],
+        );
+        let mut asked = 0;
+        let stop = walk("n", "own", &root, &start, &mut |p| {
+            asked += 1;
+            Ok((1..sids.len())
+                .find(|&i| at(i) == *p)
+                .map(|i| (logs[i - 1].clone(), format!("e{i}"))))
+        })
+        .unwrap_err();
+        let limit = MAX_SUPERSEDE_HOPS + 1;
+        assert!(
+            matches!(stop, Stop::TooLong(ref p) if *p == at(limit)),
+            "{stop:?}"
+        );
+        assert_eq!(asked, MAX_SUPERSEDE_HOPS, "no place past the limit is read");
+        let refused = stop.refusal("n");
+        assert_eq!(refused.place, Some(at(limit)));
+        assert_eq!(refused.next, None);
     }
 }
