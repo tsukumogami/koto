@@ -308,7 +308,8 @@ const QUICK: &str = "echo ran";
 // first come, first served
 // ---------------------------------------------------------------------------
 
-/// Tick `name` every `every` until its action runs, and return when.
+/// Tick `name` every `every` until its action runs, and return when the tick
+/// that ran it returned.
 fn tick_until_done(host: &Host, name: &str, every: Duration, since: Instant) -> Duration {
     loop {
         let resp = host.next(name);
@@ -324,8 +325,16 @@ fn tick_until_done(host: &Host, name: &str, every: Duration, since: Instant) -> 
 fn waiters_take_freed_slots_in_arrival_order_whatever_their_tick_rate() {
     let host = Host::new("[pools.test-suite]\nsize = 1\nwait_secs = 0\n");
     let h = Holder::start(&host, "h");
+    // Each waiter's action appends its name here. The pool has one slot and
+    // koto holds it while the action runs, so the lines are in the order the
+    // waiters took the slot. Neither a tick's return time nor a
+    // `pool_acquired` event's timestamp shows that order: a waiter can take
+    // the slot first and return later, and the event is stamped when the log
+    // is written, after the action has run and the slot has gone back. The
+    // space in the name keeps the path's quoting in the command tested.
+    let order = host.base().join("acquired order");
     for (i, w) in ["w1", "w2", "w3"].iter().enumerate() {
-        host.init(w, &template(QUICK));
+        host.init(w, &template(&format!("echo {w} >> '{}'", order.display())));
         assert_eq!(queued(&host.next(w))["position"], i + 1);
     }
 
@@ -338,13 +347,14 @@ fn waiters_take_freed_slots_in_arrival_order_whatever_their_tick_rate() {
         std::thread::sleep(Duration::from_millis(500));
         h.release();
         let (t1, t2, t3) = (w1.join().unwrap(), w2.join().unwrap(), w3.join().unwrap());
-        println!(
-            "acquired: w1 {:.1}s, w2 {:.1}s, w3 {:.1}s",
-            t1.as_secs_f64(),
-            t2.as_secs_f64(),
-            t3.as_secs_f64()
+        let acquired = std::fs::read_to_string(&order).expect("the acquisition order");
+        // w3 ticks ten times as often as w1 and w2 but queued last, so it
+        // must still take the slot last.
+        assert_eq!(
+            acquired.lines().collect::<Vec<_>>(),
+            ["w1", "w2", "w3"],
+            "ticks returned at w1 {t1:?}, w2 {t2:?}, w3 {t3:?}"
         );
-        assert!(t1 < t2 && t2 < t3, "w1 {t1:?}, w2 {t2:?}, w3 {t3:?}");
     });
     for w in ["w1", "w2", "w3"] {
         let events = host.events(w);
