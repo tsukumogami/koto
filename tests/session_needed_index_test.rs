@@ -756,6 +756,70 @@ fn an_unreadable_header_and_an_unfinished_session_keep_the_path_with_equal_lines
     }
 }
 
+/// A session whose directory or state file permissions hide after the index
+/// was built, and one hidden when it was built, are undecided through the
+/// index, not dropped from it.
+#[test]
+fn a_session_that_permissions_hide_leaves_the_answer_undecided_through_the_index() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes no arguments and can't fail.
+    if unsafe { libc::geteuid() } == 0 {
+        // Root reads everything, so there is nothing to check.
+        return;
+    }
+    let env = Env::new();
+    let instance = env.dir("ws/instance");
+    let other = env.dir("ws/other");
+    env.init("held", &instance);
+    settle();
+    env.rebuild();
+    // The index answers for both paths while the session can be read.
+    for (path, want) in [(&instance, 1), (&other, 0)] {
+        let run = env.needed(path);
+        assert_eq!(run.code, want, "{}", run.line());
+        assert!(run.notices().is_empty(), "{:?}", run.notices());
+    }
+
+    let log = env.log("held");
+    let dir = log.parent().unwrap().to_path_buf();
+    for rebuild_while_hidden in [false, true] {
+        for (hidden, unread) in [(&dir, "directory"), (&log, "header")] {
+            let before = std::fs::metadata(hidden).unwrap().permissions();
+            std::fs::set_permissions(hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if rebuild_while_hidden {
+                env.rebuild();
+            }
+            let runs: Vec<(Run, Run)> = [&instance, &other]
+                .into_iter()
+                .map(|path| {
+                    let (with_index, _) = env.same_as_scan(path);
+                    let out = env
+                        .cmd(&env.root)
+                        .args(["session", "needed", "--owner-ended", path.to_str().unwrap()])
+                        .output()
+                        .unwrap();
+                    let flagged = Run {
+                        code: out.status.code().unwrap(),
+                        stdout: String::from_utf8(out.stdout).unwrap(),
+                        stderr: String::from_utf8(out.stderr).unwrap(),
+                    };
+                    (with_index, flagged)
+                })
+                .collect();
+            std::fs::set_permissions(hidden, before).unwrap();
+            for (run, flagged) in runs {
+                assert_eq!(run.code, 2, "{}: {}", hidden.display(), run.line());
+                let line = format!("can't decide: session held's {unread} can't be read");
+                assert!(run.line().starts_with(&line), "{}", run.line());
+                // The index was read and named the session it couldn't place.
+                let cause = format!("the {unread} of session held can't be read");
+                assert!(run.notices()[0].contains(&cause), "{:?}", run.notices());
+                assert_eq!((flagged.code, flagged.line()), (run.code, run.line()));
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Step 3: `koto next` keeps the index current, writers record lineage rows.
 // ---------------------------------------------------------------------------

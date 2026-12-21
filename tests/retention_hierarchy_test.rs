@@ -502,3 +502,36 @@ fn the_terminal_tick_never_reads_the_settings() {
     );
     assert_eq!(out.code, 0, "{}", out.stderr);
 }
+
+/// A session whose directory permissions hide doesn't fail the hierarchy of
+/// the others: each is still shown, and the hidden one is named as the
+/// reason it is kept.
+#[test]
+fn a_session_whose_directory_cannot_be_read_is_named_in_the_hierarchy() {
+    use std::os::unix::fs::PermissionsExt;
+    let ws = Ws::new();
+    ws.init("fine", &[], &[]);
+    ws.init("hidden", &[], &[]);
+    ws.finish("fine");
+    let dir = ws.sessions().join("hidden");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&dir).is_ok();
+    let fine = ws.run(&["session", "hierarchy", "fine"], &[]);
+    let hidden = ws.run(&["session", "hierarchy", "hidden"], &[]);
+    let pinned = ws.run(&["session", "list", "--pinned"], &[]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: permissions don't bind
+    }
+    for out in [&fine, &hidden, &pinned] {
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    }
+    assert!(fine.stdout.starts_with("fine: kept"), "{}", fine.stdout);
+    for out in [&fine, &hidden] {
+        assert!(
+            out.stdout.contains("hidden") && out.stdout.contains("can't be read"),
+            "{}",
+            out.stdout
+        );
+    }
+}

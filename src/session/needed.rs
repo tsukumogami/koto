@@ -16,8 +16,9 @@
 //! Anything that can't be judged keeps the path: a session under it whose
 //! log or template can't be read, and a running one whose continues
 //! relation can't be read, are needed and named as unreadable. A session
-//! whose header can't be read may be anchored anywhere, so the answer is
-//! undecided unless another session already needs the path.
+//! whose header can't be read, its directory unreadable among the reasons,
+//! may be anchored anywhere, so the answer is undecided unless another
+//! session already needs the path.
 //!
 //! The caller can say the path's owner has ended (`--owner-ended`, which a
 //! workspace manager passes once it has read every session mapped to the
@@ -269,7 +270,7 @@ pub(crate) fn read_anchors(
     for name in names {
         let anchor = read_anchor(base, name);
         if anchor.is_err() {
-            return Err(path_index::header_cause(name));
+            return Err(path_index::unread_cause(base, name));
         }
         out.insert(name.clone(), anchor);
     }
@@ -416,9 +417,10 @@ fn judge(
     }
     if let Some(first) = undecided.first() {
         return Answer::Undecided(format!(
-            "can't decide{}: session {first}'s header can't be read, so where it is anchored is \
+            "can't decide{}: session {first}'s {} can't be read, so where it is anchored is \
              unknown",
-            count_note(undecided.len())
+            count_note(undecided.len()),
+            path_index::unread_part(base, first)
         ));
     }
     if let Some(why) = items.unread {
