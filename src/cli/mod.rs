@@ -1296,8 +1296,8 @@ pub enum SessionCommand {
     /// at most 200 bytes naming the session whose name sorts first and why,
     /// with how many need PATH, and 2 when it can't decide: PATH can't be
     /// resolved, the sessions directory can't be listed, or a session's
-    /// header can't be read. Reads this host's sessions directory only,
-    /// under either backend, and writes nothing.
+    /// directory or header can't be read. Reads this host's sessions
+    /// directory only, under either backend, and writes nothing.
     ///
     /// A running session's line reads `has an unfinished run; release it
     /// with koto cancel <name>`.
@@ -3640,6 +3640,10 @@ fn run_command(app: App) -> Result<()> {
                     }));
                 }
             };
+            session::warn_unread(
+                backend.local_base_dir(),
+                metadata.iter().map(|wf| wf.name.as_str()),
+            );
             if roots {
                 let filtered: Vec<_> = metadata
                     .into_iter()

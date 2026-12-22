@@ -41,7 +41,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::session::hierarchy::{is_session_entry, SessionFacts};
+use crate::session::hierarchy::{directory_unreadable, is_session_entry, SessionFacts};
 use crate::session::needed::read_header;
 use crate::session::state_file_name;
 use crate::session::validate::validate_session_id;
@@ -483,7 +483,9 @@ fn list_candidates(base: &Path) -> Result<(Vec<String>, bool), String> {
 }
 
 /// An lstat of session `name`'s state log: its witness and metadata, or
-/// `None` when it isn't a regular file.
+/// `None` when it isn't a regular file or can't be read. `None` never says
+/// the session is absent: it leaves the session unvouched, and
+/// [`is_session_entry`] decides whether there is one.
 fn log_now(base: &Path, name: &str) -> Option<(Witness, fs::Metadata)> {
     let meta = fs::symlink_metadata(base.join(name).join(state_file_name(name))).ok()?;
     meta.file_type()
@@ -984,9 +986,23 @@ pub struct Status {
     pub oversized: bool,
 }
 
-/// The cause `needed`'s notice gives when a session's header can't be read.
-pub fn header_cause(name: &str) -> String {
-    format!("the header of session {name} can't be read")
+/// What of session `name`, whose header couldn't be read, to name as
+/// unreadable: its directory, when that is what hides the header.
+pub fn unread_part(base: &Path, name: &str) -> &'static str {
+    if directory_unreadable(base, name) {
+        "directory"
+    } else {
+        "header"
+    }
+}
+
+/// Why a session couldn't be read, for `needed`'s notice and the listings'
+/// warnings: its header, or the directory that hides it.
+pub fn unread_cause(base: &Path, name: &str) -> String {
+    format!(
+        "the {} of session {name} can't be read",
+        unread_part(base, name)
+    )
 }
 
 /// Read the index's state for the sessions directory `base`, without
