@@ -636,10 +636,16 @@ pub struct DashboardArgs {
 
 #[derive(Subcommand)]
 pub enum ConfigCommand {
-    /// Print the value of a config key
+    /// Print the value of a config key. Secret keys print `<set>`, as in
+    /// `koto config list`, unless --show-secret is given
     Get {
         /// Dotted key path (e.g., session.backend)
         key: String,
+        /// Print the real value of session.cloud.access_key or
+        /// session.cloud.secret_key instead of `<set>`. decider.api_key is
+        /// never printed
+        #[arg(long)]
+        show_secret: bool,
     },
     /// Set a config key to a value
     Set {
@@ -4774,7 +4780,7 @@ fn handle_config(subcommand: ConfigCommand) -> Result<()> {
     use crate::config;
 
     match subcommand {
-        ConfigCommand::Get { key } if key == "machine.name" => {
+        ConfigCommand::Get { key, show_secret } if key == "machine.name" && !show_secret => {
             // User-level only: read straight from the user file, never
             // through the user and project merge.
             match crate::session::version::user_config_machine_name() {
@@ -4789,10 +4795,15 @@ fn handle_config(subcommand: ConfigCommand) -> Result<()> {
                 None => crate::exit::exit(1),
             }
         }
-        ConfigCommand::Get { key } => {
+        ConfigCommand::Get { key, show_secret } => {
             let resolved = config::resolve::load_config()?;
             config::warn_if_request_store_recursion_reserved(&resolved);
-            match config::get_value(&resolved, &key) {
+            let value = if show_secret {
+                config::get_secret_value(&resolved, &key)?
+            } else {
+                config::get_value(&resolved, &key)
+            };
+            match value {
                 Some(value) => {
                     println!("{}", value);
                     Ok(())
