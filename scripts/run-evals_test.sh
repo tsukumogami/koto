@@ -87,6 +87,8 @@ if "STUB_STORE_LOG" in os.environ:
     tool_env = {**os.environ, **lower, **settings.get("env", {})}
     with open(os.environ["STUB_STORE_LOG"], "w") as log:
         json.dump({"cleared_names_seen": sorted(n for n in os.environ if CLEARED.fullmatch(n)),
+                   "scripts_to_source": sorted(n for n in ("BASH_ENV", "CLAUDE_ENV_FILE")
+                                               if n in os.environ or tool_env.get(n)),
                    "home": os.environ["HOME"],
                    "process": open_session(os.environ, "eval-from-process-env"),
                    "tools": open_session(tool_env, "eval-from-settings-env"),
@@ -277,13 +279,15 @@ else not_ok "transcript is kept in the iteration directory"; fi
 # The caller's shell selects the cloud backend at a made-up endpoint, a koto
 # home, a sessions folder and a cache, and holds every other name
 # scripts/without-session-env.sh clears. A lower settings file sets the store
-# variables again. Neither may reach what an eval's koto uses.
+# variables again, and so does the script BASH_ENV and CLAUDE_ENV_FILE name.
+# None of them may reach what an eval's koto uses.
 caller="$WORK/caller"
 mkdir -p "$caller/koto-home" "$caller/sessions" "$caller/xdg" "$caller/settings-home" "$caller/settings-sessions"
+printf 'export KOTO_HOME=%q KOTO_SESSIONS_BASE=%q\n' "$caller/koto-home" "$caller/sessions" >"$caller/env.sh"
 export STUB_STORE_LOG="$WORK/store.json"
 STUB_SETTINGS_ENV=$(python3 -c 'import json,sys
 c = sys.argv[1]
-print(json.dumps({"KOTO_HOME": c + "/settings-home", "KOTO_SESSIONS_BASE": c + "/settings-sessions",
+print(json.dumps({"BASH_ENV": c + "/env.sh", "KOTO_HOME": c + "/settings-home", "KOTO_SESSIONS_BASE": c + "/settings-sessions",
   "KOTO_SESSION_BACKEND": "cloud", "KOTO_SESSION_CLOUD_ENDPOINT": "https://store.invalid",
   "KOTO_SESSION_CLOUD_BUCKET": "made-up", "KOTO_SESSION_CLOUD_REGION": "made-up",
   "KOTO_SESSION_CLOUD_ACCESS_KEY": "made-up", "KOTO_SESSION_CLOUD_SECRET_KEY": "made-up"}))' "$caller")
@@ -294,6 +298,7 @@ OUT=$(env HOME="$WORK/home" PATH="$WORK/bin:$PATH" STUB_MODES="skill-a:pass" STU
   KOTO_HOME="$caller/koto-home" KOTO_SESSIONS_BASE="$caller/sessions" \
   KOTO_SESSION_BACKEND=cloud KOTO_SESSION_CLOUD_ENDPOINT=https://store.invalid \
   KOTO_SESSION_CLOUD_BUCKET=made-up KOTO_SESSION_CLOUD_ACCESS_KEY=made-up KOTO_SESSION_CLOUD_SECRET_KEY=made-up \
+  BASH_ENV="$caller/env.sh" CLAUDE_ENV_FILE="$caller/env.sh" \
   KOTO_ANCHOR=x KOTO_DISPATCHER_ANCHOR=x KOTO_AUTHORITY=x CLAUDE_CODE_SESSION_ID=x KOTO_WORKFLOWS_DIR=x \
   KOTO_TICK_SESSION=x KOTO_WORKFLOWS_HOST_SESSION=x KOTO_DECIDER=x KOTO_DECIDER_API_KEY=x KOTO_DECIDER_ENDPOINT=x \
   "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
@@ -322,7 +327,23 @@ if [ "$(store 's["process"] == s["tools"]')" = True ] \
 else not_ok "the koto home is in the scratch dir and goes away with it" "$STORE"; fi
 if [ "$(store 's["home"]')" = "$WORK/home" ]; then ok "HOME is left alone, so sign-in and plugins are found as before"
 else not_ok "HOME is left alone, so sign-in and plugins are found as before" "$STORE"; fi
+if [ "$(store 's["scripts_to_source"]')" = "[]" ]; then ok "the session's shells get no script of the caller's to source"
+else not_ok "the session's shells get no script of the caller's to source" "$STORE"; fi
 expect_out "the run says which settings it can't override" "[Mm]anaged settings.*CLAUDE_ENV_FILE"
+expect_out "the run says a shell startup file can override it too" "zshenv"
+
+# koto takes a relative KOTO_HOME against each process's own directory, so the
+# home has to be absolute even when TMPDIR isn't.
+mkdir -p "$WORK/rel/tmp"
+OUT=$(cd "$WORK/rel" && env HOME="$WORK/home" PATH="$WORK/bin:$PATH" STUB_MODES="skill-a:pass" STUB_LOG="$WORK/stub.log" \
+  STUB_STORE_LOG="$WORK/rel.json" STUB_SETTINGS_ENV='{}' RUN_EVALS_PLUGINS_DIR="$WORK/plugins" TMPDIR=tmp \
+  "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
+RC=$?
+STORE=$(cat "$WORK/rel.json" 2>/dev/null)
+if [ "$RC" -eq 0 ] && [ "$(store 's["process"]["root"].startswith("/") and s["process"] == s["tools"]')" = True ] \
+   && [ -z "$(ls -A "$WORK/rel/tmp")" ]; then
+  ok "a relative TMPDIR still gives an absolute koto home"
+else not_ok "a relative TMPDIR still gives an absolute koto home" "$STORE"; fi
 
 # --- the model ----------------------------------------------------------------
 # With no EVAL_MODEL the runner's named default reaches the nested session, so

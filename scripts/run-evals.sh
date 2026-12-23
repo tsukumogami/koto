@@ -55,9 +55,14 @@
 #
 # Claude Code also sets variables from the env block of its settings files,
 # over the ones it was started with. The same koto home is therefore passed
-# with --settings, which outranks user, project and local settings. Two things
-# outrank it: managed settings, and a hook that writes CLAUDE_ENV_FILE. The
-# runner can't override either, and says so before it starts.
+# with --settings, which outranks user, project and local settings, along with
+# the local backend and empty cloud variables. BASH_ENV and an inherited
+# CLAUDE_ENV_FILE are dropped too: each names a script that the session's
+# shells may source, and that script could set the caller's store again.
+#
+# Three things the runner can't override: managed settings, a hook that writes
+# CLAUDE_ENV_FILE, and a file the user's shell always reads, such as ~/.zshenv.
+# It says so before it starts.
 #
 # Prerequisites: claude CLI, python3, skill-creator plugin installed
 
@@ -286,12 +291,14 @@ PYEOF
 # Print the --settings JSON that keeps an eval's koto in the koto home $1.
 # A settings env block can set a variable but not remove one. koto reads an
 # empty KOTO_SESSION_CLOUD_* as unset, but an empty KOTO_SESSIONS_BASE as the
-# current directory, so that one gets the path KOTO_HOME already implies.
+# current directory, so that one gets the path KOTO_HOME already implies. bash
+# reads an empty BASH_ENV as unset.
 store_settings() {
   python3 -c '
 import json, sys
 home = sys.argv[1]
-env = {"KOTO_HOME": home, "KOTO_SESSIONS_BASE": home + "/sessions", "KOTO_SESSION_BACKEND": "local"}
+env = {"KOTO_HOME": home, "KOTO_SESSIONS_BASE": home + "/sessions", "KOTO_SESSION_BACKEND": "local",
+       "BASH_ENV": ""}
 for name in ("ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY", "SECRET_KEY"):
     env["KOTO_SESSION_CLOUD_" + name] = ""
 print(json.dumps({"env": env}))
@@ -358,8 +365,9 @@ PYEOF
     return 3
   }
   echo "  koto store: $koto_home (removed when the run ends)"
-  echo "  This runner can't override managed settings or a hook that writes CLAUDE_ENV_FILE."
-  echo "  If either sets KOTO_HOME or KOTO_SESSIONS_BASE, the evals use that koto store instead."
+  echo "  This runner can't override managed settings, a hook that writes CLAUDE_ENV_FILE, or a"
+  echo "  file your shell always reads (such as ~/.zshenv). If one of them sets KOTO_HOME or"
+  echo "  KOTO_SESSIONS_BASE, the evals use that koto store instead."
   echo ""
 
   local claude_exit=0
@@ -407,7 +415,7 @@ This is iteration $iteration for the $skill_name skill.
 PROMPT
 )"
   (cd "$REPO_ROOT" && TMPDIR="$scratch" KOTO_HOME="$koto_home" \
-    bash "$SCRIPT_DIR/without-session-env.sh" claude -p "$prompt" --model "$EVAL_MODEL" \
+    env -u BASH_ENV -u CLAUDE_ENV_FILE bash "$SCRIPT_DIR/without-session-env.sh" claude -p "$prompt" --model "$EVAL_MODEL" \
     --permission-mode "$PERMISSION_MODE" --allowedTools Bash --add-dir "$scratch" \
     --settings "$settings" \
     --output-format stream-json --verbose >"$transcript") || claude_exit=$?

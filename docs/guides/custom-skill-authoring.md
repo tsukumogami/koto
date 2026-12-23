@@ -816,9 +816,10 @@ settings name.
 
 koto sessions the evals open go to a throwaway koto home that the script removes
 when the run ends, so they never land in your own store, even from a shell set to
-the cloud backend. Two things can override that, and the script says so before it
-starts: managed Claude Code settings, and a hook that writes `KOTO_HOME` or
-`KOTO_SESSIONS_BASE` to `CLAUDE_ENV_FILE`.
+the cloud backend. Three things can override that by setting `KOTO_HOME` or
+`KOTO_SESSIONS_BASE`, and the script says so before it starts: managed Claude Code
+settings, a hook that writes `CLAUDE_ENV_FILE`, and a file your shell always reads,
+such as `~/.zshenv`.
 
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every
