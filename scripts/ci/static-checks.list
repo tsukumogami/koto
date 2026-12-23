@@ -31,6 +31,7 @@ fmt | pr,push | * | - | cargo fmt --check
 # One of the five default checks in .claude/shirabe-extensions/work-on.md (the /work-on verification map); change both together.
 # Each package is linted under its own clippy.toml, so koto-session-reader
 # gets its write ban here as well as in the reader-write-guard entry.
+# The `macos-build` job of validate.yml runs the same command on macOS; change both together.
 clippy | pr,push | * | - | cargo clippy -p koto -p koto-session-reader -p koto-session-list --all-targets -- -D warnings
 
 # koto-session-reader reads the session store and must never write it.
