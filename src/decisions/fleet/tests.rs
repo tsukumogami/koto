@@ -5,6 +5,8 @@ use super::*;
 use crate::engine::types::{AnchorStarted, Event, ANCHOR_STARTED};
 use crate::session::fleet::{pointer_key, Listed};
 
+// The cloud store's own tests load it too.
+#[allow(clippy::duplicate_mod)]
 #[path = "../../../tests/support/fake_s3.rs"]
 mod fake_s3;
 
