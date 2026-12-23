@@ -21,9 +21,12 @@ Each JSON command runs through `scripts/without-session-env.sh`, which removes `
 every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_AUTHORITY`,
 `CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`, `KOTO_TICK_SESSION`, `KOTO_WORKFLOWS_HOST_SESSION`,
 `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY` and `KOTO_DECIDER_ENDPOINT` and refuses to start the command
-while any is still set, since the koto driving the gate or the session around it can set them. Each `cargo` command in the JSON also runs as `env CARGO_INCREMENTAL=0 cargo ...`,
-right after that script, so the suite's build leaves no `target/debug/incremental/` behind; an exported
-variable would not reach the suite, since koto runs a session's commands with a fixed environment. The
+while any is still set, since the koto driving the gate or the session around it can set them. Each JSON command that runs `cargo`, directly or through a script, also gets three settings from `env`
+right after that script. `CARGO_INCREMENTAL=0` leaves no `target/debug/incremental/` behind, and
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only` and `CARGO_PROFILE_TEST_DEBUG=line-tables-only` drop most debug info
+but keep file and line in backtraces. Give every such command the same three: one that differs makes cargo keep
+a second build of the same crates. They sit in the command because an exported variable would not reach the
+suite, since koto runs a session's commands with a fixed environment; a plain `cargo build` is unaffected. The
 commands below are listed without either prefix.
 
 ## Verification map
