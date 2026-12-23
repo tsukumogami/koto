@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use super::{ReplaceError, ReplaceErrorCode};
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
+use crate::session::cloud::CloudBackend;
 
 /// The version of `package.json` this build writes.
 pub const PACKAGE_VERSION: u32 = 1;
@@ -148,6 +149,138 @@ pub fn carries_key(key: &str) -> bool {
         && !crate::session::import_links::dropped_on_import(key)
         && key != crate::session::CARRY_COMPLETE_KEY
         && !key.starts_with("koto/anchor")
+}
+
+/// The prefix, under a session's `ctx`, every uncarried area starts with.
+pub const UNCARRIED_PREFIX: &str = "koto/children";
+
+/// The areas a successor's start-copy and a parent's carry-up write into a
+/// session's store without a log line, which neither [`gather`] nor the
+/// cloud copy reads: replacing a session that holds any of them would leave
+/// its decision copies, or the record that they arrived, behind.
+const UNCARRIED: [(&str, &str); 3] = [
+    (
+        crate::decisions::children::start_copy::OWED_AREA,
+        "its predecessor's start-copy into it is still owed; wait for it to finish (its next \
+         tick or `koto session ensure` finishes it), or run the `koto init --continues \
+         --supersede` that made it again",
+    ),
+    (
+        crate::decisions::children::start_copy::COMPLETE_AREA,
+        "it holds the completion marker of its predecessor's start-copy, which a replace \
+         doesn't carry yet; it can't be replaced until a replace carries it",
+    ),
+    (
+        crate::decisions::children::AREA,
+        "it holds decision copies in its children's area (a start-copy's or a carry-up's), \
+         which a replace doesn't carry yet; it can't be replaced until a replace carries them",
+    ),
+];
+
+/// One `copies` tie for each uncarried area that holds anything, given the
+/// session's store paths relative to its `ctx` (`/`-separated).
+pub fn uncarried_ties<'a>(name: &str, rels: impl IntoIterator<Item = &'a str>) -> Vec<Value> {
+    let mut held = [false; 3];
+    for rel in rels {
+        for (i, (area, _)) in UNCARRIED.iter().enumerate() {
+            if rel.len() > area.len() && rel.starts_with(area) && rel[area.len()..].starts_with('/')
+            {
+                held[i] = true;
+            }
+        }
+    }
+    UNCARRIED
+        .iter()
+        .zip(held)
+        .filter(|(_, h)| *h)
+        .map(|((area, why), _)| {
+            json!({
+                "kind": "copies",
+                "session": name,
+                "area": area,
+                "detail": format!("'{name}': {why}"),
+            })
+        })
+        .collect()
+}
+
+/// Every file under `ctx_dir`'s uncarried areas, as `ctx`-relative paths.
+/// An area that can't be read counts as held, so a replace never drops what
+/// it couldn't look at.
+pub fn uncarried_local(ctx_dir: &Path) -> Vec<String> {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) -> bool {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            let child = format!("{rel}/{}", entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {
+                    if !walk(&entry.path(), &child, out) {
+                        return false;
+                    }
+                }
+                Ok(_) => out.push(child),
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+    let mut out = Vec::new();
+    for (area, _) in UNCARRIED {
+        let dir = crate::decisions::store::key_path(ctx_dir, area);
+        if !walk(&dir, area, &mut out) {
+            out.push(format!("{area}/unreadable"));
+        }
+    }
+    out
+}
+
+/// [`uncarried_ties`] over the bucket's copy of `name` at `prefix`: one
+/// listing under the areas' shared prefix. A listing that fails refuses
+/// rather than reading as empty; `undone` is what the caller hasn't done
+/// yet ("written", "sealed"), for the message.
+pub(crate) fn uncarried_in_bucket(
+    cloud: &CloudBackend,
+    prefix: &str,
+    name: &str,
+    undone: &str,
+) -> Result<Vec<Value>, ReplaceError> {
+    let ctx = format!("{prefix}/{name}/ctx/");
+    let listed = cloud
+        .replace_list(&format!("{ctx}{UNCARRIED_PREFIX}"))
+        .map_err(|e| {
+            let mut refusal = ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!(
+                    "whether '{name}' holds decision copies a replace doesn't carry can't be \
+                     read from the bucket: {e:#}; nothing was {undone}"
+                ),
+            );
+            refusal.network = crate::session::cloud::is_network_failure(&e);
+            refusal
+        })?;
+    Ok(uncarried_ties(
+        name,
+        listed.iter().filter_map(|o| o.key.strip_prefix(&ctx)),
+    ))
+}
+
+/// The refusal of a session with `ties`; `undone` as in
+/// [`uncarried_in_bucket`].
+pub(crate) fn not_alone(name: &str, ties: Vec<Value>, undone: &str) -> ReplaceError {
+    let mut e = ReplaceError::new(
+        ReplaceErrorCode::NotAlone,
+        format!(
+            "'{name}' doesn't stand alone, so it can't be replaced; nothing was {undone}. \
+             Settle each tie listed in `ties` and run the replace again"
+        ),
+    );
+    e.listed = ties;
+    e
 }
 
 /// One file of the package, by its path under the session directory.

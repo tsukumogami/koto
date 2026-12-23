@@ -497,22 +497,36 @@ pub fn hops_to(store: &dyn SessionBackend, from: &str, to: &str) -> Reach {
 /// markers on disk, so it takes no lock, makes no network call and writes
 /// nothing; a session with no continues link costs one directory stat.
 pub fn run_predecessors(store: &dyn SessionBackend, session: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    run_predecessors_placed(store, session)
+        .into_iter()
+        .map(|(pred, _)| pred)
+        .collect()
+}
+
+/// [`run_predecessors`], each with the bucket prefix the continues link
+/// that names it records: `None` when the link records none (under the
+/// local backend it is `null`) or its body can't be read.
+pub fn run_predecessors_placed(
+    store: &dyn SessionBackend,
+    session: &str,
+) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
     let mut at = session.to_string();
     for _ in 0..MAX_SUPERSEDE_HOPS {
         let Ok(peers) = peers(store, &at, LinkKind::Continues) else {
             break;
         };
-        let Some((pred, _)) = peers.into_iter().next() else {
+        let Some((pred, body)) = peers.into_iter().next() else {
             break;
         };
-        if pred == session || out.contains(&pred) {
+        if pred == session || out.iter().any(|(p, _)| *p == pred) {
             break;
         }
         if !matches!(hops_to(store, &pred, session), Reach::Confirmed(_)) {
             break;
         }
-        out.push(pred.clone());
+        let prefix = body.and_then(|b| b.prefix.value().map(str::to_string));
+        out.push((pred.clone(), prefix));
         at = pred;
     }
     out

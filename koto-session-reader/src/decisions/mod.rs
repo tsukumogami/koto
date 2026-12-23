@@ -95,14 +95,60 @@ pub fn is_decision_area_key(key: &str) -> bool {
 /// ([`is_decision_area_key`]), the children area
 /// ([`is_children_area_key`]), the child-links area
 /// ([`is_child_links_key`]), the adopted-history area
-/// ([`is_adopted_area_key`]) or the supersede marker
-/// ([`marker::is_marker_key`]), each compared case-insensitively.
+/// ([`is_adopted_area_key`]), a successor's start-copy completion marker
+/// ([`is_start_complete_key`]) or owed signal ([`is_start_owed_key`]), a
+/// fenced session's owed record ([`is_start_record_key`]), or the
+/// supersede marker ([`marker::is_marker_key`]), each compared
+/// case-insensitively.
 pub fn is_write_once_key(key: &str) -> bool {
     is_decision_area_key(key)
         || is_children_area_key(key)
         || is_child_links_key(key)
         || is_adopted_area_key(key)
+        || is_start_complete_key(key)
+        || is_start_owed_key(key)
+        || is_start_record_key(key)
         || marker::is_marker_key(key)
+}
+
+/// Whether `key` is a fenced session's start-copy owed record,
+/// `koto/start-copy-owed`, or lies under it, compared case-insensitively.
+/// `koto init --supersede` writes the record in the predecessor before its
+/// supersede marker, naming the successor that owes itself the
+/// predecessor's decision copies, and the predecessor is kept on its word
+/// until the successor's completion marker lands, so no writer may change
+/// or remove it. A key under it is covered too, so nothing can put a
+/// directory where the record goes.
+pub fn is_start_record_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("start-copy-owed")
+}
+
+/// Whether `key` lies in the area a successor's start-copy owed signals
+/// land in, `koto/children-start-owed/`, compared case-insensitively. A
+/// signal says the successor's start-copy of the predecessor it names was
+/// owed; the completion marker for the same predecessor supersedes it. A
+/// later successor waits on its word, so no writer may change or remove
+/// one.
+pub fn is_start_owed_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("children-start-owed")
+}
+
+/// Whether `key` lies in the area a successor's start-copy completion
+/// markers land in, `koto/children-start-complete/`, compared
+/// case-insensitively. A marker says every entry of the predecessor's area
+/// is in the successor, and the predecessor is released on its word, so no
+/// writer may change or remove one.
+pub fn is_start_complete_key(key: &str) -> bool {
+    let mut parts = key.split('/');
+    let first = parts.next().unwrap_or("");
+    let second = parts.next().unwrap_or("");
+    first.eq_ignore_ascii_case("koto") && second.eq_ignore_ascii_case("children-start-complete")
 }
 
 /// Whether `key` lies in the area an inherit freezes the original's history
@@ -243,6 +289,34 @@ mod write_once_tests {
         assert!(!is_write_once_key("koto/links/held-by/a"));
         assert!(!is_write_once_key("koto/childrenx/a"));
         assert!(!is_write_once_key("notes/koto/children/a"));
+    }
+
+    #[test]
+    fn is_write_once_key_covers_start_complete_markers() {
+        assert!(is_start_complete_key("koto/children-start-complete/s-1"));
+        assert!(is_write_once_key("koto/children-start-complete/s-1"));
+        assert!(is_write_once_key("KOTO/Children-Start-Complete/s-1"));
+        assert!(!is_write_once_key("koto/children-start-completex/a"));
+        assert!(!is_write_once_key("notes/koto/children-start-complete/a"));
+    }
+
+    #[test]
+    fn is_write_once_key_covers_start_owed_signals() {
+        assert!(is_start_owed_key("koto/children-start-owed/s-1"));
+        assert!(is_write_once_key("koto/children-start-owed/s-1"));
+        assert!(is_write_once_key("KOTO/Children-Start-Owed/s-1"));
+        assert!(!is_write_once_key("koto/children-start-owedx/a"));
+        assert!(!is_write_once_key("notes/koto/children-start-owed/a"));
+    }
+
+    #[test]
+    fn is_write_once_key_covers_the_owed_record() {
+        assert!(is_start_record_key("koto/start-copy-owed"));
+        assert!(is_write_once_key("koto/start-copy-owed"));
+        assert!(is_write_once_key("KOTO/Start-Copy-Owed"));
+        assert!(is_write_once_key("koto/start-copy-owed/x"));
+        assert!(!is_write_once_key("koto/start-copy-owedx"));
+        assert!(!is_write_once_key("notes/koto/start-copy-owed"));
     }
 
     #[test]

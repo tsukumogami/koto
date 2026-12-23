@@ -31,7 +31,12 @@
 //!    listing doesn't already show follows. Until that is noted, only the
 //!    log counts as this attempt's there.
 //! 7. One listing of N's migration marker, then the floor read, then one read
-//!    of each child `--child-gone` named, the last reads before the seal.
+//!    of each child `--child-gone` named, then one listing of the areas a
+//!    replace doesn't carry: the last reads before the seal. A child puts its
+//!    decision copy into N with no log line, so the seal's If-Match can't see
+//!    one that landed since step 3. The listing narrows that window and
+//!    doesn't close it: a copy put between it and the seal, or by a child
+//!    that still routes to the sealed source, stays there (koto#1167).
 //! 8. The seal: N's log as read plus one `session_superseded` line, PUT
 //!    with If-Match E. A 412, or a PUT that failed with no clear answer, is
 //!    settled by reading the log again: this run's own fence means the seal
@@ -1994,6 +1999,7 @@ fn place_and_seal(
     still_gone(run, gone)?;
     let replaceable = replaceable_here(run, &rec.target, None, &cut.header);
     refuse_taken_here(run, &rec.target, &replaceable).map_err(|e| dead(e.stage("sealing")))?;
+    still_uncopied(run)?;
     let mut sealed = pulled.bytes().to_vec();
     if !sealed.ends_with(b"\n") {
         sealed.push(b'\n');
@@ -2101,6 +2107,20 @@ fn still_gone(run: &Run<'_>, gone: &Gone) -> Result<(), Box<(ReplaceError, bool)
     .stage("sealing");
     refusal.listed = vec![refused_name(&name, Some(&found))];
     Err(Box::new((refusal, false)))
+}
+
+/// List the areas a replace doesn't carry once more, so a decision copy
+/// that landed since the check refuses. The attempt is dropped then, since a
+/// copy doesn't go away by waiting, and kept when the listing failed.
+fn still_uncopied(run: &Run<'_>) -> Result<(), Box<(ReplaceError, bool)>> {
+    match package::uncarried_in_bucket(run.cloud, &run.src_prefix, &run.name, "sealed") {
+        Ok(ties) if ties.is_empty() => Ok(()),
+        Ok(ties) => Err(Box::new((
+            package::not_alone(&run.name, ties, "sealed").stage("sealing"),
+            false,
+        ))),
+        Err(e) => Err(Box::new((e.stage("sealing"), true))),
+    }
 }
 
 fn floor_unmet(run: &Run<'_>, why: String) -> ReplaceError {

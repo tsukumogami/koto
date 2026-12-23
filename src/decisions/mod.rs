@@ -73,6 +73,17 @@ pub const PACKETS_AREA: &str = "koto/packets";
 /// listings, then the GETs of the objects they list.
 pub(crate) const OBJECT_WORKERS: usize = 8;
 
+/// The variable the binary's tests set to inject a fault
+/// ([`crate::cli::decisions::fault`] lists the points).
+const FAULT_ENV: &str = "KOTO_TEST_DECISIONS_FAULT";
+
+/// Whether the test seam asks for the fault `point`: a debug build reads
+/// it, a release build never does. It lives here, not in the CLI, so the
+/// decisions layer can read it without depending on the CLI.
+pub(crate) fn fault(point: &str) -> bool {
+    cfg!(debug_assertions) && std::env::var(FAULT_ENV).as_deref() == Ok(point)
+}
+
 /// `run` over every item of `items`, at most `workers` threads at once,
 /// each result in its item's place, every item run whatever the others
 /// returned. Bucket reads and writes that don't depend on each other (a

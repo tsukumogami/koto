@@ -7923,6 +7923,12 @@ fn handle_next(
     // A back-reference its continues relation still owes goes up before
     // the tick pushes anything.
     backend.ensure_backref(&name);
+    // A successor's start-copy that `koto init --supersede` didn't finish
+    // runs again here, once its continues back-reference is in place. With
+    // no owed mark this is one `stat` and reads nothing of the
+    // predecessor's; a failure is a warning, and the mark stays for the
+    // next tick.
+    crate::decisions::children::start_copy::resume(backend, &name, "next");
 
     // Issue 15: wake-candidates pass + age-and-activity recovery.
     // Walks the coordinator's own session log for ChildDispatched

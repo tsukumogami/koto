@@ -2,13 +2,15 @@
 //! PREFIX]... [--expect-state STATE]`: open SUCC as the session that takes
 //! PRED's work over, and fence PRED so nothing drives it again.
 //!
-//! The command runs five steps in order, and the successor's session id is
+//! The command runs these steps in order, and the successor's session id is
 //! minted before anything is written:
 //!
 //! 1. **Check.** PRED's log is read. A fence already naming SUCC (same name
 //!    and session id, or SUCC's name when SUCC doesn't exist yet: a crash
 //!    between the fence and the create) makes this a re-run, which writes
-//!    the supersede marker if it is missing and goes on to step 3. A fence
+//!    the start-copy's owed record (unless SUCC already holds the
+//!    completion marker) and then the supersede marker, each only if it is
+//!    missing, and goes on to step 3. A fence
 //!    naming another session, a state other than `--expect-state`, SUCC
 //!    being PRED (`self`) or a supersede loop (`cycle`) refuse, exit 2,
 //!    with nothing written.
@@ -19,19 +21,44 @@
 //!    [`FENCE_LOCK_WAIT`]: a lock still held then exits 3
 //!    `fence_unavailable`, nothing written. The log is checked again under
 //!    the lock, so of two successors the first append wins. Then the
+//!    start-copy's owed record, `koto/start-copy-owed`
+//!    ([`crate::decisions::children::start_copy::OwedRecord`]), is written
+//!    create-only in PRED naming SUCC by name and id, and after it the
 //!    supersede marker, `koto/superseded-by` ([`crate::decisions::marker`]),
-//!    is written create-only in PRED, naming SUCC by name and id with the
-//!    fence's actor and time and that decision id. A marker that can't be
-//!    written exits 3 `persistence_error` before SUCC is created, and a
-//!    re-run writes it.
+//!    naming SUCC the same way with the fence's actor and time and that
+//!    decision id. The order rule: the owed record lands no later than the
+//!    marker, so nothing that sees PRED superseded can miss that its copies
+//!    are owed, and `koto session needed` keeps PRED from then until SUCC's
+//!    completion marker lands. A record or marker that can't be written
+//!    exits 3 `persistence_error` before SUCC is created, and a re-run
+//!    writes it.
 //! 3. **Create.** SUCC is created with the minted id and its continues
 //!    relation, unless an earlier run of this command already created it.
+//!    Then the start-copy is queued: the owed signal
+//!    `koto/children-start-owed/<PRED session id>` in SUCC, then the owed
+//!    mark `<koto root>/fleet/owed-start-copy/SUCC`, which SUCC's tick and
+//!    `koto session ensure` finish the copy of step 6 from.
 //! 4. **Carry.** Every key under each `--carry` prefix is copied from PRED
 //!    into SUCC, skipping keys SUCC already holds with the same value, and
 //!    then `koto/superseded-carry-complete` is written in SUCC. A re-run
 //!    that finds the marker carries nothing.
 //! 5. **Ring.** PRED's wake file is rung once, best-effort, so a waiter on
 //!    PRED looks again and finds the fence.
+//! 6. **Start-copy.** Every accepted entry of PRED's reserved decision-copy
+//!    area is put in SUCC, nested under PRED's name, then
+//!    `koto/children-start-complete/<PRED session id>` is written in SUCC
+//!    and the owed mark removed ([`crate::decisions::children::start_copy`]).
+//!    A re-run puts only what is missing; one that finds the completion
+//!    marker already there reports `"already_complete": true`. A line whose
+//!    area would pass 100,000 entries refuses `start_copy_over_cap`, exit 3,
+//!    with the mark left. A copy that didn't finish while the owed mark
+//!    couldn't be written on this host (whether or not the signal was)
+//!    refuses `start_copy_unrecorded`, exit 1: the mark is what SUCC's tick
+//!    and `koto session ensure` act on, so nothing else would finish it,
+//!    and running the same command again does. Any other failure is a
+//!    warning, the
+//!    output's `start_copy` is `"owed"`, and SUCC's next tick or `koto
+//!    session ensure` finishes it.
 //!
 //! Nothing is created before the fence, so every refusal writes nothing.
 //!
@@ -43,9 +70,9 @@
 //! pushed back with the fence appended, conditional on that ETag. A failed
 //! listing, a refused or failed conditional push, or a bucket that can't
 //! write conditionally, exits 3 `fence_unavailable` with nothing written;
-//! there is no unconditional fallback. The marker is then PUT beside PRED's
-//! state object with `If-None-Match: *`, and copied into this host's copy
-//! of PRED when it has one. Of two successors the first push wins; the
+//! there is no unconditional fallback. The owed record and then the marker
+//! are PUT beside PRED's state object with `If-None-Match: *`, and copied
+//! into this host's copy of PRED when it has one. Of two successors the first push wins; the
 //! other's push is refused, it reads the fence, and it refuses as it would
 //! at step 1. Step 4 reads the predecessor's manifest from the same prefix,
 //! skips the keys this host's copy of the successor already holds with the
@@ -65,7 +92,9 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::decisions::children::start_copy::{self, StartCopyError};
 use crate::decisions::marker::{self, SupersedeMarker};
+use crate::decisions::route::{Place, StoreReads};
 use crate::decisions::store;
 use crate::engine::persistence::{
     append_supersede_fence, derive_state_from_log, read_fence, superseded_by, FenceOutcome,
@@ -544,8 +573,10 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
 
     let fenced_now = rerun.is_none();
     let (fence, marker) = match rerun {
-        // A re-run writes the marker an earlier run was stopped before.
+        // A re-run writes the owed record and the marker an earlier run was
+        // stopped before, in that order.
         Some(fence) => {
+            owe_record_on_rerun(backend, pred, name, pulled.as_ref(), &fence);
             let marker = mark_on_rerun(backend, pred, name, pulled.as_ref(), &fence);
             (fence, marker)
         }
@@ -602,7 +633,17 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
                 Some(pulled) => fence_in_bucket(backend, pred, pulled, &fence),
                 None => fence_locally(backend, pred, &pred_log, &fence),
             };
-            // 2b. The marker, after the fence and before the create.
+            // 2a. The start-copy's owed record, after the fence and before
+            // the marker. The owed record lands no later than the marker:
+            // `koto session needed` releases a superseded predecessor once
+            // nothing records its copies as owed, so a marker seen before
+            // the record (between here and the signal of step 3b) would
+            // let it clear the predecessor while its copies are only here.
+            // A stop between the fence and the record leaves the fence
+            // alone, which `needed` reads as undecided and names this
+            // command to run again.
+            owe_record(backend, pred, name, pulled.as_ref(), &fence);
+            // 2b. The marker, after the record and before the create.
             let marker = SupersedeMarker::new(&fence, through);
             let written = write_marker(backend, pred, name, pulled.as_ref(), &marker);
             (fence, written)
@@ -636,6 +677,29 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         }
     }
 
+    // 3b. The start-copy's owed mark, before the carry can stop the
+    // command: from here on the copy is owed, and the successor's next tick
+    // or `koto session ensure` finishes it if this run doesn't.
+    let line = start_copy_line(backend, pred, name, &session_id, pulled.as_ref());
+    // Whether the copy is queued for retry: this line's mark is on this
+    // host. Tracked here, from what the writes answered, because step 6
+    // must refuse when the copy didn't finish and it isn't queued. The
+    // successor's tick and `koto session ensure` act on the mark alone, so
+    // without it P's owed record (step 2a) would keep P under `needed`
+    // while nothing ever finished the copy.
+    let mut owed_queued = false;
+    if let Ok(line) = &line {
+        match start_copy::owe(backend, line) {
+            Ok(()) => owed_queued = true,
+            Err(e) => {
+                eprintln!(
+                    "koto: warning: init: the start-copy's owed signal for '{name}' couldn't be \
+                     written: {e}"
+                );
+            }
+        }
+    }
+
     // 4. Carry.
     let from_bucket = pulled.as_ref().map(|p| BucketSource {
         prefix: &p.prefix,
@@ -663,6 +727,47 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         }
     }
 
+    // 6. Start-copy, after the ring so a refusal here never skips it. The
+    // cap refuses, and so does a copy that didn't finish with nothing
+    // recording it as owed. The successor exists and works, and any other
+    // failure is finished by its next tick or `koto session ensure`, so it
+    // is reported and the command succeeds.
+    let line_read = line.is_ok();
+    let start_copy = match line
+        .map_err(StartCopyError::Failed)
+        .and_then(|line| start_copy::run(backend, &line))
+    {
+        Ok(done) if done.already_complete => serde_json::json!({
+            "entries": done.entries,
+            "written": done.written,
+            "already_complete": true,
+        }),
+        Ok(done) => serde_json::json!({"entries": done.entries, "written": done.written}),
+        Err(StartCopyError::OverCap { entries, cap }) => refuse(
+            "start_copy_over_cap",
+            format!(
+                "--supersede: '{pred}' is fenced and '{name}' exists, but the start-copy was \
+                 refused: '{name}''s decision-copy area would hold {entries} entries across its \
+                 line, more than the cap of {cap}. No completion marker was written, and the \
+                 owed mark stays"
+            ),
+            super::EXIT_INFRASTRUCTURE,
+            serde_json::json!({"cap": cap, "entries": entries}),
+        ),
+        Err(e) => {
+            // `run` writes the signal and the mark first, so any failure
+            // past that step leaves the mark on this host; only
+            // `Unrecorded` (or a line that couldn't be built, so `run`
+            // never ran) says it didn't get that far.
+            let run_queued = line_read && !matches!(e, StartCopyError::Unrecorded(_));
+            if !owed_queued && !run_queued {
+                refuse_start_copy_unrecorded(pred, name, &e);
+            }
+            start_copy::warn_owed("init", name, &e);
+            serde_json::json!("owed")
+        }
+    };
+
     let (_, events) = backend
         .read_events(name)
         .map_err(|e| anyhow::anyhow!("failed to read '{name}': {e}"))?;
@@ -674,6 +779,7 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         "carried": carried,
         "forward": name,
         "marker": marker.as_str(),
+        "start_copy": start_copy,
     });
     super::add_environment_report(&mut out, environment_report.as_ref());
     println!("{}", serde_json::to_string(&out)?);
@@ -835,6 +941,135 @@ fn local_of(backend: &Backend) -> &crate::session::local::LocalBackend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
     }
+}
+
+/// The start-copy's line: `pred` where routing places it (the prefix it was
+/// pulled from under the cloud backend) with the session id its log's
+/// header carries, and the successor `name` with the id the fence minted.
+/// `Err` when the predecessor's session id can't be read.
+fn start_copy_line(
+    backend: &Backend,
+    pred: &str,
+    name: &str,
+    session_id: &str,
+    pulled: Option<&PulledState>,
+) -> Result<start_copy::Line, String> {
+    let (place, sid) = match pulled {
+        Some(pulled) => (Place::new(pulled.prefix.clone(), pred), pulled.session_id()),
+        None => (
+            Place::new("", pred),
+            backend.read_header(pred).ok().map(|h| h.session_id),
+        ),
+    };
+    let pred_sid = sid
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("'{pred}''s session id can't be read"))?;
+    Ok(start_copy::Line {
+        pred: place,
+        pred_sid,
+        succ: StoreReads::new(backend).local_place(name),
+        succ_sid: session_id.to_string(),
+    })
+}
+
+/// The refusal for a start-copy that didn't finish and couldn't be queued
+/// for retry on this host: the owed mark, which the successor's tick and
+/// `koto session ensure` act on, wasn't written, whether or not the owed
+/// signal was. Left as a warning, nothing would finish the copy, and the
+/// predecessor's owed record would keep it under `koto session needed`
+/// indefinitely. A re-run finds the fence naming
+/// the successor, skips the create and the finished carry, and writes the
+/// mark and the copy again. Exit 1: the same command clears it once the
+/// write that failed succeeds. The cause goes to stderr only, since it may
+/// hold the bucket's own text.
+fn refuse_start_copy_unrecorded(pred: &str, name: &str, e: &StartCopyError) -> ! {
+    eprintln!("koto: init: the start-copy of '{name}' couldn't be queued for retry: {e}");
+    refuse(
+        "start_copy_unrecorded",
+        format!(
+            "--supersede: '{pred}' is fenced and '{name}' exists, but the start-copy didn't \
+             finish and couldn't be queued for retry on this host, so nothing would finish it \
+             later. Run the same command again to finish it"
+        ),
+        EXIT_RETRYABLE,
+        serde_json::json!({"superseded": pred, "name": name, "retryable": true}),
+    )
+}
+
+/// `pred` where its owed record and marker go: the prefix it was pulled
+/// from under the cloud backend, else this host's store.
+fn pred_place(pred: &str, pulled: Option<&PulledState>) -> Place {
+    match pulled {
+        Some(pulled) => Place::new(pulled.prefix.clone(), pred),
+        None => Place::new("", pred),
+    }
+}
+
+/// Step 2a: write the start-copy's owed record in `pred`, naming the
+/// successor the fence names, where the marker goes: in the bucket beside
+/// `pred`'s state object under the cloud backend, else in this host's store
+/// ([`start_copy::write_record`]). The same record already there is left
+/// as it is. A write that fails refuses `persistence_error`, exit 3,
+/// before the marker: a re-run finds the fence and writes both.
+fn owe_record(
+    backend: &Backend,
+    pred: &str,
+    name: &str,
+    pulled: Option<&PulledState>,
+    fence: &SupersedeFence,
+) {
+    let record = start_copy::OwedRecord::new(&fence.by, &fence.by_session_id);
+    if let Err(why) = start_copy::write_record(backend, &pred_place(pred, pulled), &record) {
+        refuse(
+            "persistence_error",
+            format!(
+                "--supersede: '{pred}' is fenced for '{name}', but the record that its start-copy \
+                 is owed couldn't be written: {why}. Run the same command again to write it and \
+                 finish"
+            ),
+            super::EXIT_INFRASTRUCTURE,
+            serde_json::Value::Null,
+        );
+    }
+}
+
+/// Step 2a on a re-run: write the owed record an earlier run didn't, unless
+/// the successor already holds the completion marker, so a copy that is
+/// done gets no record to keep `pred` on. An earlier run may have stopped
+/// between the fence and the record, or been made by a koto that wrote no
+/// record, with the marker in place and the copy unfinished; without the
+/// record `koto session needed` would judge `pred` by the successor's owed
+/// signal alone, which a failed write may have left out. A completion
+/// marker that can't be read writes the record anyway: it never keeps
+/// `pred` once the marker is found.
+///
+/// A record already there is left unread: only a run of this command writes
+/// one, after the fence, naming the successor that fence names, which is
+/// this one. It is asked about with a `stat` or one listing of its key
+/// ([`start_copy::has_record`]) rather than read, because a re-run is how a
+/// stopped carry finishes, and it should read again only the keys that
+/// carry still lacks, not `pred`'s context in the bucket. A check that
+/// can't answer goes on to the create-only write, which settles it.
+fn owe_record_on_rerun(
+    backend: &Backend,
+    pred: &str,
+    name: &str,
+    pulled: Option<&PulledState>,
+    fence: &SupersedeFence,
+) {
+    if start_copy::has_record(backend, &pred_place(pred, pulled)) == Ok(true) {
+        return;
+    }
+    if backend.exists(name) {
+        if let Ok(line) = start_copy_line(backend, pred, name, &fence.by_session_id, pulled) {
+            if start_copy::complete_in(backend, &line.succ, &line.pred_sid)
+                == start_copy::Complete::Present
+            {
+                return;
+            }
+        }
+    }
+    owe_record(backend, pred, name, pulled, fence);
 }
 
 /// The refusal for a marker that couldn't be written once the fence is in
