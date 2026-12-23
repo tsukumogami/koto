@@ -5,6 +5,9 @@ use super::*;
 use crate::engine::types::{AnchorStarted, Event, ANCHOR_STARTED};
 use crate::session::fleet::{pointer_key, Listed};
 
+#[path = "../../../tests/support/fake_s3.rs"]
+mod fake_s3;
+
 const PA: &str = "aaaaaaaaaaaaaaaa";
 const PB: &str = "bbbbbbbbbbbbbbbb";
 
@@ -701,6 +704,39 @@ fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
     assert!(
         asked.is_empty(),
         "the below walk must read local copies only, but it asked the bucket: {asked:?}"
+    );
+}
+
+/// The search for a raiser the walk never placed stops at the lookups'
+/// limit and names it, where trying all of these prefixes takes most of a
+/// minute.
+#[test]
+fn the_search_for_a_raiser_with_no_known_place_stops_at_the_limit() {
+    use crate::session::cloud::test_support::cloud_backend_at;
+    use questions::QuestionHost;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let s3 = fake_s3::FakeS3::start("test-bucket");
+    let cloud = cloud_backend_at(&tmp.path().join("sessions"), s3.endpoint());
+    let backend = Backend::Cloud(cloud);
+    s3.set_latency(Duration::from_millis(100));
+    let placed = questions::Placed {
+        backend: &backend,
+        near: (0..40)
+            .map(|i| crate::decisions::route::Place::new(format!("{i:016x}"), format!("w{i}")))
+            .collect(),
+    };
+    let started = Instant::now();
+    let timed = Timed::new(placed, Some(started + Duration::from_secs(1)));
+    assert!(timed.raiser_tree("nowhere").is_none());
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert_eq!(
+        timed.missed.into_inner(),
+        BTreeMap::from([(
+            "nowhere".to_string(),
+            "the read's deadline left no time to look for it".to_string()
+        )])
     );
 }
 

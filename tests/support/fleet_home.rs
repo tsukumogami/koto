@@ -464,12 +464,20 @@ fn packet(bytes: &[u8]) -> String {
 /// session id. Planting copies keeps a wide tree from costing several koto
 /// runs a child.
 pub fn widen(p: &Pair, n: usize) {
-    let own = format!(
-        "{}/{}/koto-{}.state.jsonl",
-        prefix_of(&p.s3, &p.b, &p.child),
-        p.child,
-        p.child
-    );
+    copies(p, n, |own, _| own.to_string());
+}
+
+/// [`widen`], with each copy under a workspace prefix of its own, as
+/// children dispatched into a clone each have.
+pub fn widen_apart(p: &Pair, n: usize) {
+    copies(p, n, |own, i| format!("{}{i:04x}", &own[..own.len() - 4]));
+}
+
+/// `n` - 1 copies of the one child, the `i`th under `prefix_for(own, i)`
+/// where `own` is the child's prefix.
+fn copies(p: &Pair, n: usize, prefix_for: impl Fn(&str, usize) -> String) {
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    let own = format!("{bp}/{}/koto-{}.state.jsonl", p.child, p.child);
     let log = String::from_utf8(p.s3.object(&own).expect("the child's state")).unwrap();
     let header: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     let id = header["session_id"].as_str().unwrap();
@@ -485,7 +493,12 @@ pub fn widen(p: &Pair, n: usize) {
     for i in 1..n {
         let name = format!("{}-{i:03}", p.child);
         let copy_id = format!("{}{i:04}", &id[..id.len() - 4]);
-        let rename = |s: &str| s.replace(&p.child, &name).replace(id, &copy_id);
+        let prefix = prefix_for(&bp, i);
+        let rename = |s: &str| {
+            s.replace(&p.child, &name)
+                .replace(id, &copy_id)
+                .replace(&bp, &prefix)
+        };
         for (key, body) in &objects {
             p.s3.put(&rename(key), rename(body).as_bytes());
         }

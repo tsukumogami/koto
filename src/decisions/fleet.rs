@@ -1645,13 +1645,12 @@ impl<'a> Timed<'a> {
         raiser: &str,
         find: impl FnOnce(&Until, &super::route::Place) -> T,
     ) -> T {
-        use super::route::TreeReads;
         let reads = Until {
             reads: super::route::StoreReads::new(self.placed.backend),
             end: self.end,
             failed: RefCell::default(),
         };
-        let found = match reads.locate(raiser, &self.placed.near) {
+        let found = match self.start(&reads, raiser) {
             Ok(Some(start)) => find(&reads, &start),
             _ => T::default(),
         };
@@ -1662,6 +1661,21 @@ impl<'a> Timed<'a> {
                 .or_insert(why);
         }
         found
+    }
+
+    /// Where `raiser` stands: in this host's store when it is there, else
+    /// where the walk found it. Only a raiser the walk didn't reach is
+    /// searched for, since that tries every prefix of the tree in turn.
+    fn start(&self, reads: &Until, raiser: &str) -> Result<Option<super::route::Place>, String> {
+        use super::route::TreeReads;
+        if let Backend::Cloud(cloud) = self.placed.backend {
+            if !cloud.local().exists(raiser) {
+                if let Some(at) = self.placed.near.iter().find(|p| p.name == raiser) {
+                    return Ok(Some(at.clone()));
+                }
+            }
+        }
+        reads.locate(raiser, &self.placed.near)
     }
 }
 
@@ -1736,7 +1750,17 @@ impl super::route::TreeReads for Until<'_> {
         name: &str,
         near: &[super::route::Place],
     ) -> Result<Option<super::route::Place>, String> {
-        self.ask(|r| r.locate(name, near))
+        if self.end.is_none() || near.is_empty() {
+            return self.ask(|r| r.locate(name, near));
+        }
+        // One place at a time, so the search looks at the time between
+        // them: over all of `near` at once it asks for every prefix first.
+        for at in near {
+            if let Some(found) = self.ask(|r| r.locate(name, std::slice::from_ref(at)))? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     fn superseded(&self, place: &super::route::Place) -> Result<Vec<super::route::Place>, String> {
