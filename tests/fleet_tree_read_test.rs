@@ -1026,3 +1026,49 @@ fn a_small_deadline_still_ends_a_tree_read_on_time() {
     assert_eq!(out.json()["code"], "read_deadline");
     assert!(took.as_secs() < 10, "took {took:?}");
 }
+
+#[test]
+fn raisers_looked_up_past_a_passed_deadline_are_named_not_waited_for() {
+    // An entry about a question sends the read looking for where its
+    // raiser stands, one raiser after another, once the walk is over. With
+    // enough of them on another machine that outlasts the command's
+    // deadline, which used to end the read with nothing.
+    let p = pair();
+    let identity = p.b.ask(&p.child, "which-region", "person:owner");
+    let id = identity.split_once('/').unwrap().1;
+    p.b.ok(&[
+        "decisions",
+        "settle-on-intent",
+        &p.child,
+        id,
+        "--in",
+        &p.child,
+        "--by",
+        "session",
+        "--words",
+        "go with the nearest",
+        "--source-link",
+        "https://example.invalid/m/1",
+    ]);
+    widen(&p, 24);
+    p.s3.set_latency(std::time::Duration::from_millis(400));
+    let read = p.a.ok(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "30"],
+    ));
+    assert_eq!(identities(&read).len(), 24);
+    let late: Vec<&Value> = unread(&read)
+        .iter()
+        .filter(|u| u["part"].as_str().unwrap().starts_with("place of "))
+        .collect();
+    assert!(!late.is_empty(), "every raiser was looked up in time");
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    for u in late {
+        let part = u["part"].as_str().unwrap();
+        assert!(
+            part.starts_with(&format!("place of {bp}/{}", p.child)),
+            "{u}"
+        );
+        assert_eq!(u["machine"], "machine-b", "{u}");
+    }
+}

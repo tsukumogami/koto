@@ -613,12 +613,20 @@ fn a_callers_deadline_only_ever_lengthens_the_walks() {
             listing: secs(200),
         }
     );
-    // The work after the walk makes bucket requests too, so what is left
-    // for it grows with the deadline, and is never under 5 s.
-    for passed in [26, 60, 300, 3600] {
-        let left = secs(passed) - Deadlines::within(secs(passed)).listing;
-        assert!(left >= secs(passed) / 5 && left >= secs(5), "{passed} s");
+    for passed in 1..=120 {
+        let d = Deadlines::within(secs(passed));
+        assert!(d.request >= DEADLINES.request, "{passed} s");
+        assert!(d.subtree >= DEADLINES.subtree, "{passed} s");
+        assert!(d.listing >= DEADLINES.listing, "{passed} s");
+        assert_eq!(d == DEADLINES, passed < 27, "{passed} s");
+        // The lookups after a lengthened walk get time of their own and
+        // stop with some left to answer in.
+        if let Some(lookups) = d.lookups() {
+            assert!(d.listing + secs(2) < lookups, "{passed} s");
+            assert!(lookups + secs(2) < secs(passed), "{passed} s");
+        }
     }
+    assert_eq!(DEADLINES.lookups(), None);
     // A deadline is read off a running clock, and a reason still shows it
     // in whole seconds.
     let ran = Deadlines::within(Duration::from_millis(299_873));
