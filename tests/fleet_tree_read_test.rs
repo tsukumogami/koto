@@ -670,6 +670,87 @@ fn a_stalled_child_is_named_unread_while_the_reachable_needs_still_list() {
     assert!(u["reason"].as_str().unwrap().contains("3 s"), "{u}");
 }
 
+/// Each question's raiser is checked for a close, which is nearly always
+/// absent. The S3 client answers a 404 by waiting a second and asking
+/// again, so a check that GETs what isn't there costs seconds a question,
+/// more when the questions are checked one after another (koto#1166).
+#[test]
+fn the_raisers_are_checked_for_a_close_together_and_nothing_is_asked_twice() {
+    let p = pair();
+    let mut raisers = vec![p.child.clone()];
+    for harness in ["second", "third"] {
+        raisers.push(p.b.child_of(harness, &p.top, &p.a, &p.s3));
+    }
+    for r in &raisers {
+        p.b.ask(r, "first-q", "person:owner");
+        p.b.ask(r, "second-q", "person:owner");
+    }
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    let markers: Vec<String> = raisers
+        .iter()
+        .map(|r| format!("{bp}/{r}/ctx/koto/closed"))
+        .collect();
+    // No marker's listing is answered until all three have been asked for.
+    p.s3.gather("LIST", &markers);
+    p.s3.clear_requests();
+    let started = std::time::Instant::now();
+    let read = p.a.fleet_read(&p.top);
+    let took = started.elapsed();
+
+    assert_eq!(identities(&read).len(), 6, "{read}");
+    assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
+    let mut asked = std::collections::BTreeMap::new();
+    for r in p.s3.requests() {
+        *asked.entry((r.method, r.key, r.list_prefix)).or_insert(0) += 1;
+    }
+    asked.retain(|_, times| *times > 1);
+    assert!(
+        asked.is_empty(),
+        "a read at the top of a session tree took {took:?} and asked again for {asked:#?}"
+    );
+    assert_eq!(p.s3.not_gathered(), vec![Vec::<String>::new()]);
+}
+
+#[test]
+fn a_close_check_the_bucket_doesnt_answer_is_named_unread_and_leaves_the_gate_alone() {
+    let p = pair();
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    p.s3.fail("LIST", &format!("{bp}/{}/ctx/koto/closed", p.child), 500);
+
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), vec![id], "{read}");
+    assert_eq!(read["items"][0]["raiser_ended"], false, "{read}");
+    let parts = unread(&read);
+    assert_eq!(parts.len(), 1, "{read}");
+    assert_eq!(parts[0]["part"], format!("close of {bp}/{}", p.child));
+    assert_eq!(parts[0]["machine"], "machine-b");
+    assert!(
+        parts[0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("whether the anchor closed couldn't be read"),
+        "{read}"
+    );
+
+    // The gate doesn't read whether a raiser ended.
+    let gate = p.a.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        &p.top,
+        "--gate",
+    ]);
+    assert_eq!(
+        gate.json()["unknown"],
+        serde_json::json!([]),
+        "{}",
+        gate.stdout
+    );
+}
+
 /// Opens `harness`'s anchor on `home`, observes it under `key` and closes
 /// it, so the next open of `harness` starts the family's next successor.
 fn close_anchor(home: &Home, anchor: &str, harness: &str, key: &str) {
