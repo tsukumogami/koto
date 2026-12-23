@@ -942,3 +942,87 @@ fn a_large_deadline_reads_every_child_of_a_wide_tree() {
     let listed: std::collections::BTreeSet<String> = identities(&read).into_iter().collect();
     assert_eq!(listed.len(), 150);
 }
+
+/// `koto decisions open --person owner --at <at>` with `extra` after it.
+fn owner_read<'a>(at: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["decisions", "open", "--person", "owner", "--at", at];
+    args.extend(extra);
+    args
+}
+
+#[test]
+fn a_child_that_never_answers_doesnt_hold_a_long_read() {
+    let p = pair();
+    p.b.ask(&p.child, "which-region", "person:owner");
+    widen(&p, 150);
+    let hung = format!("{}-077", p.child);
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    p.s3.stall(
+        "GET",
+        &format!("{bp}/{hung}/koto-{hung}.state.jsonl"),
+        std::time::Duration::from_secs(600),
+    );
+    let started = std::time::Instant::now();
+    let read = p.a.ok(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "65"],
+    ));
+    let took = started.elapsed();
+    let unread = unread(&read);
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert_eq!(unread[0]["part"], format!("{bp}/{hung}"));
+    assert_eq!(identities(&read).len(), 149);
+    // The listing would end at 60 s; the hung request ends at 9.
+    assert!(took.as_secs() < 40, "took {took:?}");
+}
+
+#[test]
+fn the_gate_passes_only_once_every_child_is_read() {
+    // Nothing waits on the owner anywhere, so only what went unread can
+    // keep the gate from passing.
+    let p = pair();
+    widen(&p, 150);
+    p.s3.set_latency(std::time::Duration::from_millis(600));
+    let cut = p.a.run(&owner_read(&p.top, &["--gate"]));
+    assert_eq!(cut.code, Some(1), "{}{}", cut.stdout, cut.stderr);
+    let verdict = cut.json();
+    assert_eq!(verdict["pass"], false);
+    assert_eq!(verdict["open"], serde_json::json!([]));
+    let unknown = verdict["unknown"].as_array().unwrap();
+    assert!(!unknown.is_empty(), "the default deadlines read it all");
+    for u in unknown {
+        assert!(
+            u["part"].as_str().is_some_and(|s| s.contains(&p.child)),
+            "{u}"
+        );
+        // Queued reads are cut by the listing's deadline, never by a
+        // subtree's that ran while they waited.
+        assert_eq!(
+            u["reason"], "the listing passed its 20 s deadline before this was read",
+            "{u}"
+        );
+    }
+
+    let whole =
+        p.a.run(&owner_read(&p.top, &["--gate", "--deadline-secs", "300"]));
+    let verdict = whole.json();
+    assert_eq!(verdict["unknown"], serde_json::json!([]));
+    assert_eq!(verdict["pass"], true, "{verdict}");
+    assert_eq!(whole.code, Some(0));
+}
+
+#[test]
+fn a_small_deadline_still_ends_a_tree_read_on_time() {
+    let p = pair();
+    widen(&p, 150);
+    p.s3.set_latency(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let out = p.a.run(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "5"],
+    ));
+    let took = started.elapsed();
+    assert_eq!(out.code, Some(4), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["code"], "read_deadline");
+    assert!(took.as_secs() < 10, "took {took:?}");
+}

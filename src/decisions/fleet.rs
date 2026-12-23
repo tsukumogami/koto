@@ -21,7 +21,7 @@
 //! Nothing here writes, to the bucket or to this host.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -60,8 +60,9 @@ const LEVEL_WORKERS: usize = 16;
 pub struct Deadlines {
     /// The longest one request to the bucket is waited for.
     pub request: Duration,
-    /// The longest the reads below one child of the position take,
-    /// counted from the first of them.
+    /// The longest the reads below one child of the position take, counted
+    /// from the first of them and only while one of them is under way: time
+    /// they all wait their turn in the walk's queue isn't the subtree's.
     pub subtree: Duration,
     /// The longest the whole listing takes, counted from the walk's start.
     pub listing: Duration,
@@ -73,6 +74,41 @@ pub const DEADLINES: Deadlines = Deadlines {
     subtree: Duration::from_secs(10),
     listing: Duration::from_secs(20),
 };
+
+/// What a walk given a deadline of its caller's leaves of it for the work
+/// after its last read, so the read answers, naming what it didn't reach,
+/// before the command's own deadline ends it with nothing.
+const ANSWER_MARGIN: Duration = Duration::from_secs(5);
+
+/// The longest one request is waited for however long the caller waits:
+/// the longest timeout koto gives any bucket request.
+const MAX_REQUEST: Duration = Duration::from_secs(60);
+
+/// The longest a listing takes however long the caller waits: a day, which
+/// no read needs, so any number of seconds a caller passes can be added to
+/// the clock.
+const MAX_LISTING: Duration = Duration::from_secs(24 * 3600);
+
+impl Deadlines {
+    /// The deadlines of a read whose caller said how long it will wait and
+    /// has `left` of that (koto#1038), never shorter than [`DEADLINES`].
+    ///
+    /// The listing takes all but [`ANSWER_MARGIN`]. A subtree that keeps
+    /// answering may take as long as the listing. A request keeps today's
+    /// share of the listing (3 s of 20), so a child that never answers
+    /// gives its worker back long before the listing ends.
+    pub fn within(left: Duration) -> Self {
+        let listing = left.saturating_sub(ANSWER_MARGIN).min(MAX_LISTING);
+        if listing <= DEADLINES.listing {
+            return DEADLINES;
+        }
+        Deadlines {
+            request: (listing * 3 / 20).min(MAX_REQUEST),
+            subtree: listing,
+            listing,
+        }
+    }
+}
 
 /// What a walk reads besides the tree itself.
 #[derive(Debug, Clone)]
@@ -192,13 +228,64 @@ enum Cut {
     Listing,
 }
 
-/// The deadlines one read is under: the listing's end, and the end of the
-/// subtree it is in once that subtree's first read began.
-#[derive(Debug, Clone, Copy)]
+/// How long one subtree's requests have been under way. The walk reads
+/// every subtree through one queue, so between two of its requests a
+/// subtree may wait for its siblings' turns; that wait isn't charged to it
+/// (koto#1038). Requests of one subtree running at once are charged once.
+#[derive(Debug, Default)]
+struct Subtree(Mutex<Spent>);
+
+#[derive(Debug, Default)]
+struct Spent {
+    /// How many of its requests are under way.
+    running: usize,
+    /// When the oldest unbroken run of them began.
+    since: Option<Instant>,
+    /// What the runs before it took.
+    before: Duration,
+}
+
+impl Subtree {
+    fn lock(&self) -> MutexGuard<'_, Spent> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn spent(&self) -> Duration {
+        let s = self.lock();
+        s.before + s.since.map_or(Duration::ZERO, |at| at.elapsed())
+    }
+
+    /// Charge the subtree until the guard is dropped.
+    fn begin(&self) -> UnderWay<'_> {
+        let mut s = self.lock();
+        s.running += 1;
+        s.since.get_or_insert_with(Instant::now);
+        UnderWay(self)
+    }
+}
+
+/// One request of a subtree, under way until this is dropped.
+struct UnderWay<'a>(&'a Subtree);
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.lock();
+        s.running -= 1;
+        if s.running == 0 {
+            if let Some(at) = s.since.take() {
+                s.before += at.elapsed();
+            }
+        }
+    }
+}
+
+/// The deadlines one read is under: the listing's end, and the subtree it
+/// is in, whose deadline counts from its first request.
+#[derive(Debug, Clone)]
 struct Clock {
     deadlines: Deadlines,
     listing_end: Instant,
-    subtree_end: Option<Instant>,
+    subtree: Option<Arc<Subtree>>,
 }
 
 impl Clock {
@@ -206,26 +293,26 @@ impl Clock {
         Clock {
             deadlines,
             listing_end: Instant::now() + deadlines.listing,
-            subtree_end: None,
+            subtree: None,
         }
     }
 
-    /// This clock with its subtree's deadline started now, unless one is
-    /// already running.
-    fn in_subtree(self) -> Self {
-        Clock {
-            subtree_end: self
-                .subtree_end
-                .or_else(|| Some(Instant::now() + self.deadlines.subtree)),
-            ..self
-        }
+    /// This clock in a subtree of its own, unless it is in one already.
+    fn in_subtree(mut self) -> Self {
+        self.subtree.get_or_insert_with(Arc::default);
+        self
+    }
+
+    /// What is left of the subtree's deadline; `None` outside a subtree.
+    fn subtree_left(&self) -> Option<Duration> {
+        let subtree = self.subtree.as_ref()?;
+        Some(self.deadlines.subtree.saturating_sub(subtree.spent()))
     }
 
     fn cut(&self) -> Option<Cut> {
-        let now = Instant::now();
-        if now >= self.listing_end {
+        if Instant::now() >= self.listing_end {
             Some(Cut::Listing)
-        } else if self.subtree_end.is_some_and(|end| now >= end) {
+        } else if self.subtree_left().is_some_and(|left| left.is_zero()) {
             Some(Cut::Subtree)
         } else {
             None
@@ -238,15 +325,9 @@ impl Clock {
         if let Some(cut) = self.cut() {
             return Err(cut);
         }
-        let now = Instant::now();
-        let mut wait = self
-            .deadlines
-            .request
-            .min(self.listing_end.saturating_duration_since(now));
-        if let Some(end) = self.subtree_end {
-            wait = wait.min(end.saturating_duration_since(now));
-        }
-        Ok(wait)
+        let listing_left = self.listing_end.saturating_duration_since(Instant::now());
+        let wait = self.deadlines.request.min(listing_left);
+        Ok(self.subtree_left().map_or(wait, |left| wait.min(left)))
     }
 
     fn reason(&self, cut: Cut) -> String {
@@ -283,6 +364,9 @@ impl Miss {
 }
 
 fn ask<T>(clock: &Clock, request: impl FnOnce(Duration) -> Result<T, String>) -> Result<T, Miss> {
+    // Charged from before the wait is measured, so a request that waits out
+    // what is left of its subtree finds the deadline passed.
+    let _under_way = clock.subtree.as_deref().map(Subtree::begin);
     let wait = clock.wait().map_err(|c| Miss::Cut(clock.reason(c)))?;
     request(wait).map_err(|e| match clock.cut() {
         Some(c) => Miss::Cut(clock.reason(c)),
@@ -392,11 +476,11 @@ impl Shared {
                         self.tree.nodes.push(node.clone());
                         self.queue.push_back(Task::Children {
                             node: node.clone(),
-                            clock,
+                            clock: clock.clone(),
                         });
                         self.queue.push_back(Task::Holds {
                             node: node.clone(),
-                            clock,
+                            clock: clock.clone(),
                         });
                         if self.read_decisions {
                             self.queue.push_back(Task::Decisions { node, clock });
@@ -454,9 +538,10 @@ pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
 /// decision areas read too.
 ///
 /// Each request waits at most `opts.deadlines.request`; the reads below
-/// one child of the position stop at `opts.deadlines.subtree` from the
-/// first of them, and the whole walk at `opts.deadlines.listing`. Every
-/// read a deadline cut, or that never started, is named unread with its
+/// one child of the position stop once they have been under way for
+/// `opts.deadlines.subtree`, and the whole walk, reads still queued
+/// included, at `opts.deadlines.listing` from its start. Every read a
+/// deadline cut, or that never started, is named unread with its
 /// machine, or [`MACHINE_NOT_KNOWN`] when no pointer for it was read.
 pub fn walk_with<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk) -> Tree {
     walk_from(bucket, root, opts, Clock::start(opts.deadlines))
@@ -474,9 +559,12 @@ fn walk_from<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk, clock: Clock) 
     shared.tree.nodes.push(root.clone());
     shared.queue.push_back(Task::Children {
         node: root.clone(),
-        clock,
+        clock: clock.clone(),
     });
-    shared.queue.push_back(Task::Holds { node: root, clock });
+    shared.queue.push_back(Task::Holds {
+        node: root,
+        clock: clock.clone(),
+    });
     let state = Mutex::new(shared);
     let wake = Condvar::new();
     let lock = || state.lock().unwrap_or_else(|p| p.into_inner());
@@ -558,7 +646,7 @@ fn run<B: FleetBucket>(bucket: &B, opts: &Walk, task: Task) -> Vec<Found> {
             size,
             clock,
         } => {
-            // A child of the position starts its subtree's deadline.
+            // A child of the position is a subtree of its own.
             let clock = clock.in_subtree();
             vec![child(bucket, &parent, &key, prefix, name, size, clock)]
         }
@@ -618,7 +706,7 @@ fn children<B: FleetBucket>(bucket: &B, node: &Node, clock: Clock) -> Vec<Found>
                 prefix,
                 name,
                 size: obj.size,
-                clock,
+                clock: clock.clone(),
             })),
             Err(reason) => out.push(Found::Unread(Unread::new(
                 MACHINE_NOT_KNOWN,
@@ -668,7 +756,7 @@ fn holds<B: FleetBucket>(bucket: &B, node: &Node, clock: Clock) -> Vec<Found> {
                 prefix,
                 name,
                 size: obj.size,
-                clock,
+                clock: clock.clone(),
             })),
             Err(reason) => out.push(Found::Unread(Unread::new(
                 &node.machine,
@@ -1087,13 +1175,10 @@ impl Combined {
 /// store ([`crate::session::origin::below`]) stand in for it, all on this
 /// machine. `position` must be a session or anchor in the local store;
 /// the caller has checked it.
-pub fn open_fleet(backend: &Backend, person: &str, position: &str) -> Combined {
-    open_fleet_with(backend, person, position, DEADLINES)
-}
-
-/// [`open_fleet`] under `deadlines`. The listing deadline covers the walk
-/// and the reads of the records aimed at each question that follow it.
-pub fn open_fleet_with(
+///
+/// The listing deadline of `deadlines` covers the walk and the reads of the
+/// records aimed at each question that follow it.
+pub fn open_fleet(
     backend: &Backend,
     person: &str,
     position: &str,
@@ -1102,7 +1187,7 @@ pub fn open_fleet_with(
     open_positions_with(backend, person, &[position.to_string()], deadlines)
 }
 
-/// [`open_fleet_with`] over several positions at once: one tree holding
+/// [`open_fleet`] over several positions at once: one tree holding
 /// each position and everything below it, and one read of the store, so a
 /// question reached from two positions is listed once and the store is
 /// read once whatever the count. `covered` lists `positions`.
@@ -1146,6 +1231,7 @@ fn open_positions_with(
             let names = &local_names;
             let this = &this_machine;
             let opts = &opts;
+            let clock = &clock;
             let (trees, reads) = std::thread::scope(|scope| {
                 let reads: Vec<_> = positions
                     .iter()
@@ -1162,7 +1248,7 @@ fn open_positions_with(
                     .map(|p| {
                         scope.spawn(move || {
                             let root = position_node(backend, p, &cloud.home(p), this);
-                            walk_from(cloud, root, opts, clock)
+                            walk_from(cloud, root, opts, clock.clone())
                         })
                     })
                     .collect();
@@ -1542,12 +1628,17 @@ pub fn family_members(backend: &Backend, position: &str) -> Vec<String> {
 /// [`open_fleet`] over `position`'s whole family ([`family_members`]), in
 /// one read: a question reached from two members is listed once, and
 /// `covered` lists every member read.
-pub fn open_family(backend: &Backend, person: &str, position: &str) -> Combined {
+pub fn open_family(
+    backend: &Backend,
+    person: &str,
+    position: &str,
+    deadlines: Deadlines,
+) -> Combined {
     open_positions_with(
         backend,
         person,
         &family_members(backend, position),
-        DEADLINES,
+        deadlines,
     )
 }
 

@@ -16,6 +16,8 @@ struct Mem {
     failing: Vec<String>,
     /// Keys (or listing prefixes) whose reads take this long to answer.
     stalls: Vec<(String, Duration)>,
+    /// How long every other read takes to answer.
+    latency: Duration,
 }
 
 impl Mem {
@@ -29,11 +31,10 @@ impl Mem {
     /// Wait as a stalled read of `key` would, at most `wait`; an error
     /// when the answer would come later than that.
     fn stall(&self, key: &str, wait: Duration) -> Result<(), String> {
-        let Some((_, d)) = self.stalls.iter().find(|(k, _)| k == key) else {
-            return Ok(());
-        };
-        std::thread::sleep((*d).min(wait));
-        if *d > wait {
+        let stalled = self.stalls.iter().find(|(k, _)| k == key);
+        let d = stalled.map_or(self.latency, |(_, d)| *d);
+        std::thread::sleep(d.min(wait));
+        if d > wait {
             return Err("no answer in time".to_string());
         }
         Ok(())
@@ -519,6 +520,103 @@ fn the_listing_stops_at_its_deadline_and_names_everything_not_read() {
     for u in &tree.unread {
         assert_eq!(u.machine, MACHINE_NOT_KNOWN);
     }
+}
+
+/// A position with `n` children, every read of the bucket taking 50 ms.
+fn wide(n: usize) -> Mem {
+    let m = Mem {
+        latency: Duration::from_millis(50),
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    for i in 0..n {
+        plant(&m, PB, &format!("anchor-w{i:03}"), PA, "anchor-a");
+    }
+    m
+}
+
+#[test]
+fn time_a_subtree_spends_queued_isnt_charged_to_it() {
+    // Each child needs 200 ms of reads, and waits about a second between
+    // its first two and its last two while every sibling's first two run.
+    let n = LEVEL_WORKERS * 10;
+    let opts = Walk {
+        deadlines: Deadlines {
+            request: Duration::from_secs(2),
+            subtree: Duration::from_millis(600),
+            listing: Duration::from_secs(30),
+        },
+        areas: Vec::new(),
+    };
+    let started = Instant::now();
+    let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
+    assert!(
+        started.elapsed() > Duration::from_secs(1),
+        "the children never queued, so this shows nothing"
+    );
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+    assert_eq!(tree.nodes.len(), n + 1);
+}
+
+#[test]
+fn reads_queued_past_the_listing_deadline_are_cut_there() {
+    // The same tree with a listing deadline its queue outlasts: a clock
+    // that stops while a subtree waits never carries the walk past it.
+    let n = LEVEL_WORKERS * 10;
+    let listing = Duration::from_millis(600);
+    let opts = Walk {
+        deadlines: Deadlines {
+            request: Duration::from_millis(500),
+            subtree: Duration::from_secs(30),
+            listing,
+        },
+        areas: Vec::new(),
+    };
+    let started = Instant::now();
+    let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
+    let took = started.elapsed();
+    assert!(took < listing + Duration::from_millis(400), "took {took:?}");
+    // Every child is either reached or named, and each one reached has
+    // what is below it named.
+    for i in 0..n {
+        let name = format!("anchor-w{i:03}");
+        let named = |part: String| tree.unread.iter().any(|u| u.part == part);
+        let child = format!("{PB}/{name}");
+        assert!(
+            named(child.clone())
+                || (names(&tree).contains(&name.as_str())
+                    && (named(format!("children of {child}"))
+                        || !tree.unread.iter().any(|u| u.part.ends_with(&child)))),
+            "{name} is neither reached nor named"
+        );
+    }
+    assert!(tree
+        .unread
+        .iter()
+        .any(|u| u.reason.contains("listing passed")));
+}
+
+#[test]
+fn a_callers_deadline_only_ever_lengthens_the_walks() {
+    let secs = Duration::from_secs;
+    for short in [0, 1, 5, 20, 25] {
+        assert_eq!(Deadlines::within(secs(short)), DEADLINES, "{short} s");
+    }
+    assert_eq!(
+        Deadlines::within(secs(305)),
+        Deadlines {
+            request: secs(45),
+            subtree: secs(300),
+            listing: secs(300),
+        }
+    );
+    assert_eq!(Deadlines::within(secs(3600)).request, secs(60));
+    // The most seconds the flag takes still make a clock.
+    let most = Deadlines::within(secs(u64::MAX));
+    assert!(Clock::start(most).cut().is_none());
+    let just_past = Deadlines::within(Duration::from_millis(25_001));
+    assert!(just_past.request >= DEADLINES.request);
+    assert!(just_past.subtree >= DEADLINES.subtree);
 }
 
 // ===== The sessions below the position on this host =====
