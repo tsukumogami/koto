@@ -576,18 +576,21 @@ fn reads_queued_past_the_listing_deadline_are_cut_there() {
     let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
     let took = started.elapsed();
     assert!(took < listing + Duration::from_millis(400), "took {took:?}");
-    // Every child is either reached or named, and each one reached has
-    // what is below it named.
+    // Every child is either reached or named. The first two reads of each
+    // take the whole listing, so no child's own children are read, and
+    // each one reached has them named.
     for i in 0..n {
         let name = format!("anchor-w{i:03}");
         let named = |part: String| tree.unread.iter().any(|u| u.part == part);
         let child = format!("{PB}/{name}");
+        let reached = names(&tree).contains(&name.as_str());
         assert!(
-            named(child.clone())
-                || (names(&tree).contains(&name.as_str())
-                    && (named(format!("children of {child}"))
-                        || !tree.unread.iter().any(|u| u.part.ends_with(&child)))),
+            reached || named(child.clone()),
             "{name} is neither reached nor named"
+        );
+        assert!(
+            !reached || named(format!("children of {child}")),
+            "{name}'s children weren't read and aren't named"
         );
     }
     assert!(tree
@@ -603,13 +606,23 @@ fn a_callers_deadline_only_ever_lengthens_the_walks() {
         assert_eq!(Deadlines::within(secs(short)), DEADLINES, "{short} s");
     }
     assert_eq!(
-        Deadlines::within(secs(305)),
+        Deadlines::within(secs(250)),
         Deadlines {
-            request: secs(45),
-            subtree: secs(300),
-            listing: secs(300),
+            request: secs(30),
+            subtree: secs(200),
+            listing: secs(200),
         }
     );
+    // The work after the walk makes bucket requests too, so what is left
+    // for it grows with the deadline, and is never under 5 s.
+    for passed in [26, 60, 300, 3600] {
+        let left = secs(passed) - Deadlines::within(secs(passed)).listing;
+        assert!(left >= secs(passed) / 5 && left >= secs(5), "{passed} s");
+    }
+    // A deadline is read off a running clock, and a reason still shows it
+    // in whole seconds.
+    let ran = Deadlines::within(Duration::from_millis(299_873));
+    assert_eq!(ran.listing, secs(239));
     assert_eq!(Deadlines::within(secs(3600)).request, secs(60));
     // The most seconds the flag takes still make a clock.
     let most = Deadlines::within(secs(u64::MAX));

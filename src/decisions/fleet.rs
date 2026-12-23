@@ -75,10 +75,14 @@ pub const DEADLINES: Deadlines = Deadlines {
     listing: Duration::from_secs(20),
 };
 
-/// What a walk given a deadline of its caller's leaves of it for the work
-/// after its last read, so the read answers, naming what it didn't reach,
-/// before the command's own deadline ends it with nothing.
-const ANSWER_MARGIN: Duration = Duration::from_secs(5);
+/// The share of a caller's deadline a walk leaves for the work after it: a
+/// fifth, so 5 s of 25, the least that lengthens anything, and 60 s of 300.
+/// It is a share and not a fixed time because that work isn't only local.
+/// Finding where an entry's raiser stands makes bucket requests, one after
+/// another, that the walk's clock doesn't bound, and the read has to answer,
+/// naming what it didn't reach, before the command's own deadline ends it
+/// with nothing.
+const ANSWER_SHARE: u32 = 5;
 
 /// The longest one request is waited for however long the caller waits:
 /// the longest timeout koto gives any bucket request.
@@ -93,12 +97,13 @@ impl Deadlines {
     /// The deadlines of a read whose caller said how long it will wait and
     /// has `left` of that (koto#1038), never shorter than [`DEADLINES`].
     ///
-    /// The listing takes all but [`ANSWER_MARGIN`]. A subtree that keeps
+    /// The listing takes all but one part in [`ANSWER_SHARE`], in whole
+    /// seconds, since a reason in `unread` shows it. A subtree that keeps
     /// answering may take as long as the listing. A request keeps today's
     /// share of the listing (3 s of 20), so a child that never answers
     /// gives its worker back long before the listing ends.
     pub fn within(left: Duration) -> Self {
-        let listing = left.saturating_sub(ANSWER_MARGIN).min(MAX_LISTING);
+        let listing = Duration::from_secs((left - left / ANSWER_SHARE).as_secs()).min(MAX_LISTING);
         if listing <= DEADLINES.listing {
             return DEADLINES;
         }

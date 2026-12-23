@@ -972,7 +972,7 @@ fn a_child_that_never_answers_doesnt_hold_a_long_read() {
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert_eq!(unread[0]["part"], format!("{bp}/{hung}"));
     assert_eq!(identities(&read).len(), 149);
-    // The listing would end at 60 s; the hung request ends at 9.
+    // The listing would end at 51 s; the hung request ends at 7.7.
     assert!(took.as_secs() < 40, "took {took:?}");
 }
 
