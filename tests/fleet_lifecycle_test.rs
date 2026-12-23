@@ -1197,3 +1197,41 @@ fn a_raiser_whose_lookup_fails_is_named_and_never_passes_the_gate() {
     let read = long(&["--format", "v1"]).json();
     assert!(named(&read["unread"]), "{read}");
 }
+
+#[test]
+fn a_carry_by_a_replaced_workflow_still_counts_on_the_other_machine() {
+    // A replace under the same name moves the workflow's live session to a
+    // prefix of its own, where no anchor is: only the place its anchor's
+    // pointer names leads up to the manager.
+    let f = fleet();
+    f.b.held("wf", &f.worker);
+    // A replace needs a version floor in effect; a day old is.
+    let floor = "koto-floor.v1.0.1.0";
+    f.s3.put(floor, b"");
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    f.s3.set_last_modified(floor, std::time::SystemTime::now() - day);
+    let out = f.b.run_env(
+        &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+        &["session", "replace", "wf"],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let to_top = format!("session:{}", f.top);
+    let id = identity_of(&raise_with(&f.b, "wf", "q", Some(&to_top), &[]));
+    let to_mgr = format!("session:{}", f.mgr);
+    written(&lifecycle(
+        &f.b,
+        "carry",
+        "wf",
+        &id,
+        "wf",
+        &["--to", &to_mgr, "--reason", "top is busy"],
+    ));
+    for extra in [&[][..], &["--deadline-secs", "300"]] {
+        let mut args = vec!["decisions", "open", "--person", "owner", "--at", &f.mgr];
+        args.push("--gate");
+        args.extend(extra);
+        let v = f.a.run(&args).json();
+        assert_eq!(v["open"][0]["identity"], id.as_str(), "{extra:?}: {v}");
+        assert_eq!(v["unknown"], serde_json::json!([]), "{extra:?}: {v}");
+    }
+}

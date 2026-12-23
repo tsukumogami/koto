@@ -144,6 +144,10 @@ impl Default for Walk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
     pub prefix: String,
+    /// The prefix the pointer to it named, which its links are read under:
+    /// `prefix`, unless a replace under the same name moved the live
+    /// session to one of its own.
+    pub linked_at: String,
     pub name: String,
     /// The machine the pointer to it named, or this machine for the
     /// position. A workflow reached through an anchor's holds pointer
@@ -890,6 +894,7 @@ fn child<B: FleetBucket>(
     if !record.names(&node.prefix, &node.name, &prefix) {
         return Found::Ignored;
     }
+    let linked_at = prefix.clone();
     let (prefix, (header, events, _)) = match followed(bucket, &clock, prefix, &name, read) {
         Ok(found) => found,
         Err(reason) => return unread(&machine, reason),
@@ -897,6 +902,7 @@ fn child<B: FleetBucket>(
     Found::Member(
         Node {
             prefix,
+            linked_at,
             name,
             machine,
             session_id: Some(header.session_id.clone()),
@@ -959,6 +965,7 @@ fn held<B: FleetBucket>(
         Ok(None) => return Found::Ignored,
         Err(miss) => return unread(miss.reason(reasons::HELD_LINK_READ)),
     }
+    let linked_at = prefix.clone();
     let (prefix, (header, events, _)) = match followed(bucket, &clock, prefix, &name, read) {
         Ok(found) => found,
         Err(reason) => return unread(reason),
@@ -966,6 +973,7 @@ fn held<B: FleetBucket>(
     Found::Held(
         Node {
             prefix,
+            linked_at,
             name,
             machine: anchor.machine.clone(),
             session_id: Some(header.session_id.clone()),
@@ -1413,8 +1421,8 @@ fn open_positions_with(
     let members: BTreeMap<&str, &Node> = tree.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
     let want = Recipient::Person(person.to_string());
     let mut index = Index::from_sessions_cut(sessions.clone(), cutoffs.clone());
-    // The writer rules find each raiser where the walk found it, on
-    // whichever machine that is.
+    // The writer rules find each raiser where the walk's pointer to it
+    // led, on whichever machine that is.
     let placed = questions::Placed {
         backend,
         near: tree
@@ -1423,7 +1431,12 @@ fn open_positions_with(
             .map(|n| super::route::Place::new(n.prefix.clone(), n.name.clone()))
             .collect(),
     };
-    let placed = Timed::new(placed, clock.lookups_end);
+    let starts = tree
+        .nodes
+        .iter()
+        .map(|n| (n.name.as_str(), n.linked_at.as_str()))
+        .collect();
+    let placed = Timed::new(placed, starts, clock.lookups_end);
     let runs = Runs::with_takeovers(&placed, takeovers);
 
     // The records aimed at each candidate question, wherever the bucket's
@@ -1630,12 +1643,18 @@ struct Timed<'a> {
 }
 
 impl<'a> Timed<'a> {
-    fn new(placed: questions::Placed<'a>, end: Option<Instant>) -> Self {
+    fn new(
+        placed: questions::Placed<'a>,
+        starts: BTreeMap<&'a str, &'a str>,
+        end: Option<Instant>,
+    ) -> Self {
         Timed {
             placed,
             end,
             missed: RefCell::default(),
         }
+    /// Each walked session's name and [`Node::linked_at`].
+    starts: BTreeMap<&'a str, &'a str>,
     }
 
     /// What `find` makes of `raiser`'s place, or `T::default()` when the
@@ -1644,6 +1663,7 @@ impl<'a> Timed<'a> {
         &self,
         raiser: &str,
         find: impl FnOnce(&Until, &super::route::Place) -> T,
+            starts,
     ) -> T {
         let reads = Until {
             reads: super::route::StoreReads::new(self.placed.backend),
@@ -1664,14 +1684,16 @@ impl<'a> Timed<'a> {
     }
 
     /// Where `raiser` stands: in this host's store when it is there, else
-    /// where the walk found it. Only a raiser the walk didn't reach is
-    /// searched for, since that tries every prefix of the tree in turn.
+    /// where the walk's pointer to it led, which holds the links up the
+    /// tree even after a replace moved the live session. Only a raiser the
+    /// walk didn't reach is searched for, since that tries every prefix of
+    /// the tree in turn.
     fn start(&self, reads: &Until, raiser: &str) -> Result<Option<super::route::Place>, String> {
         use super::route::TreeReads;
         if let Backend::Cloud(cloud) = self.placed.backend {
             if !cloud.local().exists(raiser) {
-                if let Some(at) = self.placed.near.iter().find(|p| p.name == raiser) {
-                    return Ok(Some(at.clone()));
+                if let Some(prefix) = self.starts.get(raiser) {
+                    return Ok(Some(super::route::Place::new(*prefix, raiser)));
                 }
             }
         }
@@ -2076,6 +2098,7 @@ pub fn question_in_tree(
 /// can use up the listing deadline the reads after it share (koto#889).
 ///
 /// A link this host's copy lacks (written to a local session from another
+                    linked_at: root.prefix.clone(),
 /// machine and not pulled yet) isn't seen here, and this function drops
 /// that session silently. It joins the tree only through the bucket walk
 /// (`walk_from`), when a children pointer the walk verifies names it;
@@ -2198,6 +2221,7 @@ fn candidates<'i>(
                 kind,
                 anomalies: r.anomalies.iter().map(|a| a.to_json()).collect(),
                 beyond,
+        linked_at: prefix.to_string(),
             })
         })
         .collect()

@@ -114,6 +114,7 @@ fn quick() -> Walk {
 fn root(prefix: &str, name: &str) -> Node {
     Node {
         prefix: prefix.to_string(),
+        linked_at: prefix.to_string(),
         name: name.to_string(),
         machine: "here".to_string(),
         session_id: Some(format!("sid-{name}")),
@@ -729,7 +730,8 @@ fn the_search_for_a_raiser_with_no_known_place_stops_at_the_limit() {
             .collect(),
     };
     let started = Instant::now();
-    let timed = Timed::new(placed, Some(started + Duration::from_secs(1)));
+    let limit = Some(started + Duration::from_secs(1));
+    let timed = Timed::new(placed, BTreeMap::new(), limit);
     assert!(timed.raiser_tree("nowhere").is_none());
     let took = started.elapsed();
     assert!(took < Duration::from_secs(4), "took {took:?}");
@@ -805,6 +807,9 @@ fn a_replaced_child_or_held_workflow_is_reached_at_its_live_session() {
     assert_eq!(at("anchor-b").prefix, b);
     assert_eq!(at("anchor-b").session_id.as_deref(), Some("sid-b2"));
     assert_eq!(at("wf").prefix, wf);
+    // Its links stay where the pointers name them.
+    assert_eq!(at("anchor-b").linked_at, PB);
+    assert_eq!(at("wf").linked_at, PB);
     assert_eq!(at("wf").session_id.as_deref(), Some("sid-wf2"));
 
     // A successor that doesn't check out is named unread, not taken.
