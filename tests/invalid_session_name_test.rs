@@ -15,6 +15,7 @@ mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
+use koto::session::{local::LocalBackend, SessionBackend};
 use std::path::{Path, PathBuf};
 
 use fake_s3::FakeS3;
@@ -278,4 +279,60 @@ fn the_refusal_keeps_each_verbs_error_shape() {
     let (code, body) = run("init {} --template /nonexistent");
     assert_eq!((code, &body["command"]), (2, &"init".into()));
     assert!(body["allowed_pattern"].is_string(), "{body}");
+    let (code, body) = run("init {} --template /nonexistent --continues p --supersede");
+    assert_eq!((code, &body["code"]), (2, &"invalid_usage".into()));
+}
+
+/// A run under a letter-led name with a `~` exists: rewinding a batch parent
+/// used to rename its children to `<parent>~<N>.<task>`, through the store's
+/// `relocate`. The refusal leaves such a run readable and drivable.
+#[test]
+fn a_run_under_an_epoch_branch_name_is_read_and_driven() {
+    let host = Host::new();
+    let template = host.work().join("t.md");
+    std::fs::write(
+        &template,
+        "---\nname: t\nversion: \"1.0\"\ninitial_state: work\nstates:\n  work:\n    \
+         accepts:\n      marker:\n        type: enum\n        required: true\n        \
+         values: [done]\n    transitions:\n      - target: done\n        when:\n          \
+         marker: done\n  done:\n    terminal: true\n---\n\n## work\n\nWork.\n\n## done\n\nDone.\n",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let out = host.run(&args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = |text: String| -> serde_json::Value { serde_json::from_str(&text).unwrap() };
+    let template = template.to_str().unwrap();
+    run(&["init", "parent", "--template", template]);
+    let child = ["init", "parent.task", "--template", template];
+    run(&[&child[..], &["--parent", "parent"]].concat());
+    let name = "parent~1.task";
+    LocalBackend::with_base_dir(host.sessions())
+        .relocate("parent.task", name)
+        .unwrap();
+
+    assert_eq!(json(run(&["status", name]))["current_state"], "work");
+    assert_eq!(json(run(&["next", name]))["state"], "work");
+    run(&["context", "add", name, "k", "--from-file", template]);
+    run(&["context", "exists", name, "k"]);
+    assert!(run(&["context", "get", name, "k"]).contains("## work"));
+    assert!(run(&["context", "list", name]).contains("\"k\""));
+    assert!(run(&["session", "dir", name]).contains(name));
+    run(&["session", "flush", name]);
+    run(&["decisions", "list", name]);
+    let done = json(run(&[
+        "next",
+        name,
+        "--with-data",
+        r#"{"marker":"done"}"#,
+        "--no-cleanup",
+    ]));
+    assert_eq!(done["action"], "done", "{done}");
+    assert_eq!(json(run(&["rewind", name]))["state"], "work");
+    run(&["cancel", name]);
+    run(&["session", "cleanup", name]);
+    assert!(!host.sessions().join(name).exists());
 }

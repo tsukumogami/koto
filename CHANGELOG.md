@@ -897,13 +897,30 @@ to `0.9.x`).
   the cloud backend, an empty name (or `.`) resolved to the sessions
   directory itself, so commands such as `koto status ""` made bucket
   requests and left `cloud-check.json` or `cloud-writers.lock` there. Every
-  command that takes a session name now refuses one no session can have,
-  with exit 2 (`koto wait` keeps its exit 1), before any request or write,
-  and no per-session file can be written to the sessions directory itself.
-  `koto context list ""`, `koto session dir ""`, `koto session flush ""` and
-  `koto workflows --children ""` used to exit 0. `koto session needed` now
-  passes over a regular file in the sessions directory, so a host with a
-  stray `cloud-check.json` gets its index back with the file still there.
+  command that takes a session name now refuses one no session can have
+  before any request or write, and no per-session file can be written to the
+  sessions directory itself. `koto session needed` now passes over a regular
+  file in the sessions directory, so a host with a stray `cloud-check.json`
+  gets its index back with the file still there.
+
+  The refusal exits 2 on either backend, which changes the exit code of these
+  commands for an invalid name:
+  - From 0: `koto context list`, `koto session dir`, `koto session flush`,
+    `koto workflows --children`, `koto workflows publish --session` and
+    `koto dashboard --once`.
+  - From 1: `koto context exists`, whose 1 still means the key isn't there,
+    `koto cancel`, `koto rewind`, `koto decisions record`,
+    `koto decider answer`, `koto disputes record`, `koto overrides record`,
+    `koto review record`, `koto init --parent`,
+    `koto session cleanup`, `koto session rebind`, `koto session resolve`,
+    `koto session start` (its name and its `--parent`), `koto session update`,
+    and, under the cloud backend, `koto session import`.
+  - From 3: `koto context get`.
+
+  Every other command this check covers already exited 2, and `koto wait`
+  keeps its exit 1; `koto wait set` now gives it for an invalid name with invalid
+  `--items` too, which exited 2. `koto init --supersede` keeps
+  `"code": "invalid_usage"` for an invalid new name.
 
 - **A takeover from another workspace records its back-reference beside the
   old run.** Under the cloud backend, `koto init <new> --continues <old>

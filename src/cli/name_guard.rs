@@ -27,12 +27,18 @@ pub(super) fn refuse_invalid_names(command: &Command) {
     // A new session's name follows `koto init`'s own rule, which leaves out
     // the `~` of an epoch branch, and its refusal is recorded on the leg
     // `--koto-leg` names.
-    if let Command::Init { name, koto_leg, .. } = command {
+    if let Command::Init {
+        name,
+        koto_leg,
+        supersede,
+        ..
+    } = command
+    {
         if let Err(message) = validate_workflow_name(name) {
             let leg = koto_leg
                 .as_deref()
                 .and_then(|raw| request::InitLegTarget::parse(raw).ok());
-            init_entry::refuse_name(leg.as_ref(), message);
+            init_entry::refuse_name(leg.as_ref(), supersede.then_some("invalid_usage"), message);
         }
     }
     // These two name the raiser's session inside a question's identity.
@@ -302,5 +308,55 @@ mod tests {
         ] {
             assert!(problem(name).is_some(), "{name:?}");
         }
+    }
+
+    /// The guard shuts out no session that exists: whatever it refuses, every
+    /// check a name passes on its way into the store refuses too.
+    #[test]
+    fn no_session_can_be_made_under_a_name_the_guard_refuses() {
+        use crate::engine::types::{StateFileHeader, ValidatedSessionId};
+        use crate::session::{local::LocalBackend, SessionBackend};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = LocalBackend::with_base_dir(tmp.path().join("sessions"));
+        store.create("from").unwrap();
+        let header = |name: &str| -> StateFileHeader {
+            serde_json::from_value(serde_json::json!({
+                "schema_version": 1,
+                "workflow": name,
+                "template_hash": "0",
+                "created_at": "2026-01-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+
+        // A few names in full, then every pair of ASCII characters.
+        let mut names: Vec<String> = ["", "_copy", "1x~1", "~x", "a/..", "-x"]
+            .map(String::from)
+            .to_vec();
+        names.push("a".repeat(256));
+        let ascii = || (0u8..128).map(char::from);
+        names.extend(ascii().flat_map(|a| ascii().map(move |b| format!("{a}{b}"))));
+
+        let mut refused = 0;
+        for name in names.iter().filter(|name| problem(name).is_some()) {
+            refused += 1;
+            // `koto init` and `koto session import --as`.
+            assert!(super::validate_workflow_name(name).is_err(), "{name:?}");
+            assert!(ValidatedSessionId::new(name.as_str()).is_err(), "{name:?}");
+            // The three writes that put a session in the store.
+            assert!(store.create(name).is_err(), "{name:?}");
+            assert!(
+                store.init_state_file(name, header(name), vec![]).is_err(),
+                "{name:?}"
+            );
+            assert!(store.relocate("from", name).is_err(), "{name:?}");
+        }
+        assert!(refused > 10_000, "{refused}");
+        let left: Vec<_> = std::fs::read_dir(tmp.path().join("sessions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["from"]);
     }
 }

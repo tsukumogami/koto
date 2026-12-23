@@ -174,11 +174,12 @@ fn refuse(entry: &EntryFlags, r: Refusal) -> ! {
 }
 
 /// Refuse a new session's name, for the reason `message` gives, recording it
-/// on `leg` when there is one.
-pub(crate) fn refuse_name(leg: Option<&InitLegTarget>, message: String) -> ! {
+/// on `leg` when there is one. `code` is the error's code, for a form of
+/// `koto init` whose refusals carry one.
+pub(crate) fn refuse_name(leg: Option<&InitLegTarget>, code: Option<&str>, message: String) -> ! {
     refuse_on(
         leg,
-        Refusal::new(None, message, 2)
+        Refusal::new(code, message, 2)
             .with_field("allowed_pattern", "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"),
     )
 }
