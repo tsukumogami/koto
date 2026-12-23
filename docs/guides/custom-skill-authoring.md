@@ -814,6 +814,12 @@ it isn't set. The script always passes the model as `--model` and prints it in
 the run header, so a run never picks up whatever default the host's Claude Code
 settings name.
 
+koto sessions the evals open go to a throwaway koto home that the script removes
+when the run ends, so they never land in your own store, even from a shell set to
+the cloud backend. Two things can override that, and the script says so before it
+starts: managed Claude Code settings, and a hook that writes `KOTO_HOME` or
+`KOTO_SESSIONS_BASE` to `CLAUDE_ENV_FILE`.
+
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every
 skill *has* at least one eval: `scripts/check-evals-exist.sh`, run by the

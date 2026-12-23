@@ -36,7 +36,7 @@
 #
 # The nested session runs from the repo root as
 #   claude -p --model <EVAL_MODEL> --permission-mode acceptEdits \
-#     --allowedTools Bash --add-dir <scratch>
+#     --allowedTools Bash --add-dir <scratch> --settings <store settings>
 # The model is always passed, and the run header prints it.
 # acceptEdits lets Write and Edit change files only under the repo root and the
 # per-run scratch directory; the Bash allow rule lets the graders and the tier-2
@@ -44,6 +44,20 @@
 # session has nobody to answer. The shell itself is not confined: a Bash command
 # can write anywhere the user can. The session's stream-json transcript is kept
 # as runner_session.jsonl in the iteration directory.
+#
+# The evals' koto runs on a throwaway store, whatever store the caller uses.
+# The session starts through scripts/without-session-env.sh, which clears the
+# caller's KOTO_SESSION_* variables and the others it names, with KOTO_HOME set
+# to a folder in the scratch directory. That moves koto's sessions, user config
+# and compiled-template cache together, and goes away with the scratch
+# directory. HOME is left alone: Claude's sign-in and plugins are found
+# through it.
+#
+# Claude Code also sets variables from the env block of its settings files,
+# over the ones it was started with. The same koto home is therefore passed
+# with --settings, which outranks user, project and local settings. Two things
+# outrank it: managed settings, and a hook that writes CLAUDE_ENV_FILE. The
+# runner can't override either, and says so before it starts.
 #
 # Prerequisites: claude CLI, python3, skill-creator plugin installed
 
@@ -269,6 +283,21 @@ PYEOF
   PREP_ITERATION="$iteration"
 }
 
+# Print the --settings JSON that keeps an eval's koto in the koto home $1.
+# A settings env block can set a variable but not remove one. koto reads an
+# empty KOTO_SESSION_CLOUD_* as unset, but an empty KOTO_SESSIONS_BASE as the
+# current directory, so that one gets the path KOTO_HOME already implies.
+store_settings() {
+  python3 -c '
+import json, sys
+home = sys.argv[1]
+env = {"KOTO_HOME": home, "KOTO_SESSIONS_BASE": home + "/sessions", "KOTO_SESSION_BACKEND": "local"}
+for name in ("ENDPOINT", "BUCKET", "REGION", "ACCESS_KEY", "SECRET_KEY"):
+    env["KOTO_SESSION_CLOUD_" + name] = ""
+print(json.dumps({"env": env}))
+' "$1"
+}
+
 run_skill_evals() {
   local skill_name="$1"
   local skill_dir
@@ -319,6 +348,19 @@ PYEOF
   local scratch transcript="$iter_dir/runner_session.jsonl"
   local viewer="$iter_dir/review.html"
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/run-evals.XXXXXX") || return 3
+  # koto takes a relative KOTO_HOME against each process's own directory.
+  scratch=$(cd "$scratch" && pwd) || return 3
+
+  local koto_home="$scratch/koto-home" settings
+  mkdir -m 700 "$koto_home" && settings=$(store_settings "$koto_home") || {
+    echo "Error: could not set up a koto home for the evals under $scratch"
+    rm -rf "$scratch"
+    return 3
+  }
+  echo "  koto store: $koto_home (removed when the run ends)"
+  echo "  This runner can't override managed settings or a hook that writes CLAUDE_ENV_FILE."
+  echo "  If either sets KOTO_HOME or KOTO_SESSIONS_BASE, the evals use that koto store instead."
+  echo ""
 
   local claude_exit=0
   local prompt
@@ -356,14 +398,18 @@ Follow the skill-creator workflow for running and evaluating test cases:
 
 Put every file you and your agents create inside the repository at $REPO_ROOT or
 the scratch directory $scratch: the Write and Edit tools are denied anywhere
-else, and your TMPDIR is the scratch directory. Tools the evals run (koto, gh)
-keep their own state where they normally do.
+else, and your TMPDIR is the scratch directory. koto keeps its state in a koto
+home made for this run, $koto_home: leave KOTO_HOME and the
+KOTO_SESSION* variables as they are, for yourself and every agent you spawn. Other
+tools the evals run (gh) keep their own state where they normally do.
 
 This is iteration $iteration for the $skill_name skill.
 PROMPT
 )"
-  (cd "$REPO_ROOT" && TMPDIR="$scratch" claude -p "$prompt" --model "$EVAL_MODEL" \
+  (cd "$REPO_ROOT" && TMPDIR="$scratch" KOTO_HOME="$koto_home" \
+    bash "$SCRIPT_DIR/without-session-env.sh" claude -p "$prompt" --model "$EVAL_MODEL" \
     --permission-mode "$PERMISSION_MODE" --allowedTools Bash --add-dir "$scratch" \
+    --settings "$settings" \
     --output-format stream-json --verbose >"$transcript") || claude_exit=$?
   rm -rf "$scratch"
 

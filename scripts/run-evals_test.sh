@@ -288,6 +288,7 @@ print(json.dumps({"KOTO_HOME": c + "/settings-home", "KOTO_SESSIONS_BASE": c + "
   "KOTO_SESSION_CLOUD_BUCKET": "made-up", "KOTO_SESSION_CLOUD_REGION": "made-up",
   "KOTO_SESSION_CLOUD_ACCESS_KEY": "made-up", "KOTO_SESSION_CLOUD_SECRET_KEY": "made-up"}))' "$caller")
 export STUB_SETTINGS_ENV
+: >"$WORK/stub.log"
 OUT=$(env HOME="$WORK/home" PATH="$WORK/bin:$PATH" STUB_MODES="skill-a:pass" STUB_LOG="$WORK/stub.log" \
   RUN_EVALS_PLUGINS_DIR="$WORK/plugins" XDG_CACHE_HOME="$caller/xdg" \
   KOTO_HOME="$caller/koto-home" KOTO_SESSIONS_BASE="$caller/sessions" \
