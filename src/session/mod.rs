@@ -992,8 +992,8 @@ pub trait SessionBackend: Send + Sync {
     /// one on the machine that created the session. The bytes always hash to
     /// `hash`, the one the session's header records.
     ///
-    /// `None` for a backend with no remote half, whose sessions have no copy
-    /// but that file. Never a source of commands to run; see the override in
+    /// `None` when there is no copy to ask for: a backend with no remote half,
+    /// or a run kept offline. Never a source of commands to run; see the override in
     /// `CloudBackend`.
     fn stored_template(&self, _id: &str, _hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(None)

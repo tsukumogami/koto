@@ -167,9 +167,11 @@ impl<'a> ChildTemplates<'a> {
     }
 
     /// [`child_state_flags`], from the stored copy when this host doesn't
-    /// have the recorded file, on the same terms as `read_recorded_template`.
-    /// A child whose stored copy can't be used reads as pending, so that is
-    /// said on stderr.
+    /// have the recorded file. Like that function, and unlike `koto status`
+    /// on the child, it takes the recorded path as written and doesn't look
+    /// beside the child's log. A child whose stored copy can't be used reads
+    /// as pending, so that is said on stderr; with no copy to ask for (the
+    /// local backend, or offline) nothing is.
     fn flags(&self, child: &str, events: &[Event], state: &str) -> Option<(bool, bool, bool)> {
         if let Some(flags) = child_state_flags(events, state) {
             return Some(flags);
@@ -279,7 +281,9 @@ fn build_active_view(
     parent_name: &str,
 ) -> BatchView {
     // Drive classification through the shared helper so the batch
-    // section and children-complete gate output stay in lock step.
+    // section and children-complete gate output stay in lock step. They
+    // differ only where a child's recorded template is missing: this view
+    // reads the bucket's copy and the gate doesn't.
     let (_, gate_json) = build_children_complete_output_classified(
         backend,
         parent_name,
