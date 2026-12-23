@@ -2867,6 +2867,37 @@ pub fn build_children_complete_output_with(
     name_filter: Option<&str>,
     reads: Option<ChildReads>,
 ) -> (bool, serde_json::Value) {
+    build_children_complete_output_classified(
+        backend,
+        parent_name,
+        events,
+        template,
+        current_state,
+        name_filter,
+        reads,
+        &|_, events, state| child_state_flags(events, state),
+    )
+}
+
+/// How a caller of [`build_children_complete_output_classified`] reads a
+/// child's [`child_state_flags`], given the child's session name, its events
+/// and its current state.
+pub(crate) type ChildFlags<'a> = dyn Fn(&str, &[Event], &str) -> Option<(bool, bool, bool)> + 'a;
+
+/// [`build_children_complete_output_with`], with the read of a child's state
+/// flags given by the caller: the read-only batch view's also reaches a
+/// child's template in the bucket, which the gate's doesn't.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_children_complete_output_classified(
+    backend: &dyn SessionBackend,
+    parent_name: &str,
+    events: &[Event],
+    template: &CompiledTemplate,
+    current_state: &str,
+    name_filter: Option<&str>,
+    reads: Option<ChildReads>,
+    child_flags: &ChildFlags<'_>,
+) -> (bool, serde_json::Value) {
     // Resolve the materialize_children hook for the current state, if any.
     let hook_opt: Option<&MaterializeChildrenSpec> = template
         .states
@@ -2971,7 +3002,7 @@ pub fn build_children_complete_output_with(
             }
         };
         let current = derive_state_from_log(&child_events).unwrap_or_default();
-        let flags = child_state_flags(&child_events, &current);
+        let flags = child_flags(&child_id, &child_events, &current);
         if flags.is_some() {
             own_log_authoritative.insert(child_id.clone());
         }

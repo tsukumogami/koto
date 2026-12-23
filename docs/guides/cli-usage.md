@@ -648,6 +648,8 @@ If the template read from disk no longer matches the hash recorded in the sessio
 {"template_hash_mismatch":{"recorded":"a1b2c3...","actual":"d4e5f6..."}}
 ```
 
+Under the cloud backend, when this machine doesn't have that file, `status` reads the copy in the bucket, which must match the hash -- see [Reading a session's template on another machine](cloud-sync-setup.md#reading-a-sessions-template-on-another-machine).
+
 `koto next` fails closed on the same mismatch; `status` reports it instead, because this command is often the only recovery path left to an agent, and failing here would deny it exactly when it's needed most.
 
 For batch parents and sessions bound to a request leg, `koto status` also carries additional fields -- see [Batch workflows](#batch-workflows) below.

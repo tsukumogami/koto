@@ -985,6 +985,20 @@ pub trait SessionBackend: Send + Sync {
         self.read_events(id)
     }
 
+    /// # Stability: additive-only
+    ///
+    /// The compiled template the backend keeps for `id` away from this host,
+    /// for a reader that can't read the file the log records: that path is
+    /// one on the machine that created the session. The bytes always hash to
+    /// `hash`, the one the session's header records.
+    ///
+    /// `None` for a backend with no remote half, whose sessions have no copy
+    /// but that file, and for a session with no such object. Never a source
+    /// of commands to run; see the override in `CloudBackend`.
+    fn stored_template(&self, _id: &str, _hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
     /// # Stability: additive-only (Issue 19 / Decision 5)
     ///
     /// Not part of the Stage 1 frozen four; signature evolution is
@@ -1648,6 +1662,13 @@ impl SessionBackend for Backend {
         match self {
             Backend::Local(b) => b.read_events_local(id),
             Backend::Cloud(b) => b.read_events_local(id),
+        }
+    }
+
+    fn stored_template(&self, id: &str, hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        match self {
+            Backend::Local(b) => b.stored_template(id, hash),
+            Backend::Cloud(b) => b.stored_template(id, hash),
         }
     }
 

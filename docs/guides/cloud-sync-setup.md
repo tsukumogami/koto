@@ -316,6 +316,12 @@ When the new directory's prefix isn't the session's own, the update also writes 
 
 If the bucket doesn't confirm the push, the update still finishes on this host and exits 3 with `push_owed` listing what is owed; run `koto session flush <name>` once the bucket answers.
 
+### Reading a session's template on another machine
+
+A session's log records its compiled template at a path in the koto home of the machine that created it, so on another machine that file is usually missing. `koto status`, `koto cancel` and `koto decisions record` then read the copy koto pushed to the bucket at `koto init`, and so do `koto status <parent>` and `koto workflows --children <parent>` for each child. The copy must match the hash the session records: otherwise the command exits 3 and says so, and a child's outcome reads `pending` with a warning on stderr. A session whose template was never pushed still exits 3 with `failed to read template`.
+
+koto keeps no file from such a read. The template holds the commands a session runs, and `koto next` doesn't take it from the bucket: on another machine it still exits 3 with `template_error`. To continue the session there, import it (next section), which has its own `--trust-template`. `koto overrides record`, `koto review record` and `koto init --attach-live` also still need the recorded file.
+
 ### Reading a session in another workspace
 
 A finished session is often the record of what a run did, and a later reader, say on a fresh checkout on another machine that shares the bucket, wants to read it without importing it. Name the workspace before the verb:

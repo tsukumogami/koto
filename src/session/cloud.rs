@@ -6896,6 +6896,36 @@ impl SessionBackend for CloudBackend {
         Ok(read)
     }
 
+    /// The compiled template `id` was initialized with, from its
+    /// `template.json` in the bucket: `None` when the bucket has none, an
+    /// error when it can't be read or its bytes don't hash to `hash`, the
+    /// one the session's header records.
+    ///
+    /// The bytes are only returned, never stored beside the log. A file
+    /// there named by the hash is what `koto next` would load
+    /// (`resolve_template_path_in_session`), and the template holds every
+    /// command the session runs: a host runs one from the bucket only
+    /// through `koto session import --trust-template` (koto#1170).
+    fn stored_template(&self, id: &str, hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        if offline(id) {
+            return Ok(None);
+        }
+        let key = self.template_key(id);
+        // Callers print the error on stdout.
+        let Some(bytes) = self
+            .get_object_if_present(&key)
+            .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&format!("{e:#}"))))?
+        else {
+            return Ok(None);
+        };
+        let actual = crate::cache::sha256_hex(&bytes);
+        anyhow::ensure!(
+            actual == hash,
+            "{key} hashes to {actual}, but the session records {hash}"
+        );
+        Ok(Some(bytes))
+    }
+
     /// Read the local state file only: no pull from S3. The decider reads
     /// the log through this while it holds `decider.lock`, so the lock is
     /// never held across a network round trip.

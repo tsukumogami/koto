@@ -10,10 +10,13 @@
 //! See `docs/designs/current/DESIGN-batch-child-spawning.md` Decision 6 and
 //! Decision 13 for the field-level schema.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::cli::batch::{
-    build_children_complete_output, child_state_flags, derive_batch_phase,
+    build_children_complete_output_classified, child_state_flags, derive_batch_phase,
     find_most_recent_batch_finalized, BatchFinalView, TaskOutcome,
 };
 use crate::engine::batch_validation::TaskEntry;
@@ -143,6 +146,58 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// The children's compiled templates, as one view reads them.
+///
+/// A child's log records its template at a path on the machine that spawned
+/// it. On another machine that file is missing, and without it a finished
+/// child reads as pending, so the view falls back to the child's own copy in
+/// the bucket (koto#1170). Children usually share a template, so each is
+/// fetched once, by hash.
+struct ChildTemplates<'a> {
+    backend: &'a dyn SessionBackend,
+    stored: RefCell<HashMap<String, CompiledTemplate>>,
+}
+
+impl<'a> ChildTemplates<'a> {
+    fn new(backend: &'a dyn SessionBackend) -> Self {
+        Self {
+            backend,
+            stored: RefCell::default(),
+        }
+    }
+
+    /// [`child_state_flags`], from the stored copy when this host can't read
+    /// the recorded file.
+    fn flags(&self, child: &str, events: &[Event], state: &str) -> Option<(bool, bool, bool)> {
+        if let Some(flags) = child_state_flags(events, state) {
+            return Some(flags);
+        }
+        let recorded = events.iter().find_map(|e| match &e.payload {
+            EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
+            _ => None,
+        })?;
+        if std::path::Path::new(recorded).exists() {
+            return None;
+        }
+        let hash = self.backend.read_header(child).ok()?.template_hash;
+        let mut stored = self.stored.borrow_mut();
+        // Only a usable copy is kept: when this child has none, another with
+        // the same template may.
+        if !stored.contains_key(&hash) {
+            let bytes = match self.backend.stored_template(child, &hash) {
+                Ok(bytes) => bytes?,
+                Err(e) => {
+                    eprintln!("warning: can't tell whether {child} has finished: {e:#}");
+                    return None;
+                }
+            };
+            stored.insert(hash.clone(), serde_json::from_slice(&bytes).ok()?);
+        }
+        let state = stored.get(&hash)?.states.get(state)?;
+        Some((state.terminal, state.failure, state.skipped_marker))
+    }
+}
+
 /// Produce a single [`BatchView`] for a batch-scoped parent.
 ///
 /// Returns `None` when the parent is not batch-scoped — i.e., its
@@ -155,7 +210,7 @@ fn is_false(b: &bool) -> bool {
 /// 1. If the parent's current state carries a `materialize_children`
 ///    hook, treat the view as `phase: "active"` and drive it off a
 ///    live classification pass via
-///    [`build_children_complete_output`].
+///    [`build_children_complete_output_classified`].
 /// 2. Otherwise, if the parent log carries at least one
 ///    `BatchFinalized` event, replay the most recent one and label
 ///    the phase `"final"`. The frozen view preserves per-task
@@ -168,6 +223,8 @@ pub fn derive_batch_view(
     parent_current_state: &str,
     parent_name: &str,
 ) -> Option<BatchView> {
+    let templates = ChildTemplates::new(backend);
+
     // Active phase: current state carries a materialize_children hook.
     let has_hook = parent_compiled
         .states
@@ -178,6 +235,7 @@ pub fn derive_batch_view(
     if has_hook {
         return Some(build_active_view(
             backend,
+            &templates,
             parent_events,
             parent_compiled,
             parent_current_state,
@@ -191,6 +249,7 @@ pub fn derive_batch_view(
             if let Some(final_view) = BatchFinalView::from_gate_output(view) {
                 return Some(build_final_view(
                     backend,
+                    &templates,
                     parent_name,
                     parent_events,
                     &final_view,
@@ -206,6 +265,7 @@ pub fn derive_batch_view(
 /// `materialize_children` state.
 fn build_active_view(
     backend: &dyn SessionBackend,
+    templates: &ChildTemplates<'_>,
     parent_events: &[Event],
     parent_compiled: &CompiledTemplate,
     parent_current_state: &str,
@@ -213,13 +273,15 @@ fn build_active_view(
 ) -> BatchView {
     // Drive classification through the shared helper so the batch
     // section and children-complete gate output stay in lock step.
-    let (_, gate_json) = build_children_complete_output(
+    let (_, gate_json) = build_children_complete_output_classified(
         backend,
         parent_name,
         parent_events,
         parent_compiled,
         parent_current_state,
         None,
+        None,
+        &|child, events, state| templates.flags(child, events, state),
     );
 
     let obj = gate_json.as_object().cloned().unwrap_or_default();
@@ -318,7 +380,7 @@ fn build_active_view(
         // `skipped_marker: true` state. Only meaningful when the task
         // outcome is Skipped.
         let synthetic = if matches!(outcome, TaskOutcome::Skipped) {
-            is_child_synthetic(backend, &full_name)
+            is_child_synthetic(backend, templates, &full_name)
         } else {
             false
         };
@@ -376,6 +438,7 @@ fn build_active_view(
 /// terminal shape.
 fn build_final_view(
     backend: &dyn SessionBackend,
+    templates: &ChildTemplates<'_>,
     parent_name: &str,
     parent_events: &[Event],
     frozen: &BatchFinalView,
@@ -404,7 +467,7 @@ fn build_final_view(
                     .to_string(),
             };
             let synthetic = if matches!(entry.outcome, TaskOutcome::Skipped) {
-                is_child_synthetic(backend, &entry.name)
+                is_child_synthetic(backend, templates, &entry.name)
             } else {
                 false
             };
@@ -435,7 +498,11 @@ fn build_final_view(
 
 /// Read a child's state file and check whether its current state has
 /// `skipped_marker: true`. Returns `false` on any read/parse error.
-fn is_child_synthetic(backend: &dyn SessionBackend, full_child_name: &str) -> bool {
+fn is_child_synthetic(
+    backend: &dyn SessionBackend,
+    templates: &ChildTemplates<'_>,
+    full_child_name: &str,
+) -> bool {
     if !backend.exists(full_child_name) {
         return false;
     }
@@ -447,7 +514,7 @@ fn is_child_synthetic(backend: &dyn SessionBackend, full_child_name: &str) -> bo
     if current.is_empty() {
         return false;
     }
-    match child_state_flags(&events, &current) {
+    match templates.flags(full_child_name, &events, &current) {
         Some((_, _, skipped_marker)) => skipped_marker,
         None => false,
     }
@@ -678,7 +745,8 @@ mod tests {
         // will see the children as non-existent and return `false`.
         let tmp = tempfile::tempdir().unwrap();
         let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
-        let view = build_final_view(&backend, "p", &[], &frozen);
+        let templates = ChildTemplates::new(&backend);
+        let view = build_final_view(&backend, &templates, "p", &[], &frozen);
         assert_eq!(view.phase, BatchPhase::Final);
         assert_eq!(view.summary.total, 3);
         assert_eq!(view.summary.success, 1);
