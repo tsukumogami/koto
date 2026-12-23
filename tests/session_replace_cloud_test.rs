@@ -1226,7 +1226,7 @@ fn trust_template_takes_the_compiled_template_from_the_bucket() {
 }
 
 #[test]
-fn the_floor_is_the_last_read_before_the_seal_and_an_unmet_floor_refuses() {
+fn the_floor_then_the_uncarried_areas_are_read_last_and_an_unmet_floor_refuses() {
     for (case, key, in_effect) in [
         ("missing", None, false),
         ("too low", Some("koto-floor.v1.0.0.1"), true),
@@ -1258,17 +1258,24 @@ fn the_floor_is_the_last_read_before_the_seal_and_an_unmet_floor_refuses() {
         let v = h.replaced(&["n"]);
         assert_eq!(v["successor"]["id"], sid.as_str(), "{case}: {v:#}");
 
-        // The last request before the seal's PUT is the floor's GET.
+        // The last requests before the seal's PUT are the floor's GET and
+        // then the listing of the areas a replace doesn't carry.
         let log = Hosts::log_key(&h.p(), "n");
         let reqs = h.s3.requests();
         let seal = reqs
             .iter()
             .position(|r| r.method == "PUT" && r.key == log)
             .unwrap();
-        assert_eq!(reqs[seal - 1].method, "GET", "{case}: {:#?}", &reqs[..seal]);
-        assert_eq!(reqs[seal - 1].key, FLOOR_KEY, "{case}");
         assert_eq!(
-            reqs[seal - 2].list_prefix.as_deref(),
+            reqs[seal - 1].list_prefix.as_deref(),
+            Some(format!("{}/n/ctx/koto/children", h.p()).as_str()),
+            "{case}: {:#?}",
+            &reqs[..seal]
+        );
+        assert_eq!(reqs[seal - 2].method, "GET", "{case}: {:#?}", &reqs[..seal]);
+        assert_eq!(reqs[seal - 2].key, FLOOR_KEY, "{case}");
+        assert_eq!(
+            reqs[seal - 3].list_prefix.as_deref(),
             Some("koto-floor."),
             "{case}"
         );
@@ -2950,4 +2957,60 @@ fn a_successor_that_kept_its_name_is_replaced_again_under_it() {
         "{second:#}"
     );
     assert_eq!(h.state(1, "n"), "done");
+}
+
+/// A child on another host puts its decision copy into the source with no
+/// log line, so neither the log's ETag nor the first read of the areas sees
+/// one that lands while the source is being copied. The areas are listed
+/// again right before the seal.
+#[test]
+fn a_decision_copy_that_lands_before_the_seal_refuses() {
+    for (key, area) in [
+        ("koto/children/p/kid/s-1/000000000001", "koto/children"),
+        (
+            "koto/children-start-complete/s-0",
+            "koto/children-start-complete",
+        ),
+    ] {
+        let h = Hosts::new();
+        h.source();
+        let object = format!("{}/n/ctx/{key}", h.p());
+        let (child, pause) = h.held_at_seal(&["n"]);
+        h.s3.put(&object, b"{}");
+        std::fs::remove_file(&pause).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v = refusal(&out, "replace_not_alone", 2);
+        assert_eq!(v["error"]["stage"], "sealing", "{v:#}");
+        assert_eq!(v["error"]["sealed"], false, "{v:#}");
+        let said = v.to_string();
+        assert!(said.contains(&format!("\"area\":\"{area}\"")), "{v:#}");
+        assert_eq!(said.matches("\"kind\":\"copies\"").count(), 1, "{v:#}");
+        assert!(h.fences("n").is_empty());
+        assert!(h.records("n").is_empty(), "the attempt is dropped");
+        let sid = successor_on_stderr(&out);
+        assert!(h.s3.keys_under(&format!("{}/", synthetic(&sid))).is_empty());
+        assert!(h.s3.object(&object).is_some(), "the copy was taken");
+    }
+}
+
+#[test]
+fn areas_that_cant_be_listed_again_before_the_seal_keep_the_attempt() {
+    let h = Hosts::new();
+    h.source();
+    let (child, pause) = h.held_at_seal(&["n"]);
+    h.s3.fail("LIST", &format!("{}/n/ctx/koto/children", h.p()), 503);
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let v = refusal(&out, "replace_unreadable", 1);
+    assert_eq!(v["error"]["sealed"], false, "{v:#}");
+    h.s3.clear_faults();
+    assert!(h.fences("n").is_empty());
+    assert_eq!(h.records("n").len(), 1, "the attempt is kept");
+
+    let v = h.replaced(&["n"]);
+    assert_eq!(
+        v["successor"]["id"],
+        successor_on_stderr(&out).as_str(),
+        "the same attempt finished: {v:#}"
+    );
 }

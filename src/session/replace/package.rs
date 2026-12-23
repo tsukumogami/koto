@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use super::{ReplaceError, ReplaceErrorCode};
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
+use crate::session::cloud::CloudBackend;
 
 /// The version of `package.json` this build writes.
 pub const PACKAGE_VERSION: u32 = 1;
@@ -236,6 +237,50 @@ pub fn uncarried_local(ctx_dir: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// [`uncarried_ties`] over the bucket's copy of `name` at `prefix`: one
+/// listing under the areas' shared prefix. A listing that fails refuses
+/// rather than reading as empty; `undone` is what the caller hasn't done
+/// yet ("written", "sealed"), for the message.
+pub(crate) fn uncarried_in_bucket(
+    cloud: &CloudBackend,
+    prefix: &str,
+    name: &str,
+    undone: &str,
+) -> Result<Vec<Value>, ReplaceError> {
+    let ctx = format!("{prefix}/{name}/ctx/");
+    let listed = cloud
+        .replace_list(&format!("{ctx}{UNCARRIED_PREFIX}"))
+        .map_err(|e| {
+            let mut refusal = ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!(
+                    "whether '{name}' holds decision copies a replace doesn't carry can't be \
+                     read from the bucket: {e:#}; nothing was {undone}"
+                ),
+            );
+            refusal.network = crate::session::cloud::is_network_failure(&e);
+            refusal
+        })?;
+    Ok(uncarried_ties(
+        name,
+        listed.iter().filter_map(|o| o.key.strip_prefix(&ctx)),
+    ))
+}
+
+/// The refusal of a session with `ties`; `undone` as in
+/// [`uncarried_in_bucket`].
+pub(crate) fn not_alone(name: &str, ties: Vec<Value>, undone: &str) -> ReplaceError {
+    let mut e = ReplaceError::new(
+        ReplaceErrorCode::NotAlone,
+        format!(
+            "'{name}' doesn't stand alone, so it can't be replaced; nothing was {undone}. \
+             Settle each tie listed in `ties` and run the replace again"
+        ),
+    );
+    e.listed = ties;
+    e
 }
 
 /// One file of the package, by its path under the session directory.

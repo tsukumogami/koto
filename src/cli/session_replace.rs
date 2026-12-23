@@ -234,16 +234,9 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         if ties.is_empty() {
             return Ok(gone);
         }
-        let mut e = ReplaceError::new(
-            ReplaceErrorCode::NotAlone,
-            format!(
-                "'{}' doesn't stand alone, so it can't be replaced; nothing was written. \
-                 Settle each tie listed in `ties` and run the replace again",
-                req.name
-            ),
-        );
-        e.listed = ties;
-        Err(e)
+        Err(crate::session::replace::package::not_alone(
+            &req.name, ties, "written",
+        ))
     };
     let ctx = Context {
         actor: super::init_supersede::actor(),
@@ -295,29 +288,12 @@ fn uncarried(
     bucket: Option<(&CloudBackend, &str)>,
     name: &str,
 ) -> Result<Vec<Value>, ReplaceError> {
-    use crate::session::replace::package::{uncarried_local, uncarried_ties, UNCARRIED_PREFIX};
+    use crate::session::replace::package::{uncarried_in_bucket, uncarried_local, uncarried_ties};
     let Some((cloud, prefix)) = bucket else {
         let held = uncarried_local(&local.ctx_path(name));
         return Ok(uncarried_ties(name, held.iter().map(String::as_str)));
     };
-    let ctx = format!("{prefix}/{name}/ctx/");
-    let listed = cloud
-        .replace_list(&format!("{ctx}{UNCARRIED_PREFIX}"))
-        .map_err(|e| {
-            let mut refusal = ReplaceError::new(
-                ReplaceErrorCode::Unreadable,
-                format!(
-                    "whether '{name}' holds decision copies a replace doesn't carry can't be \
-                     read from the bucket: {e:#}; nothing was written"
-                ),
-            );
-            refusal.network = crate::session::cloud::is_network_failure(&e);
-            refusal
-        })?;
-    Ok(uncarried_ties(
-        name,
-        listed.iter().filter_map(|o| o.key.strip_prefix(&ctx)),
-    ))
+    uncarried_in_bucket(cloud, prefix, name, "written")
 }
 
 fn tie(kind: &str, session: Option<&str>, detail: String) -> Value {

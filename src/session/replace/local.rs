@@ -21,8 +21,9 @@
 //!    every placed part against the package index.
 //! 5. Take N's tick lock (waiting up to `--wait`), its state lock and its
 //!    manifest lock; under them check the log still holds exactly the cut's
-//!    bytes and the same session id, and that an `--as` name is still free,
-//!    then seal it with a `replaced` fence.
+//!    bytes and the same session id, that an `--as` name is still free, and
+//!    that no decision copy has landed in the areas a replace doesn't carry
+//!    (one arrives with no log line), then seal it with a `replaced` fence.
 //!    The packs marker follows, written by the finishing step so a re-run
 //!    after a kill between the fence and the marker writes it.
 //! 6. Swap the successor into N's directory with one exchange, so the name
@@ -37,6 +38,14 @@
 //! them, so a large copy never holds up N's ticks. A kill before the seal
 //! leaves N as it was; a kill after it leaves an attempt the next run
 //! finishes, reporting `resumed: true`.
+//!
+//! What step 5 leaves open: a child puts its decision copy into N under none
+//! of N's locks. The child checks after its put whether N was sealed
+//! (`recheck` in `src/decisions/children/start_copy.rs`), and then keeps the
+//! copy owed until it reaches the successor. A copy whose put and check both
+//! fall between step 5's last read and the seal is missed by both, and stays
+//! in the sealed source. So does any copy put into a source sealed under
+//! `--as`, where a retry would only come back to it (koto#1167).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -399,6 +408,16 @@ pub fn replace(
         // the last point where nothing is lost by refusing.
         if req.as_name.is_some() && base.join(&target).exists() {
             return Ok(Err(name_in_use(&target).stage("sealing")));
+        }
+        // A decision copy arrives with no log line, so the byte check above
+        // can't see one that landed since the ties were checked. This is the
+        // last read before the seal, so it misses as little as it can.
+        let held = package::uncarried_local(&local.ctx_path(name));
+        let ties = package::uncarried_ties(name, held.iter().map(String::as_str));
+        if !ties.is_empty() {
+            return Ok(Err(
+                package::not_alone(name, ties, "sealed").stage("sealing")
+            ));
         }
         if let Err(e) = write(&staging.join(SEALING_FILE), b"", "sealing") {
             return Ok(Err(e));

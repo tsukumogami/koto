@@ -867,6 +867,16 @@ fn sender_of(key: &CopyKey, bytes: &[u8]) -> Result<Holder, String> {
 /// `Err` when a marker or a successor can't be read, a put failed, or the
 /// line is longer than the bound: the caller then keeps the copy owed, and
 /// its retry puts every hop again, create-only.
+///
+/// A receiver with no marker may still have been sealed by `koto session
+/// replace` since the writer routed, and the successor doesn't get what
+/// lands after the replace last read the areas. That too is `Err`
+/// ([`replaced_here`]), so the copy stays owed until a retry puts it into
+/// the successor. Only a replace on this host's local backend that kept the
+/// name is recognised. Under `--as`, and from a host that hasn't followed a
+/// replace in the bucket, a retry is routed to the sealed session again, so
+/// keeping the copy owed would never deliver it and would refuse every later
+/// record that needs a copy (koto#1167).
 pub(crate) fn recheck(backend: &Backend, target: &Target, bytes: &[u8]) -> Result<(), String> {
     let mut at = target.clone();
     let mut copy = bytes.to_vec();
@@ -904,6 +914,28 @@ impl Deliver for Unfenced<'_> {
     }
 }
 
+/// Whether a replace that kept the receiver's name took the copy just put at
+/// `target` with the sealed source, on the local backend: the log at the
+/// name carries that seal, or the successor is already there and doesn't
+/// hold the key. One read of the receiver's log and one `stat`.
+fn replaced_here(backend: &Backend, target: &Target) -> Result<bool, String> {
+    let Backend::Local(local) = backend else {
+        return Ok(false);
+    };
+    let name = &target.receiver().name;
+    let fence = crate::engine::persistence::read_fence(&local.state_path(name)).map_err(|e| {
+        format!(
+            "whether '{}' was replaced can't be read: {e:#}",
+            shown(name)
+        )
+    })?;
+    if fence.is_some_and(|f| f.is_replace_seal() && f.by == *name) {
+        return Ok(true);
+    }
+    let copy = super::key_path(&local.ctx_path(name), target.key());
+    Ok(local.exists(name) && !copy.exists())
+}
+
 /// One hop of [`recheck`]: when the receiver of the copy `bytes` at
 /// `target` is handed over to an existing successor, put the copy there and
 /// return where it went and as what; `None` when there is no hop to make.
@@ -914,6 +946,12 @@ fn hand_on(
 ) -> Result<Option<(Target, Vec<u8>)>, String> {
     let pred = target.receiver().clone();
     let Some(found) = marker_of(backend, &pred)? else {
+        if replaced_here(backend, target)? {
+            return Err(format!(
+                "'{}' was replaced while the copy was being put",
+                shown(&pred.name)
+            ));
+        }
         return Ok(None);
     };
     let to = found.successor;

@@ -776,3 +776,83 @@ fn put_copy_failed_successor_put_leaves_the_copy_owed() {
     assert!(nested(&t, "succ", "parent", &line.pred_sid, &c_sid, &id).is_file());
     assert!(spool::list(t.local(), &c_sid).is_empty());
 }
+
+/// Seal `parent` as `koto session replace` does, for a successor `to` with
+/// the id `to_sid`.
+fn seal_as_replaced(t: &Tree, to: &str, to_sid: &str) {
+    let fence = crate::engine::persistence::SupersedeFence {
+        by: to.to_string(),
+        by_session_id: to_sid.to_string(),
+        actor: Default::default(),
+        at: "2026-12-01T00:00:02.000Z".to_string(),
+        replaced: true,
+        place: Some(crate::engine::types::SessionPlace {
+            prefix: "local".to_string(),
+            name: to.to_string(),
+        }),
+        root: None,
+        attempt: None,
+        package: None,
+    };
+    assert!(fence.is_replace_seal());
+    crate::engine::persistence::append_supersede_fence(
+        &t.local().state_path("parent"),
+        &fence,
+        &fence.at,
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+}
+
+/// A replace sealed the receiver and hasn't swapped its successor in yet:
+/// the copy sits where the successor will not have it, so it stays owed,
+/// and its retry after the swap puts it into the successor.
+#[test]
+fn put_copy_into_a_receiver_a_replace_sealed_stays_owed_until_the_swap() {
+    let t = Tree::new();
+    let (_, c_sid, _) = a_parent(&t, 0);
+    let dir = t.local().base_dir().join("parent");
+    let log = std::fs::read(t.local().state_path("parent")).unwrap();
+    seal_as_replaced(&t, "parent", "s-new");
+    let id = t.write("child", "raise").unwrap().id;
+    assert_eq!(spool::list(t.local(), &c_sid).len(), 1, "the copy is owed");
+
+    // The swap: the sealed source moves aside, and an unsealed session is
+    // at the name.
+    std::fs::rename(&dir, t.local().base_dir().join("aside")).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(t.local().state_path("parent"), log).unwrap();
+    super::super::retry_spooled(&t.backend, "child", &c_sid);
+    assert!(t.copy_path("parent", "child", &c_sid, &id).is_file());
+    assert!(spool::list(t.local(), &c_sid).is_empty(), "nothing owed");
+}
+
+/// The swap came between the put and the re-check: the session at the
+/// receiver's name doesn't hold the copy just put there.
+#[test]
+fn recheck_refuses_a_copy_that_left_with_a_swapped_receiver() {
+    let t = Tree::new();
+    let (_, c_sid, ids) = a_parent(&t, 1);
+    let path = t.copy_path("parent", "child", &c_sid, &ids[0]);
+    let bytes = std::fs::read(&path).unwrap();
+    let bundle = super::super::parse_bundle(&bytes).unwrap();
+    let target = Target::copy(Place::new("", "parent"), &bundle.position, &c_sid, &ids[0]).unwrap();
+    recheck(&t.backend, &target, &bytes).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let why = recheck(&t.backend, &target, &bytes).unwrap_err();
+    assert!(why.contains("replaced"), "{why}");
+}
+
+/// A replace that moved the successor to another name (`--as`) leaves the
+/// source sealed at its own. A retry is routed by the recorded name, so it
+/// would come back here every time and refuse the child's every later
+/// record; the copy counts as put.
+#[test]
+fn put_copy_into_a_receiver_replaced_under_another_name_owes_nothing() {
+    let t = Tree::new();
+    let (_, c_sid, _) = a_parent(&t, 0);
+    seal_as_replaced(&t, "elsewhere", "s-new");
+    let id = t.write("child", "raise").unwrap().id;
+    assert!(t.copy_path("parent", "child", &c_sid, &id).is_file());
+    assert!(spool::list(t.local(), &c_sid).is_empty(), "nothing owed");
+}
