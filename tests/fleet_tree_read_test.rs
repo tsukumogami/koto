@@ -1051,10 +1051,13 @@ fn raisers_looked_up_past_a_passed_deadline_are_named_not_waited_for() {
         "https://example.invalid/m/1",
     ]);
     widen(&p, 40);
-    p.s3.set_latency(std::time::Duration::from_millis(500));
+    // A session read under way when they stop is waited for. At 200 ms a
+    // request one takes about 2 s, with a second's retry of what isn't there,
+    // and 40 s leaves 4 s for it.
+    p.s3.set_latency(std::time::Duration::from_millis(200));
     let read = p.a.ok(&owner_read(
         &p.top,
-        &["--format", "v1", "--deadline-secs", "36"],
+        &["--format", "v1", "--deadline-secs", "40"],
     ));
     assert_eq!(identities(&read).len(), 40);
     let late: Vec<&Value> = unread(&read)

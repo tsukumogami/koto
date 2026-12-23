@@ -119,9 +119,9 @@ impl Deadlines {
     /// counted from the walk's start: half of what the listing left of the
     /// caller's deadline, which leaves the other half to answer in, naming
     /// the raisers it didn't look for, before the command's own deadline
-    /// ends the read with nothing. A lookup under way is waited for, four
-    /// requests of 3 s at most, so against a bucket that stalls only a
-    /// deadline of about 120 s or more is sure to leave enough. `None`
+    /// ends the read with nothing. A session read under way is waited for, four
+    /// requests of 3 s at most, so when the bucket stalls in one, only a
+    /// deadline of about 120 s or more leaves enough for it. `None`
     /// under [`DEADLINES`], when no caller asked for more.
     fn lookups(&self) -> Option<Duration> {
         (self.listing > DEADLINES.listing).then(|| self.listing + self.listing / 8)
@@ -1654,9 +1654,9 @@ fn open_positions_with(
 /// [`questions::Placed`] whose lookups stop at `end`, keeping each raiser
 /// whose lookup didn't finish, with the reason. A read under way at `end`,
 /// a request or a few, is waited for. Each request gets the 3 s every tree
-/// read gives one, however long the caller waits: only the walk's own
-/// requests lengthen. With no `end` a lookup that fails is passed over, as
-/// `Placed` does.
+/// read gives one, however long the caller waits: only requests made under
+/// the walk's [`Clock`] lengthen. With no `end` a lookup that fails is passed
+/// over, as `Placed` does.
 struct Timed<'a> {
     placed: questions::Placed<'a>,
     /// Each walked session's name and [`Node::linked_at`].
