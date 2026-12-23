@@ -670,3 +670,42 @@ fn a_replaced_child_or_held_workflow_is_reached_at_its_live_session() {
         tree.unread
     );
 }
+
+/// Either the close marker or the close session settles whether an anchor
+/// closed; a failed read of one counts only when the other doesn't.
+#[test]
+fn a_close_check_fails_only_when_nothing_else_settles_it() {
+    let node = root(PA, "n");
+    let marker = fleet::closed_key(PA, "n");
+    let session = format!("{PA}/n-closed/{}", state_file_name("n-closed"));
+    let body = |id: &str| {
+        format!(
+            r#"{{"v":{},"anchor_session_id":"{id}","machine":"m","at":"t"}}"#,
+            fleet::POINTER_VERSION
+        )
+    };
+    // `None` is a check that didn't answer.
+    let check = |stored: &[(&str, &str)], failing: &[&str]| {
+        let m = Mem {
+            failing: failing.iter().map(|k| k.to_string()).collect(),
+            ..Mem::default()
+        };
+        for (key, bytes) in stored {
+            m.put(key, bytes.as_bytes());
+        }
+        closed_in_bucket(&m, &node, &Clock::start(QUICK)).ok()
+    };
+    let (own, other) = (body("sid-n"), body("sid-another"));
+
+    assert_eq!(check(&[], &[]), Some(false));
+    assert_eq!(check(&[(&marker, &own)], &[]), Some(true));
+    assert_eq!(check(&[(&marker, &other)], &[]), Some(false));
+    assert_eq!(check(&[(&session, "{}")], &[]), Some(true));
+    // A longer key under the same listing prefix isn't the marker.
+    assert_eq!(check(&[(&format!("{marker}-x"), &own)], &[]), Some(false));
+
+    assert_eq!(check(&[(&session, "{}")], &[&marker]), Some(true));
+    assert_eq!(check(&[(&marker, &own)], &[&session]), Some(true));
+    assert_eq!(check(&[], &[&marker]), None);
+    assert_eq!(check(&[], &[&session]), None);
+}
