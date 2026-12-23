@@ -686,7 +686,9 @@ fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
 /// mistyped path is refused rather than created. It must belong to the user
 /// running the tick, because a build runs files from it, and cargo also
 /// reuses the ones already there, so another owner could change what the
-/// build does. Links are followed, as the build would follow them.
+/// build does. That doesn't cover a directory the user lets others write
+/// to, or a volume mounted `noowners`, where every file reads as the
+/// caller's. Links are followed, as the build would follow them.
 fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     if !dir.is_absolute() {
         return Err("the value is not an absolute path");
