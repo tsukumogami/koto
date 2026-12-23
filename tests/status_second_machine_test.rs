@@ -353,6 +353,27 @@ fn status_still_fails_when_the_bucket_cannot_supply_the_template() {
     assert!(text(&denied).contains("the session's copy in the bucket can't be used"));
 }
 
+/// The recorded path can be in a home this user can't enter, such as root's.
+/// (Run as root, nothing is out of reach and the file is simply read.)
+#[cfg(unix)]
+#[test]
+fn a_recorded_template_in_a_home_this_user_cannot_enter_is_read_from_the_bucket() {
+    use std::os::unix::fs::PermissionsExt;
+    let m = Machines::with_solo();
+    let here = m.ok("a", &["status", "solo"])["current_state"].clone();
+    let home = m.root.join("a");
+    let mode = |mode| {
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    mode(0o000);
+    let out = m.run("b", &["status", "solo"]);
+    mode(0o700);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["current_state"], here);
+}
+
 /// The bucket stands in for a missing file, not for one that is broken: a
 /// file that is there and can't be read is reported.
 #[test]

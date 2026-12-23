@@ -167,8 +167,9 @@ impl<'a> ChildTemplates<'a> {
     }
 
     /// [`child_state_flags`], from the stored copy when this host doesn't
-    /// have the recorded file. A child it can't answer for reads as pending,
-    /// so it says so on stderr.
+    /// have the recorded file, on the same terms as `read_recorded_template`.
+    /// A child whose stored copy can't be used reads as pending, so that is
+    /// said on stderr.
     fn flags(&self, child: &str, events: &[Event], state: &str) -> Option<(bool, bool, bool)> {
         if let Some(flags) = child_state_flags(events, state) {
             return Some(flags);
@@ -177,9 +178,7 @@ impl<'a> ChildTemplates<'a> {
             EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
             _ => None,
         })?;
-        // `try_exists` is an error, not `false`, for a path this host isn't
-        // allowed to look at.
-        if !matches!(std::path::Path::new(recorded).try_exists(), Ok(false)) {
+        if std::path::Path::new(recorded).exists() {
             return None;
         }
         self.stored_flags(child, state).unwrap_or_else(|e| {
