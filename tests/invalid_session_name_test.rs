@@ -1,0 +1,239 @@
+//! A command given a name that can't be a session's, on the cloud backend:
+//! it is refused before any bucket request and leaves nothing under the
+//! sessions directory (koto#1092). An empty name used to resolve to the
+//! sessions directory itself, so the probe of it saved `cloud-check.json`
+//! there.
+//!
+//! Each command runs through the real binary in a scratch `HOME` against
+//! `support/fake_s3.rs`, with every inherited `KOTO_*` and `AWS_*` variable
+//! removed.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::path::{Path, PathBuf};
+
+use fake_s3::FakeS3;
+use tempfile::TempDir;
+
+const BUCKET: &str = "koto-invalid-name";
+
+/// Names no session can have. The first three resolve to the sessions
+/// directory or its parent when joined to it.
+const INVALID: [&str; 6] = ["", ".", "..", "a/..", "../escape", "Bad Name"];
+
+/// Every verb that takes a session name, with `{}` where the name goes.
+const VERBS: &[&str] = &[
+    "status {}",
+    "next {}",
+    "cancel {}",
+    "rewind {}",
+    "workflows --children {}",
+    "context get {} k",
+    "context exists {} k",
+    "context list {}",
+    "context history {} k",
+    "context add {} k",
+    "context remove {} k",
+    "decisions record {} --with-data {\"choice\":\"c\",\"rationale\":\"r\"}",
+    "decisions list {}",
+    "decisions list {} --format v1",
+    "decisions show {} 000000000001",
+    "decisions chain {}",
+    "decisions raised {}",
+    "decisions open --at {}",
+    "decisions attempts --in {}",
+    "decisions attempts --at {}",
+    "decisions copies --in {}",
+    "decisions precedent --person p --chain {}",
+    "decisions backfill-copies {}",
+    "decisions reverse {} 000000000001 --in s --reason r",
+    "decisions reverse s 000000000001 --in {} --reason r",
+    "decisions moot {} 000000000001 --in s --reason r",
+    "decisions moot s 000000000001 --in {} --reason r",
+    "decisions inherit s/000000000001 --in {}",
+    "decisions content write {} 000000000001 --file /dev/null",
+    "overrides list {}",
+    "overrides record {} --gate g --rationale r",
+    "disputes record {} --gate g --rule r --reason x",
+    "session dir {}",
+    "session cleanup {}",
+    "session resolve {} --keep local",
+    "session flush {}",
+    "session update {} --intent x",
+    "session rebind {}",
+    "session pin {} --reason r",
+    "session unpin {}",
+    "session link {} --dispatched-by x",
+    "session hierarchy {}",
+    "session chain {}",
+    "session origin {}",
+    "session reports {}",
+    "session start {} --parent p --needs-agent",
+    "session start c --parent {} --needs-agent",
+    "session anchor observe --anchor {} --key k",
+    "session import {} --from /tmp/elsewhere",
+    "session replace {} --from /tmp/elsewhere --as b",
+    "wait set {} --items [{\"kind\":\"ci\"}]",
+    "wait clear {}",
+    "wait show {}",
+    "workspace prune --root {}",
+    "request bind req-00000000-0000-4000-8000-000000000000 leg --child {}",
+    "request attach req-00000000-0000-4000-8000-000000000000 leg --session {}",
+    "request watch --session {} --timeout-secs 1",
+    "init {} --template /nonexistent",
+    "init {} --attach-live --template /nonexistent",
+    "init c --parent {} --template /nonexistent",
+];
+
+struct Host {
+    tmp: TempDir,
+    s3: FakeS3,
+}
+
+impl Host {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let host = Host {
+            tmp,
+            s3: FakeS3::start(BUCKET),
+        };
+        std::fs::create_dir_all(host.sessions()).unwrap();
+        std::fs::create_dir_all(host.work()).unwrap();
+        host
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.tmp.path().join("home/.koto/sessions")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.tmp.path().join("work")
+    }
+
+    fn run(&self, args: &[String]) -> std::process::Output {
+        let mut cmd = koto_command::koto();
+        for (name, _) in std::env::vars_os() {
+            let text = name.to_string_lossy();
+            if text.starts_with("KOTO_") || text.starts_with("AWS_") {
+                cmd.env_remove(&name);
+            }
+        }
+        cmd.current_dir(self.work())
+            .env("HOME", self.tmp.path().join("home"))
+            .env("XDG_CACHE_HOME", self.tmp.path().join("cache"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("KOTO_SESSION_BACKEND", "cloud")
+            .env("KOTO_SESSION_CLOUD_ENDPOINT", self.s3.endpoint())
+            .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+            .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+            .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+            .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
+            .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+/// Every file and directory under `dir`, by its path from there.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let path = e.path();
+            out.push(path.strip_prefix(dir).unwrap().display().to_string());
+            if e.file_type().unwrap().is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// What `verb` does wrong with `name`, `None` when it refuses it cleanly.
+fn fault(verb: &str, name: &str) -> Option<String> {
+    let host = Host::new();
+    let args: Vec<String> = verb
+        .split(' ')
+        .map(|word| word.replacen("{}", name, 1))
+        .collect();
+    let out = host.run(&args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let left = entries(&host.sessions());
+    let requests = host.s3.requests().len();
+    let refused = matches!(out.status.code(), Some(1..=3));
+    let usage = stderr.contains("Usage: koto");
+    if refused && !usage && requests == 0 && left.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "koto {args:?}: exit {:?}, {requests} bucket requests, left {left:?} in the sessions \
+         directory\n    {}{stderr}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
+    ))
+}
+
+#[test]
+fn every_verb_refuses_an_invalid_name_before_any_request_or_write() {
+    let faults: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = INVALID
+            .iter()
+            .map(|name| {
+                scope.spawn(move || {
+                    VERBS
+                        .iter()
+                        .filter_map(|verb| fault(verb, name))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
+    assert!(
+        faults.is_empty(),
+        "{} runs reached the bucket, wrote or weren't refused:\n{}",
+        faults.len(),
+        faults.join("\n")
+    );
+}
+
+/// A refusal keeps the shape the verb's other errors have, so a caller that
+/// parses them reads this one too.
+#[test]
+fn the_refusal_keeps_each_verbs_error_shape() {
+    let host = Host::new();
+    let run = |line: &str| {
+        let args: Vec<String> = line
+            .split(' ')
+            .map(|w| if w == "{}" { "" } else { w }.to_string())
+            .collect();
+        let out = host.run(&args);
+        let body: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{line}: {e}: {out:?}"));
+        (out.status.code().unwrap(), body)
+    };
+    let (code, body) = run("status {}");
+    assert_eq!((code, &body["code"]), (2, &"invalid_session".into()));
+    assert_eq!(body["command"], "status");
+    assert!(body["error"].is_string(), "{body}");
+    let (code, body) = run("next {}");
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["code"], "workflow_not_initialized");
+    let (code, body) = run("wait show {}");
+    assert_eq!((code, &body["v"]), (1, &1.into()));
+    assert_eq!(body["error"]["code"], "unknown_session");
+    let (code, body) = run("session pin {} --reason r");
+    assert_eq!(code, 2);
+    assert_eq!(body["error"]["code"], "invalid_session");
+    let (code, body) = run("init {} --template /nonexistent");
+    assert_eq!((code, &body["command"]), (2, &"init".into()));
+    assert!(body["allowed_pattern"].is_string(), "{body}");
+}
