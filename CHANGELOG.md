@@ -947,7 +947,8 @@ to `0.9.x`).
   The refusal exits 2 on either backend, which changes the exit code of these
   commands for an invalid name:
   - From 0: `koto context list`, `koto session dir`, `koto session flush`,
-    `koto workflows --children`, `koto workflows publish --session` and
+    `koto workflows --children`, `koto workflows publish` (its `--session`,
+    or an empty `KOTO_WORKFLOWS_HOST_SESSION` with no flag) and
     `koto dashboard --once`.
   - From 1: `koto context exists`, whose 1 still means the key isn't there,
     `koto cancel`, `koto rewind`, `koto decisions record`,

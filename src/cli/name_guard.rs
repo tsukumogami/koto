@@ -319,7 +319,6 @@ mod tests {
 
         let tmp = tempfile::TempDir::new().unwrap();
         let store = LocalBackend::with_base_dir(tmp.path().join("sessions"));
-        store.create("from").unwrap();
         let header = |name: &str| -> StateFileHeader {
             serde_json::from_value(serde_json::json!({
                 "schema_version": 1,
@@ -329,6 +328,13 @@ mod tests {
             }))
             .unwrap()
         };
+
+        // A run `relocate` can move, so only the target's name can stop it.
+        store
+            .init_state_file("from", header("from"), vec![])
+            .unwrap();
+        store.relocate("from", "to").unwrap();
+        store.relocate("to", "from").unwrap();
 
         // A few names in full, then every pair of ASCII characters.
         let mut names: Vec<String> = ["", "_copy", "1x~1", "~x", "a/..", "-x"]
@@ -355,7 +361,9 @@ mod tests {
         assert!(refused > 10_000, "{refused}");
         let left: Vec<_> = std::fs::read_dir(tmp.path().join("sessions"))
             .unwrap()
-            .map(|e| e.unwrap().file_name())
+            .map(|e| e.unwrap())
+            .filter(|e| e.file_type().unwrap().is_dir())
+            .map(|e| e.file_name())
             .collect();
         assert_eq!(left, ["from"]);
     }
