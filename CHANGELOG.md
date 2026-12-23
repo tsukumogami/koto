@@ -30,6 +30,12 @@ to `0.9.x`).
   owed record and before the successor existed, the predecessor is kept and
   its successor waits. Running the same `koto init <successor> --continues
   <predecessor> --supersede` from another host finishes it.
+- **`koto session replace` refuses a session holding decision copies
+  ([koto#1155](https://github.com/tsukumogami/koto/issues/1155)).** A session
+  whose children sent it decision copies, or that holds a start-copy's
+  completion marker or owed signal, refuses `replace_not_alone` with a
+  `copies` tie, since a replace doesn't carry those yet. Before, the replace
+  went ahead and left them behind. There's no way round it yet.
 
 - **`koto session chain` and `koto session reports` read through
   `koto_session_reader`

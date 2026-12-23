@@ -109,9 +109,12 @@ const MAX_COMPLETE_BYTES: usize = 4096;
 const MAX_POINTER_BYTES: usize = 1024;
 
 /// Whether the session whose header this is is the one `id` names: its own
-/// id, or one it took over through `koto session replace`, which keeps the
-/// name, gives the new session its own id and lists every earlier id in
-/// `absorbed`. A replace doesn't carry a completion marker or an owed
+/// id, or one it took over through `koto session replace`, which gives the
+/// new session its own id and lists every earlier id in `absorbed`. The
+/// callers look the header up by the recorded name, so this follows a
+/// replace only where the successor kept that name. After `--as NEW` the
+/// recorded name still holds the sealed source, which matches by its own id,
+/// and the successor under NEW is never looked at. A replace doesn't carry a completion marker or an owed
 /// signal yet, so it refuses a session holding either: what this matches
 /// through a replace is a successor holding neither, such as one replaced
 /// before its start-copy began or one on a line an older koto made.

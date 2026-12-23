@@ -1286,7 +1286,10 @@ OLD must stand alone. Before writing anything the command looks for every tie an
 - `request_leg`: OLD is bound to a request leg that is still open, or opened a request that is still open;
 - `question`: OLD raised an open question or holds something of one, or an open question waits on it;
 - `waiter`: OLD has a wait in effect, or another session's wait in effect names it;
-- `background`: a background run is in flight or never settled, or OLD is queued on a pool.
+- `background`: a background run is in flight or never settled, or OLD is queued on a pool;
+- `copies`: OLD holds something in an area a replace doesn't carry yet, one tie per area, named in `area`: `koto/children` (decision copies its children sent it, or that it took over from a run it superseded), `koto/children-start-complete` (the marker that its predecessor's copies arrived) or `koto/children-start-owed` (the signal that they're owed).
+
+There's no way round a `copies` tie yet. The children's area and the completion marker stay for as long as OLD does, so waiting or running the replace again doesn't clear them, and deleting them would lose the decisions they hold. A session that has them can't be replaced until a replace carries them ([koto#1155](https://github.com/tsukumogami/koto/issues/1155)). These areas are read again just before the seal, since a copy arrives without a line in OLD's log: one that landed during the copy refuses `replace_not_alone` with `stage: "sealing"` and nothing sealed.
 
 The successor gets OLD's context keys, each checked against the last `context_added` the log holds for it (a key the log cleared isn't carried), OLD's decisions, and a copy of every entry another session recorded aimed at OLD's ids, under `ctx/koto/copies/<recorder id>/`. Host-local keys, continues and closes links, anchor keys and the supersede-carry marker stay behind. Its header lists OLD in `absorbed`, after whatever OLD had absorbed itself, with `from` and `until` times, the `through_seq` of the cut, the holder at the cut, who ran the replace and the package digest; `koto session chain` lists those ids in order, and every earlier session's decisions and answers read in the successor with the earlier sessions gone. The successor runs in the current directory, or `--execution-dir DIR`.
 
