@@ -683,10 +683,10 @@ fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
 ///
 /// It must be absolute, since each command would resolve a relative one
 /// against its own directory. It must exist: koto creates nothing, so a
-/// mistyped path or an unmounted volume is refused rather than built into.
-/// It must belong to the user running the tick, because a build reuses or
-/// runs what it finds there, and another user's directory could hold files
-/// they planted. Links are followed, as the build would follow them.
+/// mistyped path is refused rather than created. It must belong to the user
+/// running the tick, because a build runs files from it, and cargo also
+/// reuses the ones already there, so another owner could change what the
+/// build does. Links are followed, as the build would follow them.
 fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     if !dir.is_absolute() {
         return Err("the value is not an absolute path");
