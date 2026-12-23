@@ -979,7 +979,7 @@ pub struct Combined {
     /// The parts the read couldn't take that the gate doesn't need: those
     /// only a question waiting outside the tree needed, and whether a
     /// raiser closed. The listing names them; the gate doesn't.
-    pub beyond_unread: Vec<Unread>,
+    pub ungated_unread: Vec<Unread>,
     /// One `{session, open, limit}` entry for each run with an item in the
     /// read whose open needs waiting on a person pass
     /// [`questions::PERSON_LIMIT`], counted as the write path counts them
@@ -996,7 +996,7 @@ pub const LIFECYCLE_SINCE: &str = "0.48.0";
 
 impl Combined {
     pub fn to_json(&self) -> Value {
-        let unread: Vec<&Unread> = self.unread.iter().chain(&self.beyond_unread).collect();
+        let unread: Vec<&Unread> = self.unread.iter().chain(&self.ungated_unread).collect();
         json!({
             "v": FORMAT_VERSION,
             "items": self.items,
@@ -1013,7 +1013,7 @@ impl Combined {
     /// its kind; an unread part is unknown for its machine, never zero. A
     /// question waiting on a session or anchor outside the tree
     /// ([`Combined::beyond`]) is listed but not counted here, and neither
-    /// is a part only such a question needed.
+    /// is a part the verdict doesn't need ([`Combined::ungated_unread`]).
     ///
     /// Only asks enter `open` and `closed`: an item whose `need_kind` is
     /// `action`, `check` or `review` never fails the gate, settled or not.
@@ -1326,7 +1326,7 @@ fn open_positions_with(
     // The records aimed at each candidate question, wherever the bucket's
     // index says they are held, so an answer given outside the tree and
     // off this host still closes its question.
-    let mut beyond_unread = Vec::new();
+    let mut ungated_unread = Vec::new();
     if let Backend::Cloud(cloud) = backend {
         let found = candidates(&index, &runs, &members, &want);
         let targets: BTreeSet<String> = found.iter().map(|c| c.body.session.id.clone()).collect();
@@ -1361,7 +1361,7 @@ fn open_positions_with(
                     if counted.contains(&target) {
                         unread.push(missed);
                     } else {
-                        beyond_unread.push(missed);
+                        ungated_unread.push(missed);
                     }
                 }
             }
@@ -1409,7 +1409,7 @@ fn open_positions_with(
         for o in odd.iter().filter(|o| o.target == c.body.session.id) {
             if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
                 let into = if c.beyond {
-                    &mut beyond_unread
+                    &mut ungated_unread
                 } else {
                     &mut unread
                 };
@@ -1472,7 +1472,7 @@ fn open_positions_with(
             Ok(false) => {}
             // The gate doesn't read whether a raiser ended, so this never
             // fails it.
-            Err(miss) => beyond_unread.push(Unread::new(
+            Err(miss) => ungated_unread.push(Unread::new(
                 &node.machine,
                 format!("close of {}", node.part()),
                 miss.reason(reasons::CLOSED_READ),
@@ -1499,7 +1499,7 @@ fn open_positions_with(
         unread,
         unstamped,
         beyond,
-        beyond_unread,
+        ungated_unread,
         limits,
         covered: positions.to_vec(),
     }
@@ -2147,7 +2147,9 @@ fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> Result<bool, M
 ///
 /// Both are nearly always absent, so each is listed for first: the S3
 /// client takes a 404 as a failure and asks again a second later, while a
-/// listing that finds nothing is an answer (koto#1166).
+/// listing that finds nothing is an answer (koto#1166). Not
+/// [`super::route::get_if_listed`], whose fixed wait would run past this
+/// read's deadlines.
 fn closed_in_bucket<B: FleetBucket>(bucket: &B, node: &Node, clock: &Clock) -> Result<bool, Miss> {
     let marker = match &node.session_id {
         Some(id) => close_marked(bucket, node, id, clock),
