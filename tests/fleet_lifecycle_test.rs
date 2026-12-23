@@ -1147,3 +1147,53 @@ fn the_gate_refuses_records_an_older_koto_wrote_naming_the_version() {
     );
     assert!(stderr.contains("0.48.0"), "{stderr}");
 }
+
+#[test]
+fn a_raiser_whose_lookup_fails_is_named_and_never_passes_the_gate() {
+    // The worker asks top, outside the manager's tree, then carries the
+    // question to its manager. Read at the manager, the carry counts only
+    // once the worker's place is found; until then the question reads as
+    // waiting on top, which the manager's gate doesn't count.
+    let f = fleet();
+    let to_top = format!("session:{}", f.top);
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", Some(&to_top), &[]));
+    let to_mgr = format!("session:{}", f.mgr);
+    written(&lifecycle(
+        &f.b,
+        "carry",
+        &f.worker,
+        &id,
+        &f.worker,
+        &["--to", &to_mgr, "--reason", "top is busy"],
+    ));
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+
+    // The bucket answers for the worker in 4 s: soon enough for a walk
+    // given 300 s, too late for the 3 s a lookup's request gets.
+    let wp = prefix_of(&f.s3, &f.b, &f.worker);
+    let state = format!("{wp}/{0}/koto-{0}.state.jsonl", f.worker);
+    f.s3.stall("GET", &state, std::time::Duration::from_secs(4));
+    let place = format!("place of {wp}/{}", f.worker);
+    let named = |parts: &Value| {
+        parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["part"] == place.as_str() && u["machine"] == "machine-b")
+    };
+    let long = |extra: &[&str]| {
+        let mut args = vec!["decisions", "open", "--person", "owner", "--at", &f.mgr];
+        args.extend(["--deadline-secs", "300"]);
+        args.extend(extra);
+        f.a.run(&args)
+    };
+    let gated = long(&["--gate"]);
+    let v = gated.json();
+    assert_eq!(gated.code, Some(1), "the gate passed: {v}");
+    assert_eq!(v["pass"], false, "{v}");
+    assert!(named(&v["unknown"]), "{v}");
+    let read = long(&["--format", "v1"]).json();
+    assert!(named(&read["unread"]), "{read}");
+}

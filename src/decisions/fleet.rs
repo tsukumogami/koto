@@ -20,7 +20,7 @@
 //!
 //! Nothing here writes, to the bucket or to this host.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -1600,12 +1600,12 @@ fn open_positions_with(
     // Without its raiser's place an entry isn't counted, and a carry that
     // isn't can hide a question from the person it now waits on, so the
     // gate reads these.
-    for raiser in placed.missed() {
+    for (raiser, why) in placed.missed.into_inner() {
         let node = members.get(raiser.as_str());
         unread.push(Unread::new(
             node.map_or(MACHINE_NOT_KNOWN, |n| &n.machine),
             format!("place of {}", node.map_or(raiser, |n| n.part())),
-            "the read's deadline left no time to look for it",
+            why,
         ));
     }
     Combined {
@@ -1619,12 +1619,14 @@ fn open_positions_with(
     }
 }
 
-/// [`questions::Placed`] whose lookups stop at `end`, keeping the raisers
-/// it didn't finish looking for. A request under way at `end` is waited for.
+/// [`questions::Placed`] whose lookups stop at `end`, keeping each raiser
+/// whose lookup didn't finish, with the reason. A read under way at `end`,
+/// a request or a few, is waited for. With no `end` a lookup that fails is
+/// passed over, as `Placed` does.
 struct Timed<'a> {
     placed: questions::Placed<'a>,
     end: Option<Instant>,
-    missed: RefCell<BTreeSet<String>>,
+    missed: RefCell<BTreeMap<String, String>>,
 }
 
 impl<'a> Timed<'a> {
@@ -1636,12 +1638,8 @@ impl<'a> Timed<'a> {
         }
     }
 
-    fn missed(&self) -> BTreeSet<String> {
-        self.missed.borrow().clone()
-    }
-
     /// What `find` makes of `raiser`'s place, or `T::default()` when the
-    /// raiser isn't found, or not in time.
+    /// raiser isn't found.
     fn look<T: Default>(
         &self,
         raiser: &str,
@@ -1651,15 +1649,17 @@ impl<'a> Timed<'a> {
         let reads = Until {
             reads: super::route::StoreReads::new(self.placed.backend),
             end: self.end,
-            late: Cell::new(false),
+            failed: RefCell::default(),
         };
         let found = match reads.locate(raiser, &self.placed.near) {
             Ok(Some(start)) => find(&reads, &start),
             _ => T::default(),
         };
-        if reads.late.get() {
-            self.missed.borrow_mut().insert(raiser.to_string());
-            return T::default();
+        if let Some(why) = reads.failed.into_inner() {
+            self.missed
+                .borrow_mut()
+                .entry(raiser.to_string())
+                .or_insert(why);
         }
         found
     }
@@ -1693,30 +1693,42 @@ impl questions::QuestionHost for Timed<'_> {
     }
 }
 
-/// Tree reads that fail once `end` has passed, and note that one did.
+/// Tree reads that fail once `end` has passed. Under an `end`, the first
+/// failure of any of them is kept in `failed`, whatever its caller makes
+/// of it.
 struct Until<'a> {
     reads: super::route::StoreReads<'a>,
     end: Option<Instant>,
-    late: Cell<bool>,
+    failed: RefCell<Option<String>>,
 }
 
-impl Until<'_> {
-    fn in_time(&self) -> Result<&super::route::StoreReads<'_>, String> {
-        if self.end.is_some_and(|end| Instant::now() >= end) {
-            self.late.set(true);
-            return Err("the read's deadline passed".to_string());
+impl<'a> Until<'a> {
+    fn ask<T>(
+        &self,
+        read: impl FnOnce(&super::route::StoreReads<'a>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let Some(end) = self.end else {
+            return read(&self.reads);
+        };
+        let answer = if Instant::now() >= end {
+            Err("the read's deadline left no time to look for it".to_string())
+        } else {
+            read(&self.reads).map_err(|e| format!("looking for it failed: {e}"))
+        };
+        if let Err(why) = &answer {
+            self.failed.borrow_mut().get_or_insert_with(|| why.clone());
         }
-        Ok(&self.reads)
+        answer
     }
 }
 
 impl super::route::TreeReads for Until<'_> {
     fn read(&self, place: &super::route::Place) -> Result<Option<super::route::Seen>, String> {
-        self.in_time()?.read(place)
+        self.ask(|r| r.read(place))
     }
 
     fn successors(&self, place: &super::route::Place) -> Result<Vec<super::route::Place>, String> {
-        self.in_time()?.successors(place)
+        self.ask(|r| r.successors(place))
     }
 
     fn locate(
@@ -1724,18 +1736,18 @@ impl super::route::TreeReads for Until<'_> {
         name: &str,
         near: &[super::route::Place],
     ) -> Result<Option<super::route::Place>, String> {
-        self.in_time()?.locate(name, near)
+        self.ask(|r| r.locate(name, near))
     }
 
     fn superseded(&self, place: &super::route::Place) -> Result<Vec<super::route::Place>, String> {
-        self.in_time()?.superseded(place)
+        self.ask(|r| r.superseded(place))
     }
 
     fn owner_chain(
         &self,
         child: &super::route::Place,
     ) -> Result<Vec<super::owner_chain::Holder>, String> {
-        self.in_time()?.owner_chain(child)
+        self.ask(|r| r.owner_chain(child))
     }
 
     fn chain_place(&self, entry: &super::owner_chain::Holder) -> super::route::Place {
