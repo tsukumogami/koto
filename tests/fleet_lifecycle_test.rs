@@ -1280,6 +1280,82 @@ fn a_carry_by_a_replaced_workflow_still_counts_on_the_other_machine() {
     }
 }
 
+/// Move question `id` to `to` with `verb`, recorded by the worker, and give
+/// the record's key in the bucket.
+fn moved(f: &Fleet, verb: &str, id: &str, to: &str) -> String {
+    let args = ["--to", to, "--reason", "not mine"];
+    let v = written(&lifecycle(&f.b, verb, &f.worker, id, &f.worker, &args));
+    let end = format!("/{}", v["id"].as_str().unwrap());
+    f.s3.keys()
+        .into_iter()
+        .find(|k| k.contains("/koto/aimed/") && k.ends_with(&end))
+        .expect("the record in the bucket")
+}
+
+/// While the bucket won't give the record at `key`, the manager's gate fails
+/// with and without a deadline, and both it and the list name the record
+/// with its reason.
+fn fails_naming(f: &Fleet, key: &str) {
+    let record = format!("record {} of", key.rsplit('/').next().unwrap());
+    let at = ["decisions", "open", "--person", "owner", "--at", &f.mgr];
+    let named = |parts: &Value| {
+        let parts = parts.as_array().unwrap();
+        assert!(
+            parts.iter().any(|u| {
+                u["part"].as_str().unwrap().starts_with(&record)
+                    && u["reason"].as_str().unwrap().contains("503")
+            }),
+            "{record} isn't named: {parts:?}"
+        );
+    };
+    f.s3.fail("GET", key, 503);
+    for flags in [&["--gate"][..], &["--gate", "--deadline-secs", "300"]] {
+        let gate = f.a.run(&[&at[..], flags].concat());
+        let v = gate.json();
+        assert_eq!(gate.code, Some(1), "the gate passed: {v}");
+        assert_eq!(v["pass"], false, "{v}");
+        named(&v["unknown"]);
+    }
+    named(&f.a.fleet_read(&f.mgr)["unread"]);
+    f.s3.clear_faults();
+}
+
+#[test]
+fn a_carry_the_bucket_wont_give_fails_the_gate_until_it_reads() {
+    // Without the first carry the question reads as waiting on top, outside
+    // the manager's tree, which the manager's gate doesn't count. The second
+    // carry takes it back there, so once both read the gate passes.
+    let f = fleet();
+    let to_top = format!("session:{}", f.top);
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", Some(&to_top), &[]));
+    let key = moved(&f, "carry", &id, &format!("session:{}", f.mgr));
+    moved(&f, "carry", &id, &to_top);
+    fails_naming(&f, &key);
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["pass"], true, "{v}");
+    assert_eq!(v["unknown"], json!([]), "{v}");
+}
+
+#[test]
+fn a_pass_up_the_bucket_wont_give_never_passes_the_gate() {
+    // Without the pass-up the question waits on another person, so the read
+    // for the owner doesn't list it at all.
+    let f = fleet();
+    let id = identity_of(&raise_with(
+        &f.b,
+        &f.worker,
+        "q",
+        Some("person:someone-else"),
+        &[],
+    ));
+    let key = moved(&f, "readdress", &id, &format!("session:{}", f.mgr));
+    fails_naming(&f, &key);
+    let (_, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+    assert_eq!(v["unknown"], json!([]), "{v}");
+}
+
 #[test]
 fn a_position_replaced_under_another_name_still_passes_its_gate() {
     let f = fleet();

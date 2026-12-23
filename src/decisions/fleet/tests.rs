@@ -884,7 +884,6 @@ fn a_position_names_what_its_listing_couldnt_take() {
         found: vec![
             record(store::Area::Decisions, "000000000001", Some(Ok(vec![]))),
             record(store::Area::Decisions, "000000000002", failed()),
-            // Named with the question it is aimed at, when that is listed.
             record(
                 store::Area::Aimed("q".to_string()),
                 "000000000003",
@@ -902,7 +901,13 @@ fn a_position_names_what_its_listing_couldnt_take() {
     let pair = |part: &str, reason: &str| (part.to_string(), reason.to_string());
     assert_eq!(
         named(&listing),
-        [pair("decision 000000000002 of p/top", "HTTP 503")]
+        [
+            pair("decision 000000000002 of p/top", "HTTP 503"),
+            pair(
+                "record 000000000003 of p/top aimed at a question of q",
+                "HTTP 503"
+            ),
+        ]
     );
 
     listing.problem = Some("can't be listed".to_string());

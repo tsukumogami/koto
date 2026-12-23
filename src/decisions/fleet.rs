@@ -1076,8 +1076,9 @@ fn entries_from(
 /// or on one outside it, and every part it couldn't read.
 pub struct Combined {
     pub items: Vec<Value>,
-    /// The parts the read couldn't take, besides those it read only for a
-    /// question waiting outside the tree.
+    /// The parts the read couldn't take. A record whose bytes it couldn't
+    /// get is always here: it may be what brings a question back into the
+    /// tree.
     pub unread: Vec<Unread>,
     /// The identities of listed questions, besides those waiting outside
     /// the tree, whose question or some entry about it carries no
@@ -1088,9 +1089,10 @@ pub struct Combined {
     /// them; the owner gate counts as it did before they were listed, so
     /// it leaves them out.
     pub beyond: BTreeSet<String>,
-    /// The parts the read couldn't take that the gate doesn't need: those
-    /// only a question waiting outside the tree needed, and whether a
-    /// raiser closed. The listing names them; the gate doesn't.
+    /// The parts the read couldn't take that the gate doesn't need: a
+    /// record this koto read and doesn't understand, aimed at a question
+    /// waiting outside the tree, and whether a raiser closed. The listing
+    /// names them; the gate doesn't.
     pub ungated_unread: Vec<Unread>,
     /// One `{session, open, limit}` entry for each run with an item in the
     /// read whose open needs waiting on a person pass
@@ -1312,7 +1314,7 @@ fn open_positions_with(
                         continue;
                     }
                     if let Some(objects) = tree.objects.remove(&node.key()) {
-                        unread.extend(unfetched(&objects, node));
+                        unread.extend(unfetched(&objects, &node.machine, &node.part()));
                         odd.extend(odd_aimed(&objects, &node.machine, &node.name));
                         let id = node.session_id.as_deref().unwrap_or_default();
                         remote.insert(
@@ -1457,12 +1459,6 @@ fn open_positions_with(
     if let Backend::Cloud(cloud) = backend {
         let found = candidates(&index, &runs, &members, &want);
         let targets: BTreeSet<String> = found.iter().map(|c| c.body.session.id.clone()).collect();
-        // The raisers a question the gate counts was raised by.
-        let counted: BTreeSet<String> = found
-            .iter()
-            .filter(|c| !c.beyond)
-            .map(|c| c.body.session.id.clone())
-            .collect();
         let mut added = false;
         // Each target's records are read at once (koto#954); what they
         // find is taken in the targets' order.
@@ -1472,25 +1468,19 @@ fn open_positions_with(
         });
         for (target, read) in targets.into_iter().zip(reads) {
             match read {
-                Ok((found, unreadable)) => {
+                Ok((found, unreadable, missed)) => {
                     odd.extend(unreadable);
+                    unread.extend(missed);
                     for (name, entries) in found {
                         sessions.entry(name).or_default().extend(entries);
                         added = true;
                     }
                 }
-                Err(miss) => {
-                    let missed = Unread::new(
-                        MACHINE_NOT_KNOWN,
-                        format!("records aimed at questions of {target}"),
-                        miss.reason(reasons::ANSWERS_READ),
-                    );
-                    if counted.contains(&target) {
-                        unread.push(missed);
-                    } else {
-                        ungated_unread.push(missed);
-                    }
-                }
+                Err(miss) => unread.push(Unread::new(
+                    MACHINE_NOT_KNOWN,
+                    format!("records aimed at questions of {target}"),
+                    miss.reason(reasons::ANSWERS_READ),
+                )),
             }
         }
         if added {
@@ -1522,6 +1512,7 @@ fn open_positions_with(
                     f.bytes.map(|b| (key, b))
                 })
                 .collect();
+            unread.extend(unfetched(&objects, &this_machine, &holder));
             odd.extend(odd_aimed(&objects, &this_machine, &holder));
         }
     }
@@ -1931,7 +1922,8 @@ fn unverified_answers(index: &Index, backend: &Backend, question: &DecisionBody)
     Value::Array(out)
 }
 
-/// An aimed record this koto can't read: where it is held and why.
+/// An aimed record this koto read and doesn't understand: where it is held
+/// and why.
 struct OddAimed {
     machine: String,
     holder: String,
@@ -1940,15 +1932,15 @@ struct OddAimed {
     why: String,
 }
 
-/// The records of `node` among `objects` whose bytes the bucket didn't
-/// give, each named unread.
-fn unfetched(objects: &[RemoteObject], node: &Node) -> Vec<Unread> {
+/// The records among `objects` (session `part`'s, on `machine`) whose bytes
+/// couldn't be read, each named unread.
+fn unfetched(objects: &[RemoteObject], machine: &str, part: &str) -> Vec<Unread> {
     objects
         .iter()
         .filter_map(|(key, bytes)| {
             let (area, id) = store::Area::of_key(key)?;
             let why = bytes.as_ref().err()?;
-            unfetched_record(&area, &id, why, &node.machine, &node.part())
+            Some(unfetched_record(&area, &id, why, machine, part))
         })
         .collect()
 }
@@ -1969,34 +1961,28 @@ fn unlisted(listing: &store::Listing, machine: &str, part: &str) -> Vec<Unread> 
         .iter()
         .filter_map(|f| {
             let why = f.bytes.as_ref()?.as_ref().err()?;
-            unfetched_record(&f.area, &f.name, why, machine, part)
+            Some(unfetched_record(&f.area, &f.name, why, machine, part))
         })
         .collect()
 }
 
-/// Record `id` of the session `part`, named unread since it may be a
-/// question. `None` for one aimed at a question: [`odd_aimed`] names it,
-/// and only when that question is listed.
-fn unfetched_record(
-    area: &store::Area,
-    id: &str,
-    why: &str,
-    machine: &str,
-    part: &str,
-) -> Option<Unread> {
-    if matches!(area, store::Area::Aimed(_)) {
-        return None;
-    }
-    Some(Unread::new(
-        machine,
-        format!("decision {id} of {part}"),
-        why.to_string(),
-    ))
+/// Record `id` of the session `part`, named unread: it may be a question,
+/// or, aimed at one, what brought it to the position. Which question an
+/// aimed record is about is in the bytes that are missing, so the raiser's
+/// session id stands for it.
+fn unfetched_record(area: &store::Area, id: &str, why: &str, machine: &str, part: &str) -> Unread {
+    let part = match area {
+        store::Area::Aimed(target) => {
+            format!("record {id} of {part} aimed at a question of {target}")
+        }
+        _ => format!("decision {id} of {part}"),
+    };
+    Unread::new(machine, part, why.to_string())
 }
 
 /// The aimed records among `objects` (session `holder`'s, on `machine`)
-/// whose bytes can't be read or don't parse as a decision this koto knows:
-/// a kind added by a later koto among them.
+/// that don't parse as a decision this koto knows: a kind added by a later
+/// koto among them. One whose bytes are missing is [`unfetched`]'s.
 fn odd_aimed(objects: &[RemoteObject], machine: &str, holder: &str) -> Vec<OddAimed> {
     objects
         .iter()
@@ -2004,10 +1990,7 @@ fn odd_aimed(objects: &[RemoteObject], machine: &str, holder: &str) -> Vec<OddAi
             let (store::Area::Aimed(target), id) = store::Area::of_key(key)? else {
                 return None;
             };
-            let why = match bytes {
-                Ok(b) => DecisionBody::parse(b).err()?,
-                Err(e) => e.clone(),
-            };
+            let why = DecisionBody::parse(bytes.as_ref().ok()?).err()?;
             Some(OddAimed {
                 machine: machine.to_string(),
                 holder: holder.to_string(),
@@ -2295,7 +2278,7 @@ fn candidates<'i>(
 /// The aimed records at `target` (a raiser's session id) the bucket's
 /// index names holders for, read from each holder that `held` doesn't
 /// already hold, by holder name, with the records among them this koto
-/// can't read.
+/// doesn't understand and those whose bytes the bucket didn't give.
 #[allow(clippy::type_complexity)]
 fn aimed_elsewhere(
     cloud: &crate::session::cloud::CloudBackend,
@@ -2303,7 +2286,7 @@ fn aimed_elsewhere(
     target: &str,
     held: &BTreeMap<String, Vec<Entry>>,
     clock: &Clock,
-) -> Result<(Vec<(String, Vec<Entry>)>, Vec<OddAimed>), Miss> {
+) -> Result<(Vec<(String, Vec<Entry>)>, Vec<OddAimed>, Vec<Unread>), Miss> {
     if let Some(cut) = clock.cut() {
         return Err(Miss::Cut(clock.reason(cut)));
     }
@@ -2312,6 +2295,7 @@ fn aimed_elsewhere(
         .map_err(|e| Miss::Failed(format!("{e:#}")))?;
     let mut out = Vec::new();
     let mut odd = Vec::new();
+    let mut missed = Vec::new();
     for (prefix, holder) in holders {
         if held.contains_key(&holder) || !fleet::is_session_name(&holder) {
             continue;
@@ -2327,17 +2311,15 @@ fn aimed_elsewhere(
         })?;
         let area = format!("{}/{target}", super::AIMED_AREA);
         let objects = objects_within(cloud, clock, &prefix, &holder, &[area])?;
-        odd.extend(odd_aimed(
-            &objects,
-            MACHINE_NOT_KNOWN,
-            &format!("{prefix}/{holder}"),
-        ));
+        let part = format!("{prefix}/{holder}");
+        missed.extend(unfetched(&objects, MACHINE_NOT_KNOWN, &part));
+        odd.extend(odd_aimed(&objects, MACHINE_NOT_KNOWN, &part));
         out.push((
             holder.clone(),
             entries_from(backend, &holder, objects, &header.session_id),
         ));
     }
-    Ok((out, odd))
+    Ok((out, odd, missed))
 }
 
 /// The records aimed at `target` (a raiser's session id) held by sessions
@@ -2352,7 +2334,7 @@ pub fn aimed_in_bucket(
 ) -> Vec<(String, Vec<Entry>)> {
     let clock = Clock::start(DEADLINES);
     aimed_elsewhere(cloud, backend, target, held, &clock)
-        .map(|(found, _)| found)
+        .map(|(found, ..)| found)
         .unwrap_or_default()
 }
 
