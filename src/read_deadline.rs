@@ -50,7 +50,8 @@ pub const CODE: &str = "read_deadline";
 pub struct DeadlineArgs {
     /// Seconds the whole read may take, 120 when not passed. Past it the
     /// command prints only a `read_deadline` error naming the sessions the
-    /// bucket didn't answer for, and exits 4
+    /// bucket didn't answer for, and exits 4. For `decisions open --person
+    /// --at`, 27 or more also lengthens the limits of its tree read
     #[arg(
         long = "deadline-secs",
         value_name = "SECS",
