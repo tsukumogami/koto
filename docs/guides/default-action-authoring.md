@@ -366,7 +366,8 @@ koto may still hold `environment_rerecorded` events: that release let an agent s
 run over record a new environment.
 
 **One tick can carry a toolchain or build setting without changing the record.** `koto next
---tick-env NAME=VALUE` sets `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL` or `RUSTUP_TOOLCHAIN`, and
+--tick-env NAME=VALUE` sets `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`,
+`GOMAXPROCS` (a positive whole number) or `GOTOOLCHAIN` (a toolchain name, not a path), and
 `koto next --tick-path DIR` puts a directory first on `PATH`, for the gates and actions that
 tick starts and no later tick's. No other name can be passed this way, and `DIR` must resolve
 under a root listed in the user config's `command_env.tick_path_roots` (empty by default) and
