@@ -43,13 +43,17 @@ pub struct LocalBackend {
     journal_root: Option<PathBuf>,
 }
 
+/// The directory name an invalid session id resolves to. No filesystem takes
+/// a NUL in a path, so nothing there can be read, written or created.
+const NO_SUCH_SESSION: &str = "not-a-session\0";
+
 impl LocalBackend {
     /// Remove the session's directory and nothing else. The cloud backend's
     /// cleanup ends here: the staging a cloud replace keeps beside a name is
     /// that replace's to finish.
     pub(crate) fn remove_dir(&self, id: &str) -> anyhow::Result<()> {
         validate_session_id(id)?;
-        let dir = self.base_dir.join(id);
+        let dir = self.session_path(id);
         if dir.exists() {
             crate::telemetry::before_session_removal(&dir);
             crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
@@ -112,7 +116,19 @@ impl LocalBackend {
 
     /// The path of `id`'s state log.
     pub(crate) fn state_path(&self, id: &str) -> PathBuf {
-        self.base_dir.join(id).join(state_file_name(id))
+        self.session_path(id).join(state_file_name(id))
+    }
+
+    /// Session `id`'s directory, the one place its path is built. An `id`
+    /// that isn't a single path component (empty, `.`, `..`, or holding a
+    /// `/`) would name the sessions directory itself or something outside
+    /// it, so it resolves to [`NO_SUCH_SESSION`] instead: whatever koto
+    /// keeps in a session's directory, the cloud backend's bookkeeping
+    /// included, can't be written to the root (koto#1092).
+    fn session_path(&self, id: &str) -> PathBuf {
+        let one_component = !matches!(id, "" | "." | "..") && !id.contains(['/', '\\']);
+        self.base_dir
+            .join(if one_component { id } else { NO_SUCH_SESSION })
     }
 
     /// What runs after every committed append to `id`'s log, once the line
@@ -220,7 +236,7 @@ impl LocalBackend {
 impl SessionBackend for LocalBackend {
     fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
         validate_session_id(id)?;
-        let dir = self.base_dir.join(id);
+        let dir = self.session_path(id);
 
         // Ensure the koto root (~/.koto/ or KOTO_HOME) exists with
         // restricted permissions.
@@ -231,11 +247,11 @@ impl SessionBackend for LocalBackend {
     }
 
     fn session_dir(&self, id: &str) -> PathBuf {
-        self.base_dir.join(id)
+        self.session_path(id)
     }
 
     fn exists(&self, id: &str) -> bool {
-        self.base_dir.join(id).join(state_file_name(id)).exists()
+        self.state_path(id).exists()
     }
 
     /// Remove the session, after the staging of every replace of it that
@@ -302,7 +318,7 @@ impl SessionBackend for LocalBackend {
     }
 
     fn append_header(&self, id: &str, header: &StateFileHeader) -> anyhow::Result<()> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        let path = self.state_path(id);
         persistence::append_header(&path, header)
     }
 
@@ -312,7 +328,7 @@ impl SessionBackend for LocalBackend {
         payload: &EventPayload,
         timestamp: &str,
     ) -> anyhow::Result<()> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        let path = self.state_path(id);
         let commit = persistence::append_event_tracked(&path, payload, timestamp)?;
         self.after_commit(id, payload, &commit);
         Ok(())
@@ -335,14 +351,14 @@ impl SessionBackend for LocalBackend {
     }
 
     fn read_events(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        let path = self.state_path(id);
         let read = persistence::read_events(&path)?;
         note_id_read(&path, &read.0);
         Ok(read)
     }
 
     fn read_header(&self, id: &str) -> anyhow::Result<StateFileHeader> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        let path = self.state_path(id);
         let header = persistence::read_header(&path)?;
         note_id_read(&path, &header);
         Ok(header)
@@ -363,7 +379,7 @@ impl SessionBackend for LocalBackend {
         // the same filesystem as the final target. Also ensures the .koto
         // root exists with restricted permissions.
         ensure_koto_root(&self.base_dir).map_err(SessionError::Other)?;
-        let session_dir = self.base_dir.join(id);
+        let session_dir = self.session_path(id);
         fs::create_dir_all(&session_dir).map_err(|e| {
             SessionError::Io(std::io::Error::new(
                 e.kind(),
@@ -537,7 +553,7 @@ impl SessionBackend for LocalBackend {
 
         validate_session_id(id).map_err(SessionError::Other)?;
 
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        let path = self.state_path(id);
 
         // Open read-only so the lock can be acquired without mutating
         // the state file. The file must already exist; callers are
@@ -2291,6 +2307,23 @@ mod tests {
         let backend = test_backend(tmp.path());
         let dir = backend.session_dir("myworkflow");
         assert_eq!(dir, tmp.path().join("myworkflow"));
+    }
+
+    /// An id that names the sessions directory or something outside it has no
+    /// directory at all, so nothing kept in a session's directory can be
+    /// written there (koto#1092).
+    #[test]
+    fn an_invalid_id_resolves_to_no_directory() {
+        let tmp = TempDir::new().unwrap();
+        let backend = test_backend(tmp.path());
+        for id in ["", ".", "..", "a/..", "a/b", "/abs"] {
+            let dir = backend.session_dir(id);
+            assert!(std::fs::create_dir_all(&dir).is_err(), "{id:?}");
+            assert!(std::fs::write(dir.join("x"), "x").is_err(), "{id:?}");
+            assert!(std::fs::write(backend.state_path(id), "x").is_err());
+            assert!(!backend.exists(id), "{id:?}");
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     // -- state_file_name --

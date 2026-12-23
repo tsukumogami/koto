@@ -20,6 +20,7 @@ pub mod init_entry;
 #[cfg(unix)]
 pub mod init_supersede;
 pub(crate) mod move_aside;
+mod name_guard;
 pub mod next;
 pub mod next_types;
 pub(crate) mod old_forms;
@@ -3174,6 +3175,9 @@ fn run_command(app: App) -> Result<()> {
     if let Some(workspace) = app.workspace.as_deref() {
         return workspace_read::run(workspace, app.command);
     }
+    // A name no session can have is refused before the first bucket
+    // request, the version floor's included.
+    name_guard::refuse_invalid_names(&app.command);
     // A verb that writes an existing session refuses, before it does
     // anything else, when the session belongs to another store, unless
     // `--allow-store-mismatch` lets it write this host's copy.

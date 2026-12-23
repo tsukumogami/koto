@@ -891,6 +891,20 @@ to `0.9.x`).
 
 ### Fixed
 
+- **An invalid session name is refused before the bucket is asked, and a
+  stray file no longer turns the path index off
+  ([koto#1092](https://github.com/tsukumogami/koto/issues/1092)).** Under
+  the cloud backend, an empty name (or `.`) resolved to the sessions
+  directory itself, so commands such as `koto status ""` made bucket
+  requests and left `cloud-check.json` or `cloud-writers.lock` there. Every
+  command that takes a session name now refuses one no session can have,
+  with exit 2 (`koto wait` keeps its exit 1), before any request or write,
+  and no per-session file can be written to the sessions directory itself.
+  `koto context list ""`, `koto session dir ""`, `koto session flush ""` and
+  `koto workflows --children ""` used to exit 0. `koto session needed` now
+  passes over a regular file in the sessions directory, so a host with a
+  stray `cloud-check.json` gets its index back with the file still there.
+
 - **A takeover from another workspace records its back-reference beside the
   old run.** Under the cloud backend, `koto init <new> --continues <old>
   --supersede` run from a workspace other than the old run's fenced the old

@@ -11911,6 +11911,21 @@ mod tests {
         assert_eq!(backend.session_dir("wf"), tmp.path().join("wf"));
     }
 
+    /// Whoever asks about an id that names the sessions directory, no
+    /// bookkeeping the backend keeps per session lands there (koto#1092).
+    #[test]
+    fn no_bookkeeping_for_an_invalid_id_reaches_the_sessions_directory() {
+        let tmp = TempDir::new().unwrap();
+        let backend = test_cloud_backend(tmp.path());
+        let now = std::time::SystemTime::now();
+        for id in ["", ".", "a/.."] {
+            backend.record_probe(id, &[], now);
+            let _ = backend.load_or_create_local_version(id);
+            sync_stamp::Stamp::default().save(&backend.session_dir(id));
+        }
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
     // -- SessionBackend: exists checks local first --
 
     #[test]
