@@ -166,8 +166,9 @@ impl<'a> ChildTemplates<'a> {
         }
     }
 
-    /// [`child_state_flags`], from the stored copy when this host can't read
-    /// the recorded file.
+    /// [`child_state_flags`], from the stored copy when this host doesn't
+    /// have the recorded file. A child it can't answer for reads as pending,
+    /// so it says so on stderr.
     fn flags(&self, child: &str, events: &[Event], state: &str) -> Option<(bool, bool, bool)> {
         if let Some(flags) = child_state_flags(events, state) {
             return Some(flags);
@@ -176,25 +177,32 @@ impl<'a> ChildTemplates<'a> {
             EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
             _ => None,
         })?;
-        if std::path::Path::new(recorded).exists() {
+        // `try_exists` is an error, not `false`, for a path this host isn't
+        // allowed to look at.
+        if !matches!(std::path::Path::new(recorded).try_exists(), Ok(false)) {
             return None;
         }
-        let hash = self.backend.read_header(child).ok()?.template_hash;
+        self.stored_flags(child, state).unwrap_or_else(|e| {
+            eprintln!("warning: can't tell whether {child} has finished: {e:#}");
+            None
+        })
+    }
+
+    fn stored_flags(&self, child: &str, state: &str) -> anyhow::Result<Option<(bool, bool, bool)>> {
+        let hash = self.backend.read_header(child)?.template_hash;
         let mut stored = self.stored.borrow_mut();
         // Only a usable copy is kept: when this child has none, another with
         // the same template may.
         if !stored.contains_key(&hash) {
-            let bytes = match self.backend.stored_template(child, &hash) {
-                Ok(bytes) => bytes?,
-                Err(e) => {
-                    eprintln!("warning: can't tell whether {child} has finished: {e:#}");
-                    return None;
-                }
+            let Some(bytes) = self.backend.stored_template(child, &hash)? else {
+                return Ok(None);
             };
-            stored.insert(hash.clone(), serde_json::from_slice(&bytes).ok()?);
+            stored.insert(hash.clone(), serde_json::from_slice(&bytes)?);
         }
-        let state = stored.get(&hash)?.states.get(state)?;
-        Some((state.terminal, state.failure, state.skipped_marker))
+        Ok(stored[&hash]
+            .states
+            .get(state)
+            .map(|s| (s.terminal, s.failure, s.skipped_marker)))
     }
 }
 

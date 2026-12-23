@@ -936,7 +936,7 @@ to `0.9.x`).
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or
   directory` there, because the log records the compiled template at a path in
-  the creating machine's koto home. When that file can't be read, `koto
+  the creating machine's koto home. When that file is missing, `koto
   status`, `koto cancel` and `koto decisions record` now read the copy koto
   pushed to the bucket at `koto init`, and refuse one whose hash isn't the
   session's. `koto status <parent>` and `koto workflows --children` do the

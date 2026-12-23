@@ -993,8 +993,8 @@ pub trait SessionBackend: Send + Sync {
     /// `hash`, the one the session's header records.
     ///
     /// `None` for a backend with no remote half, whose sessions have no copy
-    /// but that file, and for a session with no such object. Never a source
-    /// of commands to run; see the override in `CloudBackend`.
+    /// but that file. Never a source of commands to run; see the override in
+    /// `CloudBackend`.
     fn stored_template(&self, _id: &str, _hash: &str) -> anyhow::Result<Option<Vec<u8>>> {
         Ok(None)
     }

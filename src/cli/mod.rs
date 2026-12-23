@@ -11032,9 +11032,10 @@ fn handle_next(
 }
 
 /// The bytes of `name`'s compiled template: the file the log records, or,
-/// when this host can't read it, the session's own copy in the bucket. The
+/// when this host doesn't have it, the session's own copy in the bucket. The
 /// recorded path is one on the machine that created the session, so on any
-/// other machine it is usually missing (koto#1170).
+/// other machine it is usually missing (koto#1170). A file that is there and
+/// can't be read is still reported, not worked around.
 ///
 /// For a command that reads the template and runs nothing from it. `koto
 /// next` keeps its own read: it runs the template's commands, and takes them
@@ -11045,6 +11046,9 @@ fn read_recorded_template(
     machine_state: &crate::engine::types::MachineState,
 ) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(&machine_state.template_path).or_else(|e| {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(e.to_string());
+        }
         match backend.stored_template(name, &machine_state.template_hash) {
             Ok(Some(bytes)) => Ok(bytes),
             Ok(None) => Err(e.to_string()),

@@ -344,13 +344,30 @@ fn status_still_fails_when_the_bucket_cannot_supply_the_template() {
     let absent = m.run("b", &["status", "solo"]);
     assert_eq!(absent.status.code(), Some(3), "{}", text(&absent));
     assert!(text(&absent).contains("No such file or directory"));
-    assert!(!text(&absent).contains("bucket"), "{}", text(&absent));
+    assert!(text(&absent).contains(&format!("the bucket has no {key}")));
 
     m.s3.put(&key, &template);
     m.s3.fail("GET", &key, 403);
     let denied = m.run("b", &["status", "solo"]);
     assert_eq!(denied.status.code(), Some(3), "{}", text(&denied));
     assert!(text(&denied).contains("the session's copy in the bucket can't be used"));
+}
+
+/// The bucket stands in for a missing file, not for one that is broken: a
+/// file that is there and can't be read is reported.
+#[test]
+fn a_recorded_template_that_is_there_but_unreadable_is_reported() {
+    let m = Machines::with_solo();
+    let recorded = m.ok("a", &["status", "solo"])["template_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::remove_file(&recorded).unwrap();
+    std::fs::create_dir(&recorded).unwrap();
+
+    let out = m.run("a", &["status", "solo"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert!(text(&out).contains("failed to read template: Is a directory"));
 }
 
 #[test]
@@ -437,14 +454,20 @@ fn a_child_whose_template_cannot_be_used_is_named_on_stderr() {
     let tasks = r#"{"tasks":[{"name":"a"}]}"#;
     m.ok("a", &["next", "par", "--no-cleanup", "--with-data", tasks]);
     m.finish("par.a");
-    m.s3.put(&m.template_key("par.a"), b"{}");
     m.lose_a();
+    let key = m.template_key("par.a");
+    let unusable = || {
+        let out = m.run("b", &["status", "par"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(status["batch"]["tasks"][0]["outcome"], "pending");
+        assert!(text(&out).contains("can't tell whether par.a has finished"));
+    };
 
-    let out = m.run("b", &["status", "par"]);
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(status["batch"]["tasks"][0]["outcome"], "pending");
-    assert!(text(&out).contains("can't tell whether par.a has finished"));
+    m.s3.put(&key, b"{}");
+    unusable();
+    m.s3.remove(&key);
+    unusable();
 }
 
 /// The local backend has no other copy, so nothing changes there.

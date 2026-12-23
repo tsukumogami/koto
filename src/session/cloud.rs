@@ -6897,8 +6897,8 @@ impl SessionBackend for CloudBackend {
     }
 
     /// The compiled template `id` was initialized with, from its
-    /// `template.json` in the bucket: `None` when the bucket has none, an
-    /// error when it can't be read or its bytes don't hash to `hash`, the
+    /// `template.json` in the bucket: an error when the bucket has none,
+    /// when it can't be read, or when its bytes don't hash to `hash`, the
     /// one the session's header records.
     ///
     /// The bytes are only returned, never stored beside the log. A file
@@ -6912,12 +6912,10 @@ impl SessionBackend for CloudBackend {
         }
         let key = self.template_key(id);
         // Callers print the error on stdout.
-        let Some(bytes) = self
+        let bytes = self
             .get_object_if_present(&key)
             .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&format!("{e:#}"))))?
-        else {
-            return Ok(None);
-        };
+            .with_context(|| format!("the bucket has no {key}"))?;
         let actual = crate::cache::sha256_hex(&bytes);
         anyhow::ensure!(
             actual == hash,
