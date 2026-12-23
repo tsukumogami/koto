@@ -186,7 +186,7 @@ pub fn is_decision_id(id: &str) -> bool {
 }
 
 /// Maximum allowed workflow name length.
-const MAX_NAME_LENGTH: usize = 255;
+pub const MAX_NAME_LENGTH: usize = 255;
 
 /// Validate a workflow name against a strict pattern.
 ///

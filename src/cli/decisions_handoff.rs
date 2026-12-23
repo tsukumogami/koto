@@ -100,6 +100,26 @@ impl Act {
     }
 }
 
+/// The two halves of a question's identity, `<raiser's session id>/<decision
+/// id>`; `command` refuses one that isn't shaped so.
+pub(crate) fn parse_identity<'a>(identity: &'a str, command: &str) -> (&'a str, &'a str) {
+    let Some((sid, did)) = identity
+        .split_once('/')
+        .filter(|(s, d)| store::is_target_id(s) && crate::decisions::is_decision_id(d))
+    else {
+        refuse(
+            command,
+            &DecisionError::invalid(
+                "identity",
+                format!(
+                    "'{identity}' isn't a question's identity: <raiser's session id>/<decision id>"
+                ),
+            ),
+        )
+    };
+    (sid, did)
+}
+
 /// `koto decisions inherit <identity> --in <session> [--owner-ended]`.
 pub fn handle_inherit(backend: &Backend, identity: &str, args: InheritArgs) -> Result<()> {
     run(
@@ -249,20 +269,7 @@ fn run(
     act: Act,
 ) -> Result<()> {
     let command = act.command();
-    let Some((sid, did)) = identity
-        .split_once('/')
-        .filter(|(s, d)| store::is_target_id(s) && crate::decisions::is_decision_id(d))
-    else {
-        refuse(
-            command,
-            &DecisionError::invalid(
-                "identity",
-                format!(
-                    "'{identity}' isn't a question's identity: <raiser's session id>/<decision id>"
-                ),
-            ),
-        )
-    };
+    let (sid, did) = parse_identity(identity, command);
     require_session(backend, recorder, command);
 
     // The original: from the child's own store while it exists, else from

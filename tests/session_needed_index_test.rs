@@ -1187,10 +1187,43 @@ fn status_is_trusted_exactly_when_needed_takes_the_index_route() {
     assert!(env.needed(&instance).notices().is_empty());
 }
 
+/// A regular file in the sessions directory is no session, to the exact
+/// scan as to the index, so it doesn't cost the index: a host with a stray
+/// `cloud-check.json` there has its index back with the file still in place
+/// (koto#1092). A symlinked session directory beside it still sends the
+/// call to the exact scan.
+#[test]
+fn a_regular_file_in_the_sessions_directory_leaves_the_index_in_use() {
+    let env = Env::new();
+    let instance = trusted_store(&env);
+    let answer = env.needed(&instance);
+    assert!(answer.notices().is_empty(), "{:?}", answer.stderr);
+    let stray = env.sessions().join("cloud-check.json");
+    std::fs::write(&stray, r#"{"v":1}"#).unwrap();
+
+    let status = env.status();
+    assert_eq!(
+        status["verdict"], "trusted",
+        "cloud-check.json in the sessions directory: {status}"
+    );
+    let with_file = env.needed(&instance);
+    assert!(with_file.notices().is_empty(), "{:?}", with_file.stderr);
+    assert_eq!(
+        (with_file.code, &with_file.stdout),
+        (answer.code, &answer.stdout)
+    );
+    assert_eq!(std::fs::read(&stray).unwrap(), br#"{"v":1}"#);
+
+    let real = env.dir("elsewhere/real-dir");
+    std::os::unix::fs::symlink(&real, env.sessions().join("linked")).unwrap();
+    assert_eq!(env.status()["verdict"], "untrusted");
+    assert_eq!(env.needed(&instance).notices().len(), 1);
+}
+
 #[test]
 fn status_names_the_cause_needed_names_for_each_way_the_index_is_untrusted() {
     type Damage = fn(&Env) -> Vec<(&'static str, &'static str)>;
-    let cases: [(&str, &str, Damage); 8] = [
+    let cases: [(&str, &str, Damage); 7] = [
         ("a missing index", "no path index", |env| {
             std::fs::remove_file(env.index()).unwrap();
             vec![]
@@ -1222,18 +1255,10 @@ fn status_names_the_cause_needed_names_for_each_way_the_index_is_untrusted() {
         }),
         (
             "a symlinked session entry",
-            "symlink or not a directory",
+            "neither a directory nor a regular file",
             |env| {
                 let real = env.dir("elsewhere/real-dir");
                 std::os::unix::fs::symlink(&real, env.sessions().join("linked")).unwrap();
-                vec![]
-            },
-        ),
-        (
-            "a file where a session directory should be",
-            "symlink or not a directory",
-            |env| {
-                std::fs::write(env.sessions().join("plainfile"), "x").unwrap();
                 vec![]
             },
         ),

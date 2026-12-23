@@ -29,8 +29,9 @@
 //! touches the holder's state log (see [`LineageGuard`]), which moves its
 //! ctime and makes the session a candidate that is read. An index that is
 //! missing, damaged or in a format this build doesn't know, a store on a
-//! filesystem whose ctime isn't trusted, and a listing entry that isn't a
-//! plain session directory all send the call to the exact scan.
+//! filesystem whose ctime isn't trusted, and a listing entry that is neither
+//! a directory nor a regular file (a symlink) all send the call to the exact
+//! scan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -457,12 +458,14 @@ fn standing(entry: Option<&Entry>, now: Option<&Witness>, base_dev: u64) -> Stan
 }
 
 /// The sessions directory's listing for the index route: the names that
-/// could be sessions, sorted, and whether an entry among them isn't a plain
-/// directory (a symlinked session directory is today's answer 2, so the
-/// exact scan answers it).
+/// could be sessions, sorted, and whether an entry among them is neither a
+/// directory nor a regular file (a symlinked session directory is today's
+/// answer 2, so the exact scan answers it). A regular file is no session, to
+/// the exact scan as well, so it's passed over: one stray file would
+/// otherwise turn the index off until someone removed it (koto#1092).
 fn list_candidates(base: &Path) -> Result<(Vec<String>, bool), String> {
     let mut listed: Vec<String> = Vec::new();
-    let mut not_plain = false;
+    let mut odd_entry = false;
     let entries =
         fs::read_dir(base).map_err(|e| format!("the sessions directory can't be listed: {e}"))?;
     for entry in entries {
@@ -475,11 +478,12 @@ fn list_candidates(base: &Path) -> Result<(Vec<String>, bool), String> {
         }
         match entry.file_type() {
             Ok(t) if t.is_dir() => listed.push(name),
-            _ => not_plain = true,
+            Ok(t) if t.is_file() => {}
+            _ => odd_entry = true,
         }
     }
     listed.sort();
-    Ok((listed, not_plain))
+    Ok((listed, odd_entry))
 }
 
 /// An lstat of session `name`'s state log: its witness and metadata, or
@@ -522,9 +526,9 @@ fn survey(base: &Path) -> Result<Survey, String> {
 
     let index = read_index(base)?;
 
-    let (listed, not_plain) = list_candidates(base)?;
-    if not_plain {
-        return Err("a session entry is a symlink or not a directory".to_string());
+    let (listed, odd_entry) = list_candidates(base)?;
+    if odd_entry {
+        return Err("a session entry is neither a directory nor a regular file".to_string());
     }
 
     let mut standings = BTreeMap::new();
