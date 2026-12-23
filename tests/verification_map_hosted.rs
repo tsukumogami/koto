@@ -1,0 +1,625 @@
+//! A command in koto's verification map may name, under `hosted`, the CI
+//! jobs that run it, and a run may then leave the command to those jobs. A
+//! job named wrongly would let a run skip a suite nobody ran, so these tests
+//! hold every declaration to the workflow file and the suite list it reads.
+//!
+//! For each declared job, by the name GitHub reports:
+//!
+//! - its workflow runs on every pull request to `main` that selects the
+//!   command, and nothing (a condition, a needed job) can skip the job;
+//! - the job's plan has the `runs` line. The plan is the job's one-line
+//!   `run:` steps, with the matrix leg filled in, plus the pull-request
+//!   entries of each `scripts/ci/*.list` file a step runs;
+//! - that line runs the whole map command (`covers` has the rules). The
+//!   test partitions each run a share, so a command they cover names all of
+//!   them.
+//!
+//! The hosted tests also pass `--all-features`, which the map's commands
+//! don't. `all_features_only_adds_the_cloud_integration_tests` holds the
+//! reason that only adds tests.
+//!
+//! The negative tests run the same check on altered copies of the files.
+
+#[path = "support/test_home.rs"]
+mod test_home;
+
+use serde_json::Value;
+use std::path::Path;
+
+const MAP: &str = ".claude/shirabe-extensions/verification-map.json";
+const VALIDATE: &str = ".github/workflows/validate.yml";
+const RUN_EVALS: &str = ".github/workflows/run-evals.yml";
+const STATIC_CHECKS: &str = "scripts/ci/static-checks.list";
+const WRAPPER: &str = "scripts/without-session-env.sh";
+
+fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// The committed files, with one of them optionally replaced or removed.
+#[derive(Default)]
+struct Files {
+    altered: Option<(&'static str, Option<String>)>,
+}
+
+impl Files {
+    fn read(&self, path: &str) -> Option<String> {
+        match &self.altered {
+            Some((altered, text)) if *altered == path => text.clone(),
+            _ => std::fs::read_to_string(root().join(path)).ok(),
+        }
+    }
+
+    /// The committed files with `from` replaced by `to` in `path`.
+    fn replacing(path: &'static str, from: &str, to: &str) -> Files {
+        let text = Files::default().read(path).unwrap();
+        assert!(text.contains(from), "{path} no longer contains {from:?}");
+        Files {
+            altered: Some((path, Some(text.replace(from, to)))),
+        }
+    }
+
+    fn without(path: &'static str) -> Files {
+        Files {
+            altered: Some((path, None)),
+        }
+    }
+}
+
+fn strings(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn words(line: &str) -> Vec<&str> {
+    line.split_whitespace().collect()
+}
+
+/// The argv a map command runs once its wrapper and its `env` settings are
+/// set aside. The wrapper clears variables a hosted runner doesn't have, and
+/// the settings only trim cargo's build output.
+fn local_argv(command: &Value) -> Vec<&str> {
+    let run = strings(&command["run"]);
+    let argv = run.strip_prefix(&["bash", WRAPPER][..]).unwrap_or(&run);
+    match argv.split_first() {
+        Some((&"env", rest)) => rest
+            .iter()
+            .copied()
+            .skip_while(|arg| arg.contains('='))
+            .collect(),
+        _ => argv.to_vec(),
+    }
+}
+
+/// The values of every `-p` in an argv.
+fn packages<'a>(argv: &[&'a str]) -> Vec<&'a str> {
+    argv.windows(2)
+        .filter(|pair| pair[0] == "-p")
+        .map(|pair| pair[1])
+        .collect()
+}
+
+/// One leg of a job: the name GitHub reports, and its matrix values.
+struct Leg {
+    name: String,
+    matrix: Vec<(String, String)>,
+    total: usize,
+}
+
+impl Leg {
+    fn fill(&self, text: &str) -> String {
+        let mut text = text.replace("${{ strategy.job-total }}", &self.total.to_string());
+        for (key, value) in &self.matrix {
+            text = text.replace(&format!("${{{{ matrix.{key} }}}}"), value);
+        }
+        text
+    }
+
+    /// Whether a step's `if` lets it run on this leg. Only `matrix.<key> ==
+    /// <value>` is understood; any other condition counts as not running.
+    fn runs_step(&self, step: &Value) -> bool {
+        let Some(condition) = step.get("if") else {
+            return true;
+        };
+        self.matrix.iter().any(|(key, value)| {
+            condition.as_str() == Some(format!("matrix.{key} == {value}").as_str())
+        })
+    }
+}
+
+fn scalar(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The legs of a job. A matrix with anything but one plain list of values is
+/// not understood and yields none, so a job naming it fails.
+fn legs(id: &str, job: &Value) -> Vec<Leg> {
+    let name = job["name"].as_str().unwrap_or(id);
+    let Some(matrix) = job["strategy"].get("matrix") else {
+        return vec![Leg {
+            name: name.to_string(),
+            matrix: Vec::new(),
+            total: 1,
+        }];
+    };
+    let Some((key, values)) = matrix
+        .as_object()
+        .filter(|matrix| matrix.len() == 1)
+        .and_then(|matrix| matrix.iter().next())
+        .and_then(|(key, values)| Some((key, values.as_array()?)))
+    else {
+        return Vec::new();
+    };
+    values
+        .iter()
+        .map(|value| {
+            let mut leg = Leg {
+                name: String::new(),
+                matrix: vec![(key.clone(), scalar(value))],
+                total: values.len(),
+            };
+            leg.name = leg.fill(name);
+            leg
+        })
+        .collect()
+}
+
+/// The commands `scripts/ci/run-suites.sh --list <list>` runs on every pull
+/// request, a draft included.
+fn list_plan(files: &Files, list: &str) -> Vec<String> {
+    files
+        .read(list)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.splitn(5, " | ").map(str::trim).collect();
+            let [_, events, _, flags, command] = fields[..] else {
+                return None;
+            };
+            let on_pull_requests = events.split(',').any(|event| event == "pr");
+            let on_drafts = !flags.split(',').any(|flag| flag == "ready-only");
+            (on_pull_requests && on_drafts).then(|| command.to_string())
+        })
+        .collect()
+}
+
+/// Every line a leg of a job is sure to run on a pull request.
+fn plan(files: &Files, job: &Value, leg: &Leg) -> Vec<String> {
+    let mut lines = Vec::new();
+    for step in job["steps"].as_array().into_iter().flatten() {
+        let Some(run) = step["run"].as_str() else {
+            continue;
+        };
+        let altered = ["continue-on-error", "working-directory", "shell"]
+            .iter()
+            .any(|key| step.get(key).is_some());
+        if altered || !leg.runs_step(step) || run.trim().lines().count() != 1 {
+            continue;
+        }
+        let line = leg.fill(run.trim());
+        if let Some(list) = line.strip_prefix("bash scripts/ci/run-suites.sh --list ") {
+            let event = step["env"]["SUITE_EVENT"].as_str();
+            if matches!(
+                event,
+                Some("pr" | "${{ github.event_name == 'pull_request' && 'pr' || 'push' }}")
+            ) {
+                lines.extend(list_plan(files, list));
+            }
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Whether `line`, a line of a job's plan, runs everything `argv` runs. Each
+/// arm is one way a hosted line may differ from the map's command:
+///
+/// - the tests, under coverage and split by `--partition`, for a command
+///   that runs tests of packages the line names. Any word beyond the
+///   expected ones could filter a test out, so none is allowed;
+/// - the same `cargo test` command with `--all-features` added;
+/// - the same command, alone or as one part of an `&&` chain, whose failure
+///   fails the chain.
+fn covers(line: &str, argv: &[&str], leg: &Leg) -> bool {
+    let line_words = words(line);
+
+    let tests = match argv {
+        ["bash", "scripts/run-tests.sh", ..] => true,
+        ["cargo", "test", "--locked", rest @ ..] => !rest.contains(&"--doc"),
+        _ => false,
+    };
+    if tests && line_words.starts_with(&["cargo", "llvm-cov", "nextest"]) {
+        let hosted = packages(&line_words);
+        let mut expected =
+            words("cargo llvm-cov nextest --locked --all-features --profile ci").to_vec();
+        for package in &hosted {
+            expected.extend(["-p", package]);
+        }
+        let partition = match &leg.matrix[..] {
+            [(_, value)] => format!("hash:{value}/{}", leg.total),
+            _ => return false,
+        };
+        expected.extend(["--partition", &partition]);
+        expected.extend(["--lcov", "--output-path", "lcov.info"]);
+        let mut local = packages(argv);
+        if local.is_empty() {
+            // Cargo without `-p` runs the root package.
+            local.push("koto");
+        }
+        return line_words == expected && local.iter().all(|package| hosted.contains(package));
+    }
+
+    if argv.starts_with(&["cargo", "test"]) {
+        let same: Vec<&str> = line_words
+            .iter()
+            .copied()
+            .filter(|word| *word != "--all-features")
+            .collect();
+        return same == argv;
+    }
+
+    // scripts/run-tests.sh with arguments is this nextest command.
+    if let ["bash", "scripts/run-tests.sh", rest @ ..] = argv {
+        let mut local = words("cargo nextest run --locked --profile ci");
+        local.extend(rest);
+        local.sort_unstable();
+        let mut hosted = line_words;
+        hosted.sort_unstable();
+        return hosted == local;
+    }
+
+    fn without_bash<'a, 'b>(argv: &'b [&'a str]) -> &'b [&'a str] {
+        argv.strip_prefix(&["bash"][..]).unwrap_or(argv)
+    }
+    !line.contains([';', '|'])
+        && line
+            .split(" && ")
+            .any(|part| without_bash(&words(part)) == without_bash(argv))
+}
+
+/// Why the workflow might not run on a pull request that selects `id`.
+fn trigger_problem(workflow: &Value, map: &Value, id: &str) -> Option<String> {
+    let Some(trigger) = workflow["on"].get("pull_request") else {
+        return Some("doesn't run on pull requests".to_string());
+    };
+    for key in ["paths-ignore", "branches-ignore"] {
+        if trigger.get(key).is_some() {
+            return Some(format!("skips pull requests by {key}"));
+        }
+    }
+    if let Some(branches) = trigger.get("branches") {
+        if !strings(branches).contains(&"main") {
+            return Some("doesn't run on pull requests to main".to_string());
+        }
+    }
+    if let Some(types) = trigger.get("types") {
+        let types = strings(types);
+        for needed in ["opened", "synchronize", "reopened"] {
+            if !types.contains(&needed) {
+                return Some(format!("doesn't run when a pull request is {needed}"));
+            }
+        }
+    }
+    let paths = strings(trigger.get("paths")?);
+    if strings(&map["default"]).contains(&id) {
+        return Some("filters by path, and the command is a default one".to_string());
+    }
+    map["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| strings(&entry["commands"]).contains(&id))
+        .flat_map(|entry| strings(&entry["paths"]))
+        .find(|path| !paths.contains(path))
+        .map(|path| format!("doesn't run for {path}, which selects the command"))
+}
+
+/// Every way a declared job fails to stand for its command.
+fn problems(files: &Files) -> Vec<String> {
+    let map: Value = serde_json::from_str(&files.read(MAP).unwrap()).unwrap();
+    let mut found = Vec::new();
+    for (id, command) in map["commands"].as_object().unwrap() {
+        let Some(hosted) = command.get("hosted") else {
+            continue;
+        };
+        let argv = local_argv(command);
+        let mut declared = Vec::new();
+        let mut partitions: Vec<String> = Vec::new();
+        for entry in hosted.as_array().unwrap() {
+            let [path, name, runs] =
+                ["workflow", "job", "runs"].map(|key| entry[key].as_str().unwrap());
+            declared.push(name);
+            let mut problem = |text: String| found.push(format!("{id}: {path}: {text}"));
+
+            let Some(text) = files.read(path) else {
+                problem("no such workflow".to_string());
+                continue;
+            };
+            let workflow: Value = serde_yaml_ng::from_str(&text).unwrap();
+            if let Some(text) = trigger_problem(&workflow, &map, id) {
+                problem(text);
+            }
+            let jobs = workflow["jobs"].as_object().unwrap();
+            let Some((job, all, leg)) = jobs.iter().find_map(|(job_id, job)| {
+                let all = legs(job_id, job);
+                let at = all.iter().position(|leg| leg.name == name)?;
+                Some((job, all, at))
+            }) else {
+                problem(format!("no job named {name:?}"));
+                continue;
+            };
+            for key in ["if", "needs", "continue-on-error"] {
+                if job.get(key).is_some() {
+                    problem(format!(
+                        "{name:?} has `{key}`, so it can skip or pass unrun"
+                    ));
+                }
+            }
+            if runs.contains(" --partition ") {
+                partitions.extend(all.iter().map(|leg| leg.name.clone()));
+            }
+            if !plan(files, job, &all[leg]).iter().any(|line| line == runs) {
+                problem(format!("{name:?} doesn't run {runs:?}"));
+            } else if !covers(runs, &argv, &all[leg]) {
+                problem(format!("{runs:?} doesn't run the whole command {argv:?}"));
+            }
+        }
+        partitions.sort();
+        partitions.dedup();
+        for name in partitions {
+            if !declared.contains(&name.as_str()) {
+                found.push(format!("{id}: {name:?} runs a share of it and isn't named"));
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn assert_problem(files: Files, expected: &str) {
+    let found = problems(&files);
+    assert!(
+        found.iter().any(|problem| problem.contains(expected)),
+        "expected a problem containing {expected:?}, got {found:#?}"
+    );
+}
+
+#[test]
+fn every_named_job_runs_its_whole_command_on_every_pull_request_that_selects_it() {
+    let files = Files::default();
+    let map: Value = serde_json::from_str(&files.read(MAP).unwrap()).unwrap();
+    assert!(
+        map["commands"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|command| command.get("hosted").is_some()),
+        "no map command names a hosted job, so this test checks nothing"
+    );
+    let found = problems(&files);
+    assert!(
+        found.is_empty(),
+        "{MAP} names hosted jobs that don't stand for their commands; fix the \
+         `hosted` entry, or remove it if no job runs the whole command:\n  {}",
+        found.join("\n  ")
+    );
+}
+
+/// The hosted tests pass `--all-features` and the map's commands don't. That
+/// adds tests and drops none while the one feature gates the one test file.
+#[test]
+fn all_features_only_adds_the_cloud_integration_tests() {
+    const FEATURE: &str = "cloud-integration-tests";
+    const GATED: &str = "tests/cloud_integration_test.rs";
+
+    for manifest in [
+        "Cargo.toml",
+        "koto-session-reader/Cargo.toml",
+        "koto-session-list/Cargo.toml",
+    ] {
+        let text = std::fs::read_to_string(root().join(manifest)).unwrap();
+        let manifest_toml: toml::Value = toml::from_str(&text).unwrap();
+        let features: Vec<&str> = manifest_toml
+            .get("features")
+            .and_then(toml::Value::as_table)
+            .map(|table| table.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        let expected: &[&str] = if manifest == "Cargo.toml" {
+            &[FEATURE]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            features, expected,
+            "{manifest}'s features changed; check that a run with --all-features still \
+             runs every test a run without it does before a hosted job stands for one"
+        );
+    }
+
+    let condition = format!("feature = \"{FEATURE}\"");
+    let mut gated = Vec::new();
+    let mut pending: Vec<_> = [
+        "build.rs",
+        "src",
+        "tests",
+        "koto-session-reader",
+        "koto-session-list",
+    ]
+    .iter()
+    .map(|path| root().join(path))
+    .collect();
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        } else if path.extension().is_some_and(|extension| extension == "rs")
+            && std::fs::read_to_string(&path).unwrap().contains(&condition)
+        {
+            gated.push(path.strip_prefix(root()).unwrap().display().to_string());
+        }
+    }
+    assert_eq!(
+        gated,
+        [GATED],
+        "the feature now decides more than {GATED}, so a run with --all-features may \
+         not run what a run without it does"
+    );
+}
+
+#[test]
+fn a_missing_workflow_or_job_is_a_problem() {
+    assert_problem(Files::without(RUN_EVALS), "no such workflow");
+    assert_problem(
+        Files::replacing(VALIDATE, "name: static-checks", "name: checks"),
+        "no job named \"static-checks\"",
+    );
+    assert_problem(
+        Files::replacing(VALIDATE, "partition: [1, 2]", "partition: [1]"),
+        "no job named \"Tests and Coverage partition 2\"",
+    );
+}
+
+#[test]
+fn a_job_that_no_longer_runs_the_command_is_a_problem() {
+    assert_problem(
+        Files::replacing(
+            RUN_EVALS,
+            "run: scripts/run-evals_test.sh",
+            "run: scripts/other.sh",
+        ),
+        "\"Eval Runner Tests\" doesn't run \"scripts/run-evals_test.sh\"",
+    );
+    assert_problem(
+        Files::replacing(
+            VALIDATE,
+            "run: bash scripts/ci/run-suites.sh --list scripts/ci/debug-suites.list\n",
+            "run: true\n",
+        ),
+        "stability-tests: .github/workflows/validate.yml: \"debug-suites\" doesn't run",
+    );
+}
+
+#[test]
+fn a_suite_list_without_the_entry_is_a_problem() {
+    let expected = "fmt: .github/workflows/validate.yml: \"static-checks\" doesn't run";
+    let entry = "fmt | pr,push | * | - | cargo fmt --check\n";
+    for changed in [
+        "",
+        "# fmt | pr,push | * | - | cargo fmt --check\n",
+        "fmt | push | * | - | cargo fmt --check\n",
+        "fmt | pr,push | * | ready-only | cargo fmt --check\n",
+    ] {
+        assert_problem(Files::replacing(STATIC_CHECKS, entry, changed), expected);
+    }
+}
+
+#[test]
+fn a_job_that_can_be_skipped_is_a_problem() {
+    assert_problem(
+        Files::replacing(
+            VALIDATE,
+            "name: debug-suites\n",
+            "name: debug-suites\n    if: ${{ github.event.pull_request.draft != true }}\n",
+        ),
+        "\"debug-suites\" has `if`",
+    );
+    assert_problem(
+        Files::replacing(
+            RUN_EVALS,
+            "      - 'scripts/classify-eval-session.py'\n",
+            "",
+        ),
+        "doesn't run for scripts/classify-eval-session.py",
+    );
+    assert_problem(
+        Files::replacing(
+            VALIDATE,
+            "converted_to_draft]\n",
+            "converted_to_draft]\n    paths: ['src/**']\n",
+        ),
+        "cargo-test: .github/workflows/validate.yml: filters by path",
+    );
+}
+
+#[test]
+fn a_line_that_runs_part_of_the_command_is_a_problem() {
+    let leg = Leg {
+        name: String::new(),
+        matrix: vec![("partition".to_string(), "1".to_string())],
+        total: 2,
+    };
+    let argv = [
+        "bash",
+        "scripts/run-tests.sh",
+        "-p",
+        "koto",
+        "-p",
+        "koto-session-reader",
+    ];
+    let line = "cargo llvm-cov nextest --locked --all-features --profile ci -p koto \
+                -p koto-session-reader --partition hash:1/2 --lcov --output-path lcov.info";
+    assert!(covers(line, &argv, &leg));
+    assert!(!covers(
+        &line.replace(" -p koto-session-reader", ""),
+        &argv,
+        &leg
+    ));
+    assert!(!covers(
+        &line.replace(" -p koto ", " --lib -p koto "),
+        &argv,
+        &leg
+    ));
+    assert!(!covers(&line.replace("1/2", "1/3"), &argv, &leg));
+
+    let purity = ["bash", "scripts/check-decider-purity.sh"];
+    assert!(covers(
+        "a.sh && bash scripts/check-decider-purity.sh",
+        &purity,
+        &leg
+    ));
+    assert!(!covers(
+        "bash scripts/check-decider-purity.sh || true",
+        &purity,
+        &leg
+    ));
+}
+
+#[test]
+fn a_partition_left_out_of_the_declaration_is_a_problem() {
+    // A partition added to the workflow, for every command the tests cover.
+    for id in [
+        "cargo-test",
+        "doc-names",
+        "plugin-hooks-shape",
+        "shipped-spec",
+    ] {
+        assert_problem(
+            Files::replacing(VALIDATE, "partition: [1, 2]", "partition: [1, 2, 3]"),
+            &format!("{id}: \"Tests and Coverage partition 3\" runs a share of it and isn't named"),
+        );
+    }
+
+    // One the workflow has, dropped from the map.
+    let mut map: Value = serde_json::from_str(&Files::default().read(MAP).unwrap()).unwrap();
+    map["commands"]["cargo-test"]["hosted"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let files = Files {
+        altered: Some((MAP, Some(map.to_string()))),
+    };
+    assert_problem(
+        files,
+        "cargo-test: \"Tests and Coverage partition 2\" runs a share of it and isn't named",
+    );
+}
