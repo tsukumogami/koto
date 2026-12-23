@@ -524,66 +524,107 @@ fn a_descendant_that_left_with_setsid_is_stopped_when_the_runner_ends() {
     assert_eq!(reasons(&host.events(&ws, "s")), ["done"]);
 }
 
-/// How many zombies `parent` has, read from `/proc`.
+/// How many children `parent` has besides `skip`, read from `/proc`: those
+/// still running, and those that exited and wait to be reaped (zombies).
 #[cfg(target_os = "linux")]
-fn zombie_children(parent: i32) -> usize {
+fn children(parent: i32, skip: i32) -> (usize, usize) {
+    let (mut running, mut zombies) = (0, 0);
     let Ok(dir) = std::fs::read_dir("/proc") else {
-        return 0;
+        return (0, 0);
     };
-    dir.flatten()
+    for pid in dir
+        .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-        .filter(|pid| {
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                return false;
-            };
-            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-                return false;
-            };
-            let mut fields = rest.split_whitespace();
-            fields.next() == Some("Z")
-                && fields.next().and_then(|p| p.parse::<i32>().ok()) == Some(parent)
-        })
-        .count()
+        .filter(|pid| *pid != skip)
+    {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let state = fields.next();
+        if fields.next().and_then(|p| p.parse::<i32>().ok()) != Some(parent) {
+            continue;
+        }
+        if state == Some("Z") {
+            zombies += 1;
+        } else {
+            running += 1;
+        }
+    }
+    (running, zombies)
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn adopted_orphans_are_reaped_while_the_command_runs() {
-    const ORPHANS: usize = 500;
+    // The orphans start in batches with a pause between them, so how many
+    // exit between two of the runner's looks doesn't depend on how fast the
+    // machine starts processes. A runner that keeps up holds about one batch
+    // of zombies at most; one that never reaps ends up with all of them.
+    const BATCHES: usize = 20;
+    const PER_BATCH: usize = 25;
+    const ORPHANS: usize = BATCHES * PER_BATCH;
     const BOUND: usize = 100;
     let host = Host::new(SIZE_ONE);
     let ws = host.workspace("ws-z");
-    let forked = ws.join("forked");
-    // Each subshell backgrounds a short sleep and exits at once, so the
-    // sleep is orphaned to the runner and exits while the command runs on.
-    // The command ends with 3, so the runner must still read its status.
+    let shell_file = ws.join("shell");
+    let ended_file = ws.join("ended");
+    let finished = ws.join("finished");
+    // Each subshell backgrounds a short sleep and exits at once, so what it
+    // started is orphaned to the runner, and writes a line as it ends, while
+    // the command runs on. The command ends with 3, so the runner must still
+    // read its status.
     let command = format!(
-        "i=0; while [ $i -lt {ORPHANS} ]; do ( sleep 0.1 & ); i=$((i+1)); done; \
-         touch {f}; sleep 2; exit 3",
-        f = forked.display(),
+        "echo $$ > {shell}; b=0; while [ $b -lt {BATCHES} ]; do \
+         i=0; while [ $i -lt {PER_BATCH} ]; do \
+         ( {{ sleep 0.1; echo $b.$i >> {ended}; }} & ); i=$((i+1)); done; \
+         sleep 0.1; b=$((b+1)); done; \
+         sleep 2; touch {finished}; exit 3",
+        shell = shell_file.display(),
+        ended = ended_file.display(),
+        finished = finished.display(),
     );
     host.init(&ws, "z", &template(&command, POOLED));
 
     in_flight(&host.next(&ws, "z"), "running");
     let run_dir = host.runs(&ws, "z")[0].clone();
     let runner = runner_pid(&run_dir);
-    let mut peak = 0;
-    let mut sampled_after_fork = false;
+    // The command's own shell is the runner's child too, and no orphan.
+    let shell = read_pid(&shell_file);
+    let (mut peak_running, mut peak_zombies, mut ended) = (0, 0, 0);
     wait_for(Duration::from_secs(60), "the result", || {
-        let done = run_dir.join("result.json").exists();
-        if !done {
-            peak = peak.max(zombie_children(runner));
-            sampled_after_fork |= forked.exists();
+        let (running, zombies) = children(runner, shell);
+        let lines = std::fs::read_to_string(&ended_file).map_or(0, |t| t.lines().count());
+        // Checked last, so everything counted was seen before the command
+        // ended.
+        if !finished.exists() {
+            peak_running = peak_running.max(running);
+            peak_zombies = peak_zombies.max(zombies);
+            ended = lines;
         }
-        done
+        run_dir.join("result.json").exists()
     });
-    assert!(
-        sampled_after_fork,
-        "the run ended before the test could look at it"
+    println!(
+        "peak while the command ran: {peak_zombies} zombies and {peak_running} running \
+         orphans under the runner; {ended} of {ORPHANS} orphans ended by then"
+    );
+    assert_eq!(
+        ended, ORPHANS,
+        "not every orphan was seen to start and end while the command ran"
     );
     assert!(
-        peak < BOUND,
-        "{peak} zombies whose parent is the runner were seen while the command ran \
+        peak_running + peak_zombies > 0,
+        "no orphan was ever seen under the runner, so the test looked at nothing"
+    );
+    if peak_zombies == 0 {
+        println!("only running orphans were seen: each was reaped before a look found it a zombie");
+    }
+    assert!(
+        peak_zombies < BOUND,
+        "{peak_zombies} zombies whose parent is the runner were seen while the command ran \
          ({ORPHANS} orphans started; at most {BOUND} allowed)"
     );
     let result: serde_json::Value =
