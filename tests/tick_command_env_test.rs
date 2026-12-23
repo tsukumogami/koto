@@ -570,6 +570,62 @@ fn a_flagged_tick_gives_its_commands_the_go_settings_and_the_next_does_not() {
     assert_eq!(env.of_type("wf", "command_env_override").len(), 1);
 }
 
+/// What a command saw of the two build directories.
+const OBSERVE_DIRS: &str = r#"printf "%s %s\n" "${CARGO_TARGET_DIR-unset}" "${GOTMPDIR-unset}""#;
+
+/// The build directories a flagged tick names reach its action and its gate,
+/// and a later tick without the flags gets neither.
+#[test]
+fn a_flagged_tick_gives_its_commands_the_build_directories_and_the_next_does_not() {
+    let env = Env::new();
+    env.init(
+        "wf",
+        &env.template("observe.md", &holding_template(OBSERVE_DIRS)),
+    );
+    let target = env.home().join("cargo-target");
+    let gotmp = env.home().join("go-tmp");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::create_dir(&gotmp).unwrap();
+
+    let flagged = env.next(
+        &[],
+        "wf",
+        &[
+            "--tick-env",
+            &format!("CARGO_TARGET_DIR={}", target.display()),
+            "--tick-env",
+            &format!("GOTMPDIR={}", gotmp.display()),
+        ],
+    );
+    assert!(flagged.success, "{} {}", flagged.stdout, flagged.stderr);
+    let both = format!("{} {}\n", target.display(), gotmp.display());
+    assert_eq!(env.read_out("action.txt"), both);
+    assert_eq!(env.read_out("gate.txt"), both);
+    let overrides = env.of_type("wf", "command_env_override");
+    assert_eq!(overrides.len(), 1, "{overrides:?}");
+    let vars = &overrides[0]["payload"]["vars"];
+    assert_eq!(vars["CARGO_TARGET_DIR"], target.to_str().unwrap());
+    assert_eq!(vars["GOTMPDIR"], gotmp.to_str().unwrap());
+
+    // The caller sets both, so only the missing flags keep them out.
+    let caller = [
+        ("CARGO_TARGET_DIR", target.to_str().unwrap()),
+        ("GOTMPDIR", gotmp.to_str().unwrap()),
+    ];
+    let later = env.next(&caller, "wf", &[]);
+    assert!(later.success, "{} {}", later.stdout, later.stderr);
+    for file in ["action.txt", "gate.txt"] {
+        let seen = env.read_out(file);
+        assert_eq!(seen.lines().last(), Some("unset unset"), "{file}: {seen}");
+    }
+    let named = notice(&later.stdout).expect("a notice");
+    assert!(
+        named.contains("caller's CARGO_TARGET_DIR, GOTMPDIR does not"),
+        "{named}"
+    );
+    assert_eq!(env.of_type("wf", "command_env_override").len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // what the flags refuse
 // ---------------------------------------------------------------------------
@@ -638,6 +694,43 @@ fn a_go_setting_outside_what_its_name_takes_is_refused() {
         assert!(text.contains(takes), "{arg}: {text}");
         if let Some(value) = value {
             assert!(!text.contains(value), "{arg}: {text}");
+        }
+    }
+    assert_eq!(env.read_out("action.txt"), "");
+    assert_eq!(env.read_out("gate.txt"), "");
+    assert!(env.of_type("wf", "command_env_override").is_empty());
+}
+
+/// A build directory that is relative, missing or not a directory is refused
+/// before anything runs. The refusal says why, without echoing the value.
+#[test]
+fn a_build_directory_that_is_not_a_usable_directory_is_refused() {
+    let env = Env::new();
+    env.init(
+        "wf",
+        &env.template("observe.md", &holding_template(OBSERVE_DIRS)),
+    );
+    // The relative path names a directory that exists where koto runs, so
+    // only its being relative refuses it.
+    std::fs::create_dir(env.cwd.join("s3cret-relative")).unwrap();
+    let missing = env.home().join("s3cret-missing");
+    let file = env.home().join("s3cret-file");
+    std::fs::write(&file, "").unwrap();
+
+    for name in ["CARGO_TARGET_DIR", "GOTMPDIR"] {
+        for (value, why) in [
+            ("s3cret-relative", "is not an absolute path"),
+            (missing.to_str().unwrap(), "does not exist"),
+            (file.to_str().unwrap(), "is not a directory"),
+        ] {
+            let r = env.next(&[], "wf", &["--tick-env", &format!("{name}={value}")]);
+            assert_eq!(r.code, Some(2), "{name}={value}: {} {}", r.stdout, r.stderr);
+            let text = format!("{}{}", r.stdout, r.stderr);
+            assert!(
+                text.contains(name) && text.contains(why),
+                "{name}={value}: {text}"
+            );
+            assert!(!text.contains("s3cret"), "{name}={value}: {text}");
         }
     }
     assert_eq!(env.read_out("action.txt"), "");

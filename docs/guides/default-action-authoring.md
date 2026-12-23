@@ -367,7 +367,9 @@ run over record a new environment.
 
 **One tick can carry a toolchain or build setting without changing the record.** `koto next
 --tick-env NAME=VALUE` sets `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`,
-`GOMAXPROCS` (a positive whole number) or `GOTOOLCHAIN` (a toolchain name, not a path), and
+`GOMAXPROCS` (a positive whole number), `GOTOOLCHAIN` (a toolchain name, not a path),
+`CARGO_TARGET_DIR` or `GOTMPDIR` (each an absolute path to an existing directory the caller owns
+and can write to), and
 `koto next --tick-path DIR` puts a directory first on `PATH`, for the gates and actions that
 tick starts and no later tick's. No other name can be passed this way, and `DIR` must resolve
 under a root listed in the user config's `command_env.tick_path_roots` (empty by default) and
