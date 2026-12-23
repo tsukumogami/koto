@@ -1211,6 +1211,9 @@ pub fn open_fleet(
     open_positions_with(backend, person, &[position.to_string()], deadlines)
 }
 
+/// A position's name, its own entries, and what of them couldn't be read.
+type PositionRead = (String, Vec<Entry>, Vec<Unread>);
+
 /// [`open_fleet`] over several positions at once: one tree holding
 /// each position and everything below it, and one read of the store, so a
 /// question reached from two positions is listed once and the store is
@@ -1261,9 +1264,13 @@ fn open_positions_with(
                     .iter()
                     .map(|p| {
                         scope.spawn(move || {
-                            names
-                                .contains(p)
-                                .then(|| (p.clone(), read::read_session_with(backend, p, true)))
+                            names.contains(p).then(|| {
+                                let listing = store::list_with(backend, p, true);
+                                let part = format!("{}/{p}", cloud.home(p));
+                                let unread = unlisted(&listing, this, &part);
+                                let entries = read::read_listed(backend, p, listing, true);
+                                (p.clone(), entries, unread)
+                            })
                         })
                     })
                     .collect();
@@ -1280,15 +1287,18 @@ fn open_positions_with(
                     h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
                 };
                 let trees: Vec<Tree> = walks.into_iter().map(join).collect();
-                let reads: Vec<Option<(String, Vec<Entry>)>> = reads
+                let reads: Vec<Option<PositionRead>> = reads
                     .into_iter()
                     .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                     .collect();
                 (trees, reads)
             });
-            position_entries.extend(reads.into_iter().flatten());
-            let mut remote: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
             let mut unread: Vec<Unread> = Vec::new();
+            for (name, entries, missing) in reads.into_iter().flatten() {
+                position_entries.insert(name, entries);
+                unread.extend(missing);
+            }
+            let mut remote: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
             let mut nodes: Vec<Node> = Vec::new();
             let mut walked: BTreeSet<String> = BTreeSet::new();
             for mut tree in trees {
@@ -1302,6 +1312,7 @@ fn open_positions_with(
                         continue;
                     }
                     if let Some(objects) = tree.objects.remove(&node.key()) {
+                        unread.extend(unfetched(&objects, node));
                         odd.extend(odd_aimed(&objects, &node.machine, &node.name));
                         let id = node.session_id.as_deref().unwrap_or_default();
                         remote.insert(
@@ -1638,6 +1649,8 @@ fn open_positions_with(
 /// passed over, as `Placed` does.
 struct Timed<'a> {
     placed: questions::Placed<'a>,
+    /// Each walked session's name and [`Node::linked_at`].
+    starts: BTreeMap<&'a str, &'a str>,
     end: Option<Instant>,
     missed: RefCell<BTreeMap<String, String>>,
 }
@@ -1650,11 +1663,10 @@ impl<'a> Timed<'a> {
     ) -> Self {
         Timed {
             placed,
+            starts,
             end,
             missed: RefCell::default(),
         }
-    /// Each walked session's name and [`Node::linked_at`].
-    starts: BTreeMap<&'a str, &'a str>,
     }
 
     /// What `find` makes of `raiser`'s place, or `T::default()` when the
@@ -1663,7 +1675,6 @@ impl<'a> Timed<'a> {
         &self,
         raiser: &str,
         find: impl FnOnce(&Until, &super::route::Place) -> T,
-            starts,
     ) -> T {
         let reads = Until {
             reads: super::route::StoreReads::new(self.placed.backend),
@@ -1929,6 +1940,60 @@ struct OddAimed {
     why: String,
 }
 
+/// The records of `node` among `objects` whose bytes the bucket didn't
+/// give, each named unread.
+fn unfetched(objects: &[RemoteObject], node: &Node) -> Vec<Unread> {
+    objects
+        .iter()
+        .filter_map(|(key, bytes)| {
+            let (area, id) = store::Area::of_key(key)?;
+            let why = bytes.as_ref().err()?;
+            unfetched_record(&area, &id, why, &node.machine, &node.part())
+        })
+        .collect()
+}
+
+/// What `listing`, of the position `part` on `machine`, couldn't take: the
+/// position whole when its areas can't be read, for its entries are then
+/// left out, else each record whose bytes couldn't be. A replaced
+/// position's areas aren't damaged: its decisions are its successor's now.
+fn unlisted(listing: &store::Listing, machine: &str, part: &str) -> Vec<Unread> {
+    if let Some(problem) = &listing.problem {
+        if problem.starts_with(koto_session_reader::decisions::REPLACED_DETAIL_PREFIX) {
+            return Vec::new();
+        }
+        return vec![Unread::new(machine, part.to_string(), problem.clone())];
+    }
+    listing
+        .found
+        .iter()
+        .filter_map(|f| {
+            let why = f.bytes.as_ref()?.as_ref().err()?;
+            unfetched_record(&f.area, &f.name, why, machine, part)
+        })
+        .collect()
+}
+
+/// Record `id` of the session `part`, named unread since it may be a
+/// question. `None` for one aimed at a question: [`odd_aimed`] names it,
+/// and only when that question is listed.
+fn unfetched_record(
+    area: &store::Area,
+    id: &str,
+    why: &str,
+    machine: &str,
+    part: &str,
+) -> Option<Unread> {
+    if matches!(area, store::Area::Aimed(_)) {
+        return None;
+    }
+    Some(Unread::new(
+        machine,
+        format!("decision {id} of {part}"),
+        why.to_string(),
+    ))
+}
+
 /// The aimed records among `objects` (session `holder`'s, on `machine`)
 /// whose bytes can't be read or don't parse as a decision this koto knows:
 /// a kind added by a later koto among them.
@@ -2033,6 +2098,7 @@ pub fn question_in_tree(
             match state_of(cloud, &clock, &root.prefix, &root.name) {
                 Ok(Some((header, events, _))) => Node {
                     prefix: root.prefix.clone(),
+                    linked_at: root.prefix.clone(),
                     name: root.name.clone(),
                     machine: MACHINE_NOT_KNOWN.to_string(),
                     session_id: Some(header.session_id.clone()),
@@ -2098,7 +2164,6 @@ pub fn question_in_tree(
 /// can use up the listing deadline the reads after it share (koto#889).
 ///
 /// A link this host's copy lacks (written to a local session from another
-                    linked_at: root.prefix.clone(),
 /// machine and not pulled yet) isn't seen here, and this function drops
 /// that session silently. It joins the tree only through the bucket walk
 /// (`walk_from`), when a children pointer the walk verifies names it;
@@ -2156,6 +2221,7 @@ fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> 
         .unwrap_or(false);
     Node {
         prefix: prefix.to_string(),
+        linked_at: prefix.to_string(),
         name: name.to_string(),
         machine: machine.to_string(),
         session_id: header.as_ref().map(|h| h.session_id.clone()),
@@ -2221,7 +2287,6 @@ fn candidates<'i>(
                 kind,
                 anomalies: r.anomalies.iter().map(|a| a.to_json()).collect(),
                 beyond,
-        linked_at: prefix.to_string(),
             })
         })
         .collect()

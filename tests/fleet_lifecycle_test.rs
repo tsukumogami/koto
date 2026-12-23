@@ -1199,6 +1199,50 @@ fn a_raiser_whose_lookup_fails_is_named_and_never_passes_the_gate() {
 }
 
 #[test]
+fn a_question_whose_record_the_bucket_wont_give_never_passes_the_gate() {
+    // Everything else in the tree answers, so no deadline cuts the read:
+    // only the one record that holds the question fails.
+    let f = fleet();
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", Some("person:owner"), &[]));
+    let (code, v, _) = gate(&f.a, &f.top);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+
+    f.s3.fail("GET", &decision_key(&f.s3, &f.worker, id_of(&id)), 503);
+    let (code, v, _) = gate(&f.a, &f.top);
+    assert_eq!(code, Some(1), "the gate passed: {v}");
+    let wp = prefix_of(&f.s3, &f.b, &f.worker);
+    let part = format!("decision {} of {wp}/{}", id_of(&id), f.worker);
+    let unknown = v["unknown"].as_array().unwrap();
+    assert!(
+        unknown
+            .iter()
+            .any(|u| u["part"] == part.as_str() && u["machine"] == "machine-b"),
+        "{v}"
+    );
+    assert_eq!(v["pass"], false, "{v}");
+}
+
+#[test]
+fn a_position_whose_own_decisions_cant_be_listed_never_passes_the_gate() {
+    let f = fleet();
+    let id = identity_of(&raise_with(&f.a, &f.mgr, "q", Some("person:owner"), &[]));
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+
+    let mp = prefix_of(&f.s3, &f.a, &f.mgr);
+    let area = format!("{mp}/{}/ctx/koto/decisions/", f.mgr);
+    f.s3.fail("LIST", &area, 503);
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(1), "the gate passed: {v}");
+    let part = format!("{mp}/{}", f.mgr);
+    let unknown = v["unknown"].as_array().unwrap();
+    assert!(unknown.iter().any(|u| u["part"] == part.as_str()), "{v}");
+    assert_eq!(v["pass"], false, "{v}");
+}
+
+#[test]
 fn a_carry_by_a_replaced_workflow_still_counts_on_the_other_machine() {
     // A replace under the same name moves the workflow's live session to a
     // prefix of its own, where no anchor is: only the place its anchor's

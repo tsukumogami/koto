@@ -871,3 +871,44 @@ fn a_close_check_fails_only_when_nothing_else_settles_it() {
     assert_eq!(check(&[], &[&marker]), None);
     assert_eq!(check(&[], &[&session]), None);
 }
+
+#[test]
+fn a_position_names_what_its_listing_couldnt_take() {
+    let record = |area, name: &str, bytes| store::Found {
+        area,
+        name: name.to_string(),
+        bytes,
+    };
+    let failed = || Some(Err("HTTP 503".to_string()));
+    let mut listing = store::Listing {
+        found: vec![
+            record(store::Area::Decisions, "000000000001", Some(Ok(vec![]))),
+            record(store::Area::Decisions, "000000000002", failed()),
+            // Named with the question it is aimed at, when that is listed.
+            record(
+                store::Area::Aimed("q".to_string()),
+                "000000000003",
+                failed(),
+            ),
+        ],
+        problem: None,
+    };
+    let named = |l: &store::Listing| -> Vec<(String, String)> {
+        unlisted(l, "here", "p/top")
+            .into_iter()
+            .map(|u| (u.part, u.reason))
+            .collect()
+    };
+    let pair = |part: &str, reason: &str| (part.to_string(), reason.to_string());
+    assert_eq!(
+        named(&listing),
+        [pair("decision 000000000002 of p/top", "HTTP 503")]
+    );
+
+    listing.problem = Some("can't be listed".to_string());
+    assert_eq!(named(&listing), [pair("p/top", "can't be listed")]);
+
+    // A replaced session's decisions are read in its successor.
+    listing.problem = Some(crate::decisions::REPLACED_PROBLEM.to_string());
+    assert_eq!(named(&listing), []);
+}
