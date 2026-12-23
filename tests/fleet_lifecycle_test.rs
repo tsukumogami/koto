@@ -1279,3 +1279,21 @@ fn a_carry_by_a_replaced_workflow_still_counts_on_the_other_machine() {
         assert_eq!(v["unknown"], serde_json::json!([]), "{extra:?}: {v}");
     }
 }
+
+#[test]
+fn a_position_replaced_under_another_name_still_passes_its_gate() {
+    let f = fleet();
+    f.a.held("wf", &f.mgr);
+    let floor = "koto-floor.v1.0.1.0";
+    f.s3.put(floor, b"");
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    f.s3.set_last_modified(floor, std::time::SystemTime::now() - day);
+    let out = f.a.run_env(
+        &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+        &["session", "replace", "wf", "--as", "wf-next"],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let (code, v, _) = gate(&f.a, "wf");
+    assert_eq!(v["unknown"], serde_json::json!([]), "{v}");
+    assert_eq!(code, Some(0), "{v}");
+}
