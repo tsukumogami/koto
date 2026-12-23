@@ -12,39 +12,28 @@
 
 use super::read_error::ReadRefusal;
 use super::{
-    decider, decisions, disputes, exit_with_error_code, overrides, request, review, session_anchor,
-    wait, Command, ContextCommand, DecisionsSubcommand, SessionCommand, WorkspaceCommand,
-    EXIT_CALLER_ERROR,
+    decider, decisions, disputes, exit_with_error_code, init_entry, overrides, request, review,
+    session_anchor, wait, Command, ContextCommand, DecisionsSubcommand, SessionCommand,
+    WorkspaceCommand, EXIT_CALLER_ERROR,
 };
 use crate::discover::validate_workflow_name;
 
 /// The longest name a session can have, as `validate_workflow_name` bounds it.
 const MAX_NAME_LENGTH: usize = 255;
 
-/// The pattern `koto init` prints beside a name it refuses.
-const INIT_PATTERN: &str = "^[a-zA-Z0-9][a-zA-Z0-9._-]*$";
-
 /// Refuse `command` when a session name it takes can't be a session's.
 /// Called before the version floor's listing and the store guard.
 pub(super) fn refuse_invalid_names(command: &Command) {
     let (verb, names) = names(command);
     // A new session's name follows `koto init`'s own rule, which leaves out
-    // the `~` of an epoch branch.
-    if let Command::Init {
-        name,
-        koto_leg: None,
-        ..
-    } = command
-    {
+    // the `~` of an epoch branch, and its refusal is recorded on the leg
+    // `--koto-leg` names.
+    if let Command::Init { name, koto_leg, .. } = command {
         if let Err(message) = validate_workflow_name(name) {
-            exit_with_error_code(
-                serde_json::json!({
-                    "error": message,
-                    "command": verb,
-                    "allowed_pattern": INIT_PATTERN,
-                }),
-                EXIT_CALLER_ERROR,
-            );
+            let leg = koto_leg
+                .as_deref()
+                .and_then(|raw| request::InitLegTarget::parse(raw).ok());
+            init_entry::refuse_name(leg.as_ref(), message);
         }
     }
     let Some(message) = names.iter().find_map(|name| problem(name)) else {
@@ -100,11 +89,6 @@ fn names(command: &Command) -> (&'static str, Vec<&str>) {
         std::iter::once(name).chain(more.as_deref()).collect()
     }
     match command {
-        // A refusal under `--koto-leg` is recorded on the leg, so `koto init`
-        // makes it itself.
-        Command::Init {
-            koto_leg: Some(_), ..
-        } => ("init", vec![]),
         Command::Init {
             name,
             parent,

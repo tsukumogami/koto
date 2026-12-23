@@ -170,7 +170,21 @@ fn kebab(code: &str) -> String {
 /// `--koto-leg`. The record is best effort and silent, so the output and
 /// exit code are the same with and without the flag.
 fn refuse(entry: &EntryFlags, r: Refusal) -> ! {
-    if let Some(target) = &entry.koto_leg {
+    refuse_on(entry.koto_leg.as_ref(), r)
+}
+
+/// Refuse a new session's name, for the reason `message` gives, recording it
+/// on `leg` when there is one.
+pub(crate) fn refuse_name(leg: Option<&InitLegTarget>, message: String) -> ! {
+    refuse_on(
+        leg,
+        Refusal::new(None, message, 2)
+            .with_field("allowed_pattern", "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"),
+    )
+}
+
+fn refuse_on(leg: Option<&InitLegTarget>, r: Refusal) -> ! {
+    if let Some(target) = leg {
         request::init_record_refusal(target, &r.reason, &r.var, &r.recorded, &r.requested);
     }
     super::exit_with_error_code(serde_json::Value::Object(r.body), r.exit)
@@ -536,11 +550,7 @@ pub(crate) struct InitArgs<'a> {
 pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) -> Result<()> {
     let name = args.name;
     if let Err(msg) = crate::discover::validate_workflow_name(name) {
-        refuse(
-            entry,
-            Refusal::new(None, msg, 2)
-                .with_field("allowed_pattern", "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"),
-        );
+        refuse_name(entry.koto_leg.as_ref(), msg);
     }
 
     let template_path = Path::new(args.template);

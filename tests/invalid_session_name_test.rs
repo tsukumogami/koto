@@ -87,6 +87,7 @@ const VERBS: &[&str] = &[
     "request watch --session {} --timeout-secs 1",
     "init {} --template /nonexistent",
     "init {} --attach-live --template /nonexistent",
+    "init {} --koto-leg req-00000000-0000-4000-8000-000000000000:leg --template /nonexistent",
     "init c --parent {} --template /nonexistent",
 ];
 
