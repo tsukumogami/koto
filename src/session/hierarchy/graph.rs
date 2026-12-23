@@ -114,7 +114,7 @@ pub struct Graph {
 }
 
 /// The names of every session under `base`: each directory entry whose
-/// name is a valid session id and that holds its state file. Dot entries
+/// name is a valid session id and that [`is_session_entry`] counts. Dot entries
 /// (stored plans, close staging) are never sessions. A missing directory
 /// holds none; one that can't be listed is an error.
 pub(crate) fn session_names(base: &Path) -> anyhow::Result<Vec<String>> {
@@ -141,12 +141,31 @@ pub(crate) fn session_names(base: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 /// Whether `name`, a valid session id, is a session under `base` as
-/// [`session_names`] counts one: its state file exists, or its directory is
-/// a symlink (which later reads refuse as a store problem).
+/// [`session_names`] counts one: its state file exists, its directory is a
+/// symlink (which later reads refuse as a store problem), or its directory
+/// can't be read, so whether it holds a state file is unknown. Only a state
+/// file known to be missing makes an entry no session.
 pub(crate) fn is_session_entry(base: &Path, name: &str) -> bool {
     let state = base.join(name).join(state_file_name(name));
     fs::symlink_metadata(&state).is_ok()
         || fs::symlink_metadata(base.join(name)).is_ok_and(|m| m.file_type().is_symlink())
+        || directory_unreadable(base, name)
+}
+
+/// Whether an error other than "not found" (permission denied, an I/O error)
+/// keeps what is in session `name`'s directory from being read. A plain file
+/// under that name is no directory, so it answers no.
+pub(crate) fn directory_unreadable(base: &Path, name: &str) -> bool {
+    let dir = base.join(name);
+    let missing = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    match fs::symlink_metadata(dir.join(state_file_name(name))) {
+        Ok(_) => false,
+        Err(e) if missing(&e) => false,
+        Err(_) => match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta.is_dir(),
+            Err(e) => !missing(&e),
+        },
+    }
 }
 
 /// The `session_imported` fields the migration check compares.

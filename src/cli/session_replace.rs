@@ -7,7 +7,12 @@
 //! run names them all:
 //!
 //! - `child`: a session below OLD that is running or waits to promote its
-//!   result to a request leg, by move-aside's live-descendant test;
+//!   result to a request leg, by move-aside's live-descendant test; under
+//!   the cloud backend also one OLD's log registers that the bucket shows
+//!   running, on whichever host ([`crate::session::replace::children`]);
+//! - `child_missing`: under the cloud backend, a child OLD's log registers
+//!   that the bucket has no log for, so whether it still runs isn't known;
+//!   `--child-gone` says it has stopped;
 //! - `dispatched`: a live session whose `dispatched-by` link names OLD;
 //! - `parent`: OLD's header names a parent;
 //! - `request_leg`: OLD is bound to a request leg still waiting, or opened
@@ -22,12 +27,17 @@
 //!   completion marker, or any entry in its children's area, none of which
 //!   a replace carries yet.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
 use super::workspace::{DescendantVisitor, LineageTree, WalkLimit};
+use crate::engine::types::EventPayload;
+use crate::session::cloud::CloudBackend;
 use crate::session::local::LocalBackend;
+use crate::session::replace::children::{refused_name, survey, Found, Gone, Unread};
+use crate::session::replace::cloud::synthetic_prefix;
 use crate::session::replace::local::{other_sessions, Context};
 use crate::session::replace::package::Cut;
 use crate::session::replace::{ReplaceError, ReplaceErrorCode, ReplaceRequest};
@@ -41,14 +51,72 @@ pub struct Args {
     pub restart: bool,
     pub template: Option<PathBuf>,
     pub trust_template: bool,
+    pub child_gone: Vec<String>,
     pub expect_state: Option<String>,
     pub execution_dir: Option<PathBuf>,
     pub wait: u64,
 }
 
+impl Args {
+    /// The command line that gives these options, for a shell to read.
+    fn command(&self) -> String {
+        let mut words = vec![
+            "koto session replace".to_string(),
+            shell_word(&self.old).into_owned(),
+        ];
+        let mut value = |flag: &str, value: &str| {
+            // A value that looks like a flag is only taken after `=`.
+            let sep = if value.starts_with('-') { '=' } else { ' ' };
+            words.push(format!("{flag}{sep}{}", shell_word(value)));
+        };
+        let path = |p: &PathBuf| p.to_string_lossy().into_owned();
+        if let Some(new) = &self.as_name {
+            value("--as", new);
+        }
+        if let Some(from) = &self.from {
+            value("--from", from);
+        }
+        if let Some(template) = &self.template {
+            value("--template", &path(template));
+        }
+        for child in &self.child_gone {
+            value("--child-gone", child);
+        }
+        if let Some(state) = &self.expect_state {
+            value("--expect-state", state);
+        }
+        if let Some(dir) = &self.execution_dir {
+            value("--execution-dir", &path(dir));
+        }
+        if self.wait != super::REPLACE_WAIT_SECS {
+            value("--wait", &self.wait.to_string());
+        }
+        for (given, flag) in [
+            (self.restart, "--restart"),
+            (self.trust_template, "--trust-template"),
+        ] {
+            if given {
+                words.push(flag.to_string());
+            }
+        }
+        words.join(" ")
+    }
+}
+
+/// `s` as one shell word: bare when nothing in it needs quoting.
+fn shell_word(s: &str) -> Cow<'_, str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.into()
+    } else {
+        super::retry::shell_single_quote(s).into()
+    }
+}
+
 /// Run `koto session replace` and exit: 0 with the success object, or the
 /// refusal's own code with the refusal object.
 pub fn handle(backend: &Backend, args: Args) -> ! {
+    let command = args.command();
     match run(backend, args) {
         Ok(out) => {
             println!("{out}");
@@ -56,7 +124,7 @@ pub fn handle(backend: &Backend, args: Args) -> ! {
         }
         Err(e) => {
             eprintln!("koto session replace: {}", e.message);
-            super::exit_with_error_code(e.to_json(), e.exit_code())
+            super::exit_with_error_code(e.to_json(&command), e.exit_code())
         }
     }
 }
@@ -80,6 +148,12 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         return Err(unsupported(
             "--trust-template takes the compiled template from the bucket, which needs the \
              cloud backend; a local replace checks this machine's cache",
+        ));
+    }
+    if cloud.is_none() && !args.child_gone.is_empty() {
+        return Err(unsupported(
+            "--child-gone is about a child the bucket has no log for, which needs the cloud \
+             backend; a local replace sees every child in this machine's store",
         ));
     }
     if args.template.is_some() && !args.restart {
@@ -125,17 +199,40 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         execution_dir,
         wait: std::time::Duration::from_secs(args.wait),
     };
-    let from = args.from.clone();
-    let check = |cut: &Cut| -> Result<(), ReplaceError> {
+    let mut child_gone = args.child_gone;
+    child_gone.sort();
+    child_gone.dedup();
+    let check = |cut: &Cut, prefix: Option<&str>| -> Result<Gone, ReplaceError> {
         // Under the cloud backend the engine reads the migration marker
         // and the import back-references from the listing it makes anyway.
         if cloud.is_none() {
             refuse_if_migrated(backend, local, &req.name)?;
         }
         let mut ties = ties(backend, local, &req.name, cut);
-        ties.extend(uncarried(local, cloud, from.as_deref(), &req.name)?);
+        ties.extend(uncarried(local, cloud.zip(prefix), &req.name)?);
+        let mut gone = Gone::default();
+        if let (Some(cloud), Some(prefix)) = (cloud, prefix) {
+            gone.prefixes = child_prefixes(cloud, cut, prefix);
+            let found = survey(cloud, &gone.prefixes, &req.name, &cut.events);
+            gone.source = req.name.clone();
+            gone.children = accept_gone(&child_gone, &found, &ties, &req.name)?;
+            let open: Vec<&(String, Found)> = found
+                .iter()
+                .filter(|(_, found)| match found {
+                    Found::Finished => false,
+                    Found::Missing { id } => !gone.children.iter().any(|(_, gone)| gone == id),
+                    _ => true,
+                })
+                .collect();
+            // With nothing else in the way, a child that can't be read is a
+            // check that couldn't be made, not a tie to settle.
+            if ties.is_empty() {
+                refuse_unread(&open, &req.name)?;
+            }
+            add_children(&mut ties, &open, &found, &gone.prefixes, &req.name);
+        }
         if ties.is_empty() {
-            return Ok(());
+            return Ok(gone);
         }
         let mut e = ReplaceError::new(
             ReplaceErrorCode::NotAlone,
@@ -145,7 +242,7 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
                 req.name
             ),
         );
-        e.ties = ties;
+        e.listed = ties;
         Err(e)
     };
     let ctx = Context {
@@ -190,42 +287,32 @@ fn refuse_if_migrated(
 /// (an owed start-copy signal, a start-copy's completion marker, the
 /// children's area). Both backends run this before anything is written. A
 /// local store is read from disk. Under the cloud backend the copies land in
-/// the bucket first, so its copy of `name`, at the prefix the replace reads
-/// from, is listed once under the areas' shared prefix; a listing that fails
-/// refuses rather than reading as empty.
+/// the bucket first, so `bucket`'s copy of `name`, at the prefix the replace
+/// read it from, is listed once under the areas' shared prefix; a listing
+/// that fails refuses rather than reading as empty.
 fn uncarried(
     local: &LocalBackend,
-    cloud: Option<&crate::session::cloud::CloudBackend>,
-    from: Option<&str>,
+    bucket: Option<(&CloudBackend, &str)>,
     name: &str,
 ) -> Result<Vec<Value>, ReplaceError> {
     use crate::session::replace::package::{uncarried_local, uncarried_ties, UNCARRIED_PREFIX};
-    let Some(cloud) = cloud else {
+    let Some((cloud, prefix)) = bucket else {
         let held = uncarried_local(&local.ctx_path(name));
         return Ok(uncarried_ties(name, held.iter().map(String::as_str)));
-    };
-    let prefix = match from {
-        Some(dir) => match crate::session::local::prefix_for_workspace(std::path::Path::new(dir)) {
-            Ok(prefix) => prefix,
-            // The replace refused a `--from` it can't read before this runs.
-            Err(_) => return Ok(Vec::new()),
-        },
-        None => cloud
-            .home_prefix(name)
-            .map(|h| h.prefix)
-            .unwrap_or_else(|_| cloud.replace_own_prefix().to_string()),
     };
     let ctx = format!("{prefix}/{name}/ctx/");
     let listed = cloud
         .replace_list(&format!("{ctx}{UNCARRIED_PREFIX}"))
         .map_err(|e| {
-            ReplaceError::new(
+            let mut refusal = ReplaceError::new(
                 ReplaceErrorCode::Unreadable,
                 format!(
                     "whether '{name}' holds decision copies a replace doesn't carry can't be \
                      read from the bucket: {e:#}; nothing was written"
                 ),
-            )
+            );
+            refusal.network = crate::session::cloud::is_network_failure(&e);
+            refusal
         })?;
     Ok(uncarried_ties(
         name,
@@ -241,7 +328,210 @@ fn tie(kind: &str, session: Option<&str>, detail: String) -> Value {
     t
 }
 
-/// Every tie that keeps `name` from standing alone.
+/// The workspace prefixes a child of the source can live under. A child is
+/// placed under the workspace it was spawned from, which the source's own
+/// prefix names until the source is itself a replace's successor, at a prefix
+/// nothing else lives under. Then the sessions it absorbed name it. An import
+/// moves a session without its children, so each one the log records names the
+/// workspace the children before it were left under.
+fn child_prefixes(cloud: &CloudBackend, cut: &Cut, source: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut add = |prefix: &str| {
+        if !prefixes.iter().any(|p| p == prefix) {
+            prefixes.push(prefix.to_string());
+        }
+    };
+    if source != synthetic_prefix(cut.session_id()) {
+        add(source);
+    }
+    for earlier in cut.typed.absorbed.iter().rev() {
+        let prefix = earlier.store.as_ref().and_then(|s| s.prefix.as_deref());
+        if let Some(prefix) = prefix.filter(|p| *p != synthetic_prefix(&earlier.session_id)) {
+            add(prefix);
+        }
+    }
+    for e in cut.events.iter().rev() {
+        if let EventPayload::SessionImported { from_workspace, .. } = &e.payload {
+            // The import recorded the path its prefix was hashed from, which
+            // may not exist, or may lead elsewhere, on this host.
+            let hash = crate::session::sync_stamp::sha256_hex(from_workspace.as_bytes());
+            add(&hash[..16]);
+        }
+    }
+    add(cloud.replace_own_prefix());
+    prefixes
+}
+
+/// Every missing session of each name `--child-gone` gave, as `(name, id)`,
+/// or the refusal when any name isn't missing from the bucket. A name with a
+/// session that runs or can't be read isn't, whatever its others are. `ties`
+/// are the ones this host sees, so a child its own store shows running counts
+/// as running.
+fn accept_gone(
+    names: &[String],
+    found: &[(String, Found)],
+    ties: &[Value],
+    source: &str,
+) -> Result<Vec<(String, String)>, ReplaceError> {
+    let mut accepted = Vec::new();
+    let mut refused = Vec::new();
+    let mut unread = Vec::new();
+    for name in names {
+        if let Some(tie) = ties
+            .iter()
+            .find(|t| t["kind"] == "child" && t["session"] == name.as_str())
+        {
+            refused.push(json!({"name": name, "status": "running", "detail": tie["detail"]}));
+            continue;
+        }
+        let sessions = || found.iter().filter(|(n, _)| n == name).map(|(_, f)| f);
+        let what = sessions().min_by_key(|f| match f {
+            Found::Running { .. } => 0,
+            Found::Unreadable(_) => 1,
+            Found::Missing { .. } => 2,
+            Found::Finished => 3,
+        });
+        if let Some(Found::Missing { .. }) = what {
+            accepted.extend(sessions().filter_map(|f| match f {
+                Found::Missing { id } => Some((name.clone(), id.clone())),
+                _ => None,
+            }));
+            continue;
+        }
+        if let Some(Found::Unreadable(e)) = what {
+            unread.push(e);
+        }
+        refused.push(refused_name(name, what));
+    }
+    if refused.is_empty() {
+        return Ok(accepted);
+    }
+    let listed: Vec<String> = refused
+        .iter()
+        .map(|r| {
+            format!(
+                "'{}' is {}",
+                r["name"].as_str().unwrap_or_default(),
+                r["status"].as_str().unwrap_or_default().replace('_', " ")
+            )
+        })
+        .collect();
+    // Names that only couldn't be read may yet turn out to be missing.
+    let code = if unread.len() == refused.len() {
+        ReplaceErrorCode::Unreadable
+    } else {
+        ReplaceErrorCode::ChildNotMissing
+    };
+    let mut e = ReplaceError::new(
+        code,
+        format!(
+            "--child-gone takes a child of '{source}' that the bucket has no log for; {}; \
+             nothing was written",
+            listed.join(", ")
+        ),
+    );
+    e.network = unread.iter().all(|u| u.network);
+    e.listed = refused;
+    Err(e)
+}
+
+/// Refuse `replace_unreadable` when every child in `found` is one that can't
+/// be read.
+fn refuse_unread(found: &[&(String, Found)], source: &str) -> Result<(), ReplaceError> {
+    let unread: Option<Vec<(&str, &Unread)>> = found
+        .iter()
+        .map(|(name, f)| match f {
+            Found::Unreadable(e) => Some((name.as_str(), e)),
+            _ => None,
+        })
+        .collect();
+    let Some(unread) = unread.filter(|u| !u.is_empty()) else {
+        return Ok(());
+    };
+    let each: Vec<String> = unread
+        .iter()
+        .map(|(name, e)| format!("'{name}': {}", e.why))
+        .collect();
+    let mut e = ReplaceError::new(
+        ReplaceErrorCode::Unreadable,
+        format!(
+            "'{source}' has children that can't be read from the bucket, so whether they're \
+             still running isn't known; nothing was written: {}",
+            each.join("; ")
+        ),
+    );
+    e.network = unread.iter().all(|(_, u)| u.network);
+    Err(e)
+}
+
+/// Add the children in `open` that hold `name` to `ties`, leaving out those
+/// this host's mirror already showed. A name's missing sessions make one tie,
+/// which says how many of those in `found` the name has.
+fn add_children(
+    ties: &mut Vec<Value>,
+    open: &[&(String, Found)],
+    found: &[(String, Found)],
+    prefixes: &[String],
+    name: &str,
+) {
+    let shown: Vec<String> = ties
+        .iter()
+        .filter(|t| t["kind"] == "child")
+        .filter_map(|t| t["session"].as_str().map(str::to_string))
+        .collect();
+    let mut missing: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (child, found) in open {
+        let detail = match found {
+            Found::Finished => continue,
+            Found::Missing { id } => {
+                match missing.iter_mut().find(|(n, _)| n == child) {
+                    Some((_, ids)) => ids.push(id),
+                    None => missing.push((child, vec![id])),
+                }
+                continue;
+            }
+            Found::Running { state } => {
+                format!("'{child}' runs below '{name}': the bucket has it at '{state}'")
+            }
+            Found::Unreadable(e) => {
+                format!("'{child}' is below '{name}' and can't be read: {}", e.why)
+            }
+        };
+        if !shown.contains(child) {
+            ties.push(tie("child", Some(child), detail));
+        }
+    }
+    for (child, ids) in missing {
+        let has = found.iter().filter(|(n, _)| n == child).count();
+        // The one session of that name is the one the mirror showed.
+        if has == 1 && shown.iter().any(|s| s == child) {
+            continue;
+        }
+        let registered = if has == 1 {
+            format!("'{child}' is registered below '{name}' and the bucket has no log for it")
+        } else {
+            format!(
+                "'{child}' is registered below '{name}' under {has} session ids, and the bucket \
+                 has no log for {} of them ({})",
+                ids.len(),
+                ids.join(", ")
+            )
+        };
+        ties.push(tie(
+            "child_missing",
+            Some(child),
+            format!(
+                "{registered} (looked under {}): it may have been removed, or may still be \
+                 running on a host that couldn't upload it. Check the host that ran it, and \
+                 anything it started, first; only once it's known to have stopped, name it with \
+                 --child-gone",
+                prefixes.join(", ")
+            ),
+        ));
+    }
+}
+
+/// Every tie this host can see that keeps `name` from standing alone.
 fn ties(backend: &Backend, local: &LocalBackend, name: &str, cut: &Cut) -> Vec<Value> {
     let mut ties = Vec::new();
     let sessions = local.list().unwrap_or_default();
@@ -410,4 +700,47 @@ fn ties(backend: &Backend, local: &LocalBackend, name: &str, cut: &Cut) -> Vec<V
         ));
     }
     ties
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args() -> Args {
+        Args {
+            old: "n".into(),
+            as_name: None,
+            from: None,
+            restart: false,
+            template: None,
+            trust_template: false,
+            child_gone: Vec::new(),
+            expect_state: None,
+            execution_dir: None,
+            wait: crate::cli::REPLACE_WAIT_SECS,
+        }
+    }
+
+    #[test]
+    fn the_command_gives_back_every_option() {
+        assert_eq!(args().command(), "koto session replace n");
+        let all = Args {
+            as_name: Some("m".into()),
+            from: Some("/w/it's".into()),
+            restart: true,
+            template: Some("-t.md".into()),
+            trust_template: true,
+            child_gone: vec!["n.b".into(), "n.a c".into()],
+            expect_state: Some("s".into()),
+            execution_dir: Some("/d".into()),
+            wait: 0,
+            ..args()
+        };
+        assert_eq!(
+            all.command(),
+            "koto session replace n --as m --from '/w/it'\\''s' --template=-t.md \
+             --child-gone n.b --child-gone 'n.a c' --expect-state s --execution-dir /d \
+             --wait 0 --restart --trust-template"
+        );
+    }
 }

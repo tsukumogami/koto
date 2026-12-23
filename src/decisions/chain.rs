@@ -761,7 +761,10 @@ pub fn takeovers(
 }
 
 /// The anchors holding `session`.
-fn held_by(local: &crate::session::local::LocalBackend, session: &str) -> BTreeSet<String> {
+pub(crate) fn held_by(
+    local: &crate::session::local::LocalBackend,
+    session: &str,
+) -> BTreeSet<String> {
     peers(local, session, LinkKind::HeldBy)
         .map(|p| p.into_iter().map(|(name, _)| name).collect())
         .unwrap_or_default()

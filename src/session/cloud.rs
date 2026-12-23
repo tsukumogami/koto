@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::session::gated::{is_cut_off, GatedBucket};
+use crate::session::replace::cloud::AttemptRule;
 use anyhow::Context;
 use s3::creds::Credentials;
 use s3::error::S3Error;
@@ -418,20 +419,35 @@ struct DeleteTarget {
 }
 
 /// The keys under `prefix` a delete of the session removes: all but its
-/// migration marker and the back-references its successors keep beside it.
+/// migration marker, the back-references its successors keep beside it, the
+/// records of replace attempts on it (each goes only by the deletion rule,
+/// [`crate::session::replace::cloud::sweep_attempts`]), and, when the session
+/// was replaced, its tombstone: the state object at `state` and
+/// `ctx/koto/packs/replaced`, kept for good (DESIGN-session-replace.md,
+/// Decision 1).
 fn deletable_keys<'a>(
     prefix: &str,
+    state: &str,
     pages: &'a [s3::serde_types::ListBucketResult],
 ) -> Vec<&'a str> {
-    pages
-        .iter()
-        .flat_map(|page| page.contents.iter())
+    let listed = || pages.iter().flat_map(|page| page.contents.iter());
+    let marker = format!("{prefix}ctx/{}", crate::decisions::REPLACED_MARKER);
+    let replaced = listed().any(|obj| obj.key == marker);
+    listed()
         .map(|obj| obj.key.as_str())
-        .filter(|key| {
-            !is_migration_marker(prefix, key)
-                && !crate::session::continues_bucket::in_backref_area(prefix, key)
-        })
+        .filter(|key| !kept_on_delete(prefix, state, replaced, key))
         .collect()
+}
+
+/// Whether a delete of the session at `prefix`, whose state object is
+/// `state`, leaves `key` in the bucket ([`deletable_keys`]). `replaced`
+/// says the session was sealed by a replace, so its tombstone stays.
+pub(crate) fn kept_on_delete(prefix: &str, state: &str, replaced: bool, key: &str) -> bool {
+    let marker = format!("{prefix}ctx/{}", crate::decisions::REPLACED_MARKER);
+    is_migration_marker(prefix, key)
+        || crate::session::continues_bucket::in_backref_area(prefix, key)
+        || key.starts_with(&format!("{prefix}{REPLACE_RECORD_AREA}"))
+        || (replaced && (key == marker || key == state))
 }
 
 /// Whether `line` is the header of a replace's successor before its release.
@@ -1062,6 +1078,11 @@ impl CloudBackend {
     /// the session's own when not.
     fn check_located_with(&self, id: &str, pull: bool) -> anyhow::Result<()> {
         self.local_guard(id)?;
+        // The command names `id`: its first pull may follow a replace that
+        // kept the name to the live session.
+        if pull {
+            follow::note_named(id);
+        }
         // No request under `--offline` or `--allow-store-mismatch`: this
         // host's copy is the one written, or there is none to write.
         if offline(id) {
@@ -1168,10 +1189,22 @@ impl CloudBackend {
                 }
             }
             let mut index = LookupIndex::Unknown;
-            return match self.held_elsewhere(id, run, bucket, &mut index) {
+            let mut indexed = IndexSeen::default();
+            return match self.held_elsewhere(id, run, bucket, &mut index, &mut indexed) {
+                // The index still names this workspace's prefix, which holds
+                // no log: a root removed by hand. A successor under its own
+                // prefix whose root is this workspace's is the session.
+                Ok(true)
+                    if pull
+                        && indexed.own_listed
+                        && self.adopt_by_index(id, &indexed.prefixes)? =>
+                {
+                    self.sync_pull_state(id)
+                }
                 Ok(true) => Err(anyhow::Error::new(Unlocated {
                     session: id.to_string(),
                     reason: UnlocatedReason::NoLocalCopy {
+                        live: self.live_places_elsewhere(id, &indexed.prefixes),
                         prefix: home.prefix,
                     },
                 })),
@@ -1384,6 +1417,7 @@ impl CloudBackend {
         run: LookupRun,
         bucket: &GatedBucket,
         read_as: &mut LookupIndex,
+        indexed: &mut IndexSeen,
     ) -> anyhow::Result<bool> {
         use crate::session::name_index::Memo;
 
@@ -1445,6 +1479,8 @@ impl CloudBackend {
             // listing changes nothing unless the sweep needs it.
             let read = index?;
             if !read.capped {
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 return any_holds(run, bucket, id, &read.prefixes);
             }
             return Self::sweep(run, bucket, id, &top_level()?, &[]);
@@ -1459,6 +1495,8 @@ impl CloudBackend {
         // would turn a lookup the sweep can still answer into "can't tell".
         let confirmed_absent = match index {
             Ok(read) if !read.capped => {
+                indexed.prefixes.clone_from(&read.prefixes);
+                indexed.own_listed = read.own_listed;
                 if any_holds(run, bucket, id, &read.prefixes)? {
                     return Ok(true);
                 }
@@ -3250,6 +3288,42 @@ impl CloudBackend {
         id: &str,
         held: Option<&crate::engine::persistence::HeldLogLock>,
     ) -> anyhow::Result<()> {
+        // The first pull of a name the command named follows a replace seal
+        // it leaves here to the live session (`cloud_follow.rs`).
+        let named = follow::take_named(id);
+        // Inside its own tick or write window the session was settled by the
+        // tick's first pull, and its batch is this process's own: the follow
+        // asks the bucket nothing then (koto#548's one pull per tick).
+        let settled = named
+            && ((self.ticks(id) && self.has_pulled(id))
+                || (self.defers_to_another(id)
+                    && (reentrancy::runs_inside_tick_of(id) || self.journal(id).is_open())));
+        let pulled = self.pull_state(id, held);
+        if !named {
+            return pulled;
+        }
+        // A batch this host never pushed meets the seal when the pull
+        // flushes it: the follow still goes on, from the bucket's copy.
+        let mut seal_reported = false;
+        if let Err(e) = &pulled {
+            seal_reported = crate::engine::persistence::session_superseded(e)
+                .is_some_and(|s| s.fence.is_replace_seal() && s.fence.by == id);
+            if !seal_reported {
+                return pulled;
+            }
+        }
+        if self.follow_named(id, held, seal_reported, settled)? {
+            return Ok(());
+        }
+        pulled
+    }
+
+    /// [`CloudBackend::sync_pull_state_held`]'s pull, with no follow.
+    fn pull_state(
+        &self,
+        id: &str,
+        held: Option<&crate::engine::persistence::HeldLogLock>,
+    ) -> anyhow::Result<()> {
         // This host's copy is the one written, with no request.
         if offline(id) {
             return Ok(());
@@ -3514,9 +3588,12 @@ impl CloudBackend {
         &self,
         id: &str,
         target: &DeleteTarget,
+        listed: &[&str],
         deletable: &[&str],
     ) -> anyhow::Result<()> {
-        if deletable.is_empty() {
+        let records = format!("{}{}", target.prefix, REPLACE_RECORD_AREA);
+        let has_records = listed.iter().any(|k| k.starts_with(&records));
+        if deletable.is_empty() && !has_records {
             return Ok(());
         }
         let not_own = |found: Option<String>, replacing: bool| {
@@ -3529,7 +3606,7 @@ impl CloudBackend {
         };
         let local_id = target.session_id.as_deref();
         let state = format!("{}{}", target.prefix, state_file_name(id));
-        if !deletable.contains(&state.as_str()) {
+        if !listed.contains(&state.as_str()) {
             return match local_id {
                 Some(_) => Err(not_own(None, false)),
                 None => Ok(()),
@@ -3539,10 +3616,8 @@ impl CloudBackend {
             return Err(not_own(None, false));
         };
         let found = header_session_id(&line).filter(|s| !s.is_empty());
-        let records = format!("{}{}", target.prefix, REPLACE_RECORD_AREA);
         if is_pending_header(&line)
-            || (deletable.iter().any(|k| k.starts_with(&records))
-                && self.sealed_for_a_pending_successor(&state)?)
+            || (has_records && self.sealed_for_a_pending_successor(&state)?)
         {
             return Err(not_own(found, true));
         }
@@ -3625,7 +3700,8 @@ impl CloudBackend {
     }
 
     /// Delete every object under the session's prefix except its migration
-    /// marker and its successors' back-references, and fail unless the
+    /// marker, its successors' back-references and, for a replaced session,
+    /// its tombstone, and fail unless the
     /// bucket confirmed each delete. Every delete is tried; a failure, or a
     /// listing that couldn't be made, is [`RemovalUnconfirmed`] naming the
     /// keys still there. Removals delete the bucket's copy first and this
@@ -3647,7 +3723,21 @@ impl CloudBackend {
     /// The prefix deleted under is the one this backend computes for the
     /// session's home; the local header only says which session the copy
     /// there must be ([`CloudBackend::check_copy_to_delete`]).
+    ///
+    /// This is prune's delete: the attempts a replace left beside the
+    /// session go by the deletion rule's own two cases
+    /// ([`AttemptRule::Rule`]), and one that may still seal keeps the
+    /// session ([`CopyNotOwn`] with `replacing`).
     pub fn delete_remote_session_checked(&self, id: &str) -> anyhow::Result<()> {
+        self.delete_remote_session(id, AttemptRule::Rule)
+    }
+
+    /// [`CloudBackend::delete_remote_session_checked`], with the attempts a
+    /// replace left beside the session removed under `rule`, before any of
+    /// the session's own objects. The records are read only when the
+    /// listing the delete makes anyway shows one, so a session never
+    /// replaced makes the same requests as before.
+    fn delete_remote_session(&self, id: &str, rule: AttemptRule) -> anyhow::Result<()> {
         let unconfirmed = |reason: RemovalReason, remaining: Vec<String>| {
             anyhow::Error::new(RemovalUnconfirmed {
                 session: id.to_string(),
@@ -3676,8 +3766,14 @@ impl CloudBackend {
                 return Err(unconfirmed(RemovalReason::ListingFailed, Vec::new()));
             }
         };
-        let deletable = deletable_keys(prefix, &results);
-        if let Err(e) = self.check_copy_to_delete(id, &target, &deletable) {
+        let listed: Vec<&str> = results
+            .iter()
+            .flat_map(|page| page.contents.iter())
+            .map(|obj| obj.key.as_str())
+            .collect();
+        let state = format!("{prefix}{}", state_file_name(id));
+        let deletable = deletable_keys(prefix, &state, &results);
+        if let Err(e) = self.check_copy_to_delete(id, &target, &listed, &deletable) {
             if e.downcast_ref::<CopyNotOwn>().is_some() {
                 return Err(e);
             }
@@ -3685,6 +3781,32 @@ impl CloudBackend {
             // none is reported failed.
             eprintln!("koto: {e:#}");
             return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
+        }
+        let records = format!("{prefix}{REPLACE_RECORD_AREA}");
+        if listed.iter().any(|k| k.starts_with(&records)) {
+            let log = match self.get_object_if_present(&state) {
+                Ok(log) => log.unwrap_or_default(),
+                Err(e) => {
+                    eprintln!("koto: {e:#}");
+                    return Err(unconfirmed(RemovalReason::CopyUnreadable, Vec::new()));
+                }
+            };
+            let home = prefix
+                .strip_suffix(&format!("/{id}/"))
+                .unwrap_or(prefix.as_str());
+            let swept =
+                crate::session::replace::cloud::sweep_attempts(self, home, id, &listed, &log, rule);
+            for (key, why) in &swept.left {
+                eprintln!("koto: the replace attempt record {key} was left: {why}");
+            }
+            if swept.holds_source {
+                return Err(anyhow::Error::new(CopyNotOwn {
+                    session: id.to_string(),
+                    prefix: prefix.clone(),
+                    found: None,
+                    replacing: true,
+                }));
+            }
         }
         self.drop_own_backref(id);
         let mut remaining = self.delete_local_header_pointers(id);
@@ -6607,7 +6729,7 @@ impl SessionBackend for CloudBackend {
             // A session of another store that `koto session prune
             // --allow-store-mismatch` removes: this host's copy only, with
             // no request to a bucket that isn't the session's.
-            return self.local.cleanup(id);
+            return self.local.remove_dir(id);
         }
         // Nothing required owed, then the bucket's delete, then the local
         // copy (DESIGN-koto-cloud-write-integrity, Decision 6). The local
@@ -6617,7 +6739,9 @@ impl SessionBackend for CloudBackend {
         // bucket hadn't confirmed. Each step returns its own refusal, with
         // both copies kept or only bucket objects gone.
         self.check_removable(id)?;
-        match self.delete_remote_session_checked(id) {
+        // Once this session's log is gone no replace of it can seal, so
+        // every unsealed attempt on it goes first.
+        match self.delete_remote_session(id, AttemptRule::SourceGoing) {
             Ok(()) => {}
             // The bucket's copy under this name is another session's: there
             // is nothing of this one's there to delete, and the copy there
@@ -6639,7 +6763,7 @@ impl SessionBackend for CloudBackend {
                 Err(e) => return Err(e),
             },
         }
-        self.local.cleanup(id)
+        self.local.remove_dir(id)
     }
 
     fn list(&self) -> anyhow::Result<Vec<SessionInfo>> {
@@ -8518,7 +8642,13 @@ mod supersede;
 
 #[path = "cloud_replace.rs"]
 mod replace;
-pub(crate) use replace::{ListedObject, PutIf};
+
+#[path = "cloud_follow.rs"]
+mod follow;
+pub use follow::{
+    follow_refused, live_place, note_named, refusal_in as follow_refusal_in, FollowRefused,
+};
+pub(crate) use replace::{ListedObject, PutIf, SWAP_NOTE};
 pub(crate) use supersede::{
     check_fence_names, BucketReadFailed, CarryEntry, CarrySourceError, CloudFence, PulledState,
 };
@@ -10480,6 +10610,17 @@ struct IndexRead {
     /// [`name_index::MAX_ENTRIES_PER_LOOKUP`] entries: the name is treated
     /// as polluted and no entry of it is confirmed.
     capped: bool,
+    /// Whether the listing holds `own`'s entry too.
+    own_listed: bool,
+}
+
+/// What [`CloudBackend::held_elsewhere`] read of the name index, for the
+/// refusal that follows it: the other prefixes an uncapped listing named,
+/// and whether it named this workspace's own.
+#[derive(Debug, Default)]
+pub(super) struct IndexSeen {
+    pub(super) prefixes: Vec<String>,
+    pub(super) own_listed: bool,
 }
 
 /// Read `koto-names/<id>/`, at most up to the page that reaches
@@ -10499,9 +10640,15 @@ fn read_index(
             without_url_userinfo(&e.to_string())
         )
     })?;
+    let own_key = name_index::entry_key(id, own).ok();
+    let own_listed = pages
+        .iter()
+        .flat_map(|page| page.contents.iter())
+        .any(|obj| Some(&obj.key) == own_key.as_ref());
     Ok(IndexRead {
         prefixes: name_index::prefixes_from(&pages, id, own),
         capped,
+        own_listed,
     })
 }
 
@@ -10785,12 +10932,14 @@ pub(crate) fn push_refusal_of(
         return Some(PushRefusal {
             code: "session_migrated",
             message: migrated.to_string(),
+            fields: serde_json::Value::Null,
         });
     }
     if let Some(superseded) = crate::engine::persistence::session_superseded(e) {
         return Some(PushRefusal {
             code: "session_superseded",
             message: superseded.to_string(),
+            fields: crate::engine::persistence::superseded_fields(&superseded.fence),
         });
     }
     None
@@ -13703,7 +13852,50 @@ mod tests {
             common_prefixes: None,
         };
         let pages = [page];
-        assert_eq!(deletable_keys("p/wf/", &pages), keys[..4].to_vec());
+        assert_eq!(
+            deletable_keys("p/wf/", "p/wf/koto-wf.state.jsonl", &pages),
+            keys[..4].to_vec()
+        );
+    }
+
+    /// A replaced session's delete keeps its tombstone (the sealed log and
+    /// the packs marker) and the attempt records beside it; the same keys
+    /// with no marker listed all go but the records.
+    #[test]
+    fn a_replaced_sessions_delete_keeps_its_tombstone_and_records() {
+        let object = |key: &str| s3::serde_types::Object {
+            last_modified: String::new(),
+            e_tag: None,
+            storage_class: None,
+            key: key.to_string(),
+            owner: None,
+            size: 0,
+        };
+        let page = |keys: &[&str]| s3::serde_types::ListBucketResult {
+            name: "b".to_string(),
+            delimiter: None,
+            max_keys: None,
+            prefix: None,
+            continuation_token: None,
+            encoding_type: None,
+            is_truncated: false,
+            next_continuation_token: None,
+            contents: keys.iter().map(|k| object(k)).collect(),
+            common_prefixes: None,
+        };
+        let state = "p/wf/koto-wf.state.jsonl";
+        let record = "p/wf/replace/00000001-0000-4000-8000-000000000000.json";
+        let bulk = ["p/wf/ctx/notes/a", "p/wf/summary.json"];
+        let mut keys = vec![state, "p/wf/ctx/koto/packs/replaced", record];
+        keys.extend(bulk);
+        let pages = [page(&keys)];
+        assert_eq!(deletable_keys("p/wf/", state, &pages), bulk.to_vec());
+        let mut unreplaced = vec![state, record];
+        unreplaced.extend(bulk);
+        let pages = [page(&unreplaced)];
+        let mut all = vec![state];
+        all.extend(bulk);
+        assert_eq!(deletable_keys("p/wf/", state, &pages), all);
     }
 
     #[test]

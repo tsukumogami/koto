@@ -2260,3 +2260,44 @@ fn the_terminal_tick_never_removes_a_session_its_idle_anchor_released() {
 fn the_terminal_tick_never_removes_a_session_its_observed_anchor_released() {
     the_terminal_tick_keeps_an_anchor_released_session(true);
 }
+
+/// A session whose directory permissions hide is never removed, by a prune
+/// or a cleanup, and keeps the finished sessions beside it from a prune: it
+/// may be related to any of them.
+#[test]
+fn a_session_whose_directory_cannot_be_read_is_never_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.done("hidden");
+    env.done("fine");
+    settle();
+    let dir = env.sessions().join("hidden");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&dir).is_ok();
+    let apply = env.prune(&["--apply", "--all"]);
+    // One that names the hidden session, and one that names a finished
+    // session beside it.
+    let workspace = ["hidden", "fine"]
+        .map(|root| env.run_in(&env.work, &["workspace", "prune", "--root", root, "--yes"]));
+    let cleanup = env.run_in(&env.work, &["session", "cleanup", "hidden"]);
+    let there = dir.is_dir();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        return; // root: permissions don't bind
+    }
+    assert!(there);
+    assert!(env.state_path("hidden").is_file());
+    assert!(env.state_path("fine").is_file());
+    let report: Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(report["removed"], serde_json::json!([]), "{report}");
+    // A root koto can't read is refused; what the refusal says isn't pinned.
+    let [hidden_root, fine_root] = workspace;
+    assert!(!hidden_root.status.success(), "{hidden_root:?}");
+    let said = String::from_utf8_lossy(&[fine_root.stdout, fine_root.stderr].concat()).to_string();
+    assert!(said.contains("\"removed\":[]"), "{said}");
+    assert!(said.contains("can't be read"), "{said}");
+    assert!(!cleanup.status.success());
+    // Readable again, the same prune removes both.
+    let report = env.prune_ok(&["--apply", "--all"]);
+    assert_eq!(report["removed"].as_array().unwrap().len(), 2, "{report}");
+}

@@ -2150,7 +2150,8 @@ pub(crate) fn question_holds(
 /// The `orphaned_questions` a forced removal prints: one object per
 /// question, its identity and what the removed session held of it, with
 /// `answer` (`<holder session id>/<answer decision id>`) for a
-/// `person_answer`.
+/// `person_answer`, and `by` (the later session of its run holding the
+/// entry) and `raiser` for a `continued_answer` or `continued_pass_up`.
 pub(crate) fn orphaned_json(holds: &[crate::decisions::questions::Hold]) -> serde_json::Value {
     use crate::session::hierarchy::sanitize;
     serde_json::Value::Array(
@@ -2163,6 +2164,10 @@ pub(crate) fn orphaned_json(holds: &[crate::decisions::questions::Hold]) -> serd
                 });
                 if let Some(a) = &h.answer {
                     v["answer"] = serde_json::json!(sanitize(a));
+                }
+                if let Some(by) = &h.by {
+                    v["by"] = serde_json::json!(sanitize(by));
+                    v["raiser"] = serde_json::json!(sanitize(&h.raiser));
                 }
                 v
             })
@@ -2226,7 +2231,7 @@ pub(crate) fn holds_way_out(
     );
     let mut first = Vec::new();
     if !orphans.holds.is_empty() {
-        first.push(crate::decisions::questions::way_out(&orphans.holds).to_string());
+        first.push(crate::decisions::questions::way_out(&orphans.holds));
     }
     if let Some((inherit, dismiss)) = orphans.copies.settle_commands(name) {
         first.push(format!(
@@ -2549,7 +2554,29 @@ pub fn handle_list(
     Ok(())
 }
 
-/// The rows [`handle_list`] prints, built without printing anything.
+/// Warn on stderr, one line each, of every session on this host that a
+/// listing of `listed` leaves out because it can't be read, so a listing
+/// never passes over one in silence. One that reads fine was left out for
+/// another reason (`koto workflows` hides koto's own anchor sessions, and a
+/// listing skips a symlinked directory), so it gets no line.
+pub(super) fn warn_unread<'a>(base: &std::path::Path, listed: impl Iterator<Item = &'a str>) {
+    let listed: std::collections::BTreeSet<&str> = listed.collect();
+    for name in crate::session::hierarchy::session_names(base).unwrap_or_default() {
+        if listed.contains(name.as_str()) {
+            continue;
+        }
+        let state = base
+            .join(&name)
+            .join(crate::session::state_file_name(&name));
+        if crate::engine::persistence::read_header(&state).is_err() {
+            let cause = crate::session::path_index::unread_cause(base, &name);
+            eprintln!("warning: {cause}, so it isn't listed");
+        }
+    }
+}
+
+/// The rows [`handle_list`] prints. Nothing goes to stdout; a session that
+/// can't be read is warned of on stderr.
 pub fn list_rows(
     backend: &Backend,
     execution_dir: Option<&str>,
@@ -2562,6 +2589,7 @@ pub fn list_rows(
 
     let mut sessions = backend.list()?;
     let base = backend.local_base_dir().to_path_buf();
+    warn_unread(&base, sessions.iter().map(|s| s.id.as_str()));
     let remote_only = |id: &str| backend.is_cloud() && !base.join(id).is_dir();
 
     let mut excluded_remote_only = 0usize;

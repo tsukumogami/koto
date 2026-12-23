@@ -685,6 +685,10 @@ pub enum ConfigCommand {
     },
 }
 
+/// How long `koto session replace` waits for a lock when `--wait` isn't given,
+/// in seconds.
+const REPLACE_WAIT_SECS: u64 = 10;
+
 #[derive(Subcommand)]
 pub enum SessionCommand {
     /// Start a child session under `--parent` that awaits agent dispatch.
@@ -806,7 +810,14 @@ pub enum SessionCommand {
     /// current addressee rests on) is refused with exit 2, code
     /// `holds_question`, and nothing removed, unless `--force` is passed.
     /// So is one holding a person's answer that reads `verified` on this
-    /// host, whatever became of its question (held `person_answer`).
+    /// host, whatever became of its question (held `person_answer`). So is
+    /// a superseded run that a later session of its run holds the answer in
+    /// effect for a question through, or a pass-up or carry an open
+    /// question's addressee rests on, counting only because that session
+    /// continues it (held `continued_answer` or `continued_pass_up`, with
+    /// `by` naming the run member whose entry the hold rests on). That hold
+    /// lifts once the question's raiser is removed; answering or passing the
+    /// question again doesn't lift it. Prunes keep such a run the same way.
     /// So is one holding the only copy of a removed child's undecided
     /// question or need, listed in `orphaned_copies`: take each over with
     /// `koto decisions inherit` or close it with `koto decisions dismiss`.
@@ -1285,8 +1296,8 @@ pub enum SessionCommand {
     /// at most 200 bytes naming the session whose name sorts first and why,
     /// with how many need PATH, and 2 when it can't decide: PATH can't be
     /// resolved, the sessions directory can't be listed, or a session's
-    /// header can't be read. Reads this host's sessions directory only,
-    /// under either backend, and writes nothing.
+    /// directory or header can't be read. Reads this host's sessions
+    /// directory only, under either backend, and writes nothing.
     ///
     /// A running session's line reads `has an unfinished run; release it
     /// with koto cancel <name>`.
@@ -1453,8 +1464,14 @@ pub enum SessionCommand {
     /// another run already replaced the same point exits 0 naming the
     /// `winner`.
     ///
-    /// Local backend only in this build: --from and --trust-template are
-    /// refused with `replace_unsupported`.
+    /// Under the cloud backend it also reads every child OLD's log registers
+    /// from the bucket. One with no log there refuses as `child_missing`,
+    /// since it may still be running on a host that couldn't upload it;
+    /// --child-gone says it has stopped, for every missing session of that
+    /// name.
+    ///
+    /// --from, --trust-template and --child-gone need the cloud backend, and
+    /// refuse `replace_unsupported` under the local one.
     Replace {
         /// The session to replace
         old: String,
@@ -1480,6 +1497,12 @@ pub enum SessionCommand {
         #[arg(long)]
         trust_template: bool,
 
+        /// Say that this child, registered by OLD but missing from the
+        /// bucket, has stopped. Check on the host that ran it first. Repeat
+        /// it for each one (cloud backend only)
+        #[arg(long, value_name = "NAME")]
+        child_gone: Vec<String>,
+
         /// Refuse with `stale_state` unless OLD is at this state
         #[arg(long, value_name = "STATE")]
         expect_state: Option<String>,
@@ -1489,7 +1512,7 @@ pub enum SessionCommand {
         execution_dir: Option<std::path::PathBuf>,
 
         /// Seconds to wait for a lock OLD's own commands hold
-        #[arg(long, value_name = "SECS", default_value_t = 10)]
+        #[arg(long, value_name = "SECS", default_value_t = REPLACE_WAIT_SECS)]
         wait: u64,
     },
 
@@ -2027,8 +2050,43 @@ pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // A write this command applied before it failed is still owed: the
     // push object says so in place of the error, exit 3.
     write_contract::before_print(&error);
+    // A replaced name this command couldn't follow to its live session is
+    // the caller's to settle, exit 2, whatever text the command made of it.
+    let (error, code) = with_follow_refusal(error, code);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
     crate::exit::exit(code);
+}
+
+/// `error`, with the fields of the follow refusal its text carries
+/// ([`crate::session::cloud::FollowRefused`]) and exit 2, or as it is.
+/// `koto next`'s error is an object: its `code` becomes the refusal's, and
+/// the other fields go beside it at the top, as a superseded refusal's do.
+fn with_follow_refusal(mut error: serde_json::Value, code: i32) -> (serde_json::Value, i32) {
+    let printed = match &error["error"] {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Object(next) => next
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        _ => return (error, code),
+    };
+    let Some(refused) = crate::session::cloud::follow_refusal_in(&printed) else {
+        return (error, code);
+    };
+    let mut fields = refused.fields();
+    if error["error"].is_object() {
+        error["error"]["code"] = fields["code"].take();
+        if let Some(f) = fields.as_object_mut() {
+            f.remove("code");
+        }
+    }
+    if let (Some(out), Some(fields)) = (error.as_object_mut(), fields.as_object()) {
+        for (k, v) in fields {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    (error, EXIT_CALLER_ERROR)
 }
 
 /// Refuse, exit 2, before `command` reads or writes `session`, when under
@@ -2154,6 +2212,9 @@ fn refuse_unlocated(e: &anyhow::Error, command: &str) -> ! {
         "error": e.to_string(),
         "command": command
     });
+    if crate::session::cloud::follow_refused(e).is_some() {
+        exit_with_error_code(error, EXIT_CALLER_ERROR);
+    }
     if let Some(unlocated) = e.downcast_ref::<crate::session::Unlocated>() {
         error["code"] = "session_unlocated".into();
         error["session"] = unlocated.session.clone().into();
@@ -2218,7 +2279,11 @@ fn superseded_refusal(
     // backend the successor carries the same name at another place, so the
     // name alone doesn't say which session to continue in.
     let id = if superseded.fence.is_replace_seal() {
-        format!(" (session {})", superseded.fence.by_session_id)
+        format!(
+            " (session {}{})",
+            superseded.fence.by_session_id,
+            crate::engine::persistence::superseded_at(&superseded.fence)
+        )
     } else {
         String::new()
     };
@@ -2227,12 +2292,8 @@ fn superseded_refusal(
          was written; continue in '{}'",
         superseded.fence.by, superseded.newest
     );
-    let fields = serde_json::json!({
-        "superseded_by": superseded.fence.by,
-        "superseded_by_session_id": superseded.fence.by_session_id,
-        "newest": superseded.newest,
-        "actor": superseded.fence.actor,
-    });
+    let mut fields = crate::engine::persistence::superseded_fields(&superseded.fence);
+    fields["newest"] = superseded.newest.into();
     Some((message, fields))
 }
 
@@ -2418,6 +2479,10 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
     // object, whatever error the command then met.
     if let Some(code) = write_contract::on_failure(e) {
         return code;
+    }
+    if let Some(refused) = crate::session::cloud::follow_refused(e) {
+        eprintln!("{refused}");
+        return EXIT_CALLER_ERROR;
     }
     match crate::engine::persistence::session_superseded(e) {
         Some(refused) => {
@@ -3054,7 +3119,12 @@ fn mark_write_target(command: &Command) {
         _ => {}
     }
     match store_guard::classify(command) {
-        store_guard::Guard::Writes(name) => write_contract::set_target(&name),
+        store_guard::Guard::Writes(name) => {
+            write_contract::set_target(&name);
+            // The session the verb writes is the name it was given: its
+            // first pull follows a replace that kept the name.
+            crate::session::cloud::note_named(&name);
+        }
         store_guard::Guard::ReadOnly => crate::session::store_context::set_read_only_process(),
         store_guard::Guard::Unguarded | store_guard::Guard::Unfloored => {}
     }
@@ -3570,6 +3640,10 @@ fn run_command(app: App) -> Result<()> {
                     }));
                 }
             };
+            session::warn_unread(
+                backend.local_base_dir(),
+                metadata.iter().map(|wf| wf.name.as_str()),
+            );
             if roots {
                 let filtered: Vec<_> = metadata
                     .into_iter()
@@ -4030,6 +4104,7 @@ fn run_command(app: App) -> Result<()> {
                     restart,
                     template,
                     trust_template,
+                    child_gone,
                     expect_state,
                     execution_dir,
                     wait,
@@ -4042,6 +4117,7 @@ fn run_command(app: App) -> Result<()> {
                         restart,
                         template,
                         trust_template,
+                        child_gone,
                         expect_state,
                         execution_dir,
                         wait,

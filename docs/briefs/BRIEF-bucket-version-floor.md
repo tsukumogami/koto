@@ -33,7 +33,7 @@ the bucket's name index can only be declared complete once every writer
 maintains it, and the only way to know that today is to ask each host. One
 forgotten host quietly breaks the guarantee.
 
-Session replace (`docs/designs/DESIGN-session-replace.md`) turns this into
+Session replace (`docs/designs/current/DESIGN-session-replace.md`) turns this into
 a precondition. A replace seals the old session, and a build too old to
 honour the seal would write past it. Replace can't make an old build read
 something it predates, so builds below a named release have to be stopped
@@ -72,6 +72,6 @@ backend, which has no shared bucket.
 ## References
 
 - koto#669, the issue this brief answers.
-- `docs/designs/DESIGN-session-replace.md`, whose floor requirements this
+- `docs/designs/current/DESIGN-session-replace.md`, whose floor requirements this
   brief carries.
 - `docs/designs/DESIGN-bucket-version-floor.md`, the design that answers it.

@@ -75,6 +75,44 @@ Middle.
 Done.
 "#;
 
+/// A parent that spawns one `work.md` child per submitted task.
+const PARENT_TEMPLATE: &str = r#"---
+name: replace-cloud-parent
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+      finalize:
+        type: enum
+        required: false
+        values: ["yes"]
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: work.md
+    transitions:
+      - target: summarize
+        when:
+          finalize: "yes"
+  summarize:
+    terminal: true
+---
+
+## plan
+
+Plan.
+
+## summarize
+
+Summarize.
+"#;
+
 const BUCKET: &str = "koto-replace-cloud";
 
 /// The floor every test's bucket holds, and the release the replaces here
@@ -1308,6 +1346,823 @@ fn a_tick_at_the_synthetic_prefix_costs_what_one_at_a_workspace_prefix_does() {
     assert_eq!(renamed, fresh, "at P': {at_pp:#?}");
 }
 
+/// Host 2 starts the parent `par`, and host 1 reads it before it has
+/// children, so host 1's mirror never gets a copy of one.
+fn parent_on_host_2(h: &Hosts) {
+    let parent = h.root.join("parent.md");
+    std::fs::write(&parent, PARENT_TEMPLATE).unwrap();
+    h.ok(
+        2,
+        &h.w1,
+        &["init", "par", "--template", parent.to_str().unwrap()],
+    );
+    h.ok(1, &h.w1, &["status", "par"]);
+}
+
+/// [`parent_on_host_2`], with the children `tasks` started on host 2 and
+/// each one in `finish` run to its end there.
+fn batch_on_host_2(h: &Hosts, tasks: &[&str], finish: &[&str]) {
+    parent_on_host_2(h);
+    let entries: Vec<Value> = tasks.iter().map(|t| json!({"name": t})).collect();
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": entries}).to_string(),
+        ],
+    );
+    for task in finish {
+        h.advance(2, &format!("par.{task}"));
+        h.advance(2, &format!("par.{task}"));
+    }
+    for task in tasks {
+        assert!(
+            !h.sessions(1).join(format!("par.{task}")).exists(),
+            "host 1 has no copy of par.{task}"
+        );
+    }
+}
+
+/// The `(session, detail)` of each `child` tie in a refusal.
+fn child_ties(v: &Value) -> Vec<(String, String)> {
+    v["error"]["ties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["kind"] == "child")
+        .map(|t| {
+            (
+                t["session"].as_str().unwrap().to_string(),
+                t["detail"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn a_child_running_on_another_host_refuses_until_it_finishes() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &["a"]);
+    let before = h.bucket();
+    for args in [&["par"][..], &["par", "--restart"], &["par", "--as", "new"]] {
+        let v = refusal(&h.replace(args), "replace_not_alone", 2);
+        let ties = child_ties(&v);
+        assert_eq!(ties.len(), 1, "only the running child: {v:#}");
+        assert_eq!(ties[0].0, "par.b");
+        assert!(ties[0].1.contains("'start'"), "{v:#}");
+        assert_eq!(h.bucket(), before, "nothing was written");
+    }
+
+    h.advance(2, "par.b");
+    h.advance(2, "par.b");
+    h.replaced(&["par"]);
+}
+
+#[test]
+fn a_child_that_cant_be_read_refuses() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &["a", "b"]);
+    let before = h.bucket();
+    let key = Hosts::log_key(&h.p(), "par.b");
+
+    // A bucket that won't answer for it.
+    h.s3.fail("GET", &key, 403);
+    let v = refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("'par.b'"), "{v:#}");
+    h.s3.clear_faults();
+
+    // A bucket that fails on its side, which a later run can find working.
+    h.s3.fail("GET", &key, 503);
+    let v = refusal(&h.replace(&["par"]), "replace_unreadable", 1);
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("'par.b'"), "{v:#}");
+    h.s3.clear_faults();
+
+    // A log that doesn't parse.
+    let log = h.s3.object(&key).unwrap();
+    h.s3.put(&key, b"not a log\n");
+    refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+    h.s3.put(&key, &log);
+
+    assert_eq!(h.bucket(), before, "nothing was written");
+    h.replaced(&["par"]);
+}
+
+#[test]
+fn an_unreadable_child_is_listed_beside_a_running_one() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a", "b"], &["a"]);
+    h.s3.fail("GET", &Hosts::log_key(&h.p(), "par.a"), 403);
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    let names: Vec<&str> = ties.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(names, ["par.a", "par.b"], "{v:#}");
+    assert!(ties[0].1.contains("can't be read"), "{v:#}");
+}
+
+#[test]
+fn a_replaced_parents_children_are_still_found() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    let first = h.replaced(&["par"]);
+    let at = first["successor"]["place"]["prefix"].as_str().unwrap();
+    let header = h.header_at(&Hosts::log_key(at, "par"));
+    assert_eq!(
+        header["absorbed"][0]["store"]["prefix"],
+        h.p(),
+        "the entry names the place the earlier session lived at"
+    );
+
+    // Host 2 takes the child back out of its end, so it's running again.
+    h.ok(2, &h.w1, &["rewind", "par.a"]);
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    assert_eq!(ties.len(), 1, "{v:#}");
+    assert_eq!(ties[0].0, "par.a");
+}
+
+#[test]
+fn a_childs_own_child_running_on_another_host_refuses() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    // A child that is itself a parent, with one child running.
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": [{"name": "mid", "template": "parent.md"}]}).to_string(),
+        ],
+    );
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par.mid",
+            "--with-data",
+            &json!({"tasks": [{"name": "leaf"}]}).to_string(),
+        ],
+    );
+    h.ok(2, &h.w1, &["cancel", "par.mid"]);
+    assert!(!h.sessions(1).join("par.mid").exists());
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    let names: Vec<&str> = ties.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(
+        names,
+        ["par.mid.leaf"],
+        "the cancelled child is no tie: {v:#}"
+    );
+}
+
+#[test]
+fn a_child_at_its_end_with_no_recorded_result_is_read_from_its_template() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    // A log that reached its terminal state and says nothing more.
+    let key = Hosts::log_key(&h.p(), "par.a");
+    let log = String::from_utf8(h.s3.object(&key).unwrap()).unwrap();
+    let end = log
+        .lines()
+        .position(|l| l.contains("\"type\":\"transitioned\"") && l.contains("\"done\""))
+        .expect("the child reached done");
+    let cut: String = log
+        .lines()
+        .take(end + 1)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(cut, log, "the result was recorded after it");
+    h.s3.put(&key, cut.as_bytes());
+
+    // Without the template, or with another one, nothing says it ended.
+    let template = format!("{}/par.a/template.json", h.p());
+    let held =
+        h.s3.object(&template)
+            .expect("the child's compiled template");
+    h.s3.remove(&template);
+    refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+    h.s3.put(&template, b"{}");
+    refusal(&h.replace(&["par"]), "replace_unreadable", 3);
+
+    h.s3.put(&template, &held);
+    h.replaced(&["par"]);
+}
+
+/// The sessions named by the `child_missing` ties in a refusal.
+fn missing_ties(v: &Value) -> Vec<String> {
+    v["error"]["ties"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["kind"] == "child_missing")
+        .map(|t| t["session"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The `(name, status)` of each child a refusal lists.
+fn refused_children(v: &Value) -> Vec<(String, String)> {
+    v["error"]["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap().to_string(),
+                c["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+impl Hosts {
+    /// Take every object of `name` out of the bucket; returns them.
+    fn lose(&self, name: &str) -> Vec<(String, Vec<u8>)> {
+        let keys = self.s3.keys_under(&format!("{}/{name}/", self.p()));
+        assert!(!keys.is_empty(), "{name} is in the bucket");
+        keys.into_iter()
+            .map(|key| {
+                let bytes = self.s3.object(&key).unwrap();
+                self.s3.remove(&key);
+                (key, bytes)
+            })
+            .collect()
+    }
+
+    /// Start `koto session replace <args>` on host 1, held at `seal`.
+    fn held_at_seal(&self, args: &[&str]) -> (std::process::Child, PathBuf) {
+        let pause = self.root.join("seal.pause");
+        let child = self
+            .std_cmd(1, &self.w1)
+            .args(["session", "replace"])
+            .args(args)
+            .env(
+                "KOTO_TEST_REPLACE_PAUSE",
+                format!("seal:{}", pause.display()),
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&pause);
+        (child, pause)
+    }
+
+    /// The `children_gone` of the `session_absorbed` event in the log of
+    /// the successor a replace printed as `v`; `None` when it has no such
+    /// field.
+    fn logged_gone(&self, v: &Value) -> Option<Value> {
+        let place = &v["successor"]["place"];
+        let key = Self::log_key(
+            place["prefix"].as_str().unwrap(),
+            place["name"].as_str().unwrap(),
+        );
+        let events = self.lines(&key);
+        let absorbed: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["type"] == "session_absorbed")
+            .collect();
+        assert_eq!(absorbed.len(), 1, "{events:#?}");
+        absorbed[0]["payload"].get("children_gone").cloned()
+    }
+}
+
+#[test]
+fn a_running_child_whose_upload_was_refused_needs_child_gone() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    // Host 2's uploads of the child's log are refused: the child runs there
+    // and the bucket never hears of it.
+    let key = Hosts::log_key(&h.p(), "par.a");
+    h.s3.fail("PUT", &key, 403);
+    h.ok(
+        2,
+        &h.w1,
+        &["next", "par", "--with-data", r#"{"tasks":[{"name":"a"}]}"#],
+    );
+    h.s3.clear_faults();
+    assert!(h.s3.object(&key).is_none(), "the bucket has no log for it");
+    assert!(h.sessions(2).join("par.a").exists(), "host 2 runs it");
+    let before = h.bucket();
+
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    assert_eq!(missing_ties(&v), ["par.a"], "{v:#}");
+    assert!(child_ties(&v).is_empty(), "{v:#}");
+    let detail = v["error"]["ties"][0]["detail"].as_str().unwrap();
+    assert!(detail.contains("Check the host that ran it"), "{detail}");
+    assert!(
+        !detail.contains("koto session replace") && v["error"].get("next").is_none(),
+        "no command to paste: {v:#}"
+    );
+    assert_eq!(h.bucket(), before, "nothing was written");
+
+    // On the host that runs it, the flag is refused: koto can see it there.
+    let out = h.replace_in(2, &h.w1, &["par", "--child-gone", "par.a"]);
+    let v = refusal(&out, "replace_child_not_missing", 2);
+    assert_eq!(
+        refused_children(&v),
+        [("par.a".to_string(), "running".to_string())],
+        "{v:#}"
+    );
+    assert_eq!(h.bucket(), before, "nothing was written");
+
+    let v = h.replaced(&["par", "--child-gone", "par.a", "--child-gone", "par.a"]);
+    assert_eq!(v["children_gone"], json!(["par.a"]), "{v:#}");
+    assert_eq!(h.logged_gone(&v), Some(json!(["par.a"])));
+    h.ok(2, &h.w1, &["status", "par"]);
+}
+
+#[test]
+fn a_child_removed_while_running_needs_child_gone() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "init",
+            "par.x",
+            "--parent",
+            "par",
+            "--template",
+            h.template.to_str().unwrap(),
+        ],
+    );
+    h.ok(2, &h.w1, &["session", "cleanup", "par.x"]);
+    assert!(h.s3.object(&Hosts::log_key(&h.p(), "par.x")).is_none());
+
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    assert_eq!(missing_ties(&v), ["par.x"], "{v:#}");
+    let v = h.replaced(&["par", "--restart", "--child-gone", "par.x"]);
+    assert_eq!(v["children_gone"], json!(["par.x"]), "{v:#}");
+    assert_eq!(h.logged_gone(&v), Some(json!(["par.x"])));
+}
+
+#[test]
+fn a_child_whose_name_another_session_holds_is_missing() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["b"], &[]);
+    let key = Hosts::log_key(&h.p(), "par.b");
+    let log = String::from_utf8(h.s3.object(&key).unwrap()).unwrap();
+    let id = h.header_at(&key)["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.s3.put(
+        &key,
+        log.replace(&id, "00000000-0000-4000-8000-000000000000")
+            .as_bytes(),
+    );
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    assert_eq!(missing_ties(&v), ["par.b"], "{v:#}");
+    h.replaced(&["par", "--child-gone", "par.b"]);
+}
+
+#[test]
+fn a_collected_child_thats_gone_from_the_bucket_doesnt_refuse() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    // Host 2 collects the result, then the child goes.
+    h.ok(2, &h.w1, &["next", "par"]);
+    assert!(
+        h.lines(&Hosts::log_key(&h.p(), "par"))
+            .iter()
+            .any(|e| e["type"] == "child_completed"),
+        "the parent collected it"
+    );
+    h.lose("par.a");
+
+    // It needs no flag, and takes none.
+    let v = refusal(
+        &h.replace(&["par", "--child-gone", "par.a"]),
+        "replace_child_not_missing",
+        2,
+    );
+    assert_eq!(
+        refused_children(&v),
+        [("par.a".to_string(), "finished".to_string())],
+        "{v:#}"
+    );
+    let v = h.replaced(&["par"]);
+    assert!(v.get("children_gone").is_none(), "{v:#}");
+    assert_eq!(h.logged_gone(&v), None, "the field is left out when empty");
+}
+
+#[test]
+fn child_gone_takes_only_a_missing_child_and_one_bad_name_refuses_them_all() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["done", "lost", "run"], &["done"]);
+    h.lose("par.lost");
+    let before = h.bucket();
+
+    let v = refusal(
+        &h.replace(&[
+            "par",
+            "--child-gone",
+            "par.lost",
+            "--child-gone",
+            "par.run",
+            "--child-gone",
+            "par.done",
+            "--child-gone",
+            "par.nobody",
+        ]),
+        "replace_child_not_missing",
+        2,
+    );
+    let want = [
+        ("par.done", "finished"),
+        ("par.nobody", "not_registered"),
+        ("par.run", "running"),
+    ]
+    .map(|(n, s)| (n.to_string(), s.to_string()));
+    assert_eq!(refused_children(&v), want, "{v:#}");
+    assert_eq!(h.bucket(), before, "nothing was written");
+
+    // A child the bucket won't show: refused, and a retry helps only when
+    // the bucket itself failed.
+    let key = Hosts::log_key(&h.p(), "par.run");
+    for (status, exit) in [(403, 3), (503, 1)] {
+        h.s3.fail("GET", &key, status);
+        let v = refusal(
+            &h.replace(&["par", "--child-gone", "par.lost", "--child-gone", "par.run"]),
+            "replace_unreadable",
+            exit,
+        );
+        assert_eq!(
+            refused_children(&v),
+            [("par.run".to_string(), "unreadable".to_string())],
+            "{v:#}"
+        );
+        h.s3.clear_faults();
+    }
+    assert_eq!(h.bucket(), before, "nothing was written");
+
+    // Naming the missing child leaves the running one in the way.
+    let v = refusal(
+        &h.replace(&["par", "--child-gone", "par.lost"]),
+        "replace_not_alone",
+        2,
+    );
+    assert!(missing_ties(&v).is_empty(), "{v:#}");
+    assert_eq!(child_ties(&v).len(), 1, "{v:#}");
+    assert_eq!(h.bucket(), before, "nothing was written");
+}
+
+#[test]
+fn a_missing_child_that_uploads_before_the_seal_refuses() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &[]);
+    let held = h.lose("par.a");
+    let (child, pause) = h.held_at_seal(&["par", "--child-gone", "par.a"]);
+    for (key, bytes) in &held {
+        h.s3.put(key, bytes);
+    }
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let v = refusal(&out, "replace_child_not_missing", 2);
+    assert_eq!(v["error"]["stage"], "sealing", "{v:#}");
+    assert_eq!(v["error"]["sealed"], false, "{v:#}");
+    assert_eq!(
+        refused_children(&v),
+        [("par.a".to_string(), "running".to_string())],
+        "{v:#}"
+    );
+    assert!(h.fences("par").is_empty());
+    assert!(h.records("par").is_empty(), "the attempt is dropped");
+    let sid = successor_on_stderr(&out);
+    assert!(h.s3.keys_under(&format!("{}/", synthetic(&sid))).is_empty());
+}
+
+#[test]
+fn a_missing_child_that_cant_be_read_again_before_the_seal_keeps_the_attempt() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &[]);
+    h.lose("par.a");
+    let (child, pause) = h.held_at_seal(&["par", "--child-gone", "par.a"]);
+    h.s3.fail("GET", &Hosts::log_key(&h.p(), "par.a"), 503);
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    refusal(&out, "replace_unreadable", 1);
+    h.s3.clear_faults();
+    assert!(h.fences("par").is_empty());
+    assert_eq!(h.records("par").len(), 1, "the attempt is kept");
+
+    let v = h.replaced(&["par", "--child-gone", "par.a"]);
+    assert_eq!(
+        v["successor"]["id"],
+        successor_on_stderr(&out).as_str(),
+        "the same attempt finished: {v:#}"
+    );
+    assert_eq!(h.logged_gone(&v), Some(json!(["par.a"])));
+}
+
+#[test]
+fn a_replace_killed_after_its_seal_still_reports_the_children_it_was_told_of() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &[]);
+    h.lose("par.a");
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "par", "--child-gone", "par.a"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(h.fences("par").len(), 1);
+
+    let v = h.replaced(&["par"]);
+    assert_eq!(v["resumed"], true, "{v:#}");
+    assert_eq!(v["children_gone"], json!(["par.a"]), "{v:#}");
+    assert_eq!(h.logged_gone(&v), Some(json!(["par.a"])));
+}
+
+#[test]
+fn a_childs_own_missing_child_needs_child_gone_too() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": [{"name": "mid", "template": "parent.md"}]}).to_string(),
+        ],
+    );
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par.mid",
+            "--with-data",
+            &json!({"tasks": [{"name": "leaf"}]}).to_string(),
+        ],
+    );
+    h.ok(2, &h.w1, &["cancel", "par.mid"]);
+    h.lose("par.mid.leaf");
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    assert_eq!(missing_ties(&v), ["par.mid.leaf"], "{v:#}");
+    let v = h.replaced(&["par", "--child-gone", "par.mid.leaf"]);
+    assert_eq!(v["children_gone"], json!(["par.mid.leaf"]), "{v:#}");
+}
+
+/// Start `par.x` below `par` in the first workspace, from `host`. With
+/// `uploads` false the bucket refuses its log, and `host` runs it anyway.
+fn start_x(h: &Hosts, host: u8, uploads: bool) {
+    let key = Hosts::log_key(&h.p(), "par.x");
+    if !uploads {
+        h.s3.fail("PUT", &key, 403);
+    }
+    let out = h.run(
+        host,
+        &h.w1,
+        &[
+            "init",
+            "par.x",
+            "--parent",
+            "par",
+            "--template",
+            h.template.to_str().unwrap(),
+        ],
+    );
+    h.s3.clear_faults();
+    // 3 says the bucket is owed a push.
+    let want = if uploads { 0 } else { 3 };
+    assert_eq!(out.status.code(), Some(want), "{}", text(&out));
+    assert_eq!(h.s3.object(&key).is_some(), uploads);
+    assert!(h.sessions(host).join("par.x").exists(), "{host} runs it");
+}
+
+#[test]
+fn a_missing_child_refuses_though_its_name_was_registered_again() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    // Host 2 starts par.x, can't upload it, and goes on running it.
+    start_x(&h, 2, false);
+
+    // Nothing host 1 can see holds the name, so it gives it out again.
+    start_x(&h, 1, true);
+    let registered: Vec<String> = h
+        .lines(&Hosts::log_key(&h.p(), "par"))
+        .iter()
+        .filter(|e| e["type"] == "child_registered")
+        .map(|e| e["payload"]["session_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(registered.len(), 2, "{registered:?}");
+
+    // While the second one runs, the flag can't speak for the name.
+    let v = refusal(
+        &h.replace(&["par", "--child-gone", "par.x"]),
+        "replace_child_not_missing",
+        2,
+    );
+    assert_eq!(
+        refused_children(&v),
+        [("par.x".to_string(), "running".to_string())],
+        "{v:#}"
+    );
+
+    // The second one finishes. The first is still running on host 2.
+    h.advance(1, "par.x");
+    h.advance(1, "par.x");
+    let before = h.bucket();
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    assert_eq!(missing_ties(&v), ["par.x"], "{v:#}");
+    let detail = v["error"]["ties"][0]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("2 session ids") && detail.contains(&registered[0]),
+        "{detail}"
+    );
+    assert!(!detail.contains(&registered[1]), "{detail}");
+    assert_eq!(h.bucket(), before, "nothing was written");
+
+    let v = h.replaced(&["par", "--child-gone", "par.x"]);
+    assert_eq!(v["children_gone"], json!(["par.x"]), "{v:#}");
+    assert_eq!(h.logged_gone(&v), Some(json!(["par.x"])));
+}
+
+#[test]
+fn child_gone_covers_every_missing_session_of_a_name() {
+    let h = Hosts::new();
+    parent_on_host_2(&h);
+    start_x(&h, 2, false);
+    start_x(&h, 1, true);
+    let held = h.lose("par.x");
+
+    // One tie for the name, however many of its sessions are missing.
+    let v = refusal(&h.replace(&["par"]), "replace_not_alone", 2);
+    let ties = v["error"]["ties"].as_array().unwrap();
+    let detail = ties
+        .iter()
+        .find(|t| t["kind"] == "child_missing")
+        .and_then(|t| t["detail"].as_str())
+        .unwrap_or_else(|| panic!("{v:#}"));
+    assert!(detail.contains("2 session ids"), "{detail}");
+    assert_eq!(missing_ties(&v), ["par.x"], "{v:#}");
+    // Host 1 still holds the second one, so drop it there too.
+    std::fs::remove_dir_all(h.sessions(1).join("par.x")).unwrap();
+
+    // Either of them reaching the bucket before the seal refuses.
+    let (child, pause) = h.held_at_seal(&["par", "--child-gone", "par.x"]);
+    for (key, bytes) in &held {
+        h.s3.put(key, bytes);
+    }
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let v = refusal(&out, "replace_child_not_missing", 2);
+    assert_eq!(v["error"]["stage"], "sealing", "{v:#}");
+    assert!(h.fences("par").is_empty());
+
+    h.lose("par.x");
+    let v = h.replaced(&["par", "--child-gone", "par.x"]);
+    assert_eq!(v["children_gone"], json!(["par.x"]), "named once: {v:#}");
+}
+
+#[test]
+fn an_imported_parents_children_are_looked_for_where_it_came_from() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &[]);
+    let w1 = h.w1.to_str().unwrap().to_string();
+    let import = ["session", "import", "par", "--from", &w1];
+    h.ok(1, &h.w2, &[&import[..], &["--trust-template"]].concat());
+
+    // par.a runs on host 2, under the workspace the parent was moved from.
+    let replace = |args: &[&str]| h.replace_in(1, &h.w2, args);
+    let v = refusal(&replace(&["par"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    assert_eq!(ties.len(), 1, "{v:#}");
+    assert_eq!(ties[0].0, "par.a");
+    assert!(missing_ties(&v).is_empty(), "{v:#}");
+    let v = refusal(
+        &replace(&["par", "--child-gone", "par.a"]),
+        "replace_child_not_missing",
+        2,
+    );
+    assert_eq!(
+        refused_children(&v),
+        [("par.a".to_string(), "running".to_string())],
+        "{v:#}"
+    );
+
+    // Gone from there too, the refusal says where it looked.
+    h.lose("par.a");
+    let v = refusal(&replace(&["par"]), "replace_not_alone", 2);
+    assert_eq!(missing_ties(&v), ["par.a"], "{v:#}");
+    let detail = v["error"]["ties"][0]["detail"].as_str().unwrap();
+    for prefix in [h.p(), prefix_of(&h.w2)] {
+        assert!(detail.contains(&prefix), "{prefix}: {detail}");
+    }
+    let out = replace(&["par", "--child-gone", "par.a"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+#[test]
+fn a_kept_attempt_told_of_a_child_that_then_finished_doesnt_hold_the_name() {
+    let h = Hosts::without_floor();
+    batch_on_host_2(&h, &["a"], &[]);
+    let held = h.lose("par.a");
+    let out = h.replace(&["par", "--as", "new", "--child-gone", "par.a"]);
+    refusal(&out, "replace_floor_unmet", 2);
+    let first = successor_on_stderr(&out);
+    assert_eq!(h.records("par").len(), 1, "the attempt is kept");
+    let claim = format!("{}/new/replace-target.json", h.p());
+    assert!(h.s3.object(&claim).is_some(), "it holds the name");
+
+    // Host 2 uploads the child after all, and it finishes.
+    for (key, bytes) in &held {
+        h.s3.put(key, bytes);
+    }
+    h.advance(2, "par.a");
+    h.advance(2, "par.a");
+    h.floor_in_effect(FLOOR_KEY);
+    let before = h.bucket();
+    let with_flag = ["par", "--as", "new", "--child-gone", "par.a"];
+    refusal(&h.replace(&with_flag), "replace_child_not_missing", 2);
+    assert_eq!(h.bucket(), before, "a refusal leaves the attempt alone");
+
+    let v = h.replaced(&["par", "--as", "new"]);
+    assert_ne!(v["successor"]["id"], first.as_str(), "{v:#}");
+    assert_eq!(v["successor"]["name"], "new", "{v:#}");
+    assert_eq!(v["swept"], 1, "{v:#}");
+    assert!(v.get("children_gone").is_none(), "{v:#}");
+    assert_eq!(h.logged_gone(&v), None, "the built log wasn't reused");
+    assert!(h.records("par").is_empty());
+    assert!(h.s3.object(&claim).is_none(), "the claim was left");
+}
+
+#[test]
+fn the_printed_next_command_keeps_every_option() {
+    for failing in ["floor", "seal"] {
+        let h = Hosts::without_floor();
+        batch_on_host_2(&h, &["a"], &[]);
+        h.lose("par.a");
+        let dir = h.root.join("a dir's $HOME");
+        std::fs::create_dir_all(&dir).unwrap();
+        let template = h.template.to_str().unwrap();
+        let args = [
+            "par",
+            "--as",
+            "new",
+            "--restart",
+            "--template",
+            template,
+            "--child-gone",
+            "par.a",
+            "--expect-state",
+            "plan",
+            "--execution-dir",
+            dir.to_str().unwrap(),
+            "--wait",
+            "3",
+        ];
+        let log = Hosts::log_key(&h.p(), "par");
+        let out = if failing == "floor" {
+            h.replace(&args)
+        } else {
+            h.floor_in_effect(FLOOR_KEY);
+            h.s3.fail("PUT", &log, 503);
+            h.replace(&args)
+        };
+        h.s3.clear_faults();
+        let v: Value = parse(&out);
+        assert_ne!(out.status.code(), Some(0), "{failing}: {v:#}");
+        assert_eq!(v["error"]["sealed"], false, "{failing}: {v:#}");
+        let next = v["error"]["next"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{failing}: {v:#}"));
+
+        // A shell reads the command back into the same words.
+        let words = std::process::Command::new("sh")
+            .args(["-c", &format!("printf '%s\\n' {next}")])
+            .output()
+            .unwrap();
+        let words = String::from_utf8(words.stdout).unwrap();
+        let words: Vec<&str> = words.lines().collect();
+        assert_eq!(words[..3], ["koto", "session", "replace"], "{next}");
+        h.floor_in_effect(FLOOR_KEY);
+        let v = h.json(1, &h.w1, &words[1..]);
+        assert_eq!(
+            v["successor"]["id"],
+            successor_on_stderr(&out).as_str(),
+            "{failing}: the same attempt finished: {v:#}"
+        );
+        assert_eq!(v["successor"]["name"], "new", "{failing}: {v:#}");
+        assert_eq!(v["restart"], true, "{failing}: {v:#}");
+        assert_eq!(v["children_gone"], json!(["par.a"]), "{failing}: {v:#}");
+        let header = h.header_at(&Hosts::log_key(&h.p(), "new"));
+        assert_eq!(header["execution_dir"], dir.to_str().unwrap(), "{failing}");
+    }
+}
+
 // ---- a successor's name held by another session ----
 
 /// Every file under `dir` but koto's lock files, as (relative path, bytes),
@@ -1667,6 +2522,66 @@ fn a_cleanup_leaves_an_unfinished_replace_in_the_bucket() {
             assert_eq!(h.s3.keys_under(&place), Vec::<String>::new());
         }
     }
+}
+
+#[test]
+fn a_moved_aside_parents_children_are_found_under_their_present_names() {
+    let h = Hosts::new();
+    batch_on_host_2(&h, &["a"], &["a"]);
+    let finalize = json!({"tasks": [{"name": "a"}], "finalize": "yes"}).to_string();
+    h.ok(
+        2,
+        &h.w1,
+        &["next", "par", "--no-cleanup", "--with-data", &finalize],
+    );
+    // Pinned, so the next run of the same name moves it aside, its child
+    // with it. Its log still registers `par.a`.
+    h.ok(2, &h.w1, &["session", "pin", "par", "--reason", "keep"]);
+    let parent = h.root.join("parent.md");
+    let v = h.json(
+        2,
+        &h.w1,
+        &[
+            "init",
+            "par",
+            "--template",
+            parent.to_str().unwrap(),
+            "--attach-live",
+            "--replace-terminal",
+        ],
+    );
+    assert_eq!(v["moved_to"], "par_r1", "{v:#}");
+    let p = h.p();
+    assert!(h.s3.object(&Hosts::log_key(&p, "par.a")).is_none());
+    assert!(h.s3.object(&Hosts::log_key(&p, "par_r1.a")).is_some());
+
+    // The new run starts a child at the name the moved parent registered.
+    h.ok(
+        2,
+        &h.w1,
+        &[
+            "next",
+            "par",
+            "--with-data",
+            &json!({"tasks": [{"name": "a"}]}).to_string(),
+        ],
+    );
+    assert!(h.s3.object(&Hosts::log_key(&p, "par.a")).is_some());
+
+    // Taken back out of its end on host 2, the moved child runs again, and
+    // host 1 has no copy of it.
+    h.ok(2, &h.w1, &["rewind", "par_r1.a"]);
+    h.ok(1, &h.w1, &["status", "par_r1"]);
+    assert!(!h.sessions(1).join("par_r1.a").exists());
+    let v = refusal(&h.replace(&["par_r1"]), "replace_not_alone", 2);
+    let ties = child_ties(&v);
+    assert_eq!(ties.len(), 1, "only the moved parent's own child: {v:#}");
+    assert_eq!(ties[0].0, "par_r1.a");
+    assert!(ties[0].1.contains("'middle'"), "{v:#}");
+
+    // Finished again, it's no tie, though the new run's child still runs.
+    h.advance(2, "par_r1.a");
+    h.replaced(&["par_r1"]);
 }
 
 /// The successor's log is up and another session's file is there too. The

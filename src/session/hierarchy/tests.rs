@@ -2371,3 +2371,39 @@ fn the_session_layer_depends_on_nothing_in_the_cli() {
         "src/session depends on src/cli: {offenders:?}"
     );
 }
+
+/// Only a missing state file makes an entry no session: a directory that
+/// can't be read is one, since whether it holds a state file is unknown.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_is_a_session_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
+    std::fs::create_dir(base.join("empty")).unwrap();
+    std::fs::write(base.join("file"), "").unwrap();
+    std::fs::create_dir(base.join("held")).unwrap();
+    std::fs::write(base.join("held").join(state_file_name("held")), "").unwrap();
+    let answers = |name: &str| {
+        (
+            is_session_entry(base, name),
+            directory_unreadable(base, name),
+        )
+    };
+    assert_eq!(answers("held"), (true, false));
+    for name in ["empty", "file", "gone"] {
+        assert_eq!(answers(name), (false, false), "{name}");
+    }
+    let chmod = |mode| {
+        std::fs::set_permissions(base.join("held"), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    chmod(0o000);
+    let readable = std::fs::read_dir(base.join("held")).is_ok();
+    let hidden = answers("held");
+    let names = session_names(base).unwrap();
+    chmod(0o755);
+    if !readable {
+        assert_eq!(hidden, (true, true));
+        assert_eq!(names, ["held"]);
+    }
+}

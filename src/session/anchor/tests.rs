@@ -7,7 +7,6 @@
 use super::*;
 use crate::engine::types::SessionKind;
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 // ===== Harness =====
 
@@ -738,8 +737,23 @@ fn the_clear_scan_skips_anchors_not_changed_since_the_process_started() {
     assert_eq!(find_clear_predecessor(&base_dir(&b), "no-start-time"), None);
 }
 
+/// The scan's work grows with the anchors changed since the process
+/// started, not with the sessions beside them, and it reads each of those
+/// anchors once. The test pins that work to counts taken from the fixture
+/// instead of timing the scan, so a busy or instrumented runner can't fail
+/// it. A scan gone worse than linear shows as extra listings, metadata
+/// reads or opens; one that touches the workflow sessions, or reads an
+/// anchor twice, shows as more metadata reads, opens or bytes than the
+/// anchors account for. The counts are exact, so a change meant to do less
+/// (reading only part of each log, say) fails here too and updates the
+/// expected count. Only counted file work is bounded: a new file call the
+/// scan makes without counting it, or a slowdown in memory alone, would
+/// pass. The counter is per thread, so a scan moved off the test thread
+/// reads as zero work.
 #[test]
-fn the_clear_scan_stays_under_250ms_on_2000_sessions_and_400_anchors() {
+fn the_clear_scan_reads_each_anchor_once_on_2000_sessions_and_400_anchors() {
+    const SESSIONS: usize = 2000;
+    const ANCHORS: usize = 400;
     let (_tmp, b) = backend();
     let base = base_dir(&b);
     std::fs::create_dir_all(&base).unwrap();
@@ -757,30 +771,42 @@ fn the_clear_scan_stays_under_250ms_on_2000_sessions_and_400_anchors() {
     let write = |name: &str, body: String| {
         let dir = base.join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(state_file_name(name)), body).unwrap();
+        std::fs::write(dir.join(state_file_name(name)), &body).unwrap();
+        body.len()
     };
-    for i in 0..2000 {
+    for i in 0..SESSIONS {
         let name = format!("wf-{i}");
         write(&name, header(&name, None) + "\n");
     }
-    for i in 0..400 {
+    let mut anchor_bytes = 0;
+    for i in 0..ANCHORS {
         let name = format!("anchor-a{i}");
         let started = serde_json::json!({
             "seq": 3, "timestamp": "2026-01-01T00:00:00.000Z", "type": "anchor_started",
             "payload": {"source": "startup", "harness_session": format!("a{i}"),
                         "opened": "new", "process": digest(&format!("other:{i}:{start}"))}
         });
-        write(
+        anchor_bytes += write(
             &name,
             format!("{}\n{}\n", header(&name, Some("anchor")), started),
         );
     }
-    // The worst case: no anchor matches, so every recent one is read.
-    let t = Instant::now();
+    // The worst case: every anchor changed since the start and none
+    // matches, so each one is read through to the end.
+    CLEAR_SCAN_IO.with(|c| c.set(ClearScanIo::default()));
     let found = find_clear_predecessor(&base, &token(start));
-    let took = t.elapsed();
+    let io = CLEAR_SCAN_IO.with(|c| c.get());
     assert_eq!(found, None);
-    assert!(took < Duration::from_millis(250), "scan took {took:?}");
+    assert_eq!(io.listings, 1, "one listing of the sessions: {io:?}");
+    assert_eq!(
+        io.stats, ANCHORS,
+        "metadata read for the anchors only: {io:?}"
+    );
+    assert_eq!(io.opens, ANCHORS, "each anchor opened once: {io:?}");
+    assert_eq!(
+        io.bytes, anchor_bytes,
+        "each anchor log read whole once and no workflow log read: {io:?}"
+    );
 }
 
 // ===== observe =====

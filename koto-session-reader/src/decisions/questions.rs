@@ -86,6 +86,8 @@ pub struct Takeovers {
     /// a later member between it and the writer, ends it, and a question
     /// closed only by a stamped entry then reads open again, as one
     /// answered for a `session:` addressee does when that run is removed.
+    /// An explicit removal refuses such a run for that question
+    /// (`continued_answer`, koto#1101), unless forced.
     /// A [`STOOD_FOR`] stamp is honoured by it. It is looser than `now`: it
     /// skips the single-newest and no-live-run checks, so a stamp written
     /// by hand would count for either of two runs an anchor's runs were

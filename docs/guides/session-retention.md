@@ -400,7 +400,14 @@ the question's raiser
 is removed in the same run. Such a session is kept and listed with a detail
 naming the question. When the raiser and the holder both go in that run,
 both are removed. A session holding a person's verified answer is kept by
-every prune whatever else the run removes.
+every prune whatever else the run removes. Every prune, `koto session prune
+--all` included, also keeps a superseded run that a later session of its run
+counts an answer, pass-up or carry through, as `koto session cleanup`
+refuses it (below), while the question's raiser and that later session both
+stay. A run ended at a failure terminal, finished with `--no-cleanup` or
+pinned is kept at its tick, so a successor can resume it and answer for it,
+and its hierarchy is released from its own stop. The detail reads `kept: it
+is continued by <later session>, which holds ...`.
 
 **What isn't guarded.** When a finished parent's hierarchy is released, its
 sweep of descendants keeps a child holding a person's verified answer, but
@@ -415,12 +422,21 @@ open question depends on: one that raised an open question, holds the answer
 in effect for a question whose raiser is still in the store, or holds a
 pass-up that counts and that the question's current addressee rests on. It
 refuses a session holding a person's verified answer too, whether or not
-that answer's question is open or its raiser is still in the store.
-Nothing is stopped,
+that answer's question is open or its raiser is still in the store. And it
+refuses a superseded run that a later session of its run counts through:
+the later session holds the answer in effect for a question, or a pass-up
+or carry an open question rests on, that counts only because it continues
+the run, so removing the run would reopen the question or send it back to
+an earlier addressee (koto#1101). Nothing is stopped,
 written or removed; it exits 2 with code `holds_question`, a message naming
 each question and what removing the session would lose, a `questions` list
 of `{"question": "<identity>", "held": "raised" | "answer" | "pass_up" |
-"person_answer"}`, and `force_command`, the command that removes it anyway.
+"person_answer" | "continued_answer" | "continued_pass_up"}`, and
+`force_command`, the command that removes it anyway. A `continued_answer`
+or `continued_pass_up` entry also carries `by`, the later session of the run
+whose entry the hold rests on (the one that passed the question up, when the
+answer in effect was written by the session it passed it to), and `raiser`.
+The hold lifts by itself once the question's raiser is removed. Answering or passing the question again doesn't lift it, since what is written next counts through the same succession. For `continued_pass_up` the raiser withdrawing the question lifts it too, and the question then reads withdrawn; a question already answered can't be withdrawn. After `--force`, the question waits on the removed run again, the later sessions of the run are refused as not its addressee, and only its raiser can close it or pass it to a person.
 A `person_answer` entry also carries `answer`, the answer's identity (the
 holding session's id and the answer's decision id), and the message names
 both the answer and the question it answered. A session holding the only copy
@@ -772,6 +788,30 @@ access the verb exits 3 and writes nothing. A removal's walk needs LIST of
 `<prefix>/<session>/` and its `ctx/koto/`, and GET of relations, pins, state
 files and `template.json`, on the predecessor's, the other successors' and a
 session's `origin.store.prefix` prefixes.
+
+### What a replace leaves behind
+
+A session `koto session replace` sealed is never removed whole. Prune and
+cleanup cut it to its tombstone, the sealed log and
+`ctx/koto/packs/replaced`, so the name's history and the seal that points at
+its successor still read. Under the cloud backend each place a live session
+took in through a replace is judged on its own cut, not on the live
+session's standing: once the cut is older than `retention.keep`, the next
+`koto session prune --apply` that considers the live session cuts that place
+to its tombstone, even while the live session is running, pinned or inside
+its own retention. A long-lived successor would otherwise keep every older
+place's files for as long as it lives. A place prune can't vouch for, one at
+a prefix no replace would choose or whose log is another session's, is
+reported and left.
+
+The attempts a replace writes beside its source go by one rule. An attempt
+is removed when its cut is behind the source's last event, so it can never
+seal, or when its own run released its successor. It is never removed for
+its age, or because the source's log changed in some other way. A removal
+of the source itself (`koto session cleanup`) also removes every attempt on
+it that hasn't sealed, since none can seal once the log is gone. Either side
+of a replace that sealed and hasn't released its successor is kept
+untouched by both verbs.
 
 ## Which releases honour pins
 
