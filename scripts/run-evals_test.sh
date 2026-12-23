@@ -16,6 +16,10 @@
 #   stray      grades the first eval and a directory no eval defines
 #   errored    runs a command, then ends in an error result, grading nothing
 #
+# The stub also stands in for a koto an eval runs: it opens a session and
+# writes a compiled template where koto's own rules put them, so the cases
+# about the caller's store need neither koto nor a model.
+#
 # Usage: scripts/run-evals_test.sh
 
 set -uo pipefail
@@ -49,6 +53,46 @@ with open(os.environ["STUB_LOG"], "a") as log:
     log.write(json.dumps({"skill": skill, "argv": args, "cwd": os.getcwd(),
                           "tmpdir": os.environ.get("TMPDIR"),
                           "tmpdir_exists": os.path.isdir(os.environ.get("TMPDIR", ""))}) + "\n")
+
+# Where koto keeps a session and its compiled template under `env`, by the
+# rules in koto-session-reader (resolve_sessions_dir, resolve_koto_root) and
+# src/cache.rs: a set KOTO_SESSIONS_BASE wins even when it is empty, an empty
+# KOTO_HOME counts as unset.
+def koto_paths(env):
+    root = env.get("KOTO_HOME") or os.path.join(env["HOME"], ".koto")
+    sessions = env.get("KOTO_SESSIONS_BASE", os.path.join(root, "sessions"))
+    if env.get("KOTO_HOME"):
+        cache = os.path.join(root, "cache")
+    else:
+        cache = os.path.join(env.get("XDG_CACHE_HOME") or os.path.join(env["HOME"], ".cache"), "koto")
+    return {"root": root, "sessions": sessions, "cache": cache}
+
+def open_session(env, name):
+    paths = koto_paths(env)
+    for parent in (paths["sessions"], paths["cache"]):
+        os.makedirs(os.path.join(parent, name))
+    return paths
+
+# The names scripts/without-session-env.sh removes.
+CLEARED = re.compile(r"KOTO_SESSIONS_BASE|KOTO_SESSION_.*|KOTO_ANCHOR|KOTO_DISPATCHER_ANCHOR|KOTO_AUTHORITY"
+                     r"|CLAUDE_CODE_SESSION_ID|KOTO_WORKFLOWS_DIR|KOTO_TICK_SESSION|KOTO_WORKFLOWS_HOST_SESSION"
+                     r"|KOTO_DECIDER|KOTO_DECIDER_API_KEY|KOTO_DECIDER_ENDPOINT")
+
+if "STUB_STORE_LOG" in os.environ:
+    # Claude Code writes the env block of its settings over the environment it
+    # started with, and --settings outranks user, project and local settings.
+    # STUB_SETTINGS_ENV is the env block of those lower files.
+    settings = json.loads(args[args.index("--settings") + 1]) if "--settings" in args else {}
+    lower = json.loads(os.environ["STUB_SETTINGS_ENV"])
+    tool_env = {**os.environ, **lower, **settings.get("env", {})}
+    with open(os.environ["STUB_STORE_LOG"], "w") as log:
+        json.dump({"cleared_names_seen": sorted(n for n in os.environ if CLEARED.fullmatch(n)),
+                   "home": os.environ["HOME"],
+                   "process": open_session(os.environ, "eval-from-process-env"),
+                   "tools": open_session(tool_env, "eval-from-settings-env"),
+                   "tools_backend": tool_env.get("KOTO_SESSION_BACKEND", ""),
+                   "tools_reach_cloud": sorted(n for n in tool_env
+                                               if n.startswith("KOTO_SESSION_CLOUD_") and tool_env[n])}, log)
 
 def emit(event):
     print(json.dumps(event))
@@ -228,6 +272,56 @@ else not_ok "session runs from the repo root" "$LOG"; fi
 if [ -s "$(find "$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace" -name runner_session.jsonl | sort | tail -n1)" ]; then
   ok "transcript is kept in the iteration directory"
 else not_ok "transcript is kept in the iteration directory"; fi
+
+# --- the koto store ----------------------------------------------------------
+# The caller's shell selects the cloud backend at a made-up endpoint, a koto
+# home, a sessions folder and a cache, and holds every other name
+# scripts/without-session-env.sh clears. A lower settings file sets the store
+# variables again. Neither may reach what an eval's koto uses.
+caller="$WORK/caller"
+mkdir -p "$caller/koto-home" "$caller/sessions" "$caller/xdg" "$caller/settings-home" "$caller/settings-sessions"
+export STUB_STORE_LOG="$WORK/store.json"
+STUB_SETTINGS_ENV=$(python3 -c 'import json,sys
+c = sys.argv[1]
+print(json.dumps({"KOTO_HOME": c + "/settings-home", "KOTO_SESSIONS_BASE": c + "/settings-sessions",
+  "KOTO_SESSION_BACKEND": "cloud", "KOTO_SESSION_CLOUD_ENDPOINT": "https://store.invalid",
+  "KOTO_SESSION_CLOUD_BUCKET": "made-up", "KOTO_SESSION_CLOUD_REGION": "made-up",
+  "KOTO_SESSION_CLOUD_ACCESS_KEY": "made-up", "KOTO_SESSION_CLOUD_SECRET_KEY": "made-up"}))' "$caller")
+export STUB_SETTINGS_ENV
+OUT=$(env HOME="$WORK/home" PATH="$WORK/bin:$PATH" STUB_MODES="skill-a:pass" STUB_LOG="$WORK/stub.log" \
+  RUN_EVALS_PLUGINS_DIR="$WORK/plugins" XDG_CACHE_HOME="$caller/xdg" \
+  KOTO_HOME="$caller/koto-home" KOTO_SESSIONS_BASE="$caller/sessions" \
+  KOTO_SESSION_BACKEND=cloud KOTO_SESSION_CLOUD_ENDPOINT=https://store.invalid \
+  KOTO_SESSION_CLOUD_BUCKET=made-up KOTO_SESSION_CLOUD_ACCESS_KEY=made-up KOTO_SESSION_CLOUD_SECRET_KEY=made-up \
+  KOTO_ANCHOR=x KOTO_DISPATCHER_ANCHOR=x KOTO_AUTHORITY=x CLAUDE_CODE_SESSION_ID=x KOTO_WORKFLOWS_DIR=x \
+  KOTO_TICK_SESSION=x KOTO_WORKFLOWS_HOST_SESSION=x KOTO_DECIDER=x KOTO_DECIDER_API_KEY=x KOTO_DECIDER_ENDPOINT=x \
+  "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
+RC=$?
+unset STUB_SETTINGS_ENV STUB_STORE_LOG
+STORE=$(cat "$WORK/store.json" 2>/dev/null)
+# store <expr>: prints a Python expression over the stub's record, `s`.
+store() { python3 -c 'import json,sys; s = json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$STORE" "$1"; }
+expect_rc "a run from a shell set to the cloud backend passes" 0
+if [ "$(store 's["cleared_names_seen"]')" = "[]" ]; then ok "the session sees none of the caller's store variables"
+else not_ok "the session sees none of the caller's store variables" "$STORE"; fi
+if [ -n "$STORE" ] && [ -z "$(find "$caller" "$WORK/home/.koto" "$WORK/home/.cache" -name 'eval-from-process-env' 2>/dev/null)" ]; then
+  ok "a koto session an eval opens is not in the caller's store, home or cache"
+else not_ok "a koto session an eval opens is not in the caller's store, home or cache" "$STORE"; fi
+if [ -n "$STORE" ] && [ -z "$(find "$caller" "$WORK/home/.koto" "$WORK/home/.cache" -name 'eval-from-settings-env' 2>/dev/null)" ]; then
+  ok "a lower settings file's env doesn't put the caller's store back"
+else not_ok "a lower settings file's env doesn't put the caller's store back" "$STORE"; fi
+if [ "$(store 's["tools_backend"]')" = local ] && [ "$(store 's["tools_reach_cloud"]')" = "[]" ]; then
+  ok "a lower settings file's env doesn't select the cloud backend or name a bucket"
+else not_ok "a lower settings file's env doesn't select the cloud backend or name a bucket" "$STORE"; fi
+SCRATCH=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["tmpdir"])' "$WORK/stub.log")
+if [ "$(store 's["process"] == s["tools"]')" = True ] \
+   && [ "$(store "all(p.startswith('$SCRATCH/') for p in s['tools'].values())")" = True ] \
+   && [ ! -e "$SCRATCH" ]; then
+  ok "the koto home is in the scratch dir and goes away with it"
+else not_ok "the koto home is in the scratch dir and goes away with it" "$STORE"; fi
+if [ "$(store 's["home"]')" = "$WORK/home" ]; then ok "HOME is left alone, so sign-in and plugins are found as before"
+else not_ok "HOME is left alone, so sign-in and plugins are found as before" "$STORE"; fi
+expect_out "the run says which settings it can't override" "[Mm]anaged settings.*CLAUDE_ENV_FILE"
 
 # --- the model ----------------------------------------------------------------
 # With no EVAL_MODEL the runner's named default reaches the nested session, so
