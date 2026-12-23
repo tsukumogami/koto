@@ -1512,7 +1512,17 @@ fn open_positions_with(
                     f.bytes.map(|b| (key, b))
                 })
                 .collect();
-            unread.extend(unfetched(&objects, &this_machine, &holder));
+            // Under the part the walk names it by, so a record both reads
+            // miss is named once.
+            let part = match backend {
+                Backend::Local(_) => holder.clone(),
+                Backend::Cloud(c) => format!("{}/{holder}", c.home(&holder)),
+            };
+            for u in unfetched(&objects, &this_machine, &part) {
+                if !unread.contains(&u) {
+                    unread.push(u);
+                }
+            }
             odd.extend(odd_aimed(&objects, &this_machine, &holder));
         }
     }

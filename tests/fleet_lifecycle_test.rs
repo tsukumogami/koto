@@ -1373,3 +1373,37 @@ fn a_position_replaced_under_another_name_still_passes_its_gate() {
     assert_eq!(v["unknown"], serde_json::json!([]), "{v}");
     assert_eq!(code, Some(0), "{v}");
 }
+
+#[test]
+fn an_entry_held_outside_the_tree_that_the_bucket_wont_give_fails_the_gate() {
+    // The worker asks its manager, which carries the question up to top. At
+    // the worker both are outside the tree, so the manager's carry is found
+    // through the bucket's index alone, for a question the gate leaves out.
+    let f = fleet();
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", None, &[]));
+    let to_top = format!("session:{}", f.top);
+    let args = ["--to", &to_top, "--reason", "over my head"];
+    let carried = written(&lifecycle(&f.a, "carry", &f.worker, &id, &f.mgr, &args));
+    let (code, v, _) = gate(&f.b, &f.worker);
+    assert_eq!(code, Some(0), "{v}");
+
+    let raiser = id.split('/').next().unwrap();
+    let record = carried["id"].as_str().unwrap();
+    let mp = prefix_of(&f.s3, &f.a, &f.mgr);
+    let key = format!("{mp}/{}/ctx/koto/aimed/{raiser}/{record}", f.mgr);
+    assert!(f.s3.object(&key).is_some(), "{key}");
+    let of_record = format!("record {record} of {mp}/{} aimed at", f.mgr);
+    let of_index = format!("records aimed at questions of {raiser}");
+    for (method, key, part) in [
+        ("GET", key, of_record),
+        ("LIST", format!("koto-aimed/{raiser}/"), of_index),
+    ] {
+        f.s3.fail(method, &key, 503);
+        let (code, v, _) = gate(&f.b, &f.worker);
+        assert_eq!(code, Some(1), "the gate passed without {part}: {v}");
+        let unknown = v["unknown"].as_array().unwrap();
+        let named = |u: &Value| u["part"].as_str().unwrap().starts_with(&part);
+        assert!(unknown.iter().any(named), "{v}");
+        f.s3.clear_faults();
+    }
+}
