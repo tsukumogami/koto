@@ -371,6 +371,10 @@ they are. The one guard that reacts is the reservation check, which flags the
 removed `|| echo` line under `scripts/ci/` for a person; that flag is the
 intended effect of removing a weakening pattern, and the pull request says so.
 
+Since this was written `validate` has gained a seventh needed job, `macos-build`
+(#322), under the same rule and with no exemption. Where this document says six,
+the job list in `scripts/ci/check-needs.sh` is the current one.
+
 ## Solution Architecture
 
 ### Overview

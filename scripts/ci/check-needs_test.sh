@@ -21,9 +21,9 @@ fail() {
   fails=$((fails + 1))
 }
 
-jobs="tests static-checks debug-suites msrv release-suites cloud-integration"
+jobs="tests static-checks debug-suites msrv macos-build release-suites cloud-integration"
 
-# results [job=result...] : the six job=result arguments, each `success`
+# results [job=result...] : the seven job=result arguments, each `success`
 # unless overridden by one of the arguments.
 results() {
   local job r o
@@ -136,8 +136,8 @@ for d in true false; do
   done
 done
 
-# --- the other five jobs ------------------------------------------------------
-for job in tests static-checks debug-suites msrv release-suites; do
+# --- the other six jobs -------------------------------------------------------
+for job in tests static-checks debug-suites msrv macos-build release-suites; do
   for r in failure cancelled skipped; do
     for d in true false; do
       # shellcheck disable=SC2046

@@ -30,8 +30,8 @@ concurrency:
 # that job's list under scripts/ci/; the header of scripts/ci/run-suites.sh
 # has the format. A check gets a job of its own only when it needs another
 # toolchain, a secret, or a condition on the whole job. A new job goes in the
-# `validate` job's `needs`, in its result check, and in the job list of
-# scripts/ci/check-needs.sh.
+# `validate` job's `needs`, in its result check, in the job list of
+# scripts/ci/check-needs.sh, and in prepare-release.yml's required-checks.
 jobs:
   # The suite runs once, under coverage instrumentation, with nextest giving
   # each test its own process, split across the partitions below by nextest's
@@ -327,6 +327,35 @@ jobs:
       - name: Build koto on the declared rust-version
         run: cargo build --locked
 
+  # koto's macOS-only code (`cfg(target_os = "macos")`, and everything a Linux
+  # build leaves out) compiles nowhere else before a release, so without this
+  # job a pull request could break the macOS build and still pass. It builds
+  # and lints only: it runs no test. macos-latest is the runner release.yml
+  # builds the macOS binaries on.
+  macos-build:
+    name: macOS build and clippy
+    runs-on: macos-latest
+    # Bounds a hung step.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked -p koto -p koto-session-reader -p koto-session-list
+
+      # The same command as the `clippy` entry of scripts/ci/static-checks.list,
+      # which lints the Linux side; change both together.
+      - name: Clippy
+        run: cargo clippy -p koto -p koto-session-reader -p koto-session-list --all-targets -- -D warnings
+
   # The suites that need a release build: the seven compatibility checks
   # against old koto releases, the session-list checks and the four cost
   # tests. Each old release is installed in its own directory with nothing on
@@ -425,7 +454,7 @@ jobs:
 
   validate:
     name: validate
-    needs: [tests, static-checks, debug-suites, msrv, release-suites, cloud-integration]
+    needs: [tests, static-checks, debug-suites, msrv, macos-build, release-suites, cloud-integration]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -455,5 +484,6 @@ jobs:
             static-checks=${{ needs.static-checks.result }} \
             debug-suites=${{ needs.debug-suites.result }} \
             msrv=${{ needs.msrv.result }} \
+            macos-build=${{ needs.macos-build.result }} \
             release-suites=${{ needs.release-suites.result }} \
             cloud-integration=${{ needs.cloud-integration.result }}
