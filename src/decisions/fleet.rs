@@ -976,8 +976,9 @@ pub struct Combined {
     /// them; the owner gate counts as it did before they were listed, so
     /// it leaves them out.
     pub beyond: BTreeSet<String>,
-    /// The parts the read couldn't take that only a question waiting
-    /// outside the tree needed. The listing names them; the gate doesn't.
+    /// The parts the read couldn't take that the gate doesn't need: those
+    /// only a question waiting outside the tree needed, and whether a
+    /// raiser closed. The listing names them; the gate doesn't.
     pub beyond_unread: Vec<Unread>,
     /// One `{session, open, limit}` entry for each run with an item in the
     /// read whose open needs waiting on a person pass
@@ -1451,11 +1452,39 @@ fn open_positions_with(
         .collect();
     let links = links_both_ways(&index, &open);
     let now = std::time::SystemTime::now();
+    // Each raiser once, whatever it raised, and all of them together: a
+    // check is a round trip or more to the bucket (koto#1166).
+    let raisers: BTreeMap<&str, &Node> = open
+        .iter()
+        .filter_map(|c| members.get_key_value(c.body.session.name.as_str()))
+        .map(|(name, node)| (*name, *node))
+        .collect();
+    let raisers: Vec<&Node> = raisers.into_values().collect();
+    let checks = super::fan_out(&raisers, LEVEL_WORKERS, |n| {
+        raiser_ended(backend, n, &clock)
+    });
+    let mut ended = BTreeSet::new();
+    for (node, check) in raisers.into_iter().zip(checks) {
+        match check {
+            Ok(true) => {
+                ended.insert(node.name.as_str());
+            }
+            Ok(false) => {}
+            // The gate doesn't read whether a raiser ended, so this never
+            // fails it.
+            Err(miss) => beyond_unread.push(Unread::new(
+                &node.machine,
+                format!("close of {}", node.part()),
+                miss.reason(reasons::CLOSED_READ),
+            )),
+        }
+    }
     let items = open
         .iter()
         .map(|c| {
-            let node = members.get(c.body.session.name.as_str()).copied();
-            let mut v = item(backend, c, node, now, &clock);
+            let name = c.body.session.name.as_str();
+            let node = members.get(name).copied();
+            let mut v = item(c, node, now, ended.contains(name));
             let (raised_by_now, waiting_on_now) = standing_now(backend, &taken, c);
             v["raised_by_now"] = json!(raised_by_now);
             v["waiting_on_now"] = json!(waiting_on_now);
@@ -2024,11 +2053,10 @@ pub fn remote_question_sessions(
 
 /// One item of the combined read.
 fn item(
-    backend: &Backend,
     c: &Candidate,
     node: Option<&Node>,
     now: std::time::SystemTime,
-    clock: &Clock,
+    raiser_ended: bool,
 ) -> Value {
     let b = c.body;
     let age_seconds = crate::engine::wake::parse_rfc3339_millis(&b.time)
@@ -2043,7 +2071,7 @@ fn item(
         "age_seconds": age_seconds,
         "waiting_on": label(&c.waiting_on),
         "kind": c.kind,
-        "raiser_ended": node.is_some_and(|n| raiser_ended(backend, n, clock)),
+        "raiser_ended": raiser_ended,
         "key": subject_str(b, "key"),
         "links": Value::Array(Vec::new()),
         "anomalies": c.anomalies,
@@ -2094,32 +2122,64 @@ fn standing_now(
 /// Whether the session `node` names has ended: a workflow that was
 /// cancelled, or an anchor whose close session is there on this host for
 /// the position, and for every other node whose close marker naming its
-/// session id (or close session) is in the bucket beside it.
-fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> bool {
+/// session id (or close session) is in the bucket beside it. A miss when a
+/// read that would settle it didn't answer.
+fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> Result<bool, Miss> {
     if node.cancelled {
-        return true;
+        return Ok(true);
     }
     if node.kind != SessionKind::Anchor {
-        return false;
+        return Ok(false);
     }
-    let closed = crate::session::anchor::close_name(&node.name);
     if node.depth == 0 {
-        return crate::session::anchor::close_check(backend, &node.name).is_closed();
+        return Ok(crate::session::anchor::close_check(backend, &node.name).is_closed());
     }
     match backend {
-        Backend::Cloud(cloud) => {
-            let marker = crate::session::fleet::closed_key(&node.prefix, &node.name);
-            let marked = matches!(
-                get(cloud, clock, &marker, crate::session::fleet::MAX_CLOSED_BYTES),
-                Ok(Some(b)) if node.session_id.as_deref().is_some_and(|id| {
-                    crate::session::fleet::closes_session(&b, id)
-                })
-            );
-            let key = format!("{}/{closed}/{}", node.prefix, state_file_name(&closed));
-            marked || matches!(get(cloud, clock, &key, 1), Ok(Some(_)))
-        }
-        Backend::Local(_) => false,
+        Backend::Cloud(cloud) => closed_in_bucket(cloud, node, clock),
+        Backend::Local(_) => Ok(false),
     }
+}
+
+/// Whether the bucket holds the close of the anchor `node`: its close
+/// marker naming its session id, or its close session's state file. Either
+/// settles it, so one that couldn't be read is a miss only when the other
+/// doesn't.
+///
+/// Both are nearly always absent, so each is listed for first: the S3
+/// client takes a 404 as a failure and asks again a second later, while a
+/// listing that finds nothing is an answer (koto#1166).
+fn closed_in_bucket<B: FleetBucket>(bucket: &B, node: &Node, clock: &Clock) -> Result<bool, Miss> {
+    let marker = match &node.session_id {
+        Some(id) => close_marked(bucket, node, id, clock),
+        None => Ok(false),
+    };
+    if matches!(marker, Ok(true)) {
+        return Ok(true);
+    }
+    let closed = crate::session::anchor::close_name(&node.name);
+    let key = format!("{}/{closed}/{}", node.prefix, state_file_name(&closed));
+    Ok(is_listed(bucket, clock, &key)? || marker?)
+}
+
+/// Whether the close marker of `node` is in the bucket and names the
+/// session `id`.
+fn close_marked<B: FleetBucket>(
+    bucket: &B,
+    node: &Node,
+    id: &str,
+    clock: &Clock,
+) -> Result<bool, Miss> {
+    let key = fleet::closed_key(&node.prefix, &node.name);
+    if !is_listed(bucket, clock, &key)? {
+        return Ok(false);
+    }
+    let bytes = get(bucket, clock, &key, fleet::MAX_CLOSED_BYTES)?;
+    Ok(bytes.is_some_and(|b| fleet::closes_session(&b, id)))
+}
+
+/// Whether the object `key` is in the bucket, by a listing.
+fn is_listed<B: FleetBucket>(bucket: &B, clock: &Clock, key: &str) -> Result<bool, Miss> {
+    Ok(list(bucket, clock, key)?.iter().any(|o| o.key == key))
 }
 
 #[cfg(test)]
