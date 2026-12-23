@@ -63,7 +63,7 @@ pub(crate) struct Spooled {
 }
 
 /// The koto root the session store `local` sits in.
-fn koto_root(local: &LocalBackend) -> PathBuf {
+pub(super) fn koto_root(local: &LocalBackend) -> PathBuf {
     local
         .base_dir()
         .parent()
@@ -91,7 +91,7 @@ pub(crate) fn path(local: &LocalBackend, decider: &str, record: &str) -> PathBuf
 }
 
 /// Make `path` a private directory if it is missing, refusing a symlink.
-fn private_dir(path: &Path) -> std::io::Result<()> {
+pub(super) fn private_dir(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() || !m.is_dir() => Err(std::io::Error::other(format!(
             "{} isn't a directory",

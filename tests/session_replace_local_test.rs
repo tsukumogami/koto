@@ -1292,3 +1292,50 @@ fn a_sealed_source_still_in_staging_is_never_swept() {
         assert!(env.dir("n_r1").join("ctx/notes/a").is_file(), "{renamed}");
     }
 }
+
+/// Put `bytes` at `key` in `name`'s store as a start-copy or a child's copy
+/// does: with no log line.
+fn late_copy(env: &Env, name: &str, key: &str) -> PathBuf {
+    let path = env.dir(name).join("ctx").join(key);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{}").unwrap();
+    path
+}
+
+/// A decision copy's arrival writes no log line, so the byte check of the
+/// log can't see one that lands after the ties were checked. The areas are
+/// read again under the locks, right before the seal.
+#[test]
+fn a_decision_copy_that_lands_while_the_package_is_built_refuses_before_the_seal() {
+    for (key, area) in [
+        ("koto/children/p/kid/s-1/000000000001", "koto/children"),
+        (
+            "koto/children-start-complete/s-0",
+            "koto/children-start-complete",
+        ),
+        ("koto/children-start-owed/s-0", "koto/children-start-owed"),
+    ] {
+        let env = Env::new();
+        source_with_keys(&env);
+        let (child, pause) = paused_at(&env, "locked", &["n"]);
+        let copy = late_copy(&env, "n", key);
+        let source = files_of(&env, "n");
+        std::fs::remove_file(&pause).unwrap();
+        let out = child.wait_with_output().unwrap();
+
+        let v = refusal(&out, "replace_not_alone", 2);
+        assert_eq!(v["error"]["stage"], "sealing", "{v:#}");
+        assert_ne!(v["error"]["sealed"], true, "{v:#}");
+        let said = v.to_string();
+        assert!(said.contains(&format!("\"area\":\"{area}\"")), "{v:#}");
+        assert_eq!(said.matches("\"kind\":\"copies\"").count(), 1, "{v:#}");
+        assert!(staged(&env, "n").is_empty(), "staging left behind");
+        assert_eq!(files_of(&env, "n"), source, "the source changed");
+
+        // The source is as it was: it ticks, and is replaced once the copy
+        // is gone.
+        env.advance("n");
+        std::fs::remove_file(copy).unwrap();
+        env.replaced(&["n"]);
+    }
+}

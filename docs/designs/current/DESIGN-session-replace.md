@@ -914,7 +914,7 @@ array, so one run shows them all. The ties:
   name refuses them all with nothing written. The refusal says to check the
   host that ran the child first, and gives no command to paste.
 
-  The named children are read once more as the last reads before the seal, so
+  The named children are read once more just before the seal, so
   one that uploads during the copy refuses with nothing sealed. A window
   remains: koto can't see an upload another host still owes, so for those the
   flag is all there is. The names go on `session_absorbed` and in the output.
@@ -947,6 +947,17 @@ array, so one run shows them all. The ties:
   to it.
 - **Waiters on the source**, and the source's own wait on another session.
 - **A background run in flight**, and a pool queue wait.
+- **State a replace doesn't carry** (`copies`): anything in `koto/children`,
+  `koto/children-start-complete` or `koto/children-start-owed`, one tie per
+  area. These hold the decision copies children sent the source, the marker
+  that a superseded predecessor's copies arrived, and the signal that they
+  are owed. They are written with no log line, so the package doesn't have
+  them, and sealing the source would leave them behind. There is no way
+  round this refusal yet: the copies and the marker don't clear by waiting.
+  koto#1155 carries the areas and lifts the tie. For the same reason the
+  seal's own condition can't see a copy arrive, so the areas are read again
+  as the last read before the seal, on both backends. The narrow window
+  that leaves is koto#1167.
 
 States refuse under their own codes, each exit 2:
 

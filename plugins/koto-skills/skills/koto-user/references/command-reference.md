@@ -1433,7 +1433,7 @@ koto session replace <name> [--as <new>] [--restart [--template <path>]] [--expe
 
 Replaces `<name>` with a successor that keeps the name (or takes `<new>` with `--as`) and a new session id. The successor carries the context keys (each checked against its last add; a cleared key isn't carried), the decisions, and copies of entries other sessions recorded aimed at the session, under `ctx/koto/copies/`. Without `--restart` its log continues the old events, so `koto next <name>` resumes at the same state; with `--restart` it starts at the template's first state (or `--template`'s) and the old log and template are kept under `archive/<old id>/`. The old session is sealed and moved to `<name>_r<k>`: its writes refuse with `session_superseded` naming the successor, and its reads still work. The header's `absorbed` list keeps every earlier id, so `koto session chain` and the decision verbs read them with the earlier sessions gone.
 
-The session must stand alone: a running child, a parent, an open request leg, an open question, a wait or a background run each refuse, all together, as `replace_not_alone` with `ties`. stdout on success:
+The session must stand alone: a running child, a parent, an open request leg, an open question, a wait or a background run each refuse, all together, as `replace_not_alone` with `ties`. So do decision copies its children sent it and the state of a superseded predecessor's start-copy (`copies`), which a replace doesn't carry yet; there's no way round that one. stdout on success:
 
 ```json
 {"replaced":true,"successor":{"name":"n","id":"...","place":{"prefix":"local","name":"n"}},"source":{"name":"n","id":"...","sealed_at":"n_r1"},"restart":false,"template":"unchanged","resumed":false,"swept":0}

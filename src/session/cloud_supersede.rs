@@ -204,6 +204,14 @@ impl PulledState {
         check_fence_names(&fence)?;
         Ok(Some(fence))
     }
+
+    /// The session id this copy's header carries, when it parses.
+    pub fn session_id(&self) -> Option<String> {
+        crate::engine::persistence::parse_state_log(&self.bytes)
+            .ok()
+            .map(|(header, _)| header.session_id)
+            .filter(|id| !id.is_empty())
+    }
 }
 
 /// A fence read from a log or the bucket names a session koto will look

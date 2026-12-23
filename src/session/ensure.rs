@@ -9,6 +9,9 @@
 //! and a run has to finish every visit before `needed` releases the path, so
 //! visits made in turn would never get through a path on a slow bucket.
 //!
+//! Ahead of the walk, a successor start-copy that `koto init --supersede`
+//! left owed is finished ([`finish_start_copies`]).
+//!
 //! The default steps retry the session's owed copies through the spool
 //! routine its next decision command would use ([`RetryOwed`]), then write
 //! the copies its records are missing, after one LIST of the receiving
@@ -50,8 +53,8 @@ use std::time::{Duration, Instant};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::children::read::{self, CopyKey, CopySource, Judge, Voucher};
 use crate::decisions::children::{
-    self, carry, spool, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put, Receiving,
-    Reception, Sent, Target, AREA,
+    self, carry, spool, start_copy, unchecked, Admission, Aim, Deliver, Holder, Prepared, Put,
+    Receiving, Reception, Sent, Target, AREA,
 };
 use crate::decisions::route::Place;
 use crate::decisions::store::{self, key_path, Found};
@@ -183,7 +186,7 @@ impl CopyStore for BackendStore<'_> {
     }
 
     fn put(&self, target: &Target, bytes: &[u8]) -> Result<Put, String> {
-        children::put_copy(self.0, target, bytes, None)
+        children::put_handing_over(self.0, target, bytes)
     }
 }
 
@@ -507,22 +510,26 @@ pub(crate) fn run(
     report
 }
 
-/// [`run`] with the default steps over the command's store.
+/// [`finish_start_copies`], then [`run`] with the default steps, over the
+/// command's store.
 pub(crate) fn ensure(
     backend: &Backend,
     sessions: &[String],
     deadline: &Deadline<'_>,
     owner_ended: bool,
 ) -> Report {
-    run(
+    let store = BackendStore(backend);
+    let mut report = finish_start_copies(backend, &store, sessions, deadline, owner_ended);
+    report.absorb(run(
         backend,
-        &BackendStore(backend),
+        &store,
         sessions,
         deadline,
         owner_ended,
         &[&RetryOwed, &WriteMissing, &CarryUp],
         &mut |child, climbed| on_unreached(child, climbed),
-    )
+    ));
+    report
 }
 
 /// What the command does for `sessions`, the ones of this process's store,
@@ -767,6 +774,84 @@ fn is_copied(found: &Found) -> bool {
 
 // ===== The default steps =====
 
+/// Finish the successor start-copies `koto init --supersede` left owed among
+/// `sessions` ([`start_copy::finish_with`]), before the walk.
+///
+/// This is a pass of its own rather than a [`Step`] because the walk visits
+/// only sessions that report to someone, and a successor is often a
+/// top-level coordinator that reports to no one. It runs ahead of the walk,
+/// so the copies the predecessor held are in the successor before the steps
+/// judge the successor's records and carry its area up. A session with no
+/// owed mark costs one `stat`. Its puts go through `store` and the run's
+/// deadline like every other put; an entry not copied stays owed and the
+/// run exits 1, and a mark it couldn't act on is a failure.
+pub(crate) fn finish_start_copies(
+    backend: &Backend,
+    store: &dyn CopyStore,
+    sessions: &[String],
+    deadline: &Deadline<'_>,
+    owner_ended: bool,
+) -> Report {
+    deadline.bound(backend);
+    let mut owed: Vec<&String> = sessions
+        .iter()
+        .filter(|s| start_copy::has_mark(local_of(backend), s))
+        .collect();
+    let mut report = Report::default();
+    // A successor whose predecessor's own start-copy is owed waits for it
+    // (`StartCopyError::Waiting`). The copies run side by side, so one
+    // waiting on a copy this pass finished is run again, in rounds, while a
+    // round finishes something: a line of runs each owing its copy is
+    // finished in one pass, oldest first.
+    for round in 0..crate::session::links::MAX_SUPERSEDE_HOPS {
+        let outcomes = fan_out(&owed, AT_ONCE, |s| {
+            let mut cx = Cx {
+                backend,
+                store,
+                deadline,
+                owner_ended,
+                report: Report::default(),
+            };
+            if cx.late() {
+                cx.report.leave_unread(s);
+                return (cx.report, None, false);
+            }
+            let mut waiting = None;
+            let mut finished = false;
+            match start_copy::finish_with(backend, s, &mut cx, &|| deadline.passed()) {
+                Ok(_) => finished = true,
+                Err(start_copy::StartCopyError::Incomplete { failed }) => {
+                    for (key, why) in failed {
+                        cx.report.owed.push((s.to_string(), key, why));
+                    }
+                    cx.late();
+                }
+                Err(start_copy::StartCopyError::Waiting(why)) => waiting = Some(why),
+                Err(e) => cx.not_read(s, format!("its start-copy isn't finished: {e}")),
+            }
+            (cx.report, waiting, finished)
+        });
+        let mut waiting: Vec<(&String, String)> = Vec::new();
+        let mut progressed = false;
+        for (s, (one, wait, finished)) in owed.iter().zip(outcomes) {
+            report.absorb(one);
+            progressed |= finished;
+            if let Some(why) = wait {
+                waiting.push((*s, why));
+            }
+        }
+        let last = round + 1 == crate::session::links::MAX_SUPERSEDE_HOPS;
+        if waiting.is_empty() || !progressed || last || deadline.passed() {
+            for (s, why) in waiting {
+                report.not_read(deadline, s, format!("its start-copy isn't finished: {why}"));
+            }
+            break;
+        }
+        owed = waiting.into_iter().map(|(s, _)| s).collect();
+    }
+    report
+}
+
 /// Retry the session's owed copies, under its lock once its records are
 /// repaired, as its next decision command would: a spool whose record
 /// never committed is discarded, and one re-aimed at the session now
@@ -927,7 +1012,9 @@ fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, Strin
     match cx.admit(Some(&aim), receiver, position)? {
         Admission::Refused(why) => return Err(not_accepted(visit, "the session", &why)),
         Admission::Accepted(Voucher::Pointer) => {
-            return Ok(names.iter().filter_map(|n| record_of(n)).collect())
+            let mut held: BTreeSet<String> = names.iter().filter_map(|n| record_of(n)).collect();
+            held.extend(held_under_predecessors(cx, visit)?);
+            return Ok(held);
         }
         Admission::Accepted(Voucher::Link) => {}
     }
@@ -964,6 +1051,73 @@ fn held_copies(cx: &mut Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, Strin
     let mut held = BTreeSet::new();
     for share in judged {
         held.extend(share?);
+    }
+    held.extend(held_under_predecessors(cx, visit)?);
+    Ok(held)
+}
+
+/// The visit's records its receiving session already holds nested under a
+/// run it superseded: an accepted carried envelope at
+/// `koto/children/<P-prefix>/<P>/<P-sid>/carried/<D>/<record>`.
+///
+/// A successor's start-copy moves the predecessor's copies there, and once
+/// the predecessor is handed over the successor is responsible for the
+/// child too. Without this, the copies under the child's own position would
+/// read as missing and be written a second time, so the successor would
+/// hold every record twice. Each predecessor's area is read with one LIST
+/// and judged by the reader's rule, so only an envelope the successor
+/// vouches for (through the link the start-copy writes) counts. A
+/// predecessor whose id or prefix can't be read is passed over: the copy is
+/// then written again, which loses nothing.
+fn held_under_predecessors(cx: &Cx<'_>, visit: &Visit) -> Result<BTreeSet<String>, String> {
+    let (store, backend, receiver) = (cx.store, cx.backend, &visit.receiving.receiver);
+    let mut held = BTreeSet::new();
+    let preds = crate::decisions::chain::run_predecessors_placed(local_of(backend), &receiver.name);
+    if preds.is_empty() {
+        return Ok(held);
+    }
+    let reads = crate::decisions::route::StoreReads::new(backend);
+    let source = store.source(receiver)?;
+    let judge = Judge::new(source.as_ref());
+    for (pred, recorded) in preds {
+        // The start-copy nests a predecessor's copies under the prefix it
+        // was pulled from, which the continues link records, so that is the
+        // one looked under. A link recording none (`null` under the local
+        // backend, where the store's own prefix is the one used) or one that
+        // can't be read leaves the predecessor's home prefix: no other record
+        // of where it lived is kept.
+        let place = match recorded {
+            Some(prefix) => Place::new(prefix, pred.clone()),
+            None => reads.local_place(&pred),
+        };
+        let (Some(prefix), Ok(pred_sid)) = (
+            children::hex_prefix(backend, &place),
+            children::session_id_of(backend, &pred),
+        ) else {
+            continue;
+        };
+        let area = format!(
+            "{AREA}/{prefix}/{pred}/{pred_sid}/{}/{}",
+            children::CARRIED,
+            visit.session_id
+        );
+        for name in store.list_area(receiver, &area)? {
+            let Some(record) = record_of(&name).filter(|r| !held.contains(r)) else {
+                continue;
+            };
+            let Ok(key) = CopyKey::parse(&format!("{area}/{name}")) else {
+                continue;
+            };
+            if cx.deadline.passed() {
+                return Err(STOPPED.to_string());
+            }
+            if judge
+                .holds(&key)
+                .map_err(|e| format!("its copy {area}/{name} can't be checked: {e}"))?
+            {
+                held.insert(record);
+            }
+        }
     }
     Ok(held)
 }

@@ -447,7 +447,7 @@ pub(crate) fn carry_up(
 /// The envelope `entry` is carried in from the holder at `via`: the copy's
 /// own bytes wrapped, or an envelope's rewrapped, with the body of the link
 /// or pointer the holder vouches for its sender by.
-fn envelope_of(
+pub(super) fn envelope_of(
     source: &dyn CopySource,
     key: &CopyKey,
     entry: &Accepted,
@@ -456,10 +456,24 @@ fn envelope_of(
     let raw = source
         .get_copy(key)?
         .ok_or_else(|| "it was listed and then couldn't be found".to_string())?;
-    let vouched = voucher_body(source, &entry.child)?;
+    envelope_from(source, key, &raw, &entry.child, via)
+}
+
+/// [`envelope_of`] for the copy `raw` already read from `key`, sent by
+/// `sender`: the successor's start-copy and the writer's fence re-check
+/// both build their envelope here, so the two build the same bytes for one
+/// copy.
+pub(super) fn envelope_from(
+    source: &dyn CopySource,
+    key: &CopyKey,
+    raw: &[u8],
+    sender: &Holder,
+    via: &Holder,
+) -> Result<Vec<u8>, String> {
+    let vouched = voucher_body(source, sender)?;
     let envelope = match key.carrier_session_id {
-        None => Envelope::wrap(&raw, via.clone(), vouched)?,
-        Some(_) => parse_envelope(&raw)?.rewrap(via.clone(), vouched)?,
+        None => Envelope::wrap(raw, via.clone(), vouched)?,
+        Some(_) => parse_envelope(raw)?.rewrap(via.clone(), vouched)?,
     };
     envelope.to_bytes()
 }

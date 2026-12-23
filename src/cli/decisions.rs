@@ -1251,10 +1251,13 @@ pub struct ReverseArgs {
 /// check made before the reversal is written. For `inherit` and `dismiss`,
 /// `handoff_closed_unseen` hides another close from check 2, and
 /// `adopted_cap_small` lowers the frozen-history cap to 1024 bytes.
-const FAULT_ENV: &str = "KOTO_TEST_DECISIONS_FAULT";
-
+/// `start_copy_cap_small` lowers a successor's start-copy cap to 2 entries,
+/// `start_copy_owed_unwritable` makes its owed signal fail to write, and
+/// `start_copy_mark_unwritable` its owed mark.
+/// The seam itself lives in the decisions layer ([`crate::decisions::fault`]),
+/// which reads it without depending on the CLI.
 pub(crate) fn fault(point: &str) -> bool {
-    cfg!(debug_assertions) && std::env::var(FAULT_ENV).as_deref() == Ok(point)
+    crate::decisions::fault(point)
 }
 
 /// Exit unless `name` is a session in the store that hasn't moved.

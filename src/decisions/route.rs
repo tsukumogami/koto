@@ -11,6 +11,14 @@
 //! the session that continues it, else the next dispatcher up. A named
 //! recipient is accepted when it shares the raiser's root ([`same_tree`]).
 //!
+//! A workflow that `koto init --supersede` fenced is still running, so it
+//! doesn't read as ended. But once its `koto/superseded-by` marker names a
+//! successor that exists (it is among the sessions continuing it, with the
+//! session id the marker names), the run has been handed over, and the climb
+//! treats it as ended, so copies and questions go to the successor
+//! ([`handed_over`]). A marker naming a successor that doesn't exist (a crash
+//! between the fence and the create) leaves the run where it was.
+//!
 //! The session responsible for a child's decisions ([`responsible_for`])
 //! is found by the same climb. Where the climb stops at a session that is
 //! gone, it goes on along the owner chain the child keeps in its own store
@@ -34,6 +42,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use crate::decisions::marker::{self, Successor, SupersedeMarker, MAX_MARKER_BYTES};
 use crate::decisions::owner_chain::{self, Holder};
 use crate::engine::types::{Event, EventPayload, SessionKind};
 use crate::session::continues_bucket::{self, CONTINUED_BY};
@@ -93,6 +102,11 @@ pub struct Seen {
     /// The session id its state file's header carries; empty when a test's
     /// reads give none.
     pub session_id: String,
+    /// The successor a workflow's supersede marker names, when it has one.
+    /// Whether that successor exists is decided by the climb
+    /// ([`handed_over`]), not here, so reading one session never lists its
+    /// successors.
+    pub handed_to: Option<Successor>,
 }
 
 impl Seen {
@@ -194,10 +208,11 @@ fn owner_above(seen: &Seen) -> Option<Place> {
 }
 
 /// The live session that owns `position` (as [`position_of`] gives it):
-/// its dispatcher when that is live; past one that ended, the live
-/// session continuing it (a workflow's successor stands for the anchor
-/// holding it); else the next dispatcher up. [`RouteError::NoLiveOwner`]
-/// names the ended sessions climbed through when none is live.
+/// its dispatcher when that is live; past one that ended or was handed over
+/// to an existing successor ([`handed_over`]), the live session continuing
+/// it (a workflow's successor stands for the anchor holding it); else the
+/// next dispatcher up. [`RouteError::NoLiveOwner`] names the ended sessions
+/// climbed through when none is live.
 pub fn live_owner<R: TreeReads>(
     reads: &R,
     position: &Place,
@@ -227,8 +242,9 @@ enum OnSuccessorReadFailure {
     Fail,
 }
 
-/// Climb from `start`: the first live session, or, past one that ended,
-/// the live session continuing it, else the next dispatcher up. `None`
+/// Climb from `start`: the first live session, or, past one that ended or
+/// was handed over ([`handed_over`]), the live session continuing it, else
+/// the next dispatcher up. `None`
 /// at a session that is gone, at a place already in `visited`, once
 /// `climbed` holds [`MAX_CLIMB`] names, or at the top of the records.
 /// Each ended or gone session passed is added to `climbed`. `on_failure`
@@ -249,7 +265,7 @@ fn climb<R: TreeReads>(
             climbed.push(at.name.clone());
             break;
         };
-        if !here.ended {
+        if !here.ended && !handed_over(reads, &at, &here)? {
             return Ok(Some(at));
         }
         climbed.push(at.name.clone());
@@ -343,7 +359,8 @@ fn read_error(e: RouteError) -> String {
 }
 
 /// The first live session continuing `ended`, following successors that
-/// ended in turn; a workflow stands for the anchor holding it. A
+/// ended, or were handed over, in turn; a workflow stands for the anchor
+/// holding it. A
 /// successor that isn't there is passed over; one whose read fails is
 /// passed over or returned as `on_failure` says.
 fn live_successor<R: TreeReads>(
@@ -372,7 +389,12 @@ fn live_successor<R: TreeReads>(
             if !visited.insert(place.clone()) {
                 continue;
             }
-            if !seen.ended {
+            // A successor no anchor holds is its own place, so its own
+            // marker says whether it was handed over in turn (a line of
+            // three runs). One an anchor holds stands for that anchor,
+            // which has no marker.
+            let passed = seen.ended || (place == s && handed_over(reads, &place, &seen)?);
+            if !passed {
                 return Ok(Some(place));
             }
             climbed.push(place.name.clone());
@@ -380,6 +402,34 @@ fn live_successor<R: TreeReads>(
         }
     }
     Ok(None)
+}
+
+/// Whether the workflow at `place`, read as `seen`, was handed over: its
+/// supersede marker names a successor, and that successor is among the
+/// sessions recorded as continuing it with the session id the marker names.
+/// A marker naming a session that doesn't exist, or one of that name with
+/// another id (a later session reusing the name), doesn't hand anything
+/// over: the fenced run stays the owner, as it was before the marker. Only
+/// a run with a marker lists its successors here. `Err` when a read failed.
+pub(crate) fn handed_over<R: TreeReads>(
+    reads: &R,
+    place: &Place,
+    seen: &Seen,
+) -> Result<bool, RouteError> {
+    let Some(to) = &seen.handed_to else {
+        return Ok(false);
+    };
+    for s in reads.successors(place).map_err(RouteError::Unreadable)? {
+        if s.name != to.name {
+            continue;
+        }
+        if let Some(read) = reads.read(&s).map_err(RouteError::Unreadable)? {
+            if read.session_id == to.id {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `place` and every session above it, nearest first, as far as
@@ -636,6 +686,16 @@ impl<'a> StoreReads<'a> {
             return Ok(Some(seen));
         }
         seen.ended = cancelled(&events);
+        if !seen.ended {
+            // A marker that can't be trusted makes the session unreadable,
+            // never guessed past (see `crate::decisions::marker`).
+            seen.handed_to = marker::read(&local.ctx_path(&place.name))
+                .map_err(|e| format!("'{}' can't be read: {e}", place.name))?
+                .map(|m| m.successor);
+            if seen.handed_to.is_none() {
+                seen.handed_to = self.bucket_marker(place, &events)?;
+            }
+        }
         let peers = links::read_links(local, &place.name)
             .map_err(|e| format!("reading the links of '{}' failed: {e:#}", place.name))?;
         for link in peers {
@@ -657,6 +717,35 @@ impl<'a> StoreReads<'a> {
 
     fn bucket(&self) -> Option<&crate::session::cloud::CloudBackend> {
         self.backend.as_cloud()
+    }
+
+    /// The successor a locally held workflow's supersede marker names, read
+    /// from the bucket. Under the cloud backend a session's context lives
+    /// in the bucket, so this host's copy of a fenced session usually holds
+    /// no marker. Only a session whose log here holds the supersede fence is
+    /// asked about: `init --supersede` appends the fence before it writes
+    /// the marker, so every other workflow read costs no request. The marker
+    /// is listed before it is read ([`get_if_listed`]). A read that fails, or
+    /// a marker that doesn't check out, makes the session unreadable.
+    fn bucket_marker(&self, place: &Place, events: &[Event]) -> Result<Option<Successor>, String> {
+        let Some(cloud) = self.bucket() else {
+            return Ok(None);
+        };
+        if crate::engine::persistence::superseded_by(events).is_none() {
+            return Ok(None);
+        }
+        let prefix = if fleet::is_workspace_prefix(&place.prefix) {
+            place.prefix.clone()
+        } else {
+            cloud.home(&place.name)
+        };
+        let key = format!("{prefix}/{}/ctx/{}", place.name, marker::SUPERSEDED_BY_KEY);
+        match get_if_listed(cloud, &key, MAX_MARKER_BYTES)? {
+            None => Ok(None),
+            Some(bytes) => SupersedeMarker::parse(&bytes)
+                .map(|m| Some(m.successor))
+                .map_err(|e| format!("the supersede marker of {} {e}", place.name)),
+        }
     }
 
     fn read_remote(&self, place: &Place) -> Result<Option<Seen>, String> {
@@ -697,6 +786,19 @@ impl<'a> StoreReads<'a> {
             return Ok(Some(seen));
         }
         seen.ended = cancelled(&events);
+        if !seen.ended {
+            let key = format!(
+                "{}/{}/ctx/{}",
+                place.prefix,
+                place.name,
+                marker::SUPERSEDED_BY_KEY
+            );
+            if let Some(bytes) = get_if_listed(cloud, &key, MAX_MARKER_BYTES)? {
+                let parsed = SupersedeMarker::parse(&bytes)
+                    .map_err(|e| format!("the supersede marker of {} {e}", place.name))?;
+                seen.handed_to = Some(parsed.successor);
+            }
+        }
         let root = format!(
             "{}/{}/ctx/{}",
             place.prefix,
@@ -940,6 +1042,27 @@ fn cancelled(events: &[Event]) -> bool {
 }
 
 fn get<B: FleetBucket>(bucket: &B, key: &str, max: usize) -> Result<Option<Vec<u8>>, String> {
+    bucket
+        .fleet_get_within(key, max, REQUEST_WAIT)
+        .map_err(|e| format!("reading {key} from the bucket failed: {e}"))
+}
+
+/// GET `key`, an object that is usually absent (a supersede marker, a
+/// start-copy completion marker), asking for it by listing its exact key
+/// first: rust-s3 retries a 404 GET after a one-second sleep, so an absent
+/// object costs one listing instead of two GETs and a second. `Ok(None)`
+/// when it isn't listed, or was removed between the two.
+pub(crate) fn get_if_listed<B: FleetBucket + ?Sized>(
+    bucket: &B,
+    key: &str,
+    max: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let listed = bucket
+        .fleet_list_within(key, REQUEST_WAIT)
+        .map_err(|e| format!("listing {key} in the bucket failed: {e}"))?;
+    if !listed.iter().any(|l| l.key == key) {
+        return Ok(None);
+    }
     bucket
         .fleet_get_within(key, max, REQUEST_WAIT)
         .map_err(|e| format!("reading {key} from the bucket failed: {e}"))
