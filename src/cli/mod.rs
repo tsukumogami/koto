@@ -372,7 +372,8 @@ pub enum Command {
 
         /// Set NAME=VALUE for the gates and actions this tick starts, and no
         /// later tick's (repeatable). NAME is one of CARGO_BUILD_JOBS,
-        /// CARGO_INCREMENTAL, RUSTUP_TOOLCHAIN.
+        /// CARGO_INCREMENTAL, RUSTUP_TOOLCHAIN, GOMAXPROCS (a positive whole
+        /// number), GOTOOLCHAIN (a toolchain name, not a path).
         #[arg(long = "tick-env", value_name = "NAME=VALUE")]
         tick_env: Vec<String>,
 

@@ -265,6 +265,14 @@ const OBSERVE: &str =
 /// A one-shot action that appends what it saw, then a gate that holds the
 /// state, so every tick runs the action's state again.
 fn observe_template() -> String {
+    holding_template(OBSERVE)
+}
+
+/// What a command saw of the two Go settings.
+const OBSERVE_GO: &str = r#"printf "%s %s\n" "${GOMAXPROCS-unset}" "${GOTOOLCHAIN-unset}""#;
+
+/// [`observe_template`]'s shape around any `observe` command.
+fn holding_template(observe: &str) -> String {
     format!(
         r#"---
 name: observe
@@ -273,11 +281,11 @@ initial_state: build
 states:
   build:
     default_action:
-      command: '{OBSERVE} >> OUT/action.txt'
+      command: '{observe} >> OUT/action.txt'
     gates:
       held:
         type: command
-        command: '{OBSERVE} >> OUT/gate.txt; false'
+        command: '{observe} >> OUT/gate.txt; false'
         overridable: false
     transitions:
       - target: done
@@ -517,6 +525,51 @@ fn a_relaunch_on_an_unflagged_tick_gets_the_recorded_environment() {
     assert_eq!(env.of_type("wf", "command_env_override").len(), 1);
 }
 
+/// A Go suite's job limit and toolchain reach the action and the gate of the
+/// tick that carries them, and a later tick without the flags gets neither.
+#[test]
+fn a_flagged_tick_gives_its_commands_the_go_settings_and_the_next_does_not() {
+    let env = Env::new();
+    env.init(
+        "wf",
+        &env.template("observe.md", &holding_template(OBSERVE_GO)),
+    );
+
+    let flagged = env.next(
+        &[],
+        "wf",
+        &[
+            "--tick-env",
+            "GOMAXPROCS=8",
+            "--tick-env",
+            "GOTOOLCHAIN=go1.24.1+auto",
+        ],
+    );
+    assert!(flagged.success, "{} {}", flagged.stdout, flagged.stderr);
+    assert_eq!(env.read_out("action.txt"), "8 go1.24.1+auto\n");
+    assert_eq!(env.read_out("gate.txt"), "8 go1.24.1+auto\n");
+    let overrides = env.of_type("wf", "command_env_override");
+    assert_eq!(overrides.len(), 1, "{overrides:?}");
+    let vars = &overrides[0]["payload"]["vars"];
+    assert_eq!(vars["GOMAXPROCS"], "8");
+    assert_eq!(vars["GOTOOLCHAIN"], "go1.24.1+auto");
+
+    // The caller sets both, so only the missing flags keep them out.
+    let caller = [("GOMAXPROCS", "3"), ("GOTOOLCHAIN", "local")];
+    let later = env.next(&caller, "wf", &[]);
+    assert!(later.success, "{} {}", later.stdout, later.stderr);
+    for file in ["action.txt", "gate.txt"] {
+        let seen = env.read_out(file);
+        assert_eq!(seen.lines().last(), Some("unset unset"), "{file}: {seen}");
+    }
+    let named = notice(&later.stdout).expect("a notice");
+    assert!(
+        named.contains("caller's GOMAXPROCS, GOTOOLCHAIN does not"),
+        "{named}"
+    );
+    assert_eq!(env.of_type("wf", "command_env_override").len(), 1);
+}
+
 // ---------------------------------------------------------------------------
 // what the flags refuse
 // ---------------------------------------------------------------------------
@@ -527,11 +580,16 @@ fn an_unknown_tick_env_name_is_refused_with_the_allowed_set() {
     let env = Env::new();
     env.init("wf", &env.template("observe.md", &observe_template()));
 
-    for arg in ["GH_TOKEN=x", "RUSTC_WRAPPER=/tmp/w", "CARGO_BUILD_JOBS"] {
+    for arg in [
+        "GH_TOKEN=x",
+        "RUSTC_WRAPPER=/tmp/w",
+        "GOFLAGS=-p=8",
+        "CARGO_BUILD_JOBS",
+    ] {
         let r = env.next(&[], "wf", &["--tick-env", arg]);
         assert!(!r.success, "{arg} accepted: {}", r.stdout);
         let text = format!("{}{}", r.stdout, r.stderr);
-        for allowed in ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTUP_TOOLCHAIN"] {
+        for allowed in koto_command::TICK_ENV_NAMES {
             assert!(
                 text.contains(allowed),
                 "{arg}: {allowed} not listed: {text}"
@@ -555,6 +613,36 @@ fn a_toolchain_path_in_rustup_toolchain_is_refused() {
 
     let r = env.next(&[], "wf", &["--tick-env", "RUSTUP_TOOLCHAIN=1.95.0"]);
     assert!(r.success, "{}", r.stderr);
+}
+
+/// A Go setting outside what its name takes is refused before anything runs,
+/// and the refusal says what the name takes without echoing the value.
+#[test]
+fn a_go_setting_outside_what_its_name_takes_is_refused() {
+    let env = Env::new();
+    env.init(
+        "wf",
+        &env.template("observe.md", &holding_template(OBSERVE_GO)),
+    );
+
+    for (arg, value, takes) in [
+        ("GOMAXPROCS=0", None, "positive whole number"),
+        ("GOMAXPROCS=-41973", Some("41973"), "positive whole number"),
+        ("GOMAXPROCS=", None, "positive whole number"),
+        ("GOMAXPROCS=s3cret", Some("s3cret"), "positive whole number"),
+        ("GOTOOLCHAIN=/tmp/s3cret", Some("s3cret"), "toolchain name"),
+    ] {
+        let r = env.next(&[], "wf", &["--tick-env", arg]);
+        assert_eq!(r.code, Some(2), "{arg}: {} {}", r.stdout, r.stderr);
+        let text = format!("{}{}", r.stdout, r.stderr);
+        assert!(text.contains(takes), "{arg}: {text}");
+        if let Some(value) = value {
+            assert!(!text.contains(value), "{arg}: {text}");
+        }
+    }
+    assert_eq!(env.read_out("action.txt"), "");
+    assert_eq!(env.read_out("gate.txt"), "");
+    assert!(env.of_type("wf", "command_env_override").is_empty());
 }
 
 /// No root is configured by default, so `--tick-path` is refused, naming the

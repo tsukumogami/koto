@@ -536,7 +536,16 @@ where
 /// The names `koto next --tick-env NAME=VALUE` may set for one tick's
 /// commands (koto#848). Build settings that hold no secret; nothing outside
 /// this list can be passed this way.
-pub const TICK_ENV_NAMES: [&str; 3] = ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTUP_TOOLCHAIN"];
+///
+/// `GOFLAGS` stays out: it can make Go run other programs (`-toolexec`,
+/// `-exec`), and `GOMAXPROCS` already sets Go's default `-p`.
+pub const TICK_ENV_NAMES: [&str; 5] = [
+    "CARGO_BUILD_JOBS",
+    "CARGO_INCREMENTAL",
+    "RUSTUP_TOOLCHAIN",
+    "GOMAXPROCS",
+    "GOTOOLCHAIN",
+];
 
 /// The user config key listing the directories `koto next --tick-path` may
 /// name a directory under. Read from the user config only, never a project
@@ -607,11 +616,9 @@ fn allowed_names() -> String {
 }
 
 /// The `--tick-env` arguments as `(name, value)` pairs, or why they're
-/// refused. A name must be in [`TICK_ENV_NAMES`] and given once; a
-/// `RUSTUP_TOOLCHAIN` value must name a toolchain, not a directory, since
-/// rustup reads a value with a path separator as a toolchain path. A
-/// refused argument's value is never echoed, and its name only when it is a
-/// valid variable name.
+/// refused. A name must be in [`TICK_ENV_NAMES`] and given once, and its
+/// value must pass [`check_tick_env_value`]. A refused argument's value is
+/// never echoed, and its name only when it is a valid variable name.
 pub fn parse_tick_env(args: &[String]) -> Result<Vec<(String, String)>, String> {
     let mut vars: Vec<(String, String)> = Vec::new();
     for arg in args {
@@ -635,16 +642,35 @@ pub fn parse_tick_env(args: &[String]) -> Result<Vec<(String, String)>, String> 
         if vars.iter().any(|(n, _)| n == name) {
             return Err(format!("--tick-env sets '{name}' more than once"));
         }
-        if name == "RUSTUP_TOOLCHAIN" && (value.contains('/') || value.contains('\\')) {
-            return Err(
-                "--tick-env RUSTUP_TOOLCHAIN takes a toolchain name, not a path; put a \
-                 toolchain's bin directory first with --tick-path instead"
-                    .to_string(),
-            );
-        }
+        check_tick_env_value(name, value)?;
         vars.push((name.to_string(), value.to_string()));
     }
     Ok(vars)
+}
+
+/// Why `value` is refused for the [`TICK_ENV_NAMES`] name `name`, without
+/// echoing it.
+///
+/// A toolchain variable must name a toolchain, not a directory: rustup reads
+/// a value with a path separator as a toolchain path. `GOMAXPROCS` must be a
+/// number Go will use: its runtime ignores, without a word, anything it
+/// can't read as a positive 32-bit integer, and then runs one job per core.
+fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
+    match name {
+        "RUSTUP_TOOLCHAIN" | "GOTOOLCHAIN" if value.contains(['/', '\\']) => Err(format!(
+            "--tick-env {name} takes a toolchain name, not a path; put a toolchain's bin \
+             directory first with --tick-path instead"
+        )),
+        "GOMAXPROCS" if !is_go_job_count(value) => Err(format!(
+            "--tick-env GOMAXPROCS takes a positive whole number, digits only, up to {}",
+            i32::MAX
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn is_go_job_count(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<i32>().is_ok_and(|n| n > 0)
 }
 
 /// The roots `--tick-path` accepts, from the `[command_env]
@@ -1441,6 +1467,69 @@ mod tests {
         for path in ["/tmp/evil", "../x/y", "a\\b"] {
             let arg = format!("RUSTUP_TOOLCHAIN={path}");
             assert!(parse_tick_env(&[arg]).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn tick_env_takes_gomaxprocs_only_as_a_number_go_will_use() {
+        for good in ["1", "8", "08", "2147483647"] {
+            assert_eq!(
+                parse_tick_env(&[format!("GOMAXPROCS={good}")]).unwrap(),
+                vec![("GOMAXPROCS".to_string(), good.to_string())]
+            );
+        }
+        let refusal = "--tick-env GOMAXPROCS takes a positive whole number, digits only, \
+                       up to 2147483647";
+        for bad in [
+            "",
+            "0",
+            "00",
+            "-1",
+            "+8",
+            "1.5",
+            " 8",
+            "8 ",
+            "0x8",
+            "s3cret",
+            "\u{0668}",
+            "2147483648",
+            "99999999999999999999",
+        ] {
+            // The whole message, so no refused value can be in it.
+            assert_eq!(
+                parse_tick_env(&[format!("GOMAXPROCS={bad}")]).unwrap_err(),
+                refusal,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tick_env_takes_gotoolchain_only_as_a_name() {
+        for good in [
+            "local",
+            "auto",
+            "path",
+            "go1.24.1",
+            "go1.25rc1",
+            "go1.21.1-custom",
+            "go1.24.1+auto",
+            "go1.24.1+path",
+            "local+auto",
+            "local+path",
+        ] {
+            assert_eq!(
+                parse_tick_env(&[format!("GOTOOLCHAIN={good}")]).unwrap(),
+                vec![("GOTOOLCHAIN".to_string(), good.to_string())]
+            );
+        }
+        for bad in ["/tmp/s3cret", "../s3cret", "go1.24.1/s3cret", "s3cret\\b"] {
+            let err = parse_tick_env(&[format!("GOTOOLCHAIN={bad}")]).unwrap_err();
+            assert!(
+                err.contains("GOTOOLCHAIN takes a toolchain name, not a path"),
+                "{err}"
+            );
+            assert!(!err.contains("s3cret"), "{err}");
         }
     }
 
