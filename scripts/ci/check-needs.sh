@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # check-needs.sh - the result rule of validate.yml's `validate` job
 #
-# `validate` needs six jobs and passes only when each one succeeded. The one
+# `validate` needs seven jobs and passes only when each one succeeded. The one
 # exception is Cloud Integration Tests (`cloud-integration`), which is skipped
 # on a draft pull request: with `--draft true` its `skipped` is accepted, and
 # the script says so in the log and the step summary, so nobody reads a green
 # check as the cloud tests having run. Every other result, `cancelled` and
 # `skipped` included, fails the check and is named.
 #
-# The six job names live here, so an edit that drops one from the workflow's
+# The seven job names live here, so an edit that drops one from the workflow's
 # arguments fails as a usage error instead of passing unchecked. The workflow
 # computes the draft flag; the script never reads a GitHub event payload.
 # scripts/ci/check-needs_test.sh runs it over the case matrix.
@@ -16,13 +16,13 @@
 # Usage: scripts/ci/check-needs.sh --draft <true|false> <job>=<result>...
 #   --draft is required. Only the literal `true` means a draft pull request;
 #   any other value, empty included, means not a draft.
-#   One <job>=<result> per needed job, each of the six exactly once.
+#   One <job>=<result> per needed job, each of the seven exactly once.
 # Exit code: 0 every result accepted; 1 a result was not accepted;
 # 2 usage error (no --draft, a job missing, repeated or unknown, or an
 # argument without `=`).
 set -u
 
-jobs="tests static-checks debug-suites msrv release-suites cloud-integration"
+jobs="tests static-checks debug-suites msrv macos-build release-suites cloud-integration"
 exempt_line="Cloud Integration Tests was skipped and is exempt because this pull request is a draft"
 
 usage() {
