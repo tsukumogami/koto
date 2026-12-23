@@ -11031,6 +11031,35 @@ fn handle_next(
     );
 }
 
+/// The bytes of `name`'s compiled template: the file the log records, or,
+/// when this host doesn't have it, the session's own copy in the bucket. The
+/// recorded path is one on the machine that created the session, so on any
+/// other machine it is usually missing (koto#1170), or in a home this user
+/// can't enter, which `exists` also answers `false` for. A file that is there
+/// and can't be read is still reported, not worked around.
+///
+/// For a command that reads the template and runs nothing from it. `koto
+/// next` keeps its own read: it runs the template's commands, and takes them
+/// from the bucket only after `koto session import --trust-template`.
+fn read_recorded_template(
+    backend: &dyn SessionBackend,
+    name: &str,
+    machine_state: &crate::engine::types::MachineState,
+) -> std::result::Result<Vec<u8>, String> {
+    std::fs::read(&machine_state.template_path).or_else(|e| {
+        if std::path::Path::new(&machine_state.template_path).exists() {
+            return Err(e.to_string());
+        }
+        match backend.stored_template(name, &machine_state.template_hash) {
+            Ok(Some(bytes)) => Ok(bytes),
+            Ok(None) => Err(e.to_string()),
+            Err(stored) => Err(format!(
+                "{e}; the session's copy in the bucket can't be used: {stored:#}"
+            )),
+        }
+    })
+}
+
 /// Handle the `koto decisions record` command.
 ///
 /// Appends a `DecisionRecorded` event to the state file without running
@@ -11099,7 +11128,7 @@ fn handle_decisions_record(backend: &Backend, name: String, with_data: String) -
     };
 
     // Verify template hash
-    let template_bytes = match std::fs::read(&machine_state.template_path) {
+    let template_bytes = match read_recorded_template(backend, &name, &machine_state) {
         Ok(b) => b,
         Err(e) => {
             exit_with_error_code(
@@ -11458,7 +11487,7 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
     };
 
     // Load the compiled template to determine terminal status.
-    let template_bytes = match std::fs::read(&machine_state.template_path) {
+    let template_bytes = match read_recorded_template(backend, name, &machine_state) {
         Ok(b) => b,
         Err(e) => {
             exit_with_error_code(
@@ -12026,7 +12055,7 @@ fn annotate_children_with_batch_view(
                 match derive_machine_state(&header, &events, &backend.session_dir(parent_name)) {
                     Some(machine_state) => {
                         let compiled_opt: Option<CompiledTemplate> =
-                            std::fs::read(&machine_state.template_path)
+                            read_recorded_template(backend, parent_name, &machine_state)
                                 .ok()
                                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
                         compiled_opt.and_then(|compiled| {
@@ -12201,7 +12230,7 @@ fn handle_cancel(
     };
 
     // Load template to check terminal status.
-    let template_bytes = match std::fs::read(&machine_state.template_path) {
+    let template_bytes = match read_recorded_template(backend, name, &machine_state) {
         Ok(b) => b,
         Err(e) => {
             exit_with_error_code(

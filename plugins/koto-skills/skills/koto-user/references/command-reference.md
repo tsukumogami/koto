@@ -373,6 +373,8 @@ Returns read-only state metadata for a workflow. No gates are evaluated, no acti
 }
 ```
 
+Under the cloud backend `koto status` also works on a machine that didn't create the session: when the file at `template_path` isn't there, koto reads the session's copy from the bucket and checks its hash. `koto cancel`, `koto decisions record` and `koto workflows --children` do the same. `koto next` doesn't, and exits 3 with `template_error`: to continue the session on that machine, use `koto session import`.
+
 A session koto removed itself (at its success terminal, or with its parent) still answers, exit 0, from the finished record koto wrote before removing it: `current_state`, `is_terminal: true` and `result` mean what they do for a kept terminal session, plus `removed: true`, `finished_at`, `session_id` and `execution_dir`. It has no `template_path`, `template_hash`, `batch` or `leg`, since no session is left to read them from. A child cancelled before its parent removed it also carries `status: "cancelled"` and a null `result`, and a result too large for the record carries `result_truncated: true` with only its `status` and `summary`. `not found` (exit 2) means no session and no record; see `error-handling.md`.
 
 A run an older koto closed as replaced by another run carries `replaced_by`, naming its replacement: continue there. When it stands cancelled, which the close makes it unless it had finished, it reads `is_terminal: true` and `status: "cancelled"` with no `result`, though it still shows the `directive` and `expects` of the state it was cancelled in; don't act on them, since every write to it is refused. A run replaced after it finished keeps its `result`. A replaced child its parent removed keeps `replaced_by` in its finished record.

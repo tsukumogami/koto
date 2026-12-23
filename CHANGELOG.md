@@ -932,6 +932,18 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto status` works on a machine that didn't create the session
+  ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
+  cloud backend it exited 3 with `failed to read template: No such file or
+  directory` there, because the log records the compiled template at a path in
+  the creating machine's koto home. When that file is missing, `koto
+  status`, `koto cancel` and `koto decisions record` now read the copy koto
+  pushed to the bucket at `koto init`, and refuse one whose hash isn't the
+  session's. `koto status <parent>` and `koto workflows --children` do the
+  same for each child's template, so a finished child reads as finished.
+  Nothing downloaded is kept, and `koto next` still takes a template from the
+  bucket only through `koto session import --trust-template`.
+
 - **A takeover from another workspace records its back-reference beside the
   old run.** Under the cloud backend, `koto init <new> --continues <old>
   --supersede` run from a workspace other than the old run's fenced the old
