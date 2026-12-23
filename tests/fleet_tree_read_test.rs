@@ -1054,7 +1054,7 @@ fn raisers_looked_up_past_a_passed_deadline_are_named_not_waited_for() {
     p.s3.set_latency(std::time::Duration::from_millis(500));
     let read = p.a.ok(&owner_read(
         &p.top,
-        &["--format", "v1", "--deadline-secs", "30"],
+        &["--format", "v1", "--deadline-secs", "36"],
     ));
     assert_eq!(identities(&read).len(), 40);
     let late: Vec<&Value> = unread(&read)

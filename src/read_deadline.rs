@@ -214,6 +214,8 @@ mod tests {
         let passed = DeadlineArgs {
             deadline_secs: Some(120),
         };
-        assert!(passed.left().is_some());
+        let left = passed.left().unwrap();
+        assert!(left <= Duration::from_secs(120), "{left:?}");
+        assert!(left > Duration::from_secs(60), "{left:?}");
     }
 }

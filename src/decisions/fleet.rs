@@ -66,6 +66,9 @@ pub struct Deadlines {
     /// they all wait their turn in the walk's queue isn't the subtree's.
     pub subtree: Duration,
     /// The longest the whole listing takes, counted from the walk's start.
+    /// One longer than [`DEADLINES`]' also says the caller asked for more
+    /// time: the read then names each raiser it couldn't look up, which
+    /// fails the gate, where it otherwise passes over it.
     pub listing: Duration,
 }
 
@@ -114,9 +117,12 @@ impl Deadlines {
 
     /// The longest until the read stops looking for where raisers stand,
     /// counted from the walk's start: half of what the listing left of the
-    /// caller's deadline, so the read still answers, naming the raisers it
-    /// didn't look for, before the command's own deadline ends it with
-    /// nothing. `None` under [`DEADLINES`], when no caller asked for more.
+    /// caller's deadline, which leaves the other half to answer in, naming
+    /// the raisers it didn't look for, before the command's own deadline
+    /// ends the read with nothing. A lookup under way is waited for, four
+    /// requests of 3 s at most, so against a bucket that stalls only a
+    /// deadline of about 120 s or more is sure to leave enough. `None`
+    /// under [`DEADLINES`], when no caller asked for more.
     fn lookups(&self) -> Option<Duration> {
         (self.listing > DEADLINES.listing).then(|| self.listing + self.listing / 8)
     }
@@ -1228,8 +1234,8 @@ fn open_positions_with(
 ) -> Combined {
     let this_machine = shown(&crate::session::version::machine_name());
     let clock = Clock::start(deadlines);
-    // The aimed records this koto can't read, wherever they were found;
-    // each one at a listed question names its branch unread.
+    // The aimed records koto read and doesn't understand, wherever they
+    // were found; each one at a listed question names its branch unread.
     let mut odd: Vec<OddAimed> = Vec::new();
     let local_list = read::local_sessions(backend);
     let local_names: BTreeSet<String> = local_list.iter().cloned().collect();
@@ -1491,9 +1497,10 @@ fn open_positions_with(
     let mut open = candidates(&index, &runs, &members, &want);
     open.sort_by(|a, b| questions::order_key(a.body).cmp(&questions::order_key(b.body)));
 
-    // This host's records aimed at a listed question that this koto can't
-    // read: found through the holders' directories, as the bucket's index
-    // finds them elsewhere.
+    // This host's records aimed at a listed question that koto couldn't
+    // get, which go straight to `unread`, and those it doesn't understand,
+    // which go to `odd`: found through the holders' directories, as the
+    // bucket's index finds them elsewhere.
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
@@ -1646,8 +1653,10 @@ fn open_positions_with(
 
 /// [`questions::Placed`] whose lookups stop at `end`, keeping each raiser
 /// whose lookup didn't finish, with the reason. A read under way at `end`,
-/// a request or a few, is waited for. With no `end` a lookup that fails is
-/// passed over, as `Placed` does.
+/// a request or a few, is waited for. Each request gets the 3 s every tree
+/// read gives one, however long the caller waits: only the walk's own
+/// requests lengthen. With no `end` a lookup that fails is passed over, as
+/// `Placed` does.
 struct Timed<'a> {
     placed: questions::Placed<'a>,
     /// Each walked session's name and [`Node::linked_at`].

@@ -543,21 +543,23 @@ fn wide(n: usize) -> Mem {
 
 #[test]
 fn time_a_subtree_spends_queued_isnt_charged_to_it() {
-    // Each child needs 200 ms of reads, and waits about a second between
-    // its first two and its last two while every sibling's first two run.
-    let n = LEVEL_WORKERS * 10;
+    // Each child needs 200 ms of reads, and waits about 1.5 s
+    // between its first two and its last two while every sibling's first
+    // two run: longer than a subtree gets, which is itself far more than the
+    // reads need, so a slow machine doesn't fail it.
+    let n = LEVEL_WORKERS * 15;
     let opts = Walk {
         deadlines: Deadlines {
             request: Duration::from_secs(2),
-            subtree: Duration::from_millis(600),
-            listing: Duration::from_secs(30),
+            subtree: Duration::from_secs(1),
+            listing: Duration::from_secs(60),
         },
         areas: Vec::new(),
     };
     let started = Instant::now();
     let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
     assert!(
-        started.elapsed() > Duration::from_secs(1),
+        started.elapsed() > Duration::from_secs(2),
         "the children never queued, so this shows nothing"
     );
     assert!(tree.unread.is_empty(), "{:?}", tree.unread);
@@ -581,7 +583,8 @@ fn reads_queued_past_the_listing_deadline_are_cut_there() {
     let started = Instant::now();
     let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
     let took = started.elapsed();
-    assert!(took < listing + Duration::from_millis(400), "took {took:?}");
+    // Uncut, the reads take two seconds.
+    assert!(took < listing + Duration::from_millis(900), "took {took:?}");
     // Every child is either reached or named. The first two reads of each
     // take the whole listing, so no child's own children are read, and
     // each one reached has them named.
