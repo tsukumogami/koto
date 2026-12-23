@@ -64,6 +64,7 @@ jobs:
         static-checks
         debug-suites
         MSRV (rust-version)
+        macOS build and clippy
         release-suites
         Cloud Integration Tests
         validate

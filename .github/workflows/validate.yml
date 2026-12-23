@@ -30,8 +30,8 @@ concurrency:
 # that job's list under scripts/ci/; the header of scripts/ci/run-suites.sh
 # has the format. A check gets a job of its own only when it needs another
 # toolchain, a secret, or a condition on the whole job. A new job goes in the
-# `validate` job's `needs`, in its result check, and in the job list of
-# scripts/ci/check-needs.sh.
+# `validate` job's `needs`, in its result check, in the job list of
+# scripts/ci/check-needs.sh, and in prepare-release.yml's required-checks.
 jobs:
   # The suite runs once, under coverage instrumentation, with nextest giving
   # each test its own process, split across the partitions below by nextest's
