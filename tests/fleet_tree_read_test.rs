@@ -902,3 +902,43 @@ fn the_family_read_of_a_thousand_sessions_takes_under_half_a_second() {
         "took {best:?}"
     );
 }
+
+/// The unread parts of `read` by reason, for a failure's message.
+fn unread_reasons(parts: &[Value]) -> std::collections::BTreeMap<String, usize> {
+    let mut by = std::collections::BTreeMap::new();
+    for u in parts {
+        *by.entry(u["reason"].as_str().unwrap_or_default().to_string())
+            .or_default() += 1;
+    }
+    by
+}
+
+#[test]
+fn a_large_deadline_reads_every_child_of_a_wide_tree() {
+    let p = pair();
+    p.b.ask(&p.child, "which-region", "person:owner");
+    widen(&p, 150);
+    p.s3.set_latency(std::time::Duration::from_millis(300));
+    let read = p.a.ok(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        &p.top,
+        "--format",
+        "v1",
+        "--deadline-secs",
+        "300",
+    ]);
+    let unread = unread(&read);
+    assert!(
+        unread.is_empty(),
+        "{} of 150 children listed, {} parts unread: {:#?}",
+        identities(&read).len(),
+        unread.len(),
+        unread_reasons(unread)
+    );
+    let listed: std::collections::BTreeSet<String> = identities(&read).into_iter().collect();
+    assert_eq!(listed.len(), 150);
+}
