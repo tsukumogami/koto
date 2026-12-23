@@ -675,7 +675,7 @@ impl LocalBackend {
 
     /// Return the `ctx/` directory path for a session.
     fn ctx_dir(&self, session: &str) -> PathBuf {
-        self.base_dir.join(session).join(CTX_DIR)
+        self.session_path(session).join(CTX_DIR)
     }
 
     /// Return the manifest path for a session's context store.
@@ -2315,13 +2315,14 @@ mod tests {
     #[test]
     fn an_invalid_id_resolves_to_no_directory() {
         let tmp = TempDir::new().unwrap();
-        let backend = test_backend(tmp.path());
+        let backend = test_backend(&tmp.path().join("root/sessions"));
         for id in ["", ".", "..", "a/..", "a/b", "/abs"] {
             let dir = backend.session_dir(id);
             assert!(std::fs::create_dir_all(&dir).is_err(), "{id:?}");
             assert!(std::fs::write(dir.join("x"), "x").is_err(), "{id:?}");
             assert!(std::fs::write(backend.state_path(id), "x").is_err());
             assert!(!backend.exists(id), "{id:?}");
+            assert!(ContextStore::add(&backend, id, "k", b"x").is_err());
         }
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }

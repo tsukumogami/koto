@@ -33,6 +33,9 @@ const VERBS: &[&str] = &[
     "cancel {}",
     "rewind {}",
     "workflows --children {}",
+    "workflows publish --dir /tmp/x --session {}",
+    "dashboard {} --once",
+    "__run-action {} r",
     "context get {} k",
     "context exists {} k",
     "context list {}",
@@ -55,7 +58,21 @@ const VERBS: &[&str] = &[
     "decisions reverse s 000000000001 --in {} --reason r",
     "decisions moot {} 000000000001 --in s --reason r",
     "decisions moot s 000000000001 --in {} --reason r",
+    "decisions answer {} 000000000001 --in s",
+    "decisions answer s 000000000001 --in {}",
+    "decisions readdress {} 000000000001 --in s",
+    "decisions readdress s 000000000001 --in {}",
+    "decisions carry {} 000000000001 --in s",
+    "decisions carry s 000000000001 --in {}",
+    "decisions settle-on-intent {} 000000000001 --in s",
+    "decisions settle-on-intent s 000000000001 --in {}",
     "decisions inherit s/000000000001 --in {}",
+    "decisions inherit {}/000000000001 --in s",
+    "decisions dismiss s/000000000001 --in {}",
+    "decisions dismiss {}/000000000001 --in s",
+    "decisions history {}/000000000001",
+    "review record {} doc-checks --file /dev/null",
+    "decider answer {} --gate g --criterion c --answer pass",
     "decisions content write {} 000000000001 --file /dev/null",
     "overrides list {}",
     "overrides record {} --gate g --rationale r",
@@ -76,8 +93,12 @@ const VERBS: &[&str] = &[
     "session start {} --parent p --needs-agent",
     "session start c --parent {} --needs-agent",
     "session anchor observe --anchor {} --key k",
+    "session anchor correct --anchor {} --old  --new b",
+    "session anchor correct --anchor a --old  --new {}",
     "session import {} --from /tmp/elsewhere",
     "session replace {} --from /tmp/elsewhere --as b",
+    "session link s --dispatched-by {}",
+    "session link s --adopted-by {}",
     "wait set {} --items [{\"kind\":\"ci\"}]",
     "wait clear {}",
     "wait show {}",
@@ -117,6 +138,10 @@ impl Host {
     }
 
     fn run(&self, args: &[String]) -> std::process::Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn command(&self, args: &[String]) -> assert_cmd::Command {
         let mut cmd = koto_command::koto();
         for (name, _) in std::env::vars_os() {
             let text = name.to_string_lossy();
@@ -135,9 +160,8 @@ impl Host {
             .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
             .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
             .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        cmd
     }
 }
 
@@ -204,6 +228,22 @@ fn every_verb_refuses_an_invalid_name_before_any_request_or_write() {
         faults.len(),
         faults.join("\n")
     );
+}
+
+/// `koto workflows publish` takes its session from the environment when no
+/// flag names it, and an empty variable is an invalid name like any other.
+#[test]
+fn publish_refuses_an_empty_host_session_from_the_environment() {
+    let host = Host::new();
+    let args = ["workflows", "publish", "--dir", "/tmp/x"].map(String::from);
+    let out = host
+        .command(&args)
+        .env("KOTO_WORKFLOWS_HOST_SESSION", "")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(host.s3.requests().len(), 0);
+    assert!(entries(&host.sessions()).is_empty());
 }
 
 /// A refusal keeps the shape the verb's other errors have, so a caller that

@@ -12,9 +12,9 @@
 
 use super::read_error::ReadRefusal;
 use super::{
-    decider, decisions, disputes, exit_with_error_code, init_entry, overrides, request, review,
-    session_anchor, wait, Command, ContextCommand, DecisionsSubcommand, SessionCommand,
-    WorkspaceCommand, EXIT_CALLER_ERROR,
+    decider, decisions, decisions_handoff, disputes, exit_with_error_code, init_entry, overrides,
+    request, review, session_anchor, wait, Command, ContextCommand, DecisionsSubcommand,
+    SessionCommand, WorkflowsAction, WorkspaceCommand, EXIT_CALLER_ERROR,
 };
 use crate::discover::validate_workflow_name;
 
@@ -36,7 +36,18 @@ pub(super) fn refuse_invalid_names(command: &Command) {
             init_entry::refuse_name(leg.as_ref(), message);
         }
     }
-    let Some(message) = names.iter().find_map(|name| problem(name)) else {
+    // These two name the raiser's session inside a question's identity.
+    if let Command::Decisions {
+        subcommand:
+            DecisionsSubcommand::Inherit { identity, .. }
+            | DecisionsSubcommand::Dismiss { identity, .. },
+    } = command
+    {
+        decisions_handoff::parse_identity(identity, verb);
+    }
+    let from_environment = host_session(command);
+    let mut names = names.into_iter().chain(from_environment.as_deref());
+    let Some(message) = names.find_map(problem) else {
         return;
     };
     let message = match command {
@@ -62,6 +73,18 @@ pub(super) fn refuse_invalid_names(command: &Command) {
         }),
     };
     exit_with_error_code(body, EXIT_CALLER_ERROR)
+}
+
+/// The session `koto workflows publish` takes from the environment when
+/// `--session` isn't given.
+fn host_session(command: &Command) -> Option<String> {
+    match command {
+        Command::Workflows {
+            action: Some(WorkflowsAction::Publish { session: None, .. }),
+            ..
+        } => std::env::var("KOTO_WORKFLOWS_HOST_SESSION").ok(),
+        _ => None,
+    }
 }
 
 /// Why `name` can't be a session's, `None` when it can. A name with the `~`
@@ -105,8 +128,16 @@ fn names(command: &Command) -> (&'static str, Vec<&str>) {
         Command::Cancel { name, .. } => ("cancel", vec![name]),
         Command::Rewind { name, .. } => ("rewind", vec![name]),
         Command::Status { name, .. } => ("status", vec![name]),
-        Command::RunAction { session, .. } => ("run-action", vec![session]),
-        Command::Workflows { children, .. } => ("workflows", opt(children)),
+        Command::RunAction { session, .. } => ("__run-action", vec![session]),
+        Command::Workflows {
+            action: Some(WorkflowsAction::Publish { session, .. }),
+            ..
+        } => ("workflows publish", opt(session)),
+        Command::Workflows {
+            children,
+            action: None,
+            ..
+        } => ("workflows", opt(children)),
         Command::Dashboard(args) => ("dashboard", opt(&args.name)),
         Command::Session { subcommand } => match subcommand {
             SessionCommand::Start { name, parent, .. } => ("session start", vec![name, parent]),
