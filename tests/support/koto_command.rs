@@ -57,7 +57,13 @@ pub const SESSION_ENV_PREFIX: &str = "KOTO_SESSION_";
 /// `CARGO_INCREMENTAL`) would change every response a test compares. Every
 /// command built here has them removed; a test about them sets them on the
 /// command it gets back.
-pub const TICK_ENV_NAMES: [&str; 3] = ["CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "RUSTUP_TOOLCHAIN"];
+pub const TICK_ENV_NAMES: [&str; 5] = [
+    "CARGO_BUILD_JOBS",
+    "CARGO_INCREMENTAL",
+    "RUSTUP_TOOLCHAIN",
+    "GOMAXPROCS",
+    "GOTOOLCHAIN",
+];
 
 /// The `KOTO_SESSION_*` names set in this process's environment, which a
 /// child would otherwise inherit.
