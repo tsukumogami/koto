@@ -452,17 +452,10 @@ fn closes_a_loop(backend: &Backend, succ: &str, pred: &str) -> bool {
 }
 
 /// Run `koto init --supersede`. Prints one JSON object on success; every
-/// refusal prints its error and exits.
+/// refusal prints its error and exits. `name_guard` has already refused an
+/// invalid name.
 pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
     let SupersedeArgs { name, pred, .. } = *args;
-    if let Err(msg) = crate::discover::validate_workflow_name(name) {
-        refuse(
-            "invalid_usage",
-            msg,
-            super::EXIT_CALLER_ERROR,
-            serde_json::Value::Null,
-        );
-    }
     if name == pred {
         refuse(
             "self",

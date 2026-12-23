@@ -495,7 +495,7 @@ impl SessionBackend for LocalBackend {
         validate_session_id(from)?;
         validate_session_id(to)?;
 
-        let from_dir = self.base_dir.join(from);
+        let from_dir = self.session_path(from);
         let from_state = from_dir.join(state_file_name(from));
 
         // Source must exist (directory + state file).
@@ -505,7 +505,7 @@ impl SessionBackend for LocalBackend {
             from
         );
 
-        let to_dir = self.base_dir.join(to);
+        let to_dir = self.session_path(to);
 
         // Target must NOT exist (collision guard).
         anyhow::ensure!(!to_dir.exists(), "target session '{}' already exists", to);

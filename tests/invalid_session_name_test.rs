@@ -29,6 +29,7 @@ const INVALID: [&str; 6] = ["", ".", "..", "a/..", "../escape", "Bad Name"];
 /// Every verb that takes a session name, with `{}` where the name goes.
 const VERBS: &[&str] = &[
     "status {}",
+    "--workspace 0123456789abcdef status {}",
     "next {}",
     "cancel {}",
     "rewind {}",

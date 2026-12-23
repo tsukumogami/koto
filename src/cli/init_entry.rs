@@ -548,11 +548,8 @@ pub(crate) struct InitArgs<'a> {
 
 /// Run `koto init` with `--vars-file` or any entry flag.
 pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) -> Result<()> {
+    // `name_guard` has already refused an invalid name.
     let name = args.name;
-    if let Err(msg) = crate::discover::validate_workflow_name(name) {
-        refuse_name(entry.koto_leg.as_ref(), msg);
-    }
-
     let template_path = Path::new(args.template);
     let mut cache = TemplateCompileCache::new();
     let (compiled, hash) = match init_child::compile_for_init(template_path, &mut cache) {

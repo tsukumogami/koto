@@ -2661,19 +2661,22 @@ fn warn_koto_home_backend_ignored(config: &crate::config::KotoConfig) {
     }
 }
 
+/// The session `koto workflows publish` records in when `--session` isn't
+/// given.
+fn workflows_host_session() -> Option<String> {
+    std::env::var("KOTO_WORKFLOWS_HOST_SESSION").ok()
+}
+
 /// Dispatch `koto workflows <action>` sub-commands.
 fn handle_workflows_action(action: WorkflowsAction) -> Result<()> {
     match action {
         WorkflowsAction::Publish { dir, session } => {
             let backend = build_backend()?;
-            let session_id = match session {
-                Some(s) => s,
-                None => std::env::var("KOTO_WORKFLOWS_HOST_SESSION").map_err(|_| {
-                    anyhow::anyhow!(
-                        "workflows publish: --session is required unless KOTO_WORKFLOWS_HOST_SESSION is set"
-                    )
-                })?,
-            };
+            let session_id = session.or_else(workflows_host_session).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "workflows publish: --session is required unless KOTO_WORKFLOWS_HOST_SESSION is set"
+                )
+            })?;
             crate::workflows_surface::publish_explicit_location(
                 &backend,
                 &backend,
@@ -5069,8 +5072,8 @@ fn handle_init(
     Ok(())
 }
 
-/// [`handle_init`]'s work short of printing: check the name, create the
-/// session, record its intent, continues relation and dispatched-by link,
+/// [`handle_init`]'s work short of printing, for a name `name_guard` has
+/// passed: create the session, record its intent, continues relation and dispatched-by link,
 /// and return its initial state with the environment report. A refusal
 /// prints its error and exits, as `koto init` always has. `session_id`, for
 /// a top-level session only, is the header's id instead of a fresh one.
@@ -5088,18 +5091,6 @@ pub(crate) fn create_session(
     continues: Option<&session::ContinuesTarget>,
     session_id: Option<&str>,
 ) -> Result<(String, Option<crate::engine::command_env::RecordReport>)> {
-    // Validate workflow name before any filesystem operation.
-    if let Err(msg) = crate::discover::validate_workflow_name(name) {
-        exit_with_error_code(
-            serde_json::json!({
-                "error": msg,
-                "command": "init",
-                "allowed_pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
-            }),
-            2,
-        );
-    }
-
     // Validate parent workflow exists, if specified.
     if let Some(parent_name) = parent {
         if !backend.exists(parent_name) {
@@ -5297,8 +5288,8 @@ pub(crate) fn create_session(
 /// `--template` file path.
 ///
 /// Error mapping:
-/// - invalid workflow name / variable-resolution failure → exit 2 (caller
-///   error), matching the file path.
+/// - variable-resolution failure → exit 2 (caller error), matching the file
+///   path. `name_guard` has already refused an invalid name.
 /// - already-exists → exit 1 with the same "already exists" guidance.
 /// - strict-validation / compile failure → exit 1; the message is the
 ///   compiler's verbatim error, which names the failing element (state /
@@ -5317,19 +5308,6 @@ fn handle_init_inline(
     legacy_environment: bool,
     created: &dyn Fn(),
 ) -> Result<()> {
-    // Validate workflow name before any filesystem operation. Guards
-    // `<name>` against path traversal (no `/`, `..`, or `~`).
-    if let Err(msg) = crate::discover::validate_workflow_name(name) {
-        exit_with_error_code(
-            serde_json::json!({
-                "error": msg,
-                "command": "init",
-                "allowed_pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
-            }),
-            2,
-        );
-    }
-
     // Best-effort collision pre-check (the atomic init_state_file inside
     // the seam is still authoritative for the racers case).
     if exists_or_refuse(backend, name, "init") {

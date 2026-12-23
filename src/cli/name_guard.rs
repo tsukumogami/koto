@@ -6,20 +6,19 @@
 //! refused here, in the error shape the verb's other errors have.
 //!
 //! [`names`] has no catch-all arm, so a new verb doesn't compile until the
-//! names it takes are listed. The storage layer has its own guard for names
+//! names it takes are listed. A new flag on an existing verb does compile, so
+//! add one that takes a session name here by hand. The storage layer has its own guard for names
 //! that come from anywhere else: `LocalBackend` resolves no invalid name to
 //! the sessions directory.
 
 use super::read_error::ReadRefusal;
 use super::{
     decider, decisions, decisions_handoff, disputes, exit_with_error_code, init_entry, overrides,
-    request, review, session_anchor, wait, Command, ContextCommand, DecisionsSubcommand,
-    SessionCommand, WorkflowsAction, WorkspaceCommand, EXIT_CALLER_ERROR,
+    request, review, session_anchor, wait, workflows_host_session, Command, ContextCommand,
+    DecisionsSubcommand, SessionCommand, WorkflowsAction, WorkspaceCommand, EXIT_CALLER_ERROR,
 };
 use crate::discover::validate_workflow_name;
-
-/// The longest name a session can have, as `validate_workflow_name` bounds it.
-const MAX_NAME_LENGTH: usize = 255;
+use koto_session_reader::decisions::MAX_NAME_LENGTH;
 
 /// Refuse `command` when a session name it takes can't be a session's.
 /// Called before the version floor's listing and the store guard.
@@ -82,7 +81,7 @@ fn host_session(command: &Command) -> Option<String> {
         Command::Workflows {
             action: Some(WorkflowsAction::Publish { session: None, .. }),
             ..
-        } => std::env::var("KOTO_WORKFLOWS_HOST_SESSION").ok(),
+        } => workflows_host_session(),
         _ => None,
     }
 }
@@ -102,8 +101,9 @@ fn problem(name: &str) -> Option<String> {
 ///
 /// Left out are the values a verb checks itself before any request: a
 /// decision filter, a harness session's id, the dispatcher `anchor correct`
-/// expects (`--old`, empty for none), and the names of the reads that
-/// open no backend and already refuse an invalid one in their own words.
+/// expects (`--old`, empty for none), and the names of the reads that already
+/// refuse an invalid one in their own words (`session chain`, `decisions
+/// raised` and the like).
 fn names(command: &Command) -> (&'static str, Vec<&str>) {
     fn opt(name: &Option<String>) -> Vec<&str> {
         name.as_deref().into_iter().collect()
