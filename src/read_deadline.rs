@@ -28,8 +28,8 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The deadline when the caller passes none: twice the longest timeout
 /// koto gives a single bucket request (60 s), so one slow request that
@@ -46,29 +46,37 @@ pub const CODE: &str = "read_deadline";
 
 /// `--deadline-secs`, flattened into each read-only decisions command that
 /// can reach the bucket.
-#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeadlineArgs {
-    /// Seconds the whole read may take. Past it the command prints only a
-    /// `read_deadline` error naming the sessions the bucket didn't answer
-    /// for, and exits 4
+    /// Seconds the whole read may take, 120 when not passed. Past it the
+    /// command prints only a `read_deadline` error naming the sessions the
+    /// bucket didn't answer for, and exits 4. For `decisions open --person
+    /// --at`, 27 or more also lengthens the limits of its tree read
     #[arg(
         long = "deadline-secs",
         value_name = "SECS",
-        default_value_t = DEFAULT_DEADLINE_SECS,
         value_parser = clap::value_parser!(u64).range(1..)
     )]
-    pub deadline_secs: u64,
+    pub deadline_secs: Option<u64>,
 }
 
-impl Default for DeadlineArgs {
-    fn default() -> Self {
-        DeadlineArgs {
-            deadline_secs: DEFAULT_DEADLINE_SECS,
-        }
+impl DeadlineArgs {
+    /// The deadline the command runs under.
+    pub fn secs(&self) -> u64 {
+        self.deadline_secs.unwrap_or(DEFAULT_DEADLINE_SECS)
+    }
+
+    /// What is left of the deadline the caller passed; `None` when it
+    /// passed none.
+    pub fn left(&self) -> Option<Duration> {
+        let passed = Duration::from_secs(self.deadline_secs?);
+        let gone = ARMED_AT.get().map_or(Duration::ZERO, Instant::elapsed);
+        Some(passed.saturating_sub(gone))
     }
 }
 
 static ARMED: AtomicBool = AtomicBool::new(false);
+static ARMED_AT: OnceLock<Instant> = OnceLock::new();
 static ASKED: AtomicUsize = AtomicUsize::new(0);
 static ANSWERED: AtomicUsize = AtomicUsize::new(0);
 /// Taken by whichever of the command and the watchdog speaks first; `true`
@@ -81,6 +89,7 @@ pub fn arm(command: &'static str, secs: u64) {
     if ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _ = ARMED_AT.set(Instant::now());
     // A watchdog that can't be started leaves the read unbounded, as it
     // was before the deadline existed; that is no reason to refuse it.
     let _ = std::thread::Builder::new()
@@ -195,7 +204,18 @@ mod tests {
 
     #[test]
     fn the_default_is_120_seconds() {
-        assert_eq!(DeadlineArgs::default().deadline_secs, 120);
+        assert_eq!(DeadlineArgs::default().secs(), 120);
         assert_eq!(EXIT_READ_DEADLINE, 4);
+    }
+
+    #[test]
+    fn only_a_passed_deadline_has_time_left() {
+        assert_eq!(DeadlineArgs::default().left(), None);
+        let passed = DeadlineArgs {
+            deadline_secs: Some(120),
+        };
+        let left = passed.left().unwrap();
+        assert!(left <= Duration::from_secs(120), "{left:?}");
+        assert!(left > Duration::from_secs(60), "{left:?}");
     }
 }
