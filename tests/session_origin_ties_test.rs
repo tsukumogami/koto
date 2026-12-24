@@ -942,6 +942,266 @@ fn a_resume_under_a_new_id_shows_the_anchor_it_passed_over() {
     );
 }
 
+// ===== What the list needs before it reads as complete =====
+
+/// Open an anchor with no process, as a program that isn't the start hook
+/// does, or a hook that couldn't work it out.
+fn open_without_process(dir: &Path, name: &str, source: &str) {
+    let harness = format!("--harness-session={name}");
+    let source = format!("--source={source}");
+    koto(dir, &["session", "anchor", "open", &harness, &source]);
+}
+
+const NOT_CHECKED: &str = "unknown null skipped anchors not checked -";
+
+/// With no process there is nothing to look for the session's earlier
+/// anchors by, whichever start left it out.
+#[test]
+fn a_start_with_no_process_says_that_skipped_anchors_werent_checked() {
+    // Created without one.
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "manager-1", "startup", &token(200), None);
+    open_without_process(dir, "manager-2", "startup");
+    assert_eq!(shown(&ties(dir, "anchor-manager-2")), [NOT_CHECKED]);
+
+    // Resumed without one.
+    open(dir, "worker", "startup", &token(201), None);
+    assert!(ties(dir, "anchor-worker").is_empty());
+    open_without_process(dir, "worker", "resume");
+    assert_eq!(shown(&ties(dir, "anchor-worker")), [NOT_CHECKED]);
+}
+
+/// Two starts that name no process aren't known to be in the same one.
+#[test]
+fn a_resume_with_no_process_isnt_taken_for_the_start_that_had_none() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open_without_process(dir, "manager-1", "startup");
+    open_without_process(dir, "manager-1", "resume");
+    assert_eq!(shown(&ties(dir, "anchor-manager-1")), [NOT_CHECKED]);
+}
+
+/// A program that opens a running session's anchor again adds nothing to its
+/// list, whether that is complete or not. One in a process the anchor hasn't
+/// named is a start like any other.
+#[test]
+fn a_program_opening_the_anchor_again_leaves_its_list_as_it_was() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "lead", "startup", &token(100), None);
+    open(dir, "worker", "startup", &token(201), Some("anchor-lead"));
+    let complete = ties(dir, "anchor-worker");
+    assert_eq!(shown(&complete), ["dispatch lead - -"]);
+    open_without_process(dir, "worker", "other");
+    assert_eq!(ties(dir, "anchor-worker"), complete);
+
+    open(dir, "cleared", "clear", &token(202), None);
+    let unknown = ties(dir, "anchor-cleared");
+    assert_eq!(shown(&unknown), ["unknown null predecessor not recorded -"]);
+    open_without_process(dir, "cleared", "other");
+    assert_eq!(ties(dir, "anchor-cleared"), unknown);
+
+    open(dir, "worker", "other", &token(100), None);
+    assert_eq!(
+        shown(&ties(dir, "anchor-worker")),
+        ["dispatch lead - -", "succession lead skipped -"]
+    );
+}
+
+/// An anchor opened with the source `other` and no process says both that no
+/// anchor before it was recorded and that none was looked for.
+#[test]
+fn an_anchor_a_program_opened_doesnt_read_as_having_none_before_it() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open_without_process(dir, "tool", "other");
+    assert_eq!(
+        shown(&ties(dir, "anchor-tool")),
+        ["unknown null predecessor not recorded -", NOT_CHECKED]
+    );
+}
+
+/// `koto session origin <name>`'s ties and its stderr.
+fn ties_and_stderr(dir: &Path, name: &str) -> (Vec<String>, String) {
+    let out = koto_cmd(dir)
+        .args(["session", "origin", name])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    (shown(v["ties"].as_array().unwrap()), stderr)
+}
+
+/// A damaged log may be that of an earlier anchor, so not even an anchor
+/// created at `startup` reads as complete beside one, and stderr names it.
+#[test]
+fn a_damaged_log_is_named_and_leaves_no_list_complete() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(dir, "manager-2", "startup", &manager, None);
+    open(dir, "worker", "startup", &token(201), None);
+    let path = log(dir, "anchor-manager-1");
+    let whole = std::fs::read_to_string(&path).unwrap();
+    let (header, events) = whole.split_once('\n').unwrap();
+    let skipped = "succession manager-1 skipped -";
+    assert_eq!(shown(&ties(dir, "anchor-manager-2")), [skipped]);
+
+    let damaged = [
+        ("not UTF-8", vec![0xff, 0xfe, b'\n']),
+        ("empty", Vec::new()),
+        ("not a log", b"not a log\n".to_vec()),
+        ("no events", format!("{header}\n").into_bytes()),
+        ("no header", events.as_bytes().to_vec()),
+        (
+            "a broken start",
+            whole
+                .replace("\"payload\":{\"source\"", "\"payload\":{source\"")
+                .into_bytes(),
+        ),
+        (
+            "a line cut short",
+            format!("{header}\n{{\"seq\":1,\"ti\n{events}").into_bytes(),
+        ),
+    ];
+    for (what, bytes) in damaged {
+        assert_ne!(bytes, whole.as_bytes(), "{what}");
+        std::fs::write(&path, bytes).unwrap();
+        for anchor in ["anchor-manager-2", "anchor-worker"] {
+            let (got, stderr) = ties_and_stderr(dir, anchor);
+            assert!(got.iter().any(|t| t == NOT_CHECKED), "{what}: {got:?}");
+            let named: Vec<&str> = stderr
+                .lines()
+                .filter(|l| l.contains("anchor-manager-1"))
+                .collect();
+            assert_eq!(named.len(), 1, "{what}: {stderr}");
+        }
+    }
+}
+
+/// A last line with no newline yet is an append in progress, which koto's
+/// own reader passes over too.
+#[test]
+fn a_log_being_written_isnt_damaged() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(dir, "manager-2", "clear", &manager, None);
+    open(dir, "worker", "startup", &token(201), None);
+    let path = log(dir, "anchor-manager-1");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(
+        "{\"seq\":4,\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"type\":\"anchor_started\",\"payl",
+    );
+    std::fs::write(&path, text).unwrap();
+    let want = ["succession manager-1 clear -".to_string()];
+    let none = String::new();
+    assert_eq!(
+        ties_and_stderr(dir, "anchor-manager-2"),
+        (want.to_vec(), none.clone())
+    );
+    assert_eq!(ties_and_stderr(dir, "anchor-worker"), (Vec::new(), none));
+}
+
+/// A resume the log doesn't hold, then a compaction in that process: the
+/// compaction is the first event to name it, and the anchors the process had
+/// before are shown.
+#[test]
+fn a_process_first_seen_at_a_compaction_is_one_the_anchor_joined() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "old", "startup", &token(150), None);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(dir, "old", "compact", &manager, None);
+    assert_eq!(
+        shown(&ties(dir, "anchor-old")),
+        ["succession manager-1 skipped -"]
+    );
+}
+
+/// A change on an anchor that had no dispatcher replaced none, which is
+/// `null` and not a field left out.
+#[test]
+fn a_change_from_no_dispatcher_says_that_it_replaced_none() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "other", "startup", &token(101), None);
+    open(dir, "worker", "startup", &token(201), None);
+    koto(
+        dir,
+        &[
+            "session",
+            "link",
+            "anchor-worker",
+            "--adopted-by",
+            "anchor-other",
+        ],
+    );
+    assert_eq!(shown(&ties(dir, "anchor-worker")), ["adopted other - null"]);
+}
+
+/// The link a request's leg gives the session that answers it is a dispatch
+/// by the requester.
+#[test]
+fn a_session_that_answers_a_leg_was_dispatched_by_the_requester() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let request = r#"{"legs":[{"name":"scope","role":"scope","template":"work.md","inputs":{}}]}"#;
+    let created: Value = serde_json::from_str(&koto(
+        dir,
+        &[
+            "request",
+            "create",
+            "--with-data",
+            request,
+            "--requested-by",
+            "asker",
+            "--coordinator-of-record",
+            "asker",
+        ],
+    ))
+    .unwrap();
+    let leg = format!("{}:scope", created["request_id"].as_str().unwrap());
+    let template = template(dir);
+    let template = template.to_str().unwrap();
+    koto(
+        dir,
+        &["init", "answer", "--template", template, "--koto-leg", &leg],
+    );
+    let link = std::fs::read_to_string(link_path(dir, "answer", "asker")).unwrap();
+    assert!(link.contains("\"via\":\"leg\""), "{link}");
+    assert_eq!(shown(&ties(dir, "answer")), ["dispatch asker - -"]);
+}
+
+/// An anchor that doesn't say which machine it was created on may have been
+/// created on any, where this one's logs show nothing.
+#[test]
+fn an_anchor_of_no_known_machine_isnt_complete() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "manager-1", "startup", &token(200), None);
+    assert!(ties(dir, "anchor-manager-1").is_empty());
+    let path = log(dir, "anchor-manager-1");
+    let mut lines: Vec<Value> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let machine = lines[1]["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("machine");
+    assert!(machine.is_some(), "{}", lines[1]);
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(shown(&ties(dir, "anchor-manager-1")), [NOT_CHECKED]);
+}
+
 // ===== From a second machine =====
 
 /// The two homes share a bucket and a workspace prefix; the second holds no
@@ -1052,6 +1312,122 @@ mod second_machine {
             ["succession manager-1 skipped -", "dispatch manager-1 - -"]
         );
         assert_eq!(ties(&b, "anchor-manager-2"), ties(&a, "anchor-manager-2"));
+    }
+
+    const NOT_CHECKED: &str = "unknown null skipped anchors not checked -";
+
+    /// As [`it_recognises_a_dispatcher_of_the_same_process`], when the
+    /// earlier anchor became the dispatcher later.
+    #[test]
+    fn it_recognises_a_later_dispatcher_of_the_same_process() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open_in(&a, "lead", "startup", &token(100), None);
+        open(&a, "manager-1", "startup", None);
+        open(&a, "manager-2", "startup", Some("anchor-lead"));
+        let corrected = a.run(&[
+            "session",
+            "anchor",
+            "correct",
+            "--anchor=anchor-manager-2",
+            "--old=anchor-lead",
+            "--new=anchor-manager-1",
+        ]);
+        assert_eq!(corrected.code, Some(0), "{}", corrected.stderr);
+        assert_eq!(
+            shown(&ties(&b, "anchor-manager-2")),
+            [
+                "succession manager-1 skipped -",
+                "dispatch lead - -",
+                "correction manager-1 - lead"
+            ]
+        );
+    }
+
+    /// The log of the dispatcher an anchor names can't be read there, so it
+    /// may be the anchor's own earlier one. One that isn't in the store any
+    /// more was removed, and leaves an ordinary worker's list as it was.
+    #[test]
+    fn it_tells_a_dispatcher_it_cant_read_from_one_that_is_gone() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", None);
+        open_in(
+            &a,
+            "worker",
+            "startup",
+            &token(201),
+            Some("anchor-manager-1"),
+        );
+        open_in(&a, "stray", "startup", &token(202), Some("anchor-gone"));
+        assert_eq!(
+            shown(&ties(&b, "anchor-worker")),
+            ["dispatch manager-1 - -"]
+        );
+        assert_eq!(shown(&ties(&b, "anchor-stray")), ["dispatch gone - -"]);
+
+        let key = s3
+            .keys()
+            .into_iter()
+            .find(|k| k.ends_with("/koto-anchor-manager-1.state.jsonl"))
+            .unwrap();
+        s3.put(&key, b"not a log\n");
+        let mut c = Home::new(&s3, "machine-c");
+        c.ws = a.ws.clone();
+        let out = origin(&c, "anchor-worker");
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(
+            shown(out.json()["ties"].as_array().unwrap()),
+            [NOT_CHECKED, "dispatch manager-1 - -"]
+        );
+        assert!(out.stderr.contains("anchor-manager-1"), "{}", out.stderr);
+    }
+
+    /// A program that opens the anchor again leaves its list complete there
+    /// too.
+    #[test]
+    fn it_reads_a_complete_list_after_a_program_opened_the_anchor_again() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "worker", "startup", Some("anchor-lead"));
+        let again = a.run(&[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session=worker",
+            "--source=other",
+        ]);
+        assert_eq!(again.code, Some(0), "{}", again.stderr);
+        for home in [&a, &b] {
+            assert_eq!(shown(&ties(home, "anchor-worker")), ["dispatch lead - -"]);
+        }
+    }
+
+    /// A conversation resumed under a new id on a machine that never held
+    /// its anchor: koto finds none to continue from and says so, there and on
+    /// the first machine.
+    #[test]
+    fn a_resume_of_a_conversation_it_never_held_isnt_complete() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "talk", "startup", None);
+        let process = format!("--process={}", token(300));
+        let out = b.run(&[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session=talk-again",
+            "--source=resume",
+            &process,
+            "--transcript-path=/scratch/talk.jsonl",
+        ]);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        let not_recorded = "unknown null predecessor not recorded -";
+        assert_eq!(shown(&ties(&b, "anchor-talk-again")), [not_recorded]);
+        assert_eq!(
+            shown(&ties(&a, "anchor-talk-again")),
+            [not_recorded, NOT_CHECKED]
+        );
     }
 
     /// An anchor whose log can't be read is a failed command, never an

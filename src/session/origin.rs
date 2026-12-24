@@ -86,8 +86,8 @@ pub const REASON_SKIPPED: &str = "skipped";
 /// anchor before it.
 pub const REASON_PREDECESSOR_NOT_RECORDED: &str = "predecessor not recorded";
 /// The same agent session may have had an earlier anchor that isn't listed:
-/// the logs that would show it aren't on this machine or can't be read, or
-/// the anchor doesn't say which process opened it.
+/// the logs that would show it aren't on this machine or can't be read, or a
+/// start of the anchor doesn't say which process it was in.
 pub const REASON_SKIP_NOT_CHECKED: &str = "skipped anchors not checked";
 /// A dispatched-by link that nothing the session recorded accounts for, as
 /// `koto session link` writes one.
@@ -887,7 +887,7 @@ fn anchor_ties<S: OriginStore>(
 }
 
 /// A time `anchor` joined an agent session that may have had other anchors
-/// before: it was created, or a process other than its creator resumed it.
+/// before: it was created, or continued in a process it hadn't named.
 struct Join<'a> {
     /// The digest that session's anchors share: the process's, or the
     /// transcript's on a resume under a new id. `None` when none was given.
@@ -901,19 +901,32 @@ struct Join<'a> {
 fn joins(events: &[Event]) -> Vec<Join<'_>> {
     let mut found: Vec<Join> = Vec::new();
     for event in events {
-        let EventPayload::AnchorStarted(s) = &event.payload else {
-            continue;
+        let mut join = Join {
+            key: None,
+            at: &event.timestamp,
+            startup: false,
+        };
+        let s = match &event.payload {
+            EventPayload::AnchorStarted(s) => s,
+            // A start koto can't read may be one in another process.
+            EventPayload::Unknown { type_name, .. } if type_name == ANCHOR_STARTED => {
+                found.push(join);
+                continue;
+            }
+            _ => continue,
         };
         let created = s.opened != "continued";
-        let key = s.process.as_deref();
-        // A compaction stays in the process it happens in.
-        let known = found.iter().any(|j| j.key == key) || s.source == "compact";
+        join.key = s.process.as_deref();
+        join.startup = created && s.source == "startup";
+        let known = match join.key {
+            Some(_) => found.iter().any(|j| j.key == join.key),
+            // A compaction stays in the process it happens in, and `other`
+            // with no process is a program opening the anchor for a session
+            // that runs already. Any other start may be in a new process.
+            None => matches!(s.source.as_str(), "compact" | "other"),
+        };
         if created || !known {
-            found.push(Join {
-                key,
-                at: &event.timestamp,
-                startup: created && s.source == "startup",
-            });
+            found.push(join);
         }
         if created && s.source == "resume" && s.transcript.is_some() {
             found.push(Join {
@@ -938,37 +951,31 @@ fn joins(events: &[Event]) -> Vec<Join<'_>> {
 /// on one machine, taken to be the one `anchor` was created on, so elsewhere
 /// the copies can show an earlier anchor but not that there is none.
 fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> (Vec<Tie>, Vec<Tie>) {
-    let joins = joins(events);
-    let session_dir = store.session_dir(anchor);
-    let base = session_dir.parent().unwrap_or(&session_dir);
     let created_on = events.iter().find_map(|e| match &e.payload {
         EventPayload::WorkflowInitialized { machine, .. } => machine.as_deref(),
         _ => None,
     });
     let here = created_on == Some(crate::session::version::machine_name().as_str());
-    let keys: Vec<&str> = joins.iter().filter_map(|j| j.key).collect();
-    let (mut logs, readable) = logs_with(base, anchor, &keys);
-    let started = creating(events).map(|(s, _)| s);
-    if let (false, Some(named)) = (here, started.and_then(|s| s.dispatched_by.as_deref())) {
-        // The one other anchor whose name this machine has: an anchor opened
-        // by hand can name its own session's earlier one.
-        if !logs.iter().any(|(name, _)| name == named) {
-            if let Ok((_, events)) = store.read_events(named) {
-                logs.push((named.to_string(), starts_of(&events)));
-            }
-        }
+    let session_dir = store.session_dir(anchor);
+    let base = session_dir.parent().unwrap_or(&session_dir);
+    let mut logs = Logs::under(base, anchor);
+    if !here {
+        logs.add_dispatchers(store, anchor, events);
     }
+    logs.warn_unread();
 
+    let started = creating(events).map(|(s, _)| s);
     let mut reached = chain(base, started.and_then(|s| s.predecessor.as_deref()));
     let (mut before, mut later) = (Vec::new(), Vec::new());
     let mut said = false;
+    let joins = joins(events);
     for join in &joins {
         let since = || Some(join.at.to_string());
         let mut ties = Vec::new();
-        let mut complete = join.startup || (here && readable && join.key.is_some());
-        if let (Some(key), Some(at)) = (join.key, time(join.at)) {
-            let (siblings, parsed) = siblings(&logs, key);
-            complete &= join.startup || parsed;
+        let mut undecided = false;
+        let joined_at = join.key.zip(time(join.at));
+        if let Some((key, at)) = joined_at {
+            let siblings = logs.siblings(key);
             for (name, joined) in siblings.iter().filter(|(_, joined)| *joined <= at) {
                 let taken_over = siblings.iter().any(|(_, j)| joined < j && *j < at);
                 if taken_over || reached.iter().any(|r| r == name) {
@@ -976,7 +983,7 @@ fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> (Vec<Ti
                 }
                 if *joined == at {
                     // In the same instant: which came first isn't known.
-                    complete = false;
+                    undecided = true;
                     continue;
                 }
                 reached.push(name.to_string());
@@ -986,6 +993,14 @@ fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> (Vec<Ti
                 );
             }
         }
+        // The list is short unless each of these holds: the join says which
+        // session it was in and when, every log that could show an earlier
+        // anchor was read, each one found is before or after it, and those
+        // logs are all there are, or `startup` says that there is none.
+        let complete = joined_at.is_some()
+            && logs.unread.is_empty()
+            && !undecided
+            && (here || (join.startup && created_on.is_some()));
         // Once is enough: it says that the list may be short.
         if !complete && !said {
             said = true;
@@ -1000,6 +1015,122 @@ fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> (Vec<Ti
     (before, later)
 }
 
+/// An `anchor_started` event with its time.
+type Start = (AnchorStarted, SystemTime);
+
+/// The logs an anchor is compared with.
+struct Logs {
+    /// Each other anchor's name and starts, as far as they can be read.
+    starts: Vec<(String, Vec<Start>)>,
+    /// What couldn't be read in full: an anchor, or the sessions folder.
+    unread: Vec<String>,
+}
+
+impl Logs {
+    /// The anchors in the sessions folder `base`, `anchor` left out.
+    fn under(base: &Path, anchor: &str) -> Self {
+        let mut logs = Logs {
+            starts: Vec::new(),
+            unread: Vec::new(),
+        };
+        let folder = || base.display().to_string();
+        let Ok(entries) = std::fs::read_dir(base) else {
+            logs.unread.push(folder());
+            return logs;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                logs.unread.push(folder());
+                continue;
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name == anchor || !name.starts_with(ANCHOR_PREFIX) || name.ends_with(CLOSED_SUFFIX) {
+                continue;
+            }
+            // No log, so no anchor: a directory being created or removed.
+            let Some(log) = local_log(base, &name) else {
+                continue;
+            };
+            let read = log.map_or((Vec::new(), false), |log| starts(&log));
+            logs.add(name, read);
+        }
+        logs
+    }
+
+    fn add(&mut self, name: String, (starts, whole): (Vec<Start>, bool)) {
+        if !whole {
+            self.unread.push(name.clone());
+        }
+        self.starts.push((name, starts));
+    }
+
+    /// Add the dispatchers `anchor` has had, from the store: away from the
+    /// machine it ran on they are the anchors whose names are known, and one
+    /// opened by hand can name its own session's earlier anchor. One the
+    /// store doesn't hold was removed, like any other earlier anchor that is
+    /// gone.
+    fn add_dispatchers<S: OriginStore>(&mut self, store: &S, anchor: &str, events: &[Event]) {
+        let named = events.iter().flat_map(|e| match &e.payload {
+            EventPayload::AnchorStarted(s) if s.opened != "continued" => {
+                vec![s.dispatched_by.as_deref()]
+            }
+            EventPayload::DispatcherCorrected(c) => vec![c.old.as_deref(), Some(&c.new)],
+            _ => Vec::new(),
+        });
+        for name in named.flatten() {
+            let had = |(n, _): &(String, Vec<Start>)| n == name;
+            if name == anchor || !fleet::is_session_name(name) || self.starts.iter().any(had) {
+                continue;
+            }
+            let read = match store.exists_checked(name) {
+                Ok(false) => continue,
+                Ok(true) => store.read_events(name).ok().map(|(_, e)| starts_of(&e)),
+                Err(_) => None,
+            };
+            self.add(name.to_string(), read.unwrap_or((Vec::new(), false)));
+        }
+    }
+
+    /// Name on stderr what couldn't be read, so it can be repaired or
+    /// removed: until then no list on this machine reads as complete.
+    fn warn_unread(&self) {
+        let shown = 5;
+        if self.unread.is_empty() {
+            return;
+        }
+        let more = match self.unread.len().saturating_sub(shown) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let names: Vec<&str> = self.unread.iter().take(shown).map(String::as_str).collect();
+        eprintln!(
+            "warning: can't read every anchor's log, so an earlier anchor may be missing from the \
+             ties: {}{more}",
+            names.join(", ")
+        );
+    }
+
+    /// The anchors that belong to the agent session `key` names, oldest
+    /// first, each with when it joined.
+    fn siblings(&self, key: &str) -> Vec<(&str, SystemTime)> {
+        let ours = |s: &AnchorStarted| {
+            s.process.as_deref() == Some(key) || s.transcript.as_deref() == Some(key)
+        };
+        let mut found: Vec<(&str, SystemTime)> = self
+            .starts
+            .iter()
+            .filter_map(|(name, starts)| {
+                let (_, at) = starts.iter().find(|(s, _)| ours(s))?;
+                Some((name.as_str(), *at))
+            })
+            .collect();
+        found.sort_by_key(|(_, joined)| *joined);
+        found
+    }
+}
+
 /// An anchor's log as this machine holds it, or `None` when there is none.
 fn local_log(base: &Path, name: &str) -> Option<std::io::Result<String>> {
     match std::fs::read_to_string(base.join(name).join(state_file_name(name))) {
@@ -1008,90 +1139,73 @@ fn local_log(base: &Path, name: &str) -> Option<std::io::Result<String>> {
     }
 }
 
-/// The `anchor_started` events in `log`, with their times. A line that names
-/// the event and can't be parsed is `None`.
-fn starts(log: &str) -> impl Iterator<Item = Start> + '_ {
-    log.lines()
-        .skip(1)
-        .filter(|l| l.contains(ANCHOR_STARTED))
-        .filter_map(|l| {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
-                return Some(None);
-            };
-            if v.get("type").and_then(|t| t.as_str()) != Some(ANCHOR_STARTED) {
-                return None;
-            }
-            let at = v.get("timestamp").and_then(|t| t.as_str()).and_then(time);
-            let started = v
-                .get("payload")
-                .and_then(|p| serde_json::from_value::<AnchorStarted>(p.clone()).ok());
-            Some(started.zip(at))
-        })
-}
-
-/// An `anchor_started` event with its time, or `None` for one that can't be
-/// read.
-type Start = Option<(AnchorStarted, SystemTime)>;
-
-fn starts_of(events: &[Event]) -> Vec<Start> {
-    events
-        .iter()
-        .filter_map(|e| match &e.payload {
-            EventPayload::AnchorStarted(s) => Some(Some(s.clone()).zip(time(&e.timestamp))),
-            EventPayload::Unknown { type_name, .. } if type_name == ANCHOR_STARTED => Some(None),
-            _ => None,
-        })
-        .collect()
-}
-
-/// The starts of each other anchor under `base` whose log holds one of
-/// `keys`, and whether every log there could be read.
-fn logs_with(base: &Path, anchor: &str, keys: &[&str]) -> (Vec<(String, Vec<Start>)>, bool) {
-    let Ok(entries) = std::fs::read_dir(base) else {
-        return (Vec::new(), false);
-    };
-    let (mut found, mut readable) = (Vec::new(), true);
-    for entry in entries {
-        let Ok(entry) = entry else {
-            readable = false;
-            continue;
-        };
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name == anchor || !name.starts_with(ANCHOR_PREFIX) || name.ends_with(CLOSED_SUFFIX) {
-            continue;
+/// The starts in an anchor's `log`, and whether the log is whole: it has a
+/// header and the event that created the anchor, and no line is damaged. A
+/// last line with no newline is an append in progress and isn't counted as
+/// damage, as koto's log reader doesn't. Only the lines that name the event
+/// are parsed; the others are looked at from both ends, which finds a line
+/// cut short at a fraction of the cost.
+fn starts(log: &str) -> (Vec<Start>, bool) {
+    let mut lines = log.split_inclusive('\n');
+    let header = lines
+        .next()
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok());
+    let kind = header.as_ref().and_then(|h| h.get("kind"));
+    match kind.and_then(|k| k.as_str()) {
+        Some(SessionKind::ANCHOR) => {}
+        // A session of another kind that has an anchor's prefix.
+        _ if header.as_ref().is_some_and(|h| h.get("workflow").is_some()) => {
+            return (Vec::new(), true)
         }
-        match local_log(base, &name) {
-            Some(Ok(log)) if keys.iter().any(|k| log.contains(k)) => {
-                found.push((name, starts(&log).collect()));
-            }
-            Some(Err(_)) => readable = false,
+        _ => return (Vec::new(), false),
+    }
+    let (mut found, mut whole) = (Vec::new(), true);
+    for line in lines.filter(|l| !l.trim().is_empty()) {
+        let text = line.trim();
+        let read = if text.contains(ANCHOR_STARTED) {
+            start(text)
+        } else if text.starts_with('{') && text.ends_with('}') {
+            Ok(None)
+        } else {
+            Err(())
+        };
+        match read {
+            Ok(started) => found.extend(started),
+            Err(()) => whole &= !line.ends_with('\n'),
+        }
+    }
+    whole &= found.iter().any(|(s, _)| s.opened != "continued");
+    (found, whole)
+}
+
+/// The `anchor_started` event in `line`, `None` when it holds another event,
+/// and an error when it can't be read.
+fn start(line: &str) -> Result<Option<Start>, ()> {
+    let mut event: serde_json::Value = serde_json::from_str(line).map_err(drop)?;
+    if event.get("type").and_then(|t| t.as_str()) != Some(ANCHOR_STARTED) {
+        return Ok(None);
+    }
+    let at = event.get("timestamp").and_then(|t| t.as_str());
+    let at = at.and_then(time).ok_or(())?;
+    let payload = event.get_mut("payload").ok_or(())?.take();
+    let started = serde_json::from_value(payload).map_err(drop)?;
+    Ok(Some((started, at)))
+}
+
+/// [`starts`], from a log read through the store.
+fn starts_of(events: &[Event]) -> (Vec<Start>, bool) {
+    let (mut found, mut whole) = (Vec::new(), true);
+    for event in events {
+        match &event.payload {
+            EventPayload::AnchorStarted(s) => match time(&event.timestamp) {
+                Some(at) => found.push((s.clone(), at)),
+                None => whole = false,
+            },
+            EventPayload::Unknown { type_name, .. } if type_name == ANCHOR_STARTED => whole = false,
             _ => {}
         }
     }
-    (found, readable)
-}
-
-/// The anchors among `logs` that belong to the agent session `key` names,
-/// oldest first, each with when it joined; and whether every start in them
-/// could be read.
-fn siblings<'a>(logs: &'a [(String, Vec<Start>)], key: &str) -> (Vec<(&'a str, SystemTime)>, bool) {
-    let ours = |s: &AnchorStarted| {
-        s.process.as_deref() == Some(key) || s.transcript.as_deref() == Some(key)
-    };
-    let mut found: Vec<(&str, SystemTime)> = logs
-        .iter()
-        .filter_map(|(name, starts)| {
-            let (_, at) = starts.iter().flatten().find(|(s, _)| ours(s))?;
-            Some((name.as_str(), *at))
-        })
-        .collect();
-    found.sort_by_key(|(_, joined)| *joined);
-    let parsed = logs
-        .iter()
-        .all(|(_, starts)| starts.iter().all(Option::is_some));
-    (found, parsed)
+    (found, whole)
 }
 
 /// The anchors reached from `from` by each one's recorded predecessor, as
@@ -1103,8 +1217,9 @@ fn chain(base: &Path, from: Option<&str>) -> Vec<String> {
         .filter(|n| reached.len() < crate::session::anchor_chain::MAX_CHAIN && !reached.contains(n))
     {
         next = local_log(base, &name).and_then(Result::ok).and_then(|log| {
-            starts(&log)
-                .flatten()
+            let (starts, _) = starts(&log);
+            starts
+                .into_iter()
                 .find(|(s, _)| s.opened != "continued")
                 .and_then(|(s, _)| s.predecessor)
         });

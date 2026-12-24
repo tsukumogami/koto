@@ -289,14 +289,26 @@ processes, two anchors can name each other, so a reader that follows
 successions has to remember where it has been.
 
 The read compares logs on the machine that created the anchor, where the
-process ran. When it can't, an `unknown` entry says `skipped anchors not
-checked`: on another machine, beside a log that can't be read, or when the
-event names no process. An anchor created at `startup` is the exception.
-`startup` says that the process had just begun, and koto believes it unless a
-log shows an earlier anchor. Another machine still reads the log of the
-dispatcher such an anchor names, so one opened by hand under its own earlier
-anchor is recognised there too. Without the exception, every worker's answer
-from another machine would hold an `unknown` entry.
+process ran. It holds the list to be short unless it can show otherwise, and
+then an `unknown` entry says `skipped anchors not checked`. For the list to be
+complete, all of these must hold:
+
+- the start says which process it was in
+- every anchor log on the machine was read whole; stderr names one that wasn't
+- no other anchor joined the session in the same instant
+- the read is on the machine that created the anchor, or the anchor was created
+  at `startup` on a machine it names
+
+The last one lets another machine believe `startup`, which says that the process
+had just begun; without it, every worker's answer from another machine would
+hold an `unknown` entry. That machine still reads the logs of the dispatchers
+such an anchor has had, so one opened by hand under its own earlier anchor is
+recognised there too, and a dispatcher whose log can't be read leaves the list
+unknown. A dispatcher that is no longer in the store is taken as removed.
+
+A last line with no newline is an append in progress, not damage. An anchor
+opened again with the source `other` and no process gains nothing: a program
+opened it for a session that runs already.
 
 The comparison reads every anchor's log on the machine, as a `/clear` does for
 those changed since its process started, so the verb's time grows with the
@@ -583,10 +595,18 @@ environment trust the hook already extends.
 - A skipped anchor that was since removed leaves nothing to find it by, so its
   successor's ties read as complete.
 - From another machine, an anchor opened by hand with `--source startup` whose
-  own earlier anchor isn't its dispatcher reads as having none before it.
+  own earlier anchor was never its dispatcher, or is no longer in the store,
+  reads as having none before it. So does one opened by hand with `startup`
+  under an old conversation's id while the store that holds the old anchor
+  can't be reached.
 - A resume in place on a machine other than the one that created the anchor
   isn't told apart from one on that machine, so an earlier anchor there is
   missed when the ties are read where the anchor was created.
+- Two machines with the same name, or one machine reading another sessions
+  folder, count as the machine that created the anchor, so an earlier anchor
+  the other one holds is missed.
+- One damaged anchor log adds an `unknown` entry to every anchor's ties read on
+  that machine until it's repaired or removed.
 - After the shirabe step retires, the dispatcher a decision record reads
   names the coordinator's anchor rather than its workflow run, until a reader
   walks from that anchor to its sessions.

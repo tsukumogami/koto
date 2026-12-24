@@ -1127,6 +1127,11 @@ fn session_origin_reports_each_state_for_anchors_and_the_sessions_they_hold() {
                 "dispatcher_kind": "anchor",
             },
             "ties": [{
+                "peer": null,
+                "kind": "unknown",
+                "reason": "skipped anchors not checked",
+                "since": origin(dir, "anchor-w1")["ties"][0]["since"],
+            }, {
                 "peer": "anchor-coord",
                 "kind": "dispatch",
                 "since": origin(dir, "anchor-w1")["ties"][0]["since"],
@@ -1144,6 +1149,11 @@ fn session_origin_reports_each_state_for_anchors_and_the_sessions_they_hold() {
                 "dispatcher_kind": "anchor",
             },
             "ties": [{
+                "peer": null,
+                "kind": "unknown",
+                "reason": "skipped anchors not checked",
+                "since": origin(dir, "anchor-w1")["ties"][0]["since"],
+            }, {
                 "peer": "anchor-coord",
                 "kind": "dispatch",
                 "since": origin(dir, "anchor-w1")["ties"][0]["since"],

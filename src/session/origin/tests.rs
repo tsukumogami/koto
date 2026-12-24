@@ -207,6 +207,11 @@ fn the_json_carries_the_fields_of_each_state_only() {
                 "dispatcher_kind": "anchor",
             },
             "ties": [{
+                "peer": null,
+                "kind": "unknown",
+                "reason": REASON_SKIP_NOT_CHECKED,
+                "since": v["ties"][0]["since"],
+            }, {
                 "peer": "anchor-parent",
                 "kind": "dispatch",
                 "since": v["ties"][0]["since"],
@@ -1415,6 +1420,20 @@ fn unknown(peer: Option<&str>, reason: &str, since: Option<&str>) -> Tie {
 
 const CREATED: &str = "2026-01-01T00:00:00.000Z";
 
+/// The ties `name`'s own log and links give. The anchors here are written by
+/// hand with no process and no machine, so each also says that skipped
+/// anchors weren't checked.
+fn recorded(b: &LocalBackend, name: &str) -> Vec<Tie> {
+    let not_checked = |t: &Tie| t.reason.as_deref() == Some(REASON_SKIP_NOT_CHECKED);
+    let (unchecked, ties): (Vec<Tie>, Vec<Tie>) =
+        report(b, name).ties.into_iter().partition(not_checked);
+    assert_eq!(
+        unchecked,
+        [unknown(None, REASON_SKIP_NOT_CHECKED, Some(CREATED))]
+    );
+    ties
+}
+
 /// A succession carries the reason koto recorded, whichever it is.
 #[test]
 fn a_succession_carries_the_recorded_reason() {
@@ -1431,7 +1450,7 @@ fn a_succession_carries_the_recorded_reason() {
         make_anchor(&b, "anchor-b", &[event]);
         link(&b, "anchor-b", LinkKind::DispatchedBy, "anchor-a");
         assert_eq!(
-            report(&b, "anchor-b").ties,
+            recorded(&b, "anchor-b"),
             [Tie::new(
                 TieKind::Succession,
                 "anchor-a".to_string(),
@@ -1449,14 +1468,14 @@ fn an_older_record_is_a_dispatch_only_when_it_names_one_and_the_link_is_there() 
     let (_tmp, b) = backend();
     make_anchor(&b, "anchor-a", &[started("new", serde_json::json!({}))]);
     assert_eq!(
-        report(&b, "anchor-a").ties,
+        recorded(&b, "anchor-a"),
         [unknown(None, REASON_LEGACY, Some(CREATED))]
     );
 
     let named = started("new", serde_json::json!({"dispatched_by": "anchor-lead"}));
     make_anchor(&b, "anchor-b", &[named]);
     assert_eq!(
-        report(&b, "anchor-b").ties,
+        recorded(&b, "anchor-b"),
         [unknown(
             Some("anchor-lead"),
             REASON_LINK_NOT_FOUND,
@@ -1465,7 +1484,7 @@ fn an_older_record_is_a_dispatch_only_when_it_names_one_and_the_link_is_there() 
     );
     link(&b, "anchor-b", LinkKind::DispatchedBy, "anchor-lead");
     assert_eq!(
-        report(&b, "anchor-b").ties,
+        recorded(&b, "anchor-b"),
         [Tie::new(
             TieKind::Dispatch,
             "anchor-lead".to_string(),
@@ -1485,7 +1504,7 @@ fn an_unrecorded_origin_is_an_unknown_tie_with_its_reason() {
     });
     make_anchor(&b, "anchor-a", &[started("new", origin)]);
     assert_eq!(
-        report(&b, "anchor-a").ties,
+        recorded(&b, "anchor-a"),
         [unknown(None, ORIGIN_MALFORMED, Some(CREATED))]
     );
 
@@ -1500,7 +1519,7 @@ fn an_unrecorded_origin_is_an_unknown_tie_with_its_reason() {
     });
     b.append_event("anchor-b", &failed, CREATED).unwrap();
     let lost = unknown(Some("anchor-lead"), ORIGIN_LINK_FAILED, Some(CREATED));
-    assert_eq!(report(&b, "anchor-b").ties, std::slice::from_ref(&lost));
+    assert_eq!(recorded(&b, "anchor-b"), std::slice::from_ref(&lost));
     let changed = EventPayload::DispatcherCorrected(
         serde_json::from_value(serde_json::json!({
             "old": "anchor-lead", "new": "anchor-other", "cause": "correction",
@@ -1508,7 +1527,7 @@ fn an_unrecorded_origin_is_an_unknown_tie_with_its_reason() {
         .unwrap(),
     );
     b.append_event("anchor-b", &changed, CREATED).unwrap();
-    let ties = report(&b, "anchor-b").ties;
+    let ties = recorded(&b, "anchor-b");
     assert_eq!(ties.len(), 2, "{ties:?}");
     assert_eq!(ties[0], lost);
     assert_eq!(ties[1].kind, TieKind::Correction);
@@ -1541,14 +1560,14 @@ fn an_adoption_link_with_no_event_is_unknown_unless_it_changed_nothing() {
     make_anchor(&b, "anchor-a", &[by_lead]);
     link(&b, "anchor-a", LinkKind::DispatchedBy, "anchor-lead");
     link(&b, "anchor-a", LinkKind::AdoptedBy, "anchor-lead");
-    let dispatch = report(&b, "anchor-a").ties;
+    let dispatch = recorded(&b, "anchor-a");
     assert_eq!(dispatch.len(), 1, "{dispatch:?}");
     assert_eq!(dispatch[0].kind, TieKind::Dispatch);
 
     let at = "2025-01-01T00:00:00.000Z";
     link_at(&b, "anchor-a", LinkKind::AdoptedBy, "anchor-other", at);
     assert_eq!(
-        report(&b, "anchor-a").ties,
+        recorded(&b, "anchor-a"),
         [
             // Oldest first, by the link's own time.
             unknown(Some("anchor-other"), REASON_CHANGE_UNREADABLE, Some(at)),
