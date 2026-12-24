@@ -161,6 +161,25 @@ impl Carried {
             })
             .unwrap_or(Self::Nothing)
     }
+
+    /// Whether a read leaves out `bytes`, a record a session holds that took
+    /// over the sessions `absorbed` names and whose own id is `id`. Left out
+    /// are the intact records of a session it took over under a later name
+    /// than the one they were made under, and, when the log doesn't say whose
+    /// records an import carried, those of any other session.
+    pub(crate) fn leaves_out(
+        &self,
+        area: &store::Area,
+        bytes: &[u8],
+        id: &str,
+        absorbed: &[(String, String)],
+    ) -> bool {
+        foreign_id(area, bytes, id, absorbed).is_some_and(|from| match self {
+            Self::Unsaid => true,
+            Self::From(import) if *import == from => false,
+            _ => absorbed.iter().any(|(_, i)| *i == from),
+        })
+    }
 }
 
 /// [`Carried`] for `session` in this host's store.
@@ -177,43 +196,40 @@ fn carried_before_replace(backend: &Backend, session: &str) -> Carried {
         .map_or(Carried::Nothing, |(_, events)| Carried::of(&events))
 }
 
-/// Whether `bytes` is an intact record of a session that is neither `id`,
-/// the id of the session that holds it, nor one it took over. A copied
-/// record names its recorder, whose id its place already says.
-pub(crate) fn is_foreign(
+/// The id of the session `bytes` is an intact record of, unless that is
+/// `id`, the session that holds it, or one it took over by that name and id.
+/// A copied record names its recorder, whose id its place already says.
+pub(crate) fn foreign_id(
     area: &store::Area,
     bytes: &[u8],
     id: &str,
     absorbed: &[(String, String)],
-) -> bool {
+) -> Option<String> {
     if matches!(area, store::Area::Copies(_)) {
-        return false;
+        return None;
     }
-    DecisionBody::parse(bytes).is_ok_and(|b| {
-        let from = b.session;
-        from.id != id
-            && !absorbed
-                .iter()
-                .any(|(name, i)| *name == from.name && *i == from.id)
-    })
+    let from = DecisionBody::parse(bytes).ok()?.session;
+    let known = from.id == id
+        || absorbed
+            .iter()
+            .any(|(name, i)| *name == from.name && *i == from.id);
+    (!known).then_some(from.id)
 }
 
 /// Take out of `listing`, of `session` in this host's store, the intact
-/// records of other sessions when its log doesn't say whose an import
-/// carried ([`Carried::Unsaid`]). A damaged one stays.
-pub(crate) fn leave_out_unsaid(backend: &Backend, session: &str, listing: &mut store::Listing) {
+/// records a read leaves out ([`Carried::leaves_out`]). A damaged one stays.
+pub(crate) fn leave_out(backend: &Backend, session: &str, listing: &mut store::Listing) {
     let absorbed = absorbed_pairs(backend, session);
-    if absorbed.is_empty()
-        || imported_from_id(backend, session).is_some()
-        || carried_before_replace(backend, session) != Carried::Unsaid
-    {
+    if absorbed.is_empty() {
         return;
     }
+    let carried = imported_from_id(backend, session)
+        .map_or_else(|| carried_before_replace(backend, session), Carried::From);
     let Some(id) = local_session_id(backend, session) else {
         return;
     };
     listing.found.retain(|f| match &f.bytes {
-        Some(Ok(bytes)) => !is_foreign(&f.area, bytes, &id, &absorbed),
+        Some(Ok(bytes)) => !carried.leaves_out(&f.area, bytes, &id, &absorbed),
         _ => true,
     });
 }

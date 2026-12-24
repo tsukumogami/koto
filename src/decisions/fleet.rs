@@ -1101,9 +1101,9 @@ fn objects_within<B: FleetBucket>(
 /// The session id the session at `<prefix>/<name>` was imported from, when
 /// one of its `objects` names a session that is neither it (`own`'s id) nor
 /// one it took over (`own`'s pairs): the records an import carries keep the
-/// source's id. Most sessions hold no such record, and cost no request. In
-/// one whose log doesn't say whose they are ([`read::Carried::Unsaid`]),
-/// those records are taken out of `objects`.
+/// source's id. Most sessions hold no such record, and cost no request. The
+/// ones a read leaves out ([`read::Carried::leaves_out`]) are taken out of
+/// `objects`.
 fn imported_id<B: FleetBucket>(
     bucket: &B,
     clock: &Clock,
@@ -1115,7 +1115,9 @@ fn imported_id<B: FleetBucket>(
     let foreign = |(key, bytes): &RemoteObject| {
         let area = store::Area::of_key(key);
         area.zip(bytes.as_ref().ok())
-            .is_some_and(|((area, _), bytes)| read::is_foreign(&area, bytes, id, absorbed))
+            .is_some_and(|((area, _), bytes)| {
+                read::foreign_id(&area, bytes, id, absorbed).is_some()
+            })
     };
     if !objects.iter().any(foreign) {
         return Ok(None);
@@ -1129,13 +1131,18 @@ fn imported_id<B: FleetBucket>(
             return Ok(None);
         }
         let log = state_of(bucket, clock, prefix, name).map_err(Miss::Failed)?;
-        return Ok(match log.map(|(_, events, _)| read::Carried::of(&events)) {
-            Some(read::Carried::From(id)) => Some(id),
-            Some(read::Carried::Unsaid) => {
-                objects.retain(|o| !foreign(o));
-                None
-            }
-            Some(read::Carried::Nothing) | None => None,
+        let carried = log.map_or(read::Carried::Nothing, |(_, events, _)| {
+            read::Carried::of(&events)
+        });
+        objects.retain(|(key, bytes)| {
+            let area = store::Area::of_key(key);
+            !area
+                .zip(bytes.as_ref().ok())
+                .is_some_and(|((area, _), b)| carried.leaves_out(&area, b, id, absorbed))
+        });
+        return Ok(match carried {
+            read::Carried::From(id) => Some(id),
+            _ => None,
         });
     };
     let unreadable = || Miss::Failed("it isn't a record koto can read".to_string());
@@ -1365,7 +1372,7 @@ fn open_positions_with(
                                     cloud.decision_objects(p).map_err(|e| format!("{e:#}"));
                                 let strays = objects.as_mut().map(take_strays).unwrap_or_default();
                                 let mut listing = store::list_merged(backend, p, &[&objects]);
-                                read::leave_out_unsaid(backend, p, &mut listing);
+                                read::leave_out(backend, p, &mut listing);
                                 let read = read_session(listing, &strays, this, &part, |l| {
                                     read::read_listed(backend, p, l, true)
                                 });
@@ -1514,7 +1521,7 @@ fn open_positions_with(
         };
         let read = if in_store.contains(s.as_str()) {
             let mut listing = store::list_with(backend, s, false);
-            read::leave_out_unsaid(backend, s, &mut listing);
+            read::leave_out(backend, s, &mut listing);
             read_session(listing, &[], &this_machine, &part_here(s), |l| {
                 read::read_listed(backend, s, l, false)
             })
@@ -1674,7 +1681,7 @@ fn open_positions_with(
             listing.found.retain(|f| {
                 matches!(&f.area, store::Area::Aimed(t) if t == target) && (session || !intact(f))
             });
-            read::leave_out_unsaid(backend, &holder, &mut listing);
+            read::leave_out(backend, &holder, &mut listing);
             // Under the part the walk names it by, so a record both reads
             // miss is named once.
             let read = read_session(listing, &[], &this_machine, &part_here(&holder), |l| {

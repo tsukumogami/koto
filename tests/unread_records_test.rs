@@ -360,9 +360,13 @@ fn floor(p: &Pair) {
 
 /// Replace `wf` on `home`; the successor's id.
 fn replace(home: &Home, extra: &[&str]) -> String {
+    replace_named(home, "wf", extra)
+}
+
+fn replace_named(home: &Home, name: &str, extra: &[&str]) -> String {
     let out = home.run_env(
         &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
-        &[&["session", "replace", "wf"], extra].concat(),
+        &[&["session", "replace", name], extra].concat(),
     );
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     let v = out.json();
@@ -465,6 +469,93 @@ fn a_replaced_session_on_this_machine_reads_whole_in_its_successor() {
         let read = p.a.fleet_read(&p.top);
         assert_eq!(identities(&read), [id], "{read}");
         assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
+    }
+}
+
+/// [`worked`], then finished and moved aside for a new `wf`, then replaced
+/// under the name it was moved to: `<prefix>/<name>` of the successor, and
+/// the records it carried that were made under the name `wf`.
+fn moved_then_replaced(p: &Pair, home: &Home, anchor: &str) -> (String, Vec<String>) {
+    worked(home, anchor);
+    let data = r#"{"result":"done"}"#;
+    under(
+        home,
+        anchor,
+        &["next", "wf", "--with-data", data, "--no-cleanup"],
+    );
+    let template = home.ws.join("waiting.md");
+    let init = ["init", "wf", "--template", template.to_str().unwrap()];
+    under(home, anchor, &[&init[..], &["--replace-terminal"]].concat());
+    floor(p);
+    let sid = replace_named(home, "wf_r1", &[]);
+    under(home, anchor, &["next", "wf_r1", "--no-cleanup"]);
+
+    let at = place_of(p, "wf_r1", &sid);
+    let made_under_wf = |k: &String| {
+        k.starts_with(&format!("{at}/ctx/koto/"))
+            && serde_json::from_slice::<Value>(&p.s3.object(k).unwrap())
+                .is_ok_and(|v| v["session"]["name"] == "wf")
+    };
+    let carried: Vec<String> = p.s3.keys().into_iter().filter(made_under_wf).collect();
+    assert!(
+        !carried.is_empty(),
+        "no record under wf in {:?}",
+        p.s3.keys()
+    );
+    (at, carried)
+}
+
+/// Rewrite the record at `key`, in the bucket and in `home`'s store.
+fn put_both(p: &Pair, home: &Home, at: &str, key: &str, bytes: &[u8]) {
+    p.s3.put(key, bytes);
+    let name = at.rsplit('/').next().unwrap();
+    let rest = key.strip_prefix(&format!("{at}/ctx/koto/")).unwrap();
+    std::fs::write(ctx(home, name).join(rest), bytes).unwrap();
+}
+
+/// A successor's header names the session it took over by its last name. A
+/// record that session made under an earlier name carries the same id, so it
+/// is no record of a stranger, and it isn't named.
+#[test]
+fn a_record_made_under_an_earlier_name_of_a_replaced_session_isnt_named() {
+    let p = pair();
+    moved_then_replaced(&p, &p.b, &p.child);
+    for (home, at) in [(&p.a, &p.top), (&p.b, &p.child)] {
+        passes(home, at);
+        assert_eq!(unread(&home.fleet_read(at)), &Vec::<Value>::new());
+    }
+}
+
+#[test]
+fn a_damaged_record_made_under_an_earlier_name_is_named() {
+    let p = pair();
+    let (at, carried) = moved_then_replaced(&p, &p.b, &p.child);
+    let id = carried[0].rsplit('/').next().unwrap();
+    put_both(&p, &p.b, &at, &carried[0], b"{");
+    for (home, from) in [(&p.a, &p.top), (&p.b, &p.child)] {
+        let (code, v) = gate(home, from);
+        assert_eq!(code, Some(1), "{v}");
+        let unknown = v["unknown"].as_array().unwrap();
+        assert_eq!(unknown.len(), 1, "{v}");
+        assert!(unknown[0]["part"].as_str().unwrap().contains(id), "{v}");
+    }
+}
+
+/// The id decides, never the name alone.
+#[test]
+fn a_record_under_an_earlier_name_with_an_id_the_header_doesnt_hold_is_named() {
+    let p = pair();
+    let (at, carried) = moved_then_replaced(&p, &p.b, &p.child);
+    let id = carried[0].rsplit('/').next().unwrap();
+    let mut record: Value = serde_json::from_slice(&p.s3.object(&carried[0]).unwrap()).unwrap();
+    record["session"]["id"] = json!("11111111-2222-4333-8444-555555555555");
+    put_both(&p, &p.b, &at, &carried[0], record.to_string().as_bytes());
+    for (home, from) in [(&p.a, &p.top), (&p.b, &p.child)] {
+        let (code, v) = gate(home, from);
+        assert_eq!(code, Some(1), "{v}");
+        let unknown = v["unknown"].as_array().unwrap();
+        assert_eq!(unknown.len(), 1, "{v}");
+        assert!(unknown[0]["part"].as_str().unwrap().contains(id), "{v}");
     }
 }
 
