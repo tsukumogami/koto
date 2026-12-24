@@ -12,6 +12,8 @@ use crate::session::gated::GatedBucket;
 
 use crate::session::context::{ContextStore, Manifest};
 use crate::session::local::LocalBackend;
+use crate::session::object_names;
+use crate::session::validate::session_part;
 use crate::session::SessionBackend;
 
 /// TTL for cached remote manifests. Manifest GETs that occur within this
@@ -509,7 +511,14 @@ pub fn push_owed_typed(
         if withheld.contains(&key) {
             continue;
         }
-        let data = match std::fs::read(dir.join("ctx").join(&key)) {
+        let path = match object_names::listed_path(session, &dir.join("ctx"), &key) {
+            Ok(path) => path,
+            Err(e) => {
+                missed.push((key, e.to_string(), None));
+                continue;
+            }
+        };
+        let data = match std::fs::read(path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Err(e) = forget_owed(&dir, &key) {
@@ -522,7 +531,7 @@ pub fn push_owed_typed(
                 continue;
             }
         };
-        let s3_key = format!("{}/{}/ctx/{}", prefix, session, key);
+        let s3_key = format!("{}/{}/ctx/{}", prefix, session_part(session), key);
         match bucket.put_object(&s3_key, &data) {
             // Cleared for the copy that went up, or for the mark as read
             // above when nothing marked the key again since: a write that
@@ -628,14 +637,14 @@ pub fn try_push_context_key(
     let ctx_dir = dir.join("ctx");
 
     // Upload the content file.
-    let content_path = ctx_dir.join(key);
+    let content_path = object_names::listed_path(session, &ctx_dir, key)?;
     if !content_path.exists() {
         return Ok(());
     }
     let data = std::fs::read(&content_path)
         .map_err(|e| anyhow::anyhow!("cloud sync: failed to read context key '{}': {}", key, e))?;
     let hash = sha256_hex(&data);
-    let s3_key = format!("{}/{}/ctx/{}", prefix, session, key);
+    let s3_key = format!("{}/{}/ctx/{}", prefix, session_part(session), key);
     if let Err(e) = put_confirmed(bucket, &s3_key, &data) {
         let failed = format!(
             "cloud sync failed for context upload '{}': {}",
@@ -659,7 +668,7 @@ pub fn try_push_context_key(
 
     // Upload the manifest; the key is recorded synced only once the
     // bucket's copy, read back, lists it (koto#838).
-    let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session);
+    let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session_part(session));
     settle_manifest(bucket, &dir, prefix, &manifest_s3_key, withheld, true)?;
     Ok(())
 }
@@ -794,7 +803,7 @@ pub fn pull_context_if_newer(
     listing: Listing,
     before_download: &dyn Fn() -> anyhow::Result<()>,
 ) -> anyhow::Result<Pull> {
-    let manifest_key = format!("{}/{}/ctx/manifest.json", prefix, session);
+    let manifest_key = format!("{}/{}/ctx/manifest.json", prefix, session_part(session));
     let remote_manifest = match fetch_remote_manifest(bucket, &manifest_key, session, cache) {
         Some(m) => m,
         None if listing == Listing::Shows => anyhow::bail!(
@@ -814,10 +823,11 @@ pub fn pull_context_if_newer(
         // The home lists no such key. A copy this host synced with it was
         // removed there since; any other copy the home never had, unless
         // it is one a push leaves out.
+        let path = object_names::context_path(session, &dir.join("ctx"), key);
         let lacking = local_manifest.keys.get(key).is_some_and(|meta| {
             synced.hash(key) != Some(meta.hash.as_str())
                 && !crate::session::context::is_pin_record_key(key)
-                && dir.join("ctx").join(key).is_file()
+                && path.is_ok_and(|path| path.is_file())
                 && !withheld_keys(local, prefix, session)
                     .iter()
                     .any(|w| w == key)
@@ -846,7 +856,7 @@ pub fn pull_context_if_newer(
     before_download()?;
 
     // Download the content from S3.
-    let s3_key = format!("{}/{}/ctx/{}", prefix, session, key);
+    let s3_key = format!("{}/{}/ctx/{}", prefix, session_part(session), key);
     let response = bucket.get_object(&s3_key).map_err(|e| {
         anyhow::anyhow!(
             "cloud sync: the bucket holds a different version of context key '{}' in session \
@@ -911,7 +921,7 @@ pub fn remote_key_meta(
     key: &str,
     cache: &ManifestCache,
 ) -> Option<crate::session::context::KeyMeta> {
-    let manifest_key = format!("{}/{}/ctx/manifest.json", prefix, session);
+    let manifest_key = format!("{}/{}/ctx/manifest.json", prefix, session_part(session));
     let mut manifest = fetch_remote_manifest(bucket, &manifest_key, session, cache)?;
     manifest.keys.remove(key)
 }
@@ -929,7 +939,7 @@ pub fn delete_context_key(
     key: &str,
     cache: &ManifestCache,
 ) -> bool {
-    let s3_key = format!("{}/{}/ctx/{}", prefix, session, key);
+    let s3_key = format!("{}/{}/ctx/{}", prefix, session_part(session), key);
     if let Err(e) = bucket.delete_object(&s3_key) {
         eprintln!(
             "warning: cloud sync: failed to delete context key '{}': {}",
@@ -947,7 +957,7 @@ pub fn delete_context_key(
     // bucket manifest that still names a removed key.
     let dir = local.session_dir(session);
     crate::session::owed::mark_failed(&dir, crate::session::owed::OwedClass::ContextManifest);
-    let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session);
+    let manifest_s3_key = format!("{}/{}/ctx/manifest.json", prefix, session_part(session));
     let settled = settle_manifest(bucket, &dir, prefix, &manifest_s3_key, &withheld, true);
     if let Err(e) = &settled {
         eprintln!("warning: {:#}", e);
@@ -971,7 +981,7 @@ pub fn remote_key_exists(
     key: &str,
     cache: &ManifestCache,
 ) -> Option<bool> {
-    let manifest_key = format!("{}/{}/ctx/manifest.json", prefix, session);
+    let manifest_key = format!("{}/{}/ctx/manifest.json", prefix, session_part(session));
     let manifest = fetch_remote_manifest(bucket, &manifest_key, session, cache)?;
     Some(manifest.keys.contains_key(key))
 }
@@ -984,7 +994,7 @@ pub fn remote_list_keys(
     key_prefix: Option<&str>,
     cache: &ManifestCache,
 ) -> Option<Vec<String>> {
-    let manifest_key = format!("{}/{}/ctx/manifest.json", s3_prefix, session);
+    let manifest_key = format!("{}/{}/ctx/manifest.json", s3_prefix, session_part(session));
     let manifest = fetch_remote_manifest(bucket, &manifest_key, session, cache)?;
     let keys: Vec<String> = manifest
         .keys

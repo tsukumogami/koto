@@ -39,7 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 
 use crate::engine::audit::{requester_woken_fields, CHILD_DISPATCHED, REQUESTER_WOKEN};
-use crate::engine::claim::{format_rfc3339_millis, release_sidecar};
+use crate::engine::claim::{format_rfc3339_millis, read_sidecar, release_sidecar};
 use crate::engine::errors::EngineError;
 use crate::engine::persistence::{fsync_wake_preconditions, read_events};
 use crate::engine::terminal_index::read_terminal_index;
@@ -369,10 +369,13 @@ fn emit_one_wake_batch(
         }
     }
 
-    // Unlink each child's claim sidecar.
+    // Unlink each child's claim sidecar, when it's this coordinator's.
     let mut sidecars_released = 0usize;
     for child in children {
         let child_dir = sessions_dir.join(child.as_str());
+        if !claimed_by(&child_dir, coord_state_file) {
+            continue;
+        }
         if let Err(e) = release_sidecar(&child_dir) {
             eprintln!(
                 "warning: release_sidecar for child {} returned err: {}",
@@ -385,6 +388,21 @@ fn emit_one_wake_batch(
     }
 
     Ok((1, wakes, sidecars_released))
+}
+
+/// Whether the claim sidecar in `child_dir` names the session whose log is
+/// `coord_state_file` as the coordinator that holds the claim.
+///
+/// The child is one the coordinator's log says it dispatched, and a log can
+/// come from another machine, so it can name a session another coordinator
+/// has claimed. That claim, and one that can't be read, isn't this
+/// coordinator's to end.
+fn claimed_by(child_dir: &Path, coord_state_file: &Path) -> bool {
+    let coord = coord_state_file.parent().and_then(|dir| dir.file_name());
+    match read_sidecar(child_dir) {
+        Ok(Some(Ok(claim))) => coord.is_some_and(|c| c == claim.coord_id.as_str()),
+        _ => false,
+    }
 }
 
 /// Check whether the claim sidecar still exists on disk at the time
@@ -428,12 +446,15 @@ fn maybe_recover_stale_wake(
     if elapsed < stale_timeout {
         return None;
     }
+    // The name is the log's, so it is checked before any path is made of it.
+    let requester_id = ValidatedSessionId::new(requested_by).ok()?;
     // Activity check: requester's session log mtime > woken_at →
     // requester resumed, recovery does NOT fire. A superseded requester
     // is checked through the newest member of its chain.
     let active = crate::engine::supersede_chain::newest_member(sessions_dir, requested_by);
     let active = active.as_deref().unwrap_or(requested_by);
-    let requester_state_path = sessions_dir.join(active).join(state_file_name(active));
+    let requester_state_path = crate::session::validate::session_folder(sessions_dir, active)
+        .join(state_file_name(active));
     let log_mtime = match fs::metadata(&requester_state_path).and_then(|m| m.modified()) {
         Ok(m) => m,
         Err(_) => return None,
@@ -442,10 +463,6 @@ fn maybe_recover_stale_wake(
         return None;
     }
     // Recovery fires.
-    let requester_id = match ValidatedSessionId::new(requested_by) {
-        Ok(id) => id,
-        Err(_) => return None,
-    };
     if let Err(e) = waker.wake(&requester_id) {
         eprintln!(
             "warning: recovery substrate wake for '{}' returned err: {}",
@@ -1005,6 +1022,30 @@ mod tests {
         let result = maybe_recover_stale_wake(
             tmp.path(),
             "parent",
+            woken_at,
+            now,
+            Duration::from_secs(600),
+            &waker,
+        );
+        assert!(result.is_none());
+        assert_eq!(waker.count(), 0);
+    }
+
+    #[test]
+    fn maybe_recover_wakes_nothing_for_a_name_that_isnt_a_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let outside = tmp.path().join("koto-...state.jsonl");
+        std::fs::write(&outside, b"").unwrap();
+        let now = SystemTime::now();
+        let woken_at = now - Duration::from_secs(700);
+        let before = filetime::FileTime::from_system_time(woken_at - Duration::from_secs(60));
+        filetime::set_file_mtime(&outside, before).unwrap();
+        let waker = RecordingWaker::default();
+        let result = maybe_recover_stale_wake(
+            &sessions,
+            "..",
             woken_at,
             now,
             Duration::from_secs(600),

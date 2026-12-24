@@ -1339,3 +1339,221 @@ fn a_decision_copy_that_lands_while_the_package_is_built_refuses_before_the_seal
         env.replaced(&["n"]);
     }
 }
+
+// ---- names and paths the log holds ----
+
+/// Change `name`'s log line by line.
+fn edit_log(env: &Env, name: &str, change: impl Fn(&mut Value)) {
+    let mut out = String::new();
+    for line in std::fs::read_to_string(env.log(name)).unwrap().lines() {
+        let mut v: Value = serde_json::from_str(line).unwrap();
+        change(&mut v);
+        out += &format!("{v}\n");
+    }
+    std::fs::write(env.log(name), out).unwrap();
+}
+
+/// A replace that is refused with a message holding `names`, and leaves the
+/// store, and the files beside it, as they were.
+fn refused_whole(env: &Env, args: &[&str], names: &str) {
+    let everything = || {
+        let mut out = Vec::new();
+        walk(&env.root, &env.root, &mut out);
+        out.into_iter()
+            .filter(|(rel, _)| !rel.starts_with("koto-home/"))
+            .map(|(rel, _)| rel)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (before, beside) = (env.snapshot(), everything());
+    let out = env.replace(args);
+    let said = text(&out);
+    assert_ne!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains(names), "{said}");
+    assert_eq!(env.snapshot(), before, "{said}");
+    assert_eq!(everything(), beside, "{said}");
+}
+
+#[test]
+fn a_recorded_template_in_a_session_folder_refuses_and_leaves_no_successor() {
+    let env = Env::new();
+    for name in ["n", "other"] {
+        env.init(name);
+    }
+    env.advance("n");
+    let recorded = env.events("n")[0]["payload"]["template_path"].clone();
+    // The same bytes, so the header's hash still matches them.
+    let bytes = std::fs::read_to_string(recorded.as_str().unwrap()).unwrap();
+    env.add("other", "note.json", &bytes);
+    let planted = env.dir("other").join("ctx/note.json");
+    edit_log(&env, "n", |v| {
+        if v["type"] == "workflow_initialized" {
+            v["payload"]["template_path"] = serde_json::json!(planted);
+        }
+    });
+    refused_whole(&env, &["n"], planted.to_str().unwrap());
+    refused_whole(&env, &["n", "--restart"], planted.to_str().unwrap());
+}
+
+#[test]
+fn a_context_key_that_cant_be_a_file_name_refuses_a_local_replace() {
+    let env = Env::new();
+    env.init("n");
+    env.add("n", "note", "alpha");
+    // The log's hash and size match the file the name leads to.
+    std::fs::write(env.koto_home.join("sessions/away"), "alpha").unwrap();
+    edit_log(&env, "n", |v| {
+        if v["type"] == "context_added" {
+            v["payload"]["key"] = serde_json::json!("../../away");
+        }
+    });
+    refused_whole(&env, &["n", "--as", "m"], "../../away");
+}
+
+#[test]
+fn a_session_id_that_cant_be_a_folder_name_refuses_a_restart() {
+    let env = Env::new();
+    env.init("n");
+    env.advance("n");
+    edit_log(&env, "n", |v| {
+        if v.get("session_id").is_some() {
+            v["session_id"] = serde_json::json!("../../../away");
+        }
+    });
+    refused_whole(&env, &["n", "--restart"], "archive/../../../away");
+}
+
+#[test]
+fn an_absorbed_id_that_cant_be_a_folder_name_refuses_a_local_replace() {
+    let env = Env::new();
+    env.init("n");
+    env.init("m");
+    env.advance("n");
+    let away = env.root.join("private");
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::write(away.join("note"), "outside the store").unwrap();
+    // A first replace gives a real absorbed entry to edit.
+    assert_eq!(env.replace(&["n"]).status.code(), Some(0));
+    let away = away.to_str().unwrap();
+    edit_log(&env, "n", |v| {
+        if v.get("absorbed").is_some_and(|a| a.is_array()) {
+            v["absorbed"][0]["session_id"] = json!(away);
+        }
+    });
+    refused_whole(&env, &["n"], away);
+}
+
+/// The recorder's id names the folder a late record is carried into.
+#[test]
+fn a_recorder_id_that_cant_be_a_folder_name_stops_a_late_carry() {
+    let env = Env::new();
+    env.init("n");
+    env.init("m");
+    env.advance("n");
+    let old_id = env.id("n");
+    let own_id = env.id("m");
+    let out = env
+        .cmd()
+        .args(["session", "replace", "n"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let away = env.root.join("away");
+    let set_id = |id: &str| {
+        edit_log(&env, "m", |v| {
+            if v.get("session_id").is_some() {
+                v["session_id"] = json!(id);
+            }
+        })
+    };
+    set_id(away.to_str().unwrap());
+    let aimed = env.dir("m").join("ctx/koto/aimed").join(&old_id);
+    std::fs::create_dir_all(&aimed).unwrap();
+    std::fs::write(aimed.join("late"), "a record").unwrap();
+    let out = env.replace(&["n"]);
+    let said = text(&out);
+    assert_ne!(out.status.code(), Some(0), "{said}");
+    assert!(
+        said.contains("session 'm'") && said.contains("session id"),
+        "{said}"
+    );
+    assert!(!away.exists(), "{said}");
+    // Once that session's log is right the same command finishes.
+    set_id(&own_id);
+    let out = env.replace(&["n"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let copies = env.dir("n").join("ctx/koto/copies").join(&own_id);
+    assert_eq!(
+        std::fs::read_to_string(copies.join("late")).unwrap(),
+        "a record"
+    );
+}
+
+/// A key in the log that leads out of the session's folder is refused before
+/// anything is read: the answer is the same with a file there and without.
+/// A changed file under an ordinary key is refused without its size or hash.
+#[test]
+fn a_logged_key_that_leads_outside_the_session_is_refused_unread() {
+    let env = Env::new();
+    let template = env.template.to_str().unwrap().to_string();
+    let log_of = |name: &str| {
+        env.koto_home
+            .join(format!("sessions/{name}/koto-{name}.state.jsonl"))
+    };
+    for (i, key) in [
+        "../../../../outside/note.txt",
+        "notes/../../../../../outside/note.txt",
+        "ABS",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("s{i}");
+        env.ok(&["init", &name, "--template", &template]);
+        let note = env.root.join("outside/note.txt");
+        let key = key.replace("ABS", note.to_str().unwrap());
+        let log = log_of(&name);
+        let before = std::fs::read_to_string(&log).unwrap();
+        let added = json!({
+            "seq": before.lines().count(),
+            "timestamp": "2026-01-01T00:00:00Z",
+            "type": "context_added",
+            "payload": {"key": key, "hash": "0".repeat(64), "size": 1},
+        });
+        std::fs::write(&log, format!("{before}{added}\n")).unwrap();
+        let logged = std::fs::read(&log).unwrap();
+
+        let _ = std::fs::remove_dir_all(env.root.join("outside"));
+        let without = env.run(&["session", "replace", &name]);
+        std::fs::create_dir_all(env.root.join("outside")).unwrap();
+        std::fs::write(&note, "thirty one bytes of other text\n").unwrap();
+        let with = env.run(&["session", "replace", &name]);
+
+        assert_eq!(with.status.code(), Some(3), "{with:?}");
+        assert_eq!(with.stdout, without.stdout, "{key}");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&with.stdout),
+            String::from_utf8_lossy(&with.stderr)
+        );
+        assert!(said.contains(&format!("session '{name}'")), "{said}");
+        assert!(said.contains(&key), "{said}");
+        assert!(
+            !said.contains("context add") && !said.contains("bytes"),
+            "{said}"
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), logged, "{key}");
+    }
+
+    env.ok(&["init", "own", "--template", &template]);
+    let value = env.root.join("value");
+    std::fs::write(&value, "first").unwrap();
+    let value = value.to_str().unwrap();
+    env.ok(&["context", "add", "own", "note", "--from-file", value]);
+    std::fs::write(env.koto_home.join("sessions/own/ctx/note"), "changed").unwrap();
+    let out = env.run(&["session", "replace", "own"]);
+    let said = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(said.contains("'own'") && said.contains("'note'"), "{said}");
+    assert!(!said.contains("bytes") && !said.contains("SHA"), "{said}");
+}

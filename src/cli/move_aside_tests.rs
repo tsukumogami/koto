@@ -206,6 +206,9 @@ impl Store {
     /// `running`.
     fn session(&self, name: &str, parent: Option<&str>, running: bool) {
         std::fs::create_dir_all(self.base.join(name)).unwrap();
+        // The session's own copy: the template is in no cache of koto's.
+        let own = std::path::Path::new(&self.template).file_name().unwrap();
+        std::fs::copy(&self.template, self.base.join(name).join(own)).unwrap();
         let mut header = json!({
             "schema_version": 1,
             "workflow": name,

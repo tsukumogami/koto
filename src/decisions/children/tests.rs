@@ -364,6 +364,41 @@ fn the_question_content_aimed_entries_and_cited_events_are_carried() {
     assert_eq!(bundle.packets.get(&first.id), None);
 }
 
+/// A copy carries the content of the questions its record cites, looked up
+/// by decision id only: any other id in `basis` finds no file.
+#[test]
+fn a_copy_carries_cited_content_by_decision_id_only() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let cited = t.write("child", "escalate").unwrap();
+    let hash = crate::decisions::packets::hash(b"Which one?");
+    crate::decisions::packets::write(&t.backend, "child", &cited.id, &hash, b"Which one?").unwrap();
+    let outside = t._tmp.path().join("outside.txt");
+    std::fs::write(&outside, "kept outside the session").unwrap();
+    let climbing = format!("{}{}", "../".repeat(40), &outside.to_str().unwrap()[1..]);
+    let found = key_path(&t.ctx("child"), &crate::decisions::packets::key(&climbing));
+    assert!(found.exists(), "the path leads to the file");
+
+    let written = store::write(&t.backend, "child", |id| {
+        let mut b = t.body("child", id, "raise", "y");
+        b.basis = [&cited.id, &climbing]
+            .map(|id| crate::decisions::body::BasisRef {
+                session: c_sid.clone(),
+                id: id.clone(),
+            })
+            .to_vec();
+        Ok(b)
+    })
+    .unwrap();
+    let path = t.copy_path("parent", "child", &c_sid, &written.id);
+    let bundle = read_bundle(&path);
+    let carried: Vec<_> = bundle.packets.iter().collect();
+    assert_eq!(carried, [(&cited.id, &"Which one?".to_string())]);
+    let read = crate::decisions::packets::read(&t.backend, "child", &climbing);
+    assert_eq!(read, Ok(None));
+}
+
 #[test]
 fn a_session_with_no_receiver_spools_and_copies_nothing() {
     let t = Tree::new();
@@ -635,6 +670,27 @@ fn a_failed_commit_leaves_a_spool_the_next_command_discards() {
         "the discarded spool's bytes were never put"
     );
     assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+/// The deciding session's id names a folder in the owed copies' area only
+/// when it has an id's form: another one lists and reads nothing.
+#[test]
+fn an_id_that_cant_name_a_spool_owes_nothing() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    t.anchor("child", Some("parent"));
+    let outside = spool::root(t.local()).join("../outside");
+    std::fs::create_dir_all(spool::root(t.local())).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("000000000001"), "not a spool").unwrap();
+
+    assert!(retry_spooled(&t.backend, "child", "../outside").is_empty());
+    let read = spool::read(t.local(), "../outside", "000000000001");
+    assert_eq!(
+        read.unwrap_err(),
+        "the deciding session's id can't name a spool"
+    );
+    assert!(outside.join("000000000001").exists());
 }
 
 #[test]
@@ -1361,6 +1417,66 @@ fn a_refused_copy_marks_the_child_and_lets_it_record_again() {
     assert_eq!(retried.owed, vec![]);
     assert_eq!(retried.refused.len(), 1, "{retried:?}");
     assert!(unchecked::is_marked(t.local(), "child").unwrap());
+    assert!(spool::list(t.local(), &c_sid).is_empty());
+}
+
+/// Two sessions whose headers hold one id: an owed copy stays with the one
+/// it names, neither sent nor removed for the other, which can't add to it.
+/// A session that was renamed settles the copy it owed under its old name,
+/// also when a new session has that name.
+#[test]
+fn an_owed_copy_stays_with_the_session_it_names() {
+    let t = Tree::new();
+    t.anchor("parent", None);
+    let c_sid = t.anchor("child", Some("parent"));
+    let written = t.write("child", "raise").unwrap();
+    let path = t.copy_path("parent", "child", &c_sid, &written.id);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let target = Target::copy(
+        local_place("parent"),
+        &t.holder("child", &c_sid),
+        &c_sid,
+        &written.id,
+    )
+    .unwrap();
+    spool::write(t.local(), &c_sid, &target, &bytes).unwrap();
+    let spooled = std::fs::read(spool::path(t.local(), &c_sid, &written.id)).unwrap();
+
+    t.anchor("copied", Some("parent"));
+    let take_id = |mut h: StateFileHeader| {
+        h.session_id = c_sid.clone();
+        h
+    };
+    t.local().rewrite_header("copied", &take_id).unwrap();
+    let retry = |name: &str| retry_spooled_with(&t.backend, name, &c_sid, &mut Direct(&t.backend));
+    let retried = retry("copied");
+    assert_eq!(retried.owed.len(), 1, "{retried:?}");
+    assert!(retried.owed[0].1.contains("belongs to 'child'"));
+    assert!(t.write("copied", "raise").is_err());
+    let why = may_spool(t.local(), "copied", &c_sid).unwrap_err();
+    assert!(why.contains("belongs to 'child'"), "{why}");
+    let now = std::fs::read(spool::path(t.local(), &c_sid, &written.id)).unwrap();
+    assert_eq!(now, spooled, "the owed copy is unchanged");
+    assert!(!path.exists(), "and wasn't sent");
+    t.local().cleanup("copied").unwrap();
+
+    let log = t.local().state_path("child");
+    let kept = std::fs::read(&log).unwrap();
+    std::fs::write(&log, "no header").unwrap();
+    let why = may_spool(t.local(), "copied", &c_sid).unwrap_err();
+    assert!(why.contains("can't be read"), "{why}");
+    std::fs::write(&log, kept).unwrap();
+
+    // The new `child` is written as another command would leave it: this
+    // process has read the old one's id under that name.
+    let mut newer = t.local().read_header("child").unwrap();
+    t.local().relocate("child", "moved").unwrap();
+    newer.session_id = crate::engine::types::generate_session_id();
+    t.local().create("child").unwrap();
+    crate::engine::persistence::append_header(&t.local().state_path("child"), &newer).unwrap();
+    let retried = retry("moved");
+    assert_eq!(retried.owed, vec![], "{retried:?}");
     assert!(spool::list(t.local(), &c_sid).is_empty());
 }
 

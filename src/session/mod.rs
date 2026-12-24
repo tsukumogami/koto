@@ -24,6 +24,7 @@ pub mod local;
 pub mod mode;
 pub mod name_index;
 pub mod needed;
+pub mod object_names;
 pub mod origin;
 pub mod owed;
 pub mod parent_link;
@@ -37,6 +38,7 @@ pub mod remote_feed;
 pub mod replace;
 pub mod reports;
 pub use koto_session_reader::session::row;
+pub(crate) mod same_id;
 pub mod state_log;
 pub mod store_context;
 pub mod summary;
@@ -1902,6 +1904,36 @@ impl ContextStore for Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name that isn't a session's gives a path in the sessions folder
+    /// that no file call takes, never one outside it.
+    #[test]
+    fn a_name_that_isnt_a_sessions_leads_nowhere() {
+        let base = tempfile::TempDir::new().unwrap();
+        for bad in [
+            "", ".", "..", "/etc", "../up", "a/b", ".hidden", "a b", "1a",
+        ] {
+            assert_eq!(validate::check_session_name(bad).unwrap_err().name, bad);
+            let dir = validate::session_folder(base.path(), bad);
+            assert!(
+                dir.starts_with(base.path()) && dir != base.path(),
+                "{bad:?}"
+            );
+            let file = state_file_name(bad);
+            for path in [&dir, &dir.join(&file), &base.path().join("n").join(&file)] {
+                assert!(std::fs::metadata(path).is_err(), "{bad:?}");
+                assert!(std::fs::create_dir_all(path).is_err(), "{bad:?}");
+                assert!(std::fs::write(path, b"x").is_err(), "{bad:?}");
+            }
+        }
+        for good in ["n", "parent.child", "root~1", "N_r1", "a-b"] {
+            assert!(validate::check_session_name(good).is_ok());
+            assert_eq!(
+                validate::session_folder(base.path(), good),
+                base.path().join(good)
+            );
+        }
+    }
 
     #[test]
     fn session_migrated_message_leads_with_its_code_and_names_the_target() {
