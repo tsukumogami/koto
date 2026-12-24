@@ -10,8 +10,10 @@
 //! - Reading. Each script in scope that has the word koto outside a comment
 //!   has the cleanup line, and has it before that word, `koto version`
 //!   included. Asking for the word, not for a call, sees a call however it is
-//!   written, as long as the binary or its variable is named after koto; a
-//!   script that only prints the word goes in `EXEMPT`.
+//!   written, as long as it names the binary in a way `first_koto_line` lists;
+//!   a call through a variable with another name, or through a hook that
+//!   starts koto itself, isn't seen. A script that only prints the word goes
+//!   in `EXEMPT`.
 //!   Scope is `test/compat/`, `scripts/ci/`, and every script those, the
 //!   workflows or the suite lists name. Commands written in a workflow or a
 //!   suite list itself aren't read.
@@ -19,7 +21,8 @@
 //!   download or a credential are run with a stand-in koto, which records the
 //!   names of the variables it was given, never a value. No real koto can
 //!   start: the environment is empty but for the names set here, and `PATH`
-//!   holds only the stand-in and links to the few system tools the scripts use.
+//!   holds only stand-ins, for koto and four other programs, and links to the
+//!   few system tools the scripts use.
 //!
 //! The runs inherit `KOTO_HOME`, naming a scratch directory, and
 //! `KOTO_SESSION_TEST_MARKER`, which koto doesn't read. Never use the name of
@@ -216,14 +219,14 @@ fn problem(text: &str) -> Option<String> {
     }
 }
 
-/// `text` without its cleanup.
+/// `text` without its cleanup, which has to be on one line, as it is in every
+/// script in `runs()`.
 fn without_cleanup(text: &str) -> String {
     let start = cleanup_line(text).expect("the script has the cleanup");
-    let lines: Vec<&str> = text.lines().collect();
-    let length = if lines[start].ends_with("done") { 1 } else { 3 };
-    let mut kept = lines[..start].to_vec();
-    kept.extend(&lines[start + length..]);
-    kept.join("\n") + "\n"
+    let mut lines: Vec<&str> = text.lines().collect();
+    let cleanup = lines.remove(start);
+    assert!(cleanup.ends_with("; done"), "more than one line: {cleanup}");
+    lines.join("\n") + "\n"
 }
 
 /// `text` with its cleanup moved to just after line `index` of the result.
@@ -258,6 +261,8 @@ fn every_script_that_runs_koto_clears_its_settings_first() {
             wrong.push(format!("{path} is in EXEMPT but not in scope"));
         }
     }
+    // The seven scripts of test/compat alone make this many. Fewer means the
+    // search for scripts, or for the word koto, is broken.
     assert!(checked >= 7, "only {checked} scripts were checked");
     assert!(
         wrong.is_empty(),
@@ -456,6 +461,8 @@ fn run_script(run: &Run, text: &str) -> Outcome {
         };
         write_program(&path, &text);
     }
+    // The scripts need these to get as far as koto. Only yq's answer matters
+    // on the way there, for its version, so all four give that one.
     for tool in ["jq", "python3", "tsuku", "yq"] {
         write_program(
             &bin.join(tool),

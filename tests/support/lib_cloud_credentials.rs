@@ -6,7 +6,9 @@
 //! for every binary: `tests/cloud_integration_test.rs` gets its credentials
 //! from its caller. No unit test does, so `src/lib.rs` includes this module
 //! under `#[cfg(test)]`, and it removes every `AWS_*` variable before `main`,
-//! while the process has one thread. A unit test that needs one sets it.
+//! while the process has one thread. A unit test that needs one sets it, in
+//! the process that reads it: a test that runs this binary again as a child
+//! can't pass one along, since the child clears them as it loads.
 //!
 //! The test below fails when either cleanup is gone. It is here, in the
 //! library's binary, because `tests/session_store_env.rs` shows the same only

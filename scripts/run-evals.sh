@@ -51,9 +51,10 @@ set -uo pipefail
 # Note: no set -e; we handle errors explicitly for --all resilience
 
 # The caller's koto settings could point an eval's koto at a real bucket; the
-# session gets a koto root of its own below. tests/script_koto_env.rs keeps
-# this line.
-for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+# session gets a koto root of its own below. KOTO_SESSIONS_BASE, which a koto
+# gate sets, would move the sessions back out of that root.
+# tests/script_koto_env.rs keeps this line.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_) KOTO_SESSIONS_BASE; do unset "$name"; done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
