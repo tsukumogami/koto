@@ -1025,13 +1025,17 @@ fn owned() -> OwnIds {
 fn what_a_session_holds_unread_is_named_beside_the_records_that_read() {
     let object = |key: &str, bytes: &[u8]| (key.to_string(), Ok(bytes.to_vec()));
     let (one, two) = ("000000000001", "000000000002");
-    let later = br#"{"v":1,"kind":"a later kind"}"#;
+    // Whole but for a kind and an outcome this koto doesn't know.
+    let mut later: serde_json::Value = serde_json::from_slice(&question("000000000003")).unwrap();
+    later["kind"] = "a later kind".into();
+    later["outcome"] = "a later outcome".into();
+    let later = serde_json::to_vec(&later).unwrap();
     let objects = vec![
         object(&format!("koto/decisions/{one}"), &question(one)),
         object("koto/decisions/nested/entry", b"{}"),
         object("koto/decisions/notes", b"{}"),
         object(&format!("koto/decisions/{two}"), b"{\"secret\": \"words"),
-        object("koto/aimed/q/000000000003", later),
+        object("koto/aimed/q/000000000003", &later),
         object("koto/aimed/q/000000000004", b"[]"),
     ];
     let read = read_remote("top", objects.clone(), owned(), "there", "p/top");
@@ -1056,6 +1060,7 @@ fn what_a_session_holds_unread_is_named_beside_the_records_that_read() {
     // counts is for the read of the question it is aimed at.
     let odd: Vec<&str> = read.odd.iter().map(|o| o.id.as_str()).collect();
     assert_eq!(odd, ["000000000003"]);
+    assert!(read.odd[0].why.contains("kind or outcome"));
 
     // What a replace left behind is no part unread, whatever else is there.
     let mut left = objects;
