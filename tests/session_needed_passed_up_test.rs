@@ -2,9 +2,10 @@
 //! passed up: the answer counts wherever along the chain it was recorded,
 //! and a question nobody answered still keeps the path (koto#1185).
 //!
-//! The chain is `worker`, dispatched by `manager`, dispatched by
-//! `director`, each anchored in a directory of its own, so asking about one
-//! session's directory puts only that session under the path. Every answer
+//! `worker` asks `manager`, which `director` dispatched, while `lead` owns
+//! `worker`: the owner is read early, so a session both asked and owning
+//! would hide the fault. Each is anchored in a directory of its own, so
+//! asking about one puts only that session under the path. Every answer
 //! is read twice, from a trusted path index and from a full scan, and the
 //! two must agree. A person's answer is recorded from the accepted fixture
 //! under `tests/fixtures/prompt/`, never from a live prompt.
