@@ -876,7 +876,10 @@ impl<'a> StoreReads<'a> {
     pub fn moved(&self, anchor: &Place) -> Option<Moved> {
         let mut moved = self.moved.borrow().get(anchor).cloned()?;
         if moved.keep.is_none() && !self.is_local(anchor) {
-            moved.keep = Some("the anchor isn't on this host".to_string());
+            moved.keep = Some(
+                "the anchor isn't on this host, so the command has to run on the one holding it"
+                    .to_string(),
+            );
         }
         Some(moved)
     }

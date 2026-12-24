@@ -952,7 +952,10 @@ to `0.9.x`).
   the link recorded, if it recorded one. That holds too when the anchor's
   record can't be settled or names another dispatcher. When the tree and the
   link lead to two sessions of one name, the question exits 3 with
-  `routing_unreadable`.
+  `routing_unreadable`. A question with no recipient named goes by the
+  anchor's record alone. One case stays as it was: a record that wrongly names
+  the anchor's own workspace is still believed when this host holds an anchor
+  of that name there.
 
   An accepted raise or pass-up also corrects the workspace in the anchor's
   record, so the dispatcher's lists show the question on every machine. The
