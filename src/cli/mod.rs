@@ -1805,9 +1805,10 @@ pub enum DecisionsSubcommand {
         #[command(flatten)]
         readdress: decisions::ReaddressArgs,
     },
-    /// Carry a question to a new holder in the raiser's fleet tree, by its
-    /// session name and id, recording a `carried` entry in the session
-    /// named by `--in`. Needs `--to` and `--reason`. Whether the writer may
+    /// Carry a question to a new holder, by its session name and id,
+    /// recording a `carried` entry in the session named by `--in`. The
+    /// holder is in the raiser's fleet tree, or is the dispatcher the
+    /// raiser's own dispatched-by link names. Needs `--to` and `--reason`. Whether the writer may
     /// carry it is judged on read: the raiser, a session continuing it, or
     /// one on its dispatcher chain
     Carry {

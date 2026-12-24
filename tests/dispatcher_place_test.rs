@@ -1747,8 +1747,8 @@ fn a_carry_to_another_session_of_the_dispatchers_name_is_refused() {
 }
 
 /// A machine that holds neither the raiser nor the dispatcher reads the
-/// raiser's links from the bucket, and judges a carry the same way. Of two links it
-/// goes by the first written, as `koto session origin` does.
+/// raiser's links from the bucket, and judges a carry the same way. Of two
+/// links it goes by the first written, as `koto session origin` does.
 #[test]
 fn another_machine_counts_a_carry_by_the_raisers_link() {
     let s3 = FakeS3::start(BUCKET);

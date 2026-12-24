@@ -105,6 +105,8 @@ impl QuestionHost for Backend {
         tree_at(&reads, &start)
     }
 
+    // The copies host (`children::read`) asks this of a raiser it holds no
+    // copy of, so its carry reads take the raiser's own link too.
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
         self.carry_reach(raiser, name) == CarryReach::Accepted
     }
@@ -137,10 +139,6 @@ impl QuestionHost for Listed<'_> {
 
     fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
         self.backend.raiser_tree(raiser)
-    }
-
-    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
-        self.backend.in_raiser_tree(raiser, name)
     }
 
     fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
@@ -187,10 +185,6 @@ impl QuestionHost for Placed<'_> {
         let reads = super::route::StoreReads::new(self.backend);
         let start = reads.locate(raiser, &self.near).ok().flatten()?;
         tree_at(&reads, &start)
-    }
-
-    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
-        self.carry_reach(raiser, name) == CarryReach::Accepted
     }
 
     fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
@@ -1492,10 +1486,6 @@ impl QuestionHost for Without<'_> {
         self.backend.raiser_tree(raiser)
     }
 
-    fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
-        self.backend.in_raiser_tree(raiser, name)
-    }
-
     fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
         self.backend.carry_reach(raiser, name)
     }
@@ -1921,8 +1911,9 @@ pub struct HopHold {
 /// supersede hop, with the part it plays ([`HopRole`]). Read once per
 /// prune; [`kept_for_hops`] picks what a removal keeps from it.
 ///
-/// A carry counts only while its destination is in the raiser's tree, and
-/// its writer on the raiser's chain ([`lifecycle_rule`]). Since a
+/// A carry counts only while its destination is in the raiser's tree or is
+/// the dispatcher the raiser's own link names, and its writer on the raiser's
+/// chain ([`lifecycle_rule`]). Since a
 /// superseding session stands for the session it superseded, either can
 /// hold only through a confirmed hop, and confirming one needs both ends:
 /// the predecessor's supersede marker and the successor's continues link.

@@ -12,8 +12,10 @@
 //! applies ([`crate::decisions::questions::lifecycle_rule`]): an entry from
 //! a writer the rule doesn't allow is written, then read as an anomaly that
 //! leaves the question open. The one tree rule checked here as well is a
-//! carry's destination, which must be in the raiser's tree, since a carry
-//! anywhere else names a holder nothing could ever answer from.
+//! carry's destination, which must be in the raiser's tree or be the
+//! dispatcher the raiser's own link names
+//! ([`crate::decisions::route::carry_reach`]): a carry anywhere else would
+//! read as an anomaly that moves nothing.
 //!
 //! The question and what is aimed at it are read with a bounded index
 //! ([`Index::bounded`]): the raiser, the writer and the sessions holding a

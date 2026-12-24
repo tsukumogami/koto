@@ -1006,6 +1006,8 @@ impl<'a> StoreReads<'a> {
     /// pass-up still has to keep the recorded-dispatcher rule, since this
     /// isn't a judgment on the tree.
     pub fn is_own_dispatcher(&self, session: &Place, name: &str) -> Result<bool, String> {
+        // Only the session's own link: `origin_of` gives a dispatcher it took
+        // from the holding anchor the kind `Anchor`, never `Workflow`.
         let own = if self.is_local(session) {
             let report = origin_of(self.backend, &session.name).map_err(|e| format!("{e:#}"))?;
             match report.origin {
