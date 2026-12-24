@@ -62,6 +62,10 @@ impl Env {
 
     /// A command in the workspace with a one-second retention and no
     /// anchor, agent session or backend inherited.
+    ///
+    /// One second can run out between any two commands on a busy machine. A
+    /// test that needs it over calls [`settle`] first, and one that needs it
+    /// standing passes [`STANDING`].
     fn cmd(&self, env: &[(&str, &str)]) -> assert_cmd::Command {
         let mut cmd = koto_command::koto();
         cmd.current_dir(&self.work)
@@ -92,7 +96,11 @@ impl Env {
     }
 
     fn ok(&self, args: &[&str]) -> Value {
-        let out = self.run(args);
+        self.ok_env(args, &[])
+    }
+
+    fn ok_env(&self, args: &[&str], env: &[(&str, &str)]) -> Value {
+        let out = self.run_env(args, env);
         assert!(
             out.status.success(),
             "koto {args:?} failed ({:?}): {}\n{}",
@@ -172,6 +180,12 @@ impl Env {
     }
 }
 
+/// A retention that can't run out during a test, however long its commands
+/// take.
+const STANDING: &[(&str, &str)] = &[("KOTO_RETENTION_KEEP", "1h")];
+
+/// Waits until the one-second retention of every session finished so far has
+/// run out. More time passing changes nothing after that.
 fn settle() {
     std::thread::sleep(std::time::Duration::from_millis(1300));
 }
@@ -312,17 +326,40 @@ fn unpin_with_no_pin_changes_nothing() {
     assert_eq!(env.hashes("A"), before);
 }
 
+/// Compared on both sides of the retention, each one a side the commands'
+/// own running time can't cross: still standing, and already over. The second
+/// is the one that shows a pin on A keeping B, which is kept anyway in the
+/// first.
 #[test]
 fn pinning_changes_no_hierarchy() {
     let env = Env::new();
     a_dispatched_b(&env);
-    let a_before = env.ok(&["session", "hierarchy", "A", "--json"]);
-    let b_before = env.ok(&["session", "hierarchy", "B", "--json"]);
-
+    settle();
+    let sides = [(STANDING, true), (&[], false)];
+    let read = || {
+        sides.map(|(retention, _)| {
+            ["A", "B"].map(|s| env.ok_env(&["session", "hierarchy", s, "--json"], retention))
+        })
+    };
+    let before = read();
     env.ok(&["session", "pin", "A", "--reason", "demo"]);
-    let a_after = env.ok(&["session", "hierarchy", "A", "--json"]);
-    let b_after = env.ok(&["session", "hierarchy", "B", "--json"]);
+    let after = read();
 
+    for (i, (_, kept)) in sides.into_iter().enumerate() {
+        assert_eq!(before[i][1]["kept"], kept, "{}", before[i][1]);
+        assert_pin_changed_no_hierarchy(&before[i], &after[i]);
+    }
+    let text = env.text(&["session", "hierarchy", "A"]);
+    assert!(text.contains("pinned: demo (set by hand at "), "{text}");
+    assert!(text.contains("the pin keeps A only"), "{text}");
+}
+
+/// The hierarchies of A and B, read before and after A was pinned, differ in
+/// the pin's own fields and nothing else.
+fn assert_pin_changed_no_hierarchy(
+    [a_before, b_before]: &[Value; 2],
+    [a_after, b_after]: &[Value; 2],
+) {
     assert_eq!(a_after["members"], a_before["members"]);
     assert_eq!(b_after["members"], b_before["members"]);
     let edge = &b_after["members"][1]["joined_by"][0];
@@ -339,15 +376,12 @@ fn pinning_changes_no_hierarchy() {
         v.as_object_mut().unwrap().remove("pinned_members");
         v
     };
-    assert_eq!(strip_now(&b_after), strip_now(&b_before));
+    assert_eq!(strip_now(b_after), strip_now(b_before));
     // A's names its pin and says it keeps A only.
     assert_eq!(a_after["kept_by_pin"], true);
     assert_eq!(a_after["pin"]["reason"], "demo");
     assert_eq!(a_after["pin_keeps"], serde_json::json!(["A"]));
     assert!(a_before.get("pin").is_none() && a_before.get("pin_keeps").is_none());
-    let text = env.text(&["session", "hierarchy", "A"]);
-    assert!(text.contains("pinned: demo (set by hand at "), "{text}");
-    assert!(text.contains("the pin keeps A only"), "{text}");
 }
 
 #[test]
@@ -447,7 +481,7 @@ fn a_pin_set_since_the_preview_keeps_its_session() {
 fn unpinned_entries_carry_no_pin_fields() {
     let env = Env::new();
     env.done("U");
-    let preview = env.ok(&["session", "prune"]);
+    let preview = env.ok_env(&["session", "prune"], STANDING);
     let kept = entry(&preview["kept"], "U");
     let mut fields: Vec<&str> = kept
         .as_object()
