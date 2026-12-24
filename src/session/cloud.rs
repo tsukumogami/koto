@@ -6750,7 +6750,7 @@ fn staged_decision_records(ctx_dir: &Path) -> Vec<String> {
 /// The names in `listed`, folder names from a bucket listing, that koto
 /// gives a session. The others are left out, so one of them doesn't keep the
 /// sessions beside it from being listed, and named in one warning per
-/// process.
+/// process, all but koto's own [`PROBE_FOLDER`].
 fn only_session_names(listed: Vec<String>) -> Vec<String> {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let (names, others): (Vec<String>, Vec<String>) = listed
@@ -11952,6 +11952,7 @@ mod tests {
             "a b",
             ".koto-probe2",
             ".koto-prob",
+            "x.koto-probe",
             ".koto-probe ",
             ".Koto-probe",
             "..",

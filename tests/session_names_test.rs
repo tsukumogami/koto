@@ -326,6 +326,8 @@ fn kotos_own_probe_folder_is_left_out_without_a_warning() {
     let f = Fixture::new();
     f.init("root");
     f.init("other");
+    // `other` is in the bucket alone, so only the bucket's listing shows it.
+    std::fs::remove_dir_all(f.dir("other")).unwrap();
     let before = f.ok(&["session", "list"]);
     leave_a_probe_object(&f, &f.prefix("root"));
 
