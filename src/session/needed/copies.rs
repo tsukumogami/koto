@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::asks::{self, Limit, Missed};
-use super::items::{self, Copied, Kept, Reads};
+use super::items::{self, Copied, Kept, Reads, Refused};
 use super::{read_header, Answer, Bucket, PathReads};
 use crate::decisions::body::DecisionBody;
 use crate::decisions::children::carry;
@@ -343,6 +343,7 @@ pub(super) fn look(
     // the holder was moved aside.
     let mut settlers = Settlers::default();
     for (holder, judged) in judged {
+        reads.add_refused(&holder.name, judged.refused);
         if refused.is_none() {
             refused = reads.refused_on_copies(&holder.name, &judged.copied);
         }
@@ -407,6 +408,8 @@ struct Judged {
     open: Vec<OpenCopy>,
     /// The records of every copy read, open or not.
     copied: Vec<DecisionBody>,
+    /// The records of those copies koto refuses.
+    refused: Vec<Refused>,
     /// Whether its entries aren't all carried up yet to the session
     /// responsible for it.
     uncarried: bool,
@@ -421,6 +424,7 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
     let mut out = Judged {
         open: Vec::new(),
         copied: Vec::new(),
+        refused: Vec::new(),
         uncarried: false,
         unread: None,
     };
@@ -444,7 +448,9 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         };
         let area = Copied::new(&source);
         let judged = open_copies(&area, &standing);
-        out.copied.extend(area.into_records());
+        let (records, refused) = area.into_records();
+        out.copied.extend(records);
+        out.refused.extend(refused);
         match judged {
             Ok(copies) => {
                 for copy in copies.open {

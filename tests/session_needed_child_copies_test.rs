@@ -8,6 +8,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/copied_records.rs"]
+mod copied_records;
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
 #[path = "support/fleet_home.rs"]
@@ -666,5 +668,52 @@ fn a_refused_record_about_a_copied_question_leaves_the_path_undecided() {
              this koto doesn't know; a newer koto may"
         );
         assert_eq!(host.needed(&[]), (Some(2), want), "cloud={cloud}");
+    }
+}
+
+/// A record inside a copy counts the same way: one this koto refuses may be
+/// what keeps the copied question open, wherever the copy is kept.
+#[test]
+fn a_refused_record_inside_a_copy_leaves_the_path_undecided() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        host.init(&[], "cp");
+        host.child("cpw", "cp");
+        let question = host.escalate("cpw", "q1", &["--subject", "recipient=session:cp"]);
+        let id = question.split_once('/').unwrap().1;
+        let answer = ["--in", "cp", "--text", "yes", "--by", "session"];
+        let args = [&["decisions", "answer", "cpw", id][..], &answer].concat();
+        host.ok(&args);
+        host.remove("cpw");
+        host.finish("cp");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+
+        let refuse = |bytes: &[u8]| {
+            copied_records::changed(bytes, "escalate", &|b| b["kind"] = "future-kind".into())
+        };
+        let mut changed = 0;
+        for key in s3.keys_under(&host.area("cp")) {
+            if let Some(new) = refuse(&s3.object(&key).unwrap()) {
+                s3.put(&key, &new);
+                changed += 1;
+            }
+        }
+        for (path, bytes) in files(&host.home.home) {
+            if !path.to_string_lossy().contains("/cp/ctx/koto/children/") {
+                continue;
+            }
+            if let Some(new) = refuse(&bytes) {
+                std::fs::write(&path, new).unwrap();
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "cloud={cloud}");
+        // A question names no other it is about, so it isn't taken at its
+        // word.
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(2), "cloud={cloud}: {line}");
+        let want = format!("can't decide: decision {id} of session cp can't be read");
+        assert!(line.starts_with(&want), "cloud={cloud}: {line}");
     }
 }

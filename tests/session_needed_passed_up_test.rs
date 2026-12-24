@@ -15,6 +15,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/copied_records.rs"]
+mod copied_records;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 #[path = "support/prompt_fixture.rs"]
@@ -1138,6 +1140,202 @@ fn a_refused_pass_up_of_a_removed_childs_question_doesnt_release_the_path() {
     assert!(text.contains(&q.identity()), "{text}");
     refuse(&env, "lead", &q, &up);
     assert_eq!(needed(&env, "lead"), unknown_kind("lead", &up, &q));
+}
+
+/// The files of the copies `holder` keeps.
+fn copies(env: &Env, holder: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![env.sessions().join(holder).join("ctx/koto/children")];
+    let mut found = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Change every record of `kind` in the copies `holder` keeps, and give the
+/// number of copies that held one.
+fn change_copies(
+    env: &Env,
+    holder: &str,
+    kind: &str,
+    change: &dyn Fn(&mut serde_json::Value),
+) -> usize {
+    let mut n = 0;
+    for path in copies(env, holder) {
+        let bytes = std::fs::read(&path).unwrap();
+        if let Some(new) = copied_records::changed(&bytes, kind, change) {
+            std::fs::write(&path, new).unwrap();
+            n += 1;
+        }
+    }
+    n
+}
+
+/// `worker` passed its question up itself, to the owner, so once it is
+/// removed only `lead`'s copies say that. `lead` holds an answer too, which
+/// doesn't count while the pass-up stands. Gives the pass-up's id.
+fn passed_up_and_removed(env: &Env) -> (Q, String) {
+    start(env, "worker", Some("lead"));
+    let first = env.raise("worker", "q1", "session:lead", &[]);
+    let answer = env.say_ok(&first, "lead", "yes");
+    let from = env.stored("lead", &first, &answer);
+    let q = env.raise("worker", "q2", "session:lead", &[]);
+    let up = env.readdress(&q, "worker", "person:owner");
+    env.plant("lead", &q, ID, &record(env, &from, "lead", &q, ID));
+    for s in ["worker", "lead"] {
+        finish(env, s);
+    }
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    (q, up)
+}
+
+/// The records inside the copies a removed child leaves are judged by the
+/// same rule: one of a kind or format version this koto doesn't know may be
+/// what keeps the question open.
+#[test]
+fn a_refused_record_inside_a_copy_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    let (q, up) = passed_up_and_removed(&env);
+    let (code, text) = needed(&env, "lead");
+    assert_eq!(code, 1, "{text}");
+
+    let kind = |b: &mut serde_json::Value| b["kind"] = "future-kind".into();
+    assert!(change_copies(&env, "lead", "readdress", &kind) > 0);
+    assert_eq!(needed(&env, "lead"), unknown_kind("lead", &up, &q));
+
+    let version = |b: &mut serde_json::Value| b["v"] = 2.into();
+    assert!(change_copies(&env, "lead", "future-kind", &version) > 0);
+    let (code, text) = needed(&env, "lead");
+    assert_eq!(code, 2, "{text}");
+    let want = format!("can't decide: decision {up} of session lead can't be read by this koto");
+    assert!(text.starts_with(&want), "{text}");
+}
+
+/// The same when the pass-up has no copy of its own and only came along
+/// with the question's.
+#[test]
+fn a_refused_entry_copied_with_its_question_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    let (q, up) = passed_up_and_removed(&env);
+    let read = |path: &PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let find = |id: &str| {
+        let mut all = copies(&env, "lead").into_iter();
+        all.find(|path| read(path)["record"]["id"] == id).unwrap()
+    };
+    let (asked, passed) = (find(&q.id), find(&up));
+    let mut copy = read(&asked);
+    copy["aimed"] = serde_json::json!([read(&passed)["record"]]);
+    std::fs::write(&asked, serde_json::to_vec(&copy).unwrap()).unwrap();
+    std::fs::remove_file(passed).unwrap();
+    let (code, text) = needed(&env, "lead");
+    assert_eq!(code, 1, "{text}");
+
+    let kind = |b: &mut serde_json::Value| b["kind"] = "future-kind".into();
+    assert_eq!(change_copies(&env, "lead", "readdress", &kind), 1);
+    assert_eq!(needed(&env, "lead"), unknown_kind("lead", &up, &q));
+}
+
+/// The same for a copy carried on, once the session that held it is
+/// removed too. A question names no other it is about, so one this koto
+/// can't read isn't taken at its word.
+#[test]
+fn a_refused_record_inside_a_carried_copy_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "boss", None);
+    start(&env, "lead", Some("boss"));
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", "session:lead", &[]);
+    env.say_ok(&q, "lead", "yes");
+    for s in ["worker", "lead"] {
+        finish(&env, s);
+        env.ok(&["session", "cleanup", s, "--force"]);
+    }
+    finish(&env, "boss");
+    assert_eq!(needed(&env, "boss"), not_needed());
+
+    let kind = |b: &mut serde_json::Value| b["kind"] = "future-kind".into();
+    assert!(change_copies(&env, "boss", "escalate", &kind) > 0);
+    let (code, text) = needed(&env, "boss");
+    assert_eq!(code, 2, "{text}");
+    let want = format!(
+        "can't decide: decision {} of session boss can't be read",
+        q.id
+    );
+    assert!(text.starts_with(&want), "{text}");
+}
+
+/// A copied record has its recorder's number, so it isn't taken for a
+/// decision of the holder's that a settle cites under the same number.
+#[test]
+fn a_refused_copy_numbered_like_a_cited_decision_counts_for_its_question_only() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "worker", Some("lead"));
+    start(&env, "other", Some("lead"));
+    start(&env, "asker", None);
+    let about = env.raise("asker", "q1", "person:owner", &["label=same"]);
+    let cited = env.person(&about, "lead");
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let settled = env.settle(&q, "worker", &["--basis", &format!("lead:{cited}")]);
+    assert_eq!(settled.code, 0, "{}", settled.all());
+    // `other`'s decision with the same number.
+    let theirs = loop {
+        let raised = env.raise("other", "q3", "session:lead", &[]);
+        env.say_ok(&raised, "lead", "yes");
+        if raised.id >= cited {
+            break raised;
+        }
+    };
+    assert_eq!(theirs.id, cited);
+    for s in ["worker", "other", "asker", "lead"] {
+        finish(&env, s);
+    }
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    env.ok(&["session", "cleanup", "other", "--force"]);
+    assert_eq!(needed(&env, "lead"), not_needed());
+
+    let elsewhere = session_id(&env, "asker");
+    let n = change_copies(&env, "lead", "escalate", &|b| {
+        if b["id"] == theirs.id.as_str() && b["session"]["name"] == "other" {
+            b["kind"] = "future-kind".into();
+            b["target"] = serde_json::json!({
+                "name": "asker", "id": elsewhere, "decision": ID2
+            });
+        }
+    });
+    assert!(n > 0);
+    assert_eq!(needed(&env, "lead"), not_needed());
+}
+
+/// A record filed under an id that it doesn't name is told apart from the
+/// same record filed where it belongs.
+#[test]
+fn a_record_filed_twice_counts_for_its_question_only() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    let body = record(&env, &from, "bystander", &q, ID);
+    env.plant("bystander", &q, ID, &body);
+    let dir = keeps_copies(&env, "bystander").join(session_id(&env, "lead"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(ID), serde_json::to_vec(&body).unwrap()).unwrap();
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    let (code, text) = needed(&env, "worker");
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("is filed under an id that it doesn't name"),
+        "{text}"
+    );
 }
 
 /// What a removed child's question was settled on counts for it too.

@@ -42,9 +42,9 @@
 //! damaged or half replaced, the verdict is that nothing can be decided,
 //! unless something else keeps the path. A record koto refuses whose format
 //! version it knows, and which names the question it is about, counts as
-//! damage for that question alone ([`Refused`]), whether the question is
-//! read from a session's own records or from a copy ([`Copied`]). A record
-//! deleted outright leaves no trace to notice.
+//! damage for that question alone ([`Refused`]), whether the question or the
+//! refused record is read from a session's own records or from a copy
+//! ([`Copied`]). A record deleted outright leaves no trace to notice.
 //!
 //! Every read here is local. Each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
@@ -66,7 +66,7 @@ use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenC
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::read::{CopyKey, CopySource, PointerRead};
 use crate::decisions::children::settlers::Settlers;
-use crate::decisions::children::{self, carry, unchecked, Kind};
+use crate::decisions::children::{self, carry, unchecked, Kind, RecordPart};
 use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
@@ -122,7 +122,7 @@ fn probe(what: &str, session: &str) {
 type Key = (String, String);
 
 /// A stored record koto refuses, and the decisions it says it is about.
-struct Refused {
+pub(super) struct Refused {
     /// Its file name, when that is a decision id.
     id: Option<String>,
     /// Why koto refuses it.
@@ -132,6 +132,9 @@ struct Refused {
     about: Option<Vec<Named>>,
     /// Whether its format version is one only a newer koto knows.
     newer: bool,
+    /// Whether it was read from a copy: its number is then its recorder's,
+    /// not one of the session holding the copy.
+    copied: bool,
 }
 
 /// What a refused record can still be trusted to say of itself.
@@ -197,17 +200,23 @@ fn newer_format(file: &Found) -> bool {
 /// The entries among `entries` koto refuses, with what the files they were
 /// read from, among `found`, say they are about. Two files can share an id,
 /// and an entry doesn't say which it is, so it is about what either names;
-/// a file koto read as one of `entries` isn't the refused one.
+/// a file koto read as one of `entries` isn't the refused one, unless the
+/// same record is also filed where it doesn't belong.
 fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
     let accepted = |f: &Found| {
         let bytes = f.bytes.as_ref().and_then(|b| b.as_ref().ok());
         bytes
             .and_then(|b| DecisionBody::parse(b).ok())
             .is_some_and(|body| {
-                entries.iter().any(|e| match e {
-                    Entry::Decision(b) => b.id == f.name && **b == body,
-                    Entry::Unreadable { .. } => false,
-                })
+                let in_place = match &f.area {
+                    Area::Copies(dir) => body.session.id == *dir,
+                    _ => true,
+                };
+                in_place
+                    && entries.iter().any(|e| match e {
+                        Entry::Decision(b) => b.id == f.name && **b == body,
+                        Entry::Unreadable { .. } => false,
+                    })
             })
     };
     entries
@@ -226,11 +235,38 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
                         .collect::<Option<Vec<Named>>>()
                         .filter(|a| !a.is_empty()),
                     newer: files.iter().any(|f| newer_format(f)),
+                    copied: false,
                 })
             }
             Entry::Decision(_) => None,
         })
         .collect()
+}
+
+/// The record `part` of a copy, or what it says it is about when koto
+/// refuses it. The copy reader takes a kind, outcome or format version koto
+/// doesn't know, and drops an aimed entry it can't parse, so a record that
+/// keeps a question open could be passed over without this check.
+fn copied_record(part: &RecordPart) -> Result<DecisionBody, Refused> {
+    let refused = |reason: String, file: Option<Found>| Refused {
+        id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
+        reason,
+        about: file.as_ref().and_then(named).map(|n| vec![n]),
+        newer: file.as_ref().is_some_and(newer_format),
+        copied: true,
+    };
+    let bytes = part.body.as_bytes();
+    let Some(area) = children::area_of_root(&part.area) else {
+        return Err(refused("its area isn't one koto knows".to_string(), None));
+    };
+    DecisionBody::parse(bytes).map_err(|reason| {
+        let file = Found {
+            area,
+            name: part.id.clone(),
+            bytes: Some(Ok(bytes.to_vec())),
+        };
+        refused(reason, Some(file))
+    })
 }
 
 /// A session's reserved area, keeping the records of the copies read
@@ -240,6 +276,7 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
 pub(super) struct Copied<'a> {
     source: &'a dyn CopySource,
     records: RefCell<Vec<DecisionBody>>,
+    refused: RefCell<Vec<Refused>>,
 }
 
 impl<'a> Copied<'a> {
@@ -247,13 +284,15 @@ impl<'a> Copied<'a> {
         Copied {
             source,
             records: RefCell::new(Vec::new()),
+            refused: RefCell::new(Vec::new()),
         }
     }
 
     /// The records of the copies read: each copied decision, and its
-    /// decider's own entries aimed at it that were copied along.
-    pub(super) fn into_records(self) -> Vec<DecisionBody> {
-        self.records.into_inner()
+    /// decider's own entries aimed at it that were copied along. Those koto
+    /// refuses come second.
+    pub(super) fn into_records(self) -> (Vec<DecisionBody>, Vec<Refused>) {
+        (self.records.into_inner(), self.refused.into_inner())
     }
 }
 
@@ -270,10 +309,12 @@ impl CopySource for Copied<'_> {
         });
         if let Some(bundle) = bundle {
             let parts = std::iter::once(&bundle.record).chain(&bundle.aimed);
-            // Parsed as the copy reader does, which takes some bodies the
-            // store's own check turns down.
-            let bodies = parts.filter_map(|p| serde_json::from_str(&p.body).ok());
-            self.records.borrow_mut().extend(bodies);
+            for part in parts {
+                match copied_record(part) {
+                    Ok(body) => self.records.borrow_mut().push(body),
+                    Err(refused) => self.refused.borrow_mut().push(refused),
+                }
+            }
         }
         Ok(got)
     }
@@ -350,7 +391,8 @@ impl Grounds {
 pub(super) struct Reads<'a> {
     backend: &'a Backend,
     entries: BTreeMap<String, Result<Vec<Entry>, String>>,
-    /// The records in `entries` koto refuses, by the session holding them.
+    /// The records in `entries` koto refuses, and those in the copies a
+    /// session holds, by that session.
     refused: BTreeMap<String, Vec<Refused>>,
     /// The sessions a verdict that a question is closed rests on, whose
     /// [`Reads::damage`] keeps it from being given.
@@ -394,6 +436,15 @@ impl<'a> Reads<'a> {
             Ok(entries) => Ok(entries),
             Err(e) => Err(e.clone()),
         }
+    }
+
+    /// Count `refused`, from the copies `session` holds, among the records
+    /// of its koto refuses. Its entries are read first.
+    pub(super) fn add_refused(&mut self, session: &str, refused: Vec<Refused>) {
+        self.refused
+            .entry(session.to_string())
+            .or_default()
+            .extend(refused);
     }
 
     /// Read `session` as one the verdict rests on.
@@ -500,7 +551,8 @@ impl<'a> Reads<'a> {
             ));
         };
         about.iter().find_map(|n| {
-            let cited = [Some(session), n.recorder.0.as_deref()]
+            let holder = (!record.copied).then_some(session);
+            let cited = [holder, n.recorder.0.as_deref()]
                 .into_iter()
                 .flatten()
                 .any(|name| grounds.cited.contains(&(name.to_string(), id.clone())));
@@ -740,7 +792,9 @@ pub fn judge_items(
                 };
                 let area = Copied::new(source.as_ref());
                 let judged = open_copies(&area, &standing);
-                copied.extend(area.into_records());
+                let (records, refused) = area.into_records();
+                copied.extend(records);
+                reads.add_refused(s, refused);
                 match judged {
                     Ok(copies) => {
                         if let Some(why) = copies.unread.first() {
