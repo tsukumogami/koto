@@ -467,10 +467,20 @@ the addressee of a question whose row the index lacks. That happens when:
 - the question was raised while there was no index, or the index was deleted
   since, and an older koto built the one in use;
 - the row was never written, and an older koto's refresh vouched for the raiser
-  again.
+  again;
+- an older koto took the question over with `koto decisions inherit`, which
+  wrote no row.
 
 A rebuild by a newer koto restores all of these rows. Until every koto on a
 machine is updated, the older one can miss such a question.
+
+**Taking a question over.** `koto decisions inherit` raises the question again in
+the session that takes it over, so it records a row as a raise does. Without it,
+the addressee's directory read as not needed once the child's session was gone.
+Repeating a finished `inherit` records the row again. A raise that is killed
+after its question is written and before its row is has no such repeat: its row
+comes back with the next rebuild, or with a refresh once the raiser's state log
+has changed.
 
 ### Measurement harness
 

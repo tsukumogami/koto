@@ -764,3 +764,93 @@ fn an_answer_kept_by_a_session_further_up_closes_the_question() {
         assert_eq!(worker.code, 0, "{raiser}: {worker:?}");
     }
 }
+
+/// A question `worker` raised to `manager`, with `lead` responsible for
+/// `worker`, both runs over, and an index that vouches for every session.
+/// Returns the question's identity.
+fn a_childs_question(env: &Env) -> String {
+    for name in ["manager", "lead", "worker"] {
+        env.init(name, &[]);
+    }
+    env.ok(
+        "worker",
+        &["session", "link", "worker", "--dispatched-by", "lead"],
+    );
+    let id = env.raise("session:manager");
+    let body = env.sessions().join("worker/ctx/koto/decisions").join(&id);
+    let body: Value = serde_json::from_str(&std::fs::read_to_string(body).unwrap()).unwrap();
+    env.finish("worker");
+    env.finish("manager");
+    env.drop_index();
+    env.build(By::Verb);
+    for name in ["manager", "lead", "worker"] {
+        assert_eq!(env.rows_named("witness", name), 1, "{name}");
+    }
+    format!("{}/{id}", body["session"]["id"].as_str().unwrap())
+}
+
+const INHERIT: &[&str] = &["decisions", "inherit", "--in", "lead", "--by", "session"];
+
+/// The child's session leaves this host. The folder is removed by hand:
+/// `koto session cleanup` refuses a child whose question is open.
+fn remove_worker(env: &Env) {
+    std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
+}
+
+/// The `waits` rows of questions `lead` holds.
+fn rows_of_lead(env: &Env) -> usize {
+    let held = |r: &&Value| r["t"] == "waits" && r["raiser"] == "lead";
+    env.rows().iter().filter(held).count()
+}
+
+/// A question taken over once its raiser's session is gone waits on its
+/// addressee through the session that took it over, with no rebuild between.
+/// A repeat of the take-over restores a row the first run never wrote.
+#[test]
+fn a_question_taken_over_from_a_removed_child_keeps_its_addressee() {
+    let env = Env::new();
+    let identity = a_childs_question(&env);
+    remove_worker(&env);
+    let inherit = [INHERIT, &[&identity]].concat();
+    env.ok("lead", &inherit);
+    assert_eq!(rows_of_lead(&env), 1);
+    assert_eq!(env.same_as_scan("manager").code, 1);
+
+    // Stopped between the item and its row.
+    let kept: String = std::fs::read_to_string(env.index())
+        .unwrap()
+        .lines()
+        .filter(|l| !(l.contains(r#""t":"waits""#) && l.contains(r#""raiser":"lead""#)))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(env.index(), kept).unwrap();
+    assert_eq!(rows_of_lead(&env), 0);
+    env.ok("lead", &inherit);
+    assert_eq!(rows_of_lead(&env), 1);
+    assert_eq!(env.same_as_scan("manager").code, 1);
+}
+
+/// An index that can't be written never fails the take-over, and the answer
+/// is still the scan's.
+#[test]
+fn a_take_over_succeeds_when_its_row_cannot_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = Env::new();
+    let identity = a_childs_question(&env);
+    remove_worker(&env);
+    std::fs::set_permissions(env.index(), std::fs::Permissions::from_mode(0o444)).unwrap();
+    env.ok("lead", &[INHERIT, &[&identity]].concat());
+    assert_eq!(env.same_as_scan("manager").code, 1);
+}
+
+/// A dismissed question waits on nobody: no row is written for it.
+#[test]
+fn a_dismissed_question_writes_no_row() {
+    let env = Env::new();
+    let identity = a_childs_question(&env);
+    let mut dismiss = vec!["decisions", "dismiss", "--in", "lead", "--by", "session"];
+    dismiss.extend(["--disposition", "obsolete", "--reason", "moot", &identity]);
+    env.ok("lead", &dismiss);
+    assert_eq!(rows_of_lead(&env), 0);
+    env.same_as_scan("manager");
+}
