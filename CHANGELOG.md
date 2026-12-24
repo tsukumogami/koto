@@ -942,7 +942,8 @@ to `0.9.x`).
   `recipient_outside_tree`. The open now looks the dispatcher up and records
   where it is, or no prefix when it can't tell. Routing looks it up too when
   the record may be wrong, so anchors opened before this release work without
-  being opened again. When two workspaces hold an anchor of that name, the one
+  being opened again. When two workspaces hold an anchor of that name, the only
+  session of that name is in another workspace and isn't an anchor, the one
   found has another session id than the anchor's link recorded, or the bucket
   doesn't answer, the question exits 3 with `routing_unreadable`. A recipient
   that the run's own dispatched-by link names is accepted as well, on both

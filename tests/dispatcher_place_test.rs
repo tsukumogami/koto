@@ -970,7 +970,9 @@ fn a_link_to_another_session_of_that_name_accepts_nothing() {
 }
 
 /// The lookup finds agent sessions' anchors. A workflow that has the
-/// recorded name in another workspace isn't adopted as the dispatcher.
+/// recorded name in another workspace isn't adopted as the dispatcher. It is
+/// still the one `koto session origin` names, so the refusal says the lookup
+/// couldn't settle it, never that it's outside the tree.
 #[test]
 fn the_lookup_does_not_adopt_a_workflow() {
     let s3 = FakeS3::start(BUCKET);
@@ -987,7 +989,10 @@ fn the_lookup_does_not_adopt_a_workflow() {
         ],
     );
     CLOUD.held(&b, "run-b", &child, None);
-    refused(&CLOUD.raise(&b, "run-b", "q", None), "no_live_owner", 2);
+    for to in [None, Some("session:run-a")] {
+        let out = CLOUD.raise(&b, "run-b", "q", to);
+        refused(&out, "routing_unreadable", 3);
+    }
     went_to(
         &b.ask_run("run-b", "for-the-owner", Some("person:owner")),
         "person:owner",

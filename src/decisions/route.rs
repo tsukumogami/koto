@@ -1003,9 +1003,10 @@ impl<'a> StoreReads<'a> {
     /// name and it's gone from there: then the dispatcher was that session,
     /// not one of the same name elsewhere.
     ///
-    /// `Err` when a read failed, when two anchors could be the one meant, or
-    /// when the one found isn't the session `id`, the one the anchor's link
-    /// recorded. With no `id`, a record is kept as it is while its own place
+    /// `Err` when a read failed, when two anchors could be the one meant, when
+    /// only a session of another kind has the name, away from the recorded
+    /// prefix, or when the one found isn't the session `id`, the one the
+    /// anchor's link recorded. With no `id`, a record is kept as it is while its own place
     /// holds a session of that name ([`Found::keep`]).
     ///
     /// The index can lack a copy older than itself in a bucket never declared
@@ -1065,9 +1066,18 @@ impl<'a> StoreReads<'a> {
                 keep: None,
             }));
         }
-        found.retain(|c| c.kind == SessionKind::Anchor);
-        let Some(sole) = only(name, found)? else {
-            return Ok(None);
+        let (anchors, others): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .partition(|c| c.kind == SessionKind::Anchor);
+        let Some(sole) = only(name, anchors)? else {
+            return match others.first() {
+                Some(other) if at_recorded.is_none() => {
+                    let at = &other.place.prefix;
+                    let why = format!("the one in {at}, another workspace, isn't an anchor");
+                    Err(unsettled(name, why))
+                }
+                _ => Ok(None),
+            };
         };
         check_id(name, &sole, id.as_deref())?;
         let keep = (id.is_none() && at_recorded.is_some())
