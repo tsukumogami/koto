@@ -22,12 +22,14 @@
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
 //! settle, an adoption whose original was answered). For a question that
 //! was passed up, that includes what the sessions it was passed to
-//! recorded, however many there were. What a session recorded after it was
-//! superseded closes nothing, except in a question it raised itself after
-//! that. An item is closed also by an
-//! inherit or dismissal: a `moot` with a disposition, aimed at the item, in
-//! the aimed entries of the session responsible for `S`, or, for a copy, of
-//! the one responsible for the child it came from. A person's answer
+//! recorded, however many there were. None of these counts when its session
+//! recorded it after being superseded, except on a question that session
+//! itself raised after that.
+//!
+//! An item is closed also by an inherit or dismissal: a `moot` with a
+//! disposition, aimed at the item, in the aimed entries of the session
+//! responsible for `S`, or, for a copy, of the one responsible for the child
+//! it came from. It counts there whenever it was recorded. A person's answer
 //! read from an accepted copy closes the copy's item too, though the copy
 //! shows it as attested: the bucket is trusted for consistency, not as a
 //! security boundary, and a child whose original is gone would otherwise
@@ -326,10 +328,12 @@ pub fn judge_items(
         .collect();
 
     // One index over every session read: the raisers, the sessions under
-    // the path and the responsible sessions, plus the recipients the open
-    // questions wait on, so an answer recorded in any of them counts. A
-    // recipient may have passed a question up, which names the next one, so
-    // each session read is followed in turn until none adds another. One
+    // the path and the responsible sessions, plus every session on this
+    // host that an entry of one of them names as its recipient, so an answer
+    // recorded in any of them counts. A recipient may have passed a question
+    // up, which names the next one, so each session read is followed in turn
+    // until none adds another. Which questions are still open isn't known
+    // until all are read, so closed ones are followed too. One
     // already read isn't followed again, so a loop of pass-ups ends; one
     // that can't be read adds nothing, and its question stays open.
     for r in &responsible_sessions {
