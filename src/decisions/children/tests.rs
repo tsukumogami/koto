@@ -184,6 +184,13 @@ pub(crate) fn store_hash(t: &Tree) -> u64 {
 }
 
 pub(crate) fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionBody {
+    // The names the tests use for a question and a settled choice, as the
+    // kinds koto stores and reads back.
+    let (kind, outcome) = match kind {
+        "raise" => ("escalate", "escalated"),
+        "settle" => ("judgment", "settled"),
+        other => (other, "recorded"),
+    };
     DecisionBody {
         v: crate::decisions::FORMAT_VERSION,
         id: id.into(),
@@ -195,7 +202,7 @@ pub(crate) fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionB
         state: String::new(),
         log_seq: 0,
         kind: kind.into(),
-        outcome: "recorded".into(),
+        outcome: outcome.into(),
         subject: [("text".to_string(), json!(text))].into(),
         decider: BodyDecider::Check {
             name: Sourced::handed("x"),
