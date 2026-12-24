@@ -944,9 +944,17 @@ fn count_clear_scan(listings: usize, stats: usize, opens: usize, bytes: usize) {
 }
 
 /// The anchor a `/clear` continues from: among the anchors under `base`
-/// whose log changed since the process start in `token`, newest first, the
-/// first whose `anchor_started` carries the token's digest. A token with no
-/// readable start time finds nothing.
+/// whose log changed since the process start in `token`, the one created
+/// last of those with an `anchor_started` that carries the token's digest.
+///
+/// "Created last" goes by the time each log records for the event that
+/// created its anchor. The file's own time only narrows the search: a resume
+/// or a correction of an older anchor writes to its log too, and doesn't
+/// make it the latest. A token with no readable start time finds nothing.
+/// Nor does a search that can't tell: two anchors created at the same time,
+/// or a log changed since the start that can't be read. The new anchor's
+/// `anchor_started` then has the source `clear` and no predecessor, which
+/// `koto session origin` reports as not known.
 ///
 /// Every listing, metadata read and log read here goes through
 /// `count_clear_scan`: a test bounds the scan by those counts, so a new
@@ -956,8 +964,10 @@ pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
     let want = digest(token);
     let entries = std::fs::read_dir(base).ok()?;
     count_clear_scan(1, 0, 0, 0);
-    let mut recent: Vec<(SystemTime, String)> = Vec::new();
-    for entry in entries.flatten() {
+    let mut latest: Option<(SystemTime, String)> = None;
+    let mut tied = false;
+    for entry in entries {
+        let entry = entry.ok()?;
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -969,57 +979,60 @@ pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
         }
         let path = entry.path().join(state_file_name(&name));
         count_clear_scan(0, 1, 0, 0);
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
+        let modified = match std::fs::metadata(&path) {
+            Ok(meta) => meta.modified().ok()?,
+            // No log, so no anchor: a directory being created or removed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
         };
-        let Ok(modified) = meta.modified() else {
+        if modified < start {
             continue;
-        };
-        if modified >= start {
-            recent.push((modified, name));
+        }
+        let mut text = String::new();
+        let read = std::fs::File::open(&path).and_then(|mut f| f.read_to_string(&mut text));
+        count_clear_scan(0, 0, 1, text.len());
+        match read {
+            Ok(_) => {}
+            // Removed since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+        let mut lines = text.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next()?).ok()?;
+        if header.get("kind").and_then(|k| k.as_str()) != Some(SessionKind::ANCHOR)
+            || !text.contains(&want)
+        {
+            continue;
+        }
+        let mut carries = false;
+        let mut created = None;
+        for line in lines.filter(|l| l.contains(ANCHOR_STARTED)) {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            if event.get("type").and_then(|t| t.as_str()) != Some(ANCHOR_STARTED) {
+                continue;
+            }
+            let field = |at: &str| event.pointer(at).and_then(|v| v.as_str());
+            carries |= field("/payload/process") == Some(want.as_str());
+            if created.is_none() && field("/payload/opened")? != "continued" {
+                created = Some(crate::engine::wake::parse_rfc3339_millis(field(
+                    "/timestamp",
+                )?)?);
+            }
+        }
+        if !carries {
+            continue;
+        }
+        let created = created?;
+        match &latest {
+            Some((at, _)) if created < *at => {}
+            Some((at, _)) if created == *at => tied = true,
+            _ => {
+                latest = Some((created, name));
+                tied = false;
+            }
         }
     }
-    recent.sort_by(|a, b| b.cmp(a));
-    for (_, name) in recent {
-        let path = base.join(&name).join(state_file_name(&name));
-        if log_carries_process(&path, &want) {
-            return Some(name);
-        }
-    }
-    None
-}
-
-/// Whether the anchor log at `path` (its header saying `kind: "anchor"`)
-/// holds an `anchor_started` whose `process` is `want`.
-fn log_carries_process(path: &Path, want: &str) -> bool {
-    let mut text = String::new();
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let read = file.read_to_string(&mut text);
-    count_clear_scan(0, 0, 1, text.len());
-    if read.is_err() {
-        return false;
-    }
-    let mut lines = text.lines();
-    let Some(header) = lines.next() else {
-        return false;
-    };
-    let is_anchor = serde_json::from_str::<serde_json::Value>(header)
-        .ok()
-        .and_then(|h| h.get("kind").and_then(|k| k.as_str()).map(str::to_string))
-        .as_deref()
-        == Some(SessionKind::ANCHOR);
-    if !is_anchor {
-        return false;
-    }
-    lines
-        .filter(|l| l.contains(ANCHOR_STARTED) && l.contains(want))
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .any(|v| {
-            v.get("type").and_then(|t| t.as_str()) == Some(ANCHOR_STARTED)
-                && v.pointer("/payload/process").and_then(|p| p.as_str()) == Some(want)
-        })
+    latest.filter(|_| !tied).map(|(_, name)| name)
 }
 
 /// The predecessor of a resume under a new id, through hints only: the
