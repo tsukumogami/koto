@@ -36,3 +36,10 @@ path = "junit.xml"
 [[profile.default.overrides]]
 filter = 'binary(=cloud_read_cost_test) & test(=a_forty_read_action_on_the_cloud_backend_is_within_twice_local)'
 threads-required = "num-cpus"
+
+# This test prints the peak number of zombies it saw, and nextest hides what a
+# passing test prints. Showing it lets a peak that creeps toward the bound be
+# seen before the test fails (koto#1193). It changes output only.
+[[profile.default.overrides]]
+filter = 'binary(=pool_crash) & test(=adopted_orphans_are_reaped_while_the_command_runs)'
+success-output = "immediate"
