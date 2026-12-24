@@ -1322,11 +1322,19 @@ fn two_runs_of_one_name_by_the_record_and_the_link_are_refused() {
         ],
     );
     CLOUD.held(&b, "run-b", &child, Some("run-a"));
-    refused(
+    let v = refused(
         &CLOUD.raise(&b, "run-b", "q", Some("session:run-a")),
         "routing_unreadable",
         3,
     );
+    let error = v["error"].as_str().unwrap();
+    for part in [
+        "two sessions of that name were found",
+        &workspace_prefix(&a.ws),
+        &workspace_prefix(&c.ws),
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
     assert!(corrections(&b, "anchor-child").is_empty());
 }
 
