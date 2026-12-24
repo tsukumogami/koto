@@ -765,6 +765,84 @@ fn a_key_from_an_older_koto_reads_as_writer_unknown() {
     assert_eq!(presence["payload"]["hash"], sha256(content));
 }
 
+// ===== The log and a tick's own reads =====
+
+/// `poll` runs a script that reads `note` as many times as the file `count`
+/// says, once with `context get` and once with `context exists` per round,
+/// then waits for evidence.
+const POLL_TEMPLATE: &str = r#"---
+name: ctx-poll
+version: "1.0"
+initial_state: poll
+states:
+  poll:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: [yes]
+    gates:
+      script:
+        type: command
+        timeout: 60
+        command: "i=0; while [ $i -lt $(cat count) ]; do koto context get s note >/dev/null && koto context exists s note || exit 1; i=$((i+1)); done"
+      has_note:
+        type: context-exists
+        key: note
+    transitions:
+      - target: done
+        when:
+          go: yes
+  done:
+    terminal: true
+---
+
+## poll
+
+Poll.
+
+## done
+
+Done.
+"#;
+
+/// The types of the events in `s`'s log after two ticks whose script reads
+/// `rounds` times each.
+fn event_types_after_polling(dir: &Path, rounds: usize) -> Vec<String> {
+    init(dir, "s", POLL_TEMPLATE);
+    add(dir, "s", "note", NOTE);
+    std::fs::write(dir.join("count"), rounds.to_string()).unwrap();
+    for _ in 0..2 {
+        next(dir, "s", None);
+    }
+    let evs = events(dir, "s");
+    let passed = evs
+        .iter()
+        .filter(|e| e["type"] == "gate_evaluated" && e["payload"]["gate"] == "script")
+        .filter(|e| e["payload"]["outcome"] == "passed")
+        .count();
+    assert_eq!(passed, 2, "{}", raw_log(dir, "s"));
+    evs.iter()
+        .map(|e| e["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A script koto runs during a tick may read the session's keys as often as
+/// it likes: the log holds the same events however many reads it made
+/// (koto#1240).
+#[test]
+fn a_ticks_own_script_reads_do_not_grow_the_log() {
+    let (few, many) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let few = event_types_after_polling(few.path(), 1);
+    let many = event_types_after_polling(many.path(), 15);
+    assert_eq!(
+        few.len(),
+        many.len(),
+        "expected that the log doesn't grow with the number of reads"
+    );
+    assert_eq!(few, many);
+}
+
 // ===== A gate script reading context during a batch tick =====
 
 /// A batch parent's tick holds the state-file lock for the whole tick. A gate
