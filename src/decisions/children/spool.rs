@@ -264,6 +264,9 @@ pub(crate) fn read(
     decider: &str,
     record: &str,
 ) -> Result<Option<Spooled>, String> {
+    if !is_target_id(decider) {
+        return Err("the deciding session's id can't name a spool".to_string());
+    }
     let p = path(local, decider, record);
     let Some(raw) =
         super::read_bounded_if_present(&p, (MAX_HEAD_BYTES + 1 + MAX_ENVELOPE_BYTES) as u64)
@@ -305,8 +308,12 @@ pub(crate) fn read(
 }
 
 /// The record ids `decider` has spooled, in order. Names that aren't
-/// decision ids are left out.
+/// decision ids are left out. A `decider` that can't name a spool has none:
+/// it comes from a session's header.
 pub(crate) fn list(local: &LocalBackend, decider: &str) -> Vec<String> {
+    if !is_target_id(decider) {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir(local, decider)) else {
         return Vec::new();
     };

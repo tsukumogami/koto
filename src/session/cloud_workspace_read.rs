@@ -392,7 +392,7 @@ impl WorkspaceReader {
         let session_dir = self.backend.local.session_dir(name);
         let resolved =
             crate::engine::persistence::resolve_template_path_in_session(&recorded, &session_dir);
-        if resolved.is_empty() || Path::new(&resolved).exists() {
+        if !resolved.is_empty() && Path::new(&resolved).exists() {
             return Ok(());
         }
         // An absolute path this host lacks resolves to the file of the same
@@ -404,8 +404,14 @@ impl WorkspaceReader {
         let recorded_path = Path::new(&recorded);
         let target = if recorded_path.is_absolute() {
             match recorded_path.file_name() {
-                Some(file) => session_dir.join(file),
-                None => return Ok(()),
+                Some(file)
+                    if crate::engine::persistence::is_content_hash_file_name(
+                        &file.to_string_lossy(),
+                    ) =>
+                {
+                    session_dir.join(file)
+                }
+                _ => return Ok(()),
             }
         } else if recorded_path
             .components()

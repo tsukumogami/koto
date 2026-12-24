@@ -203,6 +203,10 @@ pub fn measure_depth_from_parent(
         };
         match header.parent_workflow {
             Some(p) if !p.is_empty() => {
+                crate::session::local::recorded_session_name(&current, "parent_workflow", &p)
+                    .map_err(|e| EngineError::UnusableRecordedName {
+                        message: e.to_string(),
+                    })?;
                 current = p;
             }
             _ => break,

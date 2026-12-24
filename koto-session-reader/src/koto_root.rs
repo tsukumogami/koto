@@ -100,6 +100,28 @@ pub fn template_cache_dir() -> Option<PathBuf> {
     )
 }
 
+/// Every place a koto on this machine caches compiled templates with these
+/// variables, or with some of them unset: the one this process uses, the one
+/// under the koto root, and the ones without `KOTO_HOME` and without
+/// `XDG_CACHE_HOME`. A session started in one of those environments goes on
+/// in another, so its template is read from any of them.
+pub fn template_cache_dirs() -> Vec<PathBuf> {
+    let var = std::env::var_os;
+    let cwd = std::env::current_dir().ok();
+    let mut dirs: Vec<PathBuf> = [
+        (var(KOTO_HOME_ENV), var("XDG_CACHE_HOME")),
+        (None, var("XDG_CACHE_HOME")),
+        (None, None),
+    ]
+    .into_iter()
+    .filter_map(|(root, xdg)| resolve_template_cache_dir(root, xdg, var("HOME"), cwd.as_deref()))
+    .chain(koto_root().map(|root| root.join("cache")))
+    .filter(|dir| dir.is_absolute())
+    .collect();
+    dirs.dedup();
+    dirs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

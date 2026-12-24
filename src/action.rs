@@ -160,6 +160,16 @@ impl CommandEnv {
         &self.vars
     }
 
+    /// The value a command run under this environment sees for `name`.
+    pub fn value_of(&self, name: &str) -> Option<String> {
+        let set = self.vars.iter().rev().find(|(n, _)| n == name);
+        match set {
+            Some((_, value)) => Some(value.clone()),
+            None if self.inherit => std::env::var(name).ok(),
+            None => None,
+        }
+    }
+
     /// This environment with `extra` set on top, replacing any value it
     /// already sets for those names, and the same redaction: for one
     /// command that needs a variable the tick's others don't, such as a

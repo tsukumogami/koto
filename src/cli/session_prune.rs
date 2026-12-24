@@ -2025,7 +2025,7 @@ mod tests {
             let md = tmp.join("t.md");
             std::fs::write(&md, TEMPLATE).unwrap();
             let compiled_template = crate::template::compile::compile(&md, false).unwrap();
-            let compiled = tmp.join("t.json");
+            let compiled = tmp.join(format!("{}.json", "0123456789abcdef".repeat(4)));
             std::fs::write(&compiled, serde_json::to_vec(&compiled_template).unwrap()).unwrap();
             let base = tmp.join("sessions");
             std::fs::create_dir_all(&base).unwrap();
@@ -2035,6 +2035,9 @@ mod tests {
         fn finished(&self, name: &str, session_id: &str) {
             let dir = self.base.join(name);
             std::fs::create_dir_all(&dir).unwrap();
+            // The session's own copy: the template is in no cache of koto's.
+            let own = self.compiled.file_name().unwrap();
+            std::fs::copy(&self.compiled, dir.join(own)).unwrap();
             let header = json!({
                 "schema_version": 1,
                 "workflow": name,

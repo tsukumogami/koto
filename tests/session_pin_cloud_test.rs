@@ -78,9 +78,14 @@ impl Hosts {
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
+        // The hosts stand for machines with the same home path, so a template
+        // cached on one is at the same place on the others.
+        let cache = root.join("cache1");
+        std::fs::create_dir_all(&cache).unwrap();
         for host in 1..=3 {
-            for d in ["home", "cache"] {
-                std::fs::create_dir_all(root.join(format!("{d}{host}"))).unwrap();
+            std::fs::create_dir_all(root.join(format!("home{host}"))).unwrap();
+            if host > 1 {
+                std::os::unix::fs::symlink(&cache, root.join(format!("cache{host}"))).unwrap();
             }
         }
         let template = root.join("work.md");
