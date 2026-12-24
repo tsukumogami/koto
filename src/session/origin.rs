@@ -190,9 +190,10 @@ pub enum TieKind {
 /// with no change and no `unknown` in it says the dispatcher never changed.
 ///
 /// The exception is an `unknown` that a later change of dispatcher settles.
-/// A link of unknown kind is no longer listed once a change names its peer
-/// as the new dispatcher, and a dispatch whose link wasn't found reads as a
-/// `dispatch` once a change names its peer as the dispatcher before.
+/// A link of unknown kind, or an adoption whose event was lost, is no longer
+/// listed once a change names its peer as the new dispatcher. A dispatch
+/// whose link wasn't found reads as a `dispatch` once a change names its
+/// peer as the dispatcher before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Tie {
     /// The session above, `null` when no name is known.
