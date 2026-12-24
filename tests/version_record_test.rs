@@ -15,6 +15,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/busy_add.rs"]
+mod busy_add;
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
 #[path = "support/koto_command.rs"]
@@ -23,6 +25,7 @@ mod koto_command;
 use fake_s3::FakeS3;
 use koto::session::owed::{self, OwedClass, OwedObject};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const BUCKET: &str = "koto-version-record";
@@ -258,45 +261,87 @@ fn synced(record: &Value) -> bool {
     record["version"] == record["last_sync_base"]
 }
 
+/// An add the busy machine kept off a lock past its wait is run again once
+/// the others have ended (`support/busy_add.rs`). The adds that reported
+/// success are counted before anything else can fail the test, so a lost
+/// write is reported as one whatever else went wrong.
 #[test]
 fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
     let f = Fixture::new();
     f.init("s");
-    let children: Vec<_> = (0..20)
-        .map(|i| {
-            let key = format!("k{i:02}.md");
-            f.command(
-                &["context", "add", "s", &key, "--from-file", "note.txt"],
-                &[],
-            )
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-        })
-        .collect();
-    for (i, child) in children.into_iter().enumerate() {
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "concurrent context add {i} on one host failed: {}",
-            describe(&out)
+    let key = |i: usize| format!("k{i:02}.md");
+    let add = |i: usize| {
+        let mut cmd = f.command(
+            &["context", "add", "s", &key(i), "--from-file", "note.txt"],
+            &[],
         );
-    }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd
+    };
+    let children: Vec<_> = (0..20).map(|i| add(i).spawn().unwrap()).collect();
+    let mut outs: Vec<_> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    let ctx = f.key("s", "ctx/");
+    let local_log = || String::from_utf8(f.local_log("s")).unwrap();
+    let refused_but_wrote = busy_add::rerun_refused(
+        &mut outs,
+        |i| {
+            f.session_dir("s").join("ctx").join(key(i)).exists()
+                || f.s3.object(&format!("{ctx}{}", key(i))).is_some()
+                || busy_add::times_added(&local_log(), &key(i)) > 0
+        },
+        |i| add(i).output().unwrap(),
+    );
 
     let next = f.next("s", STAY);
+    let in_bucket: BTreeSet<String> =
+        f.s3.keys_under(&ctx)
+            .iter()
+            .map(|k| k.strip_prefix(&ctx).unwrap().to_string())
+            .filter(|k| k != "manifest.json")
+            .collect();
+    let mut logged: Vec<String> = local_log()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["type"] == "context_added")
+        .map(|e| e["payload"]["key"].as_str().unwrap().to_string())
+        .collect();
+    logged.sort();
+    let lost: Vec<String> = (0..20)
+        .filter(|&i| outs[i].status.success())
+        .map(key)
+        .filter(|k| !in_bucket.contains(k) || !logged.contains(k))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "adds that reported success are missing: {lost:?}\nbucket: {in_bucket:?}\n\
+         log: {logged:?}\nthe koto next after the adds: {}",
+        describe(&next)
+    );
+    assert!(
+        refused_but_wrote.is_empty(),
+        "adds {refused_but_wrote:?} said nothing was written, and something was"
+    );
+    for (i, out) in outs.iter().enumerate() {
+        assert!(
+            out.status.success(),
+            "context add {i} on one host failed: {}",
+            describe(out)
+        );
+    }
     assert!(
         next.status.success(),
         "the koto next after the adds failed: {}",
         describe(&next)
     );
 
-    let keys: Vec<String> =
-        f.s3.keys_under(&f.key("s", "ctx/"))
-            .into_iter()
-            .filter(|k| !k.ends_with("/manifest.json"))
-            .collect();
-    assert_eq!(keys.len(), 20, "{keys:#?}");
+    // Each key once, and no other.
+    let all: Vec<String> = (0..20).map(key).collect();
+    assert_eq!(in_bucket.into_iter().collect::<Vec<_>>(), all);
+    assert_eq!(logged, all);
     let local = f.local_version("s");
     let bucket = f.bucket_version("s").expect("the bucket holds the record");
     assert_eq!(bucket["version"], local["version"], "{bucket} / {local}");

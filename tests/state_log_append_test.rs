@@ -14,13 +14,15 @@
 
 #![cfg(unix)]
 
+#[path = "support/busy_add.rs"]
+mod busy_add;
 #[path = "support/host_session.rs"]
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as StdCommand, Stdio};
+use std::process::{Child, Command as StdCommand, Output, Stdio};
 use std::time::Duration;
 
 use assert_fs::TempDir;
@@ -152,6 +154,43 @@ fn writer(dir: &Path, i: usize) -> StdCommand {
     cmd
 }
 
+/// Runs the `writers` at once and returns how each ended, with its index.
+///
+/// The context writes are the only writers whose wait for the log's lock is
+/// bounded, so on a busy machine they alone can be refused, having written
+/// nothing (koto#1077). A refused one is run again once every writer has
+/// ended (`support/busy_add.rs`), so every writer's event is due on the log.
+///
+/// An index must not come up twice in a test: a context write's key is named
+/// after it, and that is how a refused one is known to have left nothing.
+fn run_writers(dir: &Path, writers: std::ops::Range<usize>) -> Vec<(usize, Output)> {
+    let first = writers.start;
+    let children: Vec<Child> = writers
+        .clone()
+        .map(|i| writer(dir, i).spawn().unwrap())
+        .collect();
+    let mut outs: Vec<Output> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    let log = log_path(dir);
+    let refused_but_wrote = busy_add::rerun_refused(
+        &mut outs,
+        |n| {
+            let key = format!("k{}", first + n);
+            log.with_file_name("ctx").join(&key).exists()
+                || busy_add::times_added(&std::fs::read_to_string(&log).unwrap(), &key) > 0
+        },
+        |n| writer(dir, first + n).output().unwrap(),
+    );
+    assert!(
+        refused_but_wrote.is_empty(),
+        "context writes {refused_but_wrote:?} from writer {first} on said nothing was written, \
+         and something was"
+    );
+    writers.zip(outs).collect()
+}
+
 /// Fails the test when writer `i` didn't succeed, saying what it ran, how it
 /// ended (its exit code, or the signal that killed it) and everything it
 /// printed. koto prints many command errors as JSON on stdout, so a failure
@@ -240,16 +279,15 @@ fn parallel_writers_of_different_sizes_never_share_a_line() {
     setup(dir);
     let before = assert_one_event_per_line(&log_path(dir));
 
-    for _ in 0..ROUNDS {
-        let children: Vec<Child> = (0..WRITERS)
-            .map(|i| writer(dir, i).spawn().unwrap())
-            .collect();
-        for (i, child) in children.into_iter().enumerate() {
-            assert_writer_ok(i, &child.wait_with_output().unwrap());
-        }
-    }
+    let outs: Vec<(usize, Output)> = (0..ROUNDS)
+        .flat_map(|round| run_writers(dir, round * WRITERS..(round + 1) * WRITERS))
+        .collect();
 
+    // The log first: a failed writer must not hide a line holding two events.
     let events = assert_one_event_per_line(&log_path(dir));
+    for (i, out) in &outs {
+        assert_writer_ok(*i, out);
+    }
     let per_kind = WRITERS / 3 * ROUNDS;
     assert_eq!(
         count(&events, "context_added") - count(&before, "context_added"),
@@ -331,11 +369,11 @@ fn an_event_left_without_its_newline_still_gets_a_line_of_its_own() {
     let content = std::fs::read_to_string(&log).unwrap();
     std::fs::write(&log, content.strip_suffix('\n').unwrap()).unwrap();
 
-    let children: Vec<Child> = (0..20).map(|i| writer(dir, i).spawn().unwrap()).collect();
-    for (i, child) in children.into_iter().enumerate() {
-        assert_writer_ok(i, &child.wait_with_output().unwrap());
-    }
+    let outs = run_writers(dir, 0..20);
     let events = assert_one_event_per_line(&log);
+    for (i, out) in &outs {
+        assert_writer_ok(*i, out);
+    }
     assert_eq!(events.len(), content.lines().count() - 1 + 20);
 }
 

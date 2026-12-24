@@ -1,0 +1,67 @@
+//! A `koto context add` refused because other writers held a lock past its
+//! bounded wait, and what a test does about it.
+//!
+//! An add waits ten seconds for the session's locks, then gives up having
+//! written nothing. Whether many concurrent adds all get their turn in that
+//! time depends on how busy the machine is, so a test that needs every add
+//! runs a refused one again. It does so once every other writer has ended:
+//! nothing is left to hold a lock, so the rerun can't be refused however
+//! slow the machine is, and one that is refused is a real failure.
+//!
+//! Only this refusal is run again. An add that reported success never is,
+//! so a write lost after success is still missing when the test counts. Nor
+//! is a refused add that did write something: running it again would cover
+//! up a broken promise, so it is handed back for the test to fail on.
+
+use std::process::Output;
+
+/// Whether `out` is a `koto context add` that found the state log busy past
+/// its wait and says it wrote nothing. koto prints it as JSON on stdout,
+/// with nothing on stderr.
+pub fn refused(out: &Output) -> bool {
+    out.status.code() == Some(3)
+        && serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok_and(|v| {
+            v["command"] == "context add"
+                && v["error"].as_str().is_some_and(|e| {
+                    e.starts_with("state log ")
+                        && e.contains(" is busy: another koto process is writing it ")
+                        && e.ends_with("; nothing was written, run the command again")
+                })
+        })
+}
+
+/// Runs each refused add among `outs` once more through `rerun` and puts the
+/// new result in its place, after `wrote` finds nothing of it. Both get the
+/// add's index. Call it only when every writer has ended.
+///
+/// Returns the refused adds `wrote` found something of. Those are left
+/// refused, and the test must fail on them.
+#[must_use]
+pub fn rerun_refused(
+    outs: &mut [Output],
+    wrote: impl Fn(usize) -> bool,
+    rerun: impl Fn(usize) -> Output,
+) -> Vec<usize> {
+    let mut broken = Vec::new();
+    for (i, out) in outs.iter_mut().enumerate() {
+        if !refused(out) {
+            continue;
+        }
+        if wrote(i) {
+            broken.push(i);
+        } else {
+            *out = rerun(i);
+        }
+    }
+    broken
+}
+
+/// How many `context_added` events of `key` the state log text `log` holds.
+/// It looks at the text, so it also counts on a log with a damaged line.
+pub fn times_added(log: &str, key: &str) -> usize {
+    let key = format!("\"key\":\"{key}\"");
+    log.lines()
+        .flat_map(|l| l.split("\"type\":").skip(1))
+        .filter(|event| event.starts_with("\"context_added\"") && event.contains(&key))
+        .count()
+}
