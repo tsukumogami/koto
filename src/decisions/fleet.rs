@@ -2372,12 +2372,23 @@ fn record_part(area: Option<&store::Area>, id: &str, part: &str) -> String {
 
 /// Why a record failed a check, as an unread part's reason: without what the
 /// parser or the check quotes of it, since a record's contents are never
-/// printed.
+/// printed. One a later koto would also give says so, since upgrading this
+/// one then clears it.
 fn check_message(why: &str) -> String {
     let end = ["body doesn't parse", "carries an unknown field"]
         .iter()
         .find_map(|check| why.find(check).map(|at| at + check.len()));
-    shown_message(&why[..end.unwrap_or(why.len())])
+    let mut message = shown_message(&why[..end.unwrap_or(why.len())]);
+    let newer = [
+        "isn't one koto knows",
+        "carries an unknown field",
+        "body is format version",
+    ];
+    if newer.iter().any(|check| why.contains(check)) {
+        message.push_str("; ");
+        message.push_str(reasons::NEWER_KOTO);
+    }
+    message
 }
 
 /// A message that may quote a name from the bucket, as a reason prints it:

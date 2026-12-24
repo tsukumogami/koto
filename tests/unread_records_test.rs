@@ -590,7 +590,32 @@ fn a_record_of_an_unknown_kind_fails_the_gate_only_for_a_question_of_the_tree() 
         assert_eq!(got, Some(code), "{v}");
         let unknown = v["unknown"].as_array().unwrap();
         assert_eq!(unknown.iter().any(|u| u["part"] == part), code == 1, "{v}");
+        says_newer(&read, &part);
+        p.s3.remove(&key);
     }
+
+    // One aimed at nothing may be a question, so the gate refuses for it.
+    body.as_object_mut().unwrap().remove("target");
+    p.s3.put(
+        &key_in(&at, "/000000000777"),
+        &serde_json::to_vec(&body).unwrap(),
+    );
+    let part = format!("decision 000000000777 of {at}");
+    says_newer(&p.a.fleet_read(&p.top), &part);
+    let (code, v) = gate(&p.a, &p.top);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["unknown"][0]["part"], part.as_str(), "{v}");
+}
+
+/// `read` names `part`, and its reason says a newer koto may have written it.
+fn says_newer(read: &Value, part: &str) {
+    let named = unread(read).iter().find(|u| u["part"] == part);
+    let reason = named.unwrap_or_else(|| panic!("{part} not named: {read}"))["reason"].clone();
+    let reason = reason.as_str().unwrap();
+    assert!(
+        reason.contains("a newer koto may have written it"),
+        "{reason}"
+    );
 }
 
 /// `wf` on A, held by the anchor `at` when one is given, asks the owner a
