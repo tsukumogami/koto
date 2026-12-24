@@ -966,6 +966,21 @@ to `0.9.x`).
   correction can't be made, the question still stands and the command exits 0;
   that field and a warning on stderr give the reason and the command to run.
 
+- **Recorded paths and bucket object names are checked before use.** koto
+  reads a session's compiled template only from the template cache or the
+  session's own copy, compiles no child template from inside a session's
+  folder, and stops a tick when the session's recorded execution directory,
+  `PATH`, `HOME` or `XDG_CONFIG_HOME` points inside a folder koto keeps
+  session data or compiled templates in. `koto session resolve`, `import` and
+  `replace` check every object name before they write a file for it, and
+  refuse one that can't be a file name in the session's folder, naming the
+  session and the object. Sessions made by earlier releases carry on when
+  they're continued on the same machine with the same `HOME`, `KOTO_HOME` and
+  `XDG_CACHE_HOME`, unless one records a path, or gives a command a value,
+  that leads into a session's folder, a template cache or a process path such
+  as `/proc/self/cwd`. koto refuses those, and a session whose template is
+  neither in this machine's template caches nor the session's own copy, and
+  the message says what to do.
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or

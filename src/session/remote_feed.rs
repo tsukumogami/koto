@@ -55,7 +55,6 @@ use s3::serde_types::ListBucketResult;
 
 use crate::engine::types::{iso8601_at, parse_timestamp_to_systemtime};
 use crate::session::cloud::{is_workspace_prefix, marker_target_str, MIGRATED_MARKER};
-use crate::session::state_file_name;
 use crate::session::summary::{is_internal_name, SessionSummary, MAX_SUMMARY_BYTES, SUMMARY_FILE};
 use crate::session::sync_stamp::normalize_etag;
 use crate::session_view::sanitize_capped;
@@ -418,9 +417,11 @@ pub struct SessionListing {
 }
 
 impl SessionListing {
-    /// The state file of session `name`, when the listing holds one.
+    /// The state file of session `name`, when the listing holds one. The
+    /// name is taken as listed, whatever it holds, so a folder koto wouldn't
+    /// have named still gets a row: this only looks in the listing.
     pub fn state(&self, name: &str) -> Option<&ListedObject> {
-        self.objects.get(&state_file_name(name))
+        self.objects.get(&format!("koto-{name}.state.jsonl"))
     }
 }
 
@@ -1615,6 +1616,7 @@ impl Drop for RemoteFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::state_file_name;
 
     const WS: &str = "0123456789abcdef";
     const OTHER: &str = "fedcba9876543210";

@@ -157,6 +157,7 @@ impl GatedBucket {
         key: &str,
         request: impl FnOnce(&Bucket) -> Result<T, S3Error> + Send + 'static,
     ) -> Result<T, S3Error> {
+        nameable(method, key)?;
         match self.until.get() {
             None => request(&self.inner),
             Some(until) => self.ask_until(*until, method, key, request),
@@ -241,6 +242,7 @@ impl GatedBucket {
 
     /// Whether a write of `key` may be sent.
     fn admit(&self, method: &str, key: &str) -> Result<(), S3Error> {
+        nameable(method, key)?;
         admit_when(crate::session::store_context::offline(), method, key)?;
         if self.ended() {
             return Err(cut_off(method, key, false));
@@ -363,6 +365,7 @@ impl GatedBucket {
         T: std::io::Write + Send + ?Sized,
         S: AsRef<str>,
     {
+        nameable("GET", path.as_ref())?;
         if self.until.get().is_none() {
             return self
                 .inner
@@ -509,6 +512,27 @@ impl From<Box<Bucket>> for GatedBucket {
     }
 }
 
+/// Whether a request for `key` can be sent: see [`nameable`].
+pub(crate) fn can_name_object(key: &str) -> bool {
+    !key.contains('\0') && !key.split('/').any(|part| part == "." || part == "..")
+}
+
+/// Refuse a request for `key`, a name or the start of one, that can't be a
+/// name koto gives an object: one with a `.` or `..` part, which the client
+/// takes out of the address so the request reaches another object, or with a
+/// NUL, which stands for a session name that wasn't one
+/// ([`crate::session::validate::NO_SESSION`]).
+fn nameable(method: &str, key: &str) -> Result<(), S3Error> {
+    if !can_name_object(key) {
+        let shown = crate::session::validate::shown_name(key);
+        return Err(refused(
+            format!("S3 {method} of {shown}"),
+            "no object of koto's has such a name",
+        ));
+    }
+    Ok(())
+}
+
 /// The gate's decision for a write of `key` by `method`, in a process that
 /// is `offline` or not.
 fn admit_when(offline: bool, method: &str, key: &str) -> Result<(), S3Error> {
@@ -553,6 +577,25 @@ mod tests {
         assert_eq!(found.what, "S3 DELETE of p/s/state.jsonl");
         assert!(found.reason.contains("--offline"));
         assert!(admit_when(false, "PUT", "p/s/state.jsonl").is_ok());
+    }
+
+    #[test]
+    fn a_key_that_can_t_be_an_objects_name_is_refused() {
+        for key in [
+            "p/../x",
+            "p/./x",
+            "..",
+            "p/s/..",
+            "p/not-a-session\0/koto-not-a-session\0.state.jsonl",
+        ] {
+            let e = nameable("GET", key).unwrap_err();
+            let found = write_refusal(&e).expect("the refusal");
+            assert!(found.reason.contains("has such a name"), "{key:?}");
+            assert!(!found.what.contains('\0'), "{key:?}");
+        }
+        for key in ["p/s/koto-s.state.jsonl", "p/n~1/ctx/a..b", "p/", ""] {
+            assert!(nameable("GET", key).is_ok(), "{key:?}");
+        }
     }
 
     #[test]
