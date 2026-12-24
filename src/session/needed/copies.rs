@@ -14,7 +14,9 @@
 //! reads the copies found, with the pointers and links that vouch for them,
 //! and judges them by the one open-copy rule ([`open_copies`]). An open copy
 //! that a responsible session has settled keeps nothing ([`disposed`],
-//! [`Settlers`]). Everything is listed or read; nothing is written.
+//! [`Settlers`]). When none is open but the holder has a record koto refuses
+//! about a question among its copies, nothing can be decided, as for a
+//! question of its own. Everything is listed or read; nothing is written.
 //!
 //! What can't be listed or read keeps the path, with a line of its own that
 //! counts the sessions not checked and says why, and whether the time limit
@@ -32,8 +34,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::asks::{self, Limit, Missed};
-use super::items::{self, Kept};
+use super::items::{self, Copied, Kept, Reads};
 use super::{read_header, Answer, Bucket, PathReads};
+use crate::decisions::body::DecisionBody;
 use crate::decisions::children::carry;
 use crate::decisions::children::orphaned::{disposed, holds_child_copies, open_copies, OpenCopy};
 use crate::decisions::children::read::{BucketSource, Standing};
@@ -300,13 +303,20 @@ pub(super) fn look(
                 })
         })
         .collect();
-    let own: BTreeMap<&str, Vec<Entry>> = holding
-        .iter()
-        .map(|h| {
-            let entries = read_session_with(&store, &h.name, false);
-            (h.name.as_str(), entries)
-        })
-        .collect();
+    let mut reads = Reads::new(&store);
+    let mut unlisted: BTreeMap<&str, String> = BTreeMap::new();
+    let mut own: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
+    for h in &holding {
+        reads.rely(&h.name);
+        let entries = match reads.entries(&h.name) {
+            Ok(entries) => entries.to_vec(),
+            Err(why) => {
+                unlisted.insert(&h.name, why);
+                Vec::new()
+            }
+        };
+        own.insert(&h.name, entries);
+    }
 
     // A round reads what the one before it found missing: the copies with
     // their pointers, then the links of the copies no pointer vouches for.
@@ -325,12 +335,17 @@ pub(super) fn look(
 
     let mut kept: Vec<Kept> = Vec::new();
     let mut unchecked = Unchecked::default();
+    // The first refused record about a question its session holds a copy of.
+    let mut refused: Option<String> = None;
     let mut responsible: Option<Result<Option<String>, String>> = None;
     // A copy is released by the session responsible for its holder, or by
     // the one responsible for the child that raised it: they differ once
     // the holder was moved aside.
     let mut settlers = Settlers::default();
     for (holder, judged) in judged {
+        if refused.is_none() {
+            refused = reads.refused_on_copies(&holder.name, &judged.copied);
+        }
         if !judged.open.is_empty() {
             let whom = items::responsible_name(&store, &holder.name);
             let decided = match &whom {
@@ -364,13 +379,17 @@ pub(super) fn look(
                 responsible = Some(items::responsible_name(&store, &holder.name));
             }
         }
-        if let Some(why) = judged.unread {
+        let unlisted = unlisted.remove(holder.name.as_str());
+        if let Some(why) = judged.unread.or(unlisted) {
             unchecked.add(&holder.name, why);
         }
     }
     if !kept.is_empty() {
         let responsible = responsible.unwrap_or(Ok(None));
         return Some(Answer::Needed(items::kept_line(&kept, &responsible)));
+    }
+    if let Some(why) = refused {
+        return Some(Answer::Undecided(format!("can't decide: {why}")));
     }
     unchecked.answer(under.len(), gathered.late.then_some(limit))
 }
@@ -386,6 +405,8 @@ fn ctx_of(store: &Backend, name: &str) -> Option<PathBuf> {
 /// What one session's reserved area holds, as far as it was read.
 struct Judged {
     open: Vec<OpenCopy>,
+    /// The records of every copy read, open or not.
+    copied: Vec<DecisionBody>,
     /// Whether its entries aren't all carried up yet to the session
     /// responsible for it.
     uncarried: bool,
@@ -399,6 +420,7 @@ struct Judged {
 fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -> Judged {
     let mut out = Judged {
         open: Vec::new(),
+        copied: Vec::new(),
         uncarried: false,
         unread: None,
     };
@@ -420,7 +442,10 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
             own: own.to_vec(),
             host: store,
         };
-        match open_copies(&source, &standing) {
+        let area = Copied::new(&source);
+        let judged = open_copies(&area, &standing);
+        out.copied.extend(area.into_records());
+        match judged {
             Ok(copies) => {
                 for copy in copies.open {
                     if seen.insert(copy.identity.clone()) {

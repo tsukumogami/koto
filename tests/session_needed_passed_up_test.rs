@@ -1071,3 +1071,154 @@ fn a_refused_record_about_an_answer_counts_for_its_question() {
     assert_eq!(needed(&env, "worker"), unknown_kind("bystander", ID, &q));
     assert_eq!(needed(&env, "worker2"), not_needed());
 }
+
+/// Make the record `id` about `q` that `holder` stores one of a kind this
+/// koto doesn't know.
+fn refuse(env: &Env, holder: &str, q: &Q, id: &str) {
+    let mut body = env.stored(holder, q, id);
+    body["kind"] = "future-kind".into();
+    env.plant(holder, q, id, &body);
+}
+
+/// `lead` answered `worker`'s question, and `quiet` asked and holds nothing.
+/// `worker` is removed, so `lead`'s copy of the question is all that is
+/// left of it. Gives `lead`'s answer too, for a test to change.
+fn answered_and_removed() -> (Env, Q, serde_json::Value) {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "quiet", None);
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", "session:lead", &[]);
+    let answer = env.say_ok(&q, "lead", "yes");
+    let from = env.stored("lead", &q, &answer);
+    for s in ["worker", "lead", "quiet"] {
+        finish(&env, s);
+    }
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    (env, q, from)
+}
+
+/// A refused record counts for a question its session holds only as a
+/// removed child's copy, as it does for one of its own.
+#[test]
+fn a_refused_record_counts_for_a_removed_childs_question() {
+    let (env, q, from) = answered_and_removed();
+    assert_eq!(needed(&env, "lead"), not_needed());
+    newer(&env, &from, "quiet", &q, ID);
+    assert_eq!(needed(&env, "quiet"), not_needed());
+    let other = Q {
+        id: ID2.to_string(),
+        ..q.clone()
+    };
+    newer(&env, &from, "lead", &other, ID);
+    assert_eq!(needed(&env, "lead"), not_needed());
+    newer(&env, &from, "lead", &q, ID2);
+    assert_eq!(needed(&env, "lead"), unknown_kind("lead", ID2, &q));
+}
+
+/// The pass-up keeps a removed child's question open, so a koto that can't
+/// read it doesn't take the question for answered.
+#[test]
+fn a_refused_pass_up_of_a_removed_childs_question_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "worker", Some("lead"));
+    let first = env.raise("worker", "q1", "session:lead", &[]);
+    let answer = env.say_ok(&first, "lead", "yes");
+    let from = env.stored("lead", &first, &answer);
+    let q = env.raise("worker", "q2", "session:lead", &[]);
+    let up = env.readdress(&q, "lead", "person:owner");
+    env.plant("lead", &q, ID, &record(&env, &from, "lead", &q, ID));
+    for s in ["worker", "lead"] {
+        finish(&env, s);
+    }
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    let (code, text) = needed(&env, "lead");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&q.identity()), "{text}");
+    refuse(&env, "lead", &q, &up);
+    assert_eq!(needed(&env, "lead"), unknown_kind("lead", &up, &q));
+}
+
+/// What a removed child's question was settled on counts for it too.
+#[test]
+fn a_refused_record_a_removed_childs_question_rests_on_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "worker", Some("lead"));
+    start(&env, "other", None);
+    let [first, second] = ["q1", "q2"].map(|text| {
+        let about = env.raise("other", text, "person:owner", &["label=same"]);
+        let answer = env.person(&about, "lead");
+        (about, answer)
+    });
+    let q = env.raise("worker", "q3", "person:owner", &["label=same"]);
+    let basis = [&first, &second].map(|(_, answer)| format!("lead:{answer}"));
+    let settled = env.settle(&q, "worker", &["--basis", &basis[0], "--basis", &basis[1]]);
+    assert_eq!(settled.code, 0, "{}", settled.all());
+    for s in ["worker", "other", "lead"] {
+        finish(&env, s);
+    }
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    assert_eq!(needed(&env, "lead"), not_needed());
+
+    // About the settle itself, which only the copy still holds.
+    let settle = Q {
+        id: settled.json()["id"].as_str().unwrap().to_string(),
+        ..q.clone()
+    };
+    let from = env.stored("lead", &first.0, &first.1);
+    newer(&env, &from, "lead", &settle, ID);
+    assert_eq!(needed(&env, "lead"), unknown_kind("lead", ID, &q));
+    let planted = format!("lead/ctx/koto/aimed/{}/{ID}", q.session_id);
+    std::fs::remove_file(env.sessions().join(planted)).unwrap();
+
+    refuse(&env, "lead", &first.0, &first.1);
+    let (code, text) = needed(&env, "lead");
+    let want = format!("can't decide: decision {} in session lead on ", first.1);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.starts_with(&want), "{text}");
+}
+
+/// A record koto reads doesn't blur what a refused one that has the same
+/// number, in another area of the session, says it is about.
+#[test]
+fn a_refused_record_numbered_like_a_sound_one_counts_for_its_question_only() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    let own = env.raise("bystander", "q3", "session:lead", &[]);
+    env.say_ok(&own, "lead", "yes");
+    let dir = keeps_copies(&env, "bystander").join(session_id(&env, "director"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut body = record(&env, &from, "director", &q, &own.id);
+    body["kind"] = "future-kind".into();
+    std::fs::write(dir.join(&own.id), serde_json::to_vec(&body).unwrap()).unwrap();
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    assert_eq!(
+        needed(&env, "worker"),
+        unknown_kind("bystander", &own.id, &q)
+    );
+}
+
+/// However long the session's name, the line still says what helps.
+#[test]
+fn a_long_session_name_never_hides_what_helps() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    let long = "s".repeat(150);
+    start(&env, &long, None);
+    keeps_copies(&env, &long);
+    let mut body = record(&env, &from, &long, &q, ID);
+    for (change, helps) in [
+        ("v", "can't be read by this koto, but a newer one may"),
+        ("time", "can't be read or fixed by koto"),
+    ] {
+        let was = body[change].clone();
+        body[change] = 2.into();
+        env.plant(&long, &q, ID, &body);
+        body[change] = was;
+        let (code, text) = needed(&env, "worker");
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains(helps), "{change}: {text}");
+    }
+}

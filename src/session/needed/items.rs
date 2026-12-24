@@ -42,8 +42,9 @@
 //! damaged or half replaced, the verdict is that nothing can be decided,
 //! unless something else keeps the path. A record koto refuses whose format
 //! version it knows, and which names the question it is about, counts as
-//! damage for that question alone ([`Refused`]). A record deleted outright
-//! leaves no trace to notice.
+//! damage for that question alone ([`Refused`]), whether the question is
+//! read from a session's own records or from a copy ([`Copied`]). A record
+//! deleted outright leaves no trace to notice.
 //!
 //! Every read here is local. Each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
@@ -56,14 +57,16 @@
 //! session's reserved area is in the bucket, not here; the last look of
 //! [`super::copies`] reads it there, when nothing found here keeps the path.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
+use crate::decisions::children::read::{CopyKey, CopySource, PointerRead};
 use crate::decisions::children::settlers::Settlers;
-use crate::decisions::children::{self, carry, unchecked};
+use crate::decisions::children::{self, carry, unchecked, Kind};
 use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
@@ -193,41 +196,158 @@ fn newer_format(file: &Found) -> bool {
 
 /// The entries among `entries` koto refuses, with what the files they were
 /// read from, among `found`, say they are about. Two files can share an id,
-/// and an entry doesn't say which it is, so it is about what either names.
+/// and an entry doesn't say which it is, so it is about what either names;
+/// a file koto read as one of `entries` isn't the refused one.
 fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
+    let accepted = |f: &Found| {
+        let bytes = f.bytes.as_ref().and_then(|b| b.as_ref().ok());
+        bytes
+            .and_then(|b| DecisionBody::parse(b).ok())
+            .is_some_and(|body| {
+                entries.iter().any(|e| match e {
+                    Entry::Decision(b) => b.id == f.name && **b == body,
+                    Entry::Unreadable { .. } => false,
+                })
+            })
+    };
     entries
         .iter()
         .filter_map(|e| match e {
-            Entry::Unreadable { id, reason, .. } => Some(Refused {
-                id: id.clone(),
-                reason: reason.clone(),
-                about: id.as_ref().and_then(|id| {
-                    let files = found.iter().filter(|f| f.name == *id);
-                    let about = files.map(named).collect::<Option<Vec<Named>>>();
-                    about.filter(|a| !a.is_empty())
-                }),
-                newer: found
+            Entry::Unreadable { id, reason, .. } => {
+                let files: Vec<&Found> = found
                     .iter()
-                    .any(|f| Some(&f.name) == id.as_ref() && newer_format(f)),
-            }),
+                    .filter(|f| Some(&f.name) == id.as_ref() && !accepted(f))
+                    .collect();
+                let about = files.iter().map(|f| named(f));
+                Some(Refused {
+                    id: id.clone(),
+                    reason: reason.clone(),
+                    about: about
+                        .collect::<Option<Vec<Named>>>()
+                        .filter(|a| !a.is_empty()),
+                    newer: files.iter().any(|f| newer_format(f)),
+                })
+            }
             Entry::Decision(_) => None,
         })
         .collect()
 }
 
-/// What the verdict on the candidate questions rests on.
+/// A session's reserved area, keeping the records of the copies read
+/// through it, so that what they hold is known without a second read: the
+/// open-copy rule hands back the open ones alone. A copy the membership
+/// check turns down is kept too, which can only leave more undecided.
+pub(super) struct Copied<'a> {
+    source: &'a dyn CopySource,
+    records: RefCell<Vec<DecisionBody>>,
+}
+
+impl<'a> Copied<'a> {
+    pub(super) fn new(source: &'a dyn CopySource) -> Self {
+        Copied {
+            source,
+            records: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The records of the copies read: each copied decision, and its
+    /// decider's own entries aimed at it that were copied along.
+    pub(super) fn into_records(self) -> Vec<DecisionBody> {
+        self.records.into_inner()
+    }
+}
+
+impl CopySource for Copied<'_> {
+    fn list(&self) -> Result<Vec<String>, String> {
+        self.source.list()
+    }
+
+    fn get_copy(&self, key: &CopyKey) -> Result<Option<Vec<u8>>, String> {
+        let got = self.source.get_copy(key)?;
+        let bundle = got.as_ref().and_then(|bytes| match key.kind() {
+            Kind::Bundle => children::parse_bundle(bytes).ok(),
+            Kind::Envelope => children::parse_envelope(bytes).ok()?.inner().ok(),
+        });
+        if let Some(bundle) = bundle {
+            let parts = std::iter::once(&bundle.record).chain(&bundle.aimed);
+            // Parsed as the copy reader does, which takes some bodies the
+            // store's own check turns down.
+            let bodies = parts.filter_map(|p| serde_json::from_str(&p.body).ok());
+            self.records.borrow_mut().extend(bodies);
+        }
+        Ok(got)
+    }
+
+    fn get_pointer(&self, child_prefix: &str, child: &str) -> PointerRead {
+        self.source.get_pointer(child_prefix, child)
+    }
+
+    fn get_link(&self, child_prefix: &str, child: &str, session_id: &str) -> PointerRead {
+        self.source.get_link(child_prefix, child, session_id)
+    }
+
+    fn get_mark(&self) -> PointerRead {
+        self.source.get_mark()
+    }
+}
+
+/// What the verdict on the questions judged rests on.
 #[derive(Default)]
-struct Grounds {
-    /// The candidate questions, and every decision followed from them.
+pub(super) struct Grounds {
+    /// The questions, and every decision followed from them.
     followed: BTreeSet<Key>,
     /// Those of them that are questions, for the line.
     questions: BTreeSet<Key>,
     /// The decisions their records cite, as (session name, decision id).
     cited: BTreeSet<Key>,
+    /// The copied records that are aimed at a decision, with that decision:
+    /// no session here need hold them.
+    aimed: BTreeSet<(Key, Key)>,
+}
+
+impl Grounds {
+    /// Add the questions among `copied`, the records of the copies a
+    /// session holds, and what they rest on among those copies and in
+    /// `read`, the entries of the sessions relied on.
+    fn add_copied(&mut self, copied: &[DecisionBody], read: &[DecisionBody]) {
+        let key = |b: &DecisionBody| (b.session.id.clone(), b.id.clone());
+        let target = |b: &DecisionBody| {
+            let t = b.target.as_ref()?;
+            Some((t.id.clone(), t.decision.clone()))
+        };
+        let questions = copied.iter().filter(|b| questions::is_question(b));
+        let mut follow: Vec<Key> = questions.map(key).collect();
+        self.questions.extend(follow.iter().cloned());
+        self.aimed
+            .extend(copied.iter().filter_map(|b| Some((key(b), target(b)?))));
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        while let Some(at) = follow.pop() {
+            if !seen.insert(at.clone()) {
+                continue;
+            }
+            for b in copied.iter().chain(read) {
+                let to = target(b);
+                if key(b) != at && to.as_ref() != Some(&at) {
+                    continue;
+                }
+                follow.extend(to);
+                follow.extend(
+                    koto_session_reader::decisions::questions::adopted_from(b)
+                        .map(|(sid, id)| (sid.into(), id.into())),
+                );
+                for c in &b.basis {
+                    self.cited.insert((c.session.clone(), c.id.clone()));
+                    let cites = |d: &&DecisionBody| d.id == c.id && d.session.name == c.session;
+                    follow.extend(copied.iter().chain(read).filter(cites).map(key));
+                }
+            }
+        }
+        self.followed.extend(seen);
+    }
 }
 
 /// The reads the rule makes, each at most once per call.
-struct Reads<'a> {
+pub(super) struct Reads<'a> {
     backend: &'a Backend,
     entries: BTreeMap<String, Result<Vec<Entry>, String>>,
     /// The records in `entries` koto refuses, by the session holding them.
@@ -238,7 +358,7 @@ struct Reads<'a> {
 }
 
 impl<'a> Reads<'a> {
-    fn new(backend: &'a Backend) -> Self {
+    pub(super) fn new(backend: &'a Backend) -> Self {
         Reads {
             backend,
             entries: BTreeMap::new(),
@@ -249,7 +369,7 @@ impl<'a> Reads<'a> {
 
     /// `session`'s decision entries, read on first ask. `Err` when one of
     /// its decision areas exists and can't be listed.
-    fn entries(&mut self, session: &str) -> Result<&[Entry], String> {
+    pub(super) fn entries(&mut self, session: &str) -> Result<&[Entry], String> {
         if !self.entries.contains_key(session) {
             probe("decisions", session);
             let listing = crate::decisions::store::list_with(self.backend, session, false);
@@ -277,7 +397,7 @@ impl<'a> Reads<'a> {
     }
 
     /// Read `session` as one the verdict rests on.
-    fn rely(&mut self, session: &str) {
+    pub(super) fn rely(&mut self, session: &str) {
         let _ = self.entries(session);
         self.relied.insert(session.to_string());
     }
@@ -307,8 +427,56 @@ impl<'a> Reads<'a> {
         if let Err(why) = self.entries(session) {
             return Some(why);
         }
+        self.refused_on(session, grounds)
+    }
+
+    /// The line for the first record `session` holds that koto refuses and
+    /// that may change what the questions `grounds` rests on read as.
+    fn refused_on(&self, session: &str, grounds: &Grounds) -> Option<String> {
         let refused = self.refused.get(session)?;
         refused.iter().find_map(|r| self.bears(session, r, grounds))
+    }
+
+    /// Add to `grounds` the questions `copied` holds.
+    fn ground_copies(&self, grounds: &mut Grounds, copied: &[DecisionBody]) {
+        if copied.is_empty() {
+            return;
+        }
+        let relied = self.relied.iter().filter_map(|s| self.entries.get(s));
+        let read: Vec<DecisionBody> = relied
+            .flatten()
+            .flatten()
+            .filter_map(|e| match e {
+                Entry::Decision(b) => Some((**b).clone()),
+                Entry::Unreadable { .. } => None,
+            })
+            .collect();
+        grounds.add_copied(copied, &read);
+    }
+
+    /// The line for a refused record of `session`'s about a question among
+    /// `copied`, the records of the copies it holds.
+    pub(super) fn refused_on_copies(
+        &self,
+        session: &str,
+        copied: &[DecisionBody],
+    ) -> Option<String> {
+        let mut grounds = Grounds::default();
+        self.ground_copies(&mut grounds, copied);
+        self.refused_on(session, &grounds)
+    }
+
+    /// Whether `key` is a question, as far as the sessions relied on say:
+    /// both routes read those, so both word the line alike.
+    fn is_question(&self, key: &Key, grounds: &Grounds) -> bool {
+        let relied = self.relied.iter().filter_map(|s| self.entries.get(s));
+        grounds.questions.contains(key)
+            || relied.flatten().flatten().any(|e| match e {
+                Entry::Decision(b) => {
+                    b.session.id == key.0 && b.id == key.1 && questions::is_question(b)
+                }
+                Entry::Unreadable { .. } => false,
+            })
     }
 
     /// The line for `record`, which koto refuses, in `session`, when it may
@@ -324,9 +492,11 @@ impl<'a> Reads<'a> {
             } else {
                 "or fixed by koto"
             };
-            return Some(format!(
-                "{which} of session {session} can't be read {helps}: {}",
-                record.reason
+            return Some(fitted(
+                &format!("{which} of session "),
+                session,
+                &format!(" can't be read {helps}"),
+                &format!(": {}", record.reason),
             ));
         };
         about.iter().find_map(|n| {
@@ -339,7 +509,7 @@ impl<'a> Reads<'a> {
             } else {
                 self.reached(&n.target, grounds)?
             };
-            let what = if grounds.questions.contains(on) {
+            let what = if self.is_question(on, grounds) {
                 "question"
             } else {
                 "decision"
@@ -361,6 +531,8 @@ impl<'a> Reads<'a> {
             if !seen.insert(at.clone()) {
                 continue;
             }
+            let copied = grounds.aimed.iter().filter(|(from, _)| *from == at);
+            next.extend(copied.map(|(_, to)| to.clone()));
             for s in &self.relied {
                 let read = self.entries.get(s).and_then(|e| e.as_ref().ok());
                 next.extend(read.into_iter().flatten().filter_map(|e| {
@@ -513,6 +685,9 @@ pub fn judge_items(
     let mut owing: BTreeMap<String, OwedRead> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<OpenCopy>> = BTreeMap::new();
+    // The records of every copy read, of closed ones too: a refused record
+    // may be what would reopen one.
+    let mut copied: Vec<DecisionBody> = Vec::new();
     // Sessions whose reserved area isn't all carried up yet, answered and
     // settled entries included.
     let mut carrying: BTreeSet<String> = BTreeSet::new();
@@ -563,7 +738,10 @@ pub fn judge_items(
                     own: own_entries,
                     host: backend,
                 };
-                match open_copies(source.as_ref(), &standing) {
+                let area = Copied::new(source.as_ref());
+                let judged = open_copies(&area, &standing);
+                copied.extend(area.into_records());
+                match judged {
                     Ok(copies) => {
                         if let Some(why) = copies.unread.first() {
                             unread(
@@ -731,6 +909,7 @@ pub fn judge_items(
             }
         }
     }
+    reads.ground_copies(&mut grounds, &copied);
     for s in reads.relied.clone() {
         if let Some(why) = reads.damage(&s, &grounds) {
             unread(&mut verdict, why);
@@ -874,14 +1053,28 @@ fn refused_line(
 ) -> String {
     let lead = format!("decision {id} in session ");
     let about = format!(" on {what} {}/{} ", on.0, on.1);
-    let Some(fault) = fault else {
-        return format!("{lead}{session}{about}can't be read or fixed by koto: {reason}");
-    };
-    // What `needed` puts before a reason, with room for a count of reads.
+    match fault {
+        Some(fault) => fitted(&lead, session, &format!("{about}{fault}"), ""),
+        None => fitted(
+            &lead,
+            session,
+            &format!("{about}can't be read or fixed by koto"),
+            &format!(": {reason}"),
+        ),
+    }
+}
+
+/// `lead`, `session`, `must` and `rest` in a row, with the session's name
+/// cut when the line `needed` prints would otherwise lose the end of `must`.
+/// What doesn't fit of `rest` is lost there.
+fn fitted(lead: &str, session: &str, must: &str, rest: &str) -> String {
+    // What `needed` puts before a reason, with room for a count of reads,
+    // and the mark it puts where it cuts.
     let before = "can't decide (99 reads): ".len();
-    let fixed = before + lead.len() + about.len() + fault.len();
+    let mark = if rest.is_empty() { 0 } else { "...".len() };
+    let fixed = before + lead.len() + must.len() + mark;
     let room = super::MAX_LINE_BYTES.saturating_sub(fixed).max(4);
-    format!("{lead}{}{about}{fault}", cut(session, room))
+    format!("{lead}{}{must}{rest}", cut(session, room))
 }
 
 /// Join the parts within [`super::MAX_LINE_BYTES`]. When they don't fit,

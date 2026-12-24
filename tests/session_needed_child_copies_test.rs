@@ -616,3 +616,55 @@ fn a_bucket_that_cant_be_addressed_leaves_the_path_undecided() {
     assert!(line.starts_with("can't decide: "), "{line}");
     assert!(line.contains("no bucket is set"), "{line}");
 }
+
+/// A record koto refuses counts for the question it names when its session
+/// holds that question only as a removed child's copy, on either backend.
+/// A refused record about anything else doesn't.
+#[test]
+fn a_refused_record_about_a_copied_question_leaves_the_path_undecided() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        host.init(&[], "cp");
+        host.child("cpw", "cp");
+        let question = host.escalate("cpw", "q1", &["--subject", "recipient=session:cp"]);
+        let (sid, id) = question.split_once('/').unwrap();
+        host.ok(&[
+            "decisions",
+            "answer",
+            "cpw",
+            id,
+            "--in",
+            "cp",
+            "--text",
+            "yes",
+            "--by",
+            "session",
+        ]);
+        host.remove("cpw");
+        host.finish("cp");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+
+        let aimed = format!("/cp/ctx/koto/aimed/{sid}/");
+        let (path, bytes) = files(&host.home.home)
+            .into_iter()
+            .find(|(path, _)| path.to_string_lossy().contains(&aimed))
+            .expect("the answer");
+        let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+        body["id"] = "000000000090".into();
+        body["kind"] = "future-kind".into();
+        let mut plant = |decision: &str| {
+            body["target"]["decision"] = decision.into();
+            let at = path.with_file_name("000000000090");
+            std::fs::write(at, serde_json::to_vec(&body).unwrap()).unwrap();
+        };
+        plant("000000000091");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+        plant(id);
+        let want = format!(
+            "can't decide: decision 000000000090 in session cp on question {question} has a kind \
+             this koto doesn't know; a newer koto may"
+        );
+        assert_eq!(host.needed(&[]), (Some(2), want), "cloud={cloud}");
+    }
+}
