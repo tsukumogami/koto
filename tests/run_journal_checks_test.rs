@@ -4000,3 +4000,123 @@ fn an_unwritable_journal_changes_nothing_in_the_context_scenario() {
         assert_eq!(log, expected_log, "{label}");
     }
 }
+
+// ----- Records whose write timed out on the lock are written later -----
+
+/// The journal's lines from `from` on, parsed.
+fn journal_since(env: &Env, from: usize) -> Vec<Value> {
+    env.journal().split_off(from)
+}
+
+/// `records` without the times and ids that differ between two sessions.
+fn shapes(records: &[Value], session: &str) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|r| r["session"] == session)
+        .map(|r| {
+            let state = r["koto.state"].as_str().unwrap_or_default();
+            (r["kind"].as_str().unwrap().to_string(), state.to_string())
+        })
+        .collect()
+}
+
+/// Run `args` with `NAME` as the session `free` while the lock is free, then
+/// as `held` with the test holding the lock until the command has ended. The
+/// next koto command, of another session, must then write what `held` could
+/// not: the records `free` got, in the same order, once each, `kind` among
+/// them, ahead of its own.
+fn a_later_command_writes(kind: &str, prepare: &[&[&str]], args: &[&str]) {
+    if !seams_available() {
+        return;
+    }
+    let env = Env::new();
+    let dir = env.work.join("written-later");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = env.template(&dir, CHAINED);
+    let t = t.to_str().unwrap();
+    env.ok_in(&dir, &["init", "other", "--template", t]);
+    let named = |args: &[&str], name: &str| -> Vec<String> {
+        args.iter()
+            .map(|a| a.replace("NAME", name).replace("TEMPLATE", t))
+            .collect()
+    };
+    // The command under test runs under a driver of its own.
+    let run = |name: &str| {
+        let args = named(args, name);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        let child = bounded_cmd(&env, &dir, &args)
+            .env(
+                "CLAUDE_CODE_SESSION_ID",
+                "1f1e1d1c-1111-4222-8333-444455556666",
+            )
+            .spawn()
+            .unwrap();
+        let (out, took) = finish(child, started, &format!("koto {args:?}"));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert!(took < JOURNAL_BOUND, "took {took:?}");
+        out
+    };
+    for name in ["free", "held"] {
+        for step in prepare {
+            let step = named(step, name);
+            let step: Vec<&str> = step.iter().map(String::as_str).collect();
+            env.ok_in(&dir, &step);
+        }
+    }
+    let start = env.journal().len();
+    run("free");
+    let expected = shapes(&journal_since(&env, start), "free");
+    assert!(expected.iter().any(|(k, _)| k == kind), "{expected:?}");
+
+    let before = std::fs::read_to_string(env.journal_path()).unwrap();
+    let start = env.journal().len();
+    let holder = hold_journal_lock(&env);
+    let out = run("held");
+    assert_eq!(
+        std::fs::read_to_string(env.journal_path()).unwrap(),
+        before,
+        "the lock was held to the command's end"
+    );
+    drop(holder);
+    assert!(out.stderr.contains("held by another writer"));
+
+    env.ok_in(&dir, &["next", "other"]);
+    let after = journal_since(&env, start);
+    assert_eq!(
+        shapes(&after, "held"),
+        expected,
+        "Skipped records aren't written later"
+    );
+    assert_eq!(after.last().unwrap()["session"], "other", "{after:#?}");
+    // Written once: a further command finds nothing left to write.
+    env.ok_in(&dir, &["next", "other"]);
+    assert_eq!(shapes(&journal_since(&env, start), "held"), expected);
+}
+
+const INIT: &[&str] = &["init", "NAME", "--template", "TEMPLATE"];
+const GO: &[&str] = &["next", "NAME", "--with-data", r#"{"go":"yes"}"#];
+
+#[test]
+fn a_session_started_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes("session_started", &[], INIT);
+}
+
+#[test]
+fn a_terminal_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes(
+        "terminal",
+        &[INIT, GO],
+        &["next", "NAME", "--with-data", r#"{"finish":"yes"}"#],
+    );
+}
+
+#[test]
+fn a_cancelled_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes("cancelled", &[INIT], &["cancel", "NAME"]);
+}
+
+#[test]
+fn a_driver_seen_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes("driver_seen", &[INIT], GO);
+}

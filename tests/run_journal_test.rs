@@ -2215,19 +2215,22 @@ fn eight_concurrent_processes_append_whole_lines() {
             std::thread::spawn(move || cmd.output().unwrap())
         })
         .collect();
+    let mut stderrs = String::new();
     for h in handles {
         let out = h.join().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        stderrs.push_str(&stderr);
     }
     let journal = env.journal();
-    assert_eq!(journal.len(), 800);
+    assert_eq!(journal.len(), 800, "the processes printed:\n{stderrs}");
     for w in 0..8 {
         let records = env.records(&format!("w{w}"));
-        assert_eq!(records.len(), 100, "w{w}");
+        assert_eq!(
+            records.len(),
+            100,
+            "w{w}, the processes printed:\n{stderrs}"
+        );
         let expected: Vec<String> = (0..98).map(|i| format!("s{i}")).collect();
         assert_eq!(states(&records), expected);
         assert_eq!(kinds(&records).last(), Some(&"terminal"));
