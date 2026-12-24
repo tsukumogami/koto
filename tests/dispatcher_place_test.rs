@@ -481,7 +481,7 @@ fn a_lookup_that_fails_is_reported_as_unreadable() {
     let b = workspace(&a, "ws-b");
     dispatched(CLOUD, &a, &b, Some(&workspace_prefix(&b.ws)));
     s3.fail("LIST", "koto-names/anchor-top/", 503);
-    for to in [Some("session:run-a"), Some("anchor:anchor-top"), None] {
+    for to in [Some("anchor:anchor-top"), None] {
         let v = refused(&CLOUD.raise(&b, "run-b", "q", to), "routing_unreadable", 3);
         assert!(v["error"].as_str().unwrap().contains("anchor-top"), "{v}");
     }
@@ -1080,4 +1080,277 @@ fn a_wrong_correction_is_undone_by_hand_and_stays_undone() {
     let events = corrections(&b, "anchor-child");
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[1]["new_prefix"], right);
+}
+
+// ---------------------------------------------------------------------
+// The anchor's record against the run's own link
+// ---------------------------------------------------------------------
+
+/// What `anchor-child`'s record says of its dispatcher, `anchor-top` in A.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Record {
+    Right,
+    /// `anchor-top`, in `anchor-child`'s own workspace.
+    WrongPlace,
+    /// `anchor-other`, whose tree `run-a` isn't in.
+    Another,
+    /// `anchor-top` in the wrong place, and the lookup fails.
+    Unreadable,
+    Missing,
+}
+
+/// What `run-b`'s own dispatched-by link says of its dispatcher, `run-a`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Linked {
+    Right,
+    /// `run-a` ended and a new one has its name, held by `anchor-top`.
+    ReplacedInTree,
+    /// The same, held by an anchor of no one's tree.
+    ReplacedOutside,
+    Gone,
+    Missing,
+}
+
+/// `anchor-top` holding `run-a` in A, `anchor-other` beside it, and `run-b`
+/// in B, held by `anchor-child`, with `record` and `linked` as they say.
+fn recorded_and_linked(store: Store, s3: &FakeS3, record: Record, linked: Linked) -> Home {
+    let a = Home::new(s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    let top = store.anchor(&a, "top", &[]);
+    let other = store.anchor(&a, "other", &[]);
+    let outside = store.anchor(&a, "outside", &[]);
+    store.held(&a, "run-a", &top, None);
+    let (here, there) = (workspace_prefix(&b.ws), workspace_prefix(&a.ws));
+    let env = |anchor, prefix| {
+        vec![
+            ("KOTO_DISPATCHER_ANCHOR", anchor),
+            ("KOTO_DISPATCHER_PREFIX", prefix),
+        ]
+    };
+    let env = match record {
+        Record::Right => env(top.as_str(), there.as_str()),
+        Record::WrongPlace | Record::Unreadable => env(top.as_str(), here.as_str()),
+        Record::Another => env(other.as_str(), there.as_str()),
+        Record::Missing => vec![],
+    };
+    let child = store.anchor(&b, "child", &env);
+    let by = (linked != Linked::Missing).then_some("run-a");
+    store.held(&b, "run-b", &child, by);
+    if !matches!(linked, Linked::Right | Linked::Missing) {
+        store.ok(&a, &[], &["session", "cleanup", "run-a", "--force"]);
+    }
+    match linked {
+        Linked::ReplacedInTree => store.held(&a, "run-a", &top, None),
+        Linked::ReplacedOutside => store.held(&a, "run-a", &outside, None),
+        _ => {}
+    }
+    if record == Record::Unreadable {
+        s3.fail("LIST", "koto-names/anchor-top/", 503);
+    }
+    b
+}
+
+/// What a question to `run-a` gets: accepted, with or without the record
+/// being corrected, or refused with a code.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    Accepted,
+    Corrected,
+    Refused(&'static str),
+}
+
+const UNREADABLE: Answer = Answer::Refused("routing_unreadable");
+const UNKNOWN: Answer = Answer::Refused("recipient_unknown");
+const OUTSIDE: Answer = Answer::Refused("recipient_outside_tree");
+
+/// Raise from `run-b` to `run-a` under `record` with each kind of link, in
+/// the order [`Linked`] lists them.
+fn answers(stores: &[Store], record: Record, expected: [Answer; 5]) {
+    let links = [
+        Linked::Right,
+        Linked::ReplacedInTree,
+        Linked::ReplacedOutside,
+        Linked::Gone,
+        Linked::Missing,
+    ];
+    for &store in stores {
+        for (linked, answer) in links.into_iter().zip(expected) {
+            let s3 = FakeS3::start(BUCKET);
+            let b = recorded_and_linked(store, &s3, record, linked);
+            let out = store.raise(&b, "run-b", "q", Some("session:run-a"));
+            let case = format!(
+                "{} {record:?}/{linked:?}: {}\n{}",
+                store.0, out.stdout, out.stderr
+            );
+            let code = match answer {
+                Answer::Refused(code) => code,
+                _ => {
+                    assert_eq!(out.code, Some(0), "{case}");
+                    ""
+                }
+            };
+            if !code.is_empty() {
+                assert_eq!(out.json()["code"], code, "{case}");
+            }
+            let corrected = usize::from(matches!(answer, Answer::Corrected));
+            assert_eq!(corrections(&b, "anchor-child").len(), corrected, "{case}");
+        }
+    }
+}
+
+/// `run-a` is in the tree the record leads to, so the link isn't needed. A
+/// new run of that name is taken there too, once the linked one is gone.
+#[test]
+fn a_right_record_answers_with_any_link() {
+    use Answer::Accepted;
+    let expected = [Accepted, Accepted, UNREADABLE, UNKNOWN, Accepted];
+    answers(&[LOCAL, CLOUD], Record::Right, expected);
+}
+
+#[test]
+fn a_wrongly_placed_record_answers_with_any_link_and_is_corrected() {
+    use Answer::Corrected;
+    let expected = [Corrected, Corrected, UNREADABLE, UNKNOWN, Corrected];
+    answers(&[CLOUD], Record::WrongPlace, expected);
+}
+
+#[test]
+fn a_record_of_another_dispatcher_answers_by_the_link() {
+    let expected = [Answer::Accepted, UNREADABLE, UNREADABLE, UNKNOWN, OUTSIDE];
+    answers(&[LOCAL, CLOUD], Record::Another, expected);
+}
+
+/// The link can settle what the record can't. When neither does, the answer
+/// is that the dispatcher couldn't be told, never that it's elsewhere.
+#[test]
+fn an_unreadable_record_answers_by_the_link() {
+    let expected = [
+        Answer::Accepted,
+        UNREADABLE,
+        UNREADABLE,
+        UNREADABLE,
+        UNREADABLE,
+    ];
+    answers(&[CLOUD], Record::Unreadable, expected);
+}
+
+#[test]
+fn a_missing_record_answers_by_the_link() {
+    let expected = [Answer::Accepted, UNREADABLE, UNREADABLE, UNKNOWN, OUTSIDE];
+    answers(&[LOCAL, CLOUD], Record::Missing, expected);
+}
+
+/// The record leads to one dispatcher and the link to another. The link's is
+/// the one `koto session origin` names, so it's taken, and the record stays
+/// as it is even where the lookup found its own dispatcher elsewhere. A
+/// session neither way leads to is still outside the tree.
+#[test]
+fn a_dispatcher_the_link_names_beside_the_records_is_taken_and_corrects_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    CLOUD.held(&a, "run-a", &CLOUD.anchor(&a, "mine", &[]), None);
+    CLOUD.held(&a, "run-z", &CLOUD.anchor(&a, "z", &[]), None);
+    CLOUD.anchor(&a, "top", &[]);
+    let child = CLOUD.anchor(
+        &b,
+        "child",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", "anchor-top"),
+            ("KOTO_DISPATCHER_PREFIX", &workspace_prefix(&b.ws)),
+        ],
+    );
+    CLOUD.held(&b, "run-b", &child, Some("run-a"));
+    assert_eq!(CLOUD.origin(&b, "run-b"), "run-a");
+    refused(
+        &CLOUD.raise(&b, "run-b", "q1", Some("session:run-z")),
+        "recipient_outside_tree",
+        2,
+    );
+    let out = CLOUD.raise(&b, "run-b", "q2", Some("session:run-a"));
+    went_to(&out, "session:run-a");
+    assert!(out.json().get("dispatcher_record").is_none());
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// The record and the link name the same run, and the record puts it in the
+/// wrong workspace. The lookup takes only anchors, so the record can't be
+/// settled; the link can, for a raise and for a pass-up.
+#[test]
+fn a_dispatching_run_the_record_misplaces_is_taken_by_the_link() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    CLOUD.held(&a, "run-a", &CLOUD.anchor(&a, "top", &[]), None);
+    let child = CLOUD.anchor(
+        &b,
+        "child",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", "run-a"),
+            ("KOTO_DISPATCHER_PREFIX", &workspace_prefix(&b.ws)),
+        ],
+    );
+    CLOUD.held(&b, "run-b", &child, Some("run-a"));
+    went_to(
+        &CLOUD.raise(&b, "run-b", "q1", Some("session:run-a")),
+        "session:run-a",
+    );
+    let asked = b.ask_run("run-b", "q2", Some("person:owner"));
+    let id = asked.json()["id"].as_str().unwrap().to_string();
+    let passed = pass_up(CLOUD, &b, "run-b", &id, "session:run-a");
+    assert_eq!(passed.code, Some(0), "{}\n{}", passed.stdout, passed.stderr);
+    assert_eq!(passed.json()["addressee"]["name"], "run-a");
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// Two runs are called `run-a`: the record leads to the one on machine C,
+/// the link to the one in A. Neither is picked.
+#[test]
+fn two_runs_of_one_name_by_the_record_and_the_link_are_refused() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    let c = Home::new(&s3, "machine-c");
+    CLOUD.held(&a, "run-a", &CLOUD.anchor(&a, "top", &[]), None);
+    CLOUD.held(&c, "run-a", &CLOUD.anchor(&c, "elsewhere", &[]), None);
+    let child = CLOUD.anchor(
+        &b,
+        "child",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", "run-a"),
+            ("KOTO_DISPATCHER_PREFIX", &workspace_prefix(&c.ws)),
+        ],
+    );
+    CLOUD.held(&b, "run-b", &child, Some("run-a"));
+    refused(
+        &CLOUD.raise(&b, "run-b", "q", Some("session:run-a")),
+        "routing_unreadable",
+        3,
+    );
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// A predecessor's record with no workspace says nothing of where its
+/// dispatcher is, so a successor in another workspace isn't told that it's
+/// in the predecessor's.
+#[test]
+fn a_successor_elsewhere_gets_no_guessed_place() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    let c = workspace(&a, "ws-c");
+    let child = CLOUD.anchor(&b, "child", &[("KOTO_DISPATCHER_ANCHOR", "anchor-top")]);
+    assert!(started(&b, &child).get("dispatcher_prefix").is_none());
+    CLOUD.held(&b, "run-b", &child, None);
+    let first = CLOUD.anchor(&c, "first", &[]);
+    let next = CLOUD.anchor(&c, "next", &[("KOTO_DISPATCHER_ANCHOR", &first)]);
+    c.continues(&next, "run-c", "run-b");
+    let events = corrections(&c, &next);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["new"], "anchor-top");
+    assert_ne!(events[0]["new_prefix"], workspace_prefix(&b.ws));
+    // Once the dispatcher is there, the successor finds it.
+    let d = Home::new(&s3, "machine-d");
+    CLOUD.anchor(&d, "top", &[]);
+    went_to(&CLOUD.raise(&c, "run-c", "q", None), "session:anchor-top");
 }
