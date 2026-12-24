@@ -353,6 +353,8 @@ where
                 return;
             };
             match read {
+                // Nothing more can be read after an error either, so it
+                // counts as the end, and the stream isn't marked for it.
                 Ok(0) | Err(_) => {
                     capture.ended = true;
                     return;

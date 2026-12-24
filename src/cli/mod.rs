@@ -2789,11 +2789,13 @@ fn truncate_output(s: &str, max_bytes: usize) -> String {
 /// Note appended to a stream whose tail was dropped.
 const TRUNCATION_NOTE: &str = "\n... [output truncated]";
 
-/// Mark `s` as truncated when the runner cut this stream.
+/// Mark `s` as truncated when the runner cut this stream, or stopped waiting
+/// for it to end.
 ///
 /// `stream_truncated` is the stream's own flag from `CommandOutput`
-/// (`stdout_truncated` or `stderr_truncated`), so a stream is marked only
-/// when it lost something, however long it is.
+/// (`stdout_truncated` or `stderr_truncated`), so the mark never depends on
+/// how long the text is. A stream the runner stopped waiting for is marked
+/// even if nothing more was written to it.
 #[cfg(unix)]
 fn mark_truncated(s: String, stream_truncated: bool) -> String {
     if stream_truncated && !s.ends_with(TRUNCATION_NOTE) {
