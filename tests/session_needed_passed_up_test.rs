@@ -226,6 +226,26 @@ fn an_unreadable_session_at_the_end_of_the_chain_keeps_the_path() {
     assert_eq!(got, (1, want));
 }
 
+/// An answer the last session recorded after it was superseded, as a writer
+/// on another machine could, doesn't count: the question is still open.
+#[test]
+fn an_answer_recorded_after_its_session_was_superseded_keeps_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    let id = env.say_ok(&q, "director", "yes");
+    let late = env.stored("director", &q, &id);
+    std::fs::remove_file(env.aimed("director", &q, &id)).unwrap();
+    let template = env.root.join("work.md");
+    let mut args = vec!["init", "director2", "--template"];
+    args.push(template.to_str().unwrap());
+    args.extend_from_slice(&["--continues", "director", "--supersede"]);
+    at(&env, "director", &args);
+    env.plant("director", &q, &id, &late);
+    finish(&env, "worker");
+    assert_kept(&env, &q);
+}
+
 /// The chain one level longer, with the raiser dispatched by the session
 /// it asked: each pass-up is found only once the session before it is read.
 #[test]

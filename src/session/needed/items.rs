@@ -47,8 +47,9 @@ use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenC
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::settlers::Settlers;
 use crate::decisions::children::{self, carry, unchecked};
+use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
-use crate::decisions::read::Entry;
+use crate::decisions::read::{fence_key, Entry};
 use crate::decisions::route::{self, Responsible, StoreReads};
 use crate::decisions::standing::Index;
 use crate::session::local::LocalBackend;
@@ -358,7 +359,18 @@ pub fn judge_items(
         .iter()
         .filter_map(|(s, e)| e.as_ref().ok().map(|e| (s.clone(), e.clone())))
         .collect();
-    let index = Index::from_sessions(sessions.clone());
+    // What a session recorded after it was superseded closes nothing, as
+    // `koto decisions history` reads it. The raisers are left out: a
+    // question one of them raised that late still keeps the path.
+    let raisers: BTreeSet<&String> = candidates.values().flatten().map(|(_, _, r)| r).collect();
+    let mut cutoffs: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for s in sessions.keys().filter(|s| !raisers.contains(s)) {
+        let dir = crate::session::SessionBackend::session_dir(backend, s);
+        if let Ok(Some(m)) = marker::read(&dir.join("ctx")) {
+            cutoffs.insert(fence_key(backend, s), m.decisions_through);
+        }
+    }
+    let index = Index::from_sessions_cut(sessions.clone(), cutoffs);
     let runs = Runs::new(backend);
     let open = |raiser: &str, identity: &str| -> bool {
         sessions.get(raiser).into_iter().flatten().any(|e| match e {
