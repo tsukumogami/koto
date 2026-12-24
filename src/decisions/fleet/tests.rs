@@ -1068,3 +1068,30 @@ fn what_a_session_holds_unread_is_named_beside_the_records_that_read() {
     let read = read_remote("top", left, owned(), "there", "p/top");
     assert!(read.unread.is_empty() && read.odd.is_empty());
 }
+
+/// A question is read, now, at the newest session that took its raiser over,
+/// wherever the walk met them; at the raiser when none did, its import or
+/// not; and at the import when that is all the tree holds.
+#[test]
+fn a_question_stands_at_the_newest_session_that_took_its_raiser_over() {
+    let body = DecisionBody::parse(&question("000000000001")).unwrap();
+    let took = |name: &str, over: &[&str]| Node {
+        absorbed: over
+            .iter()
+            .map(|n| (n.to_string(), format!("sid-{n}")))
+            .collect(),
+        ..root("p", name)
+    };
+    let copy = || Node {
+        imported: Some("sid-top".to_string()),
+        ..root("p", "copy")
+    };
+    let at = |nodes: &[Node]| Members::of(nodes).raiser(&body).map(|n| n.name.clone());
+    let (first, last) = (took("first", &["top"]), took("last", &["top", "first"]));
+    let all = [root("p", "top"), first, last, copy()];
+    assert_eq!(at(&all).as_deref(), Some("last"));
+    assert_eq!(at(&all[..2]).as_deref(), Some("first"));
+    assert_eq!(at(&[copy(), root("p", "top")]).as_deref(), Some("top"));
+    assert_eq!(at(&[copy()]).as_deref(), Some("copy"));
+    assert_eq!(at(&[root("p", "other")]), None);
+}

@@ -207,24 +207,38 @@ impl<'n> Members<'n> {
         self.by_name.get(name).copied()
     }
 
-    /// The member that recorded `body`, or else the one that holds the
-    /// records of the session that did: a replaced session's questions are
-    /// read in its successor, and an imported one's in its copy.
+    /// The member that has the records of the session `body` names now. A
+    /// session that took it over comes first, the newest one, since the
+    /// session it replaced can still be in the tree; then the session
+    /// itself; then one it was imported to.
     fn raiser(&self, body: &DecisionBody) -> Option<&'n Node> {
         let from = &body.session;
-        let own = self
-            .named(&from.name)
-            .filter(|n| n.session_id.as_deref().is_none_or(|id| id == from.id));
-        own.or_else(|| {
-            let carries = |n: &&&Node| {
-                n.imported.as_deref() == Some(from.id.as_str())
-                    || n.absorbed
-                        .iter()
-                        .any(|(name, id)| *name == from.name && *id == from.id)
-            };
-            let holders = self.by_earlier.get(from.id.as_str())?;
-            holders.iter().find(carries).copied()
-        })
+        let earlier = self.by_earlier.get(from.id.as_str()).into_iter().flatten();
+        let took = |n: &Node, name: Option<&str>, id: &str| {
+            n.absorbed
+                .iter()
+                .any(|(was, i)| i == id && name.is_none_or(|name| was == name))
+        };
+        let successors: Vec<&'n Node> = earlier
+            .clone()
+            .copied()
+            .filter(|n| took(n, Some(&from.name), &from.id))
+            .collect();
+        let newest = successors.iter().find(|n| {
+            let id = n.session_id.as_deref();
+            !id.is_some_and(|id| successors.iter().any(|later| took(later, None, id)))
+        });
+        newest
+            .copied()
+            .or_else(|| {
+                self.named(&from.name)
+                    .filter(|n| n.session_id.as_deref().is_none_or(|id| id == from.id))
+            })
+            .or_else(|| {
+                earlier
+                    .copied()
+                    .find(|n| n.imported.as_deref() == Some(from.id.as_str()))
+            })
     }
 }
 
