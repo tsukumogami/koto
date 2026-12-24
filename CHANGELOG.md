@@ -932,6 +932,13 @@ to `0.9.x`).
 
 ### Fixed
 
+- **koto doesn't warn about its own `.koto-probe` folder in the bucket
+  ([koto#1232](https://github.com/tsukumogami/koto/issues/1232)).** Under the
+  cloud backend, koto checks once that the bucket refuses a second create-only
+  write, with an object of its own that can stay behind. Listing the sessions
+  then warned about that folder and said to check who can write to the store.
+  The folder is now left out without a warning. Any other name koto doesn't
+  give a session is still named in one.
 - **Recorded paths and bucket object names are checked before use.** koto
   reads a session's compiled template only from the template cache or the
   session's own copy, compiles no child template from inside a session's
