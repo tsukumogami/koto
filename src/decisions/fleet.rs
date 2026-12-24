@@ -1744,37 +1744,11 @@ fn open_positions_with(
             );
         }
     }
-    // The questions the gate counts first, so a record aimed at one of
-    // them is named among the parts the gate reads.
+    // A record is matched to its question by the question's id. One that
+    // names no listed question may be what would list a question of the tree,
+    // so the gate reads it when its raiser is in the tree, or has another
+    // question the gate counts.
     let mut named = BTreeSet::new();
-    let counted_first = open
-        .iter()
-        .filter(|c| !c.beyond)
-        .chain(open.iter().filter(|c| c.beyond));
-    for c in counted_first {
-        for o in odd.iter().filter(|o| o.target == c.body.session.id) {
-            if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
-                let into = if c.beyond {
-                    &mut ungated_unread
-                } else {
-                    &mut unread
-                };
-                into.push(Unread::new(
-                    &o.machine,
-                    format!(
-                        "record {} in {} aimed at question {}",
-                        o.id,
-                        o.holder,
-                        identity(c.body)
-                    ),
-                    format!("{}: {}", reasons::AIMED_KIND, o.why),
-                ));
-            }
-        }
-    }
-    // One in a session of the tree, aimed at a question that isn't listed,
-    // is named too. It may be what would list a question of the tree, so the
-    // gate reads it then, and not when the question was raised outside.
     let raised_here = |id: &str| {
         tree.nodes.iter().any(|n| {
             n.session_id.as_deref() == Some(id)
@@ -1783,20 +1757,42 @@ fn open_positions_with(
         })
     };
     for o in &odd {
-        let Some(part) = &o.part else { continue };
-        if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
-            let area = store::Area::Aimed(o.target.clone());
-            let into = if raised_here(&o.target) {
-                &mut unread
-            } else {
-                &mut ungated_unread
-            };
-            into.push(Unread::new(
-                &o.machine,
-                record_part(Some(&area), &o.id, part),
-                format!("{}: {}", reasons::AIMED_KIND, o.why),
-            ));
+        let of_raiser = || open.iter().filter(|c| c.body.session.id == o.target);
+        // One held outside the tree is looked for only for a listed question.
+        if o.part.is_none() && of_raiser().next().is_none() {
+            continue;
         }
+        if !named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
+            continue;
+        }
+        let about = of_raiser().find(|c| o.decision.as_deref() == Some(c.body.id.as_str()));
+        let gated = match about {
+            Some(c) => !c.beyond,
+            None => of_raiser().any(|c| !c.beyond) || raised_here(&o.target),
+        };
+        let part = match about {
+            Some(c) => format!(
+                "record {} in {} aimed at question {}",
+                o.id,
+                o.holder,
+                identity(c.body)
+            ),
+            None => record_part(
+                Some(&store::Area::Aimed(o.target.clone())),
+                &o.id,
+                o.part.as_ref().unwrap_or(&o.holder),
+            ),
+        };
+        let into = if gated {
+            &mut unread
+        } else {
+            &mut ungated_unread
+        };
+        into.push(Unread::new(
+            &o.machine,
+            part,
+            format!("{}: {}", reasons::AIMED_KIND, o.why),
+        ));
     }
 
     // A listed question raised, or with an entry about it written, by a
@@ -2190,6 +2186,7 @@ struct OddAimed {
     /// tree: every record of one that can't be read is named.
     part: Option<String>,
     target: String,
+    decision: Option<String>,
     id: String,
     why: String,
 }
@@ -2198,6 +2195,8 @@ struct OddAimed {
 /// [`read_session`] read.
 struct Odd {
     target: String,
+    /// The question of `target` it says it is about, when that can be read.
+    decision: Option<String>,
     id: String,
     why: String,
 }
@@ -2209,6 +2208,7 @@ impl Odd {
             holder: holder.to_string(),
             part: part.map(str::to_string),
             target: self.target,
+            decision: self.decision,
             id: self.id,
             why: self.why,
         }
@@ -2278,6 +2278,7 @@ fn read_session(
                 odd_ids.insert(f.name.clone());
                 out.odd.push(Odd {
                     target: target.clone(),
+                    decision: question_named(bytes, target),
                     id: f.name.clone(),
                     why,
                 });
@@ -2353,6 +2354,15 @@ fn misunderstood(bytes: &[u8]) -> Option<String> {
     let why = DecisionBody::parse(bytes).err()?;
     let whole = serde_json::from_slice::<serde_json::Map<String, Value>>(bytes).is_ok();
     whole.then(|| check_message(&why))
+}
+
+/// The question of session `target` that a record koto doesn't understand
+/// says it is about; `None` when it names no question of that session.
+fn question_named(bytes: &[u8], target: &str) -> Option<String> {
+    let body: Value = serde_json::from_slice(bytes).ok()?;
+    let to = &body["target"];
+    let id = to["decision"].as_str()?;
+    (to["id"] == target && super::is_decision_id(id)).then(|| id.to_string())
 }
 
 /// Record `id` of the session `part`, in `area` when it is known, as an

@@ -607,6 +607,101 @@ fn a_record_of_an_unknown_kind_fails_the_gate_only_for_a_question_of_the_tree() 
     assert_eq!(v["unknown"][0]["part"], part.as_str(), "{v}");
 }
 
+/// Put a record of a kind this koto doesn't know into the child's own
+/// store, aimed at `target` of a question the child raised; its name in an
+/// unread part when it is matched to no question.
+fn odd_record(p: &Pair, sid: &str, mut target: Value) -> String {
+    let attempt = p.b.attempt(&p.child, "something", None);
+    let made = attempt.split_once(':').unwrap().1;
+    let record = std::fs::read(file_in(&p.b, &p.child, &format!("/{made}"))).unwrap();
+    let mut body: Value = serde_json::from_slice(&record).unwrap();
+    target["name"] = json!(p.child);
+    target["id"] = json!(sid);
+    body["id"] = json!("000000000777");
+    body["kind"] = json!("frobbed");
+    body["outcome"] = json!("frobbed");
+    body["target"] = target;
+    let area = ctx(&p.b, &p.child).join("aimed").join(sid);
+    std::fs::create_dir_all(&area).unwrap();
+    let bytes = serde_json::to_vec(&body).unwrap();
+    std::fs::write(area.join("000000000777"), bytes).unwrap();
+    let at = format!("{}/{}", prefix_of(&p.s3, &p.b, &p.child), p.child);
+    format!("record 000000000777 of {at} aimed at a question of {sid}")
+}
+
+/// The gate at the child refuses, and names `part`.
+fn refuses_for(p: &Pair, part: &str) {
+    let (code, v) = gate(&p.b, &p.child);
+    assert_eq!(code, Some(1), "the gate passed: {v}");
+    let unknown = v["unknown"].as_array().unwrap();
+    assert!(unknown.iter().any(|u| u["part"] == part), "{v}");
+}
+
+/// A record is matched to its question by the question's id, and one about a
+/// question of the tree fails the gate.
+#[test]
+fn a_record_is_matched_to_its_question_by_the_questions_id() {
+    let p = pair();
+    p.b.ask_to(&p.child, "outside-q", None);
+    let id = p.b.ask(&p.child, "inside-q", "person:someone-else");
+    passes(&p.b, &p.child);
+    let part = odd_record(&p, sid_of(&id), json!({"decision": id_of(&id)}));
+    refuses_for(&p, &part);
+}
+
+/// A record matched to a question that waits outside the tree is named, and
+/// the gate leaves it out as it leaves out the question.
+#[test]
+fn a_record_matched_to_a_question_waiting_outside_the_tree_is_only_named() {
+    let p = pair();
+    let id = p.b.ask_to(&p.child, "outside-q", None);
+    p.b.ask(&p.child, "inside-q", "person:someone-else");
+    odd_record(&p, sid_of(&id), json!({"decision": id_of(&id)}));
+    let read = p.b.fleet_read(&p.child);
+    let part = format!("record 000000000777 in {} aimed at question {id}", p.child);
+    assert!(unread(&read).iter().any(|u| u["part"] == part), "{read}");
+    let (code, v) = gate(&p.b, &p.child);
+    assert_eq!(code, Some(0), "{v}");
+}
+
+/// A record that can't be matched to a question fails the gate, and is named
+/// with the session that holds it.
+#[test]
+fn a_record_that_cant_be_matched_to_a_question_fails_the_gate() {
+    for target in [json!({}), json!({"decision": "which one"})] {
+        let p = pair();
+        let id = p.b.ask_to(&p.child, "outside-q", None);
+        let part = odd_record(&p, sid_of(&id), target);
+        refuses_for(&p, &part);
+    }
+}
+
+/// A record of a later format version is named as one a newer koto may have
+/// written.
+#[test]
+fn a_record_of_a_later_format_version_is_named() {
+    let p = pair();
+    let (at, first, second) = two_questions(&p);
+    let key = key_in(&at, &second);
+    let mut body: Value = serde_json::from_slice(&p.s3.object(&key).unwrap()).unwrap();
+    body["v"] = json!(body["v"].as_u64().unwrap() + 1);
+    p.s3.put(&key, &serde_json::to_vec(&body).unwrap());
+    let part = part(&second, &at);
+    let parts = [[part.as_str(), "machine-b", "format version"]];
+    names(&p.a, &[], &p.top, &parts, &[&first]);
+    says_newer(&p.a.fleet_read(&p.top), &part);
+}
+
+/// A child on another machine whose records can't be listed is named whole.
+#[test]
+fn a_child_whose_records_the_bucket_wont_list_is_named_whole() {
+    let p = pair();
+    let (at, ..) = two_questions(&p);
+    p.s3.fail("LIST", &format!("{at}/ctx/koto/decisions/"), 500);
+    let parts = [[at.as_str(), "machine-b", "500"]];
+    names(&p.a, &[], &p.top, &parts, &[]);
+}
+
 /// `read` names `part`, and its reason says a newer koto may have written it.
 fn says_newer(read: &Value, part: &str) {
     let named = unread(read).iter().find(|u| u["part"] == part);
