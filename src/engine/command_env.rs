@@ -903,10 +903,11 @@ fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
 /// to, or a volume mounted `noowners`, where every file reads as the
 /// caller's. Links are followed, as the build would follow them.
 ///
-/// A folder koto keeps session data or compiled templates in is refused, and
-/// so is anything inside one ([`crate::cache::in_bucket_filled_folder`]), and
-/// a path that goes through a process path ([`through_process_path`]). Both
-/// checks read the path as written and with its links followed.
+/// The `sessions` folder in the koto root, a session's own folder and the
+/// current template cache are refused, and so are anything inside one of them
+/// and a link to any of these ([`crate::cache::in_bucket_filled_folder`]). So
+/// is a path that goes through a process path ([`through_process_path`]).
+/// Both checks read the path as written and with its links followed.
 fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     if !dir.is_absolute() {
         return Err("the value is not an absolute path");
@@ -926,8 +927,8 @@ fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     }
     if crate::cache::in_bucket_filled_folder(dir) {
         return Err(
-            "the value names a folder koto keeps session data or compiled templates in, or \
-             one inside it",
+            "the value names the sessions folder in the koto root, a session's own folder, the \
+             current template cache, or something inside one of them",
         );
     }
     #[cfg(unix)]
