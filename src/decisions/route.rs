@@ -62,6 +62,7 @@ use crate::session::fleet::{self, DispatcherRecord, FleetBucket};
 use crate::session::links::{self, LinkKind};
 use crate::session::local::LocalBackend;
 use crate::session::name_index;
+use crate::session::origin::{origin_of, DispatcherKind, Origin};
 use crate::session::{state_file_name, Backend, SessionBackend};
 
 /// The most places a climb reads above its start; a longer chain stops
@@ -994,17 +995,36 @@ impl<'a> StoreReads<'a> {
     }
 
     /// Whether `name` is the dispatcher `koto session origin` reports from
-    /// `session`'s own dispatched-by link, and the session the link recorded
-    /// is there ([`StoreReads::linked_dispatcher_exists`]). An anchor has no
-    /// such link of its own: its record says who dispatched it.
+    /// `session`'s own dispatched-by link, and exactly one session has that
+    /// name, with the session id the link recorded when it recorded one
+    /// ([`StoreReads::linked_dispatcher_exists`]). That link stands even when
+    /// the anchor holding `session` records no dispatcher, or another one.
+    /// `Err` when the origin or the lookup can't be read, when two workspaces
+    /// hold the name, or when the session found has another id.
+    ///
+    /// It only lets a question be raised, passed up or carried there. A
+    /// pass-up still has to keep the recorded-dispatcher rule, since this
+    /// isn't a judgment on the tree.
     pub fn is_own_dispatcher(&self, session: &Place, name: &str) -> Result<bool, String> {
-        let Some(seen) = self.read(session)? else {
-            return Ok(false);
+        let own = if self.is_local(session) {
+            let report = origin_of(self.backend, &session.name).map_err(|e| format!("{e:#}"))?;
+            match report.origin {
+                Origin::Dispatched {
+                    dispatcher,
+                    dispatcher_kind: DispatcherKind::Workflow,
+                    ..
+                } => Some(dispatcher),
+                _ => None,
+            }
+        } else {
+            match self.read(session)? {
+                Some(seen) if seen.kind != SessionKind::Anchor => {
+                    self.first_link(session, &seen)?
+                }
+                _ => None,
+            }
         };
-        if seen.kind == SessionKind::Anchor || !seen.dispatched_by.iter().any(|p| p.name == name) {
-            return Ok(false);
-        }
-        if seen.dispatched_by.len() > 1 && self.first_link(session, &seen)? != name {
+        if own.as_deref() != Some(name) {
             return Ok(false);
         }
         self.linked_dispatcher_exists(session, name)
@@ -1013,7 +1033,7 @@ impl<'a> StoreReads<'a> {
     /// Of several dispatched-by links of `session`, the peer of the one
     /// `koto session origin` goes by: the one written first, and among links
     /// with one time, or none that can be read, the lowest name.
-    fn first_link(&self, session: &Place, seen: &Seen) -> Result<String, String> {
+    fn first_link(&self, session: &Place, seen: &Seen) -> Result<Option<String>, String> {
         let mut links = Vec::new();
         for peer in seen.dispatched_by.iter().map(|p| p.name.clone()) {
             let at = self
@@ -1023,7 +1043,7 @@ impl<'a> StoreReads<'a> {
             links.push((at.is_none(), at, peer));
         }
         let first = links.into_iter().min();
-        Ok(first.map(|(_, _, peer)| peer).unwrap_or_default())
+        Ok(first.map(|(_, _, peer)| peer))
     }
 
     /// `Err` when `session`'s own link leads to another session called

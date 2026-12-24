@@ -417,36 +417,6 @@ fn correct_dispatcher_place(
     Some(out)
 }
 
-/// Whether `name` is the dispatcher `koto session origin` reports from
-/// `session`'s own dispatched-by link, and exactly one session has that
-/// name, with the session id the link recorded when it recorded one. That
-/// link stands even when the anchor holding `session` records no dispatcher,
-/// or another one. `Err` when the origin or the lookup can't be read, when
-/// two workspaces hold the name, or when the session found has another id.
-///
-/// It only lets a question be raised or passed up there. A pass-up still has
-/// to keep the recorded-dispatcher rule, since this isn't a judgment on the
-/// tree.
-fn own_dispatcher(
-    backend: &Backend,
-    reads: &crate::decisions::route::StoreReads,
-    session: &str,
-    name: &str,
-) -> Result<bool, String> {
-    use crate::session::origin::{origin_of, DispatcherKind, Origin};
-    let report = origin_of(backend, session).map_err(|e| format!("{e:#}"))?;
-    match report.origin {
-        Origin::Dispatched {
-            dispatcher,
-            dispatcher_kind: DispatcherKind::Workflow,
-            ..
-        } if dispatcher == name => {
-            reads.linked_dispatcher_exists(&reads.local_place(session), name)
-        }
-        _ => Ok(false),
-    }
-}
-
 /// Route a raise or pass-up recorded in `session` ([`crate::decisions::route`]).
 ///
 /// With no `named` recipient the question goes to the live owner of the
@@ -455,11 +425,12 @@ fn own_dispatcher(
 /// session or anchor recipient is checked against the tree when the
 /// session's place is an anchor (the session is one, or an anchor holds
 /// it): it must reach the same root, or be the dispatcher the session's own
-/// link names ([`own_dispatcher`]), else exit 2 naming it. When the two lead
-/// to different sessions of one name, it is refused as unreadable. A person
-/// recipient, and any recipient of a session no anchor holds, is taken as
-/// it is, under the rules that held before. A read that fails exits 3.
-/// Every refusal writes nothing and names `field` and the recipient.
+/// link names ([`crate::decisions::route::StoreReads::is_own_dispatcher`]),
+/// else exit 2 naming it. When the two lead to different sessions of one
+/// name, it is refused as unreadable. A person recipient, and any recipient
+/// of a session no anchor holds, is taken as it is, under the rules that
+/// held before. A read that fails exits 3. Every refusal writes nothing and
+/// names `field` and the recipient.
 fn route_recipient(
     backend: &Backend,
     session: &str,
@@ -571,7 +542,7 @@ fn route_recipient(
             }
         }
         Ok(_) => {}
-        Err(e) => match own_dispatcher(backend, &reads, session, &name) {
+        Err(e) => match reads.is_own_dispatcher(&start, &name) {
             // The link settles nothing about the anchor's record, so that
             // stays as it is.
             Ok(true) => {
