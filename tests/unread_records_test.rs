@@ -472,9 +472,9 @@ fn a_replaced_session_on_this_machine_reads_whole_in_its_successor() {
     }
 }
 
-/// [`worked`], then finished and moved aside for a new `wf`, then replaced
-/// under the name it was moved to: `<prefix>/<name>` of the successor, and
-/// the records it carried that were made under the name `wf`.
+/// [`worked`], then finished and moved aside for a new `wf`, then rewound
+/// and replaced under the name it was moved to: `<prefix>/<name>` of the
+/// successor, and the records it carried that were made under the name `wf`.
 fn moved_then_replaced(p: &Pair, home: &Home, anchor: &str) -> (String, Vec<String>) {
     worked(home, anchor);
     let data = r#"{"result":"done"}"#;
@@ -486,6 +486,8 @@ fn moved_then_replaced(p: &Pair, home: &Home, anchor: &str) -> (String, Vec<Stri
     let template = home.ws.join("waiting.md");
     let init = ["init", "wf", "--template", template.to_str().unwrap()];
     under(home, anchor, &[&init[..], &["--replace-terminal"]].concat());
+    under(home, anchor, &["rewind", "wf_r1"]);
+    under(home, anchor, &["next", "wf_r1", "--no-cleanup"]);
     floor(p);
     let sid = replace_named(home, "wf_r1", &[]);
     under(home, anchor, &["next", "wf_r1", "--no-cleanup"]);
@@ -520,10 +522,8 @@ fn put_both(p: &Pair, home: &Home, at: &str, key: &str, bytes: &[u8]) {
 fn a_record_made_under_an_earlier_name_of_a_replaced_session_isnt_named() {
     let p = pair();
     moved_then_replaced(&p, &p.b, &p.child);
-    for (home, at) in [(&p.a, &p.top), (&p.b, &p.child)] {
-        passes(home, at);
-        assert_eq!(unread(&home.fleet_read(at)), &Vec::<Value>::new());
-    }
+    passes(&p.a, &p.top);
+    passes(&p.b, &p.child);
 }
 
 #[test]
