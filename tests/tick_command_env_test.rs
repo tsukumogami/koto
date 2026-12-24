@@ -738,10 +738,9 @@ fn a_build_directory_that_is_not_a_usable_directory_is_refused() {
     assert!(env.of_type("wf", "command_env_override").is_empty());
 }
 
-/// The `sessions` folder in the koto root, a session's own folder and the
-/// current template cache are refused as a build directory before anything
-/// runs, and so are anything inside one of them, a link that ends at one or
-/// inside it, and a process path. A directory beside them is taken.
+/// koto refuses, before anything runs, a build directory it recognizes as one
+/// of its own folders (the `sessions` folder, a session's folder or its
+/// template cache) or as a process path. A directory beside them is taken.
 #[test]
 fn a_build_directory_koto_keeps_its_own_data_in_is_refused() {
     let env = Env::new();
@@ -767,7 +766,7 @@ fn a_build_directory_koto_keeps_its_own_data_in_is_refused() {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let kept = "names the sessions folder in the koto root, a session's own folder, the current template cache";
+    let kept = "is at or inside a folder koto recognizes as its sessions folder, a session's folder or its template cache";
     let process = "goes through a process path";
     let refused = [
         (link(env.home().join("s3cret-to-session"), &session), kept),
