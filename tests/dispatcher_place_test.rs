@@ -1426,3 +1426,106 @@ fn a_question_with_no_recipient_goes_by_the_record() {
         }
     }
 }
+
+/// `run-b` on machine B, held by `anchor-child`, whose record names
+/// `anchor-top` in a workspace that is neither its own nor the dispatcher's
+/// and never held one. An older koto left records like it: a run continuing
+/// one in another workspace got the place its predecessor's record guessed.
+/// Returns that workspace's prefix.
+fn taken_over_wrongly(b: &Home) -> String {
+    let wrong = workspace_prefix(&workspace(b, "ws-old").ws);
+    let child = CLOUD.anchor(
+        b,
+        "child",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", "anchor-top"),
+            ("KOTO_DISPATCHER_PREFIX", &wrong),
+        ],
+    );
+    CLOUD.held(b, "run-b", &child, None);
+    wrong
+}
+
+#[test]
+fn a_wrong_place_an_older_koto_handed_on_is_looked_up_and_corrected() {
+    for to in [Some("anchor:anchor-top"), None] {
+        let s3 = FakeS3::start(BUCKET);
+        let a = Home::new(&s3, "machine-a");
+        let b = Home::new(&s3, "machine-b");
+        CLOUD.anchor(&a, "top", &[]);
+        let wrong = taken_over_wrongly(&b);
+        let out = CLOUD.raise(&b, "run-b", "q", to);
+        went_to(&out, to.unwrap_or("session:anchor-top"));
+        let record = out.json()["dispatcher_record"].clone();
+        assert_eq!(record["corrected"], true, "{record}");
+        assert_eq!(record["old_prefix"], wrong);
+        assert_eq!(record["new_prefix"], workspace_prefix(&a.ws));
+    }
+}
+
+/// The link recorded the id of a session of that name that is gone. The one
+/// that has the name now isn't it.
+#[test]
+fn a_place_handed_on_wrongly_is_refused_when_the_one_found_has_another_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let c = workspace(&b, "ws-c");
+    CLOUD.anchor(&c, "top", &[]);
+    taken_over_wrongly(&b);
+    CLOUD.ok(&c, &[], &["session", "cleanup", "anchor-top", "--force"]);
+    CLOUD.anchor(&a, "top", &[]);
+    let out = CLOUD.raise(&b, "run-b", "q", Some("anchor:anchor-top"));
+    let v = refused(&out, "routing_unreadable", 3);
+    assert!(v["error"].as_str().unwrap().contains("session id"), "{v}");
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+#[test]
+fn a_place_handed_on_wrongly_is_refused_when_two_workspaces_hold_the_name() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let c = Home::new(&s3, "machine-c");
+    CLOUD.anchor(&a, "top", &[]);
+    CLOUD.anchor(&c, "top", &[]);
+    taken_over_wrongly(&b);
+    let out = CLOUD.raise(&b, "run-b", "q", Some("anchor:anchor-top"));
+    let v = refused(&out, "routing_unreadable", 3);
+    let why = v["error"].as_str().unwrap();
+    for home in [&a, &c] {
+        assert!(why.contains(&workspace_prefix(&home.ws)), "{v}");
+    }
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// The name index knows no `anchor-top` at all: the lookup changes nothing.
+#[test]
+fn a_place_handed_on_wrongly_with_no_dispatcher_anywhere_is_refused_as_before() {
+    let s3 = FakeS3::start(BUCKET);
+    let b = Home::new(&s3, "machine-b");
+    taken_over_wrongly(&b);
+    let out = CLOUD.raise(&b, "run-b", "q", None);
+    refused(&out, "no_live_owner", 2);
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// A record that rightly names another machine's workspace costs no lookup.
+#[test]
+fn a_right_record_of_another_machine_asks_the_index_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let top = CLOUD.anchor(&a, "top", &[]);
+    let child = b.child_of("child", &top, &a, &s3);
+    CLOUD.held(&b, "run-b", &child, None);
+    s3.clear_requests();
+    went_to(&CLOUD.raise(&b, "run-b", "q", None), "session:anchor-top");
+    let looked: Vec<_> = s3
+        .requests()
+        .into_iter()
+        .filter_map(|r| r.list_prefix)
+        .filter(|p| p.starts_with("koto-names/anchor-top"))
+        .collect();
+    assert!(looked.is_empty(), "{looked:?}");
+}
