@@ -1743,8 +1743,8 @@ session it reads. One made by another agent session is in that session's
 anchor, and every other one, a gate script's included, is in the host-local
 read spool beside the session (see the table below), which the run journal's
 `context_reads` records fold in and `koto::session::read_spool::read` reads
-back. A koto from before this change logged a gate script's reads in the
-session, so an older log can hold `reader: "cli"` events; they mean what they
+back. koto 0.61 and earlier logged a gate script's reads in the session,
+so a log one of them wrote can hold `reader: "cli"` events; they mean what they
 always did. No field or event type changed, so `schema_version` stays 1 under
 the [rules below](#forward-compatibility-rules).
 

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use decider_session::*;
 use decider_stub::{closed_url, Reply};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -601,6 +602,34 @@ fn a_submission_during_the_call_wins_and_the_answer_is_not_applied() {
     // The session is where the agent put it.
     let out = h.next(h.koto());
     assert_eq!(json_out(&out)["state"], "rethink", "{}", describe(&out));
+}
+
+/// The read a decider's consultation makes of its context input is koto's
+/// own, so it stays in the session's log with the hash of what was read.
+/// Only the reads a session's scripts make go to the read spool.
+#[test]
+fn a_deciders_read_stays_in_the_log_with_its_hash() {
+    let h = ready(&standard("auto", "auto"), vec![go()]);
+    let input = "- an outline item only this test writes\n";
+    h.context_add("outline.md", input);
+    let out = h.next_mode("auto");
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(h.stub.request_count(), 1);
+
+    let reads: Vec<Value> = h
+        .events_of("context_read")
+        .into_iter()
+        .filter(|e| e["payload"]["reader"] == "decider")
+        .collect();
+    assert_eq!(reads.len(), 1, "{}", h.raw_log());
+    let p = &reads[0]["payload"];
+    assert_eq!(p["key"], "outline.md");
+    assert_eq!(p["access"], "content");
+    assert_eq!(p["present"], true);
+    assert_eq!(p["hash"], format!("{:x}", Sha256::digest(input)));
+    assert!(reads[0]["seq"].is_u64(), "{}", reads[0]);
+    let spool = h.session_dir().join("context-reads.jsonl");
+    assert!(!spool.exists(), "the tick spooled a read of koto's own");
 }
 
 const BATCH_PARENT: &str = r#"---

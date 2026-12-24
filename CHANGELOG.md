@@ -164,22 +164,23 @@ to `0.9.x`).
   session's own log should read the run journal's `context_reads` records,
   which fold in spooled reads, or the spool through
   `koto::session::read_spool::read`.
-- **The context reads a session's own scripts make during a tick are no
-  longer in its log or in the session feed.** A `koto context get` or `koto
-  context exists` that a gate script or default action runs on its own session
-  now records its `context_read` in the host-local read spool,
-  `context-reads.jsonl` beside the session, as an anchorless read already did.
-  Other machines don't see those lines: the spool is never uploaded. A run
-  whose scripts poll could otherwise outgrow what koto reads of another
-  session, and gates that look at it then refuse. Reads koto makes itself
-  (gates, result maps, deciders) stay in the log, and older logs read as
-  before. A tool that joined a script's read to a write by `seq` finds no such
-  line; it can join a spooled read by timestamp and hash, whose order isn't
-  certain within one millisecond or after a clock change. The run journal's
-  `context_reads` still count these reads, except that when a visit's ticks
-  run on two hosts, the host that closes it doesn't count the other's script
-  reads. The feed's `schema_version` stays 1: no field or event type changed
-  (koto#1240).
+- **A session's own script reads are no longer written to its log or the
+  session feed.** This changes a documented interface: up to 0.61, a `koto
+  context get` or `koto context exists` that a gate script or default action
+  ran on its own session during a tick left a `context_read` event with
+  `reader: "cli"` in the session's log. It is now recorded in the host-local
+  read spool, `context-reads.jsonl` beside the session, as an anchorless read
+  already was. The spool stays on the host that wrote it and is never
+  uploaded, so other machines don't see those reads. A tool that joined such a
+  read to a write by `seq` can join the spooled one by timestamp and hash,
+  whose order isn't certain within one millisecond or after a clock change.
+  The run journal's `context_reads` still count these reads, except that when
+  a visit's ticks run on two hosts, the host that closes it doesn't count the
+  other's script reads. Reads koto makes itself (gates, result maps, deciders)
+  stay in the log, logs already written read as before, and the feed's
+  `schema_version` stays 1, since no field or event type changed. A run whose
+  scripts poll no longer outgrows what koto reads of another session through
+  its own reads, which made gates that look at it refuse (koto#1240).
 - **The koto-skills plugin now registers a SessionStart hook.**
   `hooks/session-start.sh` runs at every agent session start, resume,
   compaction and `/clear`. With a koto older than the anchor verbs it opens
@@ -945,6 +946,10 @@ to `0.9.x`).
   applies. With `--whole` gone, the race in
   [koto#818](https://github.com/tsukumogami/koto/issues/818) between a
   supersede and a whole move's later parts can no longer start.
+- **`SessionBackend::append_own_read` and two `ReadLogTarget` cases in the
+  Rust crate.** A session's own script reads no longer go to its log
+  (koto#1240), so the method has no caller. `ReadLogTarget::Session` and
+  `ReadLogTarget::Anchorless` are now the one case `ReadLogTarget::Spool`.
 
 ### Fixed
 
