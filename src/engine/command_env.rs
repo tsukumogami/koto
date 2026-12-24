@@ -748,16 +748,18 @@ where
 
 /// The names `koto next --tick-env NAME=VALUE` may set for one tick's
 /// commands (koto#848). Build settings that hold no secret; nothing outside
-/// this list can be passed this way.
+/// this list can be passed this way. The last two say where build files go.
 ///
 /// `GOFLAGS` stays out: it can make Go run other programs (`-toolexec`,
 /// `-exec`), and `GOMAXPROCS` already sets Go's default `-p`.
-pub const TICK_ENV_NAMES: [&str; 5] = [
+pub const TICK_ENV_NAMES: [&str; 7] = [
     "CARGO_BUILD_JOBS",
     "CARGO_INCREMENTAL",
     "RUSTUP_TOOLCHAIN",
     "GOMAXPROCS",
     "GOTOOLCHAIN",
+    "CARGO_TARGET_DIR",
+    "GOTMPDIR",
 ];
 
 /// The user config key listing the directories `koto next --tick-path` may
@@ -868,6 +870,8 @@ pub fn parse_tick_env(args: &[String]) -> Result<Vec<(String, String)>, String> 
 /// a value with a path separator as a toolchain path. `GOMAXPROCS` must be a
 /// number Go will use: its runtime ignores, without a word, anything it
 /// can't read as a positive 32-bit integer, and then runs one job per core.
+/// `CARGO_TARGET_DIR` and `GOTMPDIR` must name a directory the build can use
+/// ([`check_build_dir`]).
 fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
     match name {
         "RUSTUP_TOOLCHAIN" | "GOTOOLCHAIN" if value.contains(['/', '\\']) => Err(format!(
@@ -878,8 +882,73 @@ fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
             "--tick-env GOMAXPROCS takes a positive whole number, digits only, up to {}",
             i32::MAX
         )),
+        "CARGO_TARGET_DIR" | "GOTMPDIR" => check_build_dir(Path::new(value)).map_err(|why| {
+            format!(
+                "--tick-env {name} takes an absolute path to a directory you own and can \
+                     write to; {why}"
+            )
+        }),
         _ => Ok(()),
     }
+}
+
+/// Why `dir` can't hold a build's files, without naming it.
+///
+/// It must be absolute, since each command would resolve a relative one
+/// against its own directory. It must exist: koto creates nothing, so a
+/// mistyped path is refused rather than created. It must belong to the user
+/// running the tick, because a build runs files from it, and cargo also
+/// reuses the ones already there, so another owner could change what the
+/// build does. That doesn't cover a directory the user lets others write
+/// to, or a volume mounted `noowners`, where every file reads as the
+/// caller's. Links are followed, as the build would follow them.
+///
+/// koto refuses a path it recognizes as one of its own folders: the
+/// `sessions` folder, a session's folder or its template cache
+/// ([`crate::cache::in_bucket_filled_folder`]). It also refuses a path it
+/// recognizes as a process path, such as `/proc/self` or `/dev/fd`
+/// ([`through_process_path`]).
+fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
+    if !dir.is_absolute() {
+        return Err("the value is not an absolute path");
+    }
+    let meta = match std::fs::metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("the value names a path that does not exist");
+        }
+        Err(_) => return Err("the value names a path that can't be read"),
+    };
+    if !meta.is_dir() {
+        return Err("the value names something that is not a directory");
+    }
+    if through_process_path(&dir.to_string_lossy()) {
+        return Err("the value goes through a process path, such as /proc/self or /dev/fd");
+    }
+    if crate::cache::in_bucket_filled_folder(dir) {
+        return Err(
+            "the value's path is at or inside a folder koto recognizes as its sessions folder, \
+             a session's folder or its template cache",
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and can't fail.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err("the value names a directory another user owns");
+        }
+        // Asked of the system rather than read from the mode bits, so a
+        // read-only volume is caught too.
+        let writable = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            // SAFETY: `path` is a NUL-terminated string that outlives the call.
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0);
+        if !writable {
+            return Err("the value names a directory you can't write to");
+        }
+    }
+    Ok(())
 }
 
 fn is_go_job_count(value: &str) -> bool {
@@ -1908,6 +1977,56 @@ mod tests {
                 "{err}"
             );
             assert!(!err.contains("s3cret"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tick_env_takes_a_build_directory_only_when_a_build_can_use_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let good = tmp.path().join("s3cret-good");
+        std::fs::create_dir(&good).unwrap();
+        let file = tmp.path().join("s3cret-file");
+        std::fs::write(&file, "").unwrap();
+        let mut accepted = vec![good.clone()];
+        let mut refused = vec![
+            (PathBuf::new(), "is not an absolute path"),
+            (PathBuf::from("s3cret"), "is not an absolute path"),
+            (PathBuf::from("~/s3cret"), "is not an absolute path"),
+            (tmp.path().join("s3cret-missing"), "does not exist"),
+            (file, "is not a directory"),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let link = tmp.path().join("s3cret-link");
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            accepted.push(link);
+            // Root owns `/` and passes every permission check, so neither
+            // case can be shown when the tests run as root.
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } != 0 {
+                let read_only = tmp.path().join("s3cret-read-only");
+                std::fs::create_dir(&read_only).unwrap();
+                std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                refused.push((read_only, "you can't write to"));
+                refused.push((PathBuf::from("/"), "another user owns"));
+            }
+        }
+        for name in ["CARGO_TARGET_DIR", "GOTMPDIR"] {
+            for dir in &accepted {
+                let value = dir.to_str().unwrap();
+                assert_eq!(
+                    parse_tick_env(&[format!("{name}={value}")]).unwrap(),
+                    vec![(name.to_string(), value.to_string())]
+                );
+            }
+            for (dir, why) in &refused {
+                let arg = format!("{name}={}", dir.display());
+                let err = parse_tick_env(&[arg]).unwrap_err();
+                assert!(err.contains(name) && err.contains(why), "{dir:?}: {err}");
+                assert!(!err.contains("s3cret"), "{err}");
+            }
         }
     }
 
