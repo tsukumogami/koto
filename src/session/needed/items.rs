@@ -24,9 +24,9 @@
 //! a session's own records, whichever session on this host recorded it
 //! counts, unless that session recorded it after being superseded, and then
 //! only on a question it raised itself after that. An item read from a copy
-//! is judged without that rule, and only on the records copied with it and
-//! the entries of the session holding the copy: an answer in any other
-//! session doesn't close it.
+//! is judged without that rule, and only on the copies its holder accepted
+//! and the holder's own entries: an answer that is in neither doesn't close
+//! it.
 //!
 //! An item is closed also by an inherit or dismissal: a `moot` with a
 //! disposition, aimed at the item, in the aimed entries of the session
@@ -223,7 +223,7 @@ struct Holders {
 impl Holders {
     /// Only directory names are read. `Err` when `base` can't be listed.
     /// [`read::local_aimed_holders`] isn't used: it skips what it can't
-    /// list, which here would release a path on records nobody could see.
+    /// list, which here could release a path on records nobody could see.
     fn list(base: &Path) -> std::io::Result<Self> {
         let names = |dir: &Path| -> std::io::Result<Vec<String>> {
             std::fs::read_dir(dir)?
@@ -463,8 +463,9 @@ pub fn judge_items(
     // Each is looked up once, so this ends. A session among them that can't
     // be read, whole or in part, may hold the record that reopens a
     // question, so the path isn't released on it.
-    // A responsible session is read but not relied on: one that can't be
-    // read closes nothing below, which only keeps the path.
+    // A session isn't relied on just for being responsible: a record of
+    // its that can't be read closes nothing below, which only keeps the
+    // path.
     for r in &responsible_sessions {
         let _ = reads.entries(r);
     }
@@ -481,7 +482,7 @@ pub fn judge_items(
         }
     }
     // Read before the loop, which looks for records in the entries read so
-    // far: no target's holders name these sessions.
+    // far: a target's holders may leave these sessions out.
     holders.any.iter().for_each(|h| reads.rely(h));
     let mut followed: BTreeSet<(String, String)> = BTreeSet::new();
     while let Some(key) = follow.pop() {
