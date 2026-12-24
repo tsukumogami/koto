@@ -1536,3 +1536,212 @@ fn a_right_record_of_another_machine_asks_the_index_nothing() {
         .collect();
     assert!(looked.is_empty(), "{looked:?}");
 }
+
+/// Raise `question` in `run`, waiting on `run` itself, and give its id.
+fn raised_to_itself(store: Store, home: &Home, run: &str, question: &str) -> String {
+    let raised = store.raise(home, run, question, Some(&format!("session:{run}")));
+    assert_eq!(raised.code, Some(0), "{}", raised.stdout);
+    raised.json()["id"].as_str().unwrap().to_string()
+}
+
+fn lifecycle(store: Store, home: &Home, verb: &str, id: &str, by: &str, more: &[&str]) -> Out {
+    let mut args = vec![
+        "decisions",
+        verb,
+        "run-b",
+        id,
+        "--in",
+        by,
+        "--reason",
+        "r",
+        "--by",
+        "session",
+    ];
+    args.extend(more);
+    store.run(home, &[], &args)
+}
+
+fn carry(store: Store, home: &Home, id: &str, to: &str) -> Out {
+    lifecycle(store, home, "carry", id, "run-b", &["--to", to])
+}
+
+fn answer(store: Store, home: &Home, id: &str, by: &str) -> Out {
+    store.run(
+        home,
+        &[],
+        &[
+            "decisions",
+            "answer",
+            "run-b",
+            id,
+            "--in",
+            by,
+            "--text",
+            "yes",
+            "--by",
+            "session",
+        ],
+    )
+}
+
+/// Whom the one question `run-b` raised waits on; `None` once it is closed.
+fn waits_on(store: Store, home: &Home) -> Option<String> {
+    let open = store
+        .ok(home, &[], &["decisions", "open", "--at", "run-b"])
+        .json();
+    let items = open["questions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no questions: {open}"));
+    assert!(items.len() < 2, "{open}");
+    let on = items.first()?["addressee"]["name"].as_str();
+    Some(on.expect("an addressee").to_string())
+}
+
+/// The carries recorded in `run`, as its files hold them.
+fn carries(home: &Home, run: &str) -> usize {
+    fn under(dir: &std::path::Path) -> usize {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .map(|e| e.unwrap().path())
+            .map(|p| match p.is_dir() {
+                true => under(&p),
+                false => std::fs::read_to_string(&p)
+                    .is_ok_and(|s| s.contains("\"kind\":\"carried\""))
+                    .into(),
+            })
+            .sum()
+    }
+    let log = log_path(home, run);
+    under(&log.parent().unwrap().join("ctx/koto/aimed"))
+}
+
+/// The issue's first case (koto#1203): only the run's own link names the
+/// dispatcher. The carry is written and counts, the dispatcher may then
+/// answer, and a session of another tree is still refused.
+#[test]
+fn a_question_is_carried_to_the_dispatcher_the_runs_own_link_names() {
+    for store in [LOCAL, CLOUD] {
+        let s3 = FakeS3::start(BUCKET);
+        let a = Home::new(&s3, "machine-a");
+        let b = workspace(&a, "ws-b");
+        store.held(&a, "run-a", &store.anchor(&a, "top", &[]), None);
+        store.held(&a, "run-other", &store.anchor(&a, "other", &[]), None);
+        let child = store.anchor(&b, "child", &[]);
+        store.held(&b, "run-b", &child, Some("run-a"));
+        let id = raised_to_itself(store, &b, "run-b", "q");
+
+        // Nothing about the dispatcher's own standing changes: it isn't on
+        // the raiser's chain, so it can't close or move the question.
+        for (verb, more) in [("carry", vec!["--to", "session:run-a"]), ("moot", vec![])] {
+            let out = lifecycle(store, &b, verb, &id, "run-a", &more);
+            assert_eq!(out.code, Some(0), "{} {verb}: {}", store.0, out.stdout);
+            let v = out.json();
+            assert_eq!(v["counts"], false, "{} {verb}: {v}", store.0);
+            assert_eq!(v["anomaly"]["reason"], "writer_not_allowed", "{v}");
+        }
+        assert_ne!(answer(store, &b, &id, "run-a").code, Some(0));
+
+        refused(
+            &carry(store, &b, &id, "session:run-other"),
+            "recipient_outside_tree",
+            2,
+        );
+        assert_eq!(carries(&b, "run-b"), 0);
+        let out = carry(store, &b, &id, "session:run-a");
+        assert_eq!(out.code, Some(0), "{}: {}", store.0, out.stdout);
+        assert_eq!(out.json()["counts"], true, "{}", out.stdout);
+        assert_eq!(carries(&b, "run-b"), 1);
+
+        assert_eq!(waits_on(store, &b).as_deref(), Some("run-a"));
+        assert_ne!(answer(store, &b, &id, "run-other").code, Some(0));
+        let answered = answer(store, &b, &id, "run-a");
+        assert_eq!(answered.code, Some(0), "{}", answered.stdout);
+        assert_eq!(waits_on(store, &b), None, "{}", store.0);
+    }
+}
+
+/// The issue's second case (koto#1203): the anchor's record names the wrong
+/// workspace and the lookup that would find the dispatcher fails.
+#[test]
+fn a_carry_whose_lookup_fails_is_refused_as_unreadable() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    CLOUD.held(&a, "run-a", "anchor-top", None);
+    s3.fail("LIST", "koto-names/anchor-top/", 503);
+    // A raise that finds the dispatcher puts the record right, so this one
+    // goes to a person, which reads no dispatcher.
+    let raised = b.ask_run("run-b", "q", Some("person:owner"));
+    went_to(&raised, "person:owner");
+    let id = raised.json()["id"].as_str().unwrap().to_string();
+    let v = refused(
+        &carry(CLOUD, &b, &id, "session:run-a"),
+        "routing_unreadable",
+        3,
+    );
+    assert!(v["error"].as_str().unwrap().contains("anchor-top"), "{v}");
+    assert_eq!(carries(&b, "run-b"), 0);
+    // A session the tree reaches without that lookup is still taken.
+    let near = carry(CLOUD, &b, &id, "anchor:anchor-child");
+    assert_eq!(near.code, Some(0), "{}", near.stdout);
+    s3.clear_faults();
+    let out = carry(CLOUD, &b, &id, "session:run-a");
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    assert_eq!(out.json()["counts"], true, "{}", out.stdout);
+}
+
+/// The link's own lookup can fail too, and a carry recorded before that
+/// reads as undecided until the bucket answers again.
+#[test]
+fn a_carry_by_the_link_is_undecided_while_its_lookup_fails() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    linked_only(&a, &b);
+    let id = raised_to_itself(CLOUD, &b, "run-b", "q");
+    s3.fail("LIST", "koto-names/run-a/", 503);
+    refused(
+        &carry(CLOUD, &b, &id, "session:run-a"),
+        "routing_unreadable",
+        3,
+    );
+    assert_eq!(carries(&b, "run-b"), 0);
+    s3.clear_faults();
+    assert_eq!(carry(CLOUD, &b, &id, "session:run-a").code, Some(0));
+    assert_eq!(waits_on(CLOUD, &b).as_deref(), Some("run-a"));
+    s3.fail("LIST", "koto-names/run-a/", 503);
+    assert_eq!(waits_on(CLOUD, &b).as_deref(), Some("run-b"));
+    s3.clear_faults();
+    assert_eq!(waits_on(CLOUD, &b).as_deref(), Some("run-a"));
+}
+
+/// A session that only has the dispatcher's name isn't the one the link
+/// recorded, so nothing is carried to it.
+#[test]
+fn a_carry_to_another_session_of_the_dispatchers_name_is_refused() {
+    for store in [LOCAL, CLOUD] {
+        let s3 = FakeS3::start(BUCKET);
+        let a = Home::new(&s3, "machine-a");
+        let b = workspace(&a, "ws-b");
+        let top = store.anchor(&a, "top", &[]);
+        store.held(&a, "run-a", &top, None);
+        store.held(&b, "run-b", &store.anchor(&b, "child", &[]), Some("run-a"));
+        let id = raised_to_itself(store, &b, "run-b", "q");
+        store.ok(&a, &[], &["session", "cleanup", "run-a", "--force"]);
+        refused(
+            &carry(store, &b, &id, "session:run-a"),
+            "recipient_outside_tree",
+            2,
+        );
+        store.held(&a, "run-a", &top, None);
+        let v = refused(
+            &carry(store, &b, &id, "session:run-a"),
+            "routing_unreadable",
+            3,
+        );
+        let why = v["error"].as_str().unwrap();
+        assert!(why.contains("another session id"), "{v}");
+        assert_eq!(carries(&b, "run-b"), 0);
+    }
+}
