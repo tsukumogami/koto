@@ -259,7 +259,7 @@ continues it.
   finished and whatever `KOTO_ANCHOR` the reader has. A read inside the
   session's own tick (a gate or action command of that tick) may still log a
   `context_read` event in the session; since koto#1240 it goes to the read
-  spool instead. Host-local files koto keeps
+  spool instead, unless the log has been quiet for two minutes. Host-local files koto keeps
   beside a session and never pushes (the sync stamp, the listing and
   manifest caches, the read spool) don't count as the session.
 - **R18.** A read after a transition's assigned-key store write was lost
@@ -390,8 +390,8 @@ Reads write nothing:
   run with `KOTO_ANCHOR` unset and with it set to an anchor that holds the
   session.
 - [ ] A gate in S's own tick that runs `koto context get S k` still records a
-  `context_read` for S: in S's log at first, in S's read spool since
-  koto#1240.
+  `context_read` for S: in S's log at first; since koto#1240 in S's read
+  spool, or in S's log when that has been quiet for two minutes.
 - [ ] With the store write of a transition's assigned key made to fail, the
   way koto#204's tests inject it, `koto context get S <key>` from another
   process prints the assigned value and S's files hash the same before and

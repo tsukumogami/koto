@@ -128,7 +128,7 @@ support lands. Issue 7 has to wait for it.
 **Acceptance Criteria**:
 - [ ] For a finished session and for a running one, the state log, every context key file and (on the cloud backend, from the session's own directory) every bucket object hash the same before and after `koto context get`, `koto context exists`, `koto context list` and `koto status`, run with `KOTO_ANCHOR` unset and with it set to an anchor that holds the session.
 - [ ] With `KOTO_ANCHOR` set to an existing anchor that doesn't hold the session, the read is logged in that anchor and the read session's files hash the same.
-- [ ] A gate in S's own tick that runs `koto context get S k` still records a `context_read` for S: in S's log at first, in S's read spool since koto#1240.
+- [ ] A gate in S's own tick that runs `koto context get S k` still records a `context_read` for S: in S's log at first; since koto#1240 in S's read spool, or in S's log when that has been quiet for two minutes.
 - [ ] With the store write of a transition's assigned key made to fail (the fault the koto#204 tests inject), `koto context get S <key>`, `exists` and `list` from another process report the assigned value, and S's files hash the same before and after; S's next tick leaves the key in its store.
 - [ ] `restore_assigned` no longer calls `reconcile`; the unit tests in `src/cli/context.rs` that pinned the write-back assert instead that the store is untouched and the answer is the assigned value.
 - [ ] The run journal still counts a driver's out-of-tick reads (from the spool or the anchor), checked by an existing or new run-journal test.

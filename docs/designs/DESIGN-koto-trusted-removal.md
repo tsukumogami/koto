@@ -103,8 +103,8 @@ sends a read whose reader anchor holds the session (`koto/links/held-by/`) to
 the session's own log through `append_own_read`, which pushes the state file.
 The PRD requires that outside the session's own tick a read leave the state
 log, key files and bucket objects byte-identical, with only a read inside
-that session's own tick still logging there (R17; since koto#1240 that read
-goes to the read spool too), and that a read after a
+that session's own tick still logging there (R17; since koto#1240 only
+when the log has been quiet for two minutes, and to the read spool otherwise), and that a read after a
 lost write still return the assigned value, served from the log, with the
 session's next tick restoring the store (R18).
 
@@ -600,7 +600,7 @@ load_config ──(KOTO_HOME rule)──> KotoConfig ──> build_backend ─�
 CLI read (context get/exists/list, status)
      ├─ refuse_if_bound_elsewhere ─> only Unlocated -> session_unlocated
      ├─ outstanding_assignments(log) -> answer, no store write
-     └─ read_log_target -> anchor or spool (Session inside own tick until koto#1240)
+     └─ read_log_target -> anchor or spool (Session inside own tick; since koto#1240 mostly the spool)
 
 koto next, before advancing -> reconcile(store, log)   (already there; the read-path call goes)
 

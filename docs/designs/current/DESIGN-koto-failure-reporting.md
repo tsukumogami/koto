@@ -359,7 +359,7 @@ Key assumptions:
 A new `context_read` event carries `key`, `reader` (`gate`, `cli`, `result`,
 `decider`), `state`, `present`, and, when present, `hash`; plus `access`
 (`content` or `presence`) and, for gate reads, `gate`. It never carries content
-or size. (Since koto#1240 the reads `koto context get` and `exists` make are
+or size. (Since koto#1240 nearly all the reads `koto context get` and `exists` make are
 kept out of the read session's log, in its host's read spool or the reader's
 anchor; what this document says of their appends to that log is how it was
 first built. The event feed reference has the current rule.) The process that

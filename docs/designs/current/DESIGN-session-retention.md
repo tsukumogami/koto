@@ -970,7 +970,11 @@ also uses), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
 cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
 own tick's scripts make go to the spool as well, so its log doesn't grow with
-them. The alternative, one counted line per key, value and visit in the log,
+them, except that one is logged when the log's last entry is more than two
+minutes old: a requester's second wake, an import's source and a session's
+shown liveness are judged by the log's last entry, and a script that only reads
+would look idle to them. The spool's own last write can't stand in for that,
+since a look from a shell writes there too. The alternative, one counted line per key, value and visit in the log,
 would have kept them in the feed and in sight of other hosts, but it needs a
 count kept between processes and an event shape every log reader has to learn.
 

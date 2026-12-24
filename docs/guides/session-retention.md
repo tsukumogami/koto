@@ -860,7 +860,9 @@ bucket objects byte-identical, so reading a finished session to decide
 whether to keep it doesn't change it. Such a read is logged in the reader's
 anchor when `KOTO_ANCHOR` names another agent session's anchor, and in this
 host's read spool otherwise, including when the anchor is the session's own.
-A read a gate script makes of its own session goes to the spool too. When a
+A read a gate script makes of its own session goes to the spool too, unless the
+session's log has been quiet for two minutes: then it is logged there, so the
+session stays active. When a
 transition's assigned value never reached the store, a read answers it from
 the session's log without storing it; the session's own next `koto next`
 stores it.
