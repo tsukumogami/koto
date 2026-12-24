@@ -1092,6 +1092,8 @@ enum Record {
     Right,
     /// `anchor-top`, in `anchor-child`'s own workspace.
     WrongPlace,
+    /// `anchor-top`, in a third workspace that never held one.
+    HandedOnWrongly,
     /// `anchor-other`, whose tree `run-a` isn't in.
     Another,
     /// `anchor-top` in the wrong place, and the lookup fails.
@@ -1122,6 +1124,7 @@ fn recorded_and_linked(store: Store, s3: &FakeS3, record: Record, linked: Linked
     let outside = store.anchor(&a, "outside", &[]);
     store.held(&a, "run-a", &top, None);
     let (here, there) = (workspace_prefix(&b.ws), workspace_prefix(&a.ws));
+    let third = workspace_prefix(&workspace(&a, "ws-old").ws);
     let env = |anchor, prefix| {
         vec![
             ("KOTO_DISPATCHER_ANCHOR", anchor),
@@ -1131,6 +1134,7 @@ fn recorded_and_linked(store: Store, s3: &FakeS3, record: Record, linked: Linked
     let env = match record {
         Record::Right => env(top.as_str(), there.as_str()),
         Record::WrongPlace | Record::Unreadable => env(top.as_str(), here.as_str()),
+        Record::HandedOnWrongly => env(top.as_str(), third.as_str()),
         Record::Another => env(other.as_str(), there.as_str()),
         Record::Missing => vec![],
     };
@@ -1213,6 +1217,7 @@ fn a_wrongly_placed_record_answers_with_any_link_and_is_corrected() {
     use Answer::Corrected;
     let expected = [Corrected, Corrected, UNREADABLE, UNKNOWN, Corrected];
     answers(&[CLOUD], Record::WrongPlace, expected);
+    answers(&[CLOUD], Record::HandedOnWrongly, expected);
 }
 
 #[test]
@@ -1412,6 +1417,7 @@ fn a_question_with_no_recipient_goes_by_the_record() {
     for (record, to) in [
         (Record::Right, Some("session:anchor-top")),
         (Record::WrongPlace, Some("session:anchor-top")),
+        (Record::HandedOnWrongly, Some("session:anchor-top")),
         (Record::Another, Some("session:anchor-other")),
         (Record::Unreadable, None),
         (Record::Missing, None),
