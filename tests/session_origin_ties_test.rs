@@ -1164,6 +1164,34 @@ fn a_damaged_log_is_named_and_leaves_no_list_complete() {
     }
 }
 
+/// A folder whose name koto gives no session, such as a copy a person made of
+/// an anchor's, is no anchor, so it leaves the lists beside it complete. A
+/// damaged log under a session's name still counts beside it.
+#[test]
+fn a_folder_that_isnt_named_like_a_session_is_passed_over() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "manager", "startup", &token(200), None);
+    let anchor = log(dir, "anchor-manager");
+    let copy = anchor
+        .parent()
+        .unwrap()
+        .with_file_name("anchor-manager (copy)");
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::copy(&anchor, copy.join(anchor.file_name().unwrap())).unwrap();
+    assert_eq!(
+        ties_and_stderr(dir, "anchor-manager"),
+        (Vec::new(), String::new())
+    );
+
+    open(dir, "worker", "startup", &token(201), None);
+    std::fs::write(log(dir, "anchor-worker"), "not a log\n").unwrap();
+    let (got, stderr) = ties_and_stderr(dir, "anchor-manager");
+    assert_eq!(got, [NOT_CHECKED]);
+    assert!(stderr.contains("anchor-worker"), "{stderr}");
+    assert!(!stderr.contains("(copy)"), "{stderr}");
+}
+
 /// A last line with no newline yet is an append in progress, which koto's
 /// own reader passes over too.
 #[test]

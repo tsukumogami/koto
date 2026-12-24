@@ -38,6 +38,7 @@ use crate::session::context::ContextStore;
 use crate::session::fleet::{self, record::cause};
 use crate::session::links::{self, Link, LinkBody, LinkKind};
 use crate::session::local::LocalBackend;
+use crate::session::validate::check_session_name;
 use crate::session::{state_file_name, Backend, SessionBackend};
 
 /// The store the origin read goes through: its session and context reads,
@@ -1062,6 +1063,10 @@ impl Logs {
                 continue;
             };
             if name == anchor || !name.starts_with(ANCHOR_PREFIX) || name.ends_with(CLOSED_SUFFIX) {
+                continue;
+            }
+            // A name koto gives no session, as a copy made by hand can have.
+            if check_session_name(&name).is_err() {
                 continue;
             }
             // No log, so no anchor: a directory being created or removed.
