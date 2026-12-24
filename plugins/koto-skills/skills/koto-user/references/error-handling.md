@@ -73,7 +73,7 @@ Fields:
 
 `koto init --attach-live` refuses a running session it can't confirm as the caller's with `origin_mismatch` (exit 2). Nothing changes, and the way forward never takes the session away from the run that owns it:
 
-- The session was started in another worktree or session store. `recorded` names where it was started and `requested` where this invocation runs. Use another session name, or run the command from the directory the message names, where the session belongs. When only the store differs, run it against the session store the session was started in.
+- The session runs in another directory or belongs to another session store. `recorded` names the directory it runs in now (the one it was started in, until `koto session update --execution-dir` sets another) and `requested` where this invocation runs. Use another session name, or run the command from the directory the message names, where the session belongs. When only the store differs, run it against the session store the session was started in.
 - The session has no origin record, because a koto release older than the record started it. Finish it with the koto version that started it, or use another session name.
 
 ---

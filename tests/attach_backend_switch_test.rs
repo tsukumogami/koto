@@ -378,12 +378,14 @@ impl Host {
 }
 
 impl Host {
-    /// Drop every koto file this host keeps, leaving the bucket: a second
-    /// host with the same paths.
-    fn become_second_host(&self) {
+    /// Drop every koto file this host keeps, leaving the bucket, then fetch
+    /// the session by name from `dir`: a second host with the same paths.
+    fn fetch_on_second_host(&self, dir: &Path, env: &[(&str, String)]) {
         std::fs::remove_dir_all(self.home.join(".koto")).unwrap();
         std::fs::remove_dir_all(&self.cache).unwrap();
         std::fs::create_dir(&self.cache).unwrap();
+        self.koto_in(dir, &["context", "list", "s"], env)
+            .ok("context list on the second host");
     }
 }
 
@@ -425,7 +427,7 @@ fn a_moved_cloud_session_attaches_from_its_new_directory_on_either_host() {
     host.refused_towards(&c, &b, &cloud);
     host.refused_towards(&host.ws, &b, &cloud);
 
-    host.become_second_host();
+    host.fetch_on_second_host(&b, &cloud);
     let attached = host.attach_in(&b, &cloud).ok("attach from b, second host");
     assert_eq!(attached["outcome"], "attached", "{attached}");
     host.refused_towards(&c, &b, &cloud);
@@ -493,7 +495,7 @@ fn adopting_a_session_moved_under_cloud_keeps_its_bucket_prefix() {
         [origin["store"]["prefix"].as_str().unwrap()]
     );
 
-    host.become_second_host();
+    host.fetch_on_second_host(&b, &cloud);
     host.attach_in(&b, &cloud).ok("attach from b, second host");
     assert_eq!(host.origin(), origin);
     assert_eq!(

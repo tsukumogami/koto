@@ -236,11 +236,13 @@ pub enum Command {
         replace_terminal: bool,
 
         /// If a running session already has this name, attach to it
-        /// instead of failing: its template file, origin record (worktree
-        /// and session store) and any explicitly passed non-rebind
-        /// variable must match, and its `rebind: true` variables are
-        /// re-applied from this invocation. A finished session is refused
-        /// with session_terminal unless --replace-terminal is also given.
+        /// instead of failing: its template file, the directory it runs in
+        /// now (the one `koto session update --execution-dir` last set, else
+        /// the one it was started in), its session store and any explicitly
+        /// passed non-rebind variable must match, and its `rebind: true`
+        /// variables are re-applied from this invocation. A finished session
+        /// is refused with session_terminal unless --replace-terminal is
+        /// also given.
         #[arg(long)]
         attach_live: bool,
 
@@ -954,9 +956,10 @@ pub enum SessionCommand {
     ///
     /// Each change is appended to the session's log as an event. Changing
     /// the directory (`--execution-dir`) is a setting, not a move: the
-    /// session keeps its id, its name and its place in the bucket, and no
-    /// later write from any directory is refused because of it. The
-    /// directory must exist; the old one needn't, so a session whose
+    /// session keeps its id, its name and its place in the bucket. Its ticks
+    /// and `koto init --attach-live` then run from the new directory, and
+    /// no longer from the old one; no other write is refused because of it.
+    /// The directory must exist; the old one needn't, so a session whose
     /// directory was deleted is pointed at a new one from anywhere. A
     /// `background: true` run in flight refuses the change, and a tick in
     /// progress is waited for. Prints `{"name", "updated": true}`, with

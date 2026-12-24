@@ -1923,8 +1923,17 @@ Done.
     // An attach by hand first, as the report's workaround did.
     ok(&b, &["init", "s", "--template", template, "--attach-live"]);
 
-    let out = ok(&b, &["next", "s", "--with-data", r#"{"status":"go"}"#]);
-    assert_eq!(out["state"], "check", "{out}");
+    let out = ok(
+        &b,
+        &[
+            "next",
+            "s",
+            "--no-cleanup",
+            "--with-data",
+            r#"{"status":"go"}"#,
+        ],
+    );
+    assert_eq!(out["state"], "done", "{out}");
     let attached = json(&std::fs::read_to_string(b.join("attach.json")).unwrap());
     assert_eq!(attached["outcome"], "attached", "{attached}");
     assert_eq!(binding(&home, "s", "LEVEL"), "full");

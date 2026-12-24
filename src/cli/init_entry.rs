@@ -431,10 +431,10 @@ enum OriginMatch {
     /// The caller's own origin.
     Same,
     /// Started by the local store in the sessions directory the caller's
-    /// cloud backend keeps its local copy in, from the same anchor: the
+    /// cloud backend keeps its local copy in, from the same directory: the
     /// same session, which the host's switch to the cloud backend left in
     /// a store kind its record doesn't name. Attaching uploads it and
-    /// records the caller's origin.
+    /// records the caller's store.
     LocalIntoCloud,
 }
 
@@ -474,6 +474,40 @@ fn check_origin(
             .with_record("", caller.map(describe_origin).unwrap_or_default()),
         ));
     };
+    match_or_refuse(name, recorded, caller, "it was started in".to_string())
+}
+
+/// [`check_origin`] for a session as its header records it now. A session
+/// whose directory was changed since it was started (`koto session update
+/// --execution-dir`) belongs to the directory it runs in, so that one stands
+/// in for the origin's anchor; the store is the origin's either way.
+fn check_header_origin(
+    name: &str,
+    header: &StateFileHeader,
+    caller: Option<&SessionOrigin>,
+) -> std::result::Result<OriginMatch, Box<Refusal>> {
+    match (&header.origin, &header.execution_dir) {
+        (Some(origin), Some(dir)) if *dir != origin.anchor => {
+            let mut current = origin.clone();
+            current.anchor = dir.clone();
+            let ran = format!(
+                "it was started in {} and now runs in",
+                origin.anchor.display()
+            );
+            match_or_refuse(name, &current, caller, ran)
+        }
+        (origin, _) => check_origin(name, origin.as_ref(), caller),
+    }
+}
+
+/// How `recorded` matches the caller's origin, or the refusal naming both.
+/// `ran` leads into `recorded`'s directory in the message.
+fn match_or_refuse(
+    name: &str,
+    recorded: &SessionOrigin,
+    caller: Option<&SessionOrigin>,
+    ran: String,
+) -> std::result::Result<OriginMatch, Box<Refusal>> {
     if let Some(found) = caller.and_then(|caller| origin_match(recorded, caller)) {
         return Ok(found);
     }
@@ -494,7 +528,7 @@ fn check_origin(
         Refusal::new(
             Some("origin_mismatch"),
             format!(
-                "session '{name}' belongs to another worktree or session store: it was started in \
+                "session '{name}' belongs to another worktree or session store: {ran} \
              {}, and this invocation runs in {requested}; use another session name, or {belongs}",
                 describe_origin(recorded)
             ),
@@ -1062,10 +1096,12 @@ fn bind_created(
 }
 
 /// Move a session the local store started into the caller's cloud store:
-/// upload the whole local copy, then record the caller's origin, so the
+/// upload the whole local copy, then record the caller's store, so the
 /// adoption happens once and later attaches compare cloud to cloud. The
-/// origin is rewritten only after the bucket holds the session; a failed
-/// upload refuses and leaves the record local.
+/// record is rewritten only after the bucket holds the session; a failed
+/// upload refuses and leaves the record local. The anchor stays, since it
+/// names where the session was started, and so does a bucket prefix a change
+/// of directory recorded: the upload went there, not under the caller's.
 fn adopt_into_cloud(
     backend: &Backend,
     entry: &EntryFlags,
@@ -1096,7 +1132,11 @@ fn adopt_into_cloud(
         fail(e);
     }
     if let Err(e) = backend.rewrite_header(name, &|mut h| {
-        h.origin = caller.clone();
+        if let (Some(origin), Some(caller)) = (h.origin.as_mut(), &caller) {
+            let home = origin.store.prefix.take();
+            origin.store = caller.store.clone();
+            origin.store.prefix = home.or(origin.store.prefix.take());
+        }
         h
     }) {
         fail(e);
@@ -1173,7 +1213,7 @@ fn attach(
     }
 
     let caller = caller_origin(backend, args.execution_dir);
-    let origin = match check_origin(name, existing.header.origin.as_ref(), caller.as_ref()) {
+    let origin = match check_header_origin(name, &existing.header, caller.as_ref()) {
         Ok(found) => found,
         Err(r) => refuse(entry, *r),
     };

@@ -932,6 +932,21 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A session pointed at another directory can be attached from there
+  ([koto#1186](https://github.com/tsukumogami/koto/issues/1186)).** After
+  `koto session update --execution-dir` (or the deprecated `koto session
+  rebind`), `koto init --attach-live` from the new directory was refused with
+  `origin_mismatch`, because it compared the caller with the directory the
+  session was started in. It now compares the session's current execution
+  directory, and falls back to the directory it was started in when none is
+  recorded. A session that was moved is therefore no longer attachable from
+  its old directory: that attach is refused, naming the new one. Sessions
+  that were never moved, and the session store check, behave as before. A
+  session the local store started and that was moved before the host switched
+  to the cloud backend is adopted from its new directory; its origin record
+  keeps the directory it was started in and any bucket prefix it already
+  recorded.
+
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or
