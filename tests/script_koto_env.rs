@@ -9,8 +9,9 @@
 //!
 //! - Reading. Each script in scope that has the word koto outside a comment
 //!   has the cleanup line, and has it before that word, `koto version`
-//!   included. Asking for the word, not for a call, leaves no way to write a
-//!   call that isn't seen; a script that only prints it goes in `EXEMPT`.
+//!   included. Asking for the word, not for a call, sees a call however it is
+//!   written, as long as the binary or its variable is named after koto; a
+//!   script that only prints the word goes in `EXEMPT`.
 //!   Scope is `test/compat/`, `scripts/ci/`, and every script those, the
 //!   workflows or the suite lists name. Commands written in a workflow or a
 //!   suite list itself aren't read.
@@ -35,9 +36,9 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 /// The line to put in a script, after `set -euo pipefail`. It leaves
-/// `KOTO_SESSIONS_BASE`, which only moves the local store: the compat scripts
-/// drop it from every koto call but `version`, and `hook-smoke-test.sh` sets
-/// its own.
+/// `KOTO_SESSIONS_BASE`, which only moves the local store and so can't reach a
+/// bucket; a script that must not share the caller's local sessions drops or
+/// sets that one itself.
 const CLEANUP: &str =
     r#"for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done"#;
 
@@ -66,6 +67,14 @@ const EXEMPT: &[(&str, &str)] = &[
     (
         "scripts/check-inline-evidence_test.sh",
         "koto stands only in the text it checks",
+    ),
+    (
+        "scripts/run-evals_test.sh",
+        "runs `scripts/run-evals.sh` with a stand-in claude, which starts no koto",
+    ),
+    (
+        "scripts/ci/session-list-build-checks.sh",
+        "reads the koto binary's imports with `nm` and never runs it",
     ),
     (
         "scripts/ci/reader-version.sh",
@@ -155,14 +164,15 @@ fn scripts_in_scope() -> BTreeSet<String> {
 
 /// The index of the first line that can stand for a koto binary: one with the
 /// word koto, also as a default (`${1:-koto}`), a variable such as `KOTO`,
-/// `koto_bin` or `KOTO_NEW_BIN`, or `cargo run`. Names that only begin or end
+/// `NEW_KOTO`, `koto_bin`, `KOTO_NEW_BIN` or `KOTO_PATH`, a release asset such
+/// as `koto-linux-amd64`, or `cargo run`. Other names that only begin or end
 /// with koto, such as `koto-session-list`, `koto.toml` or `koto/src`, don't
 /// count.
 fn first_koto_line(text: &str) -> Option<usize> {
     let names_koto = regex::Regex::new(concat!(
         r"(^|[^A-Za-z0-9_.-])koto([^A-Za-z0-9_./:-]|$)",
-        r"|\$\{\w+:?[-=]koto\b|\$\{?KOTO\b",
-        r"|(?i:\bkoto(_\w*bin)?=|\w*koto\w*bin\b)|\bcargo run\b",
+        r"|\$\{\w+:?[-=]koto\b|(?i:\$\{?\w*koto\b)|\bkoto-(linux|darwin)-",
+        r"|(?i:\bkoto=|\w*koto\w*(bin|binary|path|exe|cmd)\b)|\bcargo run\b",
     ))
     .unwrap();
     text.lines()
@@ -285,6 +295,10 @@ fn any_way_of_starting_koto_is_seen() {
         "bin=\"${1-koto}\"",
         "bin=\"${BIN:=koto}\"",
         "\"${KOTO_NEW_BIN}\" version",
+        "\"$NEW_KOTO\" init x",
+        "\"$KOTO_BINARY\" next x",
+        "$KOTO_PATH next x",
+        "./koto-linux-amd64 version",
         "cargo run -- version",
     ] {
         let script = format!("#!/usr/bin/env bash\nset -euo pipefail\n{call}\n");
@@ -494,8 +508,10 @@ fn run_script(run: &Run, text: &str) -> Outcome {
 
 /// Every compat script, and the CI scripts that can be run. Left to the
 /// reading check: `scripts/decider-live-smoke.sh`, which stops without a
-/// credential, and `plugins/koto-skills/hooks/test/session-start.test.sh`,
-/// which needs a working koto.
+/// credential, `plugins/koto-skills/hooks/test/session-start.test.sh`, which
+/// needs a working koto, and `scripts/run-evals.sh`, which starts koto only
+/// through a Claude session; `scripts/run-evals_test.sh` runs that one with a
+/// stand-in.
 fn runs() -> Vec<Run> {
     let mut runs: Vec<Run> = files_under("test/compat")
         .into_iter()
