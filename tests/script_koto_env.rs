@@ -12,16 +12,17 @@
 //!   included. Asking for the word, not for a call, leaves no way to write a
 //!   call that isn't seen; a script that only prints it goes in `EXEMPT`.
 //!   Scope is `test/compat/`, `scripts/ci/`, and every script those, the
-//!   workflows or the suite lists name. Commands written in a workflow itself
-//!   aren't read.
+//!   workflows or the suite lists name. Commands written in a workflow or a
+//!   suite list itself aren't read.
 //! - Running. The scripts that get as far as a koto call without a build, a
 //!   download or a credential are run with a stand-in koto, which records the
 //!   names of the variables it was given, never a value. No real koto can
 //!   start: the environment is empty but for the names set here, and `PATH`
 //!   holds only the stand-in and links to the few system tools the scripts use.
 //!
-//! The variable the runs inherit is `KOTO_SESSION_TEST_MARKER`, which koto
-//! doesn't read. Never use a real setting's name here.
+//! The runs inherit `KOTO_HOME`, naming a scratch directory, and
+//! `KOTO_SESSION_TEST_MARKER`, which koto doesn't read. Never use the name of
+//! a real `KOTO_SESSION_*` setting here.
 #![cfg(unix)]
 
 #[path = "support/test_home.rs"]
@@ -33,7 +34,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-/// The line to put in a script, after `set -euo pipefail`.
+/// The line to put in a script, after `set -euo pipefail`. It leaves
+/// `KOTO_SESSIONS_BASE`, which only moves the local store: the compat scripts
+/// drop it from every koto call but `version`, and `hook-smoke-test.sh` sets
+/// its own.
 const CLEANUP: &str =
     r#"for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done"#;
 

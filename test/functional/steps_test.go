@@ -271,9 +271,10 @@ func (s savedEnv) restore() {
 	}
 }
 
-// theCallersShellSetsKotoVariables puts KOTO_HOME and a KOTO_SESSION_*
-// variable koto doesn't read into this process, as a caller's shell would.
-// Never use a real setting's name: a broken filter would hand it to koto.
+// theCallersShellSetsKotoVariables puts KOTO_HOME, KOTO_SESSIONS_BASE and a
+// KOTO_SESSION_* variable koto doesn't read into this process, as a caller's
+// shell would. The first two name scratch directories. Never use the name of
+// a real KOTO_SESSION_* setting: a broken filter would hand it to koto.
 func theCallersShellSetsKotoVariables() error {
 	saved := savedEnv{}
 	sc.koto = &saved
