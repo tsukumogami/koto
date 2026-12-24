@@ -6550,6 +6550,29 @@ fn with_the_waiting_files_full_the_number_dropped_is_printed_and_marked() {
     assert_eq!(marks(&f), [("s".to_string(), 2), ("t".to_string(), 1)]);
 }
 
+/// Records dropped before the end are counted on standard error too, though
+/// the rest are saved and the number with them.
+#[test]
+fn the_number_dropped_is_printed_though_the_rest_are_saved() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    let many: Vec<Record> = (1..=kept::MAX_KEPT + 2)
+        .map(|n| numbered("state_entered", "s", n))
+        .collect();
+    write(&f.home, &many);
+    end_process();
+    drop(holder);
+    let warnings = warnings_for_test();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("2 records dropped"), "{warnings:?}");
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 9999)]);
+    assert_eq!(numbers(&f, "s").len(), kept::MAX_KEPT + 2);
+    assert_eq!(marks(&f), [("s".to_string(), 2)]);
+}
+
 /// When not even the number can be saved, standard error has it.
 #[test]
 fn with_nowhere_to_save_the_number_dropped_is_printed() {

@@ -940,7 +940,8 @@ to `0.9.x`).
   command still holds when it ends are saved in `_run_journal.waiting/`
   beside the journal, for the next command that writes to it. Each is
   written once, in order. Up to 1024 records are kept per process, and up to
-  1024 files or 8 MiB between processes. What doesn't fit is dropped and
+  1024 files or 8 MiB between processes (files that hold only the number of
+  dropped records are allowed twice that). What doesn't fit is dropped and
   counted in the new `records_dropped` record, and on standard error when a
   command can't save its records as it ends. A process that is killed still
   loses the records it holds, uncounted. No command waits longer than before.

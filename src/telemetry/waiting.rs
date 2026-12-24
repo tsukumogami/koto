@@ -28,7 +28,10 @@
 //! the bytes at that place with the file's lines: the ones that are there
 //! were written, and only the rest are appended. The claims are flushed
 //! before the lines and the lines before the files are removed, so this
-//! holds after a power loss too.
+//! holds after a power loss too. When no journal file with that inode is
+//! left, because retention or a person removed it, no journal holds the
+//! lines, and all that the claim covers are appended. An inode used again
+//! for a new journal is no trouble: its bytes at that place are others.
 //!
 //! Two processes never take the files in together: the journal's lock is
 //! held throughout, and so is an `flock` on the directory, which still
@@ -545,6 +548,76 @@ mod tests {
         claim(root, &path, 14, 1);
         take_in(root, MAX, WAIT).unwrap();
         assert_eq!(journal(root), "{\"n\":1}\nother\n{\"n\":2}\n{\"n\":3}\n");
+    }
+
+    /// The journal a file was claimed against can be gone by the next write,
+    /// and the new one can have its inode. No journal has the lines then.
+    #[test]
+    fn a_claim_on_a_journal_that_is_gone_writes_every_line() {
+        for reused in [false, true] {
+            let at = tempfile::tempdir().unwrap();
+            let root = at.path();
+            let path = root.join(JOURNAL_FILE);
+            std::fs::write(&path, "old\n{\"n\":1}\n{\"n\":2}\n").unwrap();
+            save(root, &[line(1), line(2)], false).unwrap();
+            claim(root, &path, 4, 0);
+            let mut start = "";
+            if reused {
+                start = "{\"another\":\"journal\"}\n";
+                std::fs::write(&path, start).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                // Something else takes the inode, if anything does.
+                std::fs::write(root.join("other"), "").unwrap();
+            }
+            take_in(root, MAX, WAIT).unwrap();
+            assert_eq!(journal(root), format!("{start}{{\"n\":1}}\n{{\"n\":2}}\n"));
+            assert!(names(root).is_empty());
+        }
+    }
+
+    /// Takers that find the same files write each line once between them,
+    /// also when the journal is moved and they lock different files.
+    #[test]
+    fn takers_that_find_the_same_files_write_each_line_once() {
+        let at = tempfile::tempdir().unwrap();
+        let root = at.path();
+        for n in 0..40 {
+            save(root, &[line(n)], false).unwrap();
+        }
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    start.wait();
+                    take_in(root, MAX, Duration::from_secs(30)).unwrap();
+                });
+            }
+            start.wait();
+            let _ = std::fs::rename(root.join(JOURNAL_FILE), root.join(rotate::rotated_name(1)));
+        });
+        // A taker that found the directory in use left its files to others.
+        take_in(root, MAX, WAIT).unwrap();
+        let moved = std::fs::read_to_string(root.join(rotate::rotated_name(1)));
+        let all = moved.unwrap_or_default() + &journal(root);
+        let expected: Vec<String> = (0..40).map(line).collect();
+        assert_eq!(all.lines().collect::<Vec<_>>(), expected);
+        assert!(names(root).is_empty());
+    }
+
+    /// One that finds another at work on the files leaves them alone.
+    #[test]
+    fn files_another_process_is_taking_in_are_left_to_it() {
+        let at = tempfile::tempdir().unwrap();
+        let root = at.path();
+        save(root, &[line(1)], false).unwrap();
+        let other = File::open(root.join(WAITING_DIR)).unwrap();
+        assert!(try_lock(&other));
+        take_in(root, MAX, WAIT).unwrap();
+        assert_eq!((journal(root).as_str(), names(root).len()), ("", 1));
+        drop(other);
+        take_in(root, MAX, WAIT).unwrap();
+        assert_eq!(journal(root), "{\"n\":1}\n");
     }
 
     #[test]

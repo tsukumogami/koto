@@ -223,28 +223,30 @@ pub(super) fn settle() {
 }
 
 /// Save `kept` for the next process that writes to its journal. Records
-/// that can't be saved are dropped: their number is saved instead, and
-/// printed on standard error whether or not that worked.
+/// that can't be saved are dropped, and their number is saved instead. The
+/// number of every record this process dropped and hasn't marked in the
+/// journal is printed on standard error, whether or not it was saved.
 fn save(mut kept: Kept) {
     let max = super::max_line_bytes();
     let mut lines = kept.marks(max);
     lines.extend(kept.pending.iter().map(|p| p.line.clone()));
-    let Err(e) = save_lines(&kept.root, &lines, false) else {
-        return;
-    };
-    let lost = kept.pending.len() as u64;
-    for gone in std::mem::take(&mut kept.pending) {
-        kept.drop_record(&gone.record);
+    let unsaved = save_lines(&kept.root, &lines, false).err();
+    let records = std::mem::take(&mut kept.pending);
+    let mut why = String::new();
+    if let Some(e) = unsaved {
+        why = format!(": {e}");
+        for gone in &records {
+            kept.drop_record(&gone.record);
+        }
+        let marks = kept.marks(max);
+        let _ = save_lines(&kept.root, &marks, true);
     }
-    let marks = kept.marks(max);
-    let noted = save_lines(&kept.root, &marks, true).is_ok();
-    // Records dropped earlier count here only when no mark tells of them.
-    let n = if noted { lost } else { kept.missing() };
+    let n = kept.missing();
     if n == 0 {
         return;
     }
     super::print_warning(&format!(
-        "run journal: {n} record{} dropped, neither written to {} nor saved for later: {e}",
+        "run journal: {n} record{} dropped, neither written to {} nor saved for later{why}",
         if n == 1 { "" } else { "s" },
         kept.root.join(super::JOURNAL_FILE).display(),
     ));

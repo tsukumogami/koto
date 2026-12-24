@@ -1179,7 +1179,7 @@ later, once each and in their order:
   records from those files before its own, oldest file first, and removes
   the files.
 
-Records are lost in these cases only:
+Records whose write ran out of time are lost in these cases only:
 
 - **The process is killed or crashes** while it still keeps records in
   memory. Nothing counts them.
@@ -1189,14 +1189,16 @@ Records are lost in these cases only:
   before those, and any other record before that, the oldest first each
   time. The waiting files hold at most 1024 files or 8 MiB, whichever comes
   first; commands that end at the same moment can each add a file past that.
+  Files that hold only the number of dropped records are still added up to
+  twice either limit.
 - **The file can't be saved**, on a full disk, say.
 
 In the last two cases the next write that takes the lock starts with one
 `records_dropped` record for each session that lost any, with the number in
 `koto.dropped.count`. Its place in the file says that the records were
-dropped before it, not where they belong. A command that ends without being
-able to save its records also prints their number on standard error, and
-when not even the number can be saved, that's the only place it is.
+dropped before it, not where they belong. A command that ends before that
+write prints the number on standard error too, and when not even the number
+can be saved, that's the only place it is.
 
 A write that fails for another reason than the lock (see
 [Failures](#failures)) isn't tried again, since part of it may have been
@@ -1211,10 +1213,16 @@ killed, a later write removes it. A waiting record is never written twice,
 even when the command writing it is killed halfway or the power fails:
 before it appends a file's records, koto renames the file to say where in
 the journal they go, and the next command looks there for the ones already
-written. That's the one time koto reads the journal back. It needs the
-journal file to be the same one, so replacing it with a copy at that moment
-can repeat records. koto versions that don't know the directory ignore it:
+written. That's the one time koto reads the journal back. It knows the
+journal file by its device and inode, and finds it after a rotation too. If
+that file has been removed since, by retention say, the records are written
+to the current journal; if it was replaced with a copy, records can repeat.
+koto versions that don't know the directory ignore it:
 the records wait until a version that does writes to the journal.
+
+A command writes all the waiting records at once, holding the lock. That's
+quick next to the wait: 8 MiB in 1024 files took about 0.2 seconds on a
+local disk.
 
 A process waits out a held lock once. After one write has waited the full
 five seconds and given up, the process's later writes try the lock once,
