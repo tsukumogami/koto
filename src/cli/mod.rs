@@ -1181,7 +1181,8 @@ pub enum SessionCommand {
 
     /// Show which session dispatched a session, as JSON.
     ///
-    /// Prints `{"session", "via", "origin"}`. `origin.state` is
+    /// Prints `{"session", "via", "origin", "ties"}`. `ties` lists every
+    /// session above it, now or earlier, oldest first. `origin.state` is
     /// `dispatched` (with `dispatcher` and `dispatcher_kind`, `anchor` or
     /// `workflow`), `none` (nothing named a dispatcher) or `unrecorded`
     /// (with `named`, a bounded preview of what was named, and `reason`).
