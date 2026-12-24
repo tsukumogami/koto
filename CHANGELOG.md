@@ -932,6 +932,19 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto session needed` keeps a question's addressee after an index
+  rebuild ([koto#1213](https://github.com/tsukumogami/koto/issues/1213)).**
+  When the path index was built after a question was raised, or was deleted
+  and rebuilt, the directory of the session the question is addressed to read
+  as `not needed` while a full scan said it was needed. A rebuild copied the
+  rows that say who a question is addressed to from the index it replaced. It
+  now reads them from each session's own decision records, and so does a
+  refresh. A session whose records can't all be read is read on every call.
+  `needed` no longer trusts an index an older koto built: it scans the store,
+  and the next refresh of `koto next` rebuilds the index. A koto without this
+  fix refuses the new index as one it doesn't know, scans too, and rebuilds
+  it in its own form.
+
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or

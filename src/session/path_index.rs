@@ -12,6 +12,8 @@
 //! {"v":1,"t":"continues","holder":"<name>","peer":"<pred>","peer_id":"<id or null>"}
 //! {"v":1,"t":"import","copy":"<name>","from":"<source>","from_id":"<id>"}
 //! {"v":1,"t":"witness","name":"<name>","dev":<n>,"ino":<n>,"born":"<ns or null>","ctime":"<ns>","size":<n>}
+//! {"v":1,"t":"waits","raiser":"<name>","raiser_id":"<id>","decision":"<id>","recipient":"<name>"}
+//! {"v":1,"t":"waits-read"}
 //! ```
 //!
 //! A witness is an lstat of a session's state log taken before its header
@@ -27,10 +29,22 @@
 //! lineage reaches the answer only through the `continues` and `import`
 //! rows. Those rows are best effort, so a writer whose row didn't land
 //! touches the holder's state log (see [`LineageGuard`]), which moves its
-//! ctime and makes the session a candidate that is read. An index that is
-//! missing, damaged or in a format this build doesn't know, a store on a
-//! filesystem whose ctime isn't trusted, and a listing entry that isn't a
-//! plain session directory all send the call to the exact scan.
+//! ctime and makes the session a candidate that is read.
+//!
+//! A `waits` row says session `raiser` raised a question to session
+//! `recipient`, whose directory the question keeps while it is open. The
+//! raise appends it when there is an index. A rebuild, and a refresh that
+//! vouches for the raiser again, work the rows out from the raiser's own
+//! decision records, and give no witness to a session whose records can't
+//! all be read, so it is read on every call. A rebuild writes `waits-read`
+//! once it has read every listed session: it says each one's questions are
+//! in the index or the session has no witness. An index without it was
+//! built by a koto that didn't read them, and is not trusted.
+//!
+//! An index that is missing, without its `waits-read` row, damaged or in a
+//! format this build doesn't know, a store on a filesystem whose ctime
+//! isn't trusted, and a listing entry that isn't a plain session directory
+//! all send the call to the exact scan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -41,10 +55,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
+use crate::decisions::body::Recipient;
+use crate::decisions::questions;
+use crate::decisions::read::Entry as DecisionEntry;
 use crate::session::hierarchy::{directory_unreadable, is_session_entry, SessionFacts};
+use crate::session::local::LocalBackend;
 use crate::session::needed::read_header;
 use crate::session::state_file_name;
 use crate::session::validate::validate_session_id;
+use crate::session::Backend;
 
 /// The index file, in the sessions directory.
 pub const INDEX_FILE: &str = ".path-index.jsonl";
@@ -52,6 +71,11 @@ pub const INDEX_FILE: &str = ".path-index.jsonl";
 /// The lock file a rebuild takes exclusively. The lineage writers and the
 /// refresh take it shared, and its mtime is the refresh clock.
 pub const LOCK_FILE: &str = ".path-index.lock";
+
+/// The type of the row a rebuild writes after the `waits` rows, once it has
+/// read the questions of every session it listed. A koto that doesn't know the row refuses the
+/// index, scans, and rebuilds it in its own form at its next refresh.
+const WAITS_READ: &str = "waits-read";
 
 /// The one format version this build reads and writes.
 const FORMAT_VERSION: u64 = 1;
@@ -75,6 +99,9 @@ const HOUSEKEEPING_LOCK_WAIT: Duration = Duration::from_millis(250);
 /// appending its row (the writer then touches the holder's log instead).
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(2);
 
+/// How many threads a rebuild reads the sessions on.
+const REBUILD_THREADS: usize = 8;
+
 /// The refresh runs at most this often: the lock file's mtime is the clock.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 
@@ -95,8 +122,9 @@ pub struct Candidates {
     /// Sessions the index can't rule out: no witness, a witness that no
     /// longer matches, or anchored (or possibly anchored) under the path.
     pub candidates: Vec<String>,
-    /// The candidates and the sessions their lineage reaches, in the order
-    /// they sort. A graph over these judges every candidate as the whole
+    /// The candidates, the sessions their lineage reaches and the sessions
+    /// holding a decision on a question asked of or by a candidate, in the
+    /// order they sort. A graph over these judges every candidate as the whole
     /// store would.
     pub closure: Vec<String>,
     /// The `waits` rows whose raiser the store still lists: questions that
@@ -154,12 +182,15 @@ struct Index {
     imports: Vec<(String, String, String)>,
     /// `waits` rows, in the order they were written.
     waits: Vec<Wait>,
+    /// The `waits-read` row: the rebuild read every session's questions.
+    waits_read: bool,
 }
 
 /// A `waits` row: session `raiser` raised question `decision` naming
 /// session `recipient`, so while the question is open it waits on the
-/// recipient. Written best-effort after the raise; `needed` reads the
-/// raiser's own store to see whether the question is still open.
+/// recipient. Written best-effort after the raise, and by a rebuild or a
+/// refresh from the raiser's own records ([`questions_of`]); `needed` reads
+/// the raiser's own store to see whether the question is still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
     pub raiser: String,
@@ -300,6 +331,7 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
                 recipient: str_field(row, "recipient").ok_or_else(bad)?.to_string(),
             });
         }
+        Some(WAITS_READ) => index.waits_read = true,
         Some("witness") => {
             let name = str_field(row, "name").ok_or_else(bad)?;
             let witness = Witness {
@@ -345,6 +377,20 @@ fn read_index(base: &Path) -> Result<Index, String> {
             _ if !complete => {}
             _ => return Err("a line of the path index doesn't parse".to_string()),
         }
+    }
+    Ok(index)
+}
+
+/// [`read_index`], refusing an index whose rebuild didn't say it read who
+/// every open question waits on. A koto that couldn't restore those rows
+/// left them out without a word, so such an index can't rule a session out.
+fn read_trusted_index(base: &Path) -> Result<Index, String> {
+    let index = read_index(base)?;
+    if !index.waits_read {
+        return Err(
+            "an older koto built the path index, without reading which sessions questions wait on"
+                .to_string(),
+        );
     }
     Ok(index)
 }
@@ -520,7 +566,7 @@ fn survey(base: &Path) -> Result<Survey, String> {
     }
     devices.insert(base_dev, true);
 
-    let index = read_index(base)?;
+    let index = read_trusted_index(base)?;
 
     let (listed, not_plain) = list_candidates(base)?;
     if not_plain {
@@ -595,18 +641,56 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
     // The same entry test the exact scan makes before it counts a session.
     candidates.retain(|name| is_session_entry(base, name));
 
-    let closure = close_over_lineage(base, &index, &listed, &candidates);
     let listed_set: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
-    let waits = index
+    let mut closure: BTreeSet<String> = close_over_lineage(base, &index, &listed, &candidates)
+        .into_iter()
+        .collect();
+    let waits: Vec<Wait> = index
         .waits
         .into_iter()
         .filter(|w| listed_set.contains(w.raiser.as_str()))
         .collect();
+    let asked: BTreeSet<&str> = waits
+        .iter()
+        .filter(|w| candidates.contains(&w.recipient) || candidates.contains(&w.raiser))
+        .map(|w| w.raiser_id.as_str())
+        .collect();
+    closure.extend(sessions_answering(base, &listed, &asked));
     Ok(Candidates {
         candidates: candidates.into_iter().collect(),
-        closure,
+        closure: closure.into_iter().collect(),
         waits,
     })
+}
+
+/// The listed sessions holding a decision aimed at one of `raiser_ids`: an
+/// answer is kept by whoever gave it, which after a question was passed on
+/// needn't be a session the raiser or the recipient leads to. Only names
+/// under `koto/aimed` are read, once per session.
+fn sessions_answering(base: &Path, listed: &[String], raiser_ids: &BTreeSet<&str>) -> Vec<String> {
+    if raiser_ids.is_empty() {
+        return Vec::new();
+    }
+    let holds_one = |name: &String| {
+        fs::read_dir(
+            base.join(name)
+                .join("ctx")
+                .join(crate::decisions::AIMED_AREA),
+        )
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| raiser_ids.contains(n))
+        })
+    };
+    listed
+        .iter()
+        .filter(|name| holds_one(name) && is_session_entry(base, name))
+        .cloned()
+        .collect()
 }
 
 /// The candidates plus every session their lineage reaches: the holders of
@@ -775,17 +859,56 @@ fn fact_row(name: &str, session_row: String) -> String {
     }
 }
 
-/// What one session contributes to the index: its fact row, and its witness
-/// row when the log is old enough to vouch for.
+/// What one session contributes to the index: its fact row, its questions,
+/// and its witness row when the log is old enough to vouch for and every
+/// question could be read.
 struct Vouched {
     fact: String,
+    waits: Vec<Wait>,
     witness: Option<String>,
+}
+
+/// The questions session `name` raised to another session, open or not,
+/// from its own decision records on this host. `None` when its decision
+/// areas can't be listed or an entry in them can't be read, since that entry
+/// could be a question.
+fn questions_of(backend: &Backend, name: &str) -> Option<Vec<Wait>> {
+    let listing = crate::decisions::store::list_with(backend, name, false);
+    if listing.problem.is_some() {
+        return None;
+    }
+    let mut waits = Vec::new();
+    for entry in crate::decisions::read::read_listed(backend, name, listing, false) {
+        let body = match entry {
+            DecisionEntry::Decision(body) => body,
+            DecisionEntry::Unreadable { .. } => return None,
+        };
+        if !questions::is_question(&body) {
+            continue;
+        }
+        if let Some(Recipient::Session(to) | Recipient::Anchor(to)) = questions::recipient_of(&body)
+        {
+            waits.push(Wait {
+                raiser: name.to_string(),
+                raiser_id: body.session.id.clone(),
+                decision: body.id.clone(),
+                recipient: to,
+            });
+        }
+    }
+    Some(waits)
+}
+
+/// The store at `base` on this host alone, for [`questions_of`].
+fn local_backend(base: &Path) -> Backend {
+    Backend::Local(LocalBackend::with_base_dir(base.to_path_buf()))
 }
 
 /// Read session `name` for the index. The lstat comes first: a write between
 /// it and the header read leaves a witness that no longer matches, never a
-/// wrong answer.
-fn vouch(base: &Path, name: &str) -> Vouched {
+/// wrong answer. The questions are read after it too: a raise that lands
+/// later appends its own row or moves the log (see [`record_waits`]).
+fn vouch(base: &Path, backend: &Backend, name: &str) -> Vouched {
     let log = base.join(name).join(state_file_name(name));
     let observed_at = SystemTime::now();
     let witness = fs::symlink_metadata(&log)
@@ -821,8 +944,9 @@ fn vouch(base: &Path, name: &str) -> Vouched {
             }
         }
     };
+    let questions = questions_of(backend, name);
     let witness = witness
-        .filter(|w| witness_is_settled(w, observed_at))
+        .filter(|w| questions.is_some() && witness_is_settled(w, observed_at))
         .map(|w| {
             row(
                 "witness",
@@ -832,7 +956,11 @@ fn vouch(base: &Path, name: &str) -> Vouched {
                 }),
             )
         });
-    Vouched { fact, witness }
+    Vouched {
+        fact,
+        waits: questions.unwrap_or_default(),
+        witness,
+    }
 }
 
 /// The `continues` and `import` rows session `name`'s own files give. The
@@ -863,10 +991,37 @@ fn lineage_rows_of(base: &Path, name: &str) -> Vec<String> {
     rows
 }
 
+/// What a rebuild writes for each of `names`, in their order: its [`Vouched`]
+/// rows and its lineage rows. Reading every decision record in a large store
+/// is most of a rebuild's time, and `koto next` can be waiting on it, so the
+/// names are split over at most [`REBUILD_THREADS`] threads.
+fn read_sessions(base: &Path, names: &[String]) -> Vec<(Vouched, Vec<String>)> {
+    let backend = &local_backend(base);
+    let share = names.len().div_ceil(REBUILD_THREADS).max(1);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = names
+            .chunks(share)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|name| (vouch(base, backend, name), lineage_rows_of(base, name)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|r| r.join().expect("a session reader doesn't panic"))
+            .collect()
+    })
+}
+
 /// Rebuild the index of the sessions directory `base` from scratch and
 /// rename it into place. Every session's state log is lstatted before its
 /// header is read, and the witness follows its fact rows, as the read path
-/// requires.
+/// requires. Nothing is written until every session was read, so a rebuild
+/// that stops early leaves the index as it was.
 pub fn rebuild(base: &Path) -> Result<RebuildReport> {
     rebuild_within(base, LOCK_WAIT)
 }
@@ -877,41 +1032,34 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
     let lock = lock_exclusive(base, wait)?;
     let names = crate::session::hierarchy::session_names(base)?;
 
-    let mut out = row(
-        "built",
-        json!({ "koto": env!("CARGO_PKG_VERSION"), "at": crate::engine::types::now_iso8601() }),
-    );
+    let read = read_sessions(base, &names);
+
     let mut report = RebuildReport {
         sessions: names.len(),
         witnessed: 0,
         lineage_rows: 0,
     };
-    let mut lineage = String::new();
-    for name in &names {
-        let vouched = vouch(base, name);
-        out.push_str(&vouched.fact);
-        if let Some(witness) = vouched.witness {
-            out.push_str(&witness);
-            report.witnessed += 1;
-        }
-
-        for r in lineage_rows_of(base, name) {
-            lineage.push_str(&r);
+    // The rows a witness relies on come before every witness, so an index
+    // that lost its end has lost witnesses, and reads those sessions.
+    let mut out = row(
+        "built",
+        json!({ "koto": env!("CARGO_PKG_VERSION"), "at": crate::engine::types::now_iso8601() }),
+    );
+    for (vouched, lineage) in &read {
+        for r in lineage {
+            out.push_str(r);
             report.lineage_rows += 1;
         }
+        for wait in &vouched.waits {
+            out.push_str(&wait.to_row());
+        }
     }
-    out.push_str(&lineage);
-    // A `waits` row records a raise, which no session's files restate in a
-    // form the rebuild reads, so the rows of sessions still listed are
-    // carried over from the index being replaced.
-    if let Ok(old) = read_index(base) {
-        let listed: BTreeSet<&str> = names.iter().map(String::as_str).collect();
-        for w in old
-            .waits
-            .iter()
-            .filter(|w| listed.contains(w.raiser.as_str()))
-        {
-            out.push_str(&w.to_row());
+    out.push_str(&row(WAITS_READ, json!({})));
+    for (vouched, _) in &read {
+        out.push_str(&vouched.fact);
+        if let Some(witness) = &vouched.witness {
+            out.push_str(witness);
+            report.witnessed += 1;
         }
     }
 
@@ -921,6 +1069,7 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
             .with_context(|| format!("failed to create {}", tmp.display()))?;
         file.write_all(out.as_bytes())?;
         file.sync_all()?;
+        pause_for_test();
         fs::rename(&tmp, base.join(INDEX_FILE))
             .with_context(|| format!("failed to replace {}", base.join(INDEX_FILE).display()))
     })();
@@ -933,13 +1082,26 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
     Ok(report)
 }
 
+/// Hold a rebuild between its reads and its rename for the milliseconds
+/// `KOTO_TEST_PATH_INDEX_REBUILD_PAUSE_MS` names, so a test can write to the
+/// store in between. A release build compiles it out.
+fn pause_for_test() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("KOTO_TEST_PATH_INDEX_REBUILD_PAUSE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Status
 // ---------------------------------------------------------------------------
 
 /// The row types an index holds. A new type in `fold_row` goes here too, or
 /// `status` leaves it out of its counts.
-const ROW_TYPES: [&str; 8] = [
+const ROW_TYPES: [&str; 9] = [
     "built",
     "session",
     "unreadable",
@@ -948,6 +1110,7 @@ const ROW_TYPES: [&str; 8] = [
     "import",
     "witness",
     "waits",
+    WAITS_READ,
 ];
 
 /// The sessions `needed` would read as candidates whatever the path, by why.
@@ -1103,7 +1266,8 @@ fn unvouched_of(base: &Path, base_dev: u64, listed: &[String], index: Option<&In
 
 /// What `koto next` does for the index, best effort: build it when it is
 /// missing, and otherwise at most every [`REFRESH_INTERVAL`] rebuild it when
-/// it is damaged or oversized and refresh it when it is only behind. Never
+/// it is damaged, oversized or built by a koto that didn't read the
+/// questions, and refresh it when it is only behind. Never
 /// fails and prints nothing: a tick answers as it would without the index.
 pub fn maintain(base: &Path) {
     if cfg!(not(unix)) {
@@ -1142,7 +1306,7 @@ fn maintain_inner(base: &Path) -> Result<()> {
     let Some(claimed) = claim(base, SystemTime::now())? else {
         return Ok(());
     };
-    let index = read_index(base);
+    let index = read_trusted_index(base);
     let names = crate::session::hierarchy::session_names(base)?;
     match index {
         Ok(index) if !is_oversized(&index, names.len()) => {
@@ -1156,7 +1320,7 @@ fn maintain_inner(base: &Path) -> Result<()> {
             }
             Ok(())
         }
-        // Damaged or oversized: a rebuild takes the lock itself.
+        // Damaged, oversized or an older koto's: a rebuild takes the lock itself.
         _ => {
             drop(claimed);
             rebuild_within(base, HOUSEKEEPING_LOCK_WAIT)?;
@@ -1210,7 +1374,8 @@ fn claim(_base: &Path, _now: SystemTime) -> Result<Option<fs::File>> {
 /// Append rows for every session the index can't vouch for: no witness, a
 /// witness that differs from the log, or a fact row after the newest
 /// witness. A session it witnesses again gets its lineage rows too, read
-/// from its own files. Each session's lstat comes before its header read, its fact row
+/// from its own files, and a `waits` row for each of its questions the index
+/// doesn't hold. Each session's lstat comes before its header read, its fact row
 /// before its witness, and the witness only once the log's ctime is old
 /// enough. The caller holds the lock shared.
 fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
@@ -1219,6 +1384,7 @@ fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
         .append(true)
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
+    let backend = local_backend(base);
     let mut wrote = false;
     for name in names {
         let log = base.join(name).join(state_file_name(name));
@@ -1238,14 +1404,20 @@ fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
         if vouched {
             continue;
         }
-        let rows = vouch(base, name);
+        let rows = vouch(base, &backend, name);
         file.write_all(rows.fact.as_bytes())?;
         if let Some(witness) = rows.witness {
-            // The session's lineage goes in before the witness that trusts
+            // The session's lineage and questions go in before the witness that trusts
             // it, read after the witness's lstat: a link written since then
             // moves the log, so that witness won't match.
             for lineage in lineage_rows_of(base, name) {
                 file.write_all(lineage.as_bytes())?;
+            }
+            // Only the questions it lacks: a session with many, vouched for
+            // again at every refresh, would otherwise grow the index by all
+            // of them each time.
+            for wait in rows.waits.iter().filter(|w| !index.waits.contains(w)) {
+                file.write_all(wait.to_row().as_bytes())?;
             }
             file.write_all(witness.as_bytes())?;
         }
@@ -1376,7 +1548,8 @@ pub fn record_lineage(base: &Path, rows: &[LineageRow]) -> LineageGuard {
 
 /// Append a `waits` row for `wait` after the raise it describes was written.
 /// Best effort, and never an error: a store with no index needs nothing
-/// (the exact scan reads every session), and when the index exists but the
+/// (the exact scan reads every session, and the next rebuild finds the
+/// question in the raiser's own records), and when the index exists but the
 /// row wasn't written, the raiser's state log is touched so the index stops
 /// vouching for it and `needed` reads it as a candidate, which finds the
 /// question from the raiser's own store. A debug build skips the row under
@@ -1517,6 +1690,21 @@ mod tests {
         assert_eq!(index.waits, vec![wait]);
         let bad = json!({"v":1,"t":"waits","raiser":"asker","decision":"000000000001"});
         assert!(fold_row(&mut Index::default(), &bad).is_err());
+    }
+
+    #[test]
+    fn an_index_is_trusted_only_once_a_rebuild_read_every_question() {
+        assert!(ROW_TYPES.contains(&WAITS_READ));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        rebuild(base).unwrap();
+        assert!(read_trusted_index(base).is_ok());
+        let text = fs::read_to_string(base.join(INDEX_FILE)).unwrap();
+        // What an older koto wrote still parses, and isn't trusted.
+        let built = text.lines().next().unwrap();
+        fs::write(base.join(INDEX_FILE), format!("{built}\n")).unwrap();
+        assert!(read_index(base).is_ok());
+        assert!(read_trusted_index(base).unwrap_err().contains("older koto"));
     }
 
     #[test]

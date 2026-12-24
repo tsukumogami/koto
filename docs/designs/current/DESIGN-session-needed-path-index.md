@@ -389,6 +389,57 @@ bucket walk reads it through `parse_relation`. The effort that removes the
 continues relation touches those three writers, the two row types, `held()`
 and `bucket::member`, and nothing else in the index.
 
+### Where the index and the questions meet
+
+A question one session raises to another keeps the other's directory while
+it's open, and nothing in the addressee's own files says so. A `waits` row
+does: `{"v":1,"t":"waits","raiser":...,"raiser_id":...,"decision":...,"recipient":...}`.
+`needed` then reads the raiser's store to see whether the question is still
+open.
+
+- **A raise** appends its row under the shared lock when there is an index or
+  a lock file, after the question itself is written. When the row can't be
+  written, it touches the raiser's state log, so the raiser is read.
+- **A rebuild** works every row out from the raisers' own decision records on
+  this host, and copies nothing from the index it replaces. So an index built
+  after a question was raised, or deleted and built again, holds the same rows
+  as one that was there all along. Closed questions get a row too.
+- **A refresh** does the same for each session it vouches for again, before
+  the witness, and appends only the rows the index lacks.
+- **Records that can't be read** (an area that can't be listed, or one entry
+  that can't be parsed) leave the session without a witness. It's read on
+  every call, and the answer is the one the full scan gives.
+- **An answer** is kept by the session that gave it. After a question was
+  passed on, that may be a session neither the raiser nor the addressee leads
+  to, so the closure also takes every session with a `koto/aimed/<raiser id>/`
+  directory for a raiser whose question names, or came from, a candidate.
+
+A raise during a rebuild isn't lost. The question is on disk before the raise
+looks for the index. A rebuild that starts later reads it. One already running
+holds the lock: the raise waits up to two seconds and appends its row to the
+new index, or gives up and touches the raiser's log, which no longer matches
+the witness the rebuild took.
+
+**Cost.** A rebuild now opens every decision record in the store, on at most
+eight threads, and `koto next` pays for it when the index is missing or came
+from an older koto. On a store of 9,500 sessions holding 65,360 decision
+records, all in the page cache, a rebuild takes 0.36 s, against 0.56 s when it
+read no records and used one thread, and a `koto next` that meets an older
+index takes 1.86 s against 1.51 s for one that only refreshes.
+
+**Older indexes.** A rebuild writes a `waits-read` row once every listed
+session's questions were read or the session was left without a witness. The
+file replaces the old one by rename, so an interrupted rebuild changes
+nothing. The question rows and `waits-read` come before every witness, so an
+index that lost its end has lost witnesses, and those sessions are read. An index without the row came from a koto that didn't read
+the questions: `needed` scans instead, with its usual notice, and the next
+refresh of `koto next` rebuilds it. The other way round, a koto that doesn't
+know the row refuses the index as damaged, scans, and rebuilds it without the
+row. Two such versions sharing one store both keep giving the full scan's
+answer, and each rebuilds the other's index at most every ten minutes. The
+format version stays 1, because the unknown row type already does what a new
+version would.
+
 ### Measurement harness
 
 `tests/needed_store_probe.rs`, ignored by default like
