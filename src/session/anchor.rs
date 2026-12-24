@@ -1007,6 +1007,10 @@ pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
         let mut carries = false;
         let mut created = None;
         for line in lines.filter(|l| l.contains(ANCHOR_STARTED)) {
+            // Stricter than the ties in `origin.rs` on purpose: a last line
+            // still being written ends the search too. It may be the start
+            // that decides which anchor is the latest, and naming nobody is
+            // better than naming the wrong one.
             let event: serde_json::Value = serde_json::from_str(line).ok()?;
             if event.get("type").and_then(|t| t.as_str()) != Some(ANCHOR_STARTED) {
                 continue;

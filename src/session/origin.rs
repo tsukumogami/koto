@@ -11,12 +11,17 @@
 //! one (written by `koto init --dispatched-by` or `koto session link`), and
 //! otherwise from the anchor that held it when it was opened.
 //!
-//! Everything here reads through the store's own methods ([`OriginStore`]),
-//! so under the cloud backend it reads what `koto status` reads, and none of
-//! it writes to the store: no event, no key, no link, and no push to the
-//! bucket. A context key's content is read with [`OriginStore::read_key`],
-//! never `ContextStore::get`, because the cloud backend's `get` pushes this
-//! host's copy of a key the bucket lacks or holds an older copy of.
+//! Everything here but one search reads through the store's own methods
+//! ([`OriginStore`]), so under the cloud backend it reads what `koto status`
+//! reads. The search for anchors a session's ties would miss (`skipped`)
+//! reads this machine's sessions folder directly, on purpose: it looks at
+//! every anchor's log, and says so in the ties when that isn't enough.
+//!
+//! None of it writes to the store: no event, no key, no link, and no push to
+//! the bucket. A context key's content is read with
+//! [`OriginStore::read_key`], never `ContextStore::get`, because the cloud
+//! backend's `get` pushes this host's copy of a key the bucket lacks or holds
+//! an older copy of.
 
 use serde::Serialize;
 use std::cell::RefCell;
@@ -266,7 +271,7 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
     let Found { via, origin } = origin_in(&reads, name)?;
     let ties = match &via {
         None => own_ties(store, name)?,
-        Some(anchor) => match reads.log(anchor) {
+        Some(anchor) => match reads.take_log(anchor) {
             Some(events) => anchor_ties(store, anchor, &events)?,
             None => vec![Tie::new(TieKind::Unknown, None, None).because(REASON_ANCHOR_NOT_FOUND)],
         },
@@ -316,8 +321,9 @@ impl<'s, S: OriginStore> Reads<'s, S> {
         }
     }
 
-    /// `anchor`'s log, when this reader keeps logs and has read it.
-    fn log(&self, anchor: &str) -> Option<Vec<Event>> {
+    /// Takes `anchor`'s log out, when this reader keeps logs and has read it.
+    /// A second call for the same anchor finds nothing.
+    fn take_log(&self, anchor: &str) -> Option<Vec<Event>> {
         self.logs.as_ref()?.borrow_mut().remove(anchor)
     }
 
@@ -808,6 +814,9 @@ fn anchor_ties<S: OriginStore>(
         match named {
             Ok(Some(d)) => {
                 explained.push(d);
+                // The reason the event gives is ignored: koto writes only
+                // ORIGIN_LINK_FAILED, so any other one takes a log written
+                // by hand.
                 let failed = events
                     .iter()
                     .any(|e| matches!(&e.payload, EventPayload::OriginUnrecorded(_)));
