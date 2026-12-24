@@ -422,6 +422,117 @@ fn a_carry_that_cant_be_judged_doesnt_release_the_path() {
     }
 }
 
+/// Start `next` in a directory of its own to go on with `session`.
+fn go_on_elsewhere(env: &Env, session: &str, next: &str) {
+    std::fs::create_dir_all(dir(env, next)).unwrap();
+    let template = env.root.join("work.md");
+    let mut args = vec!["init", next, "--template", template.to_str().unwrap()];
+    args.extend_from_slice(&["--continues", session, "--supersede"]);
+    at(env, next, &args);
+}
+
+/// `worker`'s work went on in `second` and then in `third`, which passed the
+/// question up. While what shows that `third` goes on with `worker` can't be
+/// read, nothing shows whether the pass-up counts, so an answer from the
+/// session the question had already left doesn't release the path.
+#[test]
+fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
+    // `second`'s links also show that `worker`'s run goes on, which keeps the
+    // path by itself.
+    let damage: [(&str, i32, fn(&Env)); 3] = [
+        ("third's links", 2, |env| {
+            let links = env.sessions().join("third/ctx/koto/links/continues");
+            std::fs::remove_dir_all(&links).unwrap();
+            std::fs::write(&links, "").unwrap();
+        }),
+        ("second's links", 1, |env| {
+            let links = env.sessions().join("second/ctx/koto/links/continues");
+            std::fs::remove_dir_all(&links).unwrap();
+            std::fs::write(&links, "").unwrap();
+        }),
+        ("second's marker", 2, |env| {
+            cut(&env.sessions().join("second/ctx/koto/superseded-by"))
+        }),
+    ];
+    for (what, want, spoil) in damage {
+        let env = chain();
+        let q = env.raise("worker", "q1", "session:manager", &[]);
+        go_on_elsewhere(&env, "worker", "second");
+        go_on_elsewhere(&env, "second", "third");
+        env.readdress(&q, "third", "person:owner");
+        assert_eq!(needed(&env, "worker").0, 1, "{what}");
+        spoil(&env);
+        env.say_ok(&q, "manager", "yes");
+        let (code, text) = needed(&env, "worker");
+        assert_eq!(code, want, "{what}: {text}");
+    }
+}
+
+/// `worker` asked the anchor `manager` ran under. The run was handed on
+/// twice, under another anchor, and its newest member passed the question up.
+/// With the log header of the member between unreadable, or the links that
+/// name `manager`'s anchor, nothing shows that the newest one stands for that
+/// anchor, whose own answer then doesn't release the path. koto trusts no path
+/// index with such a header, so only the full scan answers then.
+#[test]
+fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
+    for header in [true, false] {
+        let env = Env::new();
+        let old = env.open_anchor("m-1", &[]);
+        let new = env.open_anchor("m-2", &[]);
+        start(&env, "lead", None);
+        start_with(&env, "manager", &[("KOTO_ANCHOR", &old)], &[]);
+        start(&env, "worker", Some("lead"));
+        let q = env.raise("worker", "q1", &format!("anchor:{old}"), &[]);
+        for (next, before) in [("manager2", "manager"), ("manager3", "manager2")] {
+            let on = ["--continues", before, "--supersede"];
+            start_with(&env, next, &[("KOTO_ANCHOR", &new)], &on);
+        }
+        env.readdress(&q, "manager3", "person:owner");
+        finish(&env, "worker");
+        assert_eq!(needed(&env, "worker").0, 1);
+        if header {
+            let log = env.sessions().join("manager2/koto-manager2.state.jsonl");
+            let text = std::fs::read_to_string(&log).unwrap();
+            let rest = text.split_once('\n').unwrap().1;
+            std::fs::write(&log, format!("{{not json\n{rest}")).unwrap();
+        } else {
+            let links = env.sessions().join("manager/ctx/koto/links/held-by");
+            std::fs::remove_dir_all(&links).unwrap();
+            std::fs::write(&links, "").unwrap();
+        }
+        env.say_ok(&q, &old, "yes");
+        assert!(!history_open(&env, &q));
+        let code = if header {
+            let out = ask(&env, "worker", &[]);
+            assert!(out.stderr.contains("full scan"), "{}", out.all());
+            out.code
+        } else {
+            needed(&env, "worker").0
+        };
+        assert_eq!(code, 2, "header: {header}");
+    }
+}
+
+/// `third` goes on with `worker`'s run in a directory of its own, and answers
+/// for `worker`'s open question there. While what links them can't be read,
+/// that question can't be found from `third`, so its directory isn't
+/// released either.
+#[test]
+fn a_run_whose_earlier_members_cant_be_told_keeps_its_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "person:owner", &[]);
+    go_on_elsewhere(&env, "worker", "second");
+    go_on_elsewhere(&env, "second", "third");
+    finish(&env, "third");
+    let (code, text) = needed(&env, "third");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&q.identity()), "{text}");
+    cut(&env.sessions().join("second/ctx/koto/superseded-by"));
+    let (code, text) = needed(&env, "third");
+    assert_eq!(code, 2, "{text}");
+}
+
 /// `boss` runs under the anchor that dispatched `worker`, which names the
 /// anchor alone.
 #[test]
@@ -1475,15 +1586,17 @@ fn a_refused_copy_numbered_like_a_cited_decision_counts_for_its_question_only() 
     assert_eq!(needed(&env, "lead"), not_needed());
 
     let elsewhere = session_id(&env, "asker");
-    let n = change_copies(&env, "lead", "escalate", &|b| {
+    let changed = std::cell::Cell::new(0);
+    change_copies(&env, "lead", "escalate", &|b| {
         if b["id"] == theirs.id.as_str() && b["session"]["name"] == "other" {
+            changed.set(changed.get() + 1);
             b["kind"] = "future-kind".into();
             b["target"] = serde_json::json!({
                 "name": "asker", "id": elsewhere, "decision": ID2
             });
         }
     });
-    assert!(n > 0);
+    assert!(changed.get() > 0, "no copy of `other`'s record was changed");
     assert_eq!(needed(&env, "lead"), not_needed());
 }
 

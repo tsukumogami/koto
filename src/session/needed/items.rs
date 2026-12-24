@@ -48,7 +48,8 @@
 //! ([`Copied`]). A copy that doesn't check out itself, or sits at a key koto
 //! can't read, can't be taken at its word, so it counts for every question.
 //! A carry whose place in the asking session's tree can't be read leaves
-//! its question undecided too.
+//! its question undecided too, and so does a pass-up or carry whose writer
+//! continues a run that can't be read ([`broken_run`]).
 //! A record deleted outright leaves no trace to notice.
 //!
 //! Every read here is local. In this rule each session's decision areas, its spool
@@ -57,8 +58,8 @@
 //! one stderr line for each of those under `KOTO_TEST_NEEDED_READ_PROBE`,
 //! which the read-once tests count. When a question is judged, the names of
 //! the directories the sessions' aimed records sit in are listed once too,
-//! and a session's supersede marker may be read twice; neither prints a
-//! line. Nothing is written. Under the cloud backend a
+//! and a session's links and supersede marker may be read more than once;
+//! none of these prints a line. Nothing is written. Under the cloud backend a
 //! session's reserved area is in the bucket, not here; the last look of
 //! [`super::copies`] reads it there, when nothing found here keeps the path.
 
@@ -80,6 +81,7 @@ use crate::decisions::standing::{Index, QuestionIndex};
 use crate::decisions::store::{is_target_id, Area, Found, Listing};
 use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION};
 use crate::session::hierarchy::is_session_entry;
+use crate::session::links::{LinkKind, LINKS_PREFIX, MAX_SUPERSEDE_HOPS};
 use crate::session::local::LocalBackend;
 use crate::session::path_index::Wait;
 use crate::session::Backend;
@@ -543,6 +545,26 @@ impl<'a> Reads<'a> {
         self.refused_on(session, grounds)
     }
 
+    /// The line for the first pass-up or carry of a question in `grounds`
+    /// recorded by a session whose run can't be read ([`broken_run`]). The
+    /// question rules skip one by a session they can't tie to the question,
+    /// and the question then looks as if it still waited where it was before.
+    fn unjudged_writer(&self, grounds: &Grounds) -> Option<String> {
+        self.relied.iter().find_map(|s| {
+            let entries = self.entries.get(s)?.as_ref().ok()?;
+            let moves = entries.iter().any(|e| {
+                let Entry::Decision(b) = e else { return false };
+                matches!(b.kind.as_str(), "readdress" | "carried")
+                    && b.target.as_ref().is_some_and(|t| {
+                        grounds
+                            .questions
+                            .contains(&(t.id.clone(), t.decision.clone()))
+                    })
+            });
+            moves.then(|| broken_run(self.backend, s)).flatten()
+        })
+    }
+
     /// The line for the first carry of a question in `grounds` that koto
     /// can't judge, because a log that shows whether its writer or its
     /// recipient is in the asking session's tree can't be read. The question
@@ -790,13 +812,60 @@ fn local_of(backend: &Backend) -> &LocalBackend {
     }
 }
 
+/// Why the earlier members of `session`'s run, or the anchors they ran
+/// under, can't all be told, if they can't: a links directory or a supersede
+/// marker on the way back can't be read. The rules that ask for them
+/// (`run_predecessors` and `takeovers` in [`crate::decisions::chain`]) stop
+/// there without saying so. A member that was removed or replaced ends the
+/// run, as it does for them.
+fn broken_run(backend: &Backend, session: &str) -> Option<String> {
+    let cant = |at: &str, what: &str| {
+        Some(format!(
+            "session {at}'s {what} can't be read, so what it continues isn't known"
+        ))
+    };
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut at = session.to_string();
+    while seen.len() < MAX_SUPERSEDE_HOPS && seen.insert(at.clone()) {
+        let links = crate::session::SessionBackend::session_dir(backend, &at)
+            .join("ctx")
+            .join(LINKS_PREFIX);
+        let peers = |kind: LinkKind| -> std::io::Result<Vec<String>> {
+            match std::fs::read_dir(links.join(kind.as_str())) {
+                Ok(dir) => dir
+                    .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                    .collect(),
+                Err(e) if absent(&e) => Ok(Vec::new()),
+                Err(e) => Err(e),
+            }
+        };
+        let (Ok(before), Ok(_)) = (peers(LinkKind::Continues), peers(LinkKind::HeldBy)) else {
+            return cant(&at, "links");
+        };
+        let named = before.into_iter().filter(|n| {
+            !n.ends_with(".lock") && crate::discover::validate_workflow_name(n).is_ok()
+        });
+        let earlier = named.min()?;
+        let dir = crate::session::SessionBackend::session_dir(backend, &earlier);
+        if !dir.is_dir() || crate::session::tombstone::is_replaced(&dir, &earlier) {
+            return None;
+        }
+        if marker::read(&dir.join("ctx")).is_err() {
+            return cant(&earlier, "supersede marker");
+        }
+        at = earlier;
+    }
+    None
+}
+
 /// What `session` owes ([`owed::read`]).
 fn owed_by(backend: &Backend, session: &str) -> OwedRead {
     probe("spool", session);
     owed::read(local_of(backend), session)
 }
 
-/// The session a question `body` waits on now, when it names one.
+/// The session or anchor a question `body` was first addressed to, when it
+/// names one.
 fn waits_on(body: &DecisionBody) -> Option<String> {
     match questions::recipient_of(body)? {
         Recipient::Session(n) | Recipient::Anchor(n) => Some(n),
@@ -853,6 +922,9 @@ pub fn judge_items(
     let mut own_read: Vec<String> = Vec::new();
 
     for s in under {
+        if let Some(why) = broken_run(backend, s) {
+            unread(&mut verdict, why);
+        }
         // The session's own questions and its run predecessors'.
         let mut own = vec![s.clone()];
         own.extend(crate::decisions::chain::run_predecessors(backend, s));
@@ -1078,6 +1150,9 @@ pub fn judge_items(
         if let Some(why) = reads.damage(&s, &grounds) {
             unread(&mut verdict, why);
         }
+    }
+    if let Some(why) = reads.unjudged_writer(&grounds) {
+        unread(&mut verdict, why);
     }
     if let Some(why) = reads.unjudged_carry(&grounds) {
         unread(&mut verdict, why);
