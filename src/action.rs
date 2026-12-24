@@ -7,7 +7,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -287,9 +287,11 @@ pub struct CommandOutput {
     pub stderr: RedactedText,
     /// `None` when the command exited zero; otherwise names why it failed.
     pub failure_kind: Option<FailureKind>,
-    /// True when stdout was cut at the bound.
+    /// True when `stdout` may hold less than the command printed: it was
+    /// cut at the bound, or a background run stopped waiting for the stream
+    /// to end (see [`run_background_command`]).
     pub stdout_truncated: bool,
-    /// True when stderr was cut at the bound.
+    /// The same for `stderr`.
     pub stderr_truncated: bool,
     /// `stdout_truncated || stderr_truncated`.
     pub truncated: bool,
@@ -301,11 +303,28 @@ pub struct CommandOutput {
     pub duration_ms: u64,
 }
 
-/// What one reader thread produced: the retained bytes and how many the
-/// stream carried in all.
+/// What a reader thread has read so far: the retained bytes, how many the
+/// stream has carried in all, and whether it has ended.
+#[derive(Default)]
 struct Capture {
     bytes: Vec<u8>,
     total: usize,
+    ended: bool,
+}
+
+/// Where a reader thread puts its capture. [`deliver`] empties it, and a
+/// reader that finds it empty stops.
+type CaptureSlot = Arc<Mutex<Option<Capture>>>;
+
+/// A reader thread and the slot it fills.
+struct Reader {
+    thread: JoinHandle<()>,
+    slot: CaptureSlot,
+}
+
+/// Lock a capture slot. A panic elsewhere never makes its bytes unreadable.
+fn lock_slot(slot: &CaptureSlot) -> MutexGuard<'_, Option<Capture>> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Read `reader` to end on a dedicated thread, retaining the first `retain`
@@ -313,52 +332,72 @@ struct Capture {
 ///
 /// The thread keeps reading after `retain` is reached and discards the
 /// excess, so the child never blocks writing into a full pipe. It ends when
-/// the pipe closes, which happens when the child exits or its process group
-/// is killed.
-fn spawn_reader<R>(mut reader: R, retain: usize) -> JoinHandle<Capture>
+/// the pipe closes, which happens when every process holding it has exited
+/// or been killed, or at its next read once its capture has been delivered.
+fn spawn_reader<R>(mut reader: R, retain: usize) -> Reader
 where
     R: Read + Send + 'static,
 {
-    std::thread::spawn(move || {
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut total: usize = 0;
+    let slot: CaptureSlot = Arc::new(Mutex::new(Some(Capture::default())));
+    let fill = Arc::clone(&slot);
+    let thread = std::thread::spawn(move || {
         let mut chunk = [0u8; READ_CHUNK_BYTES];
         loop {
-            match reader.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    total = total.saturating_add(n);
-                    let room = retain.saturating_sub(bytes.len());
-                    let keep = room.min(n);
-                    if keep > 0 {
-                        bytes.extend_from_slice(&chunk[..keep]);
-                    }
-                }
+            // The read blocks, so it happens outside the lock.
+            let read = match reader.read(&mut chunk) {
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                read => read,
+            };
+            let mut slot = lock_slot(&fill);
+            let Some(capture) = slot.as_mut() else {
+                return;
+            };
+            match read {
+                Ok(0) | Err(_) => {
+                    capture.ended = true;
+                    return;
+                }
+                Ok(n) => {
+                    capture.total = capture.total.saturating_add(n);
+                    let room = retain.saturating_sub(capture.bytes.len());
+                    capture.bytes.extend_from_slice(&chunk[..room.min(n)]);
+                }
             }
         }
-        Capture { bytes, total }
-    })
+    });
+    Reader { thread, slot }
 }
 
-/// Join a reader thread and redact what it kept, treating a panicked reader
-/// as empty output. This is the one place raw capture becomes text.
-fn join_reader(
-    handle: Option<JoinHandle<Capture>>,
-    killed: bool,
-    redactor: &Redactor,
-) -> (RedactedText, bool) {
-    match handle.and_then(|h| h.join().ok()) {
-        Some(capture) => redact_capture(
-            &capture.bytes,
-            capture.total,
-            killed,
-            MAX_ACTION_OUTPUT_BYTES,
-            redactor,
-        ),
-        None => (RedactedText::default(), false),
-    }
+/// Wait for a reader to reach the end of its stream, then deliver what it
+/// kept.
+fn join_reader(reader: Option<Reader>, killed: bool, redactor: &Redactor) -> (RedactedText, bool) {
+    let Some(Reader { thread, slot }) = reader else {
+        return (RedactedText::default(), false);
+    };
+    let _ = thread.join();
+    deliver(&slot, killed, redactor)
+}
+
+/// Take what a reader has kept and redact it, returning the text and whether
+/// it may be less than the stream carried. This is the one place raw capture
+/// becomes text.
+///
+/// A stream that hasn't ended is redacted as a killed command's is, since
+/// its text may stop mid-value, and is reported as cut. The bytes leave the
+/// slot, so the reader can't add to them afterwards.
+fn deliver(slot: &CaptureSlot, killed: bool, redactor: &Redactor) -> (RedactedText, bool) {
+    let Some(capture) = lock_slot(slot).take() else {
+        return (RedactedText::default(), false);
+    };
+    let cut_off = !capture.ended;
+    let (text, truncated) = redact_capture(
+        &capture.bytes,
+        capture.total,
+        killed || cut_off,
+        MAX_ACTION_OUTPUT_BYTES,
+        redactor,
+    );
+    (text, truncated || cut_off)
 }
 
 /// Append koto's `note` to captured stderr without losing what the command
@@ -597,7 +636,8 @@ pub const BACKGROUND_KILL_GRACE: Duration = Duration::from_secs(2);
 /// How long the background runner waits for its output readers once every
 /// process of the run has been signalled. A process that escaped every
 /// signal (on macOS, one that left the command's group) can keep a pipe
-/// open; the runner then writes what it has rather than waiting forever.
+/// open; the runner then delivers what was read so far, marked as truncated,
+/// rather than waiting forever.
 const BACKGROUND_READER_WAIT: Duration = Duration::from_secs(5);
 
 /// How often the background runner looks at its command.
@@ -621,6 +661,11 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(20);
 /// status is read. Between them every exited child is reaped, so this is
 /// only for a process whose one child of its own making is the command, as
 /// the runner is.
+///
+/// A process that escaped all of that may still hold the command's stdout or
+/// stderr open. The run waits [`BACKGROUND_READER_WAIT`] for both streams to
+/// end, then delivers what was read from one that hasn't and sets its
+/// `stdout_truncated` or `stderr_truncated`.
 ///
 /// A stopped command reports [`FailureKind::WaitFailed`] with a note: no
 /// tick delivers that result, since the stop is `koto cancel`'s or a
@@ -693,17 +738,19 @@ pub fn run_background_command(
 
     let killed = note.is_some();
     let reader_deadline = std::time::Instant::now() + BACKGROUND_READER_WAIT;
-    let bounded = |handle: Option<JoinHandle<Capture>>| {
-        let handle = handle?;
-        while !handle.is_finished() && std::time::Instant::now() < reader_deadline {
+    let bounded = |reader: Option<Reader>| {
+        let Some(Reader { thread, slot }) = reader else {
+            return (RedactedText::default(), false);
+        };
+        while !thread.is_finished() && std::time::Instant::now() < reader_deadline {
             std::thread::sleep(BACKGROUND_POLL);
         }
-        // A reader still blocked is left behind: the runner exits after
-        // writing its result, which ends the thread with it.
-        handle.is_finished().then_some(handle)
+        // A reader still blocked is left behind without its capture: the
+        // runner exits after writing its result, which ends the thread.
+        deliver(&slot, killed, &env.redactor)
     };
-    let (stdout, stdout_truncated) = join_reader(bounded(stdout_reader), killed, &env.redactor);
-    let (stderr, stderr_truncated) = join_reader(bounded(stderr_reader), killed, &env.redactor);
+    let (stdout, stdout_truncated) = bounded(stdout_reader);
+    let (stderr, stderr_truncated) = bounded(stderr_reader);
     let truncated = stdout_truncated || stderr_truncated;
 
     match end {
@@ -1233,5 +1280,63 @@ mod tests {
         assert_eq!(FailureKind::SpawnFailed.as_str(), "spawn_failed");
         assert_eq!(FailureKind::TimedOut.as_str(), "timed_out");
         assert_eq!(FailureKind::WaitFailed.as_str(), "wait_failed");
+    }
+
+    /// A reader on one end of a socket, and the end that feeds it.
+    fn fed_reader(retain: usize) -> (std::os::unix::net::UnixStream, Reader) {
+        let (feed, read) = std::os::unix::net::UnixStream::pair().unwrap();
+        (feed, spawn_reader(read, retain))
+    }
+
+    fn wait_until_read(reader: &Reader, total: usize) {
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while lock_slot(&reader.slot).as_ref().unwrap().total < total {
+            assert!(std::time::Instant::now() < limit, "the bytes never arrived");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_delivered_capture_is_out_of_the_readers_reach() {
+        use std::io::Write;
+        let redactor = Redactor::empty();
+        let (mut feed, reader) = fed_reader(1024);
+        feed.write_all(b"before").unwrap();
+        wait_until_read(&reader, 6);
+
+        let (text, truncated) = deliver(&reader.slot, false, &redactor);
+        assert_eq!((text.as_str(), truncated), ("before", true));
+
+        // The reader wakes for these bytes, finds nothing to add them to
+        // and ends, though the stream is still open.
+        feed.write_all(b" after").unwrap();
+        reader.thread.join().unwrap();
+        assert!(lock_slot(&reader.slot).is_none());
+        assert_eq!(text.as_str(), "before");
+    }
+
+    #[test]
+    fn a_stream_cut_off_inside_a_character_is_still_text() {
+        use std::io::Write;
+        let redactor = Redactor::new([("API_KEY".to_string(), "s3cr3t-value".to_string())]);
+        let (mut feed, reader) = fed_reader(1024);
+        feed.write_all("caf\u{e9}".as_bytes().split_last().unwrap().1)
+            .unwrap();
+        wait_until_read(&reader, 4);
+
+        let (text, truncated) = deliver(&reader.slot, false, &redactor);
+        assert_eq!((text.as_str(), truncated), ("caf", true));
+    }
+
+    #[test]
+    fn a_stream_that_ended_is_not_marked() {
+        use std::io::Write;
+        let redactor = Redactor::empty();
+        let (mut feed, reader) = fed_reader(1024);
+        feed.write_all(b"whole").unwrap();
+        drop(feed);
+
+        let (text, truncated) = join_reader(Some(reader), false, &redactor);
+        assert_eq!((text.as_str(), truncated), ("whole", false));
     }
 }

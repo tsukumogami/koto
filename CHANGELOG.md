@@ -932,6 +932,15 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A background action keeps its output when a leftover process holds the
+  pipe open ([koto#1201](https://github.com/tsukumogami/koto/issues/1201)).**
+  When the command left behind a process koto couldn't stop, such as one that
+  called `setsid` on macOS, with stdout or stderr still open, koto waited 5
+  seconds and then delivered that stream as empty, with no sign of the loss.
+  It now delivers what it had read, and sets `stdout_truncated` or
+  `stderr_truncated` for that stream. The text may stop anywhere, so the start
+  of a known credential at its end is masked, as for a killed command. The
+  wait is still 5 seconds.
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or

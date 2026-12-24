@@ -1919,7 +1919,7 @@ Records when a state's automatic shell command ran.
 | `exit_code` | integer | Yes | Process exit code. `-1` when no exit status was ever obtained — the child could not be spawned, the command timed out and its process group was killed, or waiting on it failed. |
 | `stdout` | string | Yes | Standard output, up to the retention bound, with every credential koto knows replaced by `[REDACTED:<source>]`. May be large. |
 | `stderr` | string | Yes | Standard error, up to the retention bound, with every credential koto knows replaced by `[REDACTED:<source>]`. May be large. |
-| `truncated` | boolean | No | True when either stream emitted more than the runner retains (64KB per stream) and `stdout`/`stderr` hold only the leading bytes. One flag covers both streams. Absent on events written before the field existed; readers MUST treat absence as `false`. |
+| `truncated` | boolean | No | True when either stream emitted more than the runner retains (64KB per stream) and `stdout`/`stderr` hold only the leading bytes, or when a background run stopped waiting for a stream that a leftover process kept open, so the text holds what was read by then. One flag covers both streams. Absent on events written before the field existed; readers MUST treat absence as `false`. |
 | `attempt` | integer | No | The state's session attempt number, at least 1. See [Check Findings and Attempts](#check-findings-and-attempts). |
 | `visit_attempt` | integer | No | The state's attempt number in the current visit, at least 1. Present whenever `attempt` is. |
 | `findings` | array of finding objects | No | The action's findings, whether it passed or failed, at most 50. Absent when there are none. |
@@ -2045,7 +2045,7 @@ same gate in the same state (e.g., during a polling sequence).
 | `duration_ms` | integer | No | For a command gate: the command's wall-clock run time in milliseconds, over the same span the timeout covers. Absent for gates that run no command. |
 | `stdout` | string | No | On a command gate whose `outcome` isn't `passed`: the leading 4,096 bytes of its redacted standard output. |
 | `stderr` | string | No | The same for standard error. Present whenever `stdout` is. |
-| `stdout_truncated` | boolean | No | `true` when `stdout` holds less than the command printed, whether koto's 64 KiB capture bound or the 4,096-byte log cut removed it. Absent means `false`. |
+| `stdout_truncated` | boolean | No | `true` when `stdout` holds less than the command printed, whether koto's 64 KiB capture bound or the 4,096-byte log cut removed it, or may hold less because a background run stopped waiting for the stream to end. Absent means `false`. |
 | `stderr_truncated` | boolean | No | The same for `stderr`. |
 | `poll` | object | No | On a polling gate's evaluation: where the poll stood. See [Polling gates](#polling-gates). |
 | `reason` | string | No | Why a judged check didn't pass: `rule_failed` (it printed an `error` finding of its own), `undecided` (exit 2 with none), `no_finding` (any other failure with none), `timed_out`, `spawn_failed` or `error`. Absent when it passed or is pending. Telemetry only; nothing routes on it. |

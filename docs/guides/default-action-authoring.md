@@ -544,6 +544,14 @@ it's cut at a UTF-8 boundary and marked. The command keeps running either way --
 drained on their own threads, so a chatty command doesn't deadlock against the kernel's pipe
 buffer.
 
+A stream can be marked for a second reason when the action has `background: true`. If the command
+leaves behind a process that koto can't stop and that still has stdout or stderr open, that stream
+never ends. On macOS, a process that called `setsid` does this. koto waits up to 5 seconds for both
+streams, then delivers what it has read and marks the one that didn't end, even when the text is
+short. Such text may stop anywhere, so koto masks the start of a known credential at its end, and
+`capture_stdout_as` refuses it. To avoid the wait and the mark, send the output of anything you
+leave running to a file or `/dev/null`.
+
 On a **successful** run with no `capture_stdout_as`, that log entry is where the output ends. The
 agent never sees it, and no state can read it. If the point of running the command was its
 output, you want Part 3.
@@ -624,7 +632,8 @@ saw before; nothing in `failure` can be routed on.
 
 `failure` holds a list of `findings`, a `findings_truncated` flag, and, for a command gate or
 `default_action`, `captured`: the leading 64KB of each stream as the command printed it, with
-`stdout_truncated` and `stderr_truncated`. Both streams have already been through credential
+`stdout_truncated` and `stderr_truncated`, set when a stream went past 64KB or a background run
+stopped waiting for it to end. Both streams have already been through credential
 redaction.
 
 A check doesn't have to do anything to get a useful finding. When a failed check reports no finding
@@ -665,8 +674,8 @@ absent. A missing required key, a wrong type, an empty `rule_id`, an unknown `le
 without a `path`, or a `column` without a `line` makes the whole line ordinary
 output: it stays in `captured.stdout` and isn't reported as a finding. Keys koto doesn't know are
 ignored, so the format can grow. Standard error is never read for finding lines. Finding lines
-stay in the captured text too, so the agent sees them in place. When stdout is cut at 64KB, its
-unfinished last line is never read as a finding.
+stay in the captured text too, so the agent sees them in place. When stdout is marked as
+truncated, its unfinished last line is never read as a finding.
 
 A check that printed the two lines above and exited 1 returns both findings as written, each with
 `"message_source":"check"`, and no koto-written one, because it reported an error. A check that

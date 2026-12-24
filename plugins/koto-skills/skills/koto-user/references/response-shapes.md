@@ -878,7 +878,8 @@ Work through a failed check in this order:
    rule id, its message and the count, instead of re-ticking.
 4. Mind the truncation flags. `findings_truncated` means the dropped findings are the
    lowest levels; `stdout_truncated` or `stderr_truncated` means that stream was cut at
-   64 KB.
+   64 KB or, for a background action, that a process the command left behind kept it
+   open, so koto stopped waiting and the text may be incomplete however short it is.
 
 A finding with `effect_landed: true` means your submission was recorded and the check
 still failed on it: the work needs to change, not the submission.
