@@ -260,7 +260,7 @@ anchor's log already records; Key Interfaces has its shape.
   shows nothing. One that began any other way, or that was opened again after
   the first of its name was removed, shows `predecessor not recorded`.
 
-**A skipped anchor.** Up to koto 0.61, a `/clear` was linked to the anchor of
+**A skipped anchor.** Before this change, a `/clear` was linked to the anchor of
 its process whose log was written to last. A resume or a correction of an older
 anchor writes to its log, so the next `/clear` named that one and passed over a
 newer one. A `/clear` now follows the anchor created last, by the time in its
