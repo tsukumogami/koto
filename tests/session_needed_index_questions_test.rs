@@ -760,6 +760,7 @@ fn an_answer_kept_by_a_session_further_up_closes_the_question() {
         for dir in ["manager", "director", "top"] {
             assert_eq!(env.same_as_scan(dir).code, 0, "{raiser}: {dir}");
         }
-        env.same_as_scan("worker");
+        let worker = env.same_as_scan("worker");
+        assert_eq!(worker.code, 0, "{raiser}: {worker:?}");
     }
 }

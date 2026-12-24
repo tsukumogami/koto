@@ -940,11 +940,13 @@ to `0.9.x`).
   rows that say who a question is addressed to from the index it replaced. It
   now reads them from each session's own decision records, and so does a
   refresh. A session whose records can't all be read is read on every call.
-  Where an older koto rebuilt the index, `needed` reads every session until the
-  next refresh of `koto next` rebuilds it. An older koto can use the new index
-  and keeps its question rows, but until every koto on a machine is updated,
-  the older one can still miss a question that was raised when there was no
-  index.
+  Where an
+  older koto rebuilt the index, `needed` reads every session until the next
+  refresh of `koto next` rebuilds it. An older koto can use the new index and
+  keeps its question rows, but until every koto on a machine is updated, the
+  older one can still answer `not needed` for a question the index has no row
+  for: one raised while there was no index, one whose index was deleted and
+  rebuilt by the older koto, or one whose row was never written.
 
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the

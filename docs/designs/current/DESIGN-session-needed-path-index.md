@@ -245,8 +245,9 @@ interval and not by the rebuild's.
 
 #### Alternatives Considered
 
-**Leave it to the rebuild.** Rejected: a rebuild runs only on a damaged or
-oversized index, so the cost could last indefinitely.
+**Leave it to the rebuild.** Rejected: a rebuild runs only on an index
+that is damaged, oversized or an older koto's, so the cost could last
+indefinitely.
 
 ### Decision 7 (amends the merged design's decision 7): Run the bucket walks concurrently
 
@@ -456,10 +457,20 @@ field it doesn't know, but refuses the whole index over an unknown row type or
 format version, and the index it then rebuilds has none of the question rows.
 With the mark on the witness it reads the new index, copies the rows forward
 when it rebuilds, and writes its own witnesses without the mark, so a mark is
-never carried onto a session whose questions weren't read. Neither version
-rebuilds the other's index while it is current. On its own, an older koto can
-still answer "not needed" for the addressee of a question raised when there was
-no index, until a newer one has built the index.
+never carried onto a session whose questions weren't read. An older koto
+doesn't rebuild a newer one's index for being newer. A newer koto rebuilds an
+older one's once, at the first refresh that finds no witness it can count.
+
+An older koto still trusts any index it can read, so it answers "not needed" for
+the addressee of a question whose row the index lacks. That happens when:
+
+- the question was raised while there was no index, or the index was deleted
+  since, and an older koto built the one in use;
+- the row was never written, and an older koto's refresh vouched for the raiser
+  again.
+
+A rebuild by a newer koto restores all of these rows. Until every koto on a
+machine is updated, the older one can miss such a question.
 
 ### Measurement harness
 
