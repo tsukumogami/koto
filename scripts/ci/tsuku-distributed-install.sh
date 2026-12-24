@@ -21,6 +21,11 @@
 # Exit code: 0 done; 1 the recipe check failed, or the install or the
 # installed koto failed; 2 any other event.
 set -euo pipefail
+
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 export TSUKU_TELEMETRY=0
 
 RECIPE=.tsuku-recipes/koto.toml

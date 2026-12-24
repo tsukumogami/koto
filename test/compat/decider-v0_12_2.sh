@@ -31,6 +31,10 @@
 # Needs bash, jq, python3, and mikefarah yq v4. Runs on Linux and macOS.
 set -euo pipefail
 
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURE="$SCRIPT_DIR/fixtures/decider-declared.md"
 STUB="$SCRIPT_DIR/decider_stub.py"

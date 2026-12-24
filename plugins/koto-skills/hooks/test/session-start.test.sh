@@ -28,7 +28,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK="$HERE/../session-start.sh"
 export HOOK
 
-for v in $(compgen -v KOTO_SESSION_) $(compgen -v NIWA_) $(compgen -v CLAUDE_); do
+for v in KOTO_HOME $(compgen -v KOTO_SESSION_) $(compgen -v NIWA_) $(compgen -v CLAUDE_); do
   unset "$v"
 done
 unset KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX KOTO_WORKFLOWS_DIR XDG_CONFIG_HOME
