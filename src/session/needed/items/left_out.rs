@@ -12,15 +12,21 @@
 //! rules and the store and notes each thing they ask. [`Noted::broken`] then
 //! reads the files behind those answers again, strictly. What it finds
 //! concerns the question just judged, and a file nothing asked for isn't
-//! looked at, so one broken session elsewhere changes nothing:
+//! looked at here:
 //!
 //! | asked | files that must read |
 //! |---|---|
 //! | the runs a session continues | the log, supersede marker and `continues` links of each member back from it, and of each one a marker on the way names |
 //! | a session's place on the tree | the same, and every link, of each session above it |
-//! | the anchors taken over | the `held-by` links of every session, since one that can't be listed may name any anchor; for a session held by an anchor the questions name, its members' files as above |
+//! | the anchors taken over | the `held-by` links of every session, since one that can't be listed may name any anchor; for an anchor the questions name, its close record, and of each session it holds the files as above and the template |
 //! | whether a person's answer was verified here | the holder's note of such answers and this host's id |
-//! | whether an answer's attestation holds | the question's packet |
+//! | whether an answer's attestation holds | the question and its packet, this machine's key and its list of trusted machines |
+//!
+//! `tests/session_needed_damage_sweep_test.rs` checks the table: it damages
+//! every file of stores whose question is open, and none may release it. A
+//! file that was removed leaves nothing to find, so it isn't covered: a
+//! supersede marker removed by hand reads as a handover by a koto from
+//! before the marker.
 //!
 //! **Was every record weighed?** [`fate`] says what became of a record aimed
 //! at a question. The path goes only on one of these, each of which can't
@@ -30,7 +36,11 @@
 //!   asked for being there to read, their verdict on it is the one `koto
 //!   decisions history` prints.
 //! - [`Fate::Late`]: it was recorded after its session was superseded, which
-//!   the session's supersede marker says, and such a record never counts.
+//!   the session's supersede marker says, and such a record closes nothing
+//!   another session asked. The rules weigh one on the session's own
+//!   question, asked after that too.
+//! - [`Fate::TurnedDown`]: it notes that koto turned a reversal down, so
+//!   nothing was reversed.
 //!
 //! A second copy of a record is weighed with the first, being the same
 //! record. Anything else is [`Fate::Unread`], and `needed` can't decide.
@@ -41,9 +51,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::{absent, fitted, local_of};
+use crate::decisions::attest::{self, KeyState};
 use crate::decisions::body::{DecisionBody, Recipient};
 use crate::decisions::chain::{hops_to, Reach};
 use crate::decisions::questions::{self, QuestionHost, RaiserTree, Takeovers};
+use crate::decisions::read::Entry;
 use crate::decisions::standing::QuestionIndex;
 use crate::decisions::{marker, packets, prompt, read};
 use crate::engine::types::SessionKind;
@@ -64,6 +76,8 @@ pub(super) enum Fate {
     Weighed,
     /// Recorded after its session was superseded.
     Late,
+    /// koto's note that it turned a reversal down.
+    TurnedDown,
     /// The question rules never saw it, and nothing says why it can't
     /// matter.
     Unread,
@@ -86,6 +100,8 @@ pub(super) fn fate(index: &dyn QuestionIndex, e: &DecisionBody) -> Fate {
     } else if e.kind == "reverse" {
         // One reversal in effect reverses the question, whoever's it is.
         Fate::Weighed
+    } else if e.kind == "refused" {
+        Fate::TurnedDown
     } else {
         Fate::Unread
     }
@@ -121,6 +137,10 @@ enum Part {
     Template,
     Note,
     Packet,
+    Question,
+    HostId,
+    Key,
+    Trust,
 }
 
 impl Part {
@@ -134,6 +154,10 @@ impl Part {
             Part::Template => "template",
             Part::Note => "note of verified answers",
             Part::Packet => "question packet",
+            Part::Question => "record of a question",
+            Part::HostId => "host id",
+            Part::Key => "signing key",
+            Part::Trust => "list of trusted machines",
         }
     }
 }
@@ -141,25 +165,34 @@ impl Part {
 /// A file the rules' answer rests on that can't be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::session::needed) struct Broken {
-    session: String,
+    /// The session it belongs to, `None` for one of the koto home.
+    session: Option<String>,
     what: Part,
 }
 
 impl Broken {
     fn new(session: &str, what: Part) -> Self {
         Broken {
-            session: session.to_string(),
+            session: Some(session.to_string()),
+            what,
+        }
+    }
+
+    fn of_home(what: Part) -> Self {
+        Broken {
+            session: None,
             what,
         }
     }
 
     /// The line for it, `unknown` being what can't be told without it.
     pub(in crate::session::needed) fn line(&self, unknown: &str) -> String {
-        let must = format!(
-            "'s {} can't be read, so {unknown} isn't known",
-            self.what.name()
-        );
-        fitted("session ", &self.session, &must, "")
+        let what = self.what.name();
+        let must = format!("'s {what} can't be read, so {unknown} isn't known");
+        match &self.session {
+            Some(s) => fitted("session ", s, &must, ""),
+            None => format!("this koto home{must}"),
+        }
     }
 }
 
@@ -176,13 +209,23 @@ struct Asks {
     takeovers: bool,
     /// Sessions whose note doesn't list an answer they hold.
     unnoted: BTreeSet<String>,
-    /// The questions, as (session name, session id, decision id), of answers
-    /// whose attestation doesn't hold.
-    unattested: BTreeSet<(String, String, String)>,
+    /// The questions of answers that carry an attestation, whether or not
+    /// it holds.
+    attested: BTreeSet<Attested>,
+}
+
+/// The question an attested answer is aimed at.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Attested {
+    /// The raiser's name and session id.
+    raiser: (String, String),
+    decision: String,
+    /// The hash the question gives its packet, when the caller had it.
+    packet: Option<String>,
 }
 
 /// The store as the question rules ask it, with a note of what they asked.
-/// Each thing is read from the store once.
+/// A raiser's place and the anchors taken over are worked out once.
 pub(in crate::session::needed) struct Noted<'a> {
     backend: &'a Backend,
     asks: RefCell<Asks>,
@@ -205,12 +248,16 @@ impl QuestionHost for Noted<'_> {
     }
 
     fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
-        let verified = self.backend.attestation_verified(body, question);
-        if let Some(t) = body.target.as_ref().filter(|_| !verified) {
-            let about = (t.name.clone(), t.id.clone(), t.decision.clone());
-            self.asks.borrow_mut().unattested.insert(about);
+        if let Some(t) = &body.target {
+            self.asks.borrow_mut().attested.insert(Attested {
+                raiser: (t.name.clone(), t.id.clone()),
+                decision: t.decision.clone(),
+                packet: question
+                    .and_then(|q| questions::subject_str(q, "packet"))
+                    .map(str::to_string),
+            });
         }
-        verified
+        self.backend.attestation_verified(body, question)
     }
 
     fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
@@ -271,7 +318,8 @@ impl<'a> Noted<'a> {
             .or_else(|| self.climb(asks.climbs.iter().cloned().collect()))
             .or_else(taken)
             .or_else(|| asks.unnoted.iter().find_map(|s| self.note(s)))
-            .or_else(|| asks.unattested.iter().find_map(|q| self.packet(q)))
+            .or_else(|| asks.attested.iter().find_map(|q| self.packet(q)))
+            .or_else(|| (!asks.attested.is_empty()).then(keys).flatten())
     }
 
     /// The first file that can't be read behind the runs `session`
@@ -419,24 +467,54 @@ impl<'a> Noted<'a> {
     }
 
     /// Whether `session`'s note of the answers verified here, or this host's
-    /// id its lines are sealed with, is there and can't be read.
+    /// id its lines are sealed with, is there and can't be read. koto adds
+    /// whole lines to the note, so one with no line or without its last
+    /// line's end was cut.
     fn note(&self, session: &str) -> Option<Broken> {
-        let unreadable = |path: &Path| match std::fs::symlink_metadata(path) {
-            Err(e) => !absent(&e),
-            Ok(m) => !m.is_file() || m.len() > MAX_NOTE_BYTES || std::fs::read(path).is_err(),
+        let note = self.dir(session).join(prompt::VERIFIED_HERE_FILE);
+        if stored(&note, 0, MAX_NOTE_BYTES).is_some_and(|b| !b.is_ok_and(|b| b.ends_with(b"\n"))) {
+            return Some(Broken::new(session, Part::Note));
+        }
+        let id = crate::koto_home::koto_home()?.join(prompt::HOST_ID_FILE);
+        let whole = |b: Vec<u8>| {
+            let id = b.strip_suffix(b"\n").unwrap_or(&b);
+            id.len() == 64 && id.iter().all(u8::is_ascii_hexdigit)
         };
-        let id = crate::koto_home::koto_home().map(|home| home.join(prompt::HOST_ID_FILE));
-        let broken = unreadable(&self.dir(session).join(prompt::VERIFIED_HERE_FILE))
-            || id.is_some_and(|id| unreadable(&id));
-        broken.then(|| Broken::new(session, Part::Note))
+        stored(&id, 0o022, 65)
+            .is_some_and(|b| !b.is_ok_and(whole))
+            .then(|| Broken::of_home(Part::HostId))
     }
 
-    /// Whether the packet of the question an attested answer is aimed at is
-    /// there and can't be read.
-    fn packet(&self, (name, sid, id): &(String, String, String)) -> Option<Broken> {
+    /// What can't be read of the question an attested answer is aimed at:
+    /// its record, when the rules had none, and its packet, whose bytes must
+    /// be the ones the question was raised with. `None` when its raiser
+    /// isn't here.
+    fn packet(&self, q: &Attested) -> Option<Broken> {
+        let (name, sid) = &q.raiser;
         let holder = read::holder_now(self.backend, name, sid);
-        let read = packets::read(self.backend, &holder, id);
-        read.is_err().then(|| Broken::new(&holder, Part::Packet))
+        if let Some(what) = self.part(&holder) {
+            return Some(Broken::new(&holder, what));
+        }
+        if read::local_session_id(self.backend, &holder).as_ref() != Some(sid) {
+            return None;
+        }
+        let entries = q.packet.is_none().then(|| {
+            let entries = read::read_session(self.backend, &holder);
+            entries.into_iter().find_map(|e| match e {
+                Entry::Decision(b) if b.session.id == *sid && b.id == q.decision => Some(b),
+                _ => None,
+            })
+        });
+        let want = match &entries {
+            Some(None) => return Some(Broken::new(&holder, Part::Question)),
+            Some(Some(b)) => questions::subject_str(b, "packet"),
+            None => q.packet.as_deref(),
+        };
+        let path = packets::path(self.backend, &holder, &q.decision);
+        let whole = |b: Vec<u8>| want.is_none_or(|w| packets::hash(&b) == w);
+        stored(&path, 0, packets::MAX_PACKET_BYTES as u64)
+            .is_some_and(|b| !b.is_ok_and(whole))
+            .then(|| Broken::new(&holder, Part::Packet))
     }
 
     /// What of `session`'s header, supersede marker and `continues` links
@@ -493,8 +571,8 @@ impl<'a> Noted<'a> {
             }
             match std::fs::symlink_metadata(entry.path()) {
                 Ok(m) if m.is_file() => out.push(name),
-                Ok(_) => {}
-                Err(_) => return Err(()),
+                // A link is a file, so this was one.
+                _ => return Err(()),
             }
         }
         out.sort();
@@ -504,6 +582,44 @@ impl<'a> Noted<'a> {
     fn dir(&self, session: &str) -> std::path::PathBuf {
         SessionBackend::session_dir(self.backend, session)
     }
+}
+
+/// The bytes of the file at `path`: `None` when nothing is there, and `Err`
+/// when it can't be read as a plain file of at most `max` bytes, or its mode
+/// has one of the `closed` bits, which has koto pass it over.
+fn stored(path: &Path, closed: u32, max: u64) -> Option<Result<Vec<u8>, ()>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Err(e) if absent(&e) => return None,
+        Err(_) => return Some(Err(())),
+        Ok(m) => m,
+    };
+    #[cfg(unix)]
+    let open = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & closed != 0;
+    #[cfg(not(unix))]
+    let open = closed == u32::MAX;
+    if !meta.is_file() || meta.len() > max || open {
+        return Some(Err(()));
+    }
+    Some(std::fs::read(path).map_err(|_| ()))
+}
+
+/// Whether this machine's own key or its list of trusted machines is there
+/// and koto passes it over, whole or in part. Both of them missing is how a
+/// host starts, and says nothing.
+fn keys() -> Option<Broken> {
+    let home = crate::koto_home::koto_home()?;
+    let key = attest::owner_dir(&home).join(attest::KEY_FILE);
+    // The loaders take a file they can't look for to be missing.
+    let hidden = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(e) if !absent(&e));
+    if hidden(&key) || matches!(attest::load_key(&home), KeyState::Unusable(_)) {
+        return Some(Broken::of_home(Part::Key));
+    }
+    let whole = |t: attest::TrustFile| {
+        let mut entries = t.trusted.iter().chain(&t.removed);
+        entries.all(|e| attest::parse_public(&e.public_key).is_ok())
+    };
+    (hidden(&attest::trust_path(&home)) || !attest::load_trust(&home).is_ok_and(whole))
+        .then(|| Broken::of_home(Part::Trust))
 }
 
 /// Whether `name` can name a session, and so a directory of the store.

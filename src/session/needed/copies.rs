@@ -15,7 +15,8 @@
 //! and judges them by the one open-copy rule ([`open_copies`]). An open copy
 //! that a responsible session has settled keeps nothing ([`disposed`],
 //! [`Settlers`]). When none is open but the holder has a record koto refuses
-//! about a question among its copies, nothing can be decided, as for a
+//! about a question among its copies, or a file that shows whether an answer
+//! to one counts can't be read ([`Noted`]), nothing can be decided, as for a
 //! question of its own. Everything is listed or read; nothing is written.
 //!
 //! What can't be listed or read keeps the path, with a line of its own that

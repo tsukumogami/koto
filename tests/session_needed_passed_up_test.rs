@@ -1403,6 +1403,33 @@ fn an_unknown_format_version_isnt_taken_at_its_word() {
     }
 }
 
+/// A sound record about the question, filed where koto keeps a session's own
+/// decisions, but of a kind the question rules have no use for: the question
+/// may not stand as they read it.
+#[test]
+fn a_sound_record_the_rules_pass_over_leaves_the_question_undecided() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    for (kind, outcome) in [
+        ("verdict", "pass"),
+        ("judgment", "settled"),
+        ("gate-pass", "passed"),
+    ] {
+        let mut body = record(&env, &from, "director", &q, ID);
+        body["kind"] = kind.into();
+        body["outcome"] = outcome.into();
+        let own = env.sessions().join("director/ctx/koto/decisions");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join(ID), serde_json::to_vec(&body).unwrap()).unwrap();
+        let want = format!(
+            "can't decide: decision {ID} of session director is about a question, \
+             but koto has no rule for it: kind {kind}"
+        );
+        assert_eq!(needed(&env, "worker"), (2, want), "{kind}");
+        assert_eq!(needed(&env, "worker2"), not_needed(), "{kind}");
+    }
+}
+
 /// A record of a kind koto knows, but that says nothing the question rules
 /// take up, leaves the question it is aimed at undecided and no other.
 #[test]
@@ -1410,7 +1437,6 @@ fn a_record_no_rule_takes_up_counts_for_its_question_only() {
     let (env, q, _, answer) = two_answered();
     let from = env.stored("director", &q, &answer);
     for (kind, outcome) in [
-        ("refused", "refused"),
         ("verdict", "pass"),
         ("judgment", "settled"),
         ("gate-pass", "passed"),

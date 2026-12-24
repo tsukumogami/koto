@@ -78,7 +78,8 @@ fn a_record_the_rules_never_see_is_reported() {
                 "accept" | "merge" | "gate-pass" | "escalate" | "decline-escalation" => {
                     Fate::Unread
                 }
-                "judgment" | "verdict" | "refused" => Fate::Unread,
+                "judgment" | "verdict" => Fate::Unread,
+                "refused" => Fate::TurnedDown,
                 other => panic!("what do the question rules make of a {other}?"),
             };
             let e = record("000000000005", kind, outcome);
@@ -156,6 +157,7 @@ fn hand_over(t: &Tree, name: &str, by: &str) {
 
 /// `above` sits over `raiser`. `old` held `run`, handed over to `run2`, and
 /// `held`, handed over to `held2`. `elsewhere` has nothing to do with them.
+/// `raiser` asked one question.
 fn store() -> Tree {
     let t = Tree::new();
     for name in ["above", "old", "run", "run2", "held", "held2", "elsewhere"] {
@@ -166,7 +168,19 @@ fn store() -> Tree {
     link(&t, "held", LinkKind::HeldBy, "old");
     hand_over(&t, "run", "run2");
     hand_over(&t, "held", "held2");
+    let mut question = record("000000000001", "escalate", "escalated");
+    question.target = None;
+    question.session.name = "raiser".to_string();
+    question.session.id = noted_id(&t, "raiser");
+    let bytes = serde_json::to_vec(&question).unwrap();
+    std::fs::create_dir_all(question_of(&t).parent().unwrap()).unwrap();
+    std::fs::write(question_of(&t), bytes).unwrap();
     t
+}
+
+/// Where `raiser`'s question is stored.
+fn question_of(t: &Tree) -> std::path::PathBuf {
+    t.ctx("raiser").join("koto/decisions/000000000001")
 }
 
 /// What the rules can ask of the store.
@@ -291,6 +305,12 @@ fn spoilt(part: Part) -> Vec<(Asked, &'static str, Spoil)> {
             let packet = packets::path(&t.backend, "raiser", "000000000001");
             std::fs::create_dir_all(packet).unwrap();
         })],
+        Part::Question => vec![(Asked::Attested, "raiser", |t| {
+            std::fs::remove_file(question_of(t)).unwrap();
+        })],
+        // Files of the koto home, which a test in this process can't have to
+        // itself: `tests/session_needed_damage_sweep_test.rs` damages them.
+        Part::HostId | Part::Key | Part::Trust => Vec::new(),
     }
 }
 
@@ -320,6 +340,7 @@ fn each_file_that_cant_be_read_behind_an_answer_is_reported() {
         Part::Template,
         Part::Note,
         Part::Packet,
+        Part::Question,
     ] {
         for (i, (asked, session, spoil)) in spoilt(part).into_iter().enumerate() {
             let t = store();
@@ -357,13 +378,12 @@ fn a_handover_from_before_the_marker_isnt_reported() {
     }
 }
 
-/// What koto's own readers pass over in a links directory isn't damage: a
-/// lock, a hidden file and anything that isn't a regular file.
+/// What koto puts beside its links isn't damage: a lock and a hidden file.
+/// A directory is, since koto never makes one there.
 #[test]
 fn an_odd_entry_among_the_links_is_no_link() {
     let t = store();
     let dir = t.ctx("run2").join("koto/links/continues");
-    std::fs::create_dir(dir.join("aaa")).unwrap();
     std::fs::write(dir.join(".hidden"), "").unwrap();
     std::fs::write(dir.join("aab.lock"), "").unwrap();
     assert_eq!(broken(&t, Asked::Runs), None);
@@ -372,6 +392,9 @@ fn an_odd_entry_among_the_links_is_no_link() {
         noted.links("run2", LinkKind::Continues),
         Ok(vec!["run".to_string()])
     );
+    std::fs::create_dir(dir.join("aaa")).unwrap();
+    let want = Some(Broken::new("run2", Part::Links));
+    assert_eq!(broken(&t, Asked::Runs), want);
 }
 
 /// The store itself can't be listed.

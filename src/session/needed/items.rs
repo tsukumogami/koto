@@ -76,7 +76,9 @@ use left_out::{anchors_of, fate, Fate, Noted};
 use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
-use crate::decisions::children::read::{parse_copy, CopyKey, CopySource, PointerRead, Refusal};
+use crate::decisions::children::read::{
+    parse_copy, CopyKey, CopySource, PointerRead, Refusal, MAX_KEY_DEPTH,
+};
 use crate::decisions::children::settlers::Settlers;
 use crate::decisions::children::{self, carry, unchecked, Decider, Kind, RecordPart};
 use crate::decisions::marker;
@@ -746,6 +748,24 @@ impl Holders {
     }
 }
 
+/// The key under `dir`, itself a key at `depth` of the reserved area in
+/// `ctx`, where a copy belongs and a directory is. The area's listing names
+/// files only, so a copy an empty directory took the place of isn't missed
+/// there. What can't be listed is the listing's to report.
+fn directory_for_a_copy(ctx: &Path, dir: &str, depth: usize) -> Option<String> {
+    let entries = std::fs::read_dir(ctx.join(dir)).ok()?;
+    entries.flatten().find_map(|e| {
+        if depth >= MAX_KEY_DEPTH || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            return None;
+        }
+        let key = format!("{dir}/{}", e.file_name().to_string_lossy());
+        match CopyKey::parse(&key) {
+            Ok(_) => Some(key),
+            Err(_) => directory_for_a_copy(ctx, &key, depth + 1),
+        }
+    })
+}
+
 fn absent(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
 }
@@ -855,6 +875,13 @@ pub fn judge_items(
             owing.insert(s.clone(), owes);
         }
         probe("children", s);
+        let ctx = local_of(backend).ctx_path(s);
+        if let Some(key) = directory_for_a_copy(&ctx, children::AREA, 1) {
+            unread(
+                &mut verdict,
+                format!("session {s}'s reserved area can't be read: {key} is a directory"),
+            );
+        }
         match children::source_for(backend, s) {
             Ok(source) => {
                 let own_entries = match reads.entries(s) {
