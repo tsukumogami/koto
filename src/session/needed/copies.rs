@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::asks::{self, Limit, Missed};
-use super::items::left_out::{anchors_of, Noted};
+use super::items::left_out::Noted;
 use super::items::{self, Copied, Kept, Reads, Refused};
 use super::{read_header, Answer, Bucket, PathReads};
 use crate::decisions::body::DecisionBody;
@@ -458,8 +458,9 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         };
         let area = Copied::new(&source);
         let judged = open_copies(&area, &standing);
+        let anchors = area.anchors(&standing.own);
         let (records, refused) = area.into_records();
-        if let Some(broken) = noted.broken(&anchors_of(&records)) {
+        if let Some(broken) = noted.broken(&anchors) {
             out.broken
                 .get_or_insert_with(|| broken.line(items::COPY_STANDING));
         }

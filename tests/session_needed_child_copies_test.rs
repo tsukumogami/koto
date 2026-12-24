@@ -94,12 +94,18 @@ impl<'s> Host<'s> {
     /// Open the anchor `<harness>` dispatched by `parent`, a session of
     /// `of`'s workspace, or by nobody; its name.
     fn anchor(&self, harness: &str, parent: Option<(&str, &Host)>) -> String {
-        let harness = format!("--harness-session={harness}");
         let prefix = parent.map(|(_, of)| of.prefix()).unwrap_or_default();
+        self.anchor_under(harness, parent.map(|(p, _)| (p, prefix.as_str())))
+    }
+
+    /// Open the anchor `<harness>` dispatched by `parent`, a session's name
+    /// and workspace prefix, or by nobody; its name.
+    fn anchor_under(&self, harness: &str, parent: Option<(&str, &str)>) -> String {
+        let harness = format!("--harness-session={harness}");
         let mut env = Vec::new();
-        if let Some((parent, _)) = parent {
+        if let Some((parent, prefix)) = parent {
             env.push(("KOTO_DISPATCHER_ANCHOR", parent));
-            env.push(("KOTO_DISPATCHER_PREFIX", prefix.as_str()));
+            env.push(("KOTO_DISPATCHER_PREFIX", prefix));
         }
         let opened = self.ok_env(
             &env,
@@ -671,16 +677,27 @@ fn a_refused_record_about_a_copied_question_leaves_the_path_undecided() {
     }
 }
 
-/// A removed child asked an anchor, and `cp`, which took over the run that
-/// anchor held, answered. Only the links of every session say that no other
-/// run answers for the anchor, so while one session's can't be read, the
-/// copy of the question isn't taken as closed, wherever it is kept.
+/// `cp`, which took over the run an anchor held, answered a removed child's
+/// question for that anchor. The child asked the anchor itself, or asked `cp`,
+/// which passed the question up to it. Only the links of every session say
+/// that no other run answers for the anchor, so while one session's can't be
+/// read, the copy of the question isn't taken as closed, wherever it is kept.
 #[test]
 fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
-    for cloud in [false, true] {
+    for (cloud, passed_up) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("cloud={cloud} passed_up={passed_up}");
         let s3 = FakeS3::start(BUCKET);
-        let host = Host::new(&s3, "machine-a", cloud);
-        let (old, new) = (host.anchor("h-old", None), host.anchor("h-new", None));
+        let mut host = Host::new(&s3, "machine-a", cloud);
+        // Both anchors have one dispatcher, so `cp` may pass a question to
+        // either. It works elsewhere, so what it holds isn't asked about.
+        let elsewhere = host.home.ws.with_file_name("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let ws = std::mem::replace(&mut host.home.ws, elsewhere);
+        let (top, prefix) = (host.anchor("h-top", None), host.prefix());
+        host.home.ws = ws;
+        let under = Some((top.as_str(), prefix.as_str()));
+        let old = host.anchor_under("h-old", under);
+        let new = host.anchor_under("h-new", under);
         host.init(&[("KOTO_ANCHOR", &old)], "cp0");
         host.init(&[], "other");
         let template = host.home.ws.join("work.md");
@@ -688,32 +705,35 @@ fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
         let on = ["--continues", "cp0", "--supersede"];
         host.ok_env(&[("KOTO_ANCHOR", &new)], &[&start[..], &on].concat());
         host.child("cpw", "cp");
-        let to = format!("recipient=anchor:{old}");
+        let anchor = format!("anchor:{old}");
+        let asked = if passed_up { "session:cp" } else { &anchor };
+        let to = format!("recipient={asked}");
         let question = host.escalate("cpw", "q1", &["--subject", &to]);
         let id = question.split_once('/').unwrap().1;
+        if passed_up {
+            let on = ["--in", "cp", "--to", &anchor, "--by", "session"];
+            host.ok(&[&["decisions", "readdress", "cpw", id][..], &on].concat());
+        }
         let answer = ["--in", "cp", "--text", "yes", "--by", "session"];
         host.ok(&[&["decisions", "answer", "cpw", id][..], &answer].concat());
         host.remove("cpw");
         host.finish("cp");
         host.finish("other");
-        assert_eq!(
-            host.needed(&["--owner-ended"]),
-            not_needed(),
-            "cloud={cloud}"
-        );
+        assert_eq!(host.needed(&["--owner-ended"]), not_needed(), "{case}");
 
         let log = files(&host.home.home).into_keys();
         let log = log.filter(|p| p.ends_with("other/koto-other.state.jsonl"));
         let links = log.max().unwrap().with_file_name("ctx/koto/links");
         std::fs::create_dir_all(&links).unwrap();
         std::fs::write(links.join("held-by"), "").unwrap();
-        let want = "can't decide: session other's links can't be read, so who may close a \
-                    question it holds a copy of isn't known";
-        assert_eq!(
-            host.needed(&["--owner-ended"]),
-            (Some(2), want.to_string()),
-            "cloud={cloud}"
-        );
+        // The anchors under the path hold copies too, so there may be more
+        // reads than one that can't be made.
+        let want = "session other's links can't be read, so who may close a question it holds \
+                    a copy of isn't known";
+        let (code, line) = host.needed(&["--owner-ended"]);
+        assert_eq!(code, Some(2), "{case}: {line}");
+        assert!(line.starts_with("can't decide"), "{case}: {line}");
+        assert!(line.ends_with(want), "{case}: {line}");
     }
 }
 

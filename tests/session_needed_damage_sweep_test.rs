@@ -334,7 +334,7 @@ fn trust_own_key(env: &Env) {
 }
 
 /// One way a file or a directory stops being readable. None of them removes
-/// it: nothing then shows that it was ever there.
+/// it: `needed` doesn't notice a file that is gone, which the guide says.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Damage {
     Empty,

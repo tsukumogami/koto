@@ -335,6 +335,8 @@ fn refused_copy(key: &CopyKey, bytes: &[u8]) -> Option<Refused> {
 pub(super) struct Copied<'a> {
     source: &'a dyn CopySource,
     records: RefCell<Vec<DecisionBody>>,
+    /// The names at and above each decider's place, as its copy gives them.
+    places: RefCell<BTreeSet<String>>,
     refused: RefCell<Vec<Refused>>,
 }
 
@@ -343,8 +345,29 @@ impl<'a> Copied<'a> {
         Copied {
             source,
             records: RefCell::new(Vec::new()),
+            places: RefCell::default(),
             refused: RefCell::new(Vec::new()),
         }
+    }
+
+    /// The anchors whose takeover may decide the copies read: those the
+    /// copied records name, those `own`, the holder's entries, name about
+    /// them (it may have passed a copied question up itself), and any at or
+    /// above a decider's place, which the rules take from the copy and not
+    /// from the store.
+    pub(super) fn anchors(&self, own: &[Entry]) -> BTreeSet<String> {
+        let records = self.records.borrow();
+        let raisers: BTreeSet<&str> = records.iter().map(|b| b.session.id.as_str()).collect();
+        let about = own.iter().filter_map(|e| match e {
+            Entry::Decision(b) => {
+                let to = b.target.as_ref()?;
+                raisers.contains(to.id.as_str()).then_some(&**b)
+            }
+            _ => None,
+        });
+        let mut anchors = anchors_of(records.iter().chain(about));
+        anchors.extend(self.places.borrow().iter().cloned());
+        anchors
     }
 
     /// The records of the copies read: each copied decision, and its
@@ -380,6 +403,10 @@ impl CopySource for Copied<'_> {
             Kind::Envelope => children::parse_envelope(bytes).ok()?.inner().ok(),
         });
         if let Some(bundle) = bundle {
+            let above = bundle.decider.owner_chain.iter().map(|h| &h.name);
+            self.places
+                .borrow_mut()
+                .extend(above.chain([&bundle.position.name]).cloned());
             let parts = std::iter::once(&bundle.record).chain(&bundle.aimed);
             for part in parts {
                 match copied_record(part, &bundle.decider) {
@@ -896,8 +923,9 @@ pub fn judge_items(
                 };
                 let area = Copied::new(source.as_ref());
                 let judged = open_copies(&area, &standing);
+                let anchors = area.anchors(&standing.own);
                 let (records, refused) = area.into_records();
-                if let Some(broken) = noted.broken(&anchors_of(&records)) {
+                if let Some(broken) = noted.broken(&anchors) {
                     unread(&mut verdict, broken.line(COPY_STANDING));
                 }
                 copied.extend(records);
