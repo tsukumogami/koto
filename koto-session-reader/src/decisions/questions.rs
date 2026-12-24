@@ -65,8 +65,8 @@ pub trait QuestionHost {
     }
 
     /// Whether the session `name` is in the same tree as `raiser`: they
-    /// reach a common session going up. Only the default
-    /// [`QuestionHost::carry_reach`] asks it, so a host that also takes the
+    /// reach a common session going up. The rules ask it only through the
+    /// default [`QuestionHost::carry_reach`], so a host that also takes the
     /// raiser's linked dispatcher as a holder may answer true for that one.
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
         let _ = (raiser, name);
