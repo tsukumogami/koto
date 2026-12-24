@@ -15,6 +15,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/busy_add.rs"]
+mod busy_add;
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
 #[path = "support/koto_command.rs"]
@@ -23,6 +25,7 @@ mod koto_command;
 use fake_s3::FakeS3;
 use koto::session::owed::{self, OwedClass, OwedObject};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const BUCKET: &str = "koto-version-record";
@@ -258,45 +261,142 @@ fn synced(record: &Value) -> bool {
     record["version"] == record["last_sync_base"]
 }
 
+/// Whether a `koto context add` said its write is kept on this host and not
+/// yet confirmed in the bucket. A refused add can print that too
+/// (`busy_add::refused`), but it kept nothing.
+fn kept_but_unpushed(out: &std::process::Output) -> bool {
+    out.status.code() == Some(3)
+        && !busy_add::refused(out)
+        && serde_json::from_slice::<Value>(&out.stdout)
+            .is_ok_and(|v| v["code"] == "push_owed" && v["applied"] == true)
+}
+
+/// Every add must succeed. One the busy machine kept off the state log past
+/// its wait is run again once the others have ended (`support/busy_add.rs`),
+/// if nothing of it is found on this host or in the bucket.
+///
+/// koto#1199 could still fail this test on a slow machine with no write lost:
+/// an add whose own push went through answers `push_owed` when another add's
+/// push is still pending as it ends.
+///
+/// The adds that said their write was kept are checked before anything else
+/// can fail the test, so a lost write is reported as one whatever else went
+/// wrong. One gap remains: an add that saved its write, lost it and still
+/// said nothing was written looks like a true refusal, and is run again.
 #[test]
 fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
     let f = Fixture::new();
     f.init("s");
-    let children: Vec<_> = (0..20)
-        .map(|i| {
-            let key = format!("k{i:02}.md");
-            f.command(
-                &["context", "add", "s", &key, "--from-file", "note.txt"],
-                &[],
-            )
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap()
-        })
-        .collect();
-    for (i, child) in children.into_iter().enumerate() {
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "concurrent context add {i} on one host failed: {}",
-            describe(&out)
+    let key = |i: usize| format!("k{i:02}.md");
+    let add = |i: usize| {
+        let mut cmd = f.command(
+            &["context", "add", "s", &key(i), "--from-file", "note.txt"],
+            &[],
         );
-    }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        cmd
+    };
+    let children: Vec<_> = (0..20).map(|i| add(i).spawn().unwrap()).collect();
+    let mut outs: Vec<_> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    let ctx = f.key("s", "ctx/");
+    let local_log = || String::from_utf8(f.local_log("s")).unwrap();
+    let note = std::fs::read(f.ws.join("note.txt")).unwrap();
+    let said_kept = |out: &std::process::Output| out.status.success() || kept_but_unpushed(out);
+    // The adds that said their write is kept, when this host lacks its event
+    // or what it added. Asked before the reruns too, since a rerun syncs the
+    // log again.
+    let kept_but_not_here = |outs: &[std::process::Output]| -> Vec<String> {
+        let log = local_log();
+        let ctx = f.session_dir("s").join("ctx");
+        (0..20)
+            .filter(|&i| said_kept(&outs[i]))
+            .map(key)
+            .filter(|k| {
+                busy_add::times_added(&log, k) == 0
+                    || std::fs::read(ctx.join(k)).ok().as_ref() != Some(&note)
+            })
+            .collect()
+    };
+    let mut not_here = kept_but_not_here(&outs);
+    let refused_but_wrote = busy_add::rerun_refused(
+        &mut outs,
+        |i| {
+            let local_ctx = f.session_dir("s").join("ctx");
+            let named_in = |text: Option<Vec<u8>>| {
+                text.is_some_and(|t| {
+                    String::from_utf8_lossy(&t).contains(&format!("\"{}\"", key(i)))
+                })
+            };
+            local_ctx.join(key(i)).exists()
+                || f.s3.object(&format!("{ctx}{}", key(i))).is_some()
+                || named_in(std::fs::read(local_ctx.join("manifest.json")).ok())
+                || named_in(f.s3.object(&format!("{ctx}manifest.json")))
+                || named_in(Some(f.local_log("s")))
+                || named_in(f.s3.object(&f.key("s", "koto-s.state.jsonl")))
+        },
+        |i| add(i).output().unwrap(),
+    );
+    not_here.extend(kept_but_not_here(&outs));
 
     let next = f.next("s", STAY);
+    let in_bucket: BTreeMap<String, Vec<u8>> =
+        f.s3.keys_under(&ctx)
+            .iter()
+            .map(|k| {
+                let bytes = f.s3.object(k).unwrap();
+                (k.strip_prefix(&ctx).unwrap().to_string(), bytes)
+            })
+            .filter(|(k, _)| k != "manifest.json")
+            .collect();
+    let mut logged: Vec<String> = local_log()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["type"] == "context_added")
+        .map(|e| e["payload"]["key"].as_str().unwrap().to_string())
+        .collect();
+    logged.sort();
+    let lost: Vec<String> = (0..20)
+        .filter(|&i| said_kept(&outs[i]))
+        .map(key)
+        .filter(|k| in_bucket.get(k) != Some(&note) || !logged.contains(k))
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "adds that said their write was kept are missing, or the bucket holds other content: \
+         {lost:?}\nbucket: {:?}\nlog: {logged:?}\nthe koto next after the adds: {}",
+        in_bucket.keys(),
+        describe(&next)
+    );
+    assert!(
+        not_here.is_empty(),
+        "adds that said their write was kept have no event, or not their content, on this host: \
+         {not_here:?}"
+    );
+    assert!(
+        refused_but_wrote.is_empty(),
+        "adds {refused_but_wrote:?} said nothing was written, and something was"
+    );
+    for (i, out) in outs.iter().enumerate() {
+        assert!(
+            out.status.success(),
+            "context add {i} on one host failed: {}",
+            describe(out)
+        );
+    }
     assert!(
         next.status.success(),
         "the koto next after the adds failed: {}",
         describe(&next)
     );
 
-    let keys: Vec<String> =
-        f.s3.keys_under(&f.key("s", "ctx/"))
-            .into_iter()
-            .filter(|k| !k.ends_with("/manifest.json"))
-            .collect();
-    assert_eq!(keys.len(), 20, "{keys:#?}");
+    // Each key once, and no other.
+    let all: Vec<String> = (0..20).map(key).collect();
+    assert_eq!(in_bucket.into_keys().collect::<Vec<_>>(), all);
+    assert_eq!(logged, all);
     let local = f.local_version("s");
     let bucket = f.bucket_version("s").expect("the bucket holds the record");
     assert_eq!(bucket["version"], local["version"], "{bucket} / {local}");

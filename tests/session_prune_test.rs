@@ -2173,9 +2173,18 @@ fn a_removed_session_names_the_idle_close_that_released_it() {
     env.init_with("b", &[], &[("KOTO_ANCHOR", anchor.as_str())]);
     env.finish("b", "yes");
     // Past the idle period that stops the anchor and the retention after it.
-    std::thread::sleep(std::time::Duration::from_millis(2300));
+    // The times are set rather than waited for: with a short idle period, a
+    // slow machine could finish b after the anchor's idle close, and b's own
+    // finish would then be what released it.
+    let settings = [
+        ("KOTO_RETENTION_IDLE_PERIOD", "1h"),
+        ("KOTO_RETENTION_KEEP", "1h"),
+    ];
+    let quiet_since = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+    env.set_all_event_times(&anchor, quiet_since);
+    env.set_all_event_times("b", quiet_since);
 
-    let preview = env.ok_env(&["session", "prune"], &IDLE);
+    let preview = env.ok_env(&["session", "prune"], &settings);
     assert_names_release(
         listed_entry(&preview, "remove", "b"),
         "remove",
@@ -2183,7 +2192,7 @@ fn a_removed_session_names_the_idle_close_that_released_it() {
         "idle",
         "b's entry names the idle close that released it",
     );
-    let out = env.ok_env(&["session", "prune", "--apply", "--all"], &IDLE);
+    let out = env.ok_env(&["session", "prune", "--apply", "--all"], &settings);
     assert_names_release(
         listed_entry(&out, "removed", "b"),
         "removed",
