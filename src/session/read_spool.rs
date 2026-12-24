@@ -1,6 +1,7 @@
-//! Reads of a session made with no reader's anchor, and the pulls such reads
-//! make, kept on this host and never in the session's log (koto#428,
-//! koto#431, DESIGN-session-retention.md Decision 5).
+//! Reads of a session made by its own tick's scripts or with no reader's
+//! anchor, and the pulls such reads make outside the tick, kept on this host
+//! and never in the session's log (koto#428, koto#431, koto#1240,
+//! DESIGN-session-retention.md Decision 5).
 //!
 //! A `koto context get` or `exists` logs its read as a `context_read`, so a
 //! visit's reads can be folded into the run journal when the visit closes.
@@ -9,15 +10,22 @@
 //! push of its whole state file for every read, from a host that may not own
 //! the session (koto#412, koto#410). So such a read is appended here instead,
 //! beside the session in the local store, under either backend, and never
-//! pushed. There are two writers: `koto context get` and `exists` spool an
-//! anchorless read themselves (`src/cli/context.rs`), on both backends, and
-//! the cloud backend's `append_event` spools any other anchorless
+//! pushed.
+//!
+//! A read by a script the session's own tick runs is appended here too
+//! (koto#1240). Such a script may read every key many times over, and with a
+//! line in the log per read a long run's log outgrew what koto reads of
+//! another session. The log keeps the reads koto makes itself: a gate's, a
+//! result map's, a decider's.
+//!
+//! There are two writers: `koto context get` and `exists` spool these reads
+//! themselves (`src/cli/context.rs`), on both backends, and the cloud
+//! backend's `append_event` spools any other anchorless
 //! `context_read` made outside the session's own tick, as a backstop for a
 //! caller that doesn't route its reads. `koto context get` and `exists` also
-//! spool a read whose reader's anchor is the session or holds it, since it
-//! runs outside the session's tick. Only a read in the session's own tick
-//! goes into its log; a read another agent session's anchor records of it
-//! goes into that anchor's log.
+//! spool a read whose reader's anchor is the session or holds it. A read
+//! another agent session's anchor records of it goes into that anchor's
+//! log.
 //!
 //! A read of a key another host changed downloads it into this host's local
 //! store first, and the cloud backend records that pull as a `context_added`
@@ -31,7 +39,9 @@
 //! line per read or pull, `{"timestamp": ..., "type": "context_read" |
 //! "context_added", "payload": {...}}`, an event line without a `seq`,
 //! appended by whichever process read. It is host-local: nothing uploads
-//! it, and a read made on another host isn't in it.
+//! it, and a read made on another host isn't in it. So when one visit's
+//! ticks run on two hosts, the host that closes the visit doesn't count the
+//! reads the other's scripts made.
 //!
 //! So the spool holds `context_added` lines as well as reads, and [`read`]
 //! skips them on purpose: its callers fold every line it returns as a read,
@@ -40,12 +50,11 @@
 //!
 //! [`read`] is its one reader of reads and [`append`] its one writer
 //! function, which two production call sites use: the read routing of
-//! `koto context get` and `koto context exists` for an anchorless read, on
-//! either backend, and the cloud backend's `append_event` in
-//! `crate::session::cloud`, for reads and pulls. Whatever consumes these reads (today the run
-//! journal's visit fold, `crate::telemetry`) goes through `read`, so the
-//! spool can move or change shape by changing these two functions and both
-//! call sites.
+//! `koto context get` and `koto context exists`, on either backend, and the
+//! cloud backend's `append_event` in `crate::session::cloud`, for reads and
+//! pulls. Whatever consumes these reads (today the run journal's visit fold,
+//! `crate::telemetry`) goes through `read`, so the spool can move or change
+//! shape by changing these two functions and both call sites.
 //! A line names no session: the spool's place beside the session says
 //! which, so a move that keeps reads elsewhere adds the session to the
 //! line and to `read`'s arguments.
@@ -67,9 +76,8 @@ pub const SPOOL_FILE: &str = "context-reads.jsonl";
 /// The event type of a spooled read, the only lines [`read`] returns.
 const CONTEXT_READ: &str = "context_read";
 
-/// Whether `payload` belongs in the spool rather than the read session's
-/// log, when anything but the session's own tick logs it: a read with no
-/// reader's anchor (`session` unset), or the pull a read made (a
+/// Whether `payload` may go in the spool: a read that names no other
+/// session (`session` unset), or the pull a read made (a
 /// `context_added` written by `sync`). A read that names the session it
 /// read is an anchor's own record and goes into that anchor's log.
 pub fn spooled(payload: &EventPayload) -> bool {
@@ -102,10 +110,12 @@ struct SpoolHead {
 
 /// Append `payload`, made at `timestamp`, to the spool of the session whose
 /// local directory is `session_dir`. A payload [`spooled`] doesn't accept is
-/// refused: only anchorless reads and their pulls go here.
+/// refused: an anchor's record of another session's read never goes here.
 pub fn append(session_dir: &Path, timestamp: &str, payload: &EventPayload) -> anyhow::Result<()> {
     if !spooled(payload) {
-        anyhow::bail!("only an anchorless context_read or a sync context_added is spooled");
+        anyhow::bail!(
+            "only a context_read that names no session or a sync context_added is spooled"
+        );
     }
     // A read from a process whose store isn't the session's is of a copy
     // only this host holds: it is served, but leaves the directory as it

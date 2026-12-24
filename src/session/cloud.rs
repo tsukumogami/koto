@@ -7014,11 +7014,11 @@ impl SessionBackend for CloudBackend {
         // passes over `sync` writes (`crate::engine::clear_on_entry`).
         //
         // For reads this is the backstop for a caller that doesn't route
-        // them. `koto context get` and `exists` do: they spool a read made
-        // outside `id`'s own tick themselves, send a read made in it through
-        // `append_own_read`, which skips this, and write a read from another
-        // agent session into the reader's anchor, carrying the session it
-        // read in `session`.
+        // them. `koto context get` and `exists` do: they spool a read
+        // themselves, one made in `id`'s own tick included, and write a read
+        // from another agent session into the reader's anchor, carrying the
+        // session it read in `session`. The reads koto makes itself in `id`'s
+        // own tick (gates, result maps) pass here and go into the log.
         // That one is the anchor's own write and goes into its log like any
         // other; `read_spool::spooled` is false for it.
         if crate::session::read_spool::spooled(payload) && !self.is_own_tick(id) {
@@ -7045,18 +7045,6 @@ impl SessionBackend for CloudBackend {
             timestamp,
             crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
         )
-    }
-
-    /// The read ran in `id`'s own tick, as its reader judged: into the log
-    /// and pushed, like any event, with no spool backstop.
-    fn append_own_read(
-        &self,
-        id: &str,
-        payload: &crate::engine::types::EventPayload,
-        timestamp: &str,
-    ) -> anyhow::Result<()> {
-        self.local_guard(id)?;
-        self.append_logged(id, payload, timestamp)
     }
 
     fn read_events(

@@ -968,7 +968,9 @@ the reading host's spool (`context-reads.jsonl` beside the read session,
 read only through `session::read_spool::read`, which the run journal's fold
 also uses), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
-cross-session writer koto#412 tracked.
+cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
+own tick's scripts make go to the spool as well, so its log doesn't grow with
+them.
 
 #### Alternatives Considered
 

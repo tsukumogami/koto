@@ -117,17 +117,15 @@ fn assigned_value(events: Option<&[Event]>, key: &str) -> Option<String> {
 /// (DESIGN-session-retention.md, Decision 5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadLogTarget {
-    /// The session read: the read runs inside the session's own tick (a
-    /// gate script or default action reading its own session).
-    Session,
     /// The reader's anchor, naming the session read in the event's
     /// `session` field, so the session read stays byte-identical.
     Anchor(String),
-    /// Outside the session's own tick with no other agent session reading:
-    /// `KOTO_ANCHOR` is unset, names no anchor here, or names an anchor
-    /// that is the session read or holds it. Recorded by
-    /// [`record_anchorless_read`].
-    Anchorless,
+    /// The read spool beside the session read, on the reading host: the
+    /// read runs inside the session's own tick (a gate script or default
+    /// action reading its own session), or no other agent session reads
+    /// (`KOTO_ANCHOR` is unset, names no anchor here, or names an anchor
+    /// that is the session read or holds it). Recorded by [`spool_read`].
+    Spool,
 }
 
 /// The reader's anchor `koto context get` and `exists` log by: the
@@ -141,13 +139,16 @@ pub fn reader_anchor() -> Option<String> {
 ///
 /// | Reader anchor | Logged in |
 /// |---|---|
-/// | any, from a command `session`'s own tick runs (a gate script's read) | the session read |
-/// | names an existing anchor that is `session`, or that holds `session` (`session` carries `koto/links/held-by/<anchor>`) | [`ReadLogTarget::Anchorless`] |
+/// | any, from a command `session`'s own tick runs (a gate script's read) | [`ReadLogTarget::Spool`] |
+/// | names an existing anchor that is `session`, or that holds `session` (`session` carries `koto/links/held-by/<anchor>`) | [`ReadLogTarget::Spool`] |
 /// | names an existing anchor otherwise | the reader's anchor |
-/// | unset, or names no existing anchor | [`ReadLogTarget::Anchorless`] |
+/// | unset, or names no existing anchor | [`ReadLogTarget::Spool`] |
 ///
-/// Only the session's own tick appends to the session it reads, so a read
-/// outside that tick leaves the session byte-identical whoever runs it.
+/// None of these reads is recorded in the log of the session it reads, its
+/// own tick's included: a script koto runs may read every key many times
+/// over, and a line in the log per read is what let a run's log outgrow
+/// what koto reads (koto#1240). The reads koto makes itself (gates, result
+/// maps, a decider) don't come through here, and stay in the log.
 /// Nothing here writes to a session's log or context, and the read
 /// session's header and manifest are read in place. Under the cloud backend
 /// the held-by check may refresh the host-local sync cache beside the read
@@ -161,22 +162,22 @@ pub fn read_log_target(
     use crate::session::links::{link_key, LinkKind};
 
     if crate::engine::reentrancy::enclosing_tick().as_deref() == Some(session) {
-        return ReadLogTarget::Session;
+        return ReadLogTarget::Spool;
     }
     let Some(anchor) = reader_anchor else {
-        return ReadLogTarget::Anchorless;
+        return ReadLogTarget::Spool;
     };
     if !crate::session::anchor::is_anchor(backend, anchor) {
-        return ReadLogTarget::Anchorless;
+        return ReadLogTarget::Spool;
     }
     if anchor == session || store.ctx_exists(session, &link_key(LinkKind::HeldBy, anchor)) {
-        return ReadLogTarget::Anchorless;
+        return ReadLogTarget::Spool;
     }
     ReadLogTarget::Anchor(anchor.to_string())
 }
 
-/// Append a `koto context get`/`exists` read to the log [`read_log_target`]
-/// picks, as `reader: "cli"`, best-effort, naming the state `events` (the
+/// Append a `koto context get`/`exists` read where [`read_log_target`]
+/// says, as `reader: "cli"`, best-effort, naming the state `events` (the
 /// read session's log) ends in. A read with no log behind it (`events` is
 /// `None`) logs nothing. A read recorded in the reader's anchor carries the
 /// session it read in `session`; an append that fails there warns on
@@ -194,14 +195,6 @@ fn log_cli_read(
     };
     let state = derive_state_from_log(events).unwrap_or_default();
     match read_log_target(store, backend, session, reader_anchor) {
-        ReadLogTarget::Session => {
-            // A read in the session's own tick: into the session's log on
-            // every backend, which `append_own_read` tells the cloud backend
-            // so it logs the read rather than spooling it.
-            context_log::append_best_effort(&read.into_event(READER_CLI, &state, None), |p| {
-                backend.append_own_read(session, p, &crate::engine::types::now_iso8601())
-            });
-        }
         ReadLogTarget::Anchor(anchor) => {
             context_log::append_to_session_best_effort(
                 backend,
@@ -209,24 +202,27 @@ fn log_cli_read(
                 &read.into_anchor_event(READER_CLI, &state, session),
             );
         }
-        ReadLogTarget::Anchorless => {
-            record_anchorless_read(backend, session, &read.into_event(READER_CLI, &state, None));
+        ReadLogTarget::Spool => {
+            spool_read(backend, session, &read.into_event(READER_CLI, &state, None));
         }
     }
 }
 
-/// Record a read of `session` made outside its own tick by no other agent
-/// session (no reader's anchor, or one that is or holds `session`): the one
-/// place the anchorless row is written, on either backend.
+/// Record a read of `session` made by its own tick's scripts, or by no
+/// other agent session (no reader's anchor, or one that is or holds
+/// `session`): the one place [`ReadLogTarget::Spool`] is written, on either
+/// backend.
 ///
 /// It goes into the reading host's read spool beside the session's local
 /// copy ([`crate::session::read_spool`]), never into the session's log, so
 /// a read from a bare shell writes nothing of the session it read
-/// (koto#412). The spool never leaves the host, counts as no session's
-/// activity, and is read back only through `read_spool::read`, which the
-/// run journal's visit fold uses. Best-effort: a spool that can't be
-/// appended to warns on stderr and the read goes on.
-fn record_anchorless_read(backend: &dyn SessionBackend, session: &str, payload: &EventPayload) {
+/// (koto#412) and a tick's scripts don't grow the log by reading
+/// (koto#1240). The append takes no lock, so no read waits on one. The
+/// spool never leaves the host, counts as no session's activity, and is read
+/// back only through `read_spool::read`, which the run journal's visit fold
+/// uses. Best-effort: a spool that can't be appended to warns on stderr and
+/// the read goes on.
+fn spool_read(backend: &dyn SessionBackend, session: &str, payload: &EventPayload) {
     let dir = backend.session_dir(session);
     context_log::append_best_effort(payload, |p| {
         crate::session::read_spool::append(&dir, &crate::engine::types::now_iso8601(), p)
@@ -244,8 +240,8 @@ fn record_anchorless_read(backend: &dyn SessionBackend, session: &str, payload: 
 ///
 /// The read is logged as a `context_read` (`reader: "cli"`, `access:
 /// "content"`) when `events` holds the session's log, including a read of an
-/// absent key, which still fails the command. It goes into the session's
-/// log or the reader's anchor, as [`read_log_target`] decides for
+/// absent key, which still fails the command. It goes into the read spool
+/// or the reader's anchor, as [`read_log_target`] decides for
 /// `reader_anchor`.
 pub fn handle_get(
     store: &dyn ContextStore,
@@ -875,7 +871,7 @@ mod tests {
 
         assert_eq!(
             read_log_target(&backend, &backend, "s", Some("anchor-own")),
-            ReadLogTarget::Anchorless
+            ReadLogTarget::Spool
         );
         read_both(&backend, dir.path(), Some("anchor-own"));
         assert_eq!(files(&dir.path().join("anchor-own")), anchor_before);
@@ -886,7 +882,7 @@ mod tests {
         // An anchor reading itself outside its tick is anchorless too.
         assert_eq!(
             read_log_target(&backend, &backend, "anchor-own", Some("anchor-own")),
-            ReadLogTarget::Anchorless
+            ReadLogTarget::Spool
         );
     }
 
@@ -992,7 +988,7 @@ mod tests {
         for anchor in [None, Some("no-such-anchor"), Some("plain"), Some("s")] {
             assert_eq!(
                 read_log_target(&backend, &backend, "s", anchor),
-                ReadLogTarget::Anchorless,
+                ReadLogTarget::Spool,
                 "{anchor:?}"
             );
         }

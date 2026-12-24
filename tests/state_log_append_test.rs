@@ -134,8 +134,8 @@ fn setup(dir: &Path) {
 }
 
 /// One writer of each kind, by index: a context write (small event), a
-/// context read (small event, written by a reader), and a decision (an event
-/// of more than 20 KB).
+/// context read (a small line in the read spool, not in the log), and a
+/// decision (an event of more than 20 KB).
 fn writer(dir: &Path, i: usize) -> StdCommand {
     let key = format!("k{i}");
     let args: Vec<&str> = match i % 3 {
@@ -146,8 +146,7 @@ fn writer(dir: &Path, i: usize) -> StdCommand {
     let mut cmd = koto(dir);
     if i % 3 == 1 {
         // A reader carries the tick's marker naming `s`, as a command `s`'s
-        // own tick runs does, so its read appends to `s`'s log: a read
-        // outside the tick would go to the host's read spool instead.
+        // own tick runs does.
         cmd.env("KOTO_TICK_SESSION", "s");
     }
     cmd.args(&args);
@@ -293,10 +292,15 @@ fn parallel_writers_of_different_sizes_never_share_a_line() {
         count(&events, "context_added") - count(&before, "context_added"),
         per_kind
     );
-    assert_eq!(
-        count(&events, "context_read") - count(&before, "context_read"),
-        per_kind
-    );
+    // The reads are whole lines of the read spool, and none is in the log.
+    assert_eq!(count(&events, "context_read"), 0);
+    let spool = std::fs::read_to_string(log_path(dir).with_file_name("context-reads.jsonl"));
+    let reads: Vec<Value> = spool
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(count(&reads, "context_read"), per_kind);
     assert_eq!(count(&events, "decision_recorded"), per_kind);
 }
 
@@ -358,7 +362,8 @@ fn writers_killed_mid_append_never_merge_two_events() {
 
 /// The state a writer killed between its line and its newline leaves, which
 /// is how the merge in koto#419 began: the log ends in a complete event with
-/// no newline. Twenty writers then append at once. The first of them must
+/// no newline. Twenty writers then append at once, beside ten readers, whose
+/// lines go to the read spool. The first writer must
 /// start a new line rather than continue that one.
 #[test]
 fn an_event_left_without_its_newline_still_gets_a_line_of_its_own() {
@@ -369,7 +374,7 @@ fn an_event_left_without_its_newline_still_gets_a_line_of_its_own() {
     let content = std::fs::read_to_string(&log).unwrap();
     std::fs::write(&log, content.strip_suffix('\n').unwrap()).unwrap();
 
-    let outs = run_writers(dir, 0..20);
+    let outs = run_writers(dir, 0..30);
     let events = assert_one_event_per_line(&log);
     for (i, out) in &outs {
         assert_writer_ok(*i, out);

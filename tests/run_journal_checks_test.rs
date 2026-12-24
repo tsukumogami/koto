@@ -3796,6 +3796,162 @@ fn context_reads_are_written_once_per_visit_before_the_record_that_ends_it() {
     assert_eq!(kinds(&env.records("ctx")).last(), Some(&"state_entered"));
 }
 
+/// Two states whose gate script reads `note`, `rounds` times with `context
+/// get` and as often with `context exists`, then wait for evidence.
+const SCRIPT_READS: &str = r#"---
+name: journal-script-reads
+version: "1.0"
+initial_state: one
+states:
+  one:
+    accepts:
+      go: {type: enum, required: true, values: [move]}
+    gates:
+      script:
+        type: command
+        command: "i=0; while [ $i -lt $(cat rounds) ]; do KOTO get $KOTO_TICK_SESSION note >/dev/null && KOTO exists $KOTO_TICK_SESSION note || exit 1; i=$((i+1)); done"
+    transitions:
+      - target: two
+        when: {go: move}
+  two:
+    accepts:
+      go: {type: enum, required: true, values: [move]}
+    gates:
+      script:
+        type: command
+        command: "i=0; while [ $i -lt $(cat rounds) ]; do KOTO get $KOTO_TICK_SESSION note >/dev/null && KOTO exists $KOTO_TICK_SESSION note || exit 1; i=$((i+1)); done"
+    transitions:
+      - target: done
+        when: {go: move}
+  done:
+    terminal: true
+---
+
+## one
+
+One.
+
+## two
+
+Two.
+
+## done
+
+Done.
+"#;
+
+impl Env {
+    /// The reads in `name`'s read spool, as written.
+    fn spooled(&self, name: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.session_dir(name).join("context-reads.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    /// Move `name`'s spooled reads into its log, each with the next `seq`:
+    /// what a koto that logged a tick's own script reads left behind.
+    fn as_an_older_koto_logged(&self, name: &str) {
+        let mut seq = self.last_seq(name);
+        let mut log = std::fs::read_to_string(self.state_path(name)).unwrap();
+        for read in self.spooled(name) {
+            seq += 1;
+            log.push_str(&format!(
+                "{{\"seq\":{seq},\"timestamp\":{},\"type\":\"context_read\",\"payload\":{}}}\n",
+                read["timestamp"], read["payload"]
+            ));
+        }
+        std::fs::write(self.state_path(name), log).unwrap();
+        std::fs::remove_file(self.session_dir(name).join("context-reads.jsonl")).unwrap();
+    }
+}
+
+/// A tick's own script reads count once each in the visit they were made in,
+/// whether they are in the read spool, where koto puts them, in the log,
+/// where an older koto put them (koto#1240), or some in each because koto was
+/// upgraded in the middle of the visit or between two. The figures are the
+/// ones a log holding all of them gives.
+#[test]
+fn script_reads_count_once_per_visit_across_an_upgrade() {
+    // Which of the three reading ticks an older koto ran: the first two are
+    // in the visit to `one`, the third in the visit to `two`.
+    for (name, older) in [
+        ("all-new", [false, false, false]),
+        ("mid-visit", [true, false, false]),
+        ("between", [true, true, false]),
+        ("all-old", [true, true, true]),
+    ] {
+        let env = Env::new();
+        let dir = env.work.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let koto = koto_command::koto_bin();
+        let t = env.template(
+            &dir,
+            &SCRIPT_READS.replace("KOTO ", &format!("{} context ", koto.display())),
+        );
+        env.ok_in(&dir, &["init", name, "--template", t.to_str().unwrap()]);
+        let tick = |rounds: usize, data: Option<&str>| {
+            std::fs::write(dir.join("rounds"), rounds.to_string()).unwrap();
+            let mut args = vec!["next", name, "--no-cleanup"];
+            args.extend(data.iter().flat_map(|d| ["--with-data", d]));
+            env.koto_in(&dir, &args)
+        };
+        let go = Some(r#"{"go": "move"}"#);
+        let (a, b) = (planted("a"), planted("b"));
+
+        env.add(&dir, name, "note", &a);
+        tick(3, None);
+        if older[0] {
+            env.as_an_older_koto_logged(name);
+        }
+        env.add(&dir, name, "note", &b);
+        tick(4, None);
+        if name == "mid-visit" {
+            // The visit's reads really are in both places.
+            let cli = |e: &&Value| e["payload"]["reader"] == "cli";
+            assert_eq!(env.events(name).iter().filter(cli).count(), 6);
+            assert_eq!(env.spooled(name).len(), 8);
+        }
+        if older[1] {
+            env.as_an_older_koto_logged(name);
+        }
+        let moved = tick(0, go);
+        assert!(moved.stdout.contains("\"two\""), "{}", moved.stdout);
+        tick(2, None);
+        if older[2] {
+            env.as_an_older_koto_logged(name);
+        }
+        let done = tick(0, go);
+        assert!(done.stdout.contains("\"done\""), "{}", done.stdout);
+
+        let got: Vec<Value> = env
+            .context_records(name)
+            .iter()
+            .map(|r| {
+                serde_json::json!([
+                    r["koto.state"],
+                    r["koto.context.key"],
+                    r["koto.context.reader"],
+                    r["koto.context.access"],
+                    r["koto.context.read_count"],
+                    r["koto.context.present_count"],
+                    r["koto.context.first_hash"],
+                    r["koto.context.last_hash"],
+                ])
+            })
+            .collect();
+        let (a, b) = (sha256_hex(&a), sha256_hex(&b));
+        let expected = serde_json::json!([
+            ["one", "note", "cli", "content", 7, 7, a, b],
+            ["one", "note", "cli", "presence", 7, 7, a, b],
+            ["two", "note", "cli", "content", 2, 2, b, b],
+            ["two", "note", "cli", "presence", 2, 2, b, b],
+        ]);
+        assert_eq!(Value::from(got), expected, "{name}");
+    }
+}
+
 /// A cancel writes the open visit's reads right before `cancelled`, and a
 /// read after the cancel writes nothing.
 #[test]

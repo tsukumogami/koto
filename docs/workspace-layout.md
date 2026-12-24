@@ -224,8 +224,8 @@ change in any release:
   `_run_journal.jsonl`, whose own reader rules are in
   `docs/reference/run-journal.md`;
 - the read spool, `<session dir>/context-reads.jsonl`, one line per
-  `koto context get` or `koto context exists` read made outside the
-  session's own tick, kept on this host;
+  `koto context get` or `koto context exists` read of the session, its own
+  scripts' included, kept on this host;
 - finished records, `<sessions dir>/.finished/<name>.json`;
 - the owed mark, `<session dir>/.continued-by-owed`;
 - the unchecked mark, `<session dir>/.copies-unchecked`.

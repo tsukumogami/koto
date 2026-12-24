@@ -923,14 +923,18 @@ journal lines off the host; a tool that does must leave out every
 
 ### Reads from another agent session
 
-A `koto context get` or `koto context exists` outside the session read's own
-tick with no reader's anchor (`KOTO_ANCHOR` unset, or naming no anchor here),
-or with an anchor that is the session read or holds it, goes to this host's
-read spool beside the session read, not to its log. A visit's sum reads the
+A `koto context get` or `koto context exists` that the session's own tick
+runs (in a gate script, say), one with no reader's anchor (`KOTO_ANCHOR`
+unset, or naming no anchor here), and one with an anchor that is the session
+read or holds it all go to this host's read spool beside the session read,
+not to its log. A visit's sum reads the
 session's log and its spool together, merged by timestamp: a spooled read
 made at or after the event the visit's window starts from counts in that
 visit, in first-read order with the log's reads. The spool is never sent
-anywhere and holds only reads made on this host.
+anywhere and holds only reads made on this host, so when a visit's ticks run
+on two hosts, the host that closes the visit doesn't count the reads the
+other host's scripts made. A log an older koto wrote can hold its scripts'
+reads itself; the sum counts each read once, wherever it is.
 
 A `koto context get` or `koto context exists` run from another agent
 session (one whose `KOTO_ANCHOR` names an anchor that doesn't hold the

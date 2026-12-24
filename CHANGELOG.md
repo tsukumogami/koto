@@ -164,6 +164,18 @@ to `0.9.x`).
   session's own log should read the run journal's `context_reads` records,
   which fold in spooled reads, or the spool through
   `koto::session::read_spool::read`.
+- **A session's own scripts no longer grow its log by reading context.** A
+  `koto context get` or `koto context exists` that a gate script or default
+  action runs on its own session records its `context_read` in the host-local
+  read spool, `context-reads.jsonl`, as an anchorless read already did. A run
+  whose scripts poll could otherwise outgrow what koto reads of another
+  session, and gates that look at it then refuse. Reads koto makes itself
+  (gates, result maps, deciders) stay in the log, older logs read as before,
+  and the run journal's `context_reads` count both. Two things change for a
+  reader: a tool that joins a script's read to a write by its place in the
+  log finds no such line and joins by timestamp and hash instead, and when a
+  visit's ticks run on two hosts, the host that closes it doesn't count the
+  other's script reads (koto#1240).
 - **The koto-skills plugin now registers a SessionStart hook.**
   `hooks/session-start.sh` runs at every agent session start, resume,
   compaction and `/clear`. With a koto older than the anchor verbs it opens

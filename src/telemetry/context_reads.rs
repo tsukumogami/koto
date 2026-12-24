@@ -7,10 +7,13 @@
 //! out of the log bytes the commit already read under its lock and writes
 //! one record per distinct (key, reader, access) tuple, in first-read
 //! order. Nothing is kept between processes, because the session's log
-//! already holds the event that opened the visit and every read its own
-//! tick made, and the read spool beside it (`crate::session::read_spool`)
-//! holds the reads this host made outside the tick with no other agent
-//! session's anchor (none, or the session's own), under either backend.
+//! already holds the event that opened the visit and every read koto made
+//! itself (a gate's, a result map's), and the read spool beside it
+//! (`crate::session::read_spool`) holds the `koto context get` and `exists`
+//! reads made on this host by the session's own scripts or with no other
+//! agent session's anchor, under either backend. A log written by a koto
+//! before koto#1240 holds its scripts' reads too; each read is in one of the
+//! two places, so folding both counts it once.
 //!
 //! The fold holds at most [`MAX_TUPLES`] tuples and one overflow counter,
 //! however long the visit is, and parses only the lines whose type word is
@@ -85,10 +88,10 @@ pub(super) fn fold(log: &str, visit_seq: u64) -> Option<Fold> {
 
 /// [`fold`], with the visit's reads this host spooled beside the session
 /// (`crate::session::read_spool`, read through its one reader) folded in
-/// too: the reads made with no reader's anchor, which both backends keep
-/// out of the log (and, under the cloud backend, any other read made outside
-/// the session's own tick by a caller that doesn't route its reads). A
-/// spooled read belongs to the visit
+/// too: the reads its own tick's scripts made and those made with no
+/// reader's anchor, which both backends keep out of the log (and, under the
+/// cloud backend, any other read made outside the session's own tick by a
+/// caller that doesn't route its reads). A spooled read belongs to the visit
 /// when it was made at or after the event the window starts from. Log and
 /// spool reads are folded in time order, so first-read order holds across
 /// both.
