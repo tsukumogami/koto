@@ -441,14 +441,14 @@ fn an_imports_source_stays_alive_while_its_script_only_reads() {
     }
 }
 
-/// The read is refused by the log, so it's kept in the spool instead.
+/// It goes into one place or neither, so no visit counts a read twice.
 #[test]
-fn a_read_the_log_refuses_goes_into_the_spool() {
+fn a_read_an_imports_source_refuses_is_not_spooled_instead() {
     let w = World::new(true);
     let mut tick = w.tick();
     w.import();
     tick.read();
-    assert_eq!((w.logged_reads(), w.spooled_reads()), (0, 1));
+    assert_eq!((w.logged_reads(), w.spooled_reads()), (0, 0));
     assert!(!w.source_alive());
 }
 
