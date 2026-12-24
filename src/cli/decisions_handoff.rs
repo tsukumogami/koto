@@ -293,6 +293,7 @@ fn run(
     let own = crate::decisions::read::read_session(backend, recorder);
     let earlier = same_act(&own, &act, sid, did, identity);
     if let Some(Earlier::Done(item, moot)) = &earlier {
+        record_item_wait(backend, recorder, item.as_ref());
         let (lost, overtaken) = standing(backend, &source, recorder, sid, &question, moot);
         let standing = Standing {
             lost_to: lost.as_ref(),
@@ -555,6 +556,7 @@ fn run(
         Ok(bodies) => bodies,
         Err(earlier) => {
             let (item, moot) = *earlier;
+            record_item_wait(backend, recorder, item.as_ref());
             let (lost, overtaken) = standing(backend, &source, recorder, sid, &question, &moot);
             let standing = Standing {
                 lost_to: lost.as_ref(),
@@ -582,6 +584,7 @@ fn run(
             super::decisions::ring_addressee(backend, &r);
         }
     }
+    record_item_wait(backend, recorder, item.as_ref());
 
     // Judged again, as every read will judge it: another session's close
     // written first wins, and a losing inherit withdraws its own item.
@@ -750,6 +753,27 @@ enum Earlier {
     Done(Option<DecisionBody>, DecisionBody),
     /// An inherit's item is there and its moot isn't.
     ItemOnly(DecisionBody),
+}
+
+/// Record in the path index that a taken-over question waits on its
+/// addressee, as a raise does, so `koto session needed` keeps the addressee's
+/// directory once the child is gone. Best effort: a row that can't be written
+/// never fails the act. Repeating a finished inherit records it again, which
+/// restores a row the first run was stopped before writing. A dismissal has
+/// no item and records nothing.
+fn record_item_wait(backend: &Backend, recorder: &str, item: Option<&DecisionBody>) {
+    let Some(item) = item else { return };
+    if let Some(Recipient::Session(to) | Recipient::Anchor(to)) = questions::recipient_of(item) {
+        crate::session::path_index::record_waits(
+            backend.local_base_dir(),
+            &crate::session::path_index::Wait {
+                raiser: recorder.to_string(),
+                raiser_id: item.session.id.clone(),
+                decision: item.id.clone(),
+                recipient: to,
+            },
+        );
+    }
 }
 
 fn same_act(own: &[Entry], act: &Act, sid: &str, did: &str, identity: &str) -> Option<Earlier> {

@@ -245,8 +245,9 @@ interval and not by the rebuild's.
 
 #### Alternatives Considered
 
-**Leave it to the rebuild.** Rejected: a rebuild runs only on a damaged or
-oversized index, so the cost could last indefinitely.
+**Leave it to the rebuild.** Rejected: a rebuild runs only on an index
+that is damaged, oversized or an older koto's, so the cost could last
+indefinitely.
 
 ### Decision 7 (amends the merged design's decision 7): Run the bucket walks concurrently
 
@@ -388,6 +389,101 @@ copies' own files, as `needed()` does through `Graph` and `held()`, and the
 bucket walk reads it through `parse_relation`. The effort that removes the
 continues relation touches those three writers, the two row types, `held()`
 and `bucket::member`, and nothing else in the index.
+
+### Where the index and the questions meet
+
+A question one session raises to another keeps the other's directory while
+it's open, and nothing in the addressee's own files says so. A `waits` row
+does: `{"v":1,"t":"waits","raiser":...,"raiser_id":...,"decision":...,"recipient":...}`.
+`needed` then reads the raiser's store to see whether the question is still
+open.
+
+- **A raise** appends its row under the shared lock when there is an index or
+  a lock file, after the question itself is written. When the row can't be
+  written, it touches the raiser's state log, so the raiser is read.
+- **A rebuild** works every row out from the raisers' own decision records on
+  this host, and copies nothing from the index it replaces. So an index built
+  after a question was raised, or deleted and built again, holds the same rows
+  as one that was there all along. Closed questions get a row too.
+- **A refresh** does the same for each session it vouches for again, before
+  the witness, and appends only the rows the index lacks. If another process
+  replaced the index after the refresh read it, the refresh appends nothing:
+  the new file may lack a row it would skip.
+- **Records that can't be read** (an area that can't be listed, or one entry
+  that can't be parsed) leave the session without a witness. It's read on
+  every call, and the answer is the one the full scan gives. A rebuild still
+  writes rows for the questions it could read; a refresh writes none.
+- **An answer** is kept by the session that gave it. After a question was
+  passed on, that may be a session neither the raiser nor the addressee leads
+  to, so the closure also takes every session with a `koto/aimed/<raiser id>/`
+  directory for a raiser whose question names, or came from, a candidate, or
+  came from a session a candidate's run continues. Those last two are read from
+  the sessions' records and not from the rows, since a session without a witness
+  may have questions and no rows.
+
+A raise during a rebuild isn't lost. The question is on disk before the raise
+looks for the index. A rebuild that starts later reads it. One already running
+holds the lock: the raise waits up to two seconds and appends its row to the
+new index, or gives up and touches the raiser's log, which no longer matches
+the witness the rebuild took.
+
+**Cost.** A rebuild opens every decision record in the store, on at most eight
+threads, and `koto next` pays for it when the index is missing or came from an
+older koto. Medians on a store of 9,500 sessions holding 65,360 decision
+records, on ext4 with everything in the page cache, 32 cores and a load average
+near 13:
+
+| Command | Before | After |
+|---------|--------|-------|
+| `koto session path-index rebuild` | 0.54 s | 0.36 s |
+| `koto next`, refresh due | 1.54 s | 1.53 s |
+| `koto next`, no index | 1.94 s | 1.74 s |
+| `koto next`, an older koto's index | | 1.83 s |
+| `koto session needed` from the index | 0.07 s | 0.16 s |
+
+`needed` costs more because the index now holds a row per question, and because
+the search for answers lists `koto/aimed` in every session. Held to one core,
+the rebuild takes 1.74 s and the `koto next` that meets an older index 3.01 s;
+on four cores, 0.50 s and 1.92 s. A cold page cache wasn't measured.
+
+**Older kotos.** A rebuild from before this section copied the question rows
+from the index it replaced and never read the questions, so a row that was
+never written stayed lost. Its witnesses say nothing about questions. A witness
+written now carries `"waits": true`, and one without it counts as no witness:
+the session is read on every call until a refresh vouches for it. When an index
+holds only unmarked witnesses, the next refresh of `koto next` rebuilds it
+instead. Until then `needed` reads every session, which takes about as long as a
+full scan.
+
+The mark is a field because of how an older koto reads the file. It skips a
+field it doesn't know, but refuses the whole index over an unknown row type or
+format version, and the index it then rebuilds has none of the question rows.
+With the mark on the witness it reads the new index, copies the rows forward
+when it rebuilds, and writes its own witnesses without the mark, so a mark is
+never carried onto a session whose questions weren't read. An older koto
+doesn't rebuild a newer one's index for being newer. A newer koto rebuilds an
+older one's once, at the first refresh that finds no witness it can count.
+
+An older koto still trusts any index it can read, so it answers "not needed" for
+the addressee of a question whose row the index lacks. That happens when:
+
+- the question was raised while there was no index, or the index was deleted
+  since, and an older koto built the one in use;
+- the row was never written, and an older koto's refresh vouched for the raiser
+  again;
+- an older koto took the question over with `koto decisions inherit`, which
+  wrote no row.
+
+A rebuild by a newer koto restores all of these rows. Until every koto on a
+machine is updated, the older one can miss such a question.
+
+**Taking a question over.** `koto decisions inherit` raises the question again in
+the session that takes it over, so it records a row as a raise does. Without it,
+the addressee's directory read as not needed once the child's session was gone.
+Repeating a finished `inherit` records the row again. A raise that is killed
+after its question is written and before its row is has no such repeat: its row
+comes back with the next rebuild, or with a refresh once the raiser's state log
+has changed.
 
 ### Measurement harness
 
