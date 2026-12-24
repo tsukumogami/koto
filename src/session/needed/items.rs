@@ -51,7 +51,7 @@ use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{fence_key, Entry};
 use crate::decisions::route::{self, Responsible, StoreReads};
-use crate::decisions::standing::Index;
+use crate::decisions::standing::{Index, QuestionIndex};
 use crate::session::local::LocalBackend;
 use crate::session::path_index::Wait;
 use crate::session::Backend;
@@ -360,11 +360,9 @@ pub fn judge_items(
         .filter_map(|(s, e)| e.as_ref().ok().map(|e| (s.clone(), e.clone())))
         .collect();
     // What a session recorded after it was superseded closes nothing, as
-    // `koto decisions history` reads it. The raisers are left out: a
-    // question one of them raised that late still keeps the path.
-    let raisers: BTreeSet<&String> = candidates.values().flatten().map(|(_, _, r)| r).collect();
+    // `koto decisions history` reads it.
     let mut cutoffs: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for s in sessions.keys().filter(|s| !raisers.contains(s)) {
+    for s in sessions.keys() {
         let dir = crate::session::SessionBackend::session_dir(backend, s);
         if let Ok(Some(m)) = marker::read(&dir.join("ctx")) {
             cutoffs.insert(fence_key(backend, s), m.decisions_through);
@@ -374,10 +372,18 @@ pub fn judge_items(
     let runs = Runs::new(backend);
     let open = |raiser: &str, identity: &str| -> bool {
         sessions.get(raiser).into_iter().flatten().any(|e| match e {
-            Entry::Decision(b) => {
-                questions::identity(b) == identity && questions::is_open(&index, &runs, b)
+            Entry::Decision(b) if questions::identity(b) == identity => {
+                if index.after_fence(b) {
+                    // The history refuses a question raised that late, but
+                    // it may be the only trace of someone's work, so it
+                    // keeps the path until something closes it.
+                    let uncut = Index::from_sessions(sessions.clone());
+                    questions::is_open(&uncut, &runs, b)
+                } else {
+                    questions::is_open(&index, &runs, b)
+                }
             }
-            Entry::Unreadable { .. } => false,
+            _ => false,
         })
     };
     // The copies the session responsible for their child has settled.

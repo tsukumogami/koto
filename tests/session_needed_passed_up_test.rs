@@ -226,24 +226,70 @@ fn an_unreadable_session_at_the_end_of_the_chain_keeps_the_path() {
     assert_eq!(got, (1, want));
 }
 
-/// An answer the last session recorded after it was superseded, as a writer
-/// on another machine could, doesn't count: the question is still open.
+/// Start `<session>2` in `session`'s place, which fences `session`.
+fn supersede(env: &Env, session: &str) {
+    let template = env.root.join("work.md");
+    let next = format!("{session}2");
+    let mut args = vec!["init", &next, "--template", template.to_str().unwrap()];
+    args.extend_from_slice(&["--continues", session, "--supersede"]);
+    at(env, session, &args);
+}
+
+/// `director` answers `q` after it was superseded, as a writer on another
+/// machine could.
+fn answer_late(env: &Env, q: &Q) {
+    let id = env.say_ok(q, "director", "yes");
+    let late = env.stored("director", q, &id);
+    std::fs::remove_file(env.aimed("director", q, &id)).unwrap();
+    supersede(env, "director");
+    env.plant("director", q, &id, &late);
+}
+
 #[test]
 fn an_answer_recorded_after_its_session_was_superseded_keeps_the_path() {
     let env = chain();
     let q = env.raise("worker", "q1", "session:manager", &[]);
     env.readdress(&q, "manager", "session:director");
-    let id = env.say_ok(&q, "director", "yes");
-    let late = env.stored("director", &q, &id);
-    std::fs::remove_file(env.aimed("director", &q, &id)).unwrap();
-    let template = env.root.join("work.md");
-    let mut args = vec!["init", "director2", "--template"];
-    args.push(template.to_str().unwrap());
-    args.extend_from_slice(&["--continues", "director", "--supersede"]);
-    at(&env, "director", &args);
-    env.plant("director", &q, &id, &late);
+    answer_late(&env, &q);
     finish(&env, "worker");
     assert_kept(&env, &q);
+}
+
+/// The same when the superseded session once asked `worker` something, so
+/// its own question is judged for the path too.
+#[test]
+fn a_late_answer_from_a_session_that_also_asked_keeps_the_path() {
+    let env = chain();
+    let own = env.raise("director", "q0", "session:worker", &[]);
+    env.say_ok(&own, "worker", "yes");
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    answer_late(&env, &q);
+    finish(&env, "worker");
+    assert_kept(&env, &q);
+}
+
+/// A question raised after its session was superseded isn't dropped: it
+/// keeps the path while nothing answers it.
+#[test]
+fn a_question_raised_after_its_session_was_superseded_keeps_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    let stored = env.sessions().join("worker/ctx/koto/decisions").join(&q.id);
+    let late = std::fs::read(&stored).unwrap();
+    std::fs::remove_file(&stored).unwrap();
+    supersede(&env, "worker");
+    std::fs::write(&stored, late).unwrap();
+    // `worker2` runs in `worker`'s directory.
+    let go = r#"{"go": "go"}"#;
+    at(
+        &env,
+        "worker",
+        &["next", "worker2", "--with-data", go, "--no-cleanup"],
+    );
+    let (code, line) = needed(&env, "worker");
+    assert_eq!(code, 1, "{line}");
+    assert!(line.contains(&q.identity()), "{line}");
 }
 
 /// The chain one level longer, with the raiser dispatched by the session
