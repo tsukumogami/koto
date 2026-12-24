@@ -176,11 +176,9 @@ impl<'a> ChildTemplates<'a> {
         if let Some(flags) = child_state_flags(events, state) {
             return Some(flags);
         }
-        let recorded = events.iter().find_map(|e| match &e.payload {
-            EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
-            _ => None,
-        })?;
-        if std::path::Path::new(recorded).exists() {
+        if crate::engine::persistence::recorded_template_path(events)
+            .is_some_and(|recorded| std::path::Path::new(&recorded).exists())
+        {
             return None;
         }
         self.stored_flags(child, state).unwrap_or_else(|e| {

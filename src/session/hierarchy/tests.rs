@@ -103,6 +103,9 @@ impl Store {
     /// `events` as `(seconds, type, payload)`.
     fn write(&self, name: &str, extra: Value, events: &[(u64, &str, Value)]) {
         std::fs::create_dir_all(self.dir(name)).unwrap();
+        // The session's own copy: the template is in no cache of koto's.
+        let own = std::path::Path::new(&self.template).file_name().unwrap();
+        std::fs::copy(&self.template, self.dir(name).join(own)).unwrap();
         let mut header = json!({
             "schema_version": 1,
             "workflow": name,

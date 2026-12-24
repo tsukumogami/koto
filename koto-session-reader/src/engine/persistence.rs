@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 
@@ -953,34 +953,304 @@ pub fn derive_last_gate_evaluated(events: &[Event], gate: &str) -> Option<serde_
 /// the file of that name in `session_dir` when one is there. That is how a
 /// session imported from another host (`koto session import`) runs: its log
 /// keeps the origin host's cache path byte for byte, and the import stores
-/// the compiled template beside the log under its hash. The name check means
-/// a crafted `template_path` can't point the fallback at any other file in
-/// the session directory, and every reader still verifies the bytes against
-/// the header's `template_hash`.
+/// the compiled template beside the log under its hash.
+///
+/// Only two places hold a compiled template: this machine's template cache
+/// ([`in_template_cache`]), and the session's own directory under a
+/// content-hash name. A relative path that isn't such a name, an absolute one
+/// inside any session's folder ([`in_session_folder`]), and an existing file
+/// anywhere else resolve to the empty string, which no reader can open. The
+/// path of a file that doesn't exist here passes through, so a session of a
+/// machine with another home still reads as one whose template this machine
+/// lacks. The session's own copy may be a link to
+/// a file elsewhere: someone on this machine made it, since koto writes only
+/// plain files there. Every reader still verifies the bytes against the
+/// header's `template_hash`.
 #[doc(hidden)]
 pub fn resolve_template_path_in_session(template_path: &str, session_dir: &Path) -> String {
+    let caches = crate::koto_root::template_cache_dirs();
+    resolve_template_path_with_caches(template_path, session_dir, &caches)
+}
+
+/// [`resolve_template_path_in_session`], for the caches given.
+#[doc(hidden)]
+pub fn resolve_template_path_with_caches(
+    template_path: &str,
+    session_dir: &Path,
+    caches: &[PathBuf],
+) -> String {
     if template_path.is_empty() {
-        return template_path.to_string();
+        return String::new();
     }
     let path = Path::new(template_path);
-    if path.is_absolute() {
-        if !path.exists() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                let local = session_dir.join(name);
-                if is_content_hash_file_name(name) && local.is_file() {
-                    return local.to_string_lossy().into_owned();
+    if !path.is_absolute() {
+        return if is_content_hash_file_name(template_path) {
+            session_dir.join(path).to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+    }
+    let elsewhere = path.exists() && !in_session_folder(path) && !in_one_of(path, caches);
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let own = session_dir.join(name);
+        if is_content_hash_file_name(name)
+            && (same_file(path, &own) || !path.exists() || elsewhere)
+            && own.is_file()
+        {
+            return own.to_string_lossy().into_owned();
+        }
+    }
+    if in_session_folder(path) || elsewhere {
+        return String::new();
+    }
+    template_path.to_string()
+}
+
+/// What to do about a session whose log names a compiled template koto
+/// doesn't read, for the end of the message that says so. The setting has to
+/// come from the person's own memory of it, never from the path in the log.
+pub const TEMPLATE_ELSEWHERE: &str =
+    "If you started it on this machine with a different HOME, KOTO_HOME or XDG_CACHE_HOME than now, \
+     set that one again. Otherwise leave this session as it is, start a new one for the work with \
+     `koto init`, and check who can write to the store";
+
+/// `recorded`, a compiled template path a log names, when koto may read a
+/// template there with no session directory to resolve it against: an
+/// absolute path outside every session's folder ([`in_session_folder`]) and
+/// in this machine's template cache ([`in_template_cache`]).
+pub fn usable_template_path(recorded: &str) -> Option<&str> {
+    let path = Path::new(recorded);
+    (path.is_absolute() && !in_session_folder(path) && in_template_cache(path)).then_some(recorded)
+}
+
+/// Whether the file `path` leads to is in a template cache of this machine's
+/// ([`crate::koto_root::template_cache_dirs`]). koto writes every template
+/// it compiles to one, so a log that names a file anywhere else names one
+/// koto didn't put there.
+fn in_template_cache(path: &Path) -> bool {
+    in_one_of(path, &crate::koto_root::template_cache_dirs())
+}
+
+/// The rule of [`in_template_cache`], for the caches given.
+#[doc(hidden)]
+pub fn in_one_of(path: &Path, caches: &[PathBuf]) -> bool {
+    caches.iter().any(|cache| is_inside_resolved(path, cache))
+}
+
+/// Whether the file `path` leads to, links followed, is in `folder`. A path
+/// whose links don't end leads nowhere, so it isn't.
+fn is_inside_resolved(path: &Path, folder: &Path) -> bool {
+    match (without_links(path), without_links(folder)) {
+        (Some(path), Some(folder)) => path.starts_with(folder),
+        _ => false,
+    }
+}
+
+/// The compiled template path a log's first `workflow_initialized` records,
+/// when it is usable ([`usable_template_path`]). For readers of a child's
+/// log, whose template is in the template cache; a session's own path goes
+/// through [`resolve_template_path_in_session`].
+pub fn recorded_template_path(events: &[Event]) -> Option<String> {
+    let recorded = events.iter().find_map(|e| match &e.payload {
+        EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
+        _ => None,
+    })?;
+    usable_template_path(recorded).map(str::to_string)
+}
+
+/// The directories koto builds or keeps a copy of a session in, beside the
+/// sessions, by the start of their names.
+const KEPT_COPY_PREFIXES: [&str; 7] = [
+    ".import-",
+    ".replace-",
+    ".follow-",
+    ".kept-follow",
+    ".takeover-",
+    ".kept-takeover-",
+    ".migration-conflicts",
+];
+
+/// Whether `path` is inside a session's folder, or inside a directory koto
+/// stages or keeps a copy of one in.
+///
+/// What a session's folder holds is that session's data, and under the cloud
+/// backend it is a copy of the bucket's. So koto compiles and runs no
+/// template from there on the strength of a recorded path, and points no
+/// command's environment there. The one exception is a session's own
+/// compiled template ([`resolve_template_path_in_session`]).
+///
+/// Everything under the koto root's `sessions` counts. A sessions directory
+/// placed anywhere else is known by what it holds: a session's folder has
+/// the log named after it.
+///
+/// The path is read as [`is_inside`] reads one. This says nothing about any
+/// other folder: a recorded path may name one that exists on this machine,
+/// such as a checkout, and koto uses it.
+pub fn in_session_folder(path: &Path) -> bool {
+    let sessions = crate::koto_root::koto_root().map(|root| root.join("sessions"));
+    in_session_folder_under(path, sessions.as_deref())
+}
+
+fn in_session_folder_under(path: &Path, sessions: Option<&Path>) -> bool {
+    !links_end(path)
+        || sessions.is_some_and(|root| is_inside(path, root))
+        || spellings(path)
+            .iter()
+            .any(|p| p.ancestors().any(is_session_folder))
+}
+
+/// Whether `path` is `folder` or inside it, however either is spelled: with
+/// `.` and `..`, through a link, or in another letter case on a disk that
+/// ignores case. Neither has to exist. A path that starts inside `folder` and
+/// follows a link out of it still counts as inside, and so does one whose
+/// links don't end, since where it leads can't be told.
+#[doc(hidden)]
+pub fn is_inside(path: &Path, folder: &Path) -> bool {
+    let folders = spellings(folder);
+    !links_end(path)
+        || spellings(path).iter().any(|p| {
+            folders.iter().any(|f| p.starts_with(f))
+                || p.ancestors().any(|dir| same_file(dir, folder))
+        })
+}
+
+/// `path` as written, and with its links followed when they end
+/// ([`links_end`]). Neither has a `.` or `..`.
+#[doc(hidden)]
+pub fn spellings(path: &Path) -> Vec<PathBuf> {
+    std::iter::once(without_dots(path))
+        .chain(without_links(path))
+        .collect()
+}
+
+/// Whether following the links in `path` comes to an end, within as many as
+/// a system follows. A caller that refuses some folders refuses a path that
+/// doesn't.
+#[doc(hidden)]
+pub fn links_end(path: &Path) -> bool {
+    without_links(path).is_some()
+}
+
+/// `path` with every link in it followed, as far as it exists. A part that
+/// doesn't exist can't be a link, so it is kept as written: unlike
+/// `canonicalize`, this resolves the folder a file will be made in. `None`
+/// when there are more links than a system follows.
+fn without_links(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    /// As many links as a system follows before it calls them a loop.
+    const LINKS: usize = 40;
+    fn follow(from: PathBuf, path: &Path, links: &mut usize) -> Option<PathBuf> {
+        let mut out = from;
+        for part in path.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => {
+                    let beside = out.clone();
+                    out.push(other);
+                    if let Ok(target) = std::fs::read_link(&out) {
+                        *links += 1;
+                        if *links > LINKS {
+                            return None;
+                        }
+                        out = follow(beside, &target, links)?;
+                    }
                 }
             }
         }
-        template_path.to_string()
-    } else {
-        session_dir.join(path).to_string_lossy().into_owned()
+        Some(out)
     }
+    let from = match std::env::current_dir() {
+        Ok(cwd) if path.is_relative() => cwd,
+        _ => PathBuf::new(),
+    };
+    follow(from, path, &mut 0)
+}
+
+/// Whether both paths lead to one existing file or directory. The system
+/// answers, so two spellings of one file are the same wherever it treats
+/// them so.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        id(a).is_some_and(|found| id(b) == Some(found))
+    }
+    #[cfg(not(unix))]
+    {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        real(a).is_some_and(|found| real(b) == Some(found))
+    }
+}
+
+/// `path` with its `.` and `..` components taken out, read as text. A
+/// relative path is read from the current directory.
+fn without_dots(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = match std::env::current_dir() {
+        Ok(cwd) if path.is_relative() => cwd,
+        _ => PathBuf::new(),
+    };
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Whether `dir` is a session's folder: it holds the log named after it.
+/// Beside such folders, a directory with a `ctx` store and no log is one
+/// whose log is missing, and one koto keeps a copy in is known by its name.
+fn is_session_folder(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if holds_own_log(dir) {
+        return true;
+    }
+    let kept_copy = |name: &str| KEPT_COPY_PREFIXES.iter().any(|p| name.starts_with(p));
+    // Looked at first: listing the folders beside `dir` costs the most, and
+    // this runs for every folder above a path. The name is read in any letter
+    // case here, and as the disk spells it below.
+    let has_ctx = dir.join("ctx").is_dir();
+    if !has_ctx && !kept_copy(&name.to_ascii_lowercase()) {
+        return false;
+    }
+    let entries: Vec<PathBuf> = dir
+        .parent()
+        .and_then(|beside| std::fs::read_dir(beside).ok())
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    let on_disk = || {
+        entries.iter().any(|e| {
+            e.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(kept_copy)
+                && same_file(e, dir)
+        })
+    };
+    (has_ctx || kept_copy(name) || on_disk()) && entries.iter().any(|e| holds_own_log(e))
+}
+
+fn holds_own_log(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        // Any name, one koto doesn't give a session included.
+        .is_some_and(|n| dir.join(format!("koto-{n}.state.jsonl")).exists())
 }
 
 /// Whether `name` is `<64 lowercase hex digits>.json`, the file name the
 /// template cache gives a compiled template.
-fn is_content_hash_file_name(name: &str) -> bool {
+#[doc(hidden)]
+pub fn is_content_hash_file_name(name: &str) -> bool {
     name.strip_suffix(".json").is_some_and(is_template_hash)
 }
 
@@ -1911,7 +2181,9 @@ mod tests {
                 EventPayload::WorkflowInitialized {
                     // A session-relative path (the --from-stdin path): just
                     // the content-addressed filename, no directory.
-                    template_path: "abc123.json".to_string(),
+                    template_path:
+                        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json"
+                            .to_string(),
                     variables: HashMap::new(),
                     spawn_entry: None,
                     machine: None,
@@ -1933,7 +2205,8 @@ mod tests {
         let session_dir = Path::new("/home/x/.koto/sessions/test-wf");
         let ms = derive_machine_state(&header, &events, session_dir).unwrap();
         assert_eq!(
-            ms.template_path, "/home/x/.koto/sessions/test-wf/abc123.json",
+            ms.template_path,
+            "/home/x/.koto/sessions/test-wf/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json",
             "a relative template_path must be joined against the session dir"
         );
     }
