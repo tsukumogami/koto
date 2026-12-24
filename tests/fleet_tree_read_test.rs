@@ -50,21 +50,35 @@ fn a_child_anchor_writes_its_pointer_under_the_dispatcher() {
 }
 
 #[test]
-fn with_no_dispatcher_prefix_the_childs_own_prefix_is_used() {
+fn with_no_dispatcher_prefix_the_pointer_goes_where_the_dispatcher_is_found() {
     let s3 = FakeS3::start(BUCKET);
     let a = Home::new(&s3, "machine-a");
     let b = Home::new(&s3, "machine-b");
     let top = a.anchor("top", &[]);
     let child = b.anchor("child", &[("KOTO_DISPATCHER_ANCHOR", &top)]);
     let bp = prefix_of(&s3, &b, &child);
-    let key = pointer_key(&bp, &top, &bp, &child);
+    let ap = prefix_of(&s3, &a, &top);
+    let key = pointer_key(&ap, &top, &bp, &child);
     assert!(
         s3.object(&key).is_some(),
         "no pointer at {key}: {:?}",
         s3.keys()
     );
-    let ap = prefix_of(&s3, &a, &top);
-    assert!(s3.object(&pointer_key(&ap, &top, &bp, &child)).is_none());
+    assert!(s3.object(&pointer_key(&bp, &top, &bp, &child)).is_none());
+}
+
+#[test]
+fn with_a_dispatcher_nowhere_to_be_found_the_childs_own_prefix_is_used() {
+    let s3 = FakeS3::start(BUCKET);
+    let b = Home::new(&s3, "machine-b");
+    let child = b.anchor("child", &[("KOTO_DISPATCHER_ANCHOR", "anchor-nowhere")]);
+    let bp = prefix_of(&s3, &b, &child);
+    let key = pointer_key(&bp, "anchor-nowhere", &bp, &child);
+    assert!(
+        s3.object(&key).is_some(),
+        "no pointer at {key}: {:?}",
+        s3.keys()
+    );
 }
 
 #[test]
