@@ -1281,6 +1281,89 @@ fn a_misfiled_entry_copied_with_its_question_doesnt_release_the_path() {
     assert!(text.starts_with(want), "{text}");
 }
 
+/// Nor is a pass-up whose target isn't the session it is filed under one
+/// the store takes, and the copy reader doesn't say so.
+#[test]
+fn a_misaimed_entry_copied_with_its_question_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    let (_, up, _) = passed_up_with_its_question(&env);
+    let elsewhere = |b: &mut serde_json::Value| b["target"]["id"] = "elsewhere".into();
+    assert_eq!(change_copies(&env, "lead", "readdress", &elsewhere), 1);
+    let (code, text) = needed(&env, "lead");
+    assert_eq!(code, 2, "{text}");
+    let want = format!("can't decide: decision {up} of session lead can't be read");
+    assert!(text.starts_with(&want), "{text}");
+}
+
+/// Each way of spoiling the bytes of a copy as a whole.
+fn spoiled(sound: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut copy: serde_json::Value = serde_json::from_slice(sound).unwrap();
+        change(&mut copy);
+        serde_json::to_vec(&copy).unwrap()
+    };
+    fn bundle(copy: &mut serde_json::Value) -> &mut serde_json::Value {
+        match copy.get("bundle") {
+            Some(_) => &mut copy["bundle"],
+            None => copy,
+        }
+    }
+    vec![
+        ("cut", sound[..sound.len() / 2].to_vec()),
+        ("empty", Vec::new()),
+        ("version", with(&|c| c["v"] = 2.into())),
+        ("inner version", with(&|c| bundle(c)["v"] = 2.into())),
+        ("id", with(&|c| bundle(c)["record"]["id"] = "note".into())),
+        ("area", with(&|c| bundle(c)["record"]["area"] = "x".into())),
+    ]
+}
+
+/// A copy that is damaged itself may be the only trace of an open question,
+/// so it doesn't release the path once the child is gone: neither a direct
+/// copy nor one carried on, whether it is its bytes or its name.
+#[test]
+fn a_damaged_copy_of_a_removed_childs_question_doesnt_release_the_path() {
+    for carried in [false, true] {
+        let env = Env::new();
+        let holder = if carried { "boss" } else { "lead" };
+        start(&env, "boss", None);
+        start(&env, "lead", Some("boss"));
+        start(&env, "worker", Some("lead"));
+        let q = env.raise("worker", "q1", "session:lead", &[]);
+        finish(&env, "worker");
+        env.ok(&["session", "cleanup", "worker", "--force"]);
+        finish(&env, "lead");
+        if carried {
+            env.ok(&["session", "cleanup", "lead", "--force"]);
+        }
+        finish(&env, "boss");
+        let (code, text) = needed(&env, holder);
+        assert_eq!(code, 1, "{carried}: {text}");
+        let held = copies(&env, holder);
+        assert_eq!(held.len(), 1, "{carried}: {held:?}");
+        let sound = std::fs::read(&held[0]).unwrap();
+
+        for (how, bytes) in spoiled(&sound) {
+            std::fs::write(&held[0], bytes).unwrap();
+            let (code, text) = needed(&env, holder);
+            assert_eq!(code, 2, "{carried} {how}: {text}");
+            let mut want = format!("decision {} of session {holder} can't be read", q.id);
+            if how.ends_with("version") {
+                want.push_str(" by this koto, but a newer one may");
+            }
+            assert!(text.contains(&want), "{carried} {how}: {text}");
+        }
+
+        std::fs::write(&held[0], &sound).unwrap();
+        std::fs::rename(&held[0], held[0].with_file_name("note.json")).unwrap();
+        let (code, text) = needed(&env, holder);
+        assert_eq!(code, 2, "{carried} renamed: {text}");
+        let want = format!("a decision of session {holder} can't be read");
+        assert!(text.contains(&want), "{carried} renamed: {text}");
+    }
+}
+
 /// The same for a copy carried on, once the session that held it is
 /// removed too. A question names no other it is about, so one this koto
 /// can't read isn't taken at its word.

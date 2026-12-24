@@ -17,8 +17,8 @@
 //!   [`owed`], as every place that keeps a session reads them;
 //! - an accepted open copy in `S`'s reserved area (`ctx/koto/children/`),
 //!   whether or not its child is still there. A copy that fails the
-//!   membership check keeps nothing, but a record in it that koto refuses
-//!   still counts as said below.
+//!   membership check keeps nothing, but a record in it that koto refuses,
+//!   or a copy that doesn't check out itself, still counts as said below.
 //!
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
 //! settle, an adoption whose original was answered). For an item read from
@@ -45,7 +45,9 @@
 //! version it knows, and which names the question it is about, counts as
 //! damage for that question alone ([`Refused`]), whether the question or the
 //! refused record is read from a session's own records or from a copy
-//! ([`Copied`]). A record deleted outright leaves no trace to notice.
+//! ([`Copied`]). A copy that doesn't check out itself, or sits at a key koto
+//! can't read, can't be taken at its word, so it counts for every question.
+//! A record deleted outright leaves no trace to notice.
 //!
 //! Every read here is local. Each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
@@ -65,7 +67,7 @@ use std::path::Path;
 use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
-use crate::decisions::children::read::{CopyKey, CopySource, PointerRead};
+use crate::decisions::children::read::{parse_copy, CopyKey, CopySource, PointerRead, Refusal};
 use crate::decisions::children::settlers::Settlers;
 use crate::decisions::children::{self, carry, unchecked, Decider, Kind, RecordPart};
 use crate::decisions::marker;
@@ -73,12 +75,13 @@ use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
 use crate::decisions::route::{self, Responsible, StoreReads};
 use crate::decisions::standing::{Index, QuestionIndex};
-use crate::decisions::store::{is_target_id, Area, Found};
+use crate::decisions::store::{is_target_id, Area, Found, Listing};
 use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION};
 use crate::session::hierarchy::is_session_entry;
 use crate::session::local::LocalBackend;
 use crate::session::path_index::Wait;
 use crate::session::Backend;
+use koto_session_reader::decisions::entry::{read_listed_owned, OwnIds};
 
 /// The environment variable that turns the read probe on in a debug build.
 pub const READ_PROBE_ENV: &str = "KOTO_TEST_NEEDED_READ_PROBE";
@@ -245,39 +248,70 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
 }
 
 /// The record `part` of a copy of `decider`'s, or what it says it is about
-/// when koto refuses it. The copy reader takes a kind, outcome or format
-/// version koto doesn't know, and drops an aimed entry that it can't parse,
-/// that isn't filed under a decision id or that names another session, so a
-/// record that keeps a question open could be passed over without this
-/// check.
+/// when koto refuses it. The copy reader takes records the store refuses,
+/// and drops an aimed entry it can't match to the decider, so a record that
+/// keeps a question open could be passed over without this check. It is the
+/// store's own, made as if `decider` held the record, and the name must be
+/// the decider's too, as the copy reader asks.
 fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, Refused> {
-    let refused = |reason: String, file: Option<Found>| Refused {
+    let refused = |reason: String, file: Option<&Found>| Refused {
         id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
         reason,
-        about: file.as_ref().and_then(named).map(|n| vec![n]),
-        newer: file.as_ref().is_some_and(newer_format),
+        about: file.and_then(named).map(|n| vec![n]),
+        newer: file.is_some_and(newer_format),
         copied: true,
     };
-    let bytes = part.body.as_bytes();
     let Some(area) = children::area_of_root(&part.area) else {
         return Err(refused("its area isn't one koto knows".to_string(), None));
     };
-    let checked = DecisionBody::parse(bytes).and_then(|body| {
-        if body.id != part.id {
-            return Err("the body's id isn't its file name".to_string());
-        }
-        if body.session.id != decider.session_id || body.session.name != decider.name {
-            return Err("the body names another session".to_string());
-        }
-        Ok(body)
-    });
-    checked.map_err(|reason| {
-        let file = Found {
-            area,
-            name: part.id.clone(),
-            bytes: Some(Ok(bytes.to_vec())),
-        };
-        refused(reason, Some(file))
+    let file = Found {
+        area,
+        name: part.id.clone(),
+        bytes: Some(Ok(part.body.as_bytes().to_vec())),
+    };
+    let listing = Listing {
+        found: vec![file.clone()],
+        problem: None,
+    };
+    let own = || OwnIds {
+        header: Some(decider.session_id.clone()),
+        ..OwnIds::default()
+    };
+    let reason = match read_listed_owned(&decider.name, listing, own).pop() {
+        Some(Entry::Decision(body)) if body.session.name == decider.name => return Ok(*body),
+        Some(Entry::Decision(_)) => "the body names another session".to_string(),
+        Some(Entry::Unreadable { reason, .. }) => reason,
+        None => "it can't be read".to_string(),
+    };
+    Err(refused(reason, Some(&file)))
+}
+
+/// The copy at `key` as a refused record, when `bytes` don't check out as
+/// one. The copy reader says so only while something vouches for the copy,
+/// and what it is about can't be told.
+fn refused_copy(key: &CopyKey, bytes: &[u8]) -> Option<Refused> {
+    let reason = match parse_copy(key, bytes).err()? {
+        Refusal::Invalid(why) => why.to_string(),
+        Refusal::Unlinked(why) | Refusal::Unread(why) | Refusal::Unreadable(why) => why,
+    };
+    let version = match key.kind() {
+        Kind::Bundle => children::BUNDLE_VERSION,
+        Kind::Envelope => children::ENVELOPE_VERSION,
+    };
+    let newer = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .is_some_and(|copy| {
+            let above = |v: &serde_json::Value, known: u32| {
+                v.as_u64().is_some_and(|v| v > u64::from(known))
+            };
+            above(&copy["v"], version) || above(&copy["bundle"]["v"], children::BUNDLE_VERSION)
+        });
+    Some(Refused {
+        id: Some(key.record_id.clone()),
+        reason,
+        about: None,
+        newer,
+        copied: true,
     })
 }
 
@@ -310,11 +344,24 @@ impl<'a> Copied<'a> {
 
 impl CopySource for Copied<'_> {
     fn list(&self) -> Result<Vec<String>, String> {
-        self.source.list()
+        let keys = self.source.list()?;
+        let unread = keys.iter().filter_map(|key| {
+            Some(Refused {
+                id: None,
+                reason: CopyKey::parse(key).err()?.to_string(),
+                about: None,
+                newer: false,
+                copied: true,
+            })
+        });
+        self.refused.borrow_mut().extend(unread);
+        Ok(keys)
     }
 
     fn get_copy(&self, key: &CopyKey) -> Result<Option<Vec<u8>>, String> {
         let got = self.source.get_copy(key)?;
+        let unsound = got.as_ref().and_then(|bytes| refused_copy(key, bytes));
+        self.refused.borrow_mut().extend(unsound);
         let bundle = got.as_ref().and_then(|bytes| match key.kind() {
             Kind::Bundle => children::parse_bundle(bytes).ok(),
             Kind::Envelope => children::parse_envelope(bytes).ok()?.inner().ok(),

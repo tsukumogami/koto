@@ -717,3 +717,50 @@ fn a_refused_record_inside_a_copy_leaves_the_path_undecided() {
         assert!(line.starts_with(&want), "cloud={cloud}: {line}");
     }
 }
+
+/// A copy only the bucket holds that is damaged itself or sits at a key koto
+/// can't read is no reason to let the path go, even when only a delivery link
+/// vouches for the child.
+#[test]
+fn a_damaged_bucket_copy_leaves_the_path_undecided() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new(&s3, "machine-a", true);
+    let question = finished_parent_of_a_removed_child(&host);
+    let id = question.split_once('/').unwrap().1;
+    let key = host.only_copy("cp");
+    let sound = s3.object(&key).unwrap();
+    let pointers = format!("{}/cp/ctx/koto/dispatched/", host.prefix());
+    let pointer = s3.keys_under(&pointers).pop().unwrap();
+    let link = pointer.replace("/koto/dispatched/", "/koto/child-links/");
+    let body = s3.object(&pointer).unwrap();
+    let named: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let child = named["holder_session_id"].as_str().unwrap();
+    s3.put(&format!("{link}/{child}"), &body);
+    s3.remove(&pointer);
+    assert_eq!(
+        host.needed(&[]),
+        kept_for("cp", "question", &question),
+        "the link vouches for the sound copy"
+    );
+
+    let mut newer: serde_json::Value = serde_json::from_slice(&sound).unwrap();
+    newer["v"] = 2.into();
+    for (how, bytes) in [
+        ("cut", sound[..sound.len() / 2].to_vec()),
+        ("empty", Vec::new()),
+        ("version", serde_json::to_vec(&newer).unwrap()),
+    ] {
+        s3.put(&key, &bytes);
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(2), "{how}: {line}");
+        let want = format!("can't decide: decision {id} of session cp can't be read");
+        assert!(line.starts_with(&want), "{how}: {line}");
+    }
+
+    s3.remove(&key);
+    s3.put(&key.replace(id, "note.json"), &sound);
+    let (code, line) = host.needed(&[]);
+    assert_eq!(code, Some(2), "renamed: {line}");
+    let want = "can't decide: a decision of session cp can't be read";
+    assert!(line.starts_with(want), "renamed: {line}");
+}
