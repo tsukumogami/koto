@@ -1670,6 +1670,12 @@ fn an_imported_anchor_holds_what_it_held_until_it_idles_out() {
         millis(a["stopped_at"].as_str().unwrap()),
         imported_at + 1000
     );
+    // The hour is counted from that close, not from b's own finish.
+    assert_eq!(
+        millis(hierarchy["retention"]["passes_at"].as_str().unwrap()),
+        imported_at + 1000 + 3_600_000,
+        "{hierarchy:#}"
+    );
     let out = ok(
         &h,
         &h.b,

@@ -278,7 +278,8 @@ fn kept_but_unpushed(out: &std::process::Output) -> bool {
 /// Until koto#1199 is fixed, an add can also answer `push_owed` because
 /// another add's push was still pending. It says its write is kept here, so
 /// its event must be on the log at once and its content in the bucket after
-/// the next tick.
+/// the next tick. At least one add must still succeed plainly: adds push one
+/// after another, so the last to finish has no other add's push to wait for.
 ///
 /// The adds that said their write was kept are counted before anything else
 /// can fail the test, so a lost write is reported as one whatever else went
@@ -376,6 +377,10 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
             describe(out)
         );
     }
+    assert!(
+        outs.iter().any(|out| out.status.success()),
+        "every add answered push_owed, and none succeeded plainly"
+    );
     assert!(
         next.status.success(),
         "the koto next after the adds failed: {}",
