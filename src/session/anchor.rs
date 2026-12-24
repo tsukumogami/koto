@@ -1007,10 +1007,11 @@ pub fn find_clear_predecessor(base: &Path, token: &str) -> Option<String> {
         let mut carries = false;
         let mut created = None;
         for line in lines.filter(|l| l.contains(ANCHOR_STARTED)) {
-            // Stricter than the ties in `origin.rs` on purpose: a last line
-            // still being written ends the search too. It may be the start
-            // that decides which anchor is the latest, and naming nobody is
-            // better than naming the wrong one.
+            // Stricter than the ties in `origin.rs` on purpose: in a log that
+            // already holds this process's digest, a last start still being
+            // written ends the search too, since naming nobody is better than
+            // guessing. Cut off before the digest, it leaves the log out
+            // above, like one that never named this process.
             let event: serde_json::Value = serde_json::from_str(line).ok()?;
             if event.get("type").and_then(|t| t.as_str()) != Some(ANCHOR_STARTED) {
                 continue;
