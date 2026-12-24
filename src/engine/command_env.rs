@@ -905,9 +905,10 @@ fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
 ///
 /// The `sessions` folder in the koto root, a session's own folder and the
 /// current template cache are refused, and so are anything inside one of them
-/// and a link to any of these ([`crate::cache::in_bucket_filled_folder`]). So
-/// is a path that goes through a process path ([`through_process_path`]).
-/// Both checks read the path as written and with its links followed.
+/// and a link that ends at one or inside it
+/// ([`crate::cache::in_bucket_filled_folder`]). So is a path that goes
+/// through a process path ([`through_process_path`]). Both checks read the
+/// path as written and with its links followed.
 fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     if !dir.is_absolute() {
         return Err("the value is not an absolute path");

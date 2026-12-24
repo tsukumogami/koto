@@ -740,8 +740,8 @@ fn a_build_directory_that_is_not_a_usable_directory_is_refused() {
 
 /// The `sessions` folder in the koto root, a session's own folder and the
 /// current template cache are refused as a build directory before anything
-/// runs, and so are anything inside one of them, a link to any of these and a
-/// process path. A directory beside them is taken.
+/// runs, and so are anything inside one of them, a link that ends at one or
+/// inside it, and a process path. A directory beside them is taken.
 #[test]
 fn a_build_directory_koto_keeps_its_own_data_in_is_refused() {
     let env = Env::new();
