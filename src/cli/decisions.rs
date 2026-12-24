@@ -338,17 +338,89 @@ fn refuse_if_pointer_owed(backend: &Backend, session: &str, command: &str) {
 }
 
 /// What routing decided for a raise or pass-up: the recipient to store,
-/// and whether the fleet tree judged it.
+/// whether the fleet tree judged it, and where the raiser's anchor's
+/// dispatcher was found when its record names another place.
 struct Routed {
     recipient: String,
     on_tree: bool,
+    moved: Option<crate::decisions::route::Moved>,
+}
+
+/// Put the raiser's anchor's record right after its raise or pass-up was
+/// written, when routing found the dispatcher elsewhere (`moved`). The place
+/// comes from that routing alone.
+///
+/// Returns the answer's `dispatcher_record`: what was changed, or why it
+/// wasn't, with the command that finishes the job. The question stands
+/// either way, so this never fails the command; what is left to do is also
+/// one warning on stderr. `None` when there was nothing to correct.
+fn correct_dispatcher_place(
+    backend: &Backend,
+    moved: Option<crate::decisions::route::Moved>,
+) -> Option<serde_json::Value> {
+    use crate::session::fleet::{record, PointerWrite};
+    let moved = moved?;
+    let (anchor, dispatcher) = (&moved.anchor.name, &moved.recorded.name);
+    let new = &moved.found.prefix;
+    let by_hand = format!(
+        "koto session anchor correct --anchor={anchor} --old={dispatcher} --new={dispatcher} \
+         --new-prefix={new}"
+    );
+    let (corrected, left) = if let Some(why) = moved.keep {
+        (false, Some((why, by_hand)))
+    } else {
+        match record::correct_place(backend, anchor, &moved.recorded, new) {
+            Ok(record::Change::Unchanged { .. }) => return None,
+            Ok(record::Change::Changed { pointer, .. }) => {
+                let owed = crate::session::owed::owed(&backend.session_dir(anchor));
+                let left = if let PointerWrite::Failed { key, reason } = pointer {
+                    let key = key.unwrap_or_default();
+                    Some((
+                        format!("writing the dispatched pointer {key} failed: {reason}"),
+                        format!("koto status {anchor}"),
+                    ))
+                } else if crate::session::owed::any_required(&owed) {
+                    Some((
+                        "the bucket hasn't confirmed the change".to_string(),
+                        format!("koto session flush {anchor}"),
+                    ))
+                } else {
+                    None
+                };
+                (true, left)
+            }
+            Err(e) => (false, Some((e.to_string(), by_hand))),
+        }
+    };
+    let mut out = serde_json::json!({
+        "anchor": anchor,
+        "dispatcher": dispatcher,
+        "corrected": corrected,
+        "old_prefix": moved.recorded.prefix,
+        "new_prefix": new,
+    });
+    if let Some((reason, command)) = left {
+        let what = if corrected {
+            "is corrected, with one step left"
+        } else {
+            "names the wrong workspace and wasn't corrected"
+        };
+        eprintln!(
+            "warning: the question is recorded, but the dispatcher record of '{anchor}' {what}: \
+             {reason}; run `{command}`"
+        );
+        out["reason"] = reason.into();
+        out["command"] = command.into();
+    }
+    Some(out)
 }
 
 /// Whether `name` is the dispatcher `koto session origin` reports from
 /// `session`'s own dispatched-by link, and exactly one session has that
-/// name. That link stands even when the anchor holding `session` records no
-/// dispatcher, or another one. `Err` when the origin or the lookup can't be
-/// read, or when two workspaces hold the name.
+/// name, with the session id the link recorded when it recorded one. That
+/// link stands even when the anchor holding `session` records no dispatcher,
+/// or another one. `Err` when the origin or the lookup can't be read, when
+/// two workspaces hold the name, or when the session found has another id.
 ///
 /// It only lets a question be raised there. A pass-up still has to keep the
 /// recorded-dispatcher rule, since this isn't a judgment on the tree.
@@ -365,7 +437,9 @@ fn own_dispatcher(
             dispatcher,
             dispatcher_kind: DispatcherKind::Workflow,
             ..
-        } if dispatcher == name => Ok(reads.sole_session(name)?.is_some()),
+        } if dispatcher == name => {
+            reads.linked_dispatcher_exists(&reads.local_place(session), name)
+        }
         _ => Ok(false),
     }
 }
@@ -432,6 +506,7 @@ fn route_recipient(
             Ok(owner) => Routed {
                 recipient: format!("session:{}", owner.name),
                 on_tree: true,
+                moved: reads.moved(&position),
             },
             Err(RouteError::Unreadable(e)) => unreadable(e),
             Err(RouteError::NoLiveOwner { climbed }) if climbed.is_empty() => fail(
@@ -471,6 +546,7 @@ fn route_recipient(
             return Routed {
                 recipient: named.to_string(),
                 on_tree: false,
+                moved: reads.moved(&position),
             }
         }
     };
@@ -478,6 +554,7 @@ fn route_recipient(
         return Routed {
             recipient: named.to_string(),
             on_tree: false,
+            moved: reads.moved(&position),
         };
     }
     let checked = route::check_named(&reads, &position, &name);
@@ -487,6 +564,7 @@ fn route_recipient(
                 return Routed {
                     recipient: named.to_string(),
                     on_tree: false,
+                    moved: reads.moved(&position),
                 }
             }
             Ok(false) => {}
@@ -497,6 +575,7 @@ fn route_recipient(
         Ok(_) => Routed {
             recipient: named.to_string(),
             on_tree: true,
+            moved: reads.moved(&position),
         },
         Err(RouteError::Unreadable(e)) => unreadable(e),
         Err(RouteError::OutsideTree) => fail(
@@ -720,6 +799,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             EXIT_CALLER_ERROR,
         );
     }
+    let mut moved = None;
     if req.kind == "escalate" {
         if let Some(link) = subject.get("links_to").and_then(serde_json::Value::as_str) {
             check_link(backend, name, link, COMMAND);
@@ -761,6 +841,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             "recipient".to_string(),
             serde_json::Value::String(routed.recipient),
         );
+        moved = routed.moved;
     }
     // A typed need's question content is written by koto from the need, and
     // the escalate carries its hash, so the existing prompt and typed answer
@@ -938,13 +1019,19 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
         }
     }
 
-    super::write_contract::emit_value(&serde_json::json!({
+    let mut answer = serde_json::json!({
         "v": FORMAT_VERSION,
         "session": name,
         "id": written.id,
         "status": if written.kind == "refused" { "refused" } else { "in-effect" },
         "decision": written,
-    }));
+    });
+    if written.kind == "escalate" {
+        if let Some(record) = correct_dispatcher_place(backend, moved) {
+            answer["dispatcher_record"] = record;
+        }
+    }
+    super::write_contract::emit_value(&answer);
     Ok(())
 }
 
@@ -3857,7 +3944,7 @@ pub fn handle_readdress(
 
     let mut addressees: Vec<serde_json::Value> = history.iter().map(Recipient::to_json).collect();
     addressees.push(to.to_json());
-    super::write_contract::emit_value(&serde_json::json!({
+    let mut answer = serde_json::json!({
         "v": FORMAT_VERSION,
         "session": recorder,
         "id": written.id,
@@ -3866,7 +3953,11 @@ pub fn handle_readdress(
         "addressee": to.to_json(),
         "addressees": addressees,
         "decision": written,
-    }));
+    });
+    if let Some(record) = correct_dispatcher_place(backend, routed.moved) {
+        answer["dispatcher_record"] = record;
+    }
+    super::write_contract::emit_value(&answer);
     Ok(())
 }
 

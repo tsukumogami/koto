@@ -643,22 +643,54 @@ pub struct StoreReads<'a> {
     /// refused: a raise to a person never reads it. `None` for every other
     /// reader, which goes on with the recorded place.
     unsettled: Option<RefCell<BTreeMap<Place, String>>>,
+    /// The anchors read so far whose dispatcher was found somewhere other
+    /// than their record says.
+    moved: RefCell<BTreeMap<Place, Moved>>,
+}
+
+/// An anchor's dispatcher, found by [`StoreReads`] in another workspace than
+/// the one its record names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub anchor: Place,
+    /// The record as it was read.
+    pub recorded: DispatcherRecord,
+    /// Where the dispatcher is.
+    pub found: Place,
+    /// Why the record can't be corrected to `found`, when it can't.
+    pub keep: Option<String>,
+}
+
+/// What [`StoreReads::look_up`] found.
+#[derive(Debug, Clone)]
+struct Found {
+    place: Place,
+    /// Why a record naming another place is left as it is, if it is.
+    keep: Option<String>,
+}
+
+/// One session of a name being looked up.
+struct NameCopy {
+    place: Place,
+    kind: SessionKind,
+    session_id: String,
 }
 
 /// The dispatchers looked up by this process, so a command judging many
 /// raisers under one anchor asks the bucket once. Failed and empty lookups
 /// aren't kept.
-static LOOKED_UP: Mutex<BTreeMap<LookupKey, Place>> = Mutex::new(BTreeMap::new());
+static LOOKED_UP: Mutex<BTreeMap<LookupKey, Found>> = Mutex::new(BTreeMap::new());
 
-/// The store's directory, the anchor's prefix, the prefix its record names
-/// and the dispatcher's name.
-type LookupKey = (PathBuf, String, Option<String>, String);
+/// The store's directory, the anchor's prefix, the prefix its record names,
+/// the dispatcher's name and the session id recorded for it.
+type LookupKey = (PathBuf, String, Option<String>, String, Option<String>);
 
 impl<'a> StoreReads<'a> {
     pub fn new(backend: &'a Backend) -> Self {
         StoreReads {
             backend,
             unsettled: None,
+            moved: RefCell::default(),
         }
     }
 
@@ -671,6 +703,7 @@ impl<'a> StoreReads<'a> {
         StoreReads {
             backend,
             unsettled: Some(RefCell::default()),
+            moved: RefCell::default(),
         }
     }
 
@@ -717,7 +750,7 @@ impl<'a> StoreReads<'a> {
             ..Seen::default()
         };
         if kind == SessionKind::Anchor {
-            seen.record = fleet::current(&events).map(|r| self.dispatcher_place(&place.prefix, &r));
+            seen.record = fleet::current(&events).map(|r| self.dispatcher_place(place, &r));
             seen.ended = crate::session::anchor::close_check(local, &place.name).is_closed();
             return Ok(Some(seen));
         }
@@ -751,9 +784,10 @@ impl<'a> StoreReads<'a> {
         Ok(Some(seen))
     }
 
-    /// Where the dispatcher `record` names is, for an anchor whose own
-    /// prefix is `own`: the recorded place, unless that prefix may be wrong
-    /// and a lookup finds the dispatcher elsewhere ([`StoreReads::look_up`]).
+    /// Where the dispatcher `record`, read from `anchor`, names is: the
+    /// recorded place, unless that prefix may be wrong and a lookup finds the
+    /// dispatcher elsewhere ([`StoreReads::look_up`]), which
+    /// [`StoreReads::moved`] then reports.
     ///
     /// The recorded prefix is taken with no request when this host's copy of
     /// the dispatcher is an anchor at home there, or when it isn't the
@@ -761,7 +795,8 @@ impl<'a> StoreReads<'a> {
     /// with no prefix is always looked up. A lookup that can't settle the
     /// place leaves the recorded one; when routing a question, its read then
     /// fails with the reason.
-    fn dispatcher_place(&self, own: &str, record: &DispatcherRecord) -> Place {
+    fn dispatcher_place(&self, anchor: &Place, record: &DispatcherRecord) -> Place {
+        let own = anchor.prefix.as_str();
         if own.is_empty() {
             return Place::new("", record.name.clone());
         }
@@ -772,15 +807,41 @@ impl<'a> StoreReads<'a> {
         if let Some(prefix) = &record.prefix {
             let confirmed = match self.held_here(&record.name) {
                 Ok(None) => prefix != own,
-                Ok(Some((at, kind))) => at.prefix == *prefix && kind == SessionKind::Anchor,
+                Ok(Some(here)) => {
+                    here.place.prefix == *prefix
+                        && here.kind == SessionKind::Anchor
+                        // The anchor's own prefix may be a guess, so the
+                        // session there has to be the one linked.
+                        && (prefix != own
+                            || self
+                                .linked_id(anchor, &record.name)
+                                .is_ok_and(|id| id.is_none_or(|id| id == here.session_id)))
+                }
                 Err(_) => false,
             };
             if confirmed {
                 return recorded;
             }
         }
-        match self.look_up(own, record) {
-            Ok(found) => found.unwrap_or(recorded),
+        let found = self
+            .linked_id(anchor, &record.name)
+            .and_then(|id| self.look_up(own, record, id));
+        match found {
+            Ok(None) => recorded,
+            Ok(Some(found)) => {
+                if found.place != recorded {
+                    self.moved.borrow_mut().insert(
+                        anchor.clone(),
+                        Moved {
+                            anchor: anchor.clone(),
+                            recorded: record.clone(),
+                            found: found.place.clone(),
+                            keep: found.keep,
+                        },
+                    );
+                }
+                found.place
+            }
             Err(why) => {
                 if let Some(unsettled) = &self.unsettled {
                     unsettled.borrow_mut().insert(recorded.clone(), why);
@@ -788,6 +849,17 @@ impl<'a> StoreReads<'a> {
                 recorded
             }
         }
+    }
+
+    /// Where these reads found `anchor`'s dispatcher, when that isn't where
+    /// its record says: `None` when the record was right, or `anchor` wasn't
+    /// read, or its dispatcher wasn't found.
+    pub fn moved(&self, anchor: &Place) -> Option<Moved> {
+        let mut moved = self.moved.borrow().get(anchor).cloned()?;
+        if moved.keep.is_none() && !self.is_local(anchor) {
+            moved.keep = Some("the anchor isn't on this host".to_string());
+        }
+        Some(moved)
     }
 
     /// The prefix an open in workspace `own` records beside the dispatcher
@@ -798,36 +870,78 @@ impl<'a> StoreReads<'a> {
             name: name.to_string(),
             prefix: None,
         };
-        let found = self.look_up(own, &record).ok().flatten()?;
-        Some(found.prefix)
+        let found = self.look_up(own, &record, None).ok().flatten()?;
+        Some(found.place.prefix)
     }
 
-    /// The one session called `name`, in this host's store and every
-    /// workspace of the bucket: `Ok(None)` when there is none, and `Err`
-    /// when two workspaces hold one or a read failed.
-    pub fn sole_session(&self, name: &str) -> Result<Option<Place>, String> {
-        let Some(cloud) = self.bucket() else {
-            let here = self.local().exists(name);
-            return Ok(here.then(|| self.local_place(name)));
-        };
+    /// Whether the dispatcher `name` that `session`'s own link names exists:
+    /// the one session of that name in this host's store and every workspace
+    /// of the bucket. `Err` when two workspaces hold one, when the one found
+    /// isn't the session the link recorded, or when a read failed.
+    pub fn linked_dispatcher_exists(&self, session: &Place, name: &str) -> Result<bool, String> {
+        let id = self.linked_id(session, name)?;
         let mut prefixes = self.prefixes_held(name)?;
-        prefixes.insert(cloud.workspace_prefix().to_string());
-        only(name, self.copies(name, prefixes)?)
+        if let Some(cloud) = self.bucket() {
+            prefixes.insert(cloud.workspace_prefix().to_string());
+        }
+        let Some(found) = only(name, self.copies(name, prefixes)?)? else {
+            return Ok(false);
+        };
+        check_id(name, &found, id.as_deref())?;
+        Ok(true)
     }
 
-    /// This host's copy of `name` and its kind, when it has one.
-    fn held_here(&self, name: &str) -> Result<Option<(Place, SessionKind)>, String> {
-        let local = self.local();
-        let Some(cloud) = self.bucket().filter(|_| local.exists(name)) else {
-            return Ok(None);
+    /// The session id `session`'s dispatched-by link to `peer` recorded:
+    /// `Ok(None)` when it has no such link or the link carries no id, `Err`
+    /// when the link can't be read. It is the id of whatever session this
+    /// host held under that name when the link was written, so it can rule a
+    /// session out and never picks one.
+    fn linked_id(&self, session: &Place, peer: &str) -> Result<Option<String>, String> {
+        let unreadable =
+            |why: String| unsettled(peer, format!("the link to it can't be read: {why}"));
+        let body = if self.is_local(session) {
+            let links = links::read_links(self.local(), &session.name)
+                .map_err(|e| unreadable(format!("{e:#}")))?;
+            let link = links
+                .into_iter()
+                .find(|l| l.kind == LinkKind::DispatchedBy && l.peer == peer);
+            match link {
+                None => return Ok(None),
+                Some(link) => link.body,
+            }
+        } else {
+            let Some(cloud) = self.bucket() else {
+                return Ok(None);
+            };
+            let key = format!(
+                "{}/{}/ctx/{}",
+                session.prefix,
+                session.name,
+                links::link_key(LinkKind::DispatchedBy, peer)
+            );
+            match get_if_listed(cloud, &key, links::MAX_LINK_BODY_BYTES).map_err(unreadable)? {
+                None => return Ok(None),
+                Some(bytes) => serde_json::from_slice::<links::LinkBody>(&bytes).ok(),
+            }
         };
+        let body = body.ok_or_else(|| unreadable("it doesn't parse".to_string()))?;
+        Ok(body.session_id.filter(|id| !id.is_empty()))
+    }
+
+    /// This host's copy of `name`, when it has one.
+    fn held_here(&self, name: &str) -> Result<Option<NameCopy>, String> {
+        let local = self.local();
+        if !local.exists(name) {
+            return Ok(None);
+        }
         let header = local
             .read_header(name)
             .map_err(|e| unsettled(name, format!("reading this host's copy failed: {e:#}")))?;
-        Ok(Some((
-            Place::new(cloud.home(name), name),
-            header.session_kind(),
-        )))
+        Ok(Some(NameCopy {
+            place: self.local_place(name),
+            kind: header.session_kind(),
+            session_id: header.session_id,
+        }))
     }
 
     /// Every prefix the bucket's name index says has held `name`.
@@ -851,15 +965,11 @@ impl<'a> StoreReads<'a> {
 
     /// The sessions called `name` that exist: this host's copy, and one under
     /// each of `prefixes` whose state file is in the bucket.
-    fn copies(
-        &self,
-        name: &str,
-        mut prefixes: BTreeSet<String>,
-    ) -> Result<Vec<(Place, SessionKind)>, String> {
+    fn copies(&self, name: &str, mut prefixes: BTreeSet<String>) -> Result<Vec<NameCopy>, String> {
         let mut found = Vec::new();
-        if let Some((at, kind)) = self.held_here(name)? {
-            prefixes.remove(&at.prefix);
-            found.push((at, kind));
+        if let Some(here) = self.held_here(name)? {
+            prefixes.remove(&here.place.prefix);
+            found.push(here);
         }
         let Some(cloud) = self.bucket() else {
             return Ok(found);
@@ -873,7 +983,11 @@ impl<'a> StoreReads<'a> {
             };
             let (header, _) = crate::engine::persistence::parse_state_log(&log)
                 .map_err(|_| unsettled(name, format!("the one in {prefix} can't be parsed")))?;
-            found.push((Place::new(prefix, name), header.session_kind()));
+            found.push(NameCopy {
+                place: Place::new(prefix, name),
+                kind: header.session_kind(),
+                session_id: header.session_id,
+            });
         }
         Ok(found)
     }
@@ -882,17 +996,27 @@ impl<'a> StoreReads<'a> {
     /// prefix is `own`: in this host's store, at the recorded prefix, and
     /// under every prefix the bucket's name index lists for the name.
     ///
-    /// One session found is the dispatcher. An anchor is preferred to a
-    /// session of another kind, since a launcher hands down its anchor's
-    /// name. `Ok(None)` when none is found, and when the index says the
-    /// recorded prefix held the name and it's gone from there: then the
-    /// dispatcher was that session, not one of the same name elsewhere.
+    /// A session at a recorded prefix that isn't `own` is the dispatcher.
+    /// Elsewhere, the one anchor of that name is, since a launcher hands down
+    /// its anchor's name; a session of another kind never is. `Ok(None)` when
+    /// there is none, and when the index says the recorded prefix held the
+    /// name and it's gone from there: then the dispatcher was that session,
+    /// not one of the same name elsewhere.
     ///
-    /// `Err` when a read failed, or when two sessions could be the one
-    /// meant. A name alone never picks between them. The index can lack a
-    /// copy older than itself in a bucket never declared complete, so such a
-    /// copy is seen only when it's this host's or at the recorded prefix.
-    fn look_up(&self, own: &str, record: &DispatcherRecord) -> Result<Option<Place>, String> {
+    /// `Err` when a read failed, when two anchors could be the one meant, or
+    /// when the one found isn't the session `id`, the one the anchor's link
+    /// recorded. With no `id`, a record is kept as it is while its own place
+    /// holds a session of that name ([`Found::keep`]).
+    ///
+    /// The index can lack a copy older than itself in a bucket never declared
+    /// complete, so such a copy is seen only when it's this host's or at the
+    /// recorded prefix.
+    fn look_up(
+        &self,
+        own: &str,
+        record: &DispatcherRecord,
+        id: Option<String>,
+    ) -> Result<Option<Found>, String> {
         let name = record.name.as_str();
         if self.bucket().is_none()
             || !fleet::is_workspace_prefix(own)
@@ -905,6 +1029,7 @@ impl<'a> StoreReads<'a> {
             own.to_string(),
             record.prefix.clone(),
             name.to_string(),
+            id.clone(),
         );
         let kept = LOOKED_UP
             .lock()
@@ -922,7 +1047,8 @@ impl<'a> StoreReads<'a> {
         let was_there = record.prefix.is_some() && prefixes.contains(&recorded);
         prefixes.insert(recorded.clone());
         let mut found = self.copies(name, prefixes)?;
-        if was_there && !found.iter().any(|(p, _)| p.prefix == recorded) {
+        let at_recorded = found.iter().position(|c| c.place.prefix == recorded);
+        if was_there && at_recorded.is_none() {
             if self.local().exists(name) {
                 let why = format!(
                     "the one recorded, in {recorded}, is gone, and this host's is in another \
@@ -932,23 +1058,29 @@ impl<'a> StoreReads<'a> {
             }
             return Ok(None);
         }
-        if recorded != own {
-            // A prefix that isn't the anchor's own was given, not guessed.
-            if let Some(at) = found.iter().position(|(p, _)| p.prefix == recorded) {
-                return Ok(Some(found.swap_remove(at).0));
-            }
+        // A prefix that isn't the anchor's own was given, not guessed.
+        if let Some(at) = at_recorded.filter(|_| recorded != own) {
+            return Ok(Some(Found {
+                place: found.swap_remove(at).place,
+                keep: None,
+            }));
         }
-        if found.iter().any(|(_, kind)| *kind == SessionKind::Anchor) {
-            found.retain(|(_, kind)| *kind == SessionKind::Anchor);
-        }
-        let place = only(name, found)?;
-        if let Some(place) = &place {
-            LOOKED_UP
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, place.clone());
-        }
-        Ok(place)
+        found.retain(|c| c.kind == SessionKind::Anchor);
+        let Some(sole) = only(name, found)? else {
+            return Ok(None);
+        };
+        check_id(name, &sole, id.as_deref())?;
+        let keep = (id.is_none() && at_recorded.is_some())
+            .then(|| format!("a session named '{name}' is in the recorded workspace too"));
+        let found = Found {
+            place: sole.place,
+            keep,
+        };
+        LOOKED_UP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, found.clone());
+        Ok(Some(found))
     }
 
     fn bucket(&self) -> Option<&crate::session::cloud::CloudBackend> {
@@ -1009,7 +1141,7 @@ impl<'a> StoreReads<'a> {
             ..Seen::default()
         };
         if kind == SessionKind::Anchor {
-            seen.record = fleet::current(&events).map(|r| self.dispatcher_place(&place.prefix, &r));
+            seen.record = fleet::current(&events).map(|r| self.dispatcher_place(place, &r));
             let marker = fleet::closed_key(&place.prefix, &place.name);
             seen.ended = get(cloud, &marker, fleet::MAX_CLOSED_BYTES)?
                 .is_some_and(|b| fleet::closes_session(&b, &header.session_id));
@@ -1281,13 +1413,22 @@ fn unsettled(name: &str, why: String) -> String {
 }
 
 /// The one of `found`, the sessions called `name`; `Err` when there are more.
-fn only(name: &str, mut found: Vec<(Place, SessionKind)>) -> Result<Option<Place>, String> {
+fn only(name: &str, mut found: Vec<NameCopy>) -> Result<Option<NameCopy>, String> {
     if found.len() > 1 {
-        let at: Vec<&str> = found.iter().map(|(p, _)| p.prefix.as_str()).collect();
+        let at: Vec<&str> = found.iter().map(|c| c.place.prefix.as_str()).collect();
         let why = format!("workspaces {} each hold one", at.join(" and "));
         return Err(unsettled(name, why));
     }
-    Ok(found.pop().map(|(place, _)| place))
+    Ok(found.pop())
+}
+
+/// `Err` when `found` isn't the session `id` a link recorded for `name`.
+fn check_id(name: &str, found: &NameCopy, id: Option<&str>) -> Result<(), String> {
+    if id.is_none_or(|id| id == found.session_id) {
+        return Ok(());
+    }
+    let why = "the one found has another session id than the one the link recorded";
+    Err(unsettled(name, why.to_string()))
 }
 
 fn cancelled(events: &[Event]) -> bool {

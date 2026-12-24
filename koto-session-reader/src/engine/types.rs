@@ -1565,7 +1565,8 @@ pub struct StoreExceptionRecorded {
 
 /// The event type koto appends to an anchor when its dispatcher record
 /// changes after creation: on a recorded `continues`, a launcher's
-/// correction, or an owner's adoption.
+/// correction, an owner's adoption, or an accepted raise or pass-up that
+/// found the dispatcher in another workspace than the record named.
 pub const DISPATCHER_CORRECTED: &str = "dispatcher_corrected";
 
 /// The payload of a [`DISPATCHER_CORRECTED`] event: the anchor's
@@ -1584,7 +1585,8 @@ pub struct DispatcherCorrected {
     /// backend with no bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_prefix: Option<String>,
-    /// What changed the record: `continues`, `correction` or `adopted`.
+    /// What changed the record: `continues`, `correction`, `adopted` or
+    /// `raise`. A reader takes any other value as it is.
     pub cause: String,
 }
 

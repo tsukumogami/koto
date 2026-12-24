@@ -556,3 +556,492 @@ fn a_wrong_record_on_this_host_costs_two_listings() {
         .collect();
     assert_eq!(looked, [index, copy]);
 }
+
+// ---------------------------------------------------------------------
+// Putting the record right
+// ---------------------------------------------------------------------
+
+/// `anchor`'s log on `home`.
+fn log_path(home: &Home, anchor: &str) -> std::path::PathBuf {
+    home.home
+        .join(".koto/sessions")
+        .join(anchor)
+        .join(format!("koto-{anchor}.state.jsonl"))
+}
+
+/// The payloads of the `dispatcher_corrected` events in `anchor`'s log.
+fn corrections(home: &Home, anchor: &str) -> Vec<Value> {
+    std::fs::read_to_string(log_path(home, anchor))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["type"] == "dispatcher_corrected")
+        .map(|e| e["payload"].clone())
+        .collect()
+}
+
+/// The identity of the question `out` raised.
+fn identity(out: &Out) -> String {
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let v = out.json();
+    format!(
+        "{}/{}",
+        v["decision"]["session"]["id"].as_str().unwrap(),
+        v["id"].as_str().unwrap()
+    )
+}
+
+/// `anchor-top` on machine A, and `run-b` on machine B held by
+/// `anchor-child`, whose record names `anchor-top` in B's own workspace. No
+/// session id is recorded, since B holds no copy of the dispatcher.
+fn two_machines(s3: &FakeS3) -> (Home, Home) {
+    let a = Home::new(s3, "machine-a");
+    let b = Home::new(s3, "machine-b");
+    CLOUD.anchor(&a, "top", &[]);
+    wrongly_placed_child(&b);
+    (a, b)
+}
+
+/// `run-b` in `b`, held by `anchor-child`, whose record names `anchor-top`
+/// in `b`'s own workspace.
+fn wrongly_placed_child(b: &Home) {
+    let child = CLOUD.anchor(
+        b,
+        "child",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", "anchor-top"),
+            ("KOTO_DISPATCHER_PREFIX", &workspace_prefix(&b.ws)),
+        ],
+    );
+    CLOUD.held(b, "run-b", &child, None);
+}
+
+/// The dispatcher on another machine finds the anchors under it through
+/// their pointers, which are written where the record says it is. A raise
+/// that finds it elsewhere moves the record there, once.
+#[test]
+fn a_raise_puts_the_record_right_so_another_machine_lists_the_question() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    let first = b.ask_run("run-b", "first", Some("person:owner"));
+    let first_id = identity(&first);
+    assert_eq!(
+        corrections(&b, "anchor-child"),
+        [serde_json::json!({
+            "old": "anchor-top",
+            "new": "anchor-top",
+            "new_prefix": workspace_prefix(&a.ws),
+            "cause": "raise",
+        })]
+    );
+    let record = &first.json()["dispatcher_record"];
+    assert_eq!(record["corrected"], true, "{record}");
+    assert_eq!(record["anchor"], "anchor-child", "{record}");
+    assert_eq!(record["old_prefix"], workspace_prefix(&b.ws), "{record}");
+    assert_eq!(record["new_prefix"], workspace_prefix(&a.ws), "{record}");
+    assert!(record.get("command").is_none(), "{record}");
+    assert!(identities(&a.fleet_read("anchor-top")).contains(&first_id));
+
+    // A launcher leaves a record alone once the origin names any cause, so
+    // the cause has to show there.
+    let origin = b.ok(&["session", "origin", "anchor-child"]);
+    assert_eq!(origin["origin"]["dispatcher"], "anchor-top", "{origin}");
+    assert_eq!(origin["origin"]["changed_by"], "raise", "{origin}");
+
+    let second = CLOUD.raise(&b, "run-b", "second", None);
+    went_to(&second, "session:anchor-top");
+    assert!(second.json().get("dispatcher_record").is_none());
+    assert_eq!(corrections(&b, "anchor-child").len(), 1);
+}
+
+#[test]
+fn a_pass_up_puts_the_record_right() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    // Raised while the lookup fails, so the raise corrects nothing.
+    s3.fail("LIST", "koto-names/anchor-top/", 503);
+    let raised = b.ask_run("run-b", "q", Some("person:owner"));
+    let id = raised.json()["id"].as_str().unwrap().to_string();
+    assert!(corrections(&b, "anchor-child").is_empty());
+    s3.clear_faults();
+    let passed = pass_up(CLOUD, &b, "run-b", &id, "anchor:anchor-top");
+    assert_eq!(passed.code, Some(0), "{}\n{}", passed.stdout, passed.stderr);
+    assert_eq!(passed.json()["dispatcher_record"]["corrected"], true);
+    let events = corrections(&b, "anchor-child");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["new_prefix"], workspace_prefix(&a.ws));
+}
+
+/// Pass question `id` of `run` up to `to`.
+fn pass_up(store: Store, home: &Home, run: &str, id: &str, to: &str) -> Out {
+    store.run(
+        home,
+        &[],
+        &[
+            "decisions",
+            "readdress",
+            run,
+            id,
+            "--in",
+            run,
+            "--to",
+            to,
+            "--reason",
+            "theirs to decide",
+            "--by",
+            "session",
+        ],
+    )
+}
+
+/// A question passed up to the dispatcher the origin names is accepted, by
+/// the anchor's record and by the run's own link alone.
+#[test]
+fn a_question_is_passed_up_to_the_dispatcher_the_origin_names() {
+    for store in [LOCAL, CLOUD] {
+        for recorded in [true, false] {
+            let s3 = FakeS3::start(BUCKET);
+            let a = Home::new(&s3, "machine-a");
+            let b = workspace(&a, "ws-b");
+            if recorded {
+                dispatched(store, &a, &b, Some(&workspace_prefix(&b.ws)));
+            } else {
+                let top = store.anchor(&a, "top", &[]);
+                store.held(&a, "run-a", &top, None);
+                let child = store.anchor(&b, "child", &[]);
+                store.held(&b, "run-b", &child, Some("run-a"));
+            }
+            assert_eq!(store.origin(&b, "run-b"), "run-a");
+            let raised = store.raise(&b, "run-b", "q", Some("session:run-b"));
+            assert_eq!(raised.code, Some(0), "{}", raised.stdout);
+            let id = raised.json()["id"].as_str().unwrap().to_string();
+            let out = pass_up(store, &b, "run-b", &id, "session:run-a");
+            assert_eq!(
+                out.code,
+                Some(0),
+                "{} recorded={recorded}: {}\n{}",
+                store.0,
+                out.stdout,
+                out.stderr
+            );
+            assert_eq!(out.json()["addressee"]["name"], "run-a");
+        }
+    }
+}
+
+#[test]
+fn a_right_record_is_left_alone() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let top = CLOUD.anchor(&a, "top", &[]);
+    let child = b.child_of("child", &top, &a, &s3);
+    CLOUD.held(&b, "run-b", &child, None);
+    let out = CLOUD.raise(&b, "run-b", "q", None);
+    went_to(&out, "session:anchor-top");
+    assert!(out.json().get("dispatcher_record").is_none());
+    assert!(corrections(&b, &child).is_empty());
+}
+
+/// The anchor's link kept the dispatcher's session id. A new session under
+/// the same name isn't the one that dispatched it.
+#[test]
+fn a_dispatcher_with_another_session_id_is_refused_and_corrects_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    CLOUD.anchor(&a, "top", &[]);
+    wrongly_placed_child(&b);
+    CLOUD.ok(&a, &[], &["session", "cleanup", "anchor-top", "--force"]);
+    assert_eq!(CLOUD.anchor(&a, "top", &[]), "anchor-top");
+    let v = refused(
+        &CLOUD.raise(&b, "run-b", "q", None),
+        "routing_unreadable",
+        3,
+    );
+    assert!(v["error"].as_str().unwrap().contains("session id"), "{v}");
+    let asked = b.ask_run("run-b", "for-the-owner", Some("person:owner"));
+    went_to(&asked, "person:owner");
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// Anchors whose names only resemble the dispatcher's, in the bucket and on
+/// this host, are never written into the record.
+#[test]
+fn a_similar_name_never_gets_into_the_record() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let c = workspace(&b, "ws-c");
+    for near in ["top2", "to", "top-2", "Top"] {
+        CLOUD.anchor(&c, near, &[]);
+        CLOUD.anchor(&a, &format!("{near}x"), &[]);
+    }
+    wrongly_placed_child(&b);
+    refused(&CLOUD.raise(&b, "run-b", "q", None), "no_live_owner", 2);
+    went_to(
+        &b.ask_run("run-b", "early", Some("person:owner")),
+        "person:owner",
+    );
+    assert!(corrections(&b, "anchor-child").is_empty());
+
+    CLOUD.anchor(&a, "top", &[]);
+    went_to(&CLOUD.raise(&b, "run-b", "q", None), "session:anchor-top");
+    let events = corrections(&b, "anchor-child");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["new"], "anchor-top");
+    assert_eq!(events[0]["new_prefix"], workspace_prefix(&a.ws));
+}
+
+/// Two anchors of exactly the dispatcher's name: neither is written into
+/// the record, though a question to a person still goes through.
+#[test]
+fn the_same_name_in_two_places_corrects_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let (_a, b) = two_machines(&s3);
+    let c = Home::new(&s3, "machine-c");
+    CLOUD.anchor(&c, "top", &[]);
+    refused(
+        &CLOUD.raise(&b, "run-b", "q", None),
+        "routing_unreadable",
+        3,
+    );
+    went_to(
+        &b.ask_run("run-b", "for-the-owner", Some("person:owner")),
+        "person:owner",
+    );
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// With no session id recorded, a session of the dispatcher's name at the
+/// recorded place, of any kind, leaves the record as it is, and the answer
+/// says so.
+#[test]
+fn a_session_at_the_recorded_place_leaves_the_record_alone() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    let workflow = s3
+        .object(&format!(
+            "{}/run-b/koto-run-b.state.jsonl",
+            workspace_prefix(&b.ws)
+        ))
+        .unwrap();
+    let workflow = String::from_utf8(workflow)
+        .unwrap()
+        .replace("run-b", "anchor-top");
+    s3.put(
+        &format!(
+            "{}/anchor-top/koto-anchor-top.state.jsonl",
+            workspace_prefix(&b.ws)
+        ),
+        workflow.as_bytes(),
+    );
+    let out = CLOUD.raise(&b, "run-b", "q", None);
+    went_to(&out, "session:anchor-top");
+    not_corrected(&out, &a, &b);
+}
+
+/// `out` raised its question and says `anchor-child`'s record wasn't
+/// corrected, with the command that corrects it.
+fn not_corrected(out: &Out, a: &Home, b: &Home) {
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let record = out.json()["dispatcher_record"].clone();
+    assert_eq!(record["corrected"], false, "{record}");
+    assert!(!record["reason"].as_str().unwrap().is_empty(), "{record}");
+    assert_eq!(
+        record["command"],
+        format!(
+            "koto session anchor correct --anchor=anchor-child --old=anchor-top \
+             --new=anchor-top --new-prefix={}",
+            workspace_prefix(&a.ws)
+        )
+    );
+    assert!(
+        out.stderr.contains("koto session anchor correct"),
+        "{}",
+        out.stderr
+    );
+    assert!(corrections(b, "anchor-child").is_empty());
+}
+
+/// The question is written before the record is touched. When the anchor's
+/// log can't take the event, the raise stands and its answer says the record
+/// wasn't corrected; the command it gives corrects it.
+#[test]
+fn a_correction_that_fails_after_the_question_is_written_is_told() {
+    use std::os::unix::fs::PermissionsExt;
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    let log = log_path(&b, "anchor-child");
+    let mode = |m| std::fs::set_permissions(&log, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o400);
+    let out = b.ask_run("run-b", "q", Some("person:owner"));
+    mode(0o600);
+    let id = identity(&out);
+    not_corrected(&out, &a, &b);
+    assert!(!identities(&a.fleet_read("anchor-top")).contains(&id));
+
+    let command = out.json()["dispatcher_record"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    CLOUD.ok(&b, &[], &args);
+    assert!(identities(&a.fleet_read("anchor-top")).contains(&id));
+}
+
+/// The record changed and its pointer couldn't be written: the answer names
+/// the command that writes it.
+#[test]
+fn a_pointer_that_fails_after_the_question_is_written_is_told() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    let key = pointer_key(
+        &workspace_prefix(&a.ws),
+        "anchor-top",
+        &workspace_prefix(&b.ws),
+        "anchor-child",
+    );
+    s3.fail("PUT", &key, 503);
+    let out = b.ask_run("run-b", "q", Some("person:owner"));
+    let id = identity(&out);
+    let record = out.json()["dispatcher_record"].clone();
+    assert_eq!(record["corrected"], true, "{record}");
+    assert!(
+        record["reason"].as_str().unwrap().contains(&key),
+        "{record}"
+    );
+    s3.clear_faults();
+    let command = record["command"].as_str().unwrap().to_string();
+    let args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    CLOUD.ok(&b, &[], &args);
+    assert!(identities(&a.fleet_read("anchor-top")).contains(&id));
+}
+
+#[test]
+fn two_raises_at_once_correct_the_record_once() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    CLOUD.held(&b, "run-c", "anchor-child", None);
+    let start = std::sync::Barrier::new(2);
+    let outs: Vec<Out> = std::thread::scope(|s| {
+        let runs: Vec<_> = ["run-b", "run-c"]
+            .into_iter()
+            .map(|run| {
+                let (b, start) = (&b, &start);
+                s.spawn(move || {
+                    start.wait();
+                    CLOUD.raise(b, run, "q", None)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    for out in &outs {
+        went_to(out, "session:anchor-top");
+        let v = out.json();
+        assert_ne!(v["dispatcher_record"]["corrected"], false, "{v}");
+    }
+    let events = corrections(&b, "anchor-child");
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["new_prefix"], workspace_prefix(&a.ws));
+}
+
+/// The run's own link kept its dispatcher's session id too: another run
+/// started later under that name isn't the dispatcher.
+#[test]
+fn a_link_to_another_session_of_that_name_accepts_nothing() {
+    for store in [LOCAL, CLOUD] {
+        let s3 = FakeS3::start(BUCKET);
+        let a = Home::new(&s3, "machine-a");
+        let b = workspace(&a, "ws-b");
+        let top = store.anchor(&a, "top", &[]);
+        store.held(&a, "run-a", &top, None);
+        let child = store.anchor(&b, "child", &[]);
+        store.held(&b, "run-b", &child, Some("run-a"));
+        store.ok(&a, &[], &["session", "cleanup", "run-a", "--force"]);
+        store.held(&a, "run-a", &top, None);
+        refused(
+            &store.raise(&b, "run-b", "q", Some("session:run-a")),
+            "routing_unreadable",
+            3,
+        );
+    }
+}
+
+/// The lookup finds agent sessions' anchors. A workflow that has the
+/// recorded name in another workspace isn't adopted as the dispatcher.
+#[test]
+fn the_lookup_does_not_adopt_a_workflow() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let top = CLOUD.anchor(&a, "top", &[]);
+    CLOUD.held(&a, "run-a", &top, None);
+    let child = CLOUD.anchor(
+        &b,
+        "child",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", "run-a"),
+            ("KOTO_DISPATCHER_PREFIX", &workspace_prefix(&b.ws)),
+        ],
+    );
+    CLOUD.held(&b, "run-b", &child, None);
+    refused(&CLOUD.raise(&b, "run-b", "q", None), "no_live_owner", 2);
+    went_to(
+        &b.ask_run("run-b", "for-the-owner", Some("person:owner")),
+        "person:owner",
+    );
+    assert!(corrections(&b, "anchor-child").is_empty());
+}
+
+/// This host holds a stranger under the dispatcher's name, whose session id
+/// the anchor's link took, and the record rightly names another workspace.
+#[test]
+fn a_stranger_here_does_not_spoil_a_right_record() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let c = workspace(&b, "ws-c");
+    let top = CLOUD.anchor(&a, "top", &[]);
+    CLOUD.anchor(&c, "top", &[]);
+    let child = b.child_of("child", &top, &a, &s3);
+    CLOUD.held(&b, "run-b", &child, None);
+    let out = CLOUD.raise(&b, "run-b", "q1", None);
+    went_to(&out, "session:anchor-top");
+    assert!(out.json().get("dispatcher_record").is_none());
+    let asked = b.ask_run("run-b", "q2", Some("person:owner"));
+    let id = identity(&asked);
+    assert!(identities(&a.fleet_read("anchor-top")).contains(&id));
+    assert!(corrections(&b, &child).is_empty());
+}
+
+/// A record koto moved to the wrong session of that name is put right by
+/// hand, and no later raise moves it back.
+#[test]
+fn a_wrong_correction_is_undone_by_hand_and_stays_undone() {
+    let s3 = FakeS3::start(BUCKET);
+    let (_a, b) = two_machines(&s3);
+    went_to(&CLOUD.raise(&b, "run-b", "q1", None), "session:anchor-top");
+    let c = Home::new(&s3, "machine-c");
+    CLOUD.anchor(&c, "top", &[]);
+    let right = workspace_prefix(&c.ws);
+    let to = format!("--new-prefix={right}");
+    CLOUD.ok(
+        &b,
+        &[],
+        &[
+            "session",
+            "anchor",
+            "correct",
+            "--anchor=anchor-child",
+            "--old=anchor-top",
+            "--new=anchor-top",
+            &to,
+        ],
+    );
+    went_to(&CLOUD.raise(&b, "run-b", "q2", None), "session:anchor-top");
+    let events = corrections(&b, "anchor-child");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1]["new_prefix"], right);
+}
