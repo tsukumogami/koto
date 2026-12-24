@@ -20,7 +20,9 @@
 //!   membership check keeps nothing.
 //!
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
-//! settle, an adoption whose original was answered), and also by an
+//! settle, an adoption whose original was answered). For a question that
+//! was passed up, that includes what the sessions it was passed to
+//! recorded, however many there were. It is closed also by an
 //! inherit or dismissal: a `moot` with a disposition, aimed at the item, in
 //! the aimed entries of the session responsible for `S`, or, for a copy, of
 //! the one responsible for the child it came from. A person's answer
@@ -322,25 +324,33 @@ pub fn judge_items(
 
     // One index over every session read: the raisers, the sessions under
     // the path and the responsible sessions, plus the recipients the open
-    // questions wait on, so an answer recorded in any of them counts.
+    // questions wait on, so an answer recorded in any of them counts. A
+    // recipient may have passed a question up, which names the next one, so
+    // each session read is followed in turn until none adds another. One
+    // already read isn't followed again, so a loop of pass-ups ends; one
+    // that can't be read adds nothing, and its question stays open.
     for r in &responsible_sessions {
         let _ = reads.entries(r);
     }
-    let mut want: BTreeSet<String> = BTreeSet::new();
-    for entries in reads.entries.values().flatten() {
-        for e in entries {
-            if let Entry::Decision(b) = e {
-                if let Some(to) = waits_on(b) {
-                    want.insert(to);
-                }
+    let mut follow: Vec<String> = reads.entries.keys().cloned().collect();
+    while let Some(from) = follow.pop() {
+        let named: BTreeSet<String> = reads
+            .entries(&from)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Decision(b) => waits_on(b),
+                Entry::Unreadable { .. } => None,
+            })
+            .collect();
+        for to in named {
+            if !reads.entries.contains_key(&to)
+                && crate::session::validate::validate_session_id(&to).is_ok()
+                && crate::session::SessionBackend::exists(local_of(backend), &to)
+            {
+                let _ = reads.entries(&to);
+                follow.push(to);
             }
-        }
-    }
-    for to in want {
-        if crate::session::validate::validate_session_id(&to).is_ok()
-            && crate::session::SessionBackend::exists(local_of(backend), &to)
-        {
-            let _ = reads.entries(&to);
         }
     }
     let sessions: BTreeMap<String, Vec<Entry>> = reads
