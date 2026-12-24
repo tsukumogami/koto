@@ -960,6 +960,14 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto decisions open` names the records it can't read
+  ([koto#1231](https://github.com/tsukumogami/koto/issues/1231)).** A record
+  of a session in the tree that is damaged, over the size limit or can't be
+  opened went unreported, and `--gate` could pass without it. Each is now
+  named in `unread` with its machine, session and reason, `--gate` refuses
+  while there is one, and the session's readable records still count. This
+  doesn't change whether an imported session's earlier questions are listed;
+  that is separate work.
 - **koto doesn't warn about its own `.koto-probe` folder in the bucket
   ([koto#1232](https://github.com/tsukumogami/koto/issues/1232)).** Under the
   cloud backend, koto checks once that the bucket refuses a second create-only
