@@ -245,25 +245,52 @@ fn plan(files: &Files, job: &Value, leg: &Leg) -> Vec<String> {
     lines
 }
 
-/// Whether `line`, a line of a job's plan, runs everything `argv` runs. Each
-/// arm is one way a hosted line may differ from the map's command:
+/// The packages a map command runs tests of, when it is one the partitions
+/// can cover: `scripts/run-tests.sh` with packages (without arguments it runs
+/// the doctests too), or a `cargo test` narrowed only by the flags read here.
+/// Any other argument, `--ignored` say, could run a test nextest leaves out.
+fn tested_packages<'a>(argv: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut rest = match argv {
+        ["bash", "scripts/run-tests.sh", "-p", ..] => &argv[2..],
+        ["cargo", "test", "--locked", rest @ ..] => rest,
+        _ => return None,
+    };
+    let mut packages = Vec::new();
+    loop {
+        rest = match rest {
+            // Cargo without `-p` runs the root package.
+            [] if packages.is_empty() => return Some(vec!["koto"]),
+            [] => return Some(packages),
+            ["-p", package, rest @ ..] => {
+                packages.push(*package);
+                rest
+            }
+            ["--test", _, rest @ ..] => rest,
+            ["--lib", filter, rest @ ..] if !filter.starts_with('-') => rest,
+            ["--lib", rest @ ..] => rest,
+            _ => return None,
+        };
+    }
+}
+
+/// Whether `line`, a line of a job's plan, runs everything `argv` runs. A
+/// hosted line may differ from the map's command in four ways:
 ///
-/// - the tests, under coverage and split by `--partition`, for a command
+/// - it runs the tests under coverage, split by `--partition`, for a command
 ///   that runs tests of packages the line names. Any word beyond the
 ///   expected ones could filter a test out, so none is allowed;
-/// - the same `cargo test` command with `--all-features` added;
-/// - the same command, alone or as one part of an `&&` chain, whose failure
-///   fails the chain.
+/// - it is the same `cargo test` command with `--all-features` added;
+/// - it is the nextest command `scripts/run-tests.sh` runs with the map's
+///   arguments, in any order;
+/// - it is the same command, with or without a leading `bash`, alone or as
+///   one part of an `&&` chain, whose failure fails the chain.
 fn covers(line: &str, argv: &[&str], leg: &Leg) -> bool {
     let line_words = words(line);
 
-    let tests = match argv {
-        // Without arguments the script runs the doctests too.
-        ["bash", "scripts/run-tests.sh", _, ..] => true,
-        ["cargo", "test", "--locked", rest @ ..] => !rest.contains(&"--doc"),
-        _ => false,
-    };
-    if tests && line_words.starts_with(&["cargo", "llvm-cov", "nextest"]) {
+    if line_words.starts_with(&["cargo", "llvm-cov", "nextest"]) {
+        let Some(local) = tested_packages(argv) else {
+            return false;
+        };
         let hosted = packages(&line_words);
         let mut expected =
             words("cargo llvm-cov nextest --locked --all-features --profile ci").to_vec();
@@ -276,11 +303,6 @@ fn covers(line: &str, argv: &[&str], leg: &Leg) -> bool {
         };
         expected.extend(["--partition", &partition]);
         expected.extend(["--lcov", "--output-path", "lcov.info"]);
-        let mut local = packages(argv);
-        if local.is_empty() {
-            // Cargo without `-p` runs the root package.
-            local.push("koto");
-        }
         return line_words == expected && local.iter().all(|package| hosted.contains(package));
     }
 
@@ -293,8 +315,10 @@ fn covers(line: &str, argv: &[&str], leg: &Leg) -> bool {
         return same == argv;
     }
 
-    // scripts/run-tests.sh with arguments is this nextest command.
     if let ["bash", "scripts/run-tests.sh", rest @ ..] = argv {
+        if rest.is_empty() {
+            return false;
+        }
         let mut local = words("cargo nextest run --locked --profile ci");
         local.extend(rest);
         local.sort_unstable();
@@ -388,7 +412,9 @@ fn problems(files: &Files) -> Vec<String> {
                 let at = all.iter().position(|leg| leg.name == name)?;
                 Some((job, all, at))
             }) else {
-                problem(format!("no job named {name:?}"));
+                problem(format!(
+                    "no job named {name:?} (a matrix is read only as one plain list of values)"
+                ));
                 continue;
             };
             for key in ["if", "needs", "continue-on-error"] {
@@ -421,7 +447,11 @@ fn problems(files: &Files) -> Vec<String> {
                 partitions.extend(all.iter().map(|leg| leg.name.clone()));
             }
             if !plan(files, job, &all[leg]).iter().any(|line| line == runs) {
-                problem(format!("{name:?} doesn't run {runs:?}"));
+                problem(format!(
+                    "{name:?} doesn't run {runs:?} on every pull request: no one-line step or \
+                     pull-request list entry is that line, or the one that is has a condition, \
+                     a path filter, `ready-only`, or a setting such as `env` or `shell`"
+                ));
             } else if !covers(runs, &argv, &all[leg]) {
                 problem(format!("{runs:?} doesn't run the whole command {argv:?}"));
             }
@@ -617,6 +647,70 @@ fn a_job_that_can_be_skipped_is_a_problem() {
 }
 
 #[test]
+fn a_trigger_or_setting_that_can_leave_the_command_unrun_is_a_problem() {
+    let run = "        run: scripts/run-evals_test.sh\n";
+    let job = "    name: Eval Runner Tests\n";
+    let branches = "    branches: [main]\n";
+    for (from, to, expected) in [
+        (
+            "  pull_request:\n",
+            "  push:\n",
+            "doesn't run on pull requests",
+        ),
+        ("    paths:\n", "    paths-ignore:\n", "by paths-ignore"),
+        (
+            branches,
+            "    branches-ignore: [main]\n",
+            "by branches-ignore",
+        ),
+        (branches, "    branches: [dev]\n", "pull requests to main"),
+        (
+            branches,
+            "    branches: [main, '!main']\n",
+            "leaves out !main",
+        ),
+        ("opened, synchronize", "opened", "is synchronize"),
+        (
+            job,
+            "    name: Eval Runner Tests\n    needs: [x]\n",
+            "has `needs`",
+        ),
+        (
+            job,
+            "    name: Eval Runner Tests\n    container: x\n",
+            "has `container`",
+        ),
+        (
+            job,
+            "    name: Eval Runner Tests\n    continue-on-error: true\n",
+            "has `continue-on-error`",
+        ),
+        (
+            run,
+            "        run: scripts/run-evals_test.sh\n        shell: sh\n",
+            "doesn't run",
+        ),
+        (
+            run,
+            "        run: scripts/run-evals_test.sh\n        working-directory: x\n",
+            "doesn't run",
+        ),
+        (
+            run,
+            "        run: scripts/run-evals_test.sh\n        continue-on-error: true\n",
+            "doesn't run",
+        ),
+        (
+            run,
+            "        run: scripts/run-evals_test.sh\n        if: always()\n",
+            "doesn't run",
+        ),
+    ] {
+        assert_problem(Files::replacing(RUN_EVALS, from, to), expected);
+    }
+}
+
+#[test]
 fn a_job_that_runs_somewhere_else_is_a_problem() {
     let moved = || Files::replacing(VALIDATE, "runs-on: ubuntu-latest", "runs-on: macos-latest");
     assert_problem(moved(), "\"static-checks\" doesn't run on Linux");
@@ -692,6 +786,21 @@ fn a_line_that_runs_part_of_the_command_is_a_problem() {
     ));
     assert!(!covers(&line.replace("1/2", "1/3"), &argv, &leg));
     assert!(!covers(line, &argv[..2], &leg));
+    assert!(!covers(
+        "cargo nextest run --locked --profile ci",
+        &argv[..2],
+        &leg
+    ));
+
+    let covered = |command: &str| covers(line, &words(command), &leg);
+    assert!(covered("cargo test --locked --test doc_names"));
+    assert!(covered("cargo test --locked --lib shipped_spec"));
+    assert!(!covered("cargo test --locked --workspace"));
+    assert!(!covered("cargo test --locked -p koto-stability-tests"));
+    assert!(!covered(
+        "cargo test --locked --test doc_names -- --ignored"
+    ));
+    assert!(!covered("cargo test --locked --doc"));
 
     let purity = ["bash", "scripts/check-decider-purity.sh"];
     assert!(covers(
