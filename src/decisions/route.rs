@@ -103,7 +103,9 @@ impl std::fmt::Display for Place {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Seen {
     pub kind: SessionKind,
-    /// An anchor's current dispatcher record.
+    /// The dispatcher an anchor's current record names. [`StoreReads`]
+    /// gives the place it found it in, which can be another than the record
+    /// says ([`StoreReads::moved`]).
     pub record: Option<Place>,
     /// A workflow's own dispatched-by links.
     pub dispatched_by: Vec<Place>,
@@ -862,6 +864,16 @@ impl<'a> StoreReads<'a> {
         Some(moved)
     }
 
+    /// The place `anchor`'s record names, when these reads found its
+    /// dispatcher elsewhere but the record is to be left as it is
+    /// ([`Found::keep`]).
+    pub fn kept_place(&self, anchor: &Place) -> Option<Place> {
+        let moved = self.moved.borrow();
+        let kept = moved.get(anchor).filter(|m| m.keep.is_some())?;
+        let prefix = kept.recorded.prefix_or(&anchor.prefix);
+        Some(Place::new(prefix, kept.recorded.name.clone()))
+    }
+
     /// The prefix an open in workspace `own` records beside the dispatcher
     /// `name` when it was given none: where the lookup finds it, or `None`
     /// when it finds nothing or can't say which session was meant.
@@ -1001,7 +1013,8 @@ impl<'a> StoreReads<'a> {
     /// its anchor's name; a session of another kind never is. `Ok(None)` when
     /// there is none, and when the index says the recorded prefix held the
     /// name and it's gone from there: then the dispatcher was that session,
-    /// not one of the same name elsewhere.
+    /// not one of the same name elsewhere. If this host holds one of that
+    /// name all the same, that is an `Err`.
     ///
     /// `Err` when a read failed, when two anchors could be the one meant, when
     /// only a session of another kind has the name, away from the recorded

@@ -842,9 +842,11 @@ pub struct OpenRequest {
     pub dispatched_by: Option<String>,
     /// The dispatcher's workspace prefix in the shared bucket, as the
     /// caller resolved it (`--dispatcher-prefix`, else
-    /// `KOTO_DISPATCHER_PREFIX`, else the anchor's own prefix). Recorded
-    /// on the creating event beside a dispatcher that is recorded, when it
-    /// has the shape of a prefix; otherwise dropped, never refused.
+    /// `KOTO_DISPATCHER_PREFIX`, else the prefix the caller found the
+    /// dispatcher under; `None` when it couldn't tell, never the anchor's
+    /// own as a guess). Recorded on the creating event beside a dispatcher
+    /// that is recorded, when it has the shape of a prefix; otherwise
+    /// dropped, never refused.
     pub dispatcher_prefix: Option<String>,
     pub observed_key: Option<String>,
     pub workspace: Option<PathBuf>,
@@ -1394,7 +1396,7 @@ fn create_anchor<S: ContextStore + SessionBackend>(
 /// The dispatcher is the one the creating event names, never one a later
 /// open inherited. Whether a link to it is owed is the origin read's own
 /// question ([`logged_origin`]): a dispatcher changed since (`continues`,
-/// `correction`, `adopted`) owes none, so it is never touched; a link
+/// `correction`, `adopted`, `raise`) owes none, so it is never touched; a link
 /// recorded as failed is owed like any other missing one. The check that decides runs under the
 /// family's lock, which every change of the dispatcher record takes too, so
 /// none lands between it and the write.

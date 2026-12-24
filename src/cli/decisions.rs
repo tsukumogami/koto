@@ -422,8 +422,9 @@ fn correct_dispatcher_place(
 /// or another one. `Err` when the origin or the lookup can't be read, when
 /// two workspaces hold the name, or when the session found has another id.
 ///
-/// It only lets a question be raised there. A pass-up still has to keep the
-/// recorded-dispatcher rule, since this isn't a judgment on the tree.
+/// It only lets a question be raised or passed up there. A pass-up still has
+/// to keep the recorded-dispatcher rule, since this isn't a judgment on the
+/// tree.
 fn own_dispatcher(
     backend: &Backend,
     reads: &crate::decisions::route::StoreReads,

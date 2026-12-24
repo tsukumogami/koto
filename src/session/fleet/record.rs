@@ -217,6 +217,11 @@ pub fn successor_anchors(backend: &Backend, session: &str, also: Option<&str>) -
 /// `pred` itself when it is an anchor), read from this host's store or from
 /// the bucket under `pred_prefix`. `Ok(None)` when `pred` is held by no
 /// anchor, or its anchor's record names no dispatcher.
+///
+/// The prefix is where the lookup finds the dispatcher, since the record's
+/// may be wrong. Where a raise would leave that record as it is, the
+/// recorded place is returned instead: this one is written to another
+/// anchor, so it keeps to the same rule ([`StoreReads::kept_place`]).
 pub fn predecessor_record(
     backend: &Backend,
     pred: &str,
@@ -227,7 +232,7 @@ pub fn predecessor_record(
         (Backend::Cloud(_), Some(p)) => Place::new(p, pred),
         _ => reads.local_place(pred),
     };
-    let (_, seen) = match route::position_of(&reads, &place) {
+    let (at, seen) = match route::position_of(&reads, &place) {
         Ok(found) => found,
         Err(route::RouteError::Unreadable(e)) => return Err(e),
         Err(_) => return Ok(None),
@@ -235,7 +240,8 @@ pub fn predecessor_record(
     if seen.kind != SessionKind::Anchor {
         return Ok(None);
     }
-    Ok(seen.record.map(|r| DispatcherRecord {
+    let record = reads.kept_place(&at).or(seen.record);
+    Ok(record.map(|r| DispatcherRecord {
         prefix: Some(r.prefix).filter(|p| is_workspace_prefix(p)),
         name: r.name,
     }))

@@ -96,8 +96,8 @@ pub enum Origin {
         #[serde(skip_serializing_if = "Option::is_none")]
         dispatcher_prefix: Option<String>,
         /// What set the dispatcher after the anchor was created:
-        /// `continues`, `correction` or `adopted`. Absent when the
-        /// creating event's dispatcher stands.
+        /// `continues`, `correction`, `adopted` or `raise`. Absent when
+        /// the creating event's dispatcher stands.
         #[serde(skip_serializing_if = "Option::is_none")]
         changed_by: Option<String>,
     },

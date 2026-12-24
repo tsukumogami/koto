@@ -1470,10 +1470,12 @@ pub struct AnchorStarted {
     /// The workspace prefix of `dispatched_by` in the shared bucket (16
     /// lowercase hex digits), recorded beside it when the anchor is
     /// created: from `--dispatcher-prefix`, else `KOTO_DISPATCHER_PREFIX`,
-    /// else the anchor's own prefix. Absent with no `dispatched_by`, on a
-    /// continue, under a backend with no bucket, and on every event
-    /// written before koto recorded it; a reader then takes the anchor's
-    /// own prefix. Additive: an older reader skips it.
+    /// else the prefix the open found the dispatcher under. Absent when it
+    /// couldn't tell, with no `dispatched_by`, on a continue, under a
+    /// backend with no bucket, and on every event written before koto
+    /// recorded it; koto then looks the dispatcher up by name. Older
+    /// versions recorded the anchor's own prefix when given none, so that
+    /// value may be wrong. Additive: an older reader skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher_prefix: Option<String>,
     /// Where the anchor came from, on the event that created it (a new

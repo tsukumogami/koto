@@ -820,25 +820,56 @@ fn the_same_name_in_two_places_corrects_nothing() {
 fn a_session_at_the_recorded_place_leaves_the_record_alone() {
     let s3 = FakeS3::start(BUCKET);
     let (a, b) = two_machines(&s3);
+    workflow_named_top(&s3, &b);
+    let out = CLOUD.raise(&b, "run-b", "q", None);
+    went_to(&out, "session:anchor-top");
+    not_corrected(&out, &a, &b);
+}
+
+/// Put a workflow named `anchor-top` in the bucket under `b`'s workspace.
+fn workflow_named_top(s3: &FakeS3, b: &Home) {
+    let prefix = workspace_prefix(&b.ws);
     let workflow = s3
-        .object(&format!(
-            "{}/run-b/koto-run-b.state.jsonl",
-            workspace_prefix(&b.ws)
-        ))
+        .object(&format!("{prefix}/run-b/koto-run-b.state.jsonl"))
         .unwrap();
     let workflow = String::from_utf8(workflow)
         .unwrap()
         .replace("run-b", "anchor-top");
     s3.put(
-        &format!(
-            "{}/anchor-top/koto-anchor-top.state.jsonl",
-            workspace_prefix(&b.ws)
-        ),
+        &format!("{prefix}/anchor-top/koto-anchor-top.state.jsonl"),
         workflow.as_bytes(),
     );
-    let out = CLOUD.raise(&b, "run-b", "q", None);
-    went_to(&out, "session:anchor-top");
-    not_corrected(&out, &a, &b);
+}
+
+/// The prefix `anchor-next`'s record got when its run continued `run-b`.
+fn prefix_after_continues(b: &Home) -> Value {
+    let first = CLOUD.anchor(b, "first", &[]);
+    let next = CLOUD.anchor(b, "next", &[("KOTO_DISPATCHER_ANCHOR", &first)]);
+    b.continues(&next, "run-c", "run-b");
+    let events = corrections(b, &next);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["cause"], "continues");
+    assert_eq!(events[0]["new"], "anchor-top");
+    events[0]["new_prefix"].clone()
+}
+
+/// A successor's anchor takes its predecessor's dispatcher where the lookup
+/// finds it, not where the predecessor's record wrongly says.
+#[test]
+fn a_successor_gets_the_place_the_dispatcher_was_found_in() {
+    let s3 = FakeS3::start(BUCKET);
+    let (a, b) = two_machines(&s3);
+    assert_eq!(prefix_after_continues(&b), workspace_prefix(&a.ws));
+}
+
+/// Where a raise would leave the predecessor's record as it is, the
+/// successor's gets no other place either.
+#[test]
+fn a_successor_gets_the_recorded_place_when_a_raise_would_keep_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let (_a, b) = two_machines(&s3);
+    workflow_named_top(&s3, &b);
+    assert_eq!(prefix_after_continues(&b), workspace_prefix(&b.ws));
 }
 
 /// `out` raised its question and says `anchor-child`'s record wasn't
