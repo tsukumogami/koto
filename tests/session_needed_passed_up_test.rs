@@ -1219,18 +1219,15 @@ fn a_refused_record_inside_a_copy_doesnt_release_the_path() {
     assert!(text.starts_with(&want), "{text}");
 }
 
-/// The same when the pass-up has no copy of its own and only came along
-/// with the question's.
-#[test]
-fn a_refused_entry_copied_with_its_question_doesnt_release_the_path() {
-    let env = Env::new();
-    start(&env, "lead", None);
-    let (q, up) = passed_up_and_removed(&env);
+/// [`passed_up_and_removed`], with no copy of the pass-up itself: it only
+/// came along with the question's, whose path comes last.
+fn passed_up_with_its_question(env: &Env) -> (Q, String, PathBuf) {
+    let (q, up) = passed_up_and_removed(env);
     let read = |path: &PathBuf| -> serde_json::Value {
         serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
     };
     let find = |id: &str| {
-        let mut all = copies(&env, "lead").into_iter();
+        let mut all = copies(env, "lead").into_iter();
         all.find(|path| read(path)["record"]["id"] == id).unwrap()
     };
     let (asked, passed) = (find(&q.id), find(&up));
@@ -1238,12 +1235,50 @@ fn a_refused_entry_copied_with_its_question_doesnt_release_the_path() {
     copy["aimed"] = serde_json::json!([read(&passed)["record"]]);
     std::fs::write(&asked, serde_json::to_vec(&copy).unwrap()).unwrap();
     std::fs::remove_file(passed).unwrap();
-    let (code, text) = needed(&env, "lead");
+    let (code, text) = needed(env, "lead");
     assert_eq!(code, 1, "{text}");
+    (q, up, asked)
+}
 
+/// The same when the pass-up has no copy of its own and only came along
+/// with the question's.
+#[test]
+fn a_refused_entry_copied_with_its_question_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    let (q, up, _) = passed_up_with_its_question(&env);
     let kind = |b: &mut serde_json::Value| b["kind"] = "future-kind".into();
     assert_eq!(change_copies(&env, "lead", "readdress", &kind), 1);
     assert_eq!(needed(&env, "lead"), unknown_kind("lead", &up, &q));
+}
+
+/// The copy reader drops such an entry too when it parses but names another
+/// session, or is filed under a name that isn't its id.
+#[test]
+fn a_misfiled_entry_copied_with_its_question_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    let (q, up, asked) = passed_up_with_its_question(&env);
+    let sound = std::fs::read(&asked).unwrap();
+    let on = format!("on question {} can't be read", q.identity());
+
+    for field in ["id", "name"] {
+        let elsewhere = |b: &mut serde_json::Value| b["session"][field] = "elsewhere".into();
+        std::fs::write(&asked, &sound).unwrap();
+        assert_eq!(change_copies(&env, "lead", "readdress", &elsewhere), 1);
+        let (code, text) = needed(&env, "lead");
+        assert_eq!(code, 2, "{field}: {text}");
+        let want = format!("can't decide: decision {up} in session lead {on}");
+        assert!(text.starts_with(&want), "{field}: {text}");
+    }
+
+    let renamed = |part: &mut serde_json::Value| part["id"] = "note.json".into();
+    let new = copied_records::changed_parts(&sound, "readdress", &renamed).unwrap();
+    std::fs::write(&asked, new).unwrap();
+    let (code, text) = needed(&env, "lead");
+    assert_eq!(code, 2, "{text}");
+    let want = "can't decide: a decision of session lead can't be read";
+    assert!(text.starts_with(want), "{text}");
 }
 
 /// The same for a copy carried on, once the session that held it is

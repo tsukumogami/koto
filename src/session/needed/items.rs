@@ -17,7 +17,8 @@
 //!   [`owed`], as every place that keeps a session reads them;
 //! - an accepted open copy in `S`'s reserved area (`ctx/koto/children/`),
 //!   whether or not its child is still there. A copy that fails the
-//!   membership check keeps nothing.
+//!   membership check keeps nothing, but a record in it that koto refuses
+//!   still counts as said below.
 //!
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
 //! settle, an adoption whose original was answered). For an item read from
@@ -66,7 +67,7 @@ use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenC
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::read::{CopyKey, CopySource, PointerRead};
 use crate::decisions::children::settlers::Settlers;
-use crate::decisions::children::{self, carry, unchecked, Kind, RecordPart};
+use crate::decisions::children::{self, carry, unchecked, Decider, Kind, RecordPart};
 use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
@@ -243,11 +244,13 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
         .collect()
 }
 
-/// The record `part` of a copy, or what it says it is about when koto
-/// refuses it. The copy reader takes a kind, outcome or format version koto
-/// doesn't know, and drops an aimed entry it can't parse, so a record that
-/// keeps a question open could be passed over without this check.
-fn copied_record(part: &RecordPart) -> Result<DecisionBody, Refused> {
+/// The record `part` of a copy of `decider`'s, or what it says it is about
+/// when koto refuses it. The copy reader takes a kind, outcome or format
+/// version koto doesn't know, and drops an aimed entry that it can't parse,
+/// that isn't filed under a decision id or that names another session, so a
+/// record that keeps a question open could be passed over without this
+/// check.
+fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, Refused> {
     let refused = |reason: String, file: Option<Found>| Refused {
         id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
         reason,
@@ -259,7 +262,16 @@ fn copied_record(part: &RecordPart) -> Result<DecisionBody, Refused> {
     let Some(area) = children::area_of_root(&part.area) else {
         return Err(refused("its area isn't one koto knows".to_string(), None));
     };
-    DecisionBody::parse(bytes).map_err(|reason| {
+    let checked = DecisionBody::parse(bytes).and_then(|body| {
+        if body.id != part.id {
+            return Err("the body's id isn't its file name".to_string());
+        }
+        if body.session.id != decider.session_id || body.session.name != decider.name {
+            return Err("the body names another session".to_string());
+        }
+        Ok(body)
+    });
+    checked.map_err(|reason| {
         let file = Found {
             area,
             name: part.id.clone(),
@@ -310,7 +322,7 @@ impl CopySource for Copied<'_> {
         if let Some(bundle) = bundle {
             let parts = std::iter::once(&bundle.record).chain(&bundle.aimed);
             for part in parts {
-                match copied_record(part) {
+                match copied_record(part, &bundle.decider) {
                     Ok(body) => self.records.borrow_mut().push(body),
                     Err(refused) => self.refused.borrow_mut().push(refused),
                 }
