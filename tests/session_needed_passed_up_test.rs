@@ -10,7 +10,8 @@
 //! asking about one puts only that session under the path, and a session
 //! that continues it. Every verdict is read twice, from a trusted path
 //! index and from a full scan, and the two must agree; only the tests that
-//! count reads or age the index ask it alone. A person's answer is recorded
+//! count reads or age the index ask it alone, and a damaged log header, which
+//! rules the index out, is asked about by the scan alone. A person's answer is recorded
 //! from the accepted fixture under `tests/fixtures/prompt/`, never from a live prompt.
 
 #![cfg(unix)]
@@ -97,10 +98,15 @@ fn finish(env: &Env, session: &str) {
 }
 
 fn ask(env: &Env, session: &str, envs: &[(&str, &str)]) -> Out {
+    ask_with(env, session, envs, &[])
+}
+
+fn ask_with(env: &Env, session: &str, envs: &[(&str, &str)], flags: &[&str]) -> Out {
     let mut all = vec![FSTYPE];
     all.extend_from_slice(envs);
     let path = dir(env, session);
-    env.run_env(&all, &["session", "needed", path.to_str().unwrap()])
+    let args = ["session", "needed", path.to_str().unwrap()];
+    env.run_env(&all, &[&args[..], flags].concat())
 }
 
 /// The answer line: stdout for 0 and 1, the last stderr line for 2.
@@ -128,15 +134,19 @@ fn build_index(env: &Env) {
 /// Whether `session`'s directory is needed: the exit code and line, the
 /// same from a trusted path index and from a full scan.
 fn needed(env: &Env, session: &str) -> (i32, String) {
+    needed_with(env, session, &[])
+}
+
+fn needed_with(env: &Env, session: &str, flags: &[&str]) -> (i32, String) {
     build_index(env);
-    let indexed = ask(env, session, &[]);
+    let indexed = ask_with(env, session, &[], flags);
     assert!(
         !indexed.stderr.contains("full scan"),
         "the index wasn't trusted: {}",
         indexed.stderr
     );
     std::fs::remove_file(index(env)).unwrap();
-    let scanned = ask(env, session, &[]);
+    let scanned = ask_with(env, session, &[], flags);
     assert!(
         scanned.stderr.contains("full scan"),
         "the scan wasn't taken: {}",
@@ -438,14 +448,20 @@ fn go_on_elsewhere(env: &Env, session: &str, next: &str) {
 #[test]
 fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
     // `second`'s links also show that `worker`'s run goes on, which keeps the
-    // path by itself.
-    for (what, want) in [
-        ("third/ctx/koto/links/continues", 2),
-        ("second/ctx/koto/links/continues", 1),
-        ("second/ctx/koto/superseded-by", 2),
+    // path by itself while `worker` hadn't finished.
+    for (what, finished, want) in [
+        ("third/ctx/koto/links/continues", false, 2),
+        ("second/ctx/koto/links/continues", false, 1),
+        ("second/ctx/koto/superseded-by", false, 2),
+        ("third/ctx/koto/links/continues", true, 2),
+        ("second/ctx/koto/links/continues", true, 2),
+        ("second/ctx/koto/superseded-by", true, 2),
     ] {
         let env = chain();
         let q = env.raise("worker", "q1", "session:manager", &[]);
+        if finished {
+            finish(&env, "worker");
+        }
         go_on_elsewhere(&env, "worker", "second");
         go_on_elsewhere(&env, "second", "third");
         env.readdress(&q, "third", "person:owner");
@@ -465,13 +481,13 @@ fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
 
 /// `worker` asked the anchor `manager` ran under. The run was handed on
 /// twice, under another anchor, and its newest member passed the question up.
-/// With the log header of the member between unreadable, or the links that
-/// name `manager`'s anchor, nothing shows that the newest one stands for that
+/// With the log header of the member between unreadable, or of a format only a
+/// newer koto knows, or the links that name `manager`'s anchor, nothing shows that the newest one stands for that
 /// anchor, whose own answer then doesn't release the path. koto trusts no path
 /// index with such a header, so only the full scan answers then.
 #[test]
 fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
-    for header in [true, false] {
+    for broken in ["header", "newer header", "links"] {
         let env = Env::new();
         let old = env.open_anchor("m-1", &[]);
         let new = env.open_anchor("m-2", &[]);
@@ -486,27 +502,252 @@ fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
         env.readdress(&q, "manager3", "person:owner");
         finish(&env, "worker");
         assert_eq!(needed(&env, "worker").0, 1);
-        if header {
-            let log = env.sessions().join("manager2/koto-manager2.state.jsonl");
-            let text = std::fs::read_to_string(&log).unwrap();
-            let rest = text.split_once('\n').unwrap().1;
-            std::fs::write(&log, format!("{{not json\n{rest}")).unwrap();
-        } else {
-            let links = env.sessions().join("manager/ctx/koto/links/held-by");
-            std::fs::remove_dir_all(&links).unwrap();
-            std::fs::write(&links, "").unwrap();
+        let log = env.sessions().join("manager2/koto-manager2.state.jsonl");
+        let text = std::fs::read_to_string(&log).unwrap();
+        match broken {
+            "header" => {
+                let rest = text.split_once('\n').unwrap().1;
+                std::fs::write(&log, format!("{{not json\n{rest}")).unwrap();
+            }
+            "newer header" => {
+                let newer = text.replacen("\"schema_version\":1", "\"schema_version\":99", 1);
+                assert_ne!(newer, text);
+                std::fs::write(&log, newer).unwrap();
+            }
+            _ => {
+                let links = env.sessions().join("manager/ctx/koto/links/held-by");
+                std::fs::remove_dir_all(&links).unwrap();
+                std::fs::write(&links, "").unwrap();
+            }
         }
         env.say_ok(&q, &old, "yes");
         assert!(!history_open(&env, &q));
-        let code = if header {
+        let code = if broken == "header" {
             let out = ask(&env, "worker", &[]);
             assert!(out.stderr.contains("full scan"), "{}", out.all());
             out.code
         } else {
             needed(&env, "worker").0
         };
-        assert_eq!(code, 2, "header: {header}");
+        assert_eq!(code, 2, "{broken}");
     }
+}
+
+/// A question that a carry took from the session it asked, where the carry
+/// counts only because one session took over from another.
+struct Moved {
+    env: Env,
+    q: Q,
+    /// The session the question had already left, and an answer it records
+    /// after the carry, as one on another machine could: koto refuses it
+    /// here.
+    left: &'static str,
+    answer: (String, serde_json::Value),
+    /// The session the question was carried to.
+    now: &'static str,
+}
+
+impl Moved {
+    /// `carrier` carries `q` from `left` to `now`, and `worker` finishes.
+    fn new(env: Env, q: Q, left: &'static str, carrier: &str, now: &'static str) -> Moved {
+        let id = env.say_ok(&q, left, "yes");
+        let mut answer = env.stored(left, &q, &id);
+        std::fs::remove_file(env.aimed(left, &q, &id)).unwrap();
+        let later = question_env::shift(answer["time"].as_str().unwrap(), 1);
+        answer["time"] = later.into();
+        carry(&env, &q, carrier, now);
+        finish(&env, "worker");
+        let answer = (id, answer);
+        Moved {
+            env,
+            q,
+            left,
+            answer,
+            now,
+        }
+    }
+
+    fn answer_late(&self) {
+        let (id, body) = &self.answer;
+        self.env.plant(self.left, &self.q, id, body);
+    }
+}
+
+/// director > manager and boss > lead > worker; `boss`'s work went on in
+/// `boss2` and then in `boss3`. `lead` carried the question to `boss3`.
+fn carried_to_a_successor_above() -> Moved {
+    let env = Env::new();
+    start(&env, "director", None);
+    start(&env, "manager", Some("director"));
+    start(&env, "boss", None);
+    start(&env, "lead", Some("boss"));
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    go_on_elsewhere(&env, "boss", "boss2");
+    go_on_elsewhere(&env, "boss2", "boss3");
+    Moved::new(env, q, "director", "lead", "boss3")
+}
+
+/// lead > worker and aide; `aide`'s work went on in `aide2`, which names no
+/// dispatcher of its own. `lead` carried the question to `aide2`.
+fn carried_to_a_successor_beside() -> Moved {
+    let env = Env::new();
+    start(&env, "manager", None);
+    start(&env, "lead", None);
+    start(&env, "worker", Some("lead"));
+    start(&env, "aide", Some("lead"));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    go_on_elsewhere(&env, "aide", "aide2");
+    Moved::new(env, q, "manager", "lead", "aide2")
+}
+
+/// `worker` was dispatched by the anchor `boss` ran under. `boss2` goes on
+/// with `boss` under another anchor, and `helper`, a third run under that
+/// one, carried the question to it.
+fn carried_by_a_run_beside_the_successor() -> Moved {
+    let env = Env::new();
+    let old = env.open_anchor("m-1", &[]);
+    let new = env.open_anchor("m-2", &[]);
+    start(&env, "manager", None);
+    start_with(&env, "boss", &[("KOTO_ANCHOR", &old)], &[]);
+    start(&env, "worker", Some(&old));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    let under = [("KOTO_ANCHOR", new.as_str())];
+    let on = ["--continues", "boss", "--supersede"];
+    start_with(&env, "boss2", &under, &on);
+    start_with(&env, "helper", &under, &[]);
+    Moved::new(env, q, "manager", "helper", "boss2")
+}
+
+/// Break `path` in the store: a directory of links becomes a file, a log
+/// loses an event, any other file is cut short.
+fn break_file(env: &Env, path: &str) {
+    let full = env.sessions().join(path);
+    if full.is_dir() {
+        std::fs::remove_dir_all(&full).unwrap();
+        std::fs::write(&full, "").unwrap();
+    } else if path.ends_with(".jsonl") {
+        damage_log(env, path.split('/').next().unwrap());
+    } else {
+        cut(&full);
+    }
+}
+
+type Layout = fn() -> Moved;
+
+const LAYOUTS: [(Layout, &[&str]); 3] = [
+    (
+        carried_to_a_successor_above,
+        &[
+            "boss2/ctx/koto/superseded-by",
+            "boss2/ctx/koto/links/continues",
+            "boss2/koto-boss2.state.jsonl",
+            "boss/ctx/koto/superseded-by",
+        ],
+    ),
+    (
+        carried_to_a_successor_beside,
+        &[
+            "aide/ctx/koto/superseded-by",
+            "aide/koto-aide.state.jsonl",
+            "aide/ctx/koto/links/dispatched-by",
+            "aide2/ctx/koto/links/continues",
+        ],
+    ),
+    (
+        carried_by_a_run_beside_the_successor,
+        &[
+            "boss/ctx/koto/superseded-by",
+            "boss/ctx/koto/links/held-by",
+            "boss/koto-boss.state.jsonl",
+            "helper/ctx/koto/links/held-by",
+        ],
+    ),
+];
+
+/// While what shows that the carry counts can't be read, an answer from the
+/// session the question had left doesn't release the path. Where koto counts
+/// the carry all the same, the question is open and keeps the path itself.
+#[test]
+fn a_carry_that_rests_on_a_successor_that_cant_be_read_doesnt_release_the_path() {
+    for (layout, files) in LAYOUTS {
+        let mut dropped = 0;
+        for file in files {
+            let m = layout();
+            m.answer_late();
+            assert_eq!(needed(&m.env, "worker").0, 1, "{file} before");
+            break_file(&m.env, file);
+            let open = history_open(&m.env, &m.q);
+            dropped += usize::from(!open);
+            let (code, text) = needed(&m.env, "worker");
+            assert_eq!(code, if open { 1 } else { 2 }, "{file}: {text}");
+            assert!(text.contains(&m.q.identity()), "{file}: {text}");
+            assert!(text.len() <= 200, "{file}: {text}");
+        }
+        assert!(dropped > 0, "koto dropped the carry in none of {files:?}");
+    }
+}
+
+/// While everything reads, such a carry counts: the answer that came too
+/// late from the session it left keeps the path, and one from the session it
+/// went to releases it, though a session nobody asks about is broken.
+#[test]
+fn a_carry_that_rests_on_a_successor_counts_while_everything_reads() {
+    for (layout, _) in LAYOUTS {
+        let m = layout();
+        start(&m.env, "bystander", None);
+        start(&m.env, "bystander2", Some("bystander"));
+        go_on_elsewhere(&m.env, "bystander", "bystander3");
+        m.answer_late();
+        assert!(history_open(&m.env, &m.q), "{}", m.now);
+        assert_eq!(needed(&m.env, "worker").0, 1, "{}", m.now);
+        m.env.say_ok(&m.q, m.now, "yes");
+        assert_released(&m.env, &m.q);
+        for file in [
+            "bystander/ctx/koto/superseded-by",
+            "bystander2/ctx/koto/links/dispatched-by",
+            "bystander3/ctx/koto/links/continues",
+            "bystander2/koto-bystander2.state.jsonl",
+        ] {
+            break_file(&m.env, file);
+        }
+        assert_eq!(needed(&m.env, "worker"), not_needed(), "{}", m.now);
+    }
+}
+
+/// `worker` asked the anchor `manager` ran under, which also holds `other`,
+/// still running. `manager2` took `manager`'s run over under another anchor,
+/// but doesn't answer for the old one while `other` runs.
+///
+/// With `other`'s links unreadable, koto reads the old anchor as taken over
+/// and counts `manager2`'s answer. So nothing can be told of `worker`'s
+/// question. `worker2`'s names no anchor, and its directory goes.
+#[test]
+fn an_unreadable_link_counts_only_for_the_questions_it_can_affect() {
+    let env = Env::new();
+    let old = env.open_anchor("m-1", &[]);
+    let new = env.open_anchor("m-2", &[]);
+    start(&env, "lead", None);
+    for held in ["manager", "other"] {
+        start_with(&env, held, &[("KOTO_ANCHOR", &old)], &[]);
+    }
+    start(&env, "worker", Some("lead"));
+    start(&env, "worker2", Some("lead"));
+    let q = env.raise("worker", "q1", &format!("anchor:{old}"), &[]);
+    let q2 = env.raise("worker2", "q2", "session:lead", &[]);
+    let on = ["--continues", "manager", "--supersede"];
+    start_with(&env, "manager2", &[("KOTO_ANCHOR", &new)], &on);
+    env.say_ok(&q2, "lead", "yes");
+    finish(&env, "worker");
+    finish(&env, "worker2");
+    assert_kept(&env, &q);
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    break_file(&env, "other/ctx/koto/links/held-by");
+    env.say_ok(&q, "manager2", "yes");
+    assert!(!history_open(&env, &q));
+    assert_undecided(&env, "other");
+    assert_eq!(needed(&env, "worker2"), not_needed());
 }
 
 /// `third` goes on with `worker`'s run in a directory of its own, and answers
@@ -664,16 +905,77 @@ fn assert_undecided(env: &Env, session: &str) {
     assert!(line.contains(&format!("session {session}")), "{line}");
 }
 
-/// The damaged file is the question itself, so nothing readable says there
-/// was one.
+/// Ways a stored record stops reading, each with the bytes it leaves; none
+/// for one that can't be opened.
+fn unreadable(sound: &[u8]) -> Vec<(&'static str, Option<Vec<u8>>)> {
+    vec![
+        ("damaged", Some(b"{".to_vec())),
+        ("cut short", Some(sound[..sound.len() / 2].to_vec())),
+        ("empty", Some(Vec::new())),
+        ("too large", Some([sound, &[b' '; 17 * 1024]].concat())),
+        ("not openable", None),
+    ]
+}
+
+/// Leave `path`, which holds `sound`, unreadable as `bytes` says. False when
+/// nothing stops this user from reading it (root).
+fn make_unreadable(path: &std::path::Path, bytes: &Option<Vec<u8>>) -> bool {
+    let Some(bytes) = bytes else {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        return std::fs::read(path).is_err();
+    };
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    true
+}
+
+/// The file that can't be read is the question itself, open and the only
+/// one, so nothing readable says there was one (koto#1233). The line names
+/// the session and the record.
 #[test]
-fn a_damaged_question_doesnt_release_the_path() {
+fn an_unreadable_question_doesnt_release_the_path() {
     let env = chain();
-    let q = env.raise("worker", "q1", "session:manager", &[]);
+    let q = env.raise("worker", "q1", "person:owner", &[]);
     finish(&env, "worker");
-    let area = env.sessions().join("worker/ctx/koto/decisions");
-    cut(&area.join(&q.id));
-    assert_undecided(&env, "worker");
+    let stored = env.sessions().join("worker/ctx/koto/decisions").join(&q.id);
+    let sound = std::fs::read(&stored).unwrap();
+    for (how, bytes) in unreadable(&sound) {
+        if make_unreadable(&stored, &bytes) {
+            for flags in [&[][..], &["--owner-ended"]] {
+                let (code, line) = needed_with(&env, "worker", flags);
+                assert_eq!(code, 2, "{how} {flags:?}: {line}");
+                assert!(line.contains("session worker"), "{how}: {line}");
+                assert!(line.contains(&q.id), "{how}: {line}");
+                assert!(line.len() <= 200, "{how}: {line}");
+            }
+        }
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(&stored, &sound).unwrap();
+    }
+    assert_eq!(needed(&env, "worker").0, 1, "readable again");
+}
+
+/// A second question, open and readable, keeps the path whatever became of
+/// the first.
+#[test]
+fn an_unreadable_question_beside_an_open_one_keeps_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "person:owner", &[]);
+    let open = env.raise("worker", "q2", "person:owner", &[]);
+    finish(&env, "worker");
+    let stored = env.sessions().join("worker/ctx/koto/decisions").join(&q.id);
+    let sound = std::fs::read(&stored).unwrap();
+    for (how, bytes) in unreadable(&sound) {
+        if make_unreadable(&stored, &bytes) {
+            for flags in [&[][..], &["--owner-ended"]] {
+                let (code, line) = needed_with(&env, "worker", flags);
+                assert_eq!(code, 1, "{how} {flags:?}: {line}");
+                assert!(line.contains(&open.identity()), "{how}: {line}");
+            }
+        }
+        std::fs::remove_file(&stored).unwrap();
+        std::fs::write(&stored, &sound).unwrap();
+    }
 }
 
 /// Without its supersede marker nothing says the answer came too late.
@@ -1101,8 +1403,36 @@ fn an_unknown_format_version_isnt_taken_at_its_word() {
     }
 }
 
-/// A record that doesn't say what it is about, contradicts where it is
-/// filed, or is a question itself may be about any question too.
+/// A record of a kind koto knows, but that says nothing the question rules
+/// take up, leaves the question it is aimed at undecided and no other.
+#[test]
+fn a_record_no_rule_takes_up_counts_for_its_question_only() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    for (kind, outcome) in [
+        ("refused", "refused"),
+        ("verdict", "pass"),
+        ("judgment", "settled"),
+        ("gate-pass", "passed"),
+    ] {
+        let mut body = record(&env, &from, "bystander", &q, ID);
+        body["kind"] = kind.into();
+        body["outcome"] = outcome.into();
+        env.plant("bystander", &q, ID, &body);
+        let (code, line) = needed(&env, "worker");
+        let want = format!(
+            "can't decide: decision {ID} in session bystander on question {} ",
+            q.identity()
+        );
+        assert_eq!(code, 2, "{kind}: {line}");
+        assert!(line.starts_with(&want), "{kind}: {line}");
+        assert_eq!(needed(&env, "worker2"), not_needed(), "{kind}");
+    }
+}
+
+/// A record that doesn't say what it is about, whose id or target isn't the
+/// one it is filed under, or that is a question itself may be about any
+/// question too.
 #[test]
 fn a_record_that_names_no_question_counts_for_every_question() {
     let (env, q, _, answer) = two_answered();

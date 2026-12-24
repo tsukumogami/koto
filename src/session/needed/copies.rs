@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::asks::{self, Limit, Missed};
+use super::items::left_out::{anchors_of, Noted};
 use super::items::{self, Copied, Kept, Reads, Refused};
 use super::{read_header, Answer, Bucket, PathReads};
 use crate::decisions::body::DecisionBody;
@@ -335,7 +336,8 @@ pub(super) fn look(
 
     let mut kept: Vec<Kept> = Vec::new();
     let mut unchecked = Unchecked::default();
-    // The first refused record about a question its session holds a copy of.
+    // The first refused record about a question its session holds a copy of,
+    // or file that can't be read behind what the rules made of the copy.
     let mut refused: Option<String> = None;
     let mut responsible: Option<Result<Option<String>, String>> = None;
     // A copy is released by the session responsible for its holder, or by
@@ -345,7 +347,9 @@ pub(super) fn look(
     for (holder, judged) in judged {
         reads.add_refused(&holder.name, judged.refused);
         if refused.is_none() {
-            refused = reads.refused_on_copies(&holder.name, &judged.copied);
+            refused = reads
+                .refused_on_copies(&holder.name, &judged.copied)
+                .or(judged.broken);
         }
         if !judged.open.is_empty() {
             let whom = items::responsible_name(&store, &holder.name);
@@ -410,6 +414,9 @@ struct Judged {
     copied: Vec<DecisionBody>,
     /// The records of those copies koto refuses.
     refused: Vec<Refused>,
+    /// The line for a file that can't be read, behind what the question
+    /// rules made of those copies.
+    broken: Option<String>,
     /// Whether its entries aren't all carried up yet to the session
     /// responsible for it.
     uncarried: bool,
@@ -425,12 +432,14 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         open: Vec::new(),
         copied: Vec::new(),
         refused: Vec::new(),
+        broken: None,
         uncarried: false,
         unread: None,
     };
     if holder.prefixes.is_empty() {
         out.unread = Some("where the bucket keeps it is unknown".to_string());
     }
+    let noted = Noted::new(store);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (i, prefix) in holder.prefixes.iter().enumerate() {
         let ctx = ctx_of(store, &holder.name).filter(|_| i == 0);
@@ -444,11 +453,15 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         let standing = Standing {
             receiver: holder.name.clone(),
             own: own.to_vec(),
-            host: store,
+            host: &noted,
         };
         let area = Copied::new(&source);
         let judged = open_copies(&area, &standing);
         let (records, refused) = area.into_records();
+        if let Some(broken) = noted.broken(&anchors_of(&records)) {
+            out.broken
+                .get_or_insert_with(|| broken.line(items::COPY_STANDING));
+        }
         out.copied.extend(records);
         out.refused.extend(refused);
         match judged {

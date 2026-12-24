@@ -671,6 +671,52 @@ fn a_refused_record_about_a_copied_question_leaves_the_path_undecided() {
     }
 }
 
+/// A removed child asked an anchor, and `cp`, which took over the run that
+/// anchor held, answered. Only the links of every session say that no other
+/// run answers for the anchor, so while one session's can't be read, the
+/// copy of the question isn't taken as closed, wherever it is kept.
+#[test]
+fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        let (old, new) = (host.anchor("h-old", None), host.anchor("h-new", None));
+        host.init(&[("KOTO_ANCHOR", &old)], "cp0");
+        host.init(&[], "other");
+        let template = host.home.ws.join("work.md");
+        let start = ["init", "cp", "--template", template.to_str().unwrap()];
+        let on = ["--continues", "cp0", "--supersede"];
+        host.ok_env(&[("KOTO_ANCHOR", &new)], &[&start[..], &on].concat());
+        host.child("cpw", "cp");
+        let to = format!("recipient=anchor:{old}");
+        let question = host.escalate("cpw", "q1", &["--subject", &to]);
+        let id = question.split_once('/').unwrap().1;
+        let answer = ["--in", "cp", "--text", "yes", "--by", "session"];
+        host.ok(&[&["decisions", "answer", "cpw", id][..], &answer].concat());
+        host.remove("cpw");
+        host.finish("cp");
+        host.finish("other");
+        assert_eq!(
+            host.needed(&["--owner-ended"]),
+            not_needed(),
+            "cloud={cloud}"
+        );
+
+        let log = files(&host.home.home).into_keys();
+        let log = log.filter(|p| p.ends_with("other/koto-other.state.jsonl"));
+        let links = log.max().unwrap().with_file_name("ctx/koto/links");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(links.join("held-by"), "").unwrap();
+        let want = "can't decide: session other's links can't be read, so who may close a \
+                    question it holds a copy of isn't known";
+        assert_eq!(
+            host.needed(&["--owner-ended"]),
+            (Some(2), want.to_string()),
+            "cloud={cloud}"
+        );
+    }
+}
+
 /// A record inside a copy counts the same way: one this koto refuses may be
 /// what keeps the copied question open, wherever the copy is kept.
 #[test]

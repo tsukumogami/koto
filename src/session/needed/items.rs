@@ -47,9 +47,11 @@
 //! refused record is read from a session's own records or from a copy
 //! ([`Copied`]). A copy that doesn't check out itself, or sits at a key koto
 //! can't read, can't be taken at its word, so it counts for every question.
-//! A carry whose place in the asking session's tree can't be read leaves
-//! its question undecided too, and so does a pass-up or carry whose writer
-//! continues a run that can't be read ([`broken_run`]).
+//! The question rules also ask the store who continues, sits above or took
+//! over whom, and pass over in silence what they can't read there. When they
+//! read a question as closed, the files behind what they asked have to read
+//! too, and every record about the question has to have reached them
+//! ([`left_out`]). Otherwise nothing can be decided.
 //! A record deleted outright leaves no trace to notice.
 //!
 //! Every read here is local. In this rule each session's decision areas, its spool
@@ -67,6 +69,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+pub(super) mod left_out;
+
+use left_out::{anchors_of, fate, Fate, Noted};
+
 use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
@@ -76,12 +82,11 @@ use crate::decisions::children::{self, carry, unchecked, Decider, Kind, RecordPa
 use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
-use crate::decisions::route::{self, Responsible, RouteError, StoreReads, TreeReads};
+use crate::decisions::route::{responsible_for, Responsible, StoreReads};
 use crate::decisions::standing::{Index, QuestionIndex};
 use crate::decisions::store::{is_target_id, Area, Found, Listing};
 use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION};
 use crate::session::hierarchy::is_session_entry;
-use crate::session::links::{LinkKind, LINKS_PREFIX, MAX_SUPERSEDE_HOPS};
 use crate::session::local::LocalBackend;
 use crate::session::path_index::Wait;
 use crate::session::Backend;
@@ -413,7 +418,9 @@ pub(super) struct Grounds {
 impl Grounds {
     /// Add the questions among `copied`, the records of the copies a
     /// session holds, and what they rest on among those copies and in
-    /// `read`, the entries of the sessions relied on.
+    /// `read`, the entries of the sessions relied on. [`judge_items`] follows
+    /// the same relations from the questions on this host, session by
+    /// session; one added there belongs here too.
     fn add_copied(&mut self, copied: &[DecisionBody], read: &[DecisionBody]) {
         let key = |b: &DecisionBody| (b.session.id.clone(), b.id.clone());
         let target = |b: &DecisionBody| {
@@ -543,68 +550,6 @@ impl<'a> Reads<'a> {
             return Some(why);
         }
         self.refused_on(session, grounds)
-    }
-
-    /// The line for the first pass-up or carry of a question in `grounds`
-    /// recorded by a session whose run can't be read ([`broken_run`]). The
-    /// question rules skip one by a session they can't tie to the question,
-    /// and the question then looks as if it still waited where it was before.
-    fn unjudged_writer(&self, grounds: &Grounds) -> Option<String> {
-        self.relied.iter().find_map(|s| {
-            let entries = self.entries.get(s)?.as_ref().ok()?;
-            let moves = entries.iter().any(|e| {
-                let Entry::Decision(b) = e else { return false };
-                matches!(b.kind.as_str(), "readdress" | "carried")
-                    && b.target.as_ref().is_some_and(|t| {
-                        grounds
-                            .questions
-                            .contains(&(t.id.clone(), t.decision.clone()))
-                    })
-            });
-            moves.then(|| broken_run(self.backend, s)).flatten()
-        })
-    }
-
-    /// The line for the first carry of a question in `grounds` that koto
-    /// can't judge, because a log that shows whether its writer or its
-    /// recipient is in the asking session's tree can't be read. The question
-    /// rules skip such a carry, and the question then looks as if it still
-    /// waited where it was before.
-    fn unjudged_carry(&self, grounds: &Grounds) -> Option<String> {
-        let tree = StoreReads::new(self.backend);
-        let unreadable = |raiser: &str, name: &str| -> bool {
-            let judged = match tree.locate(raiser, &[]) {
-                Ok(Some(start)) => route::position_of(&tree, &start)
-                    .and_then(|(at, _)| route::check_named(&tree, &at, name)),
-                Ok(None) => return false,
-                Err(_) => return true,
-            };
-            matches!(judged, Err(RouteError::Unreadable(_)))
-        };
-        let read = self.relied.iter().filter_map(|s| self.entries.get(s));
-        read.flatten().flatten().find_map(|e| {
-            let Entry::Decision(b) = e else { return None };
-            let t = b.target.as_ref().filter(|_| b.kind == "carried")?;
-            if !grounds
-                .questions
-                .contains(&(t.id.clone(), t.decision.clone()))
-            {
-                return None;
-            }
-            let to = match questions::subject_str(b, "to").map(Recipient::parse) {
-                Some(Recipient::Session(n) | Recipient::Anchor(n)) => n,
-                _ => return None,
-            };
-            let names = [to.as_str(), questions::writer_of(b)];
-            let unknown = names.iter().any(|name| unreadable(&t.name, name));
-            unknown.then(|| {
-                format!(
-                    "whether the carry of question {}/{} counts can't be told: a session's log \
-                     can't be read",
-                    t.id, t.decision
-                )
-            })
-        })
     }
 
     /// The line for the first record `session` holds that koto refuses and
@@ -812,52 +757,6 @@ fn local_of(backend: &Backend) -> &LocalBackend {
     }
 }
 
-/// Why the earlier members of `session`'s run, or the anchors they ran
-/// under, can't all be told, if they can't: a links directory or a supersede
-/// marker on the way back can't be read. The rules that ask for them
-/// (`run_predecessors` and `takeovers` in [`crate::decisions::chain`]) stop
-/// there without saying so. A member that was removed or replaced ends the
-/// run, as it does for them.
-fn broken_run(backend: &Backend, session: &str) -> Option<String> {
-    let cant = |at: &str, what: &str| {
-        Some(format!(
-            "session {at}'s {what} can't be read, so what it continues isn't known"
-        ))
-    };
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut at = session.to_string();
-    while seen.len() < MAX_SUPERSEDE_HOPS && seen.insert(at.clone()) {
-        let links = crate::session::SessionBackend::session_dir(backend, &at)
-            .join("ctx")
-            .join(LINKS_PREFIX);
-        let peers = |kind: LinkKind| -> std::io::Result<Vec<String>> {
-            match std::fs::read_dir(links.join(kind.as_str())) {
-                Ok(dir) => dir
-                    .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-                    .collect(),
-                Err(e) if absent(&e) => Ok(Vec::new()),
-                Err(e) => Err(e),
-            }
-        };
-        let (Ok(before), Ok(_)) = (peers(LinkKind::Continues), peers(LinkKind::HeldBy)) else {
-            return cant(&at, "links");
-        };
-        let named = before.into_iter().filter(|n| {
-            !n.ends_with(".lock") && crate::discover::validate_workflow_name(n).is_ok()
-        });
-        let earlier = named.min()?;
-        let dir = crate::session::SessionBackend::session_dir(backend, &earlier);
-        if !dir.is_dir() || crate::session::tombstone::is_replaced(&dir, &earlier) {
-            return None;
-        }
-        if marker::read(&dir.join("ctx")).is_err() {
-            return cant(&earlier, "supersede marker");
-        }
-        at = earlier;
-    }
-    None
-}
-
 /// What `session` owes ([`owed::read`]).
 fn owed_by(backend: &Backend, session: &str) -> OwedRead {
     probe("spool", session);
@@ -878,7 +777,7 @@ fn waits_on(body: &DecisionBody) -> Option<String> {
 /// resolver's error.
 pub fn responsible_name(backend: &Backend, session: &str) -> Result<Option<String>, String> {
     let reads = StoreReads::new(backend);
-    match route::responsible_for(&reads, &reads.local_place(session))? {
+    match responsible_for(&reads, &reads.local_place(session))? {
         Responsible::Reached(place) => Ok(Some(place.name)),
         Responsible::Unreached { .. } => Ok(None),
     }
@@ -898,6 +797,7 @@ pub fn judge_items(
 ) -> (Verdict, BTreeMap<String, Result<Option<String>, String>>) {
     let mut verdict = Verdict::default();
     let mut reads = Reads::new(backend);
+    let noted = Noted::new(backend);
     let under_set: BTreeSet<&str> = under.iter().map(String::as_str).collect();
     let unread = |verdict: &mut Verdict, why: String| {
         verdict.unread_count += 1;
@@ -922,8 +822,8 @@ pub fn judge_items(
     let mut own_read: Vec<String> = Vec::new();
 
     for s in under {
-        if let Some(why) = broken_run(backend, s) {
-            unread(&mut verdict, why);
+        if let Some(broken) = noted.run(s) {
+            unread(&mut verdict, broken.line("what it continues"));
         }
         // The session's own questions and its run predecessors'.
         let mut own = vec![s.clone()];
@@ -964,11 +864,14 @@ pub fn judge_items(
                 let standing = children::Standing {
                     receiver: s.clone(),
                     own: own_entries,
-                    host: backend,
+                    host: &noted,
                 };
                 let area = Copied::new(source.as_ref());
                 let judged = open_copies(&area, &standing);
                 let (records, refused) = area.into_records();
+                if let Some(broken) = noted.broken(&anchors_of(&records)) {
+                    unread(&mut verdict, broken.line(COPY_STANDING));
+                }
                 copied.extend(records);
                 reads.add_refused(s, refused);
                 match judged {
@@ -1151,12 +1054,6 @@ pub fn judge_items(
             unread(&mut verdict, why);
         }
     }
-    if let Some(why) = reads.unjudged_writer(&grounds) {
-        unread(&mut verdict, why);
-    }
-    if let Some(why) = reads.unjudged_carry(&grounds) {
-        unread(&mut verdict, why);
-    }
     // What a session recorded after it was superseded closes nothing, as
     // `koto decisions history` reads it.
     let mut cutoffs: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -1172,7 +1069,30 @@ pub fn judge_items(
         .filter_map(|(s, e)| e.as_ref().ok().map(|e| (s.clone(), e.clone())))
         .collect();
     let index = Index::from_sessions_cut(sessions.clone(), cutoffs.clone());
-    let runs = Runs::new(backend);
+    // Every record about a question followed is in the rules' hands, or can't
+    // change how the question stands.
+    let about = |b: &DecisionBody| {
+        let key = (b.session.id.clone(), b.id.clone());
+        let to = b.target.as_ref();
+        let to = to.map(|t| (t.id.clone(), t.decision.clone()));
+        let aimed = to.is_some_and(|t| grounds.questions.contains(&t));
+        (aimed, aimed || grounds.questions.contains(&key))
+    };
+    let mut concerned: Vec<&DecisionBody> = Vec::new();
+    for (holder, entries) in &sessions {
+        for e in entries {
+            let Entry::Decision(b) = e else { continue };
+            let (aimed, concerns) = about(b);
+            if concerns {
+                concerned.push(b);
+            }
+            if aimed && fate(&index, b) == Fate::Unread {
+                unread(&mut verdict, unweighed_line(holder, b));
+            }
+        }
+    }
+    let anchors = anchors_of(concerned);
+    let runs = Runs::new(&noted);
     let open = |raiser: &str, identity: &str| -> bool {
         sessions.get(raiser).into_iter().flatten().any(|e| match e {
             Entry::Decision(b) if questions::identity(b) == identity => {
@@ -1216,15 +1136,22 @@ pub fn judge_items(
     for s in under {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for (identity, what, raiser) in candidates.get(s).into_iter().flatten() {
-            if open(raiser, identity)
-                && !closed_by_responsible(s, identity)
-                && seen.insert(identity.clone())
-            {
-                verdict.kept.push(Kept {
-                    session: s.clone(),
-                    what,
-                    identity: identity.clone(),
-                });
+            if closed_by_responsible(s, identity) {
+                continue;
+            }
+            if open(raiser, identity) {
+                if seen.insert(identity.clone()) {
+                    verdict.kept.push(Kept {
+                        session: s.clone(),
+                        what,
+                        identity: identity.clone(),
+                    });
+                }
+            } else if let Some(broken) = noted.broken(&anchors) {
+                // The rules read it as closed without seeing all they asked
+                // for.
+                let unknown = format!("who may close question {identity}");
+                unread(&mut verdict, broken.line(&unknown));
             }
         }
         for OpenCopy { identity, what, .. } in copy_items.get(s).into_iter().flatten() {
@@ -1255,6 +1182,21 @@ pub fn judge_items(
         }
     }
     (verdict, responsibles)
+}
+
+/// What can't be told of a copied question when a file behind it can't be
+/// read.
+pub(super) const COPY_STANDING: &str = "who may close a question it holds a copy of";
+
+/// The line for `b`, a record in `holder` aimed at a question that the
+/// question rules never saw.
+fn unweighed_line(holder: &str, b: &DecisionBody) -> String {
+    fitted(
+        &format!("decision {} of session ", b.id),
+        holder,
+        " is about a question, but koto has no rule for it",
+        &format!(": kind {}", cut(&b.kind, 20)),
+    )
 }
 
 /// The line for `kept`, whose first item names the session and its
