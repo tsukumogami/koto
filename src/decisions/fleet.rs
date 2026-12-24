@@ -1776,9 +1776,11 @@ fn open_positions_with(
     // is named too. It may be what would list a question of the tree, so the
     // gate reads it then, and not when the question was raised outside.
     let raised_here = |id: &str| {
-        tree.nodes
-            .iter()
-            .any(|n| n.session_id.as_deref() == Some(id) || n.absorbed.iter().any(|(_, i)| i == id))
+        tree.nodes.iter().any(|n| {
+            n.session_id.as_deref() == Some(id)
+                || n.absorbed.iter().any(|(_, i)| i == id)
+                || n.imported.as_deref() == Some(id)
+        })
     };
     for o in &odd {
         let Some(part) = &o.part else { continue };
