@@ -20,7 +20,8 @@
 //!
 //! The hosted tests differ from the map's commands in three ways that leave
 //! what is checked alone. nextest runs each test in its own process, as
-//! `scripts/run-tests.sh` does; coverage only instruments the build; and
+//! `scripts/run-tests.sh` does, and its configuration filters none out;
+//! coverage only instruments the build; and
 //! `--all-features` only adds tests, for the reason
 //! `all_features_only_adds_the_cloud_integration_tests` holds.
 //!
@@ -36,6 +37,7 @@ const MAP: &str = ".claude/shirabe-extensions/verification-map.json";
 const VALIDATE: &str = ".github/workflows/validate.yml";
 const RUN_EVALS: &str = ".github/workflows/run-evals.yml";
 const STATIC_CHECKS: &str = "scripts/ci/static-checks.list";
+const NEXTEST: &str = ".config/nextest.toml";
 const WRAPPER: &str = "scripts/without-session-env.sh";
 
 fn root() -> &'static Path {
@@ -83,17 +85,26 @@ fn words(line: &str) -> Vec<&str> {
     line.split_whitespace().collect()
 }
 
-/// The argv a map command runs once its wrapper and its `env` settings are
-/// set aside. The wrapper clears variables a hosted runner doesn't have, and
-/// the settings only trim cargo's build output.
+/// The argv a map command runs once its wrapper and its known `env` settings
+/// are set aside. The wrapper clears variables a hosted runner doesn't have,
+/// and the known settings only trim cargo's build output. Any other setting
+/// stays in the argv, where no hosted line matches it.
 fn local_argv(command: &Value) -> Vec<&str> {
+    const TRIMS_OUTPUT: [&str; 3] = [
+        "CARGO_INCREMENTAL",
+        "CARGO_PROFILE_DEV_DEBUG",
+        "CARGO_PROFILE_TEST_DEBUG",
+    ];
     let run = strings(&command["run"]);
     let argv = run.strip_prefix(&["bash", WRAPPER][..]).unwrap_or(&run);
     match argv.split_first() {
         Some((&"env", rest)) => rest
             .iter()
             .copied()
-            .skip_while(|arg| arg.contains('='))
+            .skip_while(|arg| {
+                arg.split_once('=')
+                    .is_some_and(|(name, _)| TRIMS_OUTPUT.contains(&name))
+            })
             .collect(),
         _ => argv.to_vec(),
     }
@@ -214,6 +225,45 @@ fn unknown_env(scope: &Value) -> Vec<&str> {
         .map(String::as_str)
         .filter(|name| !KNOWN.contains(name))
         .collect()
+}
+
+/// Why a job's own steps might change what its later ones check: by setting a
+/// variable or the path for them, or by checking out something other than the
+/// pull request. Only what the workflow file itself says is read, not what a
+/// script it runs does.
+fn step_problems(job: &Value) -> Vec<String> {
+    let mut found = Vec::new();
+    for step in job["steps"].as_array().into_iter().flatten() {
+        let run = step["run"].as_str().unwrap_or_default();
+        for file in ["GITHUB_ENV", "GITHUB_PATH"] {
+            if run.contains(file) {
+                found.push(format!(
+                    "a step writes {file}, which may change what later steps run"
+                ));
+            }
+        }
+        let uses = step["uses"].as_str().unwrap_or_default();
+        if uses.starts_with("actions/checkout@") {
+            for key in ["ref", "repository"] {
+                if step["with"].get(key).is_some() {
+                    found.push(format!(
+                        "its checkout sets `{key}`, so it may not test the pull request"
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Whether nextest's configuration sets a filter that leaves tests out of a
+/// run that names none. No profile may: `ci` inherits from `default`.
+fn nextest_filters(files: &Files) -> bool {
+    files
+        .read(NEXTEST)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| !line.trim_start().starts_with('#') && line.contains("default-filter"))
 }
 
 /// Every line a leg of a job is sure to run on a pull request.
@@ -393,7 +443,10 @@ fn problems(files: &Files) -> Vec<String> {
         let mut partitions: Vec<String> = Vec::new();
         for (position, entry) in hosted.as_array().unwrap().iter().enumerate() {
             let [path, name, runs] =
-                ["workflow", "job", "runs"].map(|key| entry[key].as_str().unwrap());
+                ["workflow", "job", "runs"].map(|key| match entry[key].as_str() {
+                    Some(text) => text,
+                    None => panic!("{id}: hosted entry {position} has no {key:?} string"),
+                });
             declared.push(name);
             let mut problem = |text: String| found.push(format!("{id}: {path}: {text}"));
 
@@ -401,7 +454,8 @@ fn problems(files: &Files) -> Vec<String> {
                 problem("no such workflow".to_string());
                 continue;
             };
-            let workflow: Value = serde_yaml_ng::from_str(&text).unwrap();
+            let workflow: Value = serde_yaml_ng::from_str(&text)
+                .unwrap_or_else(|error| panic!("{path} isn't valid YAML: {error}"));
             if let Some(text) = trigger_problem(&workflow, &map, id) {
                 problem(text);
             }
@@ -435,6 +489,14 @@ fn problems(files: &Files) -> Vec<String> {
                          add it to `KNOWN` in tests/verification_map_hosted.rs"
                     ));
                 }
+            }
+            for text in step_problems(job) {
+                problem(format!("{name:?}: {text}"));
+            }
+            if words(runs).contains(&"nextest") && nextest_filters(files) {
+                problem(format!(
+                    "{NEXTEST} sets `default-filter`, which leaves tests out of {name:?}"
+                ));
             }
             let share = runs.contains(" --partition ");
             let linux = job["runs-on"]
@@ -774,6 +836,62 @@ fn a_job_that_changes_how_its_lines_run_is_a_problem() {
             "        env:\n          ONLY: one\n        run: scripts/run-evals_test.sh\n",
         ),
         "\"Eval Runner Tests\" doesn't run",
+    );
+}
+
+#[test]
+fn a_step_that_changes_what_later_ones_check_is_a_problem() {
+    let run = "        run: scripts/run-evals_test.sh\n";
+    let checkout = "actions/checkout@";
+    let workflow = Files::default().read(RUN_EVALS).unwrap();
+    let uses = workflow
+        .lines()
+        .find(|line| line.contains(checkout))
+        .expect("the job checks the pull request out");
+    for (from, to, expected) in [
+        (
+            run.to_string(),
+            format!("        run: echo A=b >> \"$GITHUB_ENV\"\n      - name: Test\n{run}"),
+            "writes GITHUB_ENV",
+        ),
+        (
+            run.to_string(),
+            format!("        run: echo /x >> \"$GITHUB_PATH\"\n      - name: Test\n{run}"),
+            "writes GITHUB_PATH",
+        ),
+        (
+            uses.to_string(),
+            format!("{uses}\n        with:\n          ref: main"),
+            "checkout sets `ref`",
+        ),
+        (
+            uses.to_string(),
+            format!("{uses}\n        with:\n          repository: a/b"),
+            "checkout sets `repository`",
+        ),
+    ] {
+        assert_problem(Files::replacing(RUN_EVALS, &from, &to), expected);
+    }
+}
+
+#[test]
+fn a_nextest_filter_is_a_problem() {
+    let ci = "[profile.ci]\n";
+    for filter in [
+        "[profile.ci]\ndefault-filter = 'not binary(doc_names)'\n",
+        "[profile.default]\ndefault-filter = 'not binary(doc_names)'\n\n[profile.ci]\n",
+    ] {
+        assert_problem(Files::replacing(NEXTEST, ci, filter), "`default-filter`");
+    }
+}
+
+#[test]
+fn a_setting_the_job_does_not_share_is_a_problem() {
+    let known = "\"CARGO_INCREMENTAL=0\"";
+    let more = format!("{known}, \"RUSTFLAGS=--cfg=extra\"");
+    assert_problem(
+        Files::replacing(MAP, known, &more),
+        "doesn't run the whole command [\"RUSTFLAGS=--cfg=extra\"",
     );
 }
 
