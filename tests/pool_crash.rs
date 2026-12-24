@@ -525,13 +525,14 @@ fn a_descendant_that_left_with_setsid_is_stopped_when_the_runner_ends() {
 }
 
 /// macOS has no child subreaper, so a process that left the command's group
-/// is out of the runner's reach: it outlives the run and keeps the slot, and
-/// the slot frees once it exits.
+/// is out of the runner's reach: it outlives the run and keeps the slot, so
+/// another session stays queued, and the slot frees once it exits.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_descendant_that_left_with_setsid_keeps_the_slot_until_it_exits() {
     let host = Host::new(SIZE_ONE);
     let ws = host.workspace("ws-s");
+    let ws_w = host.workspace("ws-w");
     let escaped = ws.join("escaped");
     // macOS has no setsid(1), so perl, which it ships, makes the call. The
     // sleep ends by itself after a minute should the test die before it
@@ -565,12 +566,15 @@ fn a_descendant_that_left_with_setsid_keeps_the_slot_until_it_exits() {
     assert_eq!(code, Some(0), "pool status failed: {status}");
     let shown = status["stdout"].as_str().unwrap_or_default();
     assert!(shown.contains("held 1, free 0"), "got {status}");
+    host.init(&ws_w, "w", &template("sleep 1", POOLED));
+    queued(&host.next(&ws_w, "w"));
 
     kill9(pid);
     let freed = wait_for(Duration::from_secs(5), "the slot to free", || {
         !host.slot_held()
     });
     println!("slot free {freed:?} after the escaped process exited");
+    in_flight(&host.next(&ws_w, "w"), "running");
 }
 
 /// How many children `parent` has besides `skip`, read from `/proc`: those

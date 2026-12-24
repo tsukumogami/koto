@@ -414,7 +414,7 @@ fn a_background_action_without_a_pool_runs_without_a_slot() {
 }
 
 // ---------------------------------------------------------------------------
-// compile
+// the start time a runner is known by
 // ---------------------------------------------------------------------------
 
 /// koto signals a runner only while its pid still has the start time read at
@@ -444,6 +444,10 @@ fn a_start_token_is_stable_while_the_process_lives_and_gone_after_it() {
     // `None`, or another start time should the pid be in use again already.
     assert_ne!(after, first, "pid {pid} kept its token after it was reaped");
 }
+
+// ---------------------------------------------------------------------------
+// compile
+// ---------------------------------------------------------------------------
 
 #[test]
 fn compile_refuses_a_background_action_that_cannot_run_detached() {

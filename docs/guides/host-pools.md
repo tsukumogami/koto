@@ -257,8 +257,8 @@ there.)
 On macOS there is no child subreaper and no `/proc`, so when a run ends koto signals only the
 command's process group. A process that left the group with `setsid` (a daemon a command leaves
 behind, say) is not killed. The run's result is still delivered, but the process keeps the run's slot
-until it exits: `koto pool status` shows the slot held, and other sessions stay queued. The slot
-frees when the process exits.
+until it exits or closes the descriptors it inherited: `koto pool status` shows the slot held, and
+other sessions stay queued. The slot frees when the process exits.
 
 ## Older koto releases
 
