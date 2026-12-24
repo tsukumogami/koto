@@ -2801,8 +2801,50 @@ fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluatio
             assert!(!raw.contains(value), "{hash} in the journal");
         }
     }
-    for absent in ["probabilit", "threshold", "endpoint", "rule_ref", "0.95"] {
+    for absent in ["probabilit", "threshold", "endpoint", "rule_ref"] {
         assert!(!raw.contains(absent), "{absent} in {raw}");
+    }
+    // The confidence the stub answered with. A record's time can read
+    // `00.951Z`, so this looks in every other field (koto#1242).
+    assert_eq!(line_holding(&raw, "0.95"), None);
+}
+
+/// The first line of the journal text `raw` that holds `text` in a field
+/// other than `at`, its time: in a number, or inside a string, however deep.
+fn line_holding<'a>(raw: &'a str, text: &str) -> Option<&'a str> {
+    fn holds(value: &Value, text: &str) -> bool {
+        match value {
+            Value::Number(n) => n.to_string().contains(text),
+            Value::String(s) => s.contains(text),
+            Value::Array(items) => items.iter().any(|v| holds(v, text)),
+            Value::Object(fields) => fields.values().any(|v| holds(v, text)),
+            Value::Null | Value::Bool(_) => false,
+        }
+    }
+    raw.lines().find(|line| {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        record.as_object_mut().unwrap().remove("at");
+        holds(&record, text)
+    })
+}
+
+/// [`line_holding`] passes over a time that reads like the value, which a
+/// search of the raw text trips on, and finds the value in any other field.
+#[test]
+fn a_value_is_found_in_a_records_fields_and_not_in_its_time() {
+    let timed = r#"{"kind":"decider_checked","at":"2026-12-24T22:30:00.951Z","koto.seq":5}"#;
+    assert!(timed.contains("0.95"));
+    assert_eq!(line_holding(timed, "0.95"), None);
+    for planted in [
+        r#"0.95"#,
+        r#""0.95""#,
+        r#""confidence 0.95, pass""#,
+        r#"{"verdicts":[{"pass":0.95}]}"#,
+        r#"["a",["0.95"]]"#,
+    ] {
+        let line = timed.replace(r#""koto.seq":5"#, &format!(r#""koto.seq":{planted}"#));
+        let raw = format!("{timed}\n{line}\n");
+        assert_eq!(line_holding(&raw, "0.95"), Some(line.as_str()));
     }
 }
 
