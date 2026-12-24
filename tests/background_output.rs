@@ -7,8 +7,8 @@
 //!
 //! Most of the tests call the runner's function in this process. This process
 //! isn't a child subreaper, so on Linux too a process that left the command's
-//! group with `setsid` is out of the run's reach, as it is on macOS. One test
-//! goes through the koto binary.
+//! group with `setsid` is out of the run's reach, as it is on macOS. The
+//! others go through the koto binary.
 
 #![cfg(unix)]
 
@@ -174,7 +174,7 @@ states:
       command: COMMAND
       background: true
       timeout_secs: 60
-    transitions:
+EXTRA    transitions:
       - target: done
   done:
     terminal: true
@@ -229,17 +229,15 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// The whole way: the tick after the run delivers the kept output, with
-/// koto's note that it was cut.
+/// Run a background action through koto in `home`. Its command prints
+/// `printed` and exits 0 while something outside the run holds its stdout.
+/// `extra` is more lines of the action. Returns the first tick's answer that
+/// isn't "running", which is the one that delivers the run.
 ///
 /// On macOS the command leaves an escaped process behind. On Linux the runner
-/// is a child subreaper and would stop that process, so this test opens the
+/// is a child subreaper and would stop that process, so this process opens the
 /// command's stdout itself and holds it, which no signal to the run undoes.
-#[test]
-fn the_tick_after_the_run_delivers_output_from_a_held_pipe() {
-    let _one = one_at_a_time();
-    let tmp = tempfile::tempdir().unwrap();
-    let home = tmp.path();
+fn deliver_from_a_held_pipe(home: &Path, extra: &str) -> serde_json::Value {
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     std::fs::create_dir_all(home.join("koto-root")).unwrap();
     let pid_file = home.join("escaped");
@@ -259,7 +257,11 @@ fn the_tick_after_the_run_delivers_output_from_a_held_pipe() {
     };
     let source = home.join("held-pipe.md");
     let quoted = serde_json::to_string(&command).unwrap();
-    std::fs::write(&source, TEMPLATE.replace("COMMAND", &quoted)).unwrap();
+    std::fs::write(
+        &source,
+        TEMPLATE.replace("COMMAND", &quoted).replace("EXTRA", extra),
+    )
+    .unwrap();
     let init = koto(home)
         .args(["init", "held-pipe", "--template", source.to_str().unwrap()])
         .output()
@@ -295,13 +297,25 @@ fn the_tick_after_the_run_delivers_output_from_a_held_pipe() {
     let limit = Instant::now() + Duration::from_secs(30);
     loop {
         let tick = next(home);
-        if tick["state"] == "done" {
-            break;
+        if tick["blocking_conditions"][0]["status"] != "running" {
+            return tick;
         }
         assert!(Instant::now() < limit, "the run never ended: {tick}");
         std::thread::sleep(Duration::from_millis(200));
     }
+}
 
+/// The whole way: the tick after the run delivers the kept output, with
+/// koto's note that it was cut.
+#[test]
+fn the_tick_after_the_run_delivers_output_from_a_held_pipe() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+
+    let done = deliver_from_a_held_pipe(home, "");
+
+    assert_eq!(done["state"], "done", "got {done}");
     let log = find(&home.join("sessions"), "koto-held-pipe.state.jsonl").expect("a session log");
     let events: Vec<serde_json::Value> = std::fs::read_to_string(log)
         .unwrap()
@@ -320,4 +334,25 @@ fn the_tick_after_the_run_delivers_output_from_a_held_pipe() {
         "got {payload}"
     );
     assert_eq!(payload["truncated"], true, "got {payload}");
+}
+
+/// The text may be only part of the value, so it isn't captured. An action
+/// that allows an empty capture used to go on with an empty one here.
+#[test]
+fn a_capture_from_a_held_pipe_is_refused() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let answer = deliver_from_a_held_pipe(
+        tmp.path(),
+        "      capture_stdout_as: BRANCH\n      capture_allow_empty: true\n",
+    );
+
+    assert_eq!(answer["state"], "test", "got {answer}");
+    let output = &answer["blocking_conditions"][0]["output"];
+    assert_eq!(output["failure_kind"], "capture_failed", "got {answer}");
+    assert_eq!(
+        output["capture_error"]["case"], "disallowed_character",
+        "got {answer}"
+    );
 }
