@@ -22,7 +22,9 @@
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
 //! settle, an adoption whose original was answered). For a question that
 //! was passed up, that includes what the sessions it was passed to
-//! recorded, however many there were. It is closed also by an
+//! recorded, however many there were. What a session recorded after it was
+//! superseded closes nothing, except in a question it raised itself after
+//! that. An item is closed also by an
 //! inherit or dismissal: a `moot` with a disposition, aimed at the item, in
 //! the aimed entries of the session responsible for `S`, or, for a copy, of
 //! the one responsible for the child it came from. A person's answer
@@ -368,7 +370,7 @@ pub fn judge_items(
             cutoffs.insert(fence_key(backend, s), m.decisions_through);
         }
     }
-    let index = Index::from_sessions_cut(sessions.clone(), cutoffs);
+    let index = Index::from_sessions_cut(sessions.clone(), cutoffs.clone());
     let runs = Runs::new(backend);
     let open = |raiser: &str, identity: &str| -> bool {
         sessions.get(raiser).into_iter().flatten().any(|e| match e {
@@ -376,9 +378,14 @@ pub fn judge_items(
                 if index.after_fence(b) {
                     // The history refuses a question raised that late, but
                     // it may be the only trace of someone's work, so it
-                    // keeps the path until something closes it.
-                    let uncut = Index::from_sessions(sessions.clone());
-                    questions::is_open(&uncut, &runs, b)
+                    // keeps the path until something closes it. Only its
+                    // own session's cutoff is lifted: another session's
+                    // late answer still closes nothing.
+                    let mut others = cutoffs.clone();
+                    others.remove(&b.session.id);
+                    others.remove(&b.session.name);
+                    let index = Index::from_sessions_cut(sessions.clone(), others);
+                    questions::is_open(&index, &runs, b)
                 } else {
                     questions::is_open(&index, &runs, b)
                 }

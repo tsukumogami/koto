@@ -1,13 +1,15 @@
 //! Integration tests for `koto session needed` and a question that was
 //! passed up: the answer counts wherever along the chain it was recorded,
-//! and a question nobody answered still keeps the path (koto#1185).
+//! unless its session had been superseded by then, and a question nobody
+//! answered still keeps the path (koto#1185).
 //!
 //! `worker` asks `manager`, which `director` dispatched, while `lead` owns
 //! `worker`: the owner is read early, so a session both asked and owning
 //! would hide the fault. Each is anchored in a directory of its own, so
-//! asking about one puts only that session under the path. Every answer
-//! is read twice, from a trusted path index and from a full scan, and the
-//! two must agree. A person's answer is recorded from the accepted fixture
+//! asking about one puts only that session under the path, and a session
+//! that continues it. Every verdict is read twice, from a trusted path
+//! index and from a full scan, and the two must agree; only the test that
+//! counts reads asks the index alone. A person's answer is recorded from the accepted fixture
 //! under `tests/fixtures/prompt/`, never from a live prompt.
 
 #![cfg(unix)]
@@ -269,27 +271,59 @@ fn a_late_answer_from_a_session_that_also_asked_keeps_the_path() {
     assert_kept(&env, &q);
 }
 
+/// Finish and supersede `worker` so that `q`, which it raised, reads as
+/// raised after that, then finish the session that took its place.
+fn make_question_late(env: &Env, q: &Q) {
+    let stored = env.sessions().join("worker/ctx/koto/decisions").join(&q.id);
+    let late = std::fs::read(&stored).unwrap();
+    std::fs::remove_file(&stored).unwrap();
+    finish(env, "worker");
+    supersede(env, "worker");
+    std::fs::write(&stored, late).unwrap();
+    // `worker2` runs in `worker`'s directory.
+    let go = r#"{"go": "go"}"#;
+    at(
+        env,
+        "worker",
+        &["next", "worker2", "--with-data", go, "--no-cleanup"],
+    );
+}
+
 /// A question raised after its session was superseded isn't dropped: it
 /// keeps the path while nothing answers it.
 #[test]
 fn a_question_raised_after_its_session_was_superseded_keeps_the_path() {
     let env = chain();
     let q = env.raise("worker", "q1", "session:manager", &[]);
-    let stored = env.sessions().join("worker/ctx/koto/decisions").join(&q.id);
-    let late = std::fs::read(&stored).unwrap();
-    std::fs::remove_file(&stored).unwrap();
-    supersede(&env, "worker");
-    std::fs::write(&stored, late).unwrap();
-    // `worker2` runs in `worker`'s directory.
-    let go = r#"{"go": "go"}"#;
-    at(
-        &env,
-        "worker",
-        &["next", "worker2", "--with-data", go, "--no-cleanup"],
-    );
+    make_question_late(&env, &q);
     let (code, line) = needed(&env, "worker");
     assert_eq!(code, 1, "{line}");
     assert!(line.contains(&q.identity()), "{line}");
+}
+
+/// Nor does an answer close it that was itself recorded too late.
+#[test]
+fn a_late_question_with_a_late_answer_keeps_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    answer_late(&env, &q);
+    make_question_late(&env, &q);
+    let (code, line) = needed(&env, "worker");
+    assert_eq!(code, 1, "{line}");
+    assert!(line.contains(&q.identity()), "{line}");
+}
+
+/// An answer recorded in time does close it.
+#[test]
+fn a_late_question_answered_in_time_releases_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    env.say_ok(&q, "director", "yes");
+    make_question_late(&env, &q);
+    let (code, line) = needed(&env, "worker");
+    assert_eq!(code, 0, "{line}");
 }
 
 /// The chain one level longer, with the raiser dispatched by the session
@@ -327,8 +361,8 @@ fn a_loop_of_pass_ups_ends_and_keeps_the_path() {
     assert_kept(&env, &q);
 }
 
-/// Following the pass-ups reads each session of the chain once, and no
-/// session outside it.
+/// Following the pass-ups reads each session of the chain once, and
+/// besides them only `lead`, which is responsible for `worker`.
 #[test]
 fn each_session_of_the_chain_is_read_once() {
     let env = chain();
