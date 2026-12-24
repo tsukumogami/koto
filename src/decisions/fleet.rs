@@ -1484,7 +1484,7 @@ fn open_positions_with(
                 }
                 Err(miss) => unread.push(Unread::new(
                     MACHINE_NOT_KNOWN,
-                    format!("records aimed at questions of {target}"),
+                    format!("records aimed at questions of {}", shown(&target)),
                     miss.reason(reasons::ANSWERS_READ),
                 )),
             }
@@ -1636,8 +1636,11 @@ fn open_positions_with(
         let node = members.get(raiser.as_str());
         unread.push(Unread::new(
             node.map_or(MACHINE_NOT_KNOWN, |n| &n.machine),
-            format!("place of {}", node.map_or(raiser, |n| n.part())),
-            why,
+            format!(
+                "place of {}",
+                node.map_or_else(|| shown(&raiser), |n| n.part())
+            ),
+            shown_message(&why),
         ));
     }
     Combined {
@@ -1764,18 +1767,29 @@ impl<'a> Until<'a> {
         &self,
         read: impl FnOnce(&super::route::StoreReads<'a>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let Some(end) = self.end else {
-            return read(&self.reads);
-        };
-        let answer = if Instant::now() >= end {
-            Err("the read's deadline left no time to look for it".to_string())
-        } else {
-            read(&self.reads).map_err(|e| format!("looking for it failed: {e}"))
-        };
-        if let Err(why) = &answer {
-            self.failed.borrow_mut().get_or_insert_with(|| why.clone());
+        self.in_time()?;
+        read(&self.reads).map_err(|e| {
+            if self.end.is_none() {
+                return e;
+            }
+            self.keep(format!("looking for it failed: {e}"))
+        })
+    }
+
+    /// An error once `end` has passed.
+    fn in_time(&self) -> Result<(), String> {
+        match self.end {
+            Some(end) if Instant::now() >= end => {
+                Err(self.keep("the read's deadline left no time to look for it".to_string()))
+            }
+            _ => Ok(()),
         }
-        answer
+    }
+
+    /// `why`, kept in `failed` unless an earlier failure is there.
+    fn keep(&self, why: String) -> String {
+        self.failed.borrow_mut().get_or_insert_with(|| why.clone());
+        why
     }
 }
 
@@ -1793,17 +1807,9 @@ impl super::route::TreeReads for Until<'_> {
         name: &str,
         near: &[super::route::Place],
     ) -> Result<Option<super::route::Place>, String> {
-        if self.end.is_none() || near.is_empty() {
-            return self.ask(|r| r.locate(name, near));
-        }
-        // One place at a time, so the search looks at the time between
-        // them: over all of `near` at once it asks for every prefix first.
-        for at in near {
-            if let Some(found) = self.ask(|r| r.locate(name, std::slice::from_ref(at)))? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
+        // A search makes a request or more for each place of `near`, so the
+        // time is looked at before each of them.
+        self.ask(|r| r.locate_while(name, near, || self.in_time()))
     }
 
     fn superseded(&self, place: &super::route::Place) -> Result<Vec<super::route::Place>, String> {
@@ -1973,7 +1979,7 @@ fn unlisted(listing: &store::Listing, machine: &str, part: &str) -> Vec<Unread> 
         if problem.starts_with(koto_session_reader::decisions::REPLACED_DETAIL_PREFIX) {
             return Vec::new();
         }
-        return vec![Unread::new(machine, part.to_string(), problem.clone())];
+        return vec![Unread::new(machine, part, shown_message(problem))];
     }
     listing
         .found
@@ -1990,13 +1996,28 @@ fn unlisted(listing: &store::Listing, machine: &str, part: &str) -> Vec<Unread> 
 /// aimed record is about is in the bytes that are missing, so the raiser's
 /// session id stands for it.
 fn unfetched_record(area: &store::Area, id: &str, why: &str, machine: &str, part: &str) -> Unread {
+    let id = shown(id);
     let part = match area {
         store::Area::Aimed(target) => {
+            let target = shown(target);
             format!("record {id} of {part} aimed at a question of {target}")
         }
         _ => format!("decision {id} of {part}"),
     };
-    Unread::new(machine, part, why.to_string())
+    Unread::new(machine, part, shown_message(why))
+}
+
+/// A message that may quote a name from the bucket, as a reason prints it:
+/// escaped as [`shown`] escapes a name, but whole and with its quotation
+/// marks as they are.
+fn shown_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| match c {
+            '\'' | '"' => c.to_string(),
+            c => shown(c.encode_utf8(&mut [0; 4])),
+        })
+        .collect()
 }
 
 /// The aimed records among `objects` (session `holder`'s, on `machine`)

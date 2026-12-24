@@ -1280,6 +1280,40 @@ fn a_carry_by_a_replaced_workflow_still_counts_on_the_other_machine() {
     }
 }
 
+#[test]
+fn a_carry_counts_though_a_dead_pointer_has_its_recipients_name() {
+    // The worker once dispatched a session of the recipient's name, which is
+    // gone while its pointer stays. The live one sits under the manager's
+    // prefix, so the search must look there before it follows a pointer.
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let c = Home::new(&s3, "machine-c");
+    let top = root(&a, "top");
+    let mgr = child(&b, "mgr", &top, &a, &s3);
+    let worker = child(&c, "worker", &mgr, &b, &s3);
+    let live = child(&b, "live", &mgr, &b, &s3);
+    let other = Some("person:someone-else");
+    let id = identity_of(&raise_with(&c, &worker, "q", other, &[]));
+    let to_live = format!("session:{live}");
+    let args = ["--to", &to_live, "--reason", "not mine"];
+    written(&lifecycle(&c, "carry", &worker, &id, &worker, &args));
+
+    let mp = prefix_of(&s3, &b, &mgr);
+    let wp = prefix_of(&s3, &c, &worker);
+    let pointer = s3.object(&pointer_key(&mp, &mgr, &mp, &live)).unwrap();
+    let gone = "0123456789abcdef";
+    s3.put(&pointer_key(&wp, &worker, gone, &live), &pointer);
+
+    let mut args = vec!["decisions", "open", "--person", "owner", "--at", &top];
+    args.extend(["--gate", "--deadline-secs", "300"]);
+    let out = a.run(&args);
+    let v = out.json();
+    assert_eq!(v["unknown"], json!([]), "{v}");
+    assert_eq!(out.code, Some(1), "the gate passed: {v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+}
+
 /// Move question `id` to `to` with `verb`, recorded by the worker, and give
 /// the record's key in the bucket.
 fn moved(f: &Fleet, verb: &str, id: &str, to: &str) -> String {

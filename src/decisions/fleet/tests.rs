@@ -747,6 +747,45 @@ fn the_search_for_a_raiser_with_no_known_place_stops_at_the_limit() {
     );
 }
 
+/// Once no prefix holds the raiser, the search follows the places' pointers
+/// one by one, and stops at the limit between two of those too.
+#[test]
+fn the_search_for_a_raiser_stops_at_the_limit_among_the_pointers() {
+    use crate::session::cloud::test_support::{cloud_backend_under, PREFIX};
+    use questions::QuestionHost;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let s3 = fake_s3::FakeS3::start("test-bucket");
+    let cloud = cloud_backend_under(&tmp.path().join("sessions"), s3.endpoint(), PREFIX);
+    let backend = Backend::Cloud(cloud);
+    s3.set_latency(Duration::from_millis(250));
+    // Every place shares the workspace's own prefix, so one lookup for the
+    // session is all that comes before the 60 listings.
+    let placed = questions::Placed {
+        backend: &backend,
+        near: (0..60)
+            .map(|i| crate::decisions::route::Place::new(PREFIX, format!("w{i}")))
+            .collect(),
+    };
+    let started = Instant::now();
+    let limit = Some(started + Duration::from_secs(4));
+    let timed = Timed::new(placed, BTreeMap::new(), limit);
+    assert!(timed.raiser_tree("nowhere").is_none());
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(9), "took {took:?}");
+    assert_eq!(
+        timed.missed.into_inner()["nowhere"],
+        "the read's deadline left no time to look for it"
+    );
+    let requests = s3.requests();
+    let listed = requests
+        .iter()
+        .filter_map(|r| r.list_prefix.as_ref())
+        .filter(|p| p.contains("/koto/dispatched/"))
+        .count();
+    assert!((1..60).contains(&listed), "{listed} places listed");
+}
+
 /// Seal the log of `name` at `prefix` with a replace that kept the name,
 /// and plant its successor `new_sid` under its synthetic prefix, holding
 /// `extra` beside its log. The successor's place.
@@ -915,6 +954,29 @@ fn a_position_names_what_its_listing_couldnt_take() {
 
     listing.problem = Some("can't be listed".to_string());
     assert_eq!(named(&listing), [pair("p/top", "can't be listed")]);
+
+    // Whatever characters the bucket holds, none reaches a terminal raw.
+    let raw = "a\u{1b}[31m\u{202e}b";
+    let escaped = "a\\u{1b}[31m\\u{202e}b";
+    let why = || Some(Err(format!("can't read '{raw}'")));
+    let odd = store::Listing {
+        found: vec![
+            record(store::Area::Decisions, raw, why()),
+            record(store::Area::Aimed(raw.to_string()), raw, why()),
+        ],
+        problem: None,
+    };
+    let reason = format!("can't read '{escaped}'");
+    assert_eq!(
+        named(&odd),
+        [
+            pair(&format!("decision {escaped} of p/top"), &reason),
+            pair(
+                &format!("record {escaped} of p/top aimed at a question of {escaped}"),
+                &reason
+            ),
+        ]
+    );
 
     // A replaced session's decisions are read in its successor.
     listing.problem = Some(crate::decisions::REPLACED_PROBLEM.to_string());
