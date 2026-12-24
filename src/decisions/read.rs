@@ -107,7 +107,7 @@ pub(crate) fn holder_now(backend: &Backend, name: &str, id: &str) -> String {
 /// The session id `session`'s copy was imported from, as its
 /// `koto/imported-from` records it in this host's copy. A body carrying
 /// that id was carried by the import and reads as the session's own.
-fn imported_from_id(backend: &Backend, session: &str) -> Option<String> {
+pub(crate) fn imported_from_id(backend: &Backend, session: &str) -> Option<String> {
     let path = backend
         .session_dir(session)
         .join("ctx")

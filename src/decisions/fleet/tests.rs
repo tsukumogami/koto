@@ -123,6 +123,7 @@ fn root(prefix: &str, name: &str) -> Node {
         cancelled: false,
         held_by: None,
         absorbed: Vec::new(),
+        imported: None,
     }
 }
 

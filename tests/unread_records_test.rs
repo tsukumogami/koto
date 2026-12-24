@@ -562,3 +562,87 @@ fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
     let unknown = v["unknown"].as_array().unwrap();
     assert!(unknown.iter().any(|u| u["part"] == at.as_str()), "{v}");
 }
+
+/// `wf` on A, held by the anchor `at` when one is given, asks the owner a
+/// question, and asks one it withdraws and one that is answered; B then
+/// imports it under its child with `extra`. The open question's identity
+/// and the name the import has.
+fn asked_then_imported(p: &Pair, at: Option<&str>, extra: &[&str]) -> (String, String) {
+    let template = p.a.ws.join("waiting.md");
+    std::fs::write(&template, waiting()).unwrap();
+    let init = ["init", "wf", "--template", template.to_str().unwrap()];
+    match at {
+        Some(anchor) => under(&p.a, anchor, &init),
+        None => drop(p.a.ok(&init)),
+    }
+    let open = p.a.ask("wf", "which-way", "person:owner");
+    let moot = p.a.ask("wf", "moot", "person:owner");
+    let reason = ["--outcome", "withdrawn", "--reason", "moot"];
+    let answer = ["decisions", "answer", "wf", id_of(&moot), "--by", "session"];
+    p.a.ok(&[&answer[..], &["--in", "wf"], &reason].concat());
+    let asked = p.a.raise("wf", "answered", &format!("session:{}", p.top));
+    let answer = [
+        "decisions",
+        "answer",
+        "wf",
+        id_of(&asked),
+        "--by",
+        "session",
+    ];
+    p.a.ok(&[&answer[..], &["--in", &p.top, "--text", "yes"]].concat());
+
+    let from = p.a.ws.to_str().unwrap();
+    let import = [
+        "session",
+        "import",
+        "wf",
+        "--trust-template",
+        "--from",
+        from,
+    ];
+    under(&p.b, &p.child, &[&import[..], extra].concat());
+    let name = extra.last().copied().unwrap_or("wf");
+    under(&p.b, &p.child, &["next", name, "--no-cleanup"]);
+    (open, name.to_string())
+}
+
+/// An imported session's earlier questions are read where it was imported:
+/// at the import, at its anchor and above it on another machine, beside the
+/// ones asked since. One closed before the import stays closed.
+#[test]
+fn an_imported_sessions_earlier_questions_are_read_where_it_was_imported() {
+    for extra in [&[][..], &["--as", "wf-b"]] {
+        let p = pair();
+        let (earlier, name) = asked_then_imported(&p, None, extra);
+        let later = p.b.ask(&name, "since", "person:owner");
+        let mut both = [earlier, later];
+        both.sort();
+        for (home, at) in [(&p.b, &name), (&p.b, &p.child), (&p.a, &p.top)] {
+            let read = home.fleet_read(at);
+            let mut listed = identities(&read);
+            listed.sort();
+            assert_eq!(listed, both, "{extra:?} at {at}: {read}");
+            assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
+            for i in read["items"].as_array().unwrap() {
+                assert_eq!(i["machine"], "machine-b", "{i}");
+                assert_eq!(i["raised_by_now"], name.as_str(), "{i}");
+            }
+            let (code, v) = gate(home, at);
+            assert_eq!(code, Some(1), "{extra:?} at {at}: {v}");
+            assert_eq!(v["open"].as_array().unwrap().len(), 2, "{v}");
+        }
+    }
+}
+
+/// With the session it was imported from in the tree too, each question is
+/// listed once.
+#[test]
+fn a_question_of_a_session_and_its_import_is_listed_once() {
+    for extra in [&[][..], &["--as", "wf-b"]] {
+        let p = pair();
+        let (open, _) = asked_then_imported(&p, Some(&p.top), extra);
+        let read = p.a.fleet_read(&p.top);
+        assert_eq!(identities(&read), std::slice::from_ref(&open), "{read}");
+        assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
+    }
+}

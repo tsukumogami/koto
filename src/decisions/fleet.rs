@@ -174,6 +174,58 @@ pub struct Node {
     /// The earlier sessions its header says it took over in a replace, as
     /// `(name, session id)`: the records they left it carry those ids.
     pub absorbed: Vec<(String, String)>,
+    /// The session id it was imported from, when that was read: the records
+    /// the import carried keep that id.
+    pub imported: Option<String>,
+}
+
+/// The tree's members, found by name and by the sessions whose records
+/// they carry now.
+struct Members<'n> {
+    by_name: BTreeMap<&'n str, &'n Node>,
+    /// Members by the ids of the sessions they took over or were imported
+    /// from.
+    by_earlier: BTreeMap<&'n str, Vec<&'n Node>>,
+}
+
+impl<'n> Members<'n> {
+    fn of(nodes: &'n [Node]) -> Self {
+        let mut by_earlier: BTreeMap<&str, Vec<&Node>> = BTreeMap::new();
+        for n in nodes {
+            let absorbed = n.absorbed.iter().map(|(_, id)| id);
+            for id in absorbed.chain(&n.imported) {
+                by_earlier.entry(id).or_default().push(n);
+            }
+        }
+        Self {
+            by_name: nodes.iter().map(|n| (n.name.as_str(), n)).collect(),
+            by_earlier,
+        }
+    }
+
+    fn named(&self, name: &str) -> Option<&'n Node> {
+        self.by_name.get(name).copied()
+    }
+
+    /// The member that recorded `body`, or else the one that holds the
+    /// records of the session that did: a replaced session's questions are
+    /// read in its successor, and an imported one's in its copy.
+    fn raiser(&self, body: &DecisionBody) -> Option<&'n Node> {
+        let from = &body.session;
+        let own = self
+            .named(&from.name)
+            .filter(|n| n.session_id.as_deref().is_none_or(|id| id == from.id));
+        own.or_else(|| {
+            let carries = |n: &&&Node| {
+                n.imported.as_deref() == Some(from.id.as_str())
+                    || n.absorbed
+                        .iter()
+                        .any(|(name, id)| *name == from.name && *id == from.id)
+            };
+            let holders = self.by_earlier.get(from.id.as_str())?;
+            holders.iter().find(carries).copied()
+        })
+    }
 }
 
 impl Node {
@@ -953,6 +1005,7 @@ fn child<B: FleetBucket>(
             cancelled: cancelled(&events),
             held_by: None,
             absorbed: absorbed_pairs(&header),
+            imported: None,
         },
         clock,
     )
@@ -1025,6 +1078,7 @@ fn held<B: FleetBucket>(
             cancelled: cancelled(&events),
             held_by: Some(anchor.name.clone()),
             absorbed: absorbed_pairs(&header),
+            imported: None,
         },
         clock,
     )
@@ -1416,7 +1470,7 @@ fn open_positions_with(
                         let own = OwnIds {
                             header: Some(node.session_id.clone().unwrap_or_default()),
                             absorbed: node.absorbed.clone(),
-                            imported: tree.imported.remove(&node.key()),
+                            imported: tree.imported.get(&node.key()).cloned(),
                         };
                         let read = read_remote(&node.name, objects, own, &node.machine, &part);
                         unread.extend(read.unread);
@@ -1428,8 +1482,11 @@ fn open_positions_with(
                         remote.insert(node.name.clone(), read.entries);
                     }
                 }
-                for node in tree.nodes {
+                for mut node in tree.nodes {
                     if walked.insert(node.name.clone()) {
+                        if let Some(id) = tree.imported.remove(&node.key()) {
+                            node.imported = Some(id);
+                        }
                         nodes.push(node);
                     }
                 }
@@ -1584,7 +1641,7 @@ fn open_positions_with(
     }
     sessions.extend(remote);
 
-    let members: BTreeMap<&str, &Node> = tree.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+    let members = Members::of(&tree.nodes);
     let want = Recipient::Person(person.to_string());
     let mut index = Index::from_sessions_cut(sessions.clone(), cutoffs.clone());
     // The writer rules find each raiser where the walk's pointer to it
@@ -1758,8 +1815,7 @@ fn open_positions_with(
     // check is a round trip or more to the bucket (koto#1166).
     let raisers: BTreeMap<&str, &Node> = open
         .iter()
-        .filter_map(|c| members.get_key_value(c.body.session.name.as_str()))
-        .map(|(name, node)| (*name, *node))
+        .map(|c| (c.raiser.name.as_str(), c.raiser))
         .collect();
     let raisers: Vec<&Node> = raisers.into_values().collect();
     let checks = super::fan_out(&raisers, LEVEL_WORKERS, |n| {
@@ -1784,9 +1840,7 @@ fn open_positions_with(
     let items = open
         .iter()
         .map(|c| {
-            let name = c.body.session.name.as_str();
-            let node = members.get(name).copied();
-            let mut v = item(c, node, now, ended.contains(name));
+            let mut v = item(c, now, ended.contains(c.raiser.name.as_str()));
             let (raised_by_now, waiting_on_now) = standing_now(backend, &taken, c);
             v["raised_by_now"] = json!(raised_by_now);
             v["waiting_on_now"] = json!(waiting_on_now);
@@ -1800,7 +1854,7 @@ fn open_positions_with(
     // isn't can hide a question from the person it now waits on, so the
     // gate reads these.
     for (raiser, why) in placed.missed.into_inner() {
-        let node = members.get(raiser.as_str());
+        let node = members.named(&raiser);
         unread.push(Unread::new(
             node.map_or(MACHINE_NOT_KNOWN, |n| &n.machine),
             format!(
@@ -2414,6 +2468,7 @@ pub fn question_in_tree(
                     cancelled: cancelled(&events),
                     held_by: None,
                     absorbed: absorbed_pairs(&header),
+                    imported: None,
                 },
                 Ok(None) => continue,
                 Err(reason) => {
@@ -2535,6 +2590,7 @@ fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> 
         session_id: header.as_ref().map(|h| h.session_id.clone()),
         depth: 0,
         absorbed: header.as_ref().map(absorbed_pairs).unwrap_or_default(),
+        imported: read::imported_from_id(backend, name),
         kind: header.map(|h| h.session_kind()).unwrap_or_default(),
         cancelled,
         held_by: None,
@@ -2547,6 +2603,8 @@ fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> 
 /// rules refused.
 struct Candidate<'i> {
     body: &'i DecisionBody,
+    /// The member of the tree the question is read in.
+    raiser: &'i Node,
     waiting_on: Recipient,
     kind: &'static str,
     anomalies: Vec<Value>,
@@ -2566,19 +2624,15 @@ struct Candidate<'i> {
 fn candidates<'i>(
     index: &'i Index,
     runs: &Runs,
-    members: &BTreeMap<&str, &Node>,
+    members: &Members<'i>,
     want: &Recipient,
 ) -> Vec<Candidate<'i>> {
     let mut seen = BTreeSet::new();
     questions::decisions(index)
-        .filter(|b| {
-            members
-                .get(b.session.name.as_str())
-                .is_some_and(|n| n.session_id.as_deref().is_none_or(|id| id == b.session.id))
-        })
         .filter(|b| seen.insert((b.session.id.clone(), b.id.clone())))
         .filter(|b| questions::is_question(b) && index.status(b) == "in-effect")
         .filter_map(|b| {
+            let raiser = members.raiser(b)?;
             let r = questions::resolve(index, runs, b);
             let kind = questions::standing_kind(&r);
             if !matches!(kind, "open" | "carried" | "settled-on-intent") {
@@ -2586,12 +2640,13 @@ fn candidates<'i>(
             }
             let now = r.current()?.clone();
             let beyond = match &now {
-                Recipient::Session(n) | Recipient::Anchor(n) => !members.contains_key(n.as_str()),
+                Recipient::Session(n) | Recipient::Anchor(n) => members.named(n).is_none(),
                 _ if &now == want => false,
                 _ => return None,
             };
             Some(Candidate {
                 body: b,
+                raiser,
                 waiting_on: now,
                 kind,
                 anomalies: r.anomalies.iter().map(|a| a.to_json()).collect(),
@@ -2736,12 +2791,7 @@ pub fn remote_question_sessions(
 }
 
 /// One item of the combined read.
-fn item(
-    c: &Candidate,
-    node: Option<&Node>,
-    now: std::time::SystemTime,
-    raiser_ended: bool,
-) -> Value {
+fn item(c: &Candidate, now: std::time::SystemTime, raiser_ended: bool) -> Value {
     let b = c.body;
     let age_seconds = crate::engine::wake::parse_rfc3339_millis(&b.time)
         .and_then(|t| now.duration_since(t).ok())
@@ -2751,7 +2801,7 @@ fn item(
         "identity": identity(b),
         "question": question,
         "raised_by": b.session.name,
-        "machine": node.map_or_else(|| MACHINE_NOT_KNOWN.to_string(), |n| n.machine.clone()),
+        "machine": c.raiser.machine,
         "age_seconds": age_seconds,
         "waiting_on": label(&c.waiting_on),
         "kind": c.kind,
@@ -2775,7 +2825,8 @@ fn item(
 /// now standing for the one it waits on.
 ///
 /// The raiser's stand-in is the newest member of its run through confirmed
-/// supersede hops ([`chain::run_successors`]), or the raiser itself. A
+/// supersede hops ([`chain::run_successors`]), or the raiser itself, which
+/// for a replaced session is the one that took its records over. A
 /// session recipient is read the same way; an anchor recipient that a
 /// superseding run took over ([`chain::taken_over`]) reads as that run, as
 /// `session:<run>`. Anything else reads as it is. The question still waits
@@ -2791,7 +2842,7 @@ fn standing_now(
             .pop()
             .unwrap_or_else(|| name.to_string())
     };
-    let raiser = newest(&c.body.session.name);
+    let raiser = newest(&c.raiser.name);
     let waiting = match &c.waiting_on {
         Recipient::Session(n) => format!("session:{}", newest(n)),
         Recipient::Anchor(a) => match taken.get(a) {
