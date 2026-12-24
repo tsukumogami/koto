@@ -1,17 +1,21 @@
-//! A `koto context add` refused because other writers held a lock past its
-//! bounded wait, and what a test does about it.
+//! A `koto context add` refused because other writers held the state log past
+//! its bounded wait, and what a test does about it.
 //!
-//! An add waits ten seconds for the session's locks, then gives up having
-//! written nothing. Whether many concurrent adds all get their turn in that
-//! time depends on how busy the machine is, so a test that needs every add
-//! runs a refused one again. It does so once every other writer has ended:
-//! nothing is left to hold a lock, so the rerun can't be refused however
-//! slow the machine is, and one that is refused is a real failure.
+//! An add waits ten seconds for its turn at the session's manifest and state
+//! log, then gives up having written nothing. Whether many concurrent adds all
+//! get their turn in that time depends on how busy the machine is, so a test
+//! that needs every add runs a refused one again. It does so once every other
+//! writer has ended: nothing is left to hold a lock, so the rerun can't be
+//! refused however slow the machine is, and one that is refused is a real
+//! failure.
 //!
-//! Only this refusal is run again. An add that reported success never is,
-//! so a write lost after success is still missing when the test counts. Nor
-//! is a refused add that did write something: running it again would cover
-//! up a broken promise, so it is handed back for the test to fail on.
+//! Only this refusal is run again. One over the session's version record
+//! isn't, and fails the test.
+//!
+//! An add that reported success is never run again either, so a write lost
+//! after success is still missing when the test counts. Nor is a refused add
+//! that did write something: running it again would cover up a broken promise,
+//! so it is handed back for the test to fail on.
 
 use std::process::Output;
 
@@ -21,8 +25,10 @@ use std::process::Output;
 /// koto prints that as JSON on stdout. In a cloud session, another writer's
 /// pending push can take its place there (koto#1199): stdout then says
 /// `push_owed` and `applied: true`, and the refusal is a line of its own on
-/// stderr, after `koto: `. The same words later in a line, as in a
-/// `warning:` about a failed upload, come after a write and aren't a refusal.
+/// stderr, after `koto: `. An ordinary full run on a Mac met that answer
+/// (<https://github.com/tsukumogami/koto/issues/1197#issuecomment-8016165726>).
+/// The same words later in a line, as in a `warning:` about a failed upload,
+/// come after a write and aren't a refusal.
 pub fn refused(out: &Output) -> bool {
     if out.status.code() != Some(3) {
         return false;

@@ -25,7 +25,7 @@ mod koto_command;
 use fake_s3::FakeS3;
 use koto::session::owed::{self, OwedClass, OwedObject};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 const BUCKET: &str = "koto-version-record";
@@ -271,18 +271,15 @@ fn kept_but_unpushed(out: &std::process::Output) -> bool {
             .is_ok_and(|v| v["code"] == "push_owed" && v["applied"] == true)
 }
 
-/// An add the busy machine kept off a lock past its wait is run again once
-/// the others have ended (`support/busy_add.rs`), if nothing of it is found
-/// on this host or in the bucket.
+/// Every add must succeed. One the busy machine kept off the state log past
+/// its wait is run again once the others have ended (`support/busy_add.rs`),
+/// if nothing of it is found on this host or in the bucket.
 ///
-/// Until koto#1199 is fixed, an add can also answer `push_owed` because
-/// another add's push was still pending. It says its write is kept here, so
-/// its event must be on the log and its content on this host at once, and
-/// its key in the bucket after the next tick. At least one add must still
-/// succeed plainly: adds push one after another, so the last to finish has
-/// no other add's push to wait for.
+/// koto#1199 could still fail this test on a slow machine with no write lost:
+/// an add whose own push went through answers `push_owed` when another add's
+/// push is still pending as it ends.
 ///
-/// The adds that said their write was kept are counted before anything else
+/// The adds that said their write was kept are checked before anything else
 /// can fail the test, so a lost write is reported as one whatever else went
 /// wrong. One gap remains: an add that saved its write, lost it and still
 /// said nothing was written looks like a true refusal, and is run again.
@@ -307,27 +304,23 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
         .collect();
     let ctx = f.key("s", "ctx/");
     let local_log = || String::from_utf8(f.local_log("s")).unwrap();
-    // The adds that said their write is kept here, and have no event on the
-    // log. Asked before the reruns too, since a rerun syncs the log again.
-    let kept_but_unlogged = |outs: &[std::process::Output]| -> Vec<String> {
-        let log = local_log();
-        (0..20)
-            .filter(|&i| kept_but_unpushed(&outs[i]))
-            .map(key)
-            .filter(|k| busy_add::times_added(&log, k) == 0)
-            .collect()
-    };
-    // The same adds, when this host doesn't hold what they added.
     let note = std::fs::read(f.ws.join("note.txt")).unwrap();
+    let said_kept = |out: &std::process::Output| out.status.success() || kept_but_unpushed(out);
+    // The adds that said their write is kept, when this host lacks its event
+    // or what it added. Asked before the reruns too, since a rerun syncs the
+    // log again.
     let kept_but_not_here = |outs: &[std::process::Output]| -> Vec<String> {
+        let log = local_log();
         let ctx = f.session_dir("s").join("ctx");
         (0..20)
-            .filter(|&i| kept_but_unpushed(&outs[i]))
+            .filter(|&i| said_kept(&outs[i]))
             .map(key)
-            .filter(|k| std::fs::read(ctx.join(k)).ok().as_ref() != Some(&note))
+            .filter(|k| {
+                busy_add::times_added(&log, k) == 0
+                    || std::fs::read(ctx.join(k)).ok().as_ref() != Some(&note)
+            })
             .collect()
     };
-    let mut unlogged = kept_but_unlogged(&outs);
     let mut not_here = kept_but_not_here(&outs);
     let refused_but_wrote = busy_add::rerun_refused(
         &mut outs,
@@ -347,15 +340,17 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
         },
         |i| add(i).output().unwrap(),
     );
-    unlogged.extend(kept_but_unlogged(&outs));
     not_here.extend(kept_but_not_here(&outs));
 
     let next = f.next("s", STAY);
-    let in_bucket: BTreeSet<String> =
+    let in_bucket: BTreeMap<String, Vec<u8>> =
         f.s3.keys_under(&ctx)
             .iter()
-            .map(|k| k.strip_prefix(&ctx).unwrap().to_string())
-            .filter(|k| k != "manifest.json")
+            .map(|k| {
+                let bytes = f.s3.object(k).unwrap();
+                (k.strip_prefix(&ctx).unwrap().to_string(), bytes)
+            })
+            .filter(|(k, _)| k != "manifest.json")
             .collect();
     let mut logged: Vec<String> = local_log()
         .lines()
@@ -365,23 +360,20 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
         .collect();
     logged.sort();
     let lost: Vec<String> = (0..20)
-        .filter(|&i| outs[i].status.success() || kept_but_unpushed(&outs[i]))
+        .filter(|&i| said_kept(&outs[i]))
         .map(key)
-        .filter(|k| !in_bucket.contains(k) || !logged.contains(k))
+        .filter(|k| in_bucket.get(k) != Some(&note) || !logged.contains(k))
         .collect();
     assert!(
         lost.is_empty(),
-        "adds that said their write was kept are missing: {lost:?}\nbucket: {in_bucket:?}\n\
-         log: {logged:?}\nthe koto next after the adds: {}",
+        "adds that said their write was kept are missing, or the bucket holds other content: \
+         {lost:?}\nbucket: {:?}\nlog: {logged:?}\nthe koto next after the adds: {}",
+        in_bucket.keys(),
         describe(&next)
     );
     assert!(
-        unlogged.is_empty(),
-        "adds that said their write was kept here had no event on the log: {unlogged:?}"
-    );
-    assert!(
         not_here.is_empty(),
-        "adds that said their write was kept here left other content or none on this host: \
+        "adds that said their write was kept have no event, or not their content, on this host: \
          {not_here:?}"
     );
     assert!(
@@ -390,15 +382,11 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
     );
     for (i, out) in outs.iter().enumerate() {
         assert!(
-            out.status.success() || kept_but_unpushed(out),
+            out.status.success(),
             "context add {i} on one host failed: {}",
             describe(out)
         );
     }
-    assert!(
-        outs.iter().any(|out| out.status.success()),
-        "every add answered push_owed, and none succeeded plainly"
-    );
     assert!(
         next.status.success(),
         "the koto next after the adds failed: {}",
@@ -407,7 +395,7 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
 
     // Each key once, and no other.
     let all: Vec<String> = (0..20).map(key).collect();
-    assert_eq!(in_bucket.into_iter().collect::<Vec<_>>(), all);
+    assert_eq!(in_bucket.into_keys().collect::<Vec<_>>(), all);
     assert_eq!(logged, all);
     let local = f.local_version("s");
     let bucket = f.bucket_version("s").expect("the bucket holds the record");
