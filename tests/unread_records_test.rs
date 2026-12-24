@@ -482,7 +482,9 @@ fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
     let p = pair();
     let from = mk(p.b._root.path().join("ws-from"));
     let template = from.join("work.md");
-    std::fs::write(&template, TEMPLATE).unwrap();
+    let waits = "\n    accepts:\n      result:\n        type: enum\n        values: [done]\n        required: true\n    transitions:\n      - target: done\n        when:\n          result: done\n";
+    let work = TEMPLATE.replacen("\n    transitions:\n      - target: done\n", waits, 1);
+    std::fs::write(&template, work).unwrap();
     let there = |args: &[&str]| {
         let mut cmd = p.b.command_env(&[], args);
         let out = cmd.current_dir(&from).output().unwrap();
@@ -494,11 +496,13 @@ fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
     let record = ["decisions", "record", "wf", "--by", "session"];
     let kind = ["--kind", "judgment", "--outcome", "settled"];
     there(&[&record[..], &kind, &what].concat());
-    let out = p.b.run_env(
-        &[("KOTO_ANCHOR", &p.child)],
-        &["session", "import", "wf", "--from", from.to_str().unwrap()],
-    );
-    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    // An import doesn't place the workflow under an anchor; its next tick
+    // there does.
+    let import = ["session", "import", "wf", "--from", from.to_str().unwrap()];
+    for args in [&import[..], &["next", "wf", "--no-cleanup"]] {
+        let out = p.b.run_env(&[("KOTO_ANCHOR", &p.child)], args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
     let id = p.b.ask("wf", "which-way", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), [id.clone()], "{read}");
