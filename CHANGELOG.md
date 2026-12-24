@@ -937,8 +937,10 @@ to `0.9.x`).
   decisions carry` refused the session `koto session origin` reports as the
   raiser's dispatcher when only the raiser's own dispatched-by link named it.
   It's now written and counts when it's read, provided one session has that
-  name and it's the one whose session id the link recorded. That session may
-  then answer the question. A carry whose lookup fails is refused as
+  name and, if the link recorded a session id, it's that session. That session
+  may then answer the question. A carry also finds a dispatcher whose
+  workspace the anchor's record has wrong, as a raise does. One whose lookup
+  fails is refused as
   `routing_unreadable` (exit 3) instead of `recipient_outside_tree`, and one
   already recorded reads as the anomaly `destination_unreadable` until the
   lookup works. Older releases read a carry made on the link alone as

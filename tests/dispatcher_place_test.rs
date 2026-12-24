@@ -1745,3 +1745,48 @@ fn a_carry_to_another_session_of_the_dispatchers_name_is_refused() {
         assert_eq!(carries(&b, "run-b"), 0);
     }
 }
+
+/// A machine that holds neither the raiser nor the dispatcher reads the
+/// raiser's links from the bucket, and judges a carry the same way. Of two links it
+/// goes by the first written, as `koto session origin` does.
+#[test]
+fn another_machine_counts_a_carry_by_the_raisers_link() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    // The same directory on another machine, so the same workspace.
+    let c = Home {
+        ws: b.ws.clone(),
+        ..Home::new(&s3, "machine-c")
+    };
+    CLOUD.held(&a, "run-a", &CLOUD.anchor(&a, "top", &[]), None);
+    CLOUD.held(&a, "run-0", "anchor-top", None);
+    let up = CLOUD.anchor(&c, "up", &[]);
+    CLOUD.held(&c, "run-c", &up, None);
+    let env = [
+        ("KOTO_DISPATCHER_ANCHOR", up.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", &workspace_prefix(&c.ws)),
+    ];
+    let child = CLOUD.anchor(&b, "child", &env);
+    CLOUD.held(&b, "run-b", &child, Some("run-a"));
+    let second = ["session", "link", "run-b", "--dispatched-by", "run-0"];
+    CLOUD.ok(&b, &[], &second);
+    let id = raised_to_itself(CLOUD, &b, "run-b", "q");
+    // The raiser's dispatcher chain may carry its question, from here.
+    let from_c = |to: &str| lifecycle(CLOUD, &c, "carry", &id, &up, &["--to", to]);
+    refused(&from_c("session:run-0"), "recipient_outside_tree", 2);
+    let out = carry(CLOUD, &b, &id, "session:run-a");
+    assert_eq!(out.code, Some(0), "{}", out.stdout);
+    let v = refused(&from_c("session:run-a"), "invalid_decision", 2);
+    let why = v["error"].as_str().unwrap();
+    assert!(why.contains("already waits on 'session:run-a'"), "{v}");
+    let out = from_c("session:run-b");
+    assert_eq!(out.json()["counts"], true, "{}", out.stdout);
+    let out = from_c("session:run-a");
+    assert_eq!(out.json()["counts"], true, "{}", out.stdout);
+    // The dispatcher's own tree doesn't lead to the raiser, so its machine
+    // doesn't find the question to answer it.
+    let answered = answer(CLOUD, &a, &id, "run-a");
+    assert_eq!(answered.code, Some(2), "{}", answered.stdout);
+    assert_eq!(answered.json()["code"], "decision_not_found");
+}
