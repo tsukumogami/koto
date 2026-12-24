@@ -719,11 +719,11 @@ fn run<B: FleetBucket>(bucket: &B, opts: &Walk, task: Task) -> Vec<Found> {
         Task::Holds { node, clock } => holds(bucket, &node, clock),
         Task::Decisions { node, clock } => {
             match objects_within(bucket, &clock, &node.prefix, &node.name, &opts.areas) {
-                Ok(objects) => {
+                Ok(mut objects) => {
                     let id = node.session_id.as_deref().unwrap_or_default();
                     let at = (node.prefix.as_str(), node.name.as_str());
                     let own = (id, node.absorbed.as_slice());
-                    let mut found = match imported_id(bucket, &clock, at, &objects, own) {
+                    let mut found = match imported_id(bucket, &clock, at, &mut objects, own) {
                         Ok(None) => Vec::new(),
                         Ok(Some(id)) => vec![Found::Imported(node.key(), id)],
                         Err(miss) => vec![Found::Unread(Unread::new(
@@ -1155,33 +1155,23 @@ fn objects_within<B: FleetBucket>(
 /// The session id the session at `<prefix>/<name>` was imported from, when
 /// one of its `objects` names a session that is neither it (`own`'s id) nor
 /// one it took over (`own`'s pairs): the records an import carries keep the
-/// source's id. Most sessions hold no such record, and cost no request.
+/// source's id. Most sessions hold no such record, and cost no request. In
+/// one whose log doesn't say whose they are ([`read::Carried::Unsaid`]),
+/// those records are taken out of `objects`.
 fn imported_id<B: FleetBucket>(
     bucket: &B,
     clock: &Clock,
     (prefix, name): (&str, &str),
-    objects: &[RemoteObject],
+    objects: &mut Vec<RemoteObject>,
     (id, absorbed): (&str, &[(String, String)]),
 ) -> Result<Option<String>, Miss> {
     const MAX: usize = 64 * 1024;
-    let foreign = objects.iter().any(|(key, bytes)| {
-        // A copy names its recorder, whose id its place already says.
-        if matches!(
-            store::Area::of_key(key),
-            None | Some((store::Area::Copies(_), _))
-        ) {
-            return false;
-        }
-        let Some(Ok(body)) = bytes.as_ref().ok().map(|b| DecisionBody::parse(b)) else {
-            return false;
-        };
-        let from = &body.session;
-        from.id != id
-            && !absorbed
-                .iter()
-                .any(|(n, i)| *n == from.name && *i == from.id)
-    });
-    if !foreign {
+    let foreign = |(key, bytes): &RemoteObject| {
+        let area = store::Area::of_key(key);
+        area.zip(bytes.as_ref().ok())
+            .is_some_and(|((area, _), bytes)| read::is_foreign(&area, bytes, id, absorbed))
+    };
+    if !objects.iter().any(foreign) {
         return Ok(None);
     }
     let key = format!(
@@ -1189,7 +1179,18 @@ fn imported_id<B: FleetBucket>(
         crate::session::hierarchy::IMPORTED_FROM_KEY
     );
     let Some(bytes) = get(bucket, clock, &key, MAX)? else {
-        return Ok(None);
+        if absorbed.is_empty() {
+            return Ok(None);
+        }
+        let log = state_of(bucket, clock, prefix, name).map_err(Miss::Failed)?;
+        return Ok(match log.map(|(_, events, _)| read::Carried::of(&events)) {
+            Some(read::Carried::From(id)) => Some(id),
+            Some(read::Carried::Unsaid) => {
+                objects.retain(|o| !foreign(o));
+                None
+            }
+            Some(read::Carried::Nothing) | None => None,
+        });
     };
     let unreadable = || Miss::Failed("it isn't a record koto can read".to_string());
     if bytes.len() > MAX {
@@ -1417,7 +1418,8 @@ fn open_positions_with(
                                 let mut objects =
                                     cloud.decision_objects(p).map_err(|e| format!("{e:#}"));
                                 let strays = objects.as_mut().map(take_strays).unwrap_or_default();
-                                let listing = store::list_merged(backend, p, &[&objects]);
+                                let mut listing = store::list_merged(backend, p, &[&objects]);
+                                read::leave_out_unsaid(backend, p, &mut listing);
                                 let read = read_session(listing, &strays, this, &part, |l| {
                                     read::read_listed(backend, p, l, true)
                                 });
@@ -1568,7 +1570,8 @@ fn open_positions_with(
             _ => None,
         };
         let read = if in_store.contains(s.as_str()) {
-            let listing = store::list_with(backend, s, false);
+            let mut listing = store::list_with(backend, s, false);
+            read::leave_out_unsaid(backend, s, &mut listing);
             read_session(listing, &[], &this_machine, &part_here(s), |l| {
                 read::read_listed(backend, s, l, false)
             })
@@ -1718,7 +1721,8 @@ fn open_positions_with(
             }
             let mut listing = store::list_local(&local.ctx_path(&holder));
             // A directory with no log is no session: its records count for
-            // nothing, and only what it holds damaged is named.
+            // nothing, and only what koto can't read or doesn't understand is
+            // named.
             let session = local_list.binary_search(&holder).is_ok();
             if !session {
                 listing.problem = None;
@@ -1727,6 +1731,7 @@ fn open_positions_with(
             listing.found.retain(|f| {
                 matches!(&f.area, store::Area::Aimed(t) if t == target) && (session || !intact(f))
             });
+            read::leave_out_unsaid(backend, &holder, &mut listing);
             // Under the part the walk names it by, so a record both reads
             // miss is named once.
             let read = read_session(listing, &[], &this_machine, &part_here(&holder), |l| {
@@ -2724,11 +2729,20 @@ fn aimed_elsewhere(
             ))
         })?;
         let area = format!("{}/{target}", super::AIMED_AREA);
-        let objects = objects_within(cloud, clock, &prefix, &holder, &[area])?;
+        let mut objects = objects_within(cloud, clock, &prefix, &holder, &[area])?;
         let part = format!("{prefix}/{holder}");
         let absorbed = absorbed_pairs(&header);
         let own = (header.session_id.as_str(), absorbed.as_slice());
-        let imported = imported_id(cloud, clock, (&prefix, &holder), &objects, own)?;
+        // The other holders' records are read whatever this one's import says.
+        let imported = imported_id(cloud, clock, (&prefix, &holder), &mut objects, own)
+            .unwrap_or_else(|miss| {
+                missed.push(Unread::new(
+                    MACHINE_NOT_KNOWN,
+                    part.as_str(),
+                    miss.reason(reasons::IMPORT_READ),
+                ));
+                None
+            });
         let own = OwnIds {
             header: Some(header.session_id),
             absorbed,
@@ -2748,8 +2762,8 @@ fn aimed_elsewhere(
 
 /// The records aimed at `target` (a raiser's session id) held by sessions
 /// `held` doesn't name, wherever the bucket's index of aimed records says
-/// they are: each holder's aimed area for `target`, by holder name. A read
-/// that fails gives what was read before it.
+/// they are: each holder's aimed area for `target`, by holder name. Nothing
+/// when the index, or a holder's log or records, can't be read.
 pub fn aimed_in_bucket(
     cloud: &crate::session::cloud::CloudBackend,
     target: &str,

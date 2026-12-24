@@ -105,20 +105,117 @@ pub(crate) fn holder_now(backend: &Backend, name: &str, id: &str) -> String {
 }
 
 /// The session id `session`'s copy was imported from, as its
-/// `koto/imported-from` records it in this host's copy. A body carrying
-/// that id was carried by the import and reads as the session's own.
+/// `koto/imported-from` records it in this host's copy, or, in a session
+/// that replaced an import, as its log says ([`Carried`]). A body carrying that
+/// id was carried by the import and reads as the session's own.
 pub(crate) fn imported_from_id(backend: &Backend, session: &str) -> Option<String> {
     let path = backend
         .session_dir(session)
         .join("ctx")
         .join(crate::session::hierarchy::IMPORTED_FROM_KEY);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match carried_before_replace(backend, session) {
+                Carried::From(id) => Some(id),
+                Carried::Unsaid | Carried::Nothing => None,
+            };
+        }
+        Err(_) => return None,
+    };
     if !meta.file_type().is_file() || meta.len() > 64 * 1024 {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
     let record: crate::session::hierarchy::ImportedFrom = serde_json::from_slice(&bytes).ok()?;
     Some(record.from_session_id).filter(|id| !id.is_empty())
+}
+
+/// What the log of a session that replaced another says of an import before
+/// the replace. A replace carries the records and not `koto/imported-from`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Carried {
+    /// No import.
+    Nothing,
+    /// The session id the records an import carried keep.
+    From(String),
+    /// A replace with `--restart` started the log, which doesn't say what
+    /// the earlier one held.
+    Unsaid,
+}
+
+impl Carried {
+    pub(crate) fn of(events: &[crate::engine::types::Event]) -> Self {
+        use crate::engine::types::EventPayload;
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.payload {
+                // An import carries only what its source recorded itself, so
+                // the newest one names them all.
+                EventPayload::SessionImported {
+                    from_session_id, ..
+                } if !from_session_id.is_empty() => Some(Self::From(from_session_id.clone())),
+                EventPayload::SessionAbsorbed(a) if a.restart => Some(Self::Unsaid),
+                _ => None,
+            })
+            .unwrap_or(Self::Nothing)
+    }
+}
+
+/// [`Carried`] for `session` in this host's store.
+fn carried_before_replace(backend: &Backend, session: &str) -> Carried {
+    if absorbed_pairs(backend, session).is_empty() {
+        return Carried::Nothing;
+    }
+    let path = backend
+        .session_dir(session)
+        .join(crate::session::state_file_name(session));
+    std::fs::read(path)
+        .ok()
+        .and_then(|log| crate::engine::persistence::parse_state_log(&log).ok())
+        .map_or(Carried::Nothing, |(_, events)| Carried::of(&events))
+}
+
+/// Whether `bytes` is an intact record of a session that is neither `id`,
+/// the id of the session that holds it, nor one it took over. A copied
+/// record names its recorder, whose id its place already says.
+pub(crate) fn is_foreign(
+    area: &store::Area,
+    bytes: &[u8],
+    id: &str,
+    absorbed: &[(String, String)],
+) -> bool {
+    if matches!(area, store::Area::Copies(_)) {
+        return false;
+    }
+    DecisionBody::parse(bytes).is_ok_and(|b| {
+        let from = b.session;
+        from.id != id
+            && !absorbed
+                .iter()
+                .any(|(name, i)| *name == from.name && *i == from.id)
+    })
+}
+
+/// Take out of `listing`, of `session` in this host's store, the intact
+/// records of other sessions when its log doesn't say whose an import
+/// carried ([`Carried::Unsaid`]). A damaged one stays.
+pub(crate) fn leave_out_unsaid(backend: &Backend, session: &str, listing: &mut store::Listing) {
+    let absorbed = absorbed_pairs(backend, session);
+    if absorbed.is_empty()
+        || imported_from_id(backend, session).is_some()
+        || carried_before_replace(backend, session) != Carried::Unsaid
+    {
+        return;
+    }
+    let Some(id) = local_session_id(backend, session) else {
+        return;
+    };
+    listing.found.retain(|f| match &f.bytes {
+        Some(Ok(bytes)) => !is_foreign(&f.area, bytes, &id, &absorbed),
+        _ => true,
+    });
 }
 
 /// Every decision in `session`'s two areas, readable or not, after the

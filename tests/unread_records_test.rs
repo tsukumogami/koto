@@ -506,30 +506,121 @@ fn a_successor_that_doesnt_say_what_it_took_over_is_named() {
     assert!(unknown.iter().any(|u| u["part"] == at.as_str()), "{v}");
 }
 
-/// An imported child keeps its records under the id it was imported from,
-/// which its own record of the import names.
-#[test]
-fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
-    let p = pair();
-    let from = mk(p.b._root.path().join("ws-from"));
+/// `wf`, imported on `home` under `anchor` from another workspace there,
+/// with one record it made before the import: that record's id.
+fn imported(home: &Home, anchor: &str) -> String {
+    let from = mk(home._root.path().join("ws-from"));
     let template = from.join("work.md");
     std::fs::write(&template, waiting()).unwrap();
-    let there = |args: &[&str]| {
-        let mut cmd = p.b.command_env(&[], args);
+    let there = |args: &[&str]| -> Value {
+        let mut cmd = home.command_env(&[], args);
         let out = cmd.current_dir(&from).output().unwrap();
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
         assert_eq!(out.status.code(), Some(0), "{args:?}: {said}");
+        serde_json::from_slice(&out.stdout).unwrap()
     };
     there(&["init", "wf", "--template", template.to_str().unwrap()]);
     let what = ["--subject", "what=something", "--subject", "result=decided"];
     let record = ["decisions", "record", "wf", "--by", "session"];
     let kind = ["--kind", "judgment", "--outcome", "settled"];
-    there(&[&record[..], &kind, &what].concat());
-    // The agent session on B goes on with it.
+    let made = there(&[&record[..], &kind, &what].concat());
+    // The agent session goes on with it.
     let import = ["session", "import", "wf", "--from", from.to_str().unwrap()];
     for args in [&import[..], &["next", "wf", "--no-cleanup"]] {
-        under(&p.b, &p.child, args);
+        under(home, anchor, args);
     }
+    made["id"].as_str().unwrap().to_string()
+}
+
+/// An imported session that is replaced afterwards, once or more, still
+/// reads whole on its own machine and on another. A record it carried that
+/// is damaged is still named.
+#[test]
+fn an_imported_session_replaced_since_reads_whole_and_names_a_damaged_record() {
+    for replaces in [&[&[][..]][..], &[&["--as", "wf-next"]], &[&[], &[]]] {
+        let p = pair();
+        let carried = imported(&p.b, &p.child);
+        floor(&p);
+        let (mut sid, mut name) = (String::new(), "wf");
+        for extra in replaces {
+            sid = replace(&p.b, extra);
+            name = extra.last().copied().unwrap_or("wf");
+            under(&p.b, &p.child, &["next", name, "--no-cleanup"]);
+        }
+        let at = place_of(&p, name, &sid);
+        let key = key_in(&at, &format!("/{carried}"));
+        assert!(p.s3.object(&key).is_some(), "{:?}", p.s3.keys());
+        for (home, at) in [(&p.b, name), (&p.b, &p.child), (&p.a, &p.top)] {
+            passes(home, at);
+        }
+
+        let since = p.b.ask(name, "since", "person:owner");
+        p.s3.put(&key, b"{");
+        let part = part(&format!("/{carried}"), &at);
+        let parts = [[part.as_str(), "machine-b", "doesn't parse"]];
+        names(&p.a, &[], &p.top, &parts, &[&since]);
+    }
+}
+
+/// After a replace that starts a new log, the records the session carried
+/// from an import aren't read, and one of them that is damaged is named.
+#[test]
+fn after_a_restart_an_imports_records_arent_read_and_a_damaged_one_is_named() {
+    let p = pair();
+    let carried = imported(&p.b, &p.child);
+    floor(&p);
+    let sid = replace(&p.b, &["--restart"]);
+    under(&p.b, &p.child, &["next", "wf", "--no-cleanup"]);
+    let at = place_of(&p, "wf", &sid);
+    let key = key_in(&at, &format!("/{carried}"));
+    assert!(p.s3.object(&key).is_some(), "{:?}", p.s3.keys());
+    for (home, at) in [(&p.b, "wf"), (&p.b, &p.child), (&p.a, &p.top)] {
+        passes(home, at);
+    }
+
+    let since = p.b.ask("wf", "since", "person:owner");
+    p.s3.put(&key, b"{");
+    let part = part(&format!("/{carried}"), &at);
+    let parts = [[part.as_str(), "machine-b", "doesn't parse"]];
+    names(&p.a, &[], &p.top, &parts, &[&since]);
+}
+
+/// A question's history holds what one session recorded about it when the
+/// import of another that did can't be read.
+#[test]
+fn a_questions_history_keeps_its_other_records_when_one_import_cant_be_read() {
+    let p = pair();
+    let id = p.b.ask(&p.child, "which-way", "person:owner");
+    let moot = ["decisions", "moot", &p.child, id_of(&id), "--in", &p.top];
+    let why = ["--by", "session", "--reason", "the plan changed"];
+    let made = p.a.ok(&[&moot[..], &why].concat());
+    let history = || p.b.ok(&["decisions", "history", &id]);
+    assert_eq!(history()["standing"], "moot");
+
+    // The same record in an imported session, under the id of its source.
+    imported(&p.a, &p.top);
+    let at = |name: &str| format!("{}/{name}", prefix_of(&p.s3, &p.a, name));
+    let aimed = format!("ctx/koto/aimed/{}", sid_of(&id));
+    let made = format!("{}/{aimed}/{}", at(&p.top), made["id"].as_str().unwrap());
+    let mut body: Value = serde_json::from_slice(&p.s3.object(&made).unwrap()).unwrap();
+    body["id"] = json!("000000000778");
+    body["session"]["id"] = json!("7b0c7a52-6f0f-4b52-9d6e-0d8f3a1c2b4e");
+    let wf = at("wf");
+    let key = format!("{wf}/{aimed}/000000000778");
+    p.s3.put(&key, &serde_json::to_vec(&body).unwrap());
+    let index = format!("koto-aimed/{}/{wf}/000000000778", sid_of(&id));
+    p.s3.put(&index, b"");
+    p.s3.fail("GET", &format!("{wf}/ctx/koto/imported-from"), 500);
+    let h = history();
+    assert_eq!(h["standing"], "moot", "{h}");
+}
+
+/// An imported child keeps its records under the id it was imported from,
+/// which its own record of the import names.
+#[test]
+fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
+    let p = pair();
+    imported(&p.b, &p.child);
     let id = p.b.ask("wf", "which-way", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), std::slice::from_ref(&id), "{read}");
