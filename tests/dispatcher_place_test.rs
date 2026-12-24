@@ -1448,11 +1448,12 @@ fn taken_over_wrongly(b: &Home) -> String {
 
 #[test]
 fn a_wrong_place_an_older_koto_handed_on_is_looked_up_and_corrected() {
-    for to in [Some("anchor:anchor-top"), None] {
+    for to in [Some("session:run-a"), Some("anchor:anchor-top"), None] {
         let s3 = FakeS3::start(BUCKET);
         let a = Home::new(&s3, "machine-a");
         let b = Home::new(&s3, "machine-b");
-        CLOUD.anchor(&a, "top", &[]);
+        let top = CLOUD.anchor(&a, "top", &[]);
+        CLOUD.held(&a, "run-a", &top, None);
         let wrong = taken_over_wrongly(&b);
         let out = CLOUD.raise(&b, "run-b", "q", to);
         went_to(&out, to.unwrap_or("session:anchor-top"));

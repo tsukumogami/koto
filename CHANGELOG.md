@@ -942,7 +942,8 @@ to `0.9.x`).
   `recipient_outside_tree`. The open now looks the dispatcher up and records
   where it is, or no prefix when it can't tell. Routing looks it up too when
   the record may be wrong, so anchors opened before this release work without
-  being opened again. When two workspaces hold an anchor of that name, the only
+  being opened again. That includes a successor in another workspace that an
+  older koto gave a wrong place. When two workspaces hold an anchor of that name, the only
   session of that name is in another workspace and isn't an anchor, the one
   found has another session id than the anchor's link recorded, the recorded
   one is gone while this host holds another of that name, or the bucket

@@ -652,6 +652,10 @@ pub struct StoreReads<'a> {
     /// place no lookup settled well enough to write down
     /// ([`StoreReads::kept_record`]).
     kept: RefCell<BTreeMap<Place, DispatcherRecord>>,
+    /// The state files read ahead to tell whether a recorded place holds a
+    /// session ([`StoreReads::nothing_at`]), so routing doesn't ask for them
+    /// a second time.
+    read_ahead: RefCell<BTreeMap<Place, Option<Vec<u8>>>>,
 }
 
 /// An anchor's dispatcher, found by [`StoreReads`] in another workspace than
@@ -698,6 +702,7 @@ impl<'a> StoreReads<'a> {
             unsettled: None,
             moved: RefCell::default(),
             kept: RefCell::default(),
+            read_ahead: RefCell::default(),
         }
     }
 
@@ -712,6 +717,7 @@ impl<'a> StoreReads<'a> {
             unsettled: Some(RefCell::default()),
             moved: RefCell::default(),
             kept: RefCell::default(),
+            read_ahead: RefCell::default(),
         }
     }
 
@@ -799,7 +805,10 @@ impl<'a> StoreReads<'a> {
     ///
     /// The recorded prefix is taken with no request when this host's copy of
     /// the dispatcher is an anchor at home there, or when it isn't the
-    /// anchor's own and this host holds no copy that says otherwise. A record
+    /// anchor's own and this host holds no copy that says otherwise. Routing a
+    /// question, that second case also needs a session to be there: an older
+    /// koto handed a successor's anchor the place its predecessor's record
+    /// guessed, which reads as one somebody gave. A record
     /// with no prefix is always looked up. A lookup that can't settle the
     /// place leaves the recorded one; when routing a question, its read then
     /// fails with the reason.
@@ -814,7 +823,9 @@ impl<'a> StoreReads<'a> {
         }
         if let Some(prefix) = &record.prefix {
             let confirmed = match self.held_here(&record.name) {
-                Ok(None) => prefix != own,
+                Ok(None) => {
+                    prefix != own && !(self.unsettled.is_some() && self.nothing_at(&recorded))
+                }
                 Ok(Some(here)) => {
                     here.place.prefix == *prefix
                         && here.kind == SessionKind::Anchor
@@ -868,6 +879,27 @@ impl<'a> StoreReads<'a> {
                 recorded
             }
         }
+    }
+
+    /// Whether the bucket answers that no session is at `place`, one this
+    /// host doesn't hold. A read that fails doesn't say so. What was read is
+    /// kept for [`StoreReads::read_remote`].
+    fn nothing_at(&self, place: &Place) -> bool {
+        let Some(cloud) = self.bucket() else {
+            return false;
+        };
+        if !fleet::is_workspace_prefix(&place.prefix) || !fleet::is_session_name(&place.name) {
+            return false;
+        }
+        if let Some(log) = self.read_ahead.borrow().get(place) {
+            return log.is_none();
+        }
+        let Ok(log) = get(cloud, &state_key(place), MAX_STATE_BYTES) else {
+            return false;
+        };
+        let nothing = log.is_none();
+        self.read_ahead.borrow_mut().insert(place.clone(), log);
+        nothing
     }
 
     /// Where these reads found `anchor`'s dispatcher, when that isn't where
@@ -1195,13 +1227,12 @@ impl<'a> StoreReads<'a> {
         if !fleet::is_workspace_prefix(&place.prefix) || !fleet::is_session_name(&place.name) {
             return Ok(None);
         }
-        let state = format!(
-            "{}/{}/{}",
-            place.prefix,
-            place.name,
-            state_file_name(&place.name)
-        );
-        let Some(log) = get(cloud, &state, MAX_STATE_BYTES)? else {
+        let ahead = self.read_ahead.borrow().get(place).cloned();
+        let log = match ahead {
+            Some(log) => log,
+            None => get(cloud, &state_key(place), MAX_STATE_BYTES)?,
+        };
+        let Some(log) = log else {
             return Ok(None);
         };
         let (header, events) = crate::engine::persistence::parse_state_log(&log)
@@ -1501,6 +1532,16 @@ fn check_id(name: &str, found: &NameCopy, id: Option<&str>) -> Result<(), String
     }
     let why = "the one found has another session id than the one the link recorded";
     Err(unsettled(name, why.to_string()))
+}
+
+/// The bucket key of the state file of the session at `place`.
+fn state_key(place: &Place) -> String {
+    format!(
+        "{}/{}/{}",
+        place.prefix,
+        place.name,
+        state_file_name(&place.name)
+    )
 }
 
 fn cancelled(events: &[Event]) -> bool {
