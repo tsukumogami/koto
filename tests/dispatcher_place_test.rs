@@ -24,6 +24,7 @@ mod fleet_home;
 use fake_s3::FakeS3;
 use fleet_home::*;
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Another workspace directory of `home`'s machine: the same store, cache
 /// and machine name.
@@ -1535,4 +1536,86 @@ fn a_right_record_of_another_machine_asks_the_index_nothing() {
         .filter(|p| p.starts_with("koto-names/anchor-top"))
         .collect();
     assert!(looked.is_empty(), "{looked:?}");
+}
+
+/// Every log and context file of `home`'s sessions and every object of the
+/// bucket, by name. Lock files and what koto last saw of the bucket are left
+/// out, since a command that only reads writes those too.
+fn stored(s3: &FakeS3, home: &Home) -> BTreeMap<String, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    let mut left = vec![home.home.join(".koto/sessions")];
+    while let Some(dir) = left.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                left.push(path);
+            } else if path.extension().is_some_and(|e| e == "jsonl")
+                || path.components().any(|part| part.as_os_str() == "ctx")
+            {
+                let bytes = std::fs::read(&path).unwrap();
+                all.insert(path.display().to_string(), bytes);
+            }
+        }
+    }
+    for key in s3.keys() {
+        let bytes = s3.object(&key).unwrap();
+        all.insert(format!("bucket: {key}"), bytes);
+    }
+    all
+}
+
+/// The names whose bytes `before` and `after` don't share.
+fn changed(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>) -> Vec<String> {
+    let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    names
+        .into_iter()
+        .filter(|name| before.get(*name) != after.get(*name))
+        .cloned()
+        .collect()
+}
+
+/// A recorded dispatcher name that koto gives no session, as a damaged log
+/// can hold, counts as no dispatcher: a question to it, to the dispatcher's
+/// anchor or to nobody named is refused, and nothing is written to the
+/// sessions or the bucket. The run its own link names is still accepted,
+/// which shows that a question that is recorded does change them.
+#[test]
+fn a_recorded_name_that_isnt_a_sessions_is_refused_and_writes_nothing() {
+    for store in [CLOUD, LOCAL] {
+        for bad in ["../top", "a b"] {
+            let s3 = FakeS3::start(BUCKET);
+            let a = Home::new(&s3, "machine-a");
+            let b = workspace(&a, "ws-b");
+            dispatched(store, &a, &b, Some(&workspace_prefix(&b.ws)));
+            let log = log_path(&b, "anchor-child");
+            let text = std::fs::read_to_string(&log).unwrap();
+            std::fs::write(&log, text.replace("anchor-top", bad)).unwrap();
+            assert_eq!(started(&b, "anchor-child")["dispatched_by"], bad);
+
+            let before = stored(&s3, &b);
+            let itself = format!("session:{bad}");
+            for (to, code) in [
+                (Some(itself.as_str()), "invalid_decision"),
+                (None, "no_live_owner"),
+                (Some("anchor:anchor-top"), "recipient_outside_tree"),
+            ] {
+                refused(&store.raise(&b, "run-b", "q", to), code, 2);
+                let written = changed(&before, &stored(&s3, &b));
+                assert!(
+                    written.is_empty(),
+                    "{} {bad:?} {to:?}: {written:?}",
+                    store.0
+                );
+            }
+
+            let to = "session:run-a";
+            went_to(&store.raise(&b, "run-b", "q", Some(to)), to);
+            let written = changed(&before, &stored(&s3, &b));
+            assert!(
+                written.iter().any(|name| name.contains("run-b/ctx/")),
+                "{}: {written:?}",
+                store.0
+            );
+        }
+    }
 }
