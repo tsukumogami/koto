@@ -126,7 +126,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     // read asks nothing of the bucket.
     let index = Index::scan_then(backend, |held| match backend {
         Backend::Cloud(cloud) if remote_may_hold(backend, cloud, held, sid, id) => {
-            super::fleet::aimed_in_bucket(cloud, backend, sid, held)
+            super::fleet::aimed_in_bucket(cloud, sid, held)
         }
         _ => Vec::new(),
     });
