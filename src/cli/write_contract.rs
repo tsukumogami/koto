@@ -719,15 +719,22 @@ fn push_object(
             _ => PushReason::Unreachable,
         },
     };
+    // A refused push won't clear on a retry, so it says so and names no
+    // flush command; the rest of the fields are the same owed shape.
+    let refused = reason == PushReason::Refused;
     let mut object = serde_json::json!({
-        "error": owed_message(session, applied),
+        "error": if refused { refused_message(session, applied) } else { owed_message(session, applied) },
         "code": "push_owed",
         "reason": reason,
         "applied": applied,
         "session": session,
         "state": local_state(base, session),
         "owed": owed,
-        "push_command": format!("koto session flush {session}"),
+        "push_command": if refused {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(format!("koto session flush {session}"))
+        },
     });
     if conflict {
         object = conflict_from(object);
@@ -750,6 +757,24 @@ fn conflict_from(mut object: serde_json::Value) -> serde_json::Value {
         );
     }
     object
+}
+
+fn refused_message(session: &str, applied: bool) -> String {
+    if applied {
+        format!(
+            "the write to session '{session}' is kept on this host, but its owed template \
+             upload wasn't sent: the compiled template doesn't match the session's record. \
+             Don't send the evidence again; leave the session as it is and start a new one for \
+             the work, and check who can write to the store"
+        )
+    } else {
+        format!(
+            "session '{session}' has an owed template upload whose compiled template doesn't \
+             match the session's record, so nothing was sent and this command changed nothing; \
+             leave the session as it is and start a new one for the work, and check who can \
+             write to the store"
+        )
+    }
 }
 
 fn owed_message(session: &str, applied: bool) -> String {
@@ -876,6 +901,45 @@ mod tests {
         assert_eq!(object["push_command"], "koto session flush wf");
         assert_eq!(object["owed"], serde_json::to_value(&owed).unwrap());
         assert!(object.get("resolve_command").is_none());
+    }
+
+    #[test]
+    fn a_refused_push_names_its_own_reason_and_no_flush_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owed = vec![OwedObject::class(OwedClass::Template)];
+        let failure = PushFailure::Owed {
+            reason: PushReason::Refused,
+            owed: owed.clone(),
+        };
+        // applied: false -- nothing changed on this host either.
+        let object = push_object("wf", tmp.path(), false, Some(&failure), &owed);
+        assert_eq!(object["code"], "push_owed");
+        assert_eq!(object["reason"], "refused");
+        // No flush command, and the message doesn't say to retry.
+        assert_eq!(object["push_command"], serde_json::Value::Null);
+        let error = object["error"].as_str().unwrap();
+        assert!(
+            error.contains("doesn't match the session's record"),
+            "{error}"
+        );
+        assert!(error.contains("this command changed nothing"), "{error}");
+        assert!(!error.contains("once the bucket is reachable"), "{error}");
+        assert!(object.get("resolve_command").is_none());
+
+        // applied: true -- this host kept its write but the template wasn't
+        // sent. Still no flush, and don't resend the evidence.
+        let object = push_object("wf", tmp.path(), true, Some(&failure), &owed);
+        assert_eq!(object["reason"], "refused");
+        assert_eq!(object["applied"], true);
+        assert_eq!(object["push_command"], serde_json::Value::Null);
+        let error = object["error"].as_str().unwrap();
+        assert!(error.contains("kept on this host"), "{error}");
+        assert!(
+            error.contains("doesn't match the session's record"),
+            "{error}"
+        );
+        assert!(error.contains("Don't send the evidence again"), "{error}");
+        assert!(!error.contains("this command changed nothing"), "{error}");
     }
 
     #[test]

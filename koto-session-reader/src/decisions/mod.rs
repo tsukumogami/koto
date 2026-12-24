@@ -213,15 +213,20 @@ pub fn validate_workflow_name(name: &str) -> Result<(), String> {
         NameProblem::NullByte => "workflow name must not contain null bytes".to_string(),
         NameProblem::Tilde => format!(
             "workflow name '{}' contains '~', which is reserved for internal epoch branching",
-            if name.len() > 50 { &name[..50] } else { name }
+            name_start(name)
         ),
         NameProblem::InvalidChars => format!(
             "workflow name '{}' contains invalid characters; allowed pattern: \
              starts with [a-zA-Z0-9], followed by [a-zA-Z0-9._-]",
-            // Truncate long names in error messages to avoid terminal issues
-            if name.len() > 50 { &name[..50] } else { name }
+            name_start(name)
         ),
     })
+}
+
+/// The first 50 characters of `name`, so a long one doesn't fill the
+/// message that refuses it.
+fn name_start(name: &str) -> String {
+    crate::session::validate::printed_start(name, 50)
 }
 
 /// Whether `name` passes [`validate_workflow_name`], without building its
@@ -340,5 +345,51 @@ mod write_once_tests {
         assert!(is_write_once_key("Koto/ADOPTED/x"));
         assert!(!is_write_once_key("koto/adoptedx/a"));
         assert!(!is_write_once_key("notes/koto/adopted/a"));
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    /// A refused name can hold a wide character anywhere, across the 50th
+    /// byte included. The message still names its start.
+    fn refused_at_byte_50(rest: &str, says: &str) {
+        let start = "a".repeat(49);
+        let message = validate_workflow_name(&format!("{start}\u{e9}{rest}")).unwrap_err();
+        assert!(message.contains(says), "{message}");
+        assert!(message.contains(&format!("'{start}\u{e9}'")), "{message}");
+    }
+
+    #[test]
+    fn a_long_name_with_a_tilde_and_a_wide_character_gets_its_message() {
+        refused_at_byte_50("~1", "reserved for internal epoch");
+    }
+
+    #[test]
+    fn a_long_name_with_a_wide_character_gets_its_message() {
+        refused_at_byte_50(" b", "invalid characters");
+    }
+
+    #[test]
+    fn a_refused_name_is_shown_with_its_control_characters_escaped() {
+        for name in ["a\u{1b}[2Jb", "a\nb~1", "a\u{202e}b"] {
+            let message = validate_workflow_name(name).unwrap_err();
+            assert!(
+                !message.chars().any(|c| c.is_control() || c == '\u{202e}'),
+                "{message:?}"
+            );
+            assert!(message.contains("'a\\"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_long_refused_name_is_cut_at_50_characters() {
+        let long = format!("{}!", "b".repeat(60));
+        let message = validate_workflow_name(&long).unwrap_err();
+        assert!(
+            message.contains(&format!("'{}'", "b".repeat(50))),
+            "{message}"
+        );
     }
 }

@@ -17,6 +17,10 @@ use koto::session::local::LocalBackend;
 use koto::session::SessionBackend;
 use koto::workflows_surface::{publish_location, workflow_filename};
 
+/// The name an inline session's log records for the compiled template in
+/// its own directory.
+const OWN_TEMPLATE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json";
+
 const WORKFLOW: &str = "legibility";
 const SESSION_UUID: &str = "finished-uuid";
 
@@ -81,16 +85,12 @@ fn session(base: &std::path::Path, wf_dir: &std::path::Path, template: &str) -> 
     let init = event(
         1,
         "workflow_initialized",
-        serde_json::json!({"template_path": "template.json", "variables": {}}),
+        serde_json::json!({"template_path": OWN_TEMPLATE, "variables": {}}),
     );
     backend
         .init_state_file(WORKFLOW, header(), vec![init])
         .unwrap();
-    std::fs::write(
-        backend.session_dir(WORKFLOW).join("template.json"),
-        template,
-    )
-    .unwrap();
+    std::fs::write(backend.session_dir(WORKFLOW).join(OWN_TEMPLATE), template).unwrap();
     publish_location(&backend, &backend, WORKFLOW, wf_dir.to_str().unwrap()).unwrap();
     backend
 }

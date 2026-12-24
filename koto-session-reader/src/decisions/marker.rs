@@ -91,7 +91,7 @@ impl SupersedeMarker {
         }
         if let Some(through) = &self.decisions_through {
             if !is_decision_id(through) {
-                return Err(format!("'{through}' isn't a decision id"));
+                return Err(format!("{through:?} isn't a decision id"));
             }
         }
         Ok(())

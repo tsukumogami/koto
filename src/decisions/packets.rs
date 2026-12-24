@@ -115,8 +115,11 @@ pub fn path(backend: &Backend, session: &str, id: &str) -> PathBuf {
 
 /// Question `id`'s content in `session` on this host: `Ok(None)` when it
 /// has none, `Err` when the file is there but can't be read as a regular
-/// file within the cap.
+/// file within the cap. An `id` that isn't a decision id has none.
 pub fn read(backend: &Backend, session: &str, id: &str) -> Result<Option<Vec<u8>>, String> {
+    if !super::is_decision_id(id) {
+        return Ok(None);
+    }
     let p = path(backend, session, id);
     if std::fs::symlink_metadata(&p).is_err() {
         return Ok(None);

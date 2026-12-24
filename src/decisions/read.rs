@@ -369,7 +369,24 @@ pub fn local_sessions(backend: &Backend) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::name_before_moves;
+    use super::{holder_now, local_session_id, name_before_moves, Backend};
+
+    /// A record's session name that isn't one names no session, so the file
+    /// it would lead to outside the store isn't read.
+    #[test]
+    fn a_recorded_name_that_isnt_a_sessions_has_no_session_id() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("sessions");
+        std::fs::create_dir_all(&base).unwrap();
+        let log = "{\"schema_version\":1,\"workflow\":\"w\",\"template_hash\":\"h\",\"created_at\":\"2026-01-01T00:00:00Z\",\"session_id\":\"id-w\"}\n";
+        std::fs::write(tmp.path().join("koto-...state.jsonl"), log).unwrap();
+        std::fs::create_dir_all(base.join("w")).unwrap();
+        std::fs::write(base.join("w/koto-w.state.jsonl"), log).unwrap();
+        let backend = Backend::Local(crate::session::local::LocalBackend::with_base_dir(base));
+        assert_eq!(local_session_id(&backend, "w").as_deref(), Some("id-w"));
+        assert_eq!(local_session_id(&backend, ".."), None);
+        assert_eq!(holder_now(&backend, "..", "id-w"), "..");
+    }
 
     #[test]
     fn a_name_loses_only_the_parts_a_rename_adds() {

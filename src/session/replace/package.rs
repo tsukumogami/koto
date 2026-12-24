@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use super::{ReplaceError, ReplaceErrorCode};
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
 use crate::session::cloud::CloudBackend;
+use crate::session::object_names;
 
 /// The version of `package.json` this build writes.
 pub const PACKAGE_VERSION: u32 = 1;
@@ -345,13 +346,27 @@ pub fn gather(
         if !carries_key(&key) {
             continue;
         }
-        let path = ctx.join(&key);
+        // The key comes from the log, so it is checked before it is a path.
+        let session = &cut.typed.workflow;
+        let path = object_names::context_path(session, &ctx, &key).map_err(|_| {
+            ReplaceError::new(
+                ReplaceErrorCode::Unreadable,
+                format!(
+                    "session '{session}': its log names the key {}, which can't be a file in the \
+                     session's folder, so koto didn't read it and nothing was written. Leave the \
+                     session as it is, start a new one for the work, and check who can write to \
+                     the store",
+                    crate::session::validate::shown_name(&key)
+                ),
+            )
+            .stage("copying")
+        })?;
         let unreadable = |why: &str| {
             ReplaceError::new(
                 ReplaceErrorCode::Unreadable,
                 format!(
-                    "key '{key}' {why}; nothing was written. Add the value again with \
-                     `koto context add` and run the replace again"
+                    "session '{session}': key '{key}' {why}; nothing was written. Add the value \
+                     again with `koto context add` and run the replace again"
                 ),
             )
             .stage("copying")
@@ -364,11 +379,9 @@ pub fn gather(
             Err(e) => return Err(unreadable(&format!("can't be read: {e}"))),
         };
         if sha256 != last.hash || size != last.size {
-            return Err(unreadable(&format!(
-                "doesn't match the log's last add (the file is {size} bytes with SHA-256 \
-                 {sha256}; the log recorded {} bytes with {})",
-                last.size, last.hash
-            )));
+            return Err(unreadable(
+                "doesn't match the log's last add: its file was changed since",
+            ));
         }
         contents.parts.push(Part {
             rel: format!("ctx/{key}"),
@@ -414,8 +427,16 @@ pub fn gather(
         if recorder_id.is_empty() {
             continue;
         }
-        for id in own_ids {
-            let aimed = dir.join("ctx").join("koto/aimed").join(id);
+        for id in own_ids.iter().filter(|id| !id.is_empty()) {
+            let aimed = crate::session::local::LocalBackend::recorded_path(
+                &cut.typed.workflow,
+                "session id",
+                &dir.join("ctx/koto/aimed"),
+                id,
+            )
+            .map_err(|e| {
+                ReplaceError::new(ReplaceErrorCode::Unreadable, e.to_string()).stage("copying")
+            })?;
             let mut files = Vec::new();
             if walk_files(&aimed, &mut files).is_err() {
                 continue;
@@ -469,6 +490,8 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
 /// `workflow_initialized`, checked to hash to the header's
 /// `template_hash`.
 pub fn checked_template(cut: &Cut) -> Result<(PathBuf, Vec<u8>), ReplaceError> {
+    // Quoted by it: the header can come from a bucket.
+    let name = crate::session::validate::shown_name(&cut.typed.workflow);
     let refuse =
         |why: String| ReplaceError::new(ReplaceErrorCode::Unreadable, why).stage("copying");
     let path = cut
@@ -480,19 +503,31 @@ pub fn checked_template(cut: &Cut) -> Result<(PathBuf, Vec<u8>), ReplaceError> {
             }
             _ => None,
         })
-        .ok_or_else(|| refuse("the log names no compiled template".to_string()))?;
+        .ok_or_else(|| {
+            refuse(format!(
+                "session {name}: its log names no compiled template"
+            ))
+        })?;
+    if crate::engine::persistence::usable_template_path(&path.to_string_lossy()).is_none() {
+        return Err(refuse(format!(
+            "session {name}: its log names {path:?} as its compiled template, which isn't in \
+             the template cache, so koto didn't read it. {}",
+            crate::engine::persistence::TEMPLATE_ELSEWHERE
+        )));
+    }
     let bytes = std::fs::read(&path).map_err(|e| {
         refuse(format!(
-            "the compiled template {} can't be read ({e}); run `koto template compile` on \
-             the session's template and replace again",
-            path.display()
+            "session {name}: the compiled template its log names, {path:?}, can't be read \
+             ({e}). If this machine's template cache was cleared, `koto template compile` on the \
+             template you started the session from puts it back. Otherwise leave the session as \
+             it is, start a new one for the work, and check who can write to the store"
         ))
     })?;
     let hash = crate::session::sync_stamp::sha256_hex(&bytes);
     if hash != cut.typed.template_hash {
         return Err(refuse(format!(
-            "the compiled template {} hashes to {hash}, not the session's template_hash {}",
-            path.display(),
+            "session {name}: the compiled template its log names, {path:?}, hashes to {hash}, \
+             not the session's template_hash {}",
             cut.typed.template_hash
         )));
     }
@@ -555,6 +590,29 @@ mod tests {
         assert_eq!(live.keys().collect::<Vec<_>>(), vec!["b"]);
         assert_eq!(live["b"].hash, "h4");
         assert_eq!(live["b"].at, "t4");
+    }
+
+    /// A template outside the cache is refused with the session's name and
+    /// what to do, and never with a call to replace again.
+    #[test]
+    fn a_template_outside_the_cache_is_refused_with_the_session_named() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = dir.path().join("t.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let log = [
+            json!({"schema_version": 1, "workflow": "one", "template_hash": "h", "created_at": "t"}),
+            json!({"seq": 1, "timestamp": "t1", "type": "workflow_initialized",
+                "payload": {"template_path": outside, "variables": {}}}),
+        ];
+        let log: String = log.iter().map(|l| format!("{l}\n")).collect();
+        let path = dir.path().join("log");
+        std::fs::write(&path, log).unwrap();
+        let said = checked_template(&read_cut(&path).unwrap())
+            .unwrap_err()
+            .message;
+        assert!(said.contains("session 'one'"), "{said}");
+        assert!(said.contains("check who can write to the store"), "{said}");
+        assert!(!said.contains("replace again"), "{said}");
     }
 
     #[test]
