@@ -186,6 +186,10 @@ pub(super) fn take(root: &Path) -> Kept {
 /// another thread left there since it was taken. Once [`settle`] has run
 /// there is no next write in this process, so the records are saved for the
 /// next one.
+///
+/// [`settle`] is registered the first time something is kept. A hook
+/// registered while the exit hooks run is never called, so this relies on no
+/// exit hook writing to the journal, and none does today.
 pub(super) fn keep(mut kept: Kept) {
     if kept.missing() == 0 {
         return;

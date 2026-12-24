@@ -233,27 +233,34 @@ pub(super) fn save(root: &Path, lines: &[String], marks_only: bool) -> io::Resul
 
 /// Append the records of every waiting file to the journal under `root` and
 /// remove the files, waiting at most `lock_wait` for the journal's lock.
-/// Returns whether there were any, so whether the lock was asked for. An
-/// error leaves every file that isn't wholly in the journal for the next
-/// write, which appends only what is missing.
+/// Returns how long it waited for that lock, not counting the work done
+/// while holding it; with no files the lock isn't asked for. An error leaves
+/// every file that isn't wholly in the journal for the next write, which
+/// appends only what is missing.
 ///
 /// The records go to the file at the journal's path, whatever its size: the
-/// caller's own append, which follows, is the one that rotates.
-pub(super) fn take_in(root: &Path, max: usize, lock_wait: Duration) -> anyhow::Result<bool> {
+/// caller's own append, which follows, is the one that rotates. That holds
+/// for a file whose move a crash cut short too: these are the last lines it
+/// gets before the caller finishes the move.
+pub(super) fn take_in(root: &Path, max: usize, lock_wait: Duration) -> anyhow::Result<Duration> {
     let dir = root.join(WAITING_DIR);
     let (files, unfinished) = list(&dir);
     sweep(&unfinished);
     if files.is_empty() {
-        return Ok(false);
+        return Ok(Duration::ZERO);
     }
+    let started = std::time::Instant::now();
     append_current_with(
         root,
         &root.join(JOURNAL_FILE),
         Some(lock_wait),
         &mut |_, _| UnderLock::Write,
-        &mut |journal| Ok(append_files(root, &dir, max, journal)?),
-    )?;
-    Ok(true)
+        &mut |journal| {
+            let waited = started.elapsed();
+            append_files(root, &dir, max, journal)?;
+            Ok(waited)
+        },
+    )
 }
 
 /// [`take_in`]'s work under the journal's lock.
@@ -485,7 +492,8 @@ mod tests {
     fn files_are_taken_in_oldest_first_and_removed() {
         let at = tempfile::tempdir().unwrap();
         let root = at.path();
-        assert!(!take_in(root, MAX, WAIT).unwrap());
+        assert_eq!(take_in(root, MAX, WAIT).unwrap(), Duration::ZERO);
+        assert!(!root.join(JOURNAL_FILE).exists());
         save(root, &[line(1), line(2)], false).unwrap();
         save(root, &[line(3)], false).unwrap();
         let dir = std::fs::metadata(root.join(WAITING_DIR)).unwrap();
@@ -494,10 +502,9 @@ mod tests {
             let file = std::fs::metadata(root.join(WAITING_DIR).join(name)).unwrap();
             assert_eq!(file.mode() & 0o777, 0o600);
         }
-        assert!(take_in(root, MAX, WAIT).unwrap());
+        take_in(root, MAX, WAIT).unwrap();
         assert_eq!(journal(root), "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n");
         assert!(names(root).is_empty());
-        assert!(!take_in(root, MAX, WAIT).unwrap());
     }
 
     /// Every point a taker can be killed at after its claim: with none,
@@ -670,7 +677,8 @@ mod tests {
         assert!(save(&root, &[line(1)], false).is_err());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
         std::fs::write(elsewhere.join("01-2-0.jsonl"), "{\"n\":1}\n").unwrap();
-        assert!(!take_in(&root, MAX, WAIT).unwrap());
+        take_in(&root, MAX, WAIT).unwrap();
+        assert!(!root.join(JOURNAL_FILE).exists());
     }
 
     #[test]

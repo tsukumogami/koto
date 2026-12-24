@@ -872,10 +872,10 @@ fn write_batch(mut batch: kept::Kept, new: usize, lock_wait: std::time::Duration
     let (taken, lock_wait) = {
         let started = std::time::Instant::now();
         match waiting::take_in(&batch.root, max, lock_wait) {
-            Ok(false) => (Ok(()), lock_wait),
-            Ok(true) => (Ok(()), lock_wait.saturating_sub(started.elapsed())),
+            Ok(waited) => (Ok(()), lock_wait.saturating_sub(waited)),
             Err(e) if timed_out(&e) => (Err(e), lock_wait),
-            // The files are still there for the next write.
+            // The files are still there for the next write. How much of
+            // this was waiting isn't known, so all of it counts.
             Err(e) => {
                 warn_once(&format!("{}: {}", path.display(), e.root_cause()));
                 (Ok(()), lock_wait.saturating_sub(started.elapsed()))
@@ -2274,9 +2274,9 @@ pub(crate) fn after_commit(
 /// and before any cleanup, with the root of the command's backend
 /// (`Backend::journal_root`); `None` writes nothing.
 ///
-/// Like every journal write it always returns: a record it can't write,
-/// one whose lock stays held past [`JOURNAL_LOCK_WAIT`] included, is
-/// skipped with the one warning, and the tick goes on to its index entry,
+/// Like every journal write it always returns. When the lock stays held
+/// past [`JOURNAL_LOCK_WAIT`] the record is kept for a later write (see
+/// [`kept`]), with the one warning, and the tick goes on to its index entry,
 /// parent notice and cleanup as it would have.
 pub(crate) fn terminal(
     journal_root: Option<&Path>,
@@ -2372,10 +2372,9 @@ fn response_record(
 /// `koto status` the journal's lock is waited for at most
 /// [`RESPONSE_LOCK_WAIT`], so a writer that stopped while holding it can't
 /// hold up the command an agent uses to recover; past that, the record is
-/// skipped with the one warning. `koto next` waits as long as every other
-/// journal write ([`JOURNAL_LOCK_WAIT`]), so its records aren't lost to a
-/// busy journal but a stuck one can't hang it either. The record is written
-/// without a flush, like the check records.
+/// kept for a later write (see [`kept`]), with the one warning. `koto next`
+/// waits as long as every other journal write ([`JOURNAL_LOCK_WAIT`]). The
+/// record is written without a flush, like the check records.
 /// `journal_root` is the store's journal home; `None` writes nothing.
 ///
 /// [`persistence::visit_start`]: crate::engine::persistence::visit_start
