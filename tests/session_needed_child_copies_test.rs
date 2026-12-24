@@ -256,7 +256,6 @@ impl<'s> Host<'s> {
     }
 }
 
-/// Every file under `root`, with its bytes.
 /// Take koto's `stood_for` stamp off each answer `holder` recorded about
 /// another session's question, here and in the bucket; how many had one.
 fn unstamp_answers(host: &Host, holder: &str) -> usize {
@@ -288,6 +287,7 @@ fn unstamp_answers(host: &Host, holder: &str) -> usize {
     count
 }
 
+/// Every file under `root`, with its bytes.
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];

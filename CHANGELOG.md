@@ -932,6 +932,16 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto session needed` says when it can't read a record it needs
+  ([koto#1233](https://github.com/tsukumogami/koto/issues/1233)).** It skipped
+  a damaged decision record and could answer "not needed" for the directory of
+  the session that asked, while the question in it was open. For that directory
+  it now answers "can't decide" (exit 2) unless something else keeps it, so a
+  removal that went through before can be refused. The line names the record,
+  and the CLI guide says what to do. An answer recorded after its session was
+  superseded no longer closes a question. One recorded further up, after the
+  question was passed up, now does from the path index too
+  ([koto#1185](https://github.com/tsukumogami/koto/issues/1185)).
 - **`koto decisions open` names the records it can't read
   ([koto#1231](https://github.com/tsukumogami/koto/issues/1231)).** A record
   of a session in the tree that is damaged, over the size limit or can't be
