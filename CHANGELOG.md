@@ -939,8 +939,10 @@ to `0.9.x`).
   it now answers "can't decide" (exit 2) unless something else keeps it, so a
   removal that went through before can be refused. The line names the record,
   and the CLI guide says what to do. An answer recorded after its session was
-  superseded no longer closes a question. One recorded further up, after the
-  question was passed up, now does from the path index too
+  superseded no longer closes a question. A signed answer to a question that
+  isn't on this machine gives "can't decide" when it would open another one.
+  An answer recorded further up, after the question was passed up, now closes
+  it from the path index too
   ([koto#1185](https://github.com/tsukumogami/koto/issues/1185)).
 - **`koto decisions open` names the records it can't read
   ([koto#1231](https://github.com/tsukumogami/koto/issues/1231)).** A record
