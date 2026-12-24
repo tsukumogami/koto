@@ -4,7 +4,7 @@
 //! koto appends one JSON object per line to `<koto home>/_run_journal.jsonl`
 //! (the same `~/.koto` the decider ledger uses) as sessions are created,
 //! enter states, reach a terminal, are cancelled and change driver. The
-//! journal is append-only: koto never rewrites, deletes or reads back its
+//! journal is append-only: koto never rewrites, deletes or acts on its
 //! records, so its lines outlive the sessions they describe, including
 //! sessions koto removes at their terminal tick or on
 //! `koto session cleanup`. `docs/reference/run-journal.md` documents the
@@ -279,14 +279,17 @@
 //! Writers take an advisory lock on the journal for each commit's records,
 //! written as one batch, so a record is never interleaved with another.
 //! Every writer waits for that lock at most [`JOURNAL_LOCK_WAIT`] (five
-//! seconds; a `koto status` response, 30 milliseconds), then skips its
-//! batch with the same one warning, so a process that stopped while holding
-//! the lock can't hang a command. Once one write has given up, the
-//! process's later writes try the lock once without waiting until one takes
-//! it again, so a held lock costs a command one wait however many batches
-//! it writes. The wait covers taking the lock only: nothing done while
-//! holding it is cut short, and a writer that rotated the journal gets a
-//! full wait of its own for the fresh file's lock.
+//! seconds; a `koto status` response, 30 milliseconds), then keeps its
+//! batch in memory with the same one warning, so a process that stopped
+//! while holding the lock can't hang a command. The process's next write
+//! that takes the lock writes the kept records first; the ones still kept
+//! when it exits are saved to a file that the next koto process to write to
+//! the journal takes in (see `kept` and `waiting`). Once one write has
+//! given up, the process's later writes try the lock once without waiting
+//! until one takes it again, so a held lock costs a command one wait
+//! however many batches it writes. The wait covers taking the lock only:
+//! nothing done while holding it is cut short, and a writer that rotated
+//! the journal gets a full wait of its own for the fresh file's lock.
 //!
 //! A write cut short (a crash, a full disk) can still leave a partial last
 //! line: the next writer sees, under the lock, that the file doesn't end in
@@ -323,6 +326,7 @@ mod context_reads;
 pub(crate) mod driver;
 mod emit;
 mod fixture;
+mod kept;
 mod pairing;
 #[cfg(unix)]
 mod queue;
@@ -331,6 +335,8 @@ pub(crate) mod rotate;
 pub(crate) mod sidecar;
 #[cfg(unix)]
 mod sink;
+#[cfg(unix)]
+mod waiting;
 
 /// What `koto config sink` reports: discovery's answer for this process.
 #[cfg(unix)]
@@ -519,10 +525,16 @@ fn warn_once(message: &str) {
     }
 }
 
+/// Print a warning whether or not one was printed before.
+#[cfg(not(test))]
+fn print_warning(message: &str) {
+    eprintln!("warning: {message}");
+}
+
 /// Set when a journal write in this process has given up waiting for the
 /// lock, and cleared by the next write that takes it. A lock still held
 /// after a full wait most likely belongs to a writer that stopped, so while
-/// this is set every write tries the lock once, without waiting, and skips
+/// this is set every write tries the lock once, without waiting, and keeps
 /// its batch (with the warning already printed) if it is still held: a held
 /// lock costs a command one wait, not one per batch. A write that takes the
 /// lock clears it, so a long-running process (a `koto next` polling a gate)
@@ -623,6 +635,11 @@ fn warn_once(message: &str) {
 }
 
 #[cfg(test)]
+fn print_warning(message: &str) {
+    TEST_WARNINGS.with(|w| w.borrow_mut().push(format!("warning: {message}")));
+}
+
+#[cfg(test)]
 fn gave_up() -> bool {
     TEST_GAVE_UP.with(|g| g.get())
 }
@@ -642,6 +659,7 @@ pub(crate) fn reset_for_test() {
     TEST_BATCHES.with(|c| c.set((0, 0)));
     TEST_LOCK_WAIT.with(|c| c.set(JOURNAL_LOCK_WAIT));
     JOURNAL_ENABLED.with(|e| e.set(true));
+    kept::reset_for_test();
     #[cfg(unix)]
     {
         queue::reset_for_test();
@@ -703,12 +721,14 @@ pub(crate) fn set_journal_enabled_for_test(enabled: bool) {
     JOURNAL_ENABLED.with(|e| e.set(enabled));
 }
 
-/// How long a journal write waits for the journal's lock before its batch
-/// is skipped, unless the caller passes a tighter bound. Generous enough
-/// that ordinary contention between koto commands never skips a record;
-/// short enough that a writer stopped while holding the lock can't hang a
-/// command for long. A process waits it out once per stall: after a write
-/// gives up, later writes don't wait until one takes the lock again (see
+/// How long a journal write waits for the journal's lock before it gives up
+/// and keeps its batch for the process's next write (see [`kept`]), unless
+/// the caller passes a tighter bound. Usually long enough for a turn at the
+/// lock, but nothing gives waiting writers one, so on a busy machine a
+/// write can run out of time behind ordinary koto commands. Short enough
+/// that a writer stopped while holding the lock can't hang a command for
+/// long. A process waits it out once per stall: after a write gives up,
+/// later writes don't wait until one takes the lock again (see
 /// [`GAVE_UP`]). Not configurable.
 ///
 /// The bound covers acquiring the lock only. Once a writer holds the lock,
@@ -719,7 +739,7 @@ pub(crate) fn set_journal_enabled_for_test(enabled: bool) {
 pub(crate) const JOURNAL_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long a `koto status` `response` record waits for the journal's lock
-/// before it is skipped (see [`response`]).
+/// before it gives up (see [`response`]).
 const RESPONSE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
 
 /// The lock wait a debug build reads from the environment in place of
@@ -762,13 +782,13 @@ fn write(root: &Path, records: &[Record]) {
 /// The lock is waited for at most `lock_wait`, which is
 /// [`journal_lock_wait`] ([`JOURNAL_LOCK_WAIT`] outside tests) for every
 /// caller but a `koto status` response, or not at all once an earlier write
-/// in this process has given up on it. A lock still held after that is a
-/// failed write like any other: the batch is skipped with the one warning
-/// and this returns normally, so a writer that stopped while holding the
-/// lock can't hang the command. That includes the terminal tick, whose
-/// cleanup runs after its `terminal` record. After one write has given up,
-/// later writes in the process don't wait until one takes the lock again
-/// (see [`GAVE_UP`]).
+/// in this process has given up on it. With the lock still held after that,
+/// the batch is kept for the process's next write (see [`kept`]), the one
+/// warning is printed and this returns normally, so a writer that stopped
+/// while holding the lock can't hang the command. That includes the
+/// terminal tick, whose cleanup runs after its `terminal` record. After one
+/// write has given up, later writes in the process don't wait until one
+/// takes the lock again (see [`GAVE_UP`]).
 ///
 /// The batch is flushed to disk only when it holds an identity record
 /// ([`IDENTITY_KINDS`]). Records relayed from check, decider and override
@@ -786,16 +806,15 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
     if records.is_empty() {
         return;
     }
-    let path = root.join(JOURNAL_FILE);
     let max = max_line_bytes();
-    let mut lines = Vec::with_capacity(records.len());
-    let mut flush = false;
+    let mut batch = kept::take(root);
+    let before = batch.pending.len();
     for record in records {
         let line = record.to_line();
         if line.len() + 1 > max {
             warn_once(&format!(
                 "{}: a {} record exceeds the {}-byte line cap",
-                path.display(),
+                root.join(JOURNAL_FILE).display(),
                 record
                     .fields
                     .first()
@@ -805,10 +824,12 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
             ));
             continue;
         }
-        flush |= record.is_identity();
-        lines.push(line);
+        batch.pending.push(kept::Pending {
+            record: record.clone(),
+            line,
+        });
     }
-    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let new = batch.pending.len() - before;
     // A zero wait still tries the lock once, so a lock that was freed in
     // the meantime is taken and the batch written. Only the waiting is
     // dropped: a writer that takes the lock does everything it would have
@@ -818,41 +839,94 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
     } else {
         lock_wait
     };
+    write_batch(batch, new, lock_wait);
+}
+
+/// Write `batch`, whose last `new` records are the caller's own and whose
+/// others an earlier write kept: the marks for dropped records, then every
+/// record in order, under one lock.
+///
+/// A lock not taken in time means nothing was written, so the whole batch
+/// is kept. Any other failure loses what it didn't write: the caller's own
+/// records as a failed write always has, and the kept ones counted, so the
+/// next write that succeeds marks them.
+fn write_batch(mut batch: kept::Kept, new: usize, lock_wait: std::time::Duration) {
+    use crate::engine::jsonl_append::{lines_written, lock_timeout, timed_out};
+
+    let path = batch.root.join(JOURNAL_FILE);
+    let max = max_line_bytes();
+    let marks = batch.marks(max);
+    let flush = !marks.is_empty() || batch.pending.iter().any(|p| p.record.is_identity());
+    let refs: Vec<&str> = marks
+        .iter()
+        .map(String::as_str)
+        .chain(batch.pending.iter().map(|p| p.line.as_str()))
+        .collect();
     note_lock_wait(lock_wait);
+    if refs.is_empty() {
+        return;
+    }
+    // What earlier processes left goes first, under a lock of its own; the
+    // two waits share one bound.
+    #[cfg(unix)]
+    let (taken, lock_wait) = {
+        let started = std::time::Instant::now();
+        match waiting::take_in(&batch.root, max, lock_wait) {
+            Ok(false) => (Ok(()), lock_wait),
+            Ok(true) => (Ok(()), lock_wait.saturating_sub(started.elapsed())),
+            Err(e) if timed_out(&e) => (Err(e), lock_wait),
+            // The files are still there for the next write.
+            Err(e) => {
+                warn_once(&format!("{}: {}", path.display(), e.root_cause()));
+                (Ok(()), lock_wait.saturating_sub(started.elapsed()))
+            }
+        }
+    };
     // The batch goes to one file whole: a rotation happens before it or
     // after it, never between two of its lines. The lock wait covers the
     // whole append, the fresh file's lock after a rotation included, but
     // only the waiting: work done while holding the lock isn't timed.
     #[cfg(unix)]
-    let written = rotate::append(root, &refs, max, flush, lock_wait);
+    let written = taken.and_then(|()| rotate::append(&batch.root, &refs, max, flush, lock_wait));
     #[cfg(not(unix))]
     let written = crate::engine::jsonl_append::append_bounded_lines_no_follow_within(
-        root,
+        &batch.root,
         &path,
         &refs,
         max,
         flush,
         Some(lock_wait),
     );
-    match written {
+    let e = match written {
         Ok(flushed) => {
-            // No lines opens nothing; any other success took the lock.
-            if !refs.is_empty() {
-                count_batch(flushed);
-                set_gave_up(false);
-            }
+            count_batch(flushed);
+            set_gave_up(false);
+            return;
         }
-        Err(e) => {
-            // Only a wait that ran out on another writer's lock means a
-            // writer may have stopped. A rotating writer whose own move
-            // left it short of the fresh file's lock had its full wait
-            // there and simply lost a race.
-            if crate::engine::jsonl_append::lock_timeout(&e).is_some_and(|t| !t.after_own_move()) {
-                set_gave_up(true);
-            }
-            warn_once(&format!("{}: {}", path.display(), e.root_cause()))
+        Err(e) => e,
+    };
+    // Only a wait that ran out on another writer's lock means a writer may
+    // have stopped. A rotating writer whose own move left it short of the
+    // fresh file's lock had its full wait there and simply lost a race.
+    if lock_timeout(&e).is_some_and(|t| !t.after_own_move()) {
+        set_gave_up(true);
+    }
+    let why = e.root_cause().to_string();
+    warn_once(&format!("{}: {}", path.display(), why));
+    if !timed_out(&e) {
+        let written = lines_written(&e);
+        let own = batch.pending.len() - new;
+        let records = std::mem::take(&mut batch.pending);
+        batch.marks_written(written);
+        for lost in records
+            .iter()
+            .take(own)
+            .skip(written.saturating_sub(marks.len()))
+        {
+            batch.drop_record(&lost.record);
         }
     }
+    kept::keep(batch);
 }
 
 // ----- The hooks -----

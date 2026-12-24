@@ -178,23 +178,39 @@ pub fn append_bounded_lines_no_follow_within(
         .with_context(|| format!("failed to open {} for append", path.display()))?;
 
     #[cfg(unix)]
-    let mut repair = {
-        use std::os::unix::fs::FileExt;
+    let repair = {
         use std::os::unix::io::AsRawFd;
         lock_exclusive(file.as_raw_fd(), lock_wait, std::time::Instant::now())
             .with_context(|| format!("failed to lock {}", path.display()))?;
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut last = [0u8; 1];
-        size > 0 && file.read_at(&mut last, size - 1).is_ok() && last[0] != b'\n'
+        ends_mid_line(&file, file.metadata().map(|m| m.len()).unwrap_or(0))
     };
     #[cfg(not(unix))]
-    let mut repair = {
+    let repair = {
         // No advisory lock is taken off unix, so there is nothing to wait for.
         let _ = lock_wait;
         false
     };
+    write_lines(&mut file, path, lines, max, repair, flush)
+}
+
+/// Write each of `lines` to the locked `file` in its own `write`, after a
+/// newline that ends a partial last line when `repair` is set, then flush
+/// when `flush` is set. A failure says how many whole lines went out (see
+/// [`lines_written`]).
+fn write_lines(
+    file: &mut std::fs::File,
+    path: &Path,
+    lines: &[&str],
+    max: usize,
+    mut repair: bool,
+    flush: bool,
+) -> Result<bool> {
+    let failed = |what, written| AppendFailed {
+        message: format!("failed to {what} {}", path.display()),
+        written,
+    };
     let mut buf = String::with_capacity(max + 1);
-    for line in lines {
+    for (i, line) in lines.iter().enumerate() {
         buf.clear();
         // The repair newline rides with the first line, as the single-line
         // append has always written it.
@@ -204,13 +220,60 @@ pub fn append_bounded_lines_no_follow_within(
         buf.push_str(line);
         buf.push('\n');
         file.write_all(buf.as_bytes())
-            .with_context(|| format!("failed to append to {}", path.display()))?;
+            .with_context(|| failed("append to", i))?;
     }
     if flush {
         file.sync_data()
-            .with_context(|| format!("failed to fsync {}", path.display()))?;
+            .with_context(|| failed("fsync", lines.len()))?;
     }
     Ok(flush)
+}
+
+/// The context of an append that failed after it took the lock.
+#[derive(Debug)]
+struct AppendFailed {
+    message: String,
+    written: usize,
+}
+
+impl std::fmt::Display for AppendFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// How many whole lines a failed append had written before it failed. All
+/// of them when only the flush failed, none when it never took the lock.
+pub(crate) fn lines_written(e: &anyhow::Error) -> usize {
+    e.downcast_ref::<AppendFailed>().map_or(0, |f| f.written)
+}
+
+/// The path was moved away each time an append opened it, until its time
+/// was up. Nothing was written.
+#[derive(Debug)]
+struct MovedAway {
+    path: std::path::PathBuf,
+    attempts: usize,
+}
+
+impl std::fmt::Display for MovedAway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} was moved away {} times while opening it",
+            self.path.display(),
+            self.attempts
+        )
+    }
+}
+
+impl std::error::Error for MovedAway {}
+
+/// Whether an append with a bounded lock wait ran out of time before it
+/// could write: the lock stayed held, or the file kept being moved. Nothing
+/// was written, so the same lines can be appended later.
+pub(crate) fn timed_out(e: &anyhow::Error) -> bool {
+    lock_timeout(e).is_some() || e.chain().any(|cause| cause.is::<MovedAway>())
 }
 
 /// A bounded lock wait ran out with the lock still held elsewhere. Callers
@@ -389,9 +452,6 @@ pub fn append_bounded_lines_current(
     lock_wait: Option<std::time::Duration>,
     under_lock: &mut dyn FnMut(&std::fs::File, u64) -> UnderLock,
 ) -> Result<bool> {
-    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-    use std::os::unix::io::AsRawFd;
-
     for line in lines {
         let len = line.len() + 1;
         if len > max {
@@ -406,6 +466,35 @@ pub fn append_bounded_lines_current(
     if lines.is_empty() {
         return Ok(false);
     }
+    append_current_with(dir, path, lock_wait, under_lock, &mut |file| {
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let repair = ends_mid_line(file, size);
+        write_lines(file, path, lines, max, repair, flush)
+    })
+}
+
+/// Whether the `size` bytes of `file` end in a partial line.
+#[cfg(unix)]
+pub(crate) fn ends_mid_line(file: &std::fs::File, size: u64) -> bool {
+    use std::os::unix::fs::FileExt;
+    let mut last = [0u8; 1];
+    size > 0 && file.read_at(&mut last, size - 1).is_ok() && last[0] != b'\n'
+}
+
+/// The open, lock, path check and `under_lock` of
+/// [`append_bounded_lines_current`], with `write` in place of its writes: it
+/// runs once, with the lock held on the file that is at `path`.
+#[cfg(unix)]
+pub(crate) fn append_current_with<T>(
+    dir: &Path,
+    path: &Path,
+    lock_wait: Option<std::time::Duration>,
+    under_lock: &mut dyn FnMut(&std::fs::File, u64) -> UnderLock,
+    write: &mut dyn FnMut(&mut std::fs::File) -> Result<T>,
+) -> Result<T> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+
     if !dir.exists() {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -421,11 +510,11 @@ pub fn append_bounded_lines_current(
         // opened, and the bound is what promises it a fair wait.
         let out_of_time = lock_wait.is_none_or(|wait| started.elapsed() >= wait);
         if attempts >= REOPEN_ATTEMPTS && out_of_time {
-            anyhow::bail!(
-                "{} was moved away {} times while opening it",
-                path.display(),
-                attempts
-            );
+            return Err(MovedAway {
+                path: path.to_path_buf(),
+                attempts,
+            }
+            .into());
         }
         attempts += 1;
         let mut file = OpenOptions::new()
@@ -467,25 +556,7 @@ pub fn append_bounded_lines_current(
             continue;
         }
 
-        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let mut last = [0u8; 1];
-        let mut repair = size > 0 && file.read_at(&mut last, size - 1).is_ok() && last[0] != b'\n';
-        let mut buf = String::with_capacity(max + 1);
-        for line in lines {
-            buf.clear();
-            if std::mem::take(&mut repair) {
-                buf.push('\n');
-            }
-            buf.push_str(line);
-            buf.push('\n');
-            file.write_all(buf.as_bytes())
-                .with_context(|| format!("failed to append to {}", path.display()))?;
-        }
-        if flush {
-            file.sync_data()
-                .with_context(|| format!("failed to fsync {}", path.display()))?;
-        }
-        return Ok(flush);
+        return write(&mut file);
     }
 }
 
@@ -836,6 +907,8 @@ mod tests {
                 },
             );
             let written = std::fs::read_to_string(&path).unwrap_or_default();
+            // Nothing was written, so a caller may append the lines later.
+            assert_eq!(result.is_err(), result.as_ref().is_err_and(timed_out));
             (result.map_err(|e| format!("{e:#}")), calls, written)
         };
 

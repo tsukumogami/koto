@@ -108,6 +108,7 @@ fn every_kind_the_reference_names_is_one_koto_writes_and_the_reverse() {
             "decider_field",
             "driver_seen",
             "evidence_field",
+            "records_dropped",
             "response",
             "rule_delivered",
             "review_round",
