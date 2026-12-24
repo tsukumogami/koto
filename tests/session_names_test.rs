@@ -311,6 +311,61 @@ fn a_folder_the_bucket_lists_under_no_sessions_name_is_left_out_with_one_warning
     }
 }
 
+/// Leave the object koto's check for create-only puts writes in the bucket,
+/// as a delete that didn't work does. The name is spelled out here, not
+/// taken from koto, because buckets already hold it.
+fn leave_a_probe_object(f: &Fixture, prefix: &str) {
+    f.s3.put(
+        &format!("{prefix}/.koto-probe/decisions-0123456789abcdef"),
+        b"probe",
+    );
+}
+
+#[test]
+fn kotos_own_probe_folder_is_left_out_without_a_warning() {
+    let f = Fixture::new();
+    f.init("root");
+    f.init("other");
+    let before = f.ok(&["session", "list"]);
+    leave_a_probe_object(&f, &f.prefix("root"));
+
+    let after = f.ok(&["session", "list"]);
+    let text = said(&after);
+    assert!(!text.contains("cloud sync"), "{text}");
+    assert_eq!(before.stdout, after.stdout, "{text}");
+    assert!(text.contains("root") && text.contains("other"), "{text}");
+}
+
+#[test]
+fn a_name_beside_kotos_own_probe_folder_is_the_only_one_warned_about() {
+    let f = Fixture::new();
+    f.init("root");
+    let prefix = f.prefix("root");
+    leave_a_probe_object(&f, &prefix);
+    f.s3.put(&format!("{prefix}/a b/x"), b"x");
+
+    let text = said(&f.ok(&["session", "list"]));
+    assert!(text.contains("the bucket lists 'a b' beside"), "{text}");
+    assert_eq!(text.matches("were left out").count(), 1, "{text}");
+    assert!(text.contains("root"), "{text}");
+}
+
+#[test]
+fn a_name_that_only_begins_like_kotos_own_probe_folder_is_warned_about() {
+    let f = Fixture::new();
+    f.init("root");
+    let prefix = f.prefix("root");
+    leave_a_probe_object(&f, &prefix);
+    f.s3.put(&format!("{prefix}/.koto-probe2/x"), b"x");
+
+    let text = said(&f.ok(&["session", "list"]));
+    assert!(
+        text.contains("the bucket lists '.koto-probe2' beside"),
+        "{text}"
+    );
+    assert_eq!(text.matches("were left out").count(), 1, "{text}");
+}
+
 #[test]
 fn starting_a_session_refuses_a_recorded_parent_that_isnt_a_sessions_name() {
     let f = Fixture::new();
