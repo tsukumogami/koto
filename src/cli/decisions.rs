@@ -377,6 +377,8 @@ fn correct_dispatcher_place(
                     let key = key.unwrap_or_default();
                     Some((
                         format!("writing the dispatched pointer {key} failed: {reason}"),
+                        // Like most cloud commands, `koto status` first writes
+                        // the pointers its workspace owes.
                         format!("koto status {anchor}"),
                     ))
                 } else if crate::session::owed::any_required(&owed) {

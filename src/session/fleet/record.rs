@@ -219,13 +219,15 @@ pub fn successor_anchors(backend: &Backend, session: &str, also: Option<&str>) -
 /// anchor, or its anchor's record names no dispatcher.
 ///
 /// The prefix is where the lookup finds the dispatcher, since the record's
-/// may be wrong. Where the lookup didn't settle that, the record is returned
-/// as written ([`StoreReads::kept_record`]), but with no prefix when it has
-/// none or names the predecessor's own workspace, which may be a guess. This
-/// one goes to another anchor, which may be in another workspace: it would
-/// take that prefix for a given one and never look it up. An anchor that
-/// isn't on this host is read the same way, though a raise here couldn't
-/// correct its record.
+/// may be wrong. One that names another workspace, with no copy of the
+/// dispatcher on this host, isn't looked up and is returned as written: a
+/// question raised from the successor checks it. Where the lookup didn't
+/// settle the place, the record is also returned as written
+/// ([`StoreReads::kept_record`]), but with no prefix when it has none or names
+/// the predecessor's own workspace, which may be a guess. This one goes to
+/// another anchor, which may be in another workspace: it would take that
+/// prefix for a given one. An anchor that isn't on this host is read the same
+/// way, though a raise here couldn't correct its record.
 pub fn predecessor_record(
     backend: &Backend,
     pred: &str,

@@ -803,15 +803,15 @@ impl<'a> StoreReads<'a> {
     /// dispatcher elsewhere ([`StoreReads::look_up`]), which
     /// [`StoreReads::moved`] then reports.
     ///
-    /// The recorded prefix is taken with no request when this host's copy of
-    /// the dispatcher is an anchor at home there, or when it isn't the
+    /// The recorded prefix is taken with no lookup by name when this host's
+    /// copy of the dispatcher is an anchor at home there, or when it isn't the
     /// anchor's own and this host holds no copy that says otherwise. Routing a
-    /// question, that second case also needs a session to be there: an older
-    /// koto handed a successor's anchor the place its predecessor's record
-    /// guessed, which reads as one somebody gave. A record
-    /// with no prefix is always looked up. A lookup that can't settle the
-    /// place leaves the recorded one; when routing a question, its read then
-    /// fails with the reason.
+    /// question, that second case also reads the bucket for a session there:
+    /// an older koto handed a successor's anchor the place its predecessor's
+    /// record guessed, which reads as one somebody gave. A record with no
+    /// prefix is always looked up. A lookup that can't settle the place leaves
+    /// the recorded one; when routing a question, its read then fails with the
+    /// reason.
     fn dispatcher_place(&self, anchor: &Place, record: &DispatcherRecord) -> Place {
         let own = anchor.prefix.as_str();
         if own.is_empty() {
@@ -1126,13 +1126,13 @@ impl<'a> StoreReads<'a> {
             name.to_string(),
             id.clone(),
         );
-        let kept = LOOKED_UP
+        let cached = LOOKED_UP
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
             .cloned();
-        if kept.is_some() {
-            return Ok(kept);
+        if cached.is_some() {
+            return Ok(cached);
         }
 
         let mut prefixes = self.prefixes_held(name)?;

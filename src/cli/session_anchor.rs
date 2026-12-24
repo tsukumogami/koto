@@ -199,8 +199,9 @@ pub enum AnchorCommand {
 /// given none: where the dispatcher is found, or `None` when it can't be
 /// told, never a guess (koto#1187). Only an open that creates an anchor
 /// records it, so one that continues the harness session's first anchor asks
-/// nothing. That anchor alone is checked: an open that goes to a later one of
-/// its family may ask for nothing, or record no prefix, and then routing looks
+/// nothing. Only that first anchor is checked, and the open may go to a later
+/// one of its family: continuing that one looks up for nothing, and creating
+/// it while the first is still open here records no prefix, so routing looks
 /// the dispatcher up.
 fn looked_up_prefix(backend: &Backend, harness: &str, dispatcher: &str) -> Option<String> {
     let cloud = backend.as_cloud()?;
