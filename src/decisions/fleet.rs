@@ -1237,8 +1237,8 @@ pub struct Combined {
     pub beyond: BTreeSet<String>,
     /// The parts the read couldn't take that the gate doesn't need: a
     /// record this koto read and doesn't understand, aimed at a question
-    /// waiting outside the tree, and whether a raiser closed. The listing
-    /// names them; the gate doesn't.
+    /// waiting or raised outside the tree, and whether a raiser closed. The
+    /// listing names them; the gate doesn't.
     pub ungated_unread: Vec<Unread>,
     /// One `{session, open, limit}` entry for each run with an item in the
     /// read whose open needs waiting on a person pass
@@ -1754,7 +1754,7 @@ fn open_positions_with(
     for c in counted_first {
         for o in odd.iter().filter(|o| o.target == c.body.session.id) {
             if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
-                let into = if c.beyond && o.part.is_none() {
+                let into = if c.beyond {
                     &mut ungated_unread
                 } else {
                     &mut unread
@@ -1773,12 +1773,23 @@ fn open_positions_with(
         }
     }
     // One in a session of the tree, aimed at a question that isn't listed,
-    // may be what would list it.
+    // is named too. It may be what would list a question of the tree, so the
+    // gate reads it then, and not when the question was raised outside.
+    let raised_here = |id: &str| {
+        tree.nodes
+            .iter()
+            .any(|n| n.session_id.as_deref() == Some(id) || n.absorbed.iter().any(|(_, i)| i == id))
+    };
     for o in &odd {
         let Some(part) = &o.part else { continue };
         if named.insert((o.machine.clone(), o.holder.clone(), o.id.clone())) {
             let area = store::Area::Aimed(o.target.clone());
-            unread.push(Unread::new(
+            let into = if raised_here(&o.target) {
+                &mut unread
+            } else {
+                &mut ungated_unread
+            };
+            into.push(Unread::new(
                 &o.machine,
                 record_part(Some(&area), &o.id, part),
                 format!("{}: {}", reasons::AIMED_KIND, o.why),
@@ -2174,7 +2185,7 @@ struct OddAimed {
     machine: String,
     holder: String,
     /// The holder as an unread part names it, when it is a session of the
-    /// tree: the gate refuses for every record of one that can't be read.
+    /// tree: every record of one that can't be read is named.
     part: Option<String>,
     target: String,
     id: String,

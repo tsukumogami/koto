@@ -563,6 +563,36 @@ fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
     assert!(unknown.iter().any(|u| u["part"] == at.as_str()), "{v}");
 }
 
+/// A record of a kind this koto doesn't know, held by a session of the tree,
+/// is named. The gate refuses when it is aimed at a question of the tree,
+/// and not when the question was raised outside it.
+#[test]
+fn a_record_of_an_unknown_kind_fails_the_gate_only_for_a_question_of_the_tree() {
+    let p = pair();
+    let attempt = p.b.attempt(&p.child, "something", None);
+    let id = attempt.split_once(':').unwrap().1;
+    let at = format!("{}/{}", prefix_of(&p.s3, &p.b, &p.child), p.child);
+    let record = p.s3.object(&key_in(&at, &format!("/{id}"))).unwrap();
+    let mut body: Value = serde_json::from_slice(&record).unwrap();
+    let child = body["session"]["id"].as_str().unwrap().to_string();
+    body["id"] = json!("000000000777");
+    body["kind"] = json!("frobbed");
+    body["outcome"] = json!("frobbed");
+    let outside = "7b0c7a52-6f0f-4b52-9d6e-0d8f3a1c2b4e";
+    for (target, code) in [(outside, 0), (&child, 1)] {
+        body["target"] = json!({"name": "q", "id": target, "decision": "000000000001"});
+        let key = format!("{at}/ctx/koto/aimed/{target}/000000000777");
+        p.s3.put(&key, &serde_json::to_vec(&body).unwrap());
+        let part = format!("record 000000000777 of {at} aimed at a question of {target}");
+        let read = p.a.fleet_read(&p.top);
+        assert!(unread(&read).iter().any(|u| u["part"] == part), "{read}");
+        let (got, v) = gate(&p.a, &p.top);
+        assert_eq!(got, Some(code), "{v}");
+        let unknown = v["unknown"].as_array().unwrap();
+        assert_eq!(unknown.iter().any(|u| u["part"] == part), code == 1, "{v}");
+    }
+}
+
 /// `wf` on A, held by the anchor `at` when one is given, asks the owner a
 /// question, and asks one it withdraws and one that is answered; B then
 /// imports it under its child with `extra`. The open question's identity
