@@ -255,6 +255,10 @@ pub mod reasons {
         "the records aimed at a question couldn't be read from the bucket";
     pub const AIMED_KIND: &str =
         "a record aimed at the question is of a kind or shape this koto doesn't read";
+    pub const ENTRY_READ: &str = "it's an entry koto can't read";
+    pub const RECORD_NAME: &str = "the record's name isn't a decision id";
+    pub const HEADER_READ: &str = "the session's header couldn't be read";
+    pub const IMPORT_READ: &str = "the session it was imported from couldn't be read";
     pub const CLOSED_READ: &str = "whether the anchor closed couldn't be read from the bucket";
     pub const HOLDS_READ: &str = "the workflows the anchor holds couldn't be listed";
     pub const HOLDS_BODY: &str = "the holds pointer body isn't a holds pointer's JSON";

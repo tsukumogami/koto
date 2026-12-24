@@ -122,6 +122,7 @@ fn root(prefix: &str, name: &str) -> Node {
         kind: SessionKind::Anchor,
         cancelled: false,
         held_by: None,
+        absorbed: Vec::new(),
     }
 }
 
@@ -935,15 +936,19 @@ fn a_position_names_what_its_listing_couldnt_take() {
         problem: None,
     };
     let named = |l: &store::Listing| -> Vec<(String, String)> {
-        unlisted(l, "here", "p/top")
-            .into_iter()
-            .map(|u| (u.part, u.reason))
-            .collect()
+        read_session(l.clone(), &[], "here", "p/top", |l| {
+            read_listed_owned("top", l, OwnIds::default)
+        })
+        .unread
+        .into_iter()
+        .map(|u| (u.part, u.reason))
+        .collect()
     };
     let pair = |part: &str, reason: &str| (part.to_string(), reason.to_string());
     assert_eq!(
         named(&listing),
         [
+            pair("decision 000000000001 of p/top", "body doesn't parse"),
             pair("decision 000000000002 of p/top", "HTTP 503"),
             pair(
                 "record 000000000003 of p/top aimed at a question of q",
@@ -952,8 +957,12 @@ fn a_position_names_what_its_listing_couldnt_take() {
         ]
     );
 
+    // A listing that failed names the session whole, and what it still
+    // found is read and named as before.
+    let found = named(&listing);
     listing.problem = Some("can't be listed".to_string());
-    assert_eq!(named(&listing), [pair("p/top", "can't be listed")]);
+    let whole = pair("p/top", "can't be listed");
+    assert_eq!(named(&listing), [vec![whole], found].concat());
 
     // Whatever characters the bucket holds, none reaches a terminal raw.
     let raw = "a\u{1b}[31m\u{202e}b";
@@ -981,4 +990,65 @@ fn a_position_names_what_its_listing_couldnt_take() {
     // A replaced session's decisions are read in its successor.
     listing.problem = Some(crate::decisions::REPLACED_PROBLEM.to_string());
     assert_eq!(named(&listing), []);
+}
+
+/// A question of session `sid-top`, as its recorder stores it.
+fn question(id: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "v": 1, "id": id, "session": {"id": "sid-top", "name": "top"},
+        "time": "2026-12-24T00:00:00.000Z", "state": "", "kind": "escalate",
+        "outcome": "raised", "rule": "", "basis": [],
+        "subject": {"recipient": "person:owner", "text": "which way?"},
+    }))
+    .unwrap()
+}
+
+fn owned() -> OwnIds {
+    OwnIds {
+        header: Some("sid-top".to_string()),
+        ..OwnIds::default()
+    }
+}
+
+#[test]
+fn what_a_session_holds_unread_is_named_beside_the_records_that_read() {
+    let object = |key: &str, bytes: &[u8]| (key.to_string(), Ok(bytes.to_vec()));
+    let (one, two) = ("000000000001", "000000000002");
+    let later = br#"{"v":1,"kind":"a later kind"}"#;
+    let objects = vec![
+        object(&format!("koto/decisions/{one}"), &question(one)),
+        object("koto/decisions/nested/entry", b"{}"),
+        object("koto/decisions/notes", b"{}"),
+        object(&format!("koto/decisions/{two}"), b"{\"secret\": \"words"),
+        object("koto/aimed/q/000000000003", later),
+        object("koto/aimed/q/000000000004", b"[]"),
+    ];
+    let read = read_remote("top", objects.clone(), owned(), "there", "p/top");
+    let good = read
+        .entries
+        .iter()
+        .filter(|e| matches!(e, Entry::Decision(b) if b.id == one));
+    assert_eq!(good.count(), 1);
+    let parts: Vec<&str> = read.unread.iter().map(|u| u.part.as_str()).collect();
+    assert_eq!(
+        parts,
+        [
+            "entry koto/decisions/nested/entry of p/top",
+            "decision notes of p/top",
+            "decision 000000000002 of p/top",
+            "record 000000000004 of p/top aimed at a question of q",
+        ]
+    );
+    assert!(read.unread.iter().all(|u| u.machine == "there"));
+    assert!(read.unread.iter().all(|u| !u.reason.contains("words")));
+    // A whole record of a kind koto doesn't know isn't damaged: whether it
+    // counts is for the read of the question it is aimed at.
+    let odd: Vec<&str> = read.odd.iter().map(|o| o.id.as_str()).collect();
+    assert_eq!(odd, ["000000000003"]);
+
+    // What a replace left behind is no part unread, whatever else is there.
+    let mut left = objects;
+    left.push(object(crate::decisions::REPLACED_MARKER, b"{}"));
+    let read = read_remote("top", left, owned(), "there", "p/top");
+    assert!(read.unread.is_empty() && read.odd.is_empty());
 }

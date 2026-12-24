@@ -369,10 +369,36 @@ fn replace(home: &Home, extra: &[&str]) -> String {
     v["successor"]["id"].as_str().unwrap().to_string()
 }
 
+/// A template whose first state waits for evidence, so a tick stays there.
+fn waiting() -> String {
+    let goes = "    transitions:\n      - target: done\n";
+    let waits = "    accepts:\n      result:\n        type: enum\n        values: [done]\n        \
+                 required: true\n    transitions:\n      - target: done\n        when:\n          \
+                 result: done\n";
+    assert!(TEMPLATE.contains(goes));
+    TEMPLATE.replacen(goes, waits, 1)
+}
+
+/// Run `args` on `home` as the agent session of `anchor`, which holds the
+/// workflow they open or tick.
+fn under(home: &Home, anchor: &str, args: &[&str]) {
+    let out = home.run_env(&[("KOTO_ANCHOR", anchor)], args);
+    assert_eq!(
+        out.code,
+        Some(0),
+        "{args:?}\n{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+}
+
 /// `wf`, held under the pair's child on B or its top on A, with a judgment,
 /// an answered question and that question's answer on its record.
 fn worked(home: &Home, anchor: &str) {
-    home.held("wf", anchor);
+    let template = home.ws.join("waiting.md");
+    std::fs::write(&template, waiting()).unwrap();
+    let init = ["init", "wf", "--template", template.to_str().unwrap()];
+    under(home, anchor, &init);
     home.attempt("wf", "something", None);
     let id = home.raise("wf", "settled-q", &format!("session:{anchor}"));
     let args = ["decisions", "answer", "wf", id_of(&id), "--in", anchor];
@@ -407,9 +433,11 @@ fn a_replaced_child_on_another_machine_reads_whole_in_its_successor() {
         passes(&p.a, &p.top);
         floor(&p);
         let sid = replace(&p.b, extra);
+        let name = extra.last().copied().unwrap_or("wf");
+        // The agent session goes on with it.
+        under(&p.b, &p.child, &["next", name, "--no-cleanup"]);
         passes(&p.a, &p.top);
 
-        let name = extra.last().copied().unwrap_or("wf");
         let kept = p.b.ask(name, "which-way", "person:owner");
         let lost = p.b.ask(name, "other-way", "person:owner");
         assert_eq!(sid_of(&lost), sid);
@@ -448,6 +476,7 @@ fn a_successor_that_doesnt_say_what_it_took_over_is_named() {
     worked(&p.b, &p.child);
     floor(&p);
     let sid = replace(&p.b, &["--as", "wf-next"]);
+    under(&p.b, &p.child, &["next", "wf-next", "--no-cleanup"]);
     passes(&p.a, &p.top);
     let at = place_of(&p, "wf-next", &sid);
     let state = format!("{at}/koto-wf-next.state.jsonl");
@@ -464,7 +493,9 @@ fn a_successor_that_doesnt_say_what_it_took_over_is_named() {
     for u in unknown {
         let of = format!(" of {at}");
         assert!(u["part"].as_str().unwrap().contains(&of), "{v}");
-        assert!(u["reason"].as_str().unwrap().contains("session id"), "{v}");
+        let why = u["reason"].as_str().unwrap();
+        let ids = ["session id", "an id this session holds"];
+        assert!(ids.iter().any(|w| why.contains(w)), "{v}");
     }
 
     // A header that can't be read names the child itself.
@@ -482,9 +513,7 @@ fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
     let p = pair();
     let from = mk(p.b._root.path().join("ws-from"));
     let template = from.join("work.md");
-    let waits = "\n    accepts:\n      result:\n        type: enum\n        values: [done]\n        required: true\n    transitions:\n      - target: done\n        when:\n          result: done\n";
-    let work = TEMPLATE.replacen("\n    transitions:\n      - target: done\n", waits, 1);
-    std::fs::write(&template, work).unwrap();
+    std::fs::write(&template, waiting()).unwrap();
     let there = |args: &[&str]| {
         let mut cmd = p.b.command_env(&[], args);
         let out = cmd.current_dir(&from).output().unwrap();
@@ -496,16 +525,14 @@ fn an_imported_child_reads_whole_and_is_named_when_its_import_cant_be_read() {
     let record = ["decisions", "record", "wf", "--by", "session"];
     let kind = ["--kind", "judgment", "--outcome", "settled"];
     there(&[&record[..], &kind, &what].concat());
-    // An import doesn't place the workflow under an anchor; its next tick
-    // there does.
+    // The agent session on B goes on with it.
     let import = ["session", "import", "wf", "--from", from.to_str().unwrap()];
     for args in [&import[..], &["next", "wf", "--no-cleanup"]] {
-        let out = p.b.run_env(&[("KOTO_ANCHOR", &p.child)], args);
-        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        under(&p.b, &p.child, args);
     }
     let id = p.b.ask("wf", "which-way", "person:owner");
     let read = p.a.fleet_read(&p.top);
-    assert_eq!(identities(&read), [id.clone()], "{read}");
+    assert_eq!(identities(&read), std::slice::from_ref(&id), "{read}");
     assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
 
     // The record of the import is what says whose the carried entry is.
