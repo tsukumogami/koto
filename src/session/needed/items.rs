@@ -20,11 +20,13 @@
 //!   membership check keeps nothing.
 //!
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
-//! settle, an adoption whose original was answered), whichever session on
-//! this host recorded it. For an item read from a session's own
-//! records, none of these counts when its session recorded it after being
-//! superseded, except on a question that session itself raised after that.
-//! An item read from a copy is judged without that rule.
+//! settle, an adoption whose original was answered). For an item read from
+//! a session's own records, whichever session on this host recorded it
+//! counts, unless that session recorded it after being superseded, and then
+//! only on a question it raised itself after that. An item read from a copy
+//! is judged without that rule, and only on the records copied with it and
+//! the entries of the session holding the copy: an answer in any other
+//! session doesn't close it.
 //!
 //! An item is closed also by an inherit or dismissal: a `moot` with a
 //! disposition, aimed at the item, in the aimed entries of the session
@@ -220,6 +222,8 @@ struct Holders {
 
 impl Holders {
     /// Only directory names are read. `Err` when `base` can't be listed.
+    /// [`read::local_aimed_holders`] isn't used: it skips what it can't
+    /// list, which here would release a path on records nobody could see.
     fn list(base: &Path) -> std::io::Result<Self> {
         let names = |dir: &Path| -> std::io::Result<Vec<String>> {
             std::fs::read_dir(dir)?
@@ -459,6 +463,8 @@ pub fn judge_items(
     // Each is looked up once, so this ends. A session among them that can't
     // be read, whole or in part, may hold the record that reopens a
     // question, so the path isn't released on it.
+    // A responsible session is read but not relied on: one that can't be
+    // read closes nothing below, which only keeps the path.
     for r in &responsible_sessions {
         let _ = reads.entries(r);
     }
@@ -474,6 +480,8 @@ pub fn judge_items(
             Err(e) => unread(&mut verdict, format!("the sessions can't be listed: {e}")),
         }
     }
+    // Read before the loop, which looks for records in the entries read so
+    // far: no target's holders name these sessions.
     holders.any.iter().for_each(|h| reads.rely(h));
     let mut followed: BTreeSet<(String, String)> = BTreeSet::new();
     while let Some(key) = follow.pop() {
