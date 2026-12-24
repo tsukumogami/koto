@@ -1745,7 +1745,8 @@ read spool beside the session (see the table below), which the run journal's
 `context_reads` records fold in and `koto::session::read_spool::read` reads
 back. A koto from before this change logged a gate script's reads in the
 session, so an older log can hold `reader: "cli"` events; they mean what they
-always did.
+always did. No field or event type changed, so `schema_version` stays 1 under
+the [rules below](#forward-compatibility-rules).
 
 This is the highest-volume event this feature adds, one per logged read. A consumer
 that doesn't need context lineage can skip it like any Tier 2 event, and
@@ -3421,7 +3422,10 @@ session's own script runs isn't one of them: it is in the reading host's
 [read spool](#reads-from-another-agent-session), with a `timestamp` and no
 `seq`, so whoever joins reads to writes by their place in the log finds no
 such line. Join a spooled read by time and hash instead: the latest write of
-K at or before the read's `timestamp` whose hash equals H.
+K at or before the read's `timestamp` whose hash equals H. That is weaker
+than an order by `seq`: when a write and a read carry the same millisecond,
+or the host's clock was set back between them, the order isn't certain and
+the join can name the wrong write or none.
 
 ### Worst-case sizes
 
