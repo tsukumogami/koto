@@ -86,8 +86,9 @@ pub const REASON_SKIPPED: &str = "skipped";
 /// anchor before it.
 pub const REASON_PREDECESSOR_NOT_RECORDED: &str = "predecessor not recorded";
 /// The same agent session may have had an earlier anchor that isn't listed:
-/// the logs that would show it aren't on this machine or can't be read, or a
-/// start of the anchor doesn't say which process it was in.
+/// the logs that would show it aren't on this machine or can't be read, a
+/// start of the anchor doesn't say which process it was in, or another
+/// anchor joined the session in the same instant.
 pub const REASON_SKIP_NOT_CHECKED: &str = "skipped anchors not checked";
 /// A dispatched-by link that nothing the session recorded accounts for, as
 /// `koto session link` writes one.
@@ -185,9 +186,13 @@ pub enum TieKind {
 }
 
 /// One tie between a session and one above it. There is one per tie, not
-/// per peer, and none is dropped or rewritten when a later one is added, so
-/// a list with no change and no `unknown` in it says the dispatcher never
-/// changed.
+/// per peer, and a later one leaves those before it as they were, so a list
+/// with no change and no `unknown` in it says the dispatcher never changed.
+///
+/// The exception is an `unknown` that a later change of dispatcher settles.
+/// A link of unknown kind is no longer listed once a change names its peer
+/// as the new dispatcher, and a dispatch whose link wasn't found reads as a
+/// `dispatch` once a change names its peer as the dispatcher before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Tie {
     /// The session above, `null` when no name is known.

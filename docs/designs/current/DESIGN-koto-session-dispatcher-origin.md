@@ -248,9 +248,12 @@ earlier anchor of the same agent session, since when, and who stood there
 before. The verb therefore always prints a `ties` list, taken from what the
 anchor's log already records; Key Interfaces has its shape.
 
-- *One entry per tie, oldest first, and none rewritten.* A change of
-  dispatcher adds an entry and leaves the earlier ones, so a succession can't
-  be hidden by a later correction.
+- *One entry per tie, oldest first.* A change of dispatcher adds an entry and
+  leaves the earlier ones, so a succession can't be hidden by a later
+  correction. The exception is an `unknown` entry that the change settles. A
+  link of unknown kind is no longer listed once a change names its peer as the
+  new dispatcher, and a dispatch whose link wasn't found reads as `dispatch`
+  once a change names its peer as the dispatcher before.
 - *What koto doesn't know is `unknown`.* A link written by hand, a log from
   before koto recorded origin and a change event koto can't read each give an
   `unknown` entry with a fixed reason, never a `dispatch` inferred from a
@@ -592,6 +595,27 @@ environment trust the hook already extends.
 - When a timed-out open would have opened a successor, the shells name the
   family's first anchor instead, and held-by links point at it rather than
   at the live successor.
+- The ties can't show an open that never reached the log. When a conversation
+  is resumed inside a process that already had an anchor, and the start hook's
+  open fails or is cut off before it writes, the resumed anchor's ties don't
+  show the process's earlier anchor, and nothing says one is missing. The next
+  `/clear` in that process doesn't show the resumed anchor either. A later
+  compaction that names its process adds the missing entry; one that doesn't
+  leaves the list as it was.
+- An anchor opened with the source `startup` or `compact` on a transcript that
+  another anchor already has isn't compared with that one, and its ties read as
+  complete. A later resume of the conversation under a new id can then miss the
+  other anchor too. This is mostly done by hand; with `compact` it takes a close
+  recorded while the process still runs.
+- When a closed conversation is resumed under a new id, and then under its old
+  id without a transcript path, the last anchor's ties don't show the one opened
+  under the new id.
+- When two machines with separate sessions folders use the same transcript path,
+  a resume under a new id reads as complete on the machine that made it, though
+  the other may hold an earlier anchor of that conversation.
+- A link written by hand to a session that later becomes the dispatcher is no
+  longer listed after that change, so the ties show that session only since the
+  change.
 - A skipped anchor that was since removed leaves nothing to find it by, so its
   successor's ties read as complete.
 - From another machine, an anchor opened by hand with `--source startup` whose

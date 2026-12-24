@@ -777,7 +777,8 @@ fn a_log_that_cant_be_read_leaves_the_gap_unknown() {
 }
 
 /// Two anchors created at the same instant can't be ordered: the `/clear`
-/// names neither, and the ties say so and still list both.
+/// names neither, and its ties say so and still list both. Each of the two
+/// says that it may have had one before it.
 #[test]
 fn two_anchors_created_together_leave_the_predecessor_unknown() {
     let tmp = TempDir::new().unwrap();
@@ -797,6 +798,9 @@ fn two_anchors_created_together_leave_the_predecessor_unknown() {
         }
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
         std::fs::write(&path, text).unwrap();
+    }
+    for anchor in ["anchor-manager-1", "anchor-twin"] {
+        assert_eq!(shown(&ties(dir, anchor)), [NOT_CHECKED], "{anchor}");
     }
     open(dir, "manager-2", "clear", &manager, None);
     assert_eq!(recorded_predecessor(dir, "anchor-manager-2"), None);
@@ -862,14 +866,90 @@ fn a_conversation_resumed_in_a_process_leads_back_to_its_earlier_anchor() {
     );
 }
 
+/// The times of `anchor`'s starts, in its log's order.
+fn start_times(dir: &Path, anchor: &str) -> Vec<Value> {
+    std::fs::read_to_string(log(dir, anchor))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["type"] == "anchor_started")
+        .map(|v| v["timestamp"].clone())
+        .collect()
+}
+
+/// A skipped anchor has been above this one since this one joined its
+/// process: since the resume that brought it there, or since it was created.
+/// Neither is the time the skipped anchor itself was created.
+#[test]
+fn a_skipped_anchor_is_shown_since_the_other_joined_its_process() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "old", "startup", &token(150), None);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(dir, "old", "resume", &manager, None);
+    open(dir, "manager-2", "clear", &manager, None);
+
+    let old = start_times(dir, "anchor-old");
+    let manager_1 = start_times(dir, "anchor-manager-1");
+    let manager_2 = start_times(dir, "anchor-manager-2");
+    assert_eq!((old.len(), manager_1.len(), manager_2.len()), (2, 1, 1));
+    assert!(!old.contains(&manager_1[0]) && !old.contains(&manager_2[0]));
+
+    let resumed = ties(dir, "anchor-old");
+    assert_eq!(shown(&resumed), ["succession manager-1 skipped -"]);
+    assert_eq!(resumed[0]["since"], old[1]);
+    let cleared = ties(dir, "anchor-manager-2");
+    assert_eq!(shown(&cleared)[1], "succession old skipped -");
+    assert_eq!(cleared[1]["since"], manager_2[0]);
+}
+
+/// The first anchor of a name was removed and its close session is still
+/// there. One opened again under that name at `startup` says that it may
+/// have had one before it, which a plain `startup` doesn't.
+#[test]
+fn an_anchor_opened_again_after_its_first_was_removed_isnt_complete() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let closed = [
+        "session",
+        "anchor",
+        "close",
+        "--key=talk-key",
+        "--harness-session=talk",
+    ];
+    koto(
+        dir,
+        &[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session=talk",
+            "--source=startup",
+            &format!("--process={}", token(200)),
+            "--observed-key=talk-key",
+        ],
+    );
+    assert!(ties(dir, "anchor-talk").is_empty());
+    koto(dir, &closed);
+    std::fs::remove_dir_all(dir.join("sessions/anchor-talk")).unwrap();
+
+    open(dir, "talk", "startup", &token(201), None);
+    assert_eq!(
+        shown(&ties(dir, "anchor-talk")),
+        ["unknown null predecessor not recorded -"]
+    );
+}
+
 /// A conversation resumed by a process of its own has nothing before it.
 #[test]
 fn a_conversation_resumed_in_a_new_process_gains_no_tie() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     open(dir, "manager-1", "startup", &token(200), None);
-    open(dir, "manager-1", "resume", &token(201), None);
-    open(dir, "manager-1", "compact", &token(201), None);
+    let resumed = token(201);
+    open(dir, "manager-1", "resume", &resumed, None);
+    open(dir, "manager-1", "compact", &resumed, None);
     assert!(ties(dir, "anchor-manager-1").is_empty());
 }
 
@@ -989,7 +1069,9 @@ fn a_resume_with_no_process_isnt_taken_for_the_start_that_had_none() {
 fn a_program_opening_the_anchor_again_leaves_its_list_as_it_was() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    open(dir, "lead", "startup", &token(100), None);
+    // Made once: a token carries the time it was made.
+    let lead = token(100);
+    open(dir, "lead", "startup", &lead, None);
     open(dir, "worker", "startup", &token(201), Some("anchor-lead"));
     let complete = ties(dir, "anchor-worker");
     assert_eq!(shown(&complete), ["dispatch lead - -"]);
@@ -1002,7 +1084,7 @@ fn a_program_opening_the_anchor_again_leaves_its_list_as_it_was() {
     open_without_process(dir, "cleared", "other");
     assert_eq!(ties(dir, "anchor-cleared"), unknown);
 
-    open(dir, "worker", "other", &token(100), None);
+    open(dir, "worker", "other", &lead, None);
     assert_eq!(
         shown(&ties(dir, "anchor-worker")),
         ["dispatch lead - -", "succession lead skipped -"]
