@@ -941,7 +941,8 @@ to `0.9.x`).
   `stderr_truncated` for that stream. The text may stop anywhere, so the start
   of a known credential at its end is masked, as for a killed command. The
   wait is still 5 seconds. An action with `capture_stdout_as` now refuses such
-  a stream because it was cut off. Before, it refused it as empty, or with
+  a stream as `disallowed_character`, since koto's `[output truncated]` note
+  is part of the text. Before, it refused it as empty, or with
   `capture_allow_empty` went on with an empty value.
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the

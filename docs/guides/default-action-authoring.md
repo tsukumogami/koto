@@ -844,7 +844,9 @@ After the command exits zero, koto trims the output and then checks it, in this 
 3. **Too large.** The trimmed value exceeds 4096 bytes.
 4. **A character the allowlist forbids.** The same allowlist every declared variable passes:
    `^[a-zA-Z0-9._/:@+ \-]*$`. It forbids newlines, which is why a multi-line capture isn't
-   representable and why trimming is mandatory rather than a courtesy.
+   representable and why trimming is mandatory rather than a courtesy. A stdout that koto cut
+   off fails here too, because the `... [output truncated]` note koto adds to it is part of
+   the text.
 
 All four are action failures, not skips -- the same stop, the same `__action__` condition, the
 same `fallback` prose -- with `failure_kind: "capture_failed"` and a `capture_error` object
