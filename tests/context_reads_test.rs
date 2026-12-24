@@ -1141,6 +1141,31 @@ fn two_agent_sessions(dir: &Path) {
     add(dir, "s", "note", NOTE);
 }
 
+/// The tick's marker decides before the reader's anchor does: a script `s`'s
+/// own tick runs reads for `s`, even when another agent session drives the
+/// tick, so its read goes to the spool and neither log changes.
+#[test]
+fn a_read_in_the_sessions_own_tick_is_spooled_whatever_the_readers_anchor() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    two_agent_sessions(dir);
+    let (s, r) = (raw_log(dir, "s"), raw_log(dir, "anchor-R"));
+
+    let out = run_env_ok(
+        dir,
+        &["context", "get", "s", "note"],
+        &[("KOTO_ANCHOR", "anchor-R"), ("KOTO_TICK_SESSION", "s")],
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), NOTE);
+
+    assert_eq!(raw_log(dir, "s"), s);
+    assert_eq!(raw_log(dir, "anchor-R"), r);
+    let spooled = spooled_reads(dir, "s");
+    assert_eq!(spooled.len(), 1, "{spooled:?}");
+    assert_eq!(spooled[0]["payload"]["hash"], sha256(NOTE));
+    assert!(spooled[0]["payload"].get("session").is_none());
+}
+
 #[test]
 fn a_read_from_another_agent_session_is_recorded_in_the_readers_anchor() {
     let tmp = TempDir::new().unwrap();

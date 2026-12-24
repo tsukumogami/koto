@@ -113,7 +113,7 @@ pub fn remove_keys(store: &dyn ContextStore, session: &str, keys: &[String]) -> 
 /// This is the one place a clearing happens. The log it reads is the
 /// persisted one, so `entry_seq` is the entry's real sequence number (the
 /// advance loop's in-memory log numbers the events it appends itself, and a
-/// gate script's own `koto context get` can append in between), and a write
+/// gate script's own `koto context add` can append in between), and a write
 /// another process made since the entry is seen and spared. The keys are
 /// removed before the event is appended: a removal that fails returns the
 /// error with nothing recorded, and the next call makes the clearing again.

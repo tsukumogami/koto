@@ -970,7 +970,9 @@ also uses), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
 cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
 own tick's scripts make go to the spool as well, so its log doesn't grow with
-them.
+them. The alternative, one counted line per key, value and visit in the log,
+would have kept them in the feed and in sight of other hosts, but it needs a
+count kept between processes and an event shape every log reader has to learn.
 
 #### Alternatives Considered
 
@@ -1219,7 +1221,7 @@ its children at its own tick); `koto context add` naming any session
 downloads it logs a `context_added` by `sync` into the read session's log
 and pushes that session's state (koto#431); and a `koto context get` or `exists` that finds a transition's store write was lost restores the assigned value into the read session (koto#436). Retention
 counts only an anchor's own log, so neither the sync write nor the restore
-counts as activity. A read by the anchor that holds the read session (through `koto/links/held-by/<anchor>`) is that agent session's own read and is still logged in the read session (`append_own_read`); that is by design, not a cross-session write. A read with
+counts as activity. A read by the anchor that holds the read session (through `koto/links/held-by/<anchor>`) is that agent session's own read, not a cross-session write; it goes to the read spool too. A read with
 no reader anchor no longer logs into the read session: it goes to the
 reading host's spool (koto#412 closed). Under the cloud
 backend a migrated source refuses the first two. Nothing in this design treats

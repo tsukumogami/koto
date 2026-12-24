@@ -174,9 +174,15 @@ to `0.9.x`).
   uploaded, so other machines don't see those reads. A tool that joined such a
   read to a write by `seq` can join the spooled one by timestamp and hash,
   whose order isn't certain within one millisecond or after a clock change.
-  The run journal's `context_reads` still count these reads, except that when
-  a visit's ticks run on two hosts, the host that closes it doesn't count the
-  other's script reads. Reads koto makes itself (gates, result maps, deciders)
+  The run journal's `context_reads` still count these reads, with these
+  differences: when a visit's ticks run on two hosts, the host that closes it
+  doesn't count the other's script reads; a successor built from a session's
+  log doesn't get its spool, so a visit open at that moment loses the earlier
+  ones; and since a spooled read is placed by its time, a clock set back can
+  leave one out, and one in the same millisecond as the next visit's start can
+  count twice. These reads no longer count as activity, so a long script that
+  only reads can show its session idle. The spool isn't pruned and is read
+  whole when a visit ends. Reads koto makes itself (gates, result maps, deciders)
   stay in the log, logs already written read as before, and the feed's
   `schema_version` stays 1, since no field or event type changed. A run whose
   scripts poll no longer outgrows what koto reads of another session through
@@ -950,6 +956,7 @@ to `0.9.x`).
   Rust crate.** A session's own script reads no longer go to its log
   (koto#1240), so the method has no caller. `ReadLogTarget::Session` and
   `ReadLogTarget::Anchorless` are now the one case `ReadLogTarget::Spool`.
+  Neither is part of the frozen surface in `docs/STABILITY.md`.
 
 ### Fixed
 

@@ -3688,6 +3688,10 @@ blocked / terminal / never-started resolved before any idle threshold:
 
 Default thresholds: active window 5m, stalled 2h, abandoned 7d.
 
+Activity is an event in the session's log. A read in the read spool isn't one,
+so a long tick whose script does nothing but read context can show `idle`, or
+past the stalled threshold `needs-you-stalled`, until koto logs its next event.
+
 ### Filtering and the Receded Set
 
 By default the feed excludes the *receded* set — terminal `done` sessions plus
