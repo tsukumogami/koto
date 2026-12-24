@@ -408,11 +408,14 @@ open.
   the witness, and appends only the rows the index lacks.
 - **Records that can't be read** (an area that can't be listed, or one entry
   that can't be parsed) leave the session without a witness. It's read on
-  every call, and the answer is the one the full scan gives.
+  every call, and the answer is the one the full scan gives. The questions
+  that could be read still get their rows.
 - **An answer** is kept by the session that gave it. After a question was
   passed on, that may be a session neither the raiser nor the addressee leads
   to, so the closure also takes every session with a `koto/aimed/<raiser id>/`
-  directory for a raiser whose question names, or came from, a candidate.
+  directory for a raiser whose question names, or came from, a candidate. The
+  candidates' own questions come from their records and not from the rows,
+  since a session without a witness may have questions and no rows.
 
 A raise during a rebuild isn't lost. The question is on disk before the raise
 looks for the index. A rebuild that starts later reads it. One already running
@@ -420,25 +423,43 @@ holds the lock: the raise waits up to two seconds and appends its row to the
 new index, or gives up and touches the raiser's log, which no longer matches
 the witness the rebuild took.
 
-**Cost.** A rebuild now opens every decision record in the store, on at most
-eight threads, and `koto next` pays for it when the index is missing or came
-from an older koto. On a store of 9,500 sessions holding 65,360 decision
-records, all in the page cache, a rebuild takes 0.36 s, against 0.56 s when it
-read no records and used one thread, and a `koto next` that meets an older
-index takes 1.86 s against 1.51 s for one that only refreshes.
+**Cost.** A rebuild opens every decision record in the store, on at most eight
+threads, and `koto next` pays for it when the index is missing or came from an
+older koto. Medians on a store of 9,500 sessions holding 65,360 decision
+records, on ext4 with everything in the page cache, 32 cores and a load average
+near 13:
 
-**Older indexes.** A rebuild writes a `waits-read` row once every listed
-session's questions were read or the session was left without a witness. The
-file replaces the old one by rename, so an interrupted rebuild changes
-nothing. The question rows and `waits-read` come before every witness, so an
-index that lost its end has lost witnesses, and those sessions are read. An index without the row came from a koto that didn't read
-the questions: `needed` scans instead, with its usual notice, and the next
-refresh of `koto next` rebuilds it. The other way round, a koto that doesn't
-know the row refuses the index as damaged, scans, and rebuilds it without the
-row. Two such versions sharing one store both keep giving the full scan's
-answer, and each rebuilds the other's index at most every ten minutes. The
-format version stays 1, because the unknown row type already does what a new
-version would.
+| Command | Before | After |
+|---------|--------|-------|
+| `koto session path-index rebuild` | 0.54 s | 0.36 s |
+| `koto next`, refresh due | 1.54 s | 1.53 s |
+| `koto next`, no index | 1.94 s | 1.74 s |
+| `koto next`, an older koto's index | | 1.83 s |
+| `koto session needed` from the index | 0.07 s | 0.16 s |
+
+`needed` costs more because the index now holds a row per question, and because
+the search for answers lists `koto/aimed` in every session. Held to one core,
+the rebuild takes 1.74 s and the `koto next` that meets an older index 3.01 s;
+on four cores, 0.50 s and 1.92 s. A cold page cache wasn't measured.
+
+**Older kotos.** A rebuild from before this section copied the question rows
+from the index it replaced and never read the questions, so a row that was
+never written stayed lost. Its witnesses say nothing about questions. A witness
+written now carries `"waits": true`, and one without it counts as no witness:
+the session is read on every call until a refresh vouches for it. When an index
+holds only unmarked witnesses, the next refresh of `koto next` rebuilds it
+instead. Until then `needed` reads every session, which takes about as long as a
+full scan.
+
+The mark is a field because of how an older koto reads the file. It skips a
+field it doesn't know, but refuses the whole index over an unknown row type or
+format version, and the index it then rebuilds has none of the question rows.
+With the mark on the witness it reads the new index, copies the rows forward
+when it rebuilds, and writes its own witnesses without the mark, so a mark is
+never carried onto a session whose questions weren't read. Neither version
+rebuilds the other's index while it is current. On its own, an older koto can
+still answer "not needed" for the addressee of a question raised when there was
+no index, until a newer one has built the index.
 
 ### Measurement harness
 

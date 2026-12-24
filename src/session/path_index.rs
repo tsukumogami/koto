@@ -11,9 +11,8 @@
 //! {"v":1,"t":"long","name":"<name>"}
 //! {"v":1,"t":"continues","holder":"<name>","peer":"<pred>","peer_id":"<id or null>"}
 //! {"v":1,"t":"import","copy":"<name>","from":"<source>","from_id":"<id>"}
-//! {"v":1,"t":"witness","name":"<name>","dev":<n>,"ino":<n>,"born":"<ns or null>","ctime":"<ns>","size":<n>}
+//! {"v":1,"t":"witness","name":"<name>","dev":<n>,"ino":<n>,"born":"<ns or null>","ctime":"<ns>","size":<n>,"waits":true}
 //! {"v":1,"t":"waits","raiser":"<name>","raiser_id":"<id>","decision":"<id>","recipient":"<name>"}
-//! {"v":1,"t":"waits-read"}
 //! ```
 //!
 //! A witness is an lstat of a session's state log taken before its header
@@ -36,15 +35,19 @@
 //! raise appends it when there is an index. A rebuild, and a refresh that
 //! vouches for the raiser again, work the rows out from the raiser's own
 //! decision records, and give no witness to a session whose records can't
-//! all be read, so it is read on every call. A rebuild writes `waits-read`
-//! once it has read every listed session: it says each one's questions are
-//! in the index or the session has no witness. An index without it was
-//! built by a koto that didn't read them, and is not trusted.
+//! all be read, so it is read on every call.
 //!
-//! An index that is missing, without its `waits-read` row, damaged or in a
-//! format this build doesn't know, a store on a filesystem whose ctime
-//! isn't trusted, and a listing entry that isn't a plain session directory
-//! all send the call to the exact scan.
+//! A witness carries `"waits": true` when the session's questions were read
+//! before it was written. One without it is an older koto's, which vouched
+//! for the session without reading them, so it counts as no witness. The
+//! mark is a field and not a row of its own because an older koto skips a
+//! field it doesn't know and refuses a row it doesn't: it keeps using the
+//! index, and copies the `waits` rows forward when it rebuilds.
+//!
+//! An index that is missing, damaged or in a format this build doesn't
+//! know, a store on a filesystem whose ctime isn't trusted, and a listing
+//! entry that isn't a plain session directory all send the call to the
+//! exact scan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -55,7 +58,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result};
 use serde_json::{json, Value};
 
-use crate::decisions::body::Recipient;
+use crate::decisions::body::{DecisionBody, Recipient};
 use crate::decisions::questions;
 use crate::decisions::read::Entry as DecisionEntry;
 use crate::session::hierarchy::{directory_unreadable, is_session_entry, SessionFacts};
@@ -71,11 +74,6 @@ pub const INDEX_FILE: &str = ".path-index.jsonl";
 /// The lock file a rebuild takes exclusively. The lineage writers and the
 /// refresh take it shared, and its mtime is the refresh clock.
 pub const LOCK_FILE: &str = ".path-index.lock";
-
-/// The type of the row a rebuild writes after the `waits` rows, once it has
-/// read the questions of every session it listed. A koto that doesn't know the row refuses the
-/// index, scans, and rebuilds it in its own form at its next refresh.
-const WAITS_READ: &str = "waits-read";
 
 /// The one format version this build reads and writes.
 const FORMAT_VERSION: u64 = 1;
@@ -182,14 +180,14 @@ struct Index {
     imports: Vec<(String, String, String)>,
     /// `waits` rows, in the order they were written.
     waits: Vec<Wait>,
-    /// The `waits-read` row: the rebuild read every session's questions.
-    waits_read: bool,
+    /// A witness row lacks the mark that the questions were read.
+    unmarked_witness: bool,
 }
 
 /// A `waits` row: session `raiser` raised question `decision` naming
 /// session `recipient`, so while the question is open it waits on the
 /// recipient. Written best-effort after the raise, and by a rebuild or a
-/// refresh from the raiser's own records ([`questions_of`]); `needed` reads
+/// refresh from the raiser's own records ([`raised_by`]); `needed` reads
 /// the raiser's own store to see whether the question is still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
@@ -331,7 +329,6 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
                 recipient: str_field(row, "recipient").ok_or_else(bad)?.to_string(),
             });
         }
-        Some(WAITS_READ) => index.waits_read = true,
         Some("witness") => {
             let name = str_field(row, "name").ok_or_else(bad)?;
             let witness = Witness {
@@ -342,8 +339,12 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
                 size: row.get("size").and_then(Value::as_u64).ok_or_else(bad)?,
             };
             let entry = index.sessions.entry(name.to_string()).or_default();
-            entry.witness = Some(witness);
+            // An older koto's witness replaces a newer one's all the same:
+            // it says the log moved since.
+            let marked = row.get("waits").and_then(Value::as_bool) == Some(true);
+            entry.witness = marked.then_some(witness);
             entry.fact_after_witness = false;
+            index.unmarked_witness |= !marked;
         }
         _ => return Err("the index holds a row type this build doesn't know".to_string()),
     }
@@ -377,20 +378,6 @@ fn read_index(base: &Path) -> Result<Index, String> {
             _ if !complete => {}
             _ => return Err("a line of the path index doesn't parse".to_string()),
         }
-    }
-    Ok(index)
-}
-
-/// [`read_index`], refusing an index whose rebuild didn't say it read who
-/// every open question waits on. A koto that couldn't restore those rows
-/// left them out without a word, so such an index can't rule a session out.
-fn read_trusted_index(base: &Path) -> Result<Index, String> {
-    let index = read_index(base)?;
-    if !index.waits_read {
-        return Err(
-            "an older koto built the path index, without reading which sessions questions wait on"
-                .to_string(),
-        );
     }
     Ok(index)
 }
@@ -566,7 +553,7 @@ fn survey(base: &Path) -> Result<Survey, String> {
     }
     devices.insert(base_dev, true);
 
-    let index = read_trusted_index(base)?;
+    let index = read_index(base)?;
 
     let (listed, not_plain) = list_candidates(base)?;
     if not_plain {
@@ -650,12 +637,22 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
         .into_iter()
         .filter(|w| listed_set.contains(w.raiser.as_str()))
         .collect();
-    let asked: BTreeSet<&str> = waits
-        .iter()
-        .filter(|w| candidates.contains(&w.recipient) || candidates.contains(&w.raiser))
-        .map(|w| w.raiser_id.as_str())
-        .collect();
-    closure.extend(sessions_answering(base, &listed, &asked));
+    if closure.len() < listed.len() {
+        // Whose questions the call may judge: those asked of a candidate, by
+        // the rows, and the candidates' own, by their records, since a
+        // session without a witness can have questions and no rows.
+        let mut asked: BTreeSet<String> = waits
+            .iter()
+            .filter(|w| candidates.contains(&w.recipient))
+            .map(|w| w.raiser_id.clone())
+            .collect();
+        let backend = local_backend(base);
+        for name in &candidates {
+            let raised = raised_by(&backend, name);
+            asked.extend(raised.questions.into_iter().map(|body| body.session.id));
+        }
+        closure.extend(sessions_answering(base, &listed, &asked));
+    }
     Ok(Candidates {
         candidates: candidates.into_iter().collect(),
         closure: closure.into_iter().collect(),
@@ -667,7 +664,11 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
 /// answer is kept by whoever gave it, which after a question was passed on
 /// needn't be a session the raiser or the recipient leads to. Only names
 /// under `koto/aimed` are read, once per session.
-fn sessions_answering(base: &Path, listed: &[String], raiser_ids: &BTreeSet<&str>) -> Vec<String> {
+fn sessions_answering(
+    base: &Path,
+    listed: &[String],
+    raiser_ids: &BTreeSet<String>,
+) -> Vec<String> {
     if raiser_ids.is_empty() {
         return Vec::new();
     }
@@ -868,38 +869,36 @@ struct Vouched {
     witness: Option<String>,
 }
 
-/// The questions session `name` raised to another session, open or not,
-/// from its own decision records on this host. `None` when its decision
-/// areas can't be listed or an entry in them can't be read, since that entry
-/// could be a question.
-fn questions_of(backend: &Backend, name: &str) -> Option<Vec<Wait>> {
-    let listing = crate::decisions::store::list_with(backend, name, false);
-    if listing.problem.is_some() {
-        return None;
-    }
-    let mut waits = Vec::new();
-    for entry in crate::decisions::read::read_listed(backend, name, listing, false) {
-        let body = match entry {
-            DecisionEntry::Decision(body) => body,
-            DecisionEntry::Unreadable { .. } => return None,
-        };
-        if !questions::is_question(&body) {
-            continue;
-        }
-        if let Some(Recipient::Session(to) | Recipient::Anchor(to)) = questions::recipient_of(&body)
-        {
-            waits.push(Wait {
-                raiser: name.to_string(),
-                raiser_id: body.session.id.clone(),
-                decision: body.id.clone(),
-                recipient: to,
-            });
-        }
-    }
-    Some(waits)
+/// The questions a session raised, open or not, and whether all of its
+/// decision records were read.
+struct Raised {
+    questions: Vec<DecisionBody>,
+    /// False when an area can't be listed or an entry can't be read, since
+    /// that entry could be a question.
+    all_read: bool,
 }
 
-/// The store at `base` on this host alone, for [`questions_of`].
+/// The questions session `name` raised, from its own decision records on
+/// this host.
+fn raised_by(backend: &Backend, name: &str) -> Raised {
+    let listing = crate::decisions::store::list_with(backend, name, false);
+    let mut raised = Raised {
+        questions: Vec::new(),
+        all_read: listing.problem.is_none(),
+    };
+    for entry in crate::decisions::read::read_listed(backend, name, listing, false) {
+        match entry {
+            DecisionEntry::Decision(body) if questions::is_question(&body) => {
+                raised.questions.push(*body);
+            }
+            DecisionEntry::Decision(_) => {}
+            DecisionEntry::Unreadable { .. } => raised.all_read = false,
+        }
+    }
+    raised
+}
+
+/// The store at `base` on this host alone, for [`raised_by`].
 fn local_backend(base: &Path) -> Backend {
     Backend::Local(LocalBackend::with_base_dir(base.to_path_buf()))
 }
@@ -944,21 +943,34 @@ fn vouch(base: &Path, backend: &Backend, name: &str) -> Vouched {
             }
         }
     };
-    let questions = questions_of(backend, name);
+    let raised = raised_by(backend, name);
+    let waits = raised
+        .questions
+        .iter()
+        .filter_map(|body| match questions::recipient_of(body) {
+            Some(Recipient::Session(to) | Recipient::Anchor(to)) => Some(Wait {
+                raiser: name.to_string(),
+                raiser_id: body.session.id.clone(),
+                decision: body.id.clone(),
+                recipient: to,
+            }),
+            _ => None,
+        })
+        .collect();
     let witness = witness
-        .filter(|w| questions.is_some() && witness_is_settled(w, observed_at))
+        .filter(|w| raised.all_read && witness_is_settled(w, observed_at))
         .map(|w| {
             row(
                 "witness",
                 json!({
                     "name": name, "dev": w.dev, "ino": w.ino, "born": w.born,
-                    "ctime": w.ctime, "size": w.size,
+                    "ctime": w.ctime, "size": w.size, "waits": true,
                 }),
             )
         });
     Vouched {
         fact,
-        waits: questions.unwrap_or_default(),
+        waits,
         witness,
     }
 }
@@ -1054,7 +1066,6 @@ fn rebuild_within(base: &Path, wait: Duration) -> Result<RebuildReport> {
             out.push_str(&wait.to_row());
         }
     }
-    out.push_str(&row(WAITS_READ, json!({})));
     for (vouched, _) in &read {
         out.push_str(&vouched.fact);
         if let Some(witness) = &vouched.witness {
@@ -1101,7 +1112,7 @@ fn pause_for_test() {
 
 /// The row types an index holds. A new type in `fold_row` goes here too, or
 /// `status` leaves it out of its counts.
-const ROW_TYPES: [&str; 9] = [
+const ROW_TYPES: [&str; 8] = [
     "built",
     "session",
     "unreadable",
@@ -1110,7 +1121,6 @@ const ROW_TYPES: [&str; 9] = [
     "import",
     "witness",
     "waits",
-    WAITS_READ,
 ];
 
 /// The sessions `needed` would read as candidates whatever the path, by why.
@@ -1276,6 +1286,12 @@ pub fn maintain(base: &Path) {
     let _ = maintain_inner(base);
 }
 
+/// Whether an older koto built the index: it holds that koto's witnesses
+/// and none that count.
+fn is_an_older_kotos(index: &Index) -> bool {
+    index.unmarked_witness && index.sessions.values().all(|e| e.witness.is_none())
+}
+
 fn maintain_inner(base: &Path) -> Result<()> {
     if !base.is_dir() {
         return Ok(());
@@ -1306,10 +1322,10 @@ fn maintain_inner(base: &Path) -> Result<()> {
     let Some(claimed) = claim(base, SystemTime::now())? else {
         return Ok(());
     };
-    let index = read_trusted_index(base);
+    let index = read_index(base);
     let names = crate::session::hierarchy::session_names(base)?;
     match index {
-        Ok(index) if !is_oversized(&index, names.len()) => {
+        Ok(index) if !is_an_older_kotos(&index) && !is_oversized(&index, names.len()) => {
             // Downgrade to shared, then append what the sweep finds. The
             // conversion isn't atomic, so another process could take the
             // lock in between; that is safe because the refresh only
@@ -1320,7 +1336,8 @@ fn maintain_inner(base: &Path) -> Result<()> {
             }
             Ok(())
         }
-        // Damaged, oversized or an older koto's: a rebuild takes the lock itself.
+        // Damaged, oversized or an older koto's: a rebuild takes the lock itself,
+        // and reads the sessions on several threads where a refresh uses one.
         _ => {
             drop(claimed);
             rebuild_within(base, HOUSEKEEPING_LOCK_WAIT)?;
@@ -1693,18 +1710,24 @@ mod tests {
     }
 
     #[test]
-    fn an_index_is_trusted_only_once_a_rebuild_read_every_question() {
-        assert!(ROW_TYPES.contains(&WAITS_READ));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let base = tmp.path();
-        rebuild(base).unwrap();
-        assert!(read_trusted_index(base).is_ok());
-        let text = fs::read_to_string(base.join(INDEX_FILE)).unwrap();
-        // What an older koto wrote still parses, and isn't trusted.
-        let built = text.lines().next().unwrap();
-        fs::write(base.join(INDEX_FILE), format!("{built}\n")).unwrap();
-        assert!(read_index(base).is_ok());
-        assert!(read_trusted_index(base).unwrap_err().contains("older koto"));
+    fn a_witness_counts_only_when_the_questions_were_read_before_it() {
+        let mut index = Index::default();
+        // No witness at all is a store too new for one, not an older koto.
+        assert!(!is_an_older_kotos(&index));
+        let mut witness = json!({"v":1,"t":"witness","name":"s","dev":1,"ino":2,"born":null,
+            "ctime":"3","size":4,"waits":true});
+        fold_row(&mut index, &witness).unwrap();
+        assert!(index.sessions["s"].witness.is_some());
+        assert!(!is_an_older_kotos(&index));
+        // An older koto's witness parses, and takes the newer one's place.
+        for mark in [None, Some(json!(false)), Some(json!("true"))] {
+            let row = witness.as_object_mut().unwrap();
+            row.remove("waits");
+            row.extend(mark.map(|m| ("waits".to_string(), m)));
+            fold_row(&mut index, &witness).unwrap();
+            assert!(index.sessions["s"].witness.is_none(), "{witness}");
+            assert!(is_an_older_kotos(&index));
+        }
     }
 
     #[test]

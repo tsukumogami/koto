@@ -15,6 +15,7 @@
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -435,11 +436,39 @@ fn a_raiser_whose_records_could_not_be_read_is_read_on_every_call() {
     }
 }
 
-/// An index written by a koto that couldn't restore the rows doesn't say it
-/// did, so it is never trusted: the call scans, `status` says why, and the
-/// next refresh rebuilds it.
+/// The index an older koto's rebuild leaves in place of this one: witnesses
+/// without the mark, and only the question rows it found in the index it
+/// replaced (`found`), since it never reads the questions themselves.
+fn older_rebuild(env: &Env, found: bool) {
+    let mut older = String::new();
+    for mut row in env.rows() {
+        if row["t"] == "waits" && !found {
+            continue;
+        }
+        if row["t"] == "witness" {
+            row.as_object_mut().unwrap().remove("waits").unwrap();
+        }
+        older.push_str(&format!("{row}\n"));
+    }
+    std::fs::write(env.index(), older).unwrap();
+}
+
+/// How many of the index's witnesses say the questions were read, and how
+/// many don't.
+fn marks(env: &Env) -> (usize, usize) {
+    let (marked, unmarked): (Vec<_>, Vec<_>) = env
+        .rows()
+        .into_iter()
+        .filter(|r| r["t"] == "witness")
+        .partition(|r| r["waits"] == true);
+    (marked.len(), unmarked.len())
+}
+
+/// An older koto's rebuild vouches for a raiser whose question it never
+/// read, so none of its witnesses count: every session is read, the answer
+/// is the scan's, and the next refresh rebuilds the index.
 #[test]
-fn an_index_an_older_koto_built_is_not_trusted() {
+fn an_older_kotos_rebuild_never_rules_out_the_addressee() {
     let env = Env::new();
     env.three_sessions();
     let id = env.raise("session:manager");
@@ -447,31 +476,107 @@ fn an_index_an_older_koto_built_is_not_trusted() {
     env.finish("manager");
     env.drop_index();
     env.build(By::Verb);
-    // What the older rebuild left: no row of the question, and nothing that
-    // says the questions were read.
-    let older: String = env
-        .rows()
-        .iter()
-        .filter(|r| r["t"] != "waits" && r["t"] != "waits-read")
-        .map(|r| format!("{r}\n"))
-        .collect();
-    std::fs::write(env.index(), older).unwrap();
+    older_rebuild(&env, false);
+    assert_eq!(marks(&env), (0, 3));
 
-    let (answer, scanned) = env.needed("manager", &[]);
-    assert!(scanned, "an older index must not answer");
+    let answer = env.same_as_scan("manager");
     assert_eq!(answer.code, 1, "{answer:?}");
     assert!(answer.line.contains(&id), "{answer:?}");
     let status = env.ok("home", &["session", "path-index", "status", "--json"]);
     let status: Value = serde_json::from_str(&status).unwrap();
-    assert_eq!(status["verdict"], "untrusted", "{status}");
-    assert!(
-        status["cause"].as_str().unwrap().contains("older koto"),
-        "{status}"
-    );
+    assert_eq!(status["sessions"]["no_witness"], 3, "{status}");
 
     env.tick();
     env.assert_vouched();
+    assert_eq!(marks(&env).1, 0);
     assert_eq!(env.same_as_scan("manager"), answer);
+}
+
+/// Two versions taking turns on one store: a mark this koto wrote is never
+/// left on a session whose questions changed since, whichever of them
+/// rebuilds or refreshes next.
+#[test]
+fn an_older_koto_taking_turns_never_leaves_a_mark_that_is_no_longer_true() {
+    let env = Env::new();
+    env.three_sessions();
+    env.finish("manager");
+    // This koto vouches for `worker` while it has no question.
+    env.drop_index();
+    env.build(By::Verb);
+    assert_eq!(marks(&env), (3, 0));
+    assert_eq!(env.same_as_scan("manager").code, 0);
+    let id = env.raise("session:manager");
+
+    for turn in 0..3 {
+        older_rebuild(&env, turn % 2 == 1);
+        assert_eq!(marks(&env).0, 0, "turn {turn}");
+        let answer = env.same_as_scan("manager");
+        assert_eq!(answer.code, 1, "turn {turn}: {answer:?}");
+        assert!(answer.line.contains(&id), "{answer:?}");
+        std::thread::sleep(Duration::from_millis(2300));
+        env.tick();
+        assert_eq!(marks(&env).1, 0, "turn {turn}");
+        assert_eq!(env.same_as_scan("manager"), answer, "turn {turn}");
+    }
+
+    // An older koto's refresh appends: after a raise whose row didn't land,
+    // it vouches for the raiser again without the question. Its witness
+    // takes the marked one's place.
+    env.ok("home", &["session", "path-index", "rebuild"]);
+    env.raise_with("session:director", true);
+    let log = env.sessions().join("worker/koto-worker.state.jsonl");
+    let meta = std::fs::symlink_metadata(&log).unwrap();
+    let ctime = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
+    let rows = env.rows();
+    let mut appended = String::new();
+    for t in ["session", "witness"] {
+        let mut row = rows
+            .iter()
+            .rfind(|r| r["t"] == t && r["name"] == "worker")
+            .unwrap()
+            .clone();
+        if t == "witness" {
+            row.as_object_mut().unwrap().remove("waits").unwrap();
+            assert_ne!(row["ctime"], ctime.to_string(), "the raise moved the log");
+            row["ctime"] = ctime.to_string().into();
+        }
+        appended.push_str(&format!("{row}\n"));
+    }
+    let mut text = std::fs::read_to_string(env.index()).unwrap();
+    text.push_str(&appended);
+    std::fs::write(env.index(), text).unwrap();
+    env.finish("director");
+    assert_eq!(env.same_as_scan("director").code, 1);
+}
+
+/// An older koto refuses an index with a row type it doesn't know, and its
+/// rebuild then loses the question rows. The index this koto writes holds
+/// only the row types that koto reads.
+#[test]
+fn the_index_holds_only_rows_an_older_koto_reads() {
+    let env = Env::new();
+    env.three_sessions();
+    env.raise("session:manager");
+    env.drop_index();
+    env.build(By::Verb);
+    env.tick();
+    for row in env.rows() {
+        assert_eq!(row["v"], 1, "{row}");
+        assert!(
+            [
+                "built",
+                "session",
+                "unreadable",
+                "long",
+                "continues",
+                "import",
+                "witness",
+                "waits"
+            ]
+            .contains(&row["t"].as_str().unwrap()),
+            "{row}"
+        );
+    }
 }
 
 /// A raise whose row didn't land leaves the raiser unvouched. The refresh
@@ -606,59 +711,55 @@ fn a_question_passed_on_keeps_the_directory_of_the_session_it_waits_on_now() {
 
 /// A question passed up twice and answered by the last session it reached:
 /// neither the raiser nor the session first asked leads to the answer, and
-/// the index still finds it.
+/// the index still finds it, also when it can't vouch for the raiser.
 #[test]
 fn an_answer_kept_by_a_session_further_up_closes_the_question() {
-    let env = Env::new();
-    env.init("top", &[]);
-    env.three_sessions();
-    env.ok(
-        "director",
-        &["session", "link", "director", "--dispatched-by", "top"],
-    );
-    let id = env.raise("session:manager");
-    for (from, to) in [("manager", "session:director"), ("director", "session:top")] {
+    for raiser in ["vouched", "row not written", "record unreadable"] {
+        let env = Env::new();
+        env.init("top", &[]);
+        env.three_sessions();
         env.ok(
-            from,
-            &[
-                "decisions",
-                "readdress",
-                "worker",
-                &id,
-                "--in",
-                from,
-                "--to",
-                to,
-                "--by",
-                "session",
-            ],
+            "director",
+            &["session", "link", "director", "--dispatched-by", "top"],
         );
-    }
-    for name in ["worker", "manager", "director"] {
-        env.finish(name);
-    }
-    env.drop_index();
-    env.build(By::Verb);
-    assert_eq!(env.same_as_scan("manager").code, 1);
-    env.ok(
-        "top",
-        &[
-            "decisions",
-            "answer",
-            "worker",
-            &id,
-            "--in",
-            "top",
-            "--text",
-            "that one",
-            "--by",
-            "session",
-        ],
-    );
-    env.finish("top");
-    env.drop_index();
-    env.build(By::Verb);
-    for dir in ["worker", "manager", "director", "top"] {
-        assert_eq!(env.same_as_scan(dir).code, 0, "{dir}");
+        if raiser == "row not written" {
+            env.ok("home", &["session", "path-index", "rebuild"]);
+        }
+        let id = env.raise_with("session:manager", raiser == "row not written");
+        for (from, to) in [("manager", "session:director"), ("director", "session:top")] {
+            let mut args = vec!["decisions", "readdress", "worker", &id, "--in", from];
+            args.extend(["--to", to, "--by", "session"]);
+            env.ok(from, &args);
+        }
+        for name in ["worker", "manager", "director"] {
+            env.finish(name);
+        }
+        if raiser != "row not written" {
+            env.drop_index();
+            env.build(By::Verb);
+        }
+        assert_eq!(env.same_as_scan("manager").code, 1, "{raiser}");
+        let mut args = vec!["decisions", "answer", "worker", &id, "--in", "top"];
+        args.extend(["--text", "that one", "--by", "session"]);
+        env.ok("top", &args);
+        env.finish("top");
+        match raiser {
+            "vouched" => {
+                env.drop_index();
+                env.build(By::Verb);
+            }
+            "record unreadable" => {
+                let area = env.sessions().join("worker/ctx/koto/decisions");
+                std::fs::write(area.join("000000000099"), "not a record").unwrap();
+                env.drop_index();
+                env.build(By::Verb);
+                assert_eq!(env.rows_named("witness", "worker"), 0);
+            }
+            _ => assert!(env.rows().iter().all(|r| r["t"] != "waits")),
+        }
+        for dir in ["manager", "director", "top"] {
+            assert_eq!(env.same_as_scan(dir).code, 0, "{raiser}: {dir}");
+        }
+        env.same_as_scan("worker");
     }
 }
