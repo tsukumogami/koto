@@ -991,7 +991,8 @@ tick afterwards.
 
 The change lands in the log as an `execution_dir_changed` event carrying the directory the session left and the one it runs in now,
 so it's auditable rather than silent. It's a setting, not a move: the session keeps its id, its
-name and its place in the store, and nothing later is refused because the directory changed.
+name and its place in the store. Ticks and `koto init --attach-live` then run from the new
+directory and no longer from the old one; nothing else is refused because the directory changed.
 Setting the directory the session already has writes nothing and reports `"changed": false`. It
 works on any session, including one created by another session, and changing a child's directory
 doesn't change its parent's.

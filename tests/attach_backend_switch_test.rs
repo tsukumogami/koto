@@ -480,6 +480,8 @@ fn adopting_a_session_moved_under_cloud_keeps_its_bucket_prefix() {
     host.move_to(&b, &cloud);
     let moved = host.origin();
     assert_eq!(moved["store"]["kind"], "local", "{moved}");
+    assert!(moved["store"]["prefix"].is_string(), "{moved}");
+    assert!(moved["pointers"].is_array(), "{moved}");
 
     host.attach_in(&b, &cloud).ok("adopting attach");
     let origin = host.origin();
@@ -526,4 +528,46 @@ fn adopting_an_unmoved_session_records_the_callers_origin() {
         })
     );
     assert!(origin.get("pointers").is_none(), "{origin}");
+}
+
+/// Adopted by an attach that names the session's directory with
+/// `--execution-dir` and runs from another one: the record names the prefix
+/// the session was uploaded under.
+#[test]
+fn adopting_from_another_shell_directory_records_where_the_session_went() {
+    for moved in [false, true] {
+        let host = Host::new();
+        host.local_session();
+        let (b, c) = (host.dir("b"), host.dir("c"));
+        let mut runs_in = host.ws.clone();
+        if moved {
+            host.move_to(&b, &[]);
+            runs_in = b;
+        }
+        let s3 = FakeS3::start("koto-moved");
+        let cloud = cloud_env(&s3);
+        let vars = host.ws.join("vars.json");
+        let template = host.ws.join("switch.md");
+        let attach = [
+            "init",
+            "s",
+            "--template",
+            template.to_str().unwrap(),
+            "--vars-file",
+            vars.to_str().unwrap(),
+            "--attach-live",
+            "--execution-dir",
+            runs_in.to_str().unwrap(),
+        ];
+        host.koto_in(&c, &attach, &cloud).ok("adopting attach");
+        let origin = host.origin();
+        assert_eq!(
+            state_prefixes(&s3),
+            [origin["store"]["prefix"].as_str().unwrap()],
+            "moved: {moved}"
+        );
+        host.koto_in(&runs_in, &["next", "s"], &cloud).ok("next");
+        host.attach_in(&runs_in, &cloud)
+            .ok("attach from its directory");
+    }
 }

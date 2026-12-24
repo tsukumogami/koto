@@ -1920,9 +1920,6 @@ Done.
             b.to_str().unwrap(),
         ],
     );
-    // An attach by hand first, as the report's workaround did.
-    ok(&b, &["init", "s", "--template", template, "--attach-live"]);
-
     let out = ok(
         &b,
         &[

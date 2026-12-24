@@ -619,8 +619,9 @@ pub struct UpdateRequest<'a> {
 /// header's `execution_dir`, rewritten through the backend so the cloud
 /// copy carries it (a local rewrite alone is undone by the next pull,
 /// koto#310). The directory change is a setting, not a move: the session
-/// keeps its id, name and place in the bucket, and no later write from any
-/// directory is refused because of it. A cloud session whose header doesn't
+/// keeps its id, name and place in the bucket. Its ticks and `koto init
+/// --attach-live` then run from the new directory and no longer from the
+/// old one; no other write is refused. A cloud session whose header doesn't
 /// record its bucket prefix (one created before koto recorded it) has the
 /// prefix it lives under now recorded first, so the change can't move it.
 ///
