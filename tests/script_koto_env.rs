@@ -150,12 +150,14 @@ fn scripts_in_scope() -> BTreeSet<String> {
 }
 
 /// The index of the first line that can stand for a koto binary: one with the
-/// word koto, a variable such as `KOTO`, `koto_bin` or `KOTO_NEW_BIN`, or
-/// `cargo run`. Names that only begin or end with koto, such as
-/// `koto-session-list`, `koto.toml` or `koto/src`, don't count.
+/// word koto, also as a default (`${1:-koto}`), a variable such as `KOTO`,
+/// `koto_bin` or `KOTO_NEW_BIN`, or `cargo run`. Names that only begin or end
+/// with koto, such as `koto-session-list`, `koto.toml` or `koto/src`, don't
+/// count.
 fn first_koto_line(text: &str) -> Option<usize> {
     let names_koto = regex::Regex::new(concat!(
         r"(^|[^A-Za-z0-9_.-])koto([^A-Za-z0-9_./:-]|$)",
+        r"|\$\{\w+:?[-=]koto\b|\$\{?KOTO\b",
         r"|(?i:\bkoto(_\w*bin)?=|\w*koto\w*bin\b)|\bcargo run\b",
     ))
     .unwrap();
@@ -273,6 +275,11 @@ fn any_way_of_starting_koto_is_seen() {
         "\"$koto_bin\" version",
         "\"$koto\" version",
         "KOTO=\"$1\"",
+        "\"$KOTO\" version",
+        "\"${KOTO}\" version",
+        "bin=\"${1:-koto}\"",
+        "bin=\"${1-koto}\"",
+        "bin=\"${BIN:=koto}\"",
         "\"${KOTO_NEW_BIN}\" version",
         "cargo run -- version",
     ] {
