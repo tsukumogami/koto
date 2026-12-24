@@ -492,16 +492,25 @@ fn a_timed_out_commands_children_never_write_after_it_returns() {
             ("HOME".to_string(), dir.to_string_lossy().into_owned()),
             // The timeout kills these writers wherever they are.
             (NO_PROFILE.0.to_string(), NO_PROFILE.1.to_string()),
+            // The command runs in a process group of its own, so a test
+            // killed from outside can't stop it. Every loop in it checks
+            // this id and ends once the test is gone. The background loops
+            // hold no output pipe, so if the timeout ever leaves one running,
+            // the runner still returns and the checks below fail.
+            ("TEST_PID".to_string(), std::process::id().to_string()),
         ],
         Redactor::empty(),
     );
     let out = run_shell_command(
-        "( i=0; while :; do i=$((i+1)); \"$KOTO\" context add s c$i --from-file note.txt \
-           >/dev/null 2>&1; done ) & \
-         sh -c '( while :; do \"$KOTO\" decisions record s --with-data @decision.json \
-           >/dev/null 2>&1; done ) & wait' & \
-         ( while :; do \"$KOTO\" context get s note >/dev/null 2>&1; done ) & \
-         sleep 60",
+        "( i=0; while kill -0 \"$TEST_PID\"; do i=$((i+1)); \
+           \"$KOTO\" context add s c$i --from-file note.txt; done ) >/dev/null 2>&1 & \
+         sh -c '( while kill -0 \"$TEST_PID\"; do \
+           \"$KOTO\" decisions record s --with-data @decision.json; done ) & wait' \
+           >/dev/null 2>&1 & \
+         ( while kill -0 \"$TEST_PID\"; do \
+           \"$KOTO\" context get s note; done ) >/dev/null 2>&1 & \
+         n=0; while [ $n -lt 60 ] && kill -0 \"$TEST_PID\" 2>/dev/null; do \
+           sleep 1; n=$((n+1)); done",
         dir,
         2,
         &env,
