@@ -1,16 +1,17 @@
 //! Integration tests for `koto session needed` and a question that was
-//! passed up: the answer counts wherever along the chain it was recorded,
-//! unless its session had been superseded by then, and a question nobody
-//! answered still keeps the path (koto#1185).
+//! passed up, carried or settled: the answer counts whichever session
+//! recorded it, unless that session had been superseded by then. A question
+//! nobody answered, or whose answer no longer stands, still keeps the path,
+//! and an answer that can't be read never releases it (koto#1185).
 //!
 //! `worker` asks `manager`, which `director` dispatched, while `lead` owns
 //! `worker`: the owner is read early, so a session both asked and owning
 //! would hide the fault. Each is anchored in a directory of its own, so
 //! asking about one puts only that session under the path, and a session
 //! that continues it. Every verdict is read twice, from a trusted path
-//! index and from a full scan, and the two must agree; only the test that
-//! counts reads asks the index alone. A person's answer is recorded from the accepted fixture
-//! under `tests/fixtures/prompt/`, never from a live prompt.
+//! index and from a full scan, and the two must agree; only the tests that
+//! count reads or age the index ask it alone. A person's answer is recorded
+//! from the accepted fixture under `tests/fixtures/prompt/`, never from a live prompt.
 
 #![cfg(unix)]
 
@@ -37,8 +38,12 @@ fn dir(env: &Env, session: &str) -> PathBuf {
 
 /// Run koto in `session`'s own directory, where its run is anchored.
 fn at(env: &Env, session: &str, args: &[&str]) {
+    at_env(env, session, &[], args);
+}
+
+fn at_env(env: &Env, session: &str, envs: &[(&str, &str)], args: &[&str]) {
     let out = env
-        .command(&[], args)
+        .command(envs, args)
         .current_dir(dir(env, session))
         .output()
         .unwrap();
@@ -52,13 +57,19 @@ fn at(env: &Env, session: &str, args: &[&str]) {
 
 /// Start `session` in its own directory, dispatched by `parent`.
 fn start(env: &Env, session: &str, parent: Option<&str>) {
+    match parent {
+        Some(p) => start_with(env, session, &[], &["--dispatched-by", p]),
+        None => start_with(env, session, &[], &[]),
+    }
+}
+
+/// Start `session` in its own directory, with `extra` init flags.
+fn start_with(env: &Env, session: &str, envs: &[(&str, &str)], extra: &[&str]) {
     std::fs::create_dir_all(dir(env, session)).unwrap();
     let template = env.root.join("work.md");
     let mut args = vec!["init", session, "--template", template.to_str().unwrap()];
-    if let Some(p) = parent {
-        args.extend_from_slice(&["--dispatched-by", p]);
-    }
-    at(env, session, &args);
+    args.extend_from_slice(extra);
+    at_env(env, session, envs, &args);
 }
 
 /// director > manager, and lead > worker: the session `worker` asks isn't
@@ -271,6 +282,378 @@ fn a_late_answer_from_a_session_that_also_asked_keeps_the_path() {
     assert_kept(&env, &q);
 }
 
+/// The session that took a chain session's place answers for it.
+#[test]
+fn answered_by_the_successor_of_the_session_it_reached() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    supersede(&env, "director");
+    env.say_ok(&q, "director2", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// So does a later one, which the session the question was addressed to
+/// doesn't name.
+#[test]
+fn answered_by_the_successor_of_a_successor() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    supersede(&env, "manager");
+    std::fs::create_dir_all(dir(&env, "manager2")).unwrap();
+    supersede(&env, "manager2");
+    env.say_ok(&q, "manager22", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// `worker` asked the anchor `manager` runs under; `manager`'s run was then
+/// handed to one under another anchor, which answers for the old one.
+#[test]
+fn answered_by_the_run_that_took_the_anchor_over() {
+    let env = Env::new();
+    let old = env.open_anchor("m-1", &[]);
+    let new = env.open_anchor("m-2", &[]);
+    start(&env, "lead", None);
+    start_with(&env, "manager", &[("KOTO_ANCHOR", &old)], &[]);
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", &format!("anchor:{old}"), &[]);
+    start_with(
+        &env,
+        "manager2",
+        &[("KOTO_ANCHOR", &new)],
+        &["--continues", "manager", "--supersede"],
+    );
+    env.say_ok(&q, "manager2", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// Carry `q`, which `worker` raised, from `session` to the session `to`.
+fn carry(env: &Env, q: &Q, session: &str, to: &str) {
+    let identity = q.identity();
+    let to = format!("session:{to}");
+    let mut args = vec!["decisions", "carry", "--in", session, "--by", "session"];
+    args.extend_from_slice(&["--to", &to, "--reason", "taken over", "--", "worker"]);
+    args.push(identity.split('/').nth(1).unwrap());
+    env.ok(&args);
+}
+
+/// boss > lead > worker, with `worker`'s question to `manager` carried to
+/// `boss`, which neither `worker` nor its owner names.
+fn carried_up() -> (Env, Q) {
+    let env = Env::new();
+    start(&env, "boss", None);
+    start(&env, "lead", Some("boss"));
+    start(&env, "manager", None);
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    carry(&env, &q, "boss", "boss");
+    (env, q)
+}
+
+#[test]
+fn carried_to_a_session_above_and_answered_there() {
+    let (env, q) = carried_up();
+    env.say_ok(&q, "boss", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+#[test]
+fn carried_to_a_session_above_and_not_answered_keeps_the_path() {
+    let (env, q) = carried_up();
+    finish(&env, "worker");
+    assert_kept(&env, &q);
+}
+
+/// The carry's recipient is a session nothing else names.
+#[test]
+fn carried_to_another_session_and_answered_there() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "aide", Some("lead"));
+    start(&env, "manager", None);
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    carry(&env, &q, "lead", "aide");
+    env.say_ok(&q, "aide", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// `boss` runs under the anchor that dispatched `worker`, which names the
+/// anchor alone.
+#[test]
+fn carried_by_a_run_under_an_anchor_above() {
+    let env = Env::new();
+    let anchor = env.open_anchor("m-1", &[]);
+    start(&env, "manager", None);
+    start_with(&env, "boss", &[("KOTO_ANCHOR", &anchor)], &[]);
+    start(&env, "worker", Some(&anchor));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    carry(&env, &q, "boss", "boss");
+    env.say_ok(&q, "boss", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// A person's answer counts in whichever session they gave it.
+#[test]
+fn answered_by_a_person_in_a_session_off_the_chain() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "person:owner", &[]);
+    env.person(&q, "director");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// A settle counts while the decision it rests on reads back.
+#[test]
+fn settled_on_a_decision_in_a_session_off_the_chain() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:worker", &[]);
+    let basis = env.attempt("director", "something else").unwrap();
+    env.settle_ok(&q, "worker", &format!("director:{basis}"));
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// `worker` settles its question on the person's answer to another one, `q1`,
+/// which `boss`, above `worker`, holds. The person then answers `q1` again in
+/// `bystander`, which nothing on the way names, and `worker`'s question is
+/// open again. Gives `worker`'s question.
+fn settled_on_an_answer_since_replaced(env: &Env) -> Q {
+    start(env, "boss", None);
+    start(env, "lead", Some("boss"));
+    start(env, "worker", Some("lead"));
+    start(env, "other", None);
+    start(env, "bystander", None);
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let answer = env.person(&first, "boss");
+    let basis = format!("boss:{answer}");
+    env.settle_ok(&q, "worker", &basis);
+    assert!(!history_open(env, &q));
+    env.person_with(&first, "bystander", &["--basis", &basis]);
+    finish(env, "worker");
+    q
+}
+
+/// The file holding the later answer [`settled_on_an_answer_since_replaced`]
+/// leaves in `bystander`.
+fn later_answer(env: &Env) -> std::path::PathBuf {
+    let only = |dir: std::path::PathBuf| {
+        let mut found = std::fs::read_dir(dir).unwrap();
+        found.next().unwrap().unwrap().path()
+    };
+    only(only(env.sessions().join("bystander/ctx/koto/aimed")))
+}
+
+/// Missing the later answer would lose a directory still needed.
+#[test]
+fn settled_on_an_answer_since_replaced_keeps_the_path() {
+    let env = Env::new();
+    let q = settled_on_an_answer_since_replaced(&env);
+    assert_kept(&env, &q);
+}
+
+/// The later answer is there but its bytes are cut short, as a damaged disk
+/// leaves them, so the earlier one can't be taken to stand.
+#[test]
+fn a_damaged_later_answer_doesnt_release_the_path() {
+    let env = Env::new();
+    settled_on_an_answer_since_replaced(&env);
+    cut(&later_answer(&env));
+    assert_undecided(&env, "bystander");
+}
+
+/// The folder holding the later answer can't be listed, so nothing says
+/// which questions it answers.
+#[test]
+fn an_unlistable_later_answer_doesnt_release_the_path() {
+    let env = Env::new();
+    settled_on_an_answer_since_replaced(&env);
+    let aimed = env.sessions().join("bystander/ctx/koto/aimed");
+    let lock =
+        |mode| std::fs::set_permissions(&aimed, std::fs::Permissions::from_mode(mode)).unwrap();
+    lock(0o000);
+    if std::fs::read_dir(&aimed).is_ok() {
+        // A user the mode doesn't stop (root): nothing to test.
+        lock(0o700);
+        return;
+    }
+    let got = needed(&env, "worker");
+    lock(0o700);
+    assert_eq!(got.0, 2, "{}", got.1);
+    assert!(got.1.contains("session bystander"), "{}", got.1);
+}
+
+/// Cut the file at `path` to half its bytes, as a damaged disk leaves it.
+fn cut(path: &std::path::Path) {
+    let bytes = std::fs::read(path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, &bytes[..bytes.len() / 2]).unwrap();
+}
+
+/// `worker`'s directory can't be judged, for something wrong in `session`.
+fn assert_undecided(env: &Env, session: &str) {
+    let (code, line) = needed(env, "worker");
+    assert_eq!(code, 2, "{line}");
+    assert!(line.contains(&format!("session {session}")), "{line}");
+}
+
+/// The damaged file is the question itself, so nothing readable says there
+/// was one.
+#[test]
+fn a_damaged_question_doesnt_release_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    finish(&env, "worker");
+    let area = env.sessions().join("worker/ctx/koto/decisions");
+    cut(&area.join(&q.id));
+    assert_undecided(&env, "worker");
+}
+
+/// Without its supersede marker nothing says the answer came too late.
+#[test]
+fn a_damaged_supersede_marker_doesnt_release_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    answer_late(&env, &q);
+    finish(&env, "worker");
+    cut(&env.sessions().join("director/ctx/koto/superseded-by"));
+    assert_undecided(&env, "director");
+}
+
+/// `manager`'s removal stopped after its log was gone, so `koto decisions
+/// history` no longer reads the answer in it.
+#[test]
+fn an_answer_in_a_half_removed_session_doesnt_release_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.say_ok(&q, "manager", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+    std::fs::remove_file(env.sessions().join("manager/koto-manager.state.jsonl")).unwrap();
+    assert!(history_open(&env, &q));
+    assert_undecided(&env, "manager");
+}
+
+/// `bystander`'s replace stopped before its successor was in place, so what
+/// it recorded can't be read under either. koto refuses to replace a session
+/// holding a person's answer, so the answer is put back after the seal.
+#[test]
+fn a_later_answer_in_a_stopped_replace_doesnt_release_the_path() {
+    let env = Env::new();
+    settled_on_an_answer_since_replaced(&env);
+    let answer = later_answer(&env);
+    let bytes = std::fs::read(&answer).unwrap();
+    std::fs::remove_dir_all(answer.parent().unwrap()).unwrap();
+    let out = env.run_env(
+        &[("KOTO_TEST_REPLACE_FAULT", "after-seal")],
+        &["session", "replace", "bystander"],
+    );
+    assert_eq!(out.code, 86, "{}", out.all());
+    std::fs::create_dir_all(answer.parent().unwrap()).unwrap();
+    std::fs::write(&answer, bytes).unwrap();
+    assert_undecided(&env, "bystander");
+}
+
+/// A finished replace isn't damage: the successor holds what the session
+/// recorded, and after a second replace what the first one's did.
+#[test]
+fn passed_up_by_a_session_replaced_twice_since() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    env.say_ok(&q, "director", "yes");
+    finish(&env, "worker");
+    for _ in 0..2 {
+        let out = env.run(&["session", "replace", "manager"]);
+        assert_eq!(out.code, 0, "{}", out.all());
+        assert_released(&env, &q);
+    }
+}
+
+/// `other`, whose question the settle's answer is about, is damaged, so
+/// whether that question still stands isn't known.
+#[test]
+fn a_damaged_question_a_settle_rests_on_doesnt_release_the_path() {
+    let env = Env::new();
+    settled_on_an_answer_since_replaced(&env);
+    std::fs::remove_dir_all(later_answer(&env).parent().unwrap()).unwrap();
+    assert_eq!(needed(&env, "worker"), (0, "not needed".to_string()));
+    let area = env.sessions().join("other/ctx/koto/decisions");
+    for entry in std::fs::read_dir(area).unwrap() {
+        cut(&entry.unwrap().path());
+    }
+    assert_undecided(&env, "other");
+}
+
+/// An answer whose file is gone leaves the question open.
+#[test]
+fn a_deleted_answer_keeps_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    let answer = env.say_ok(&q, "manager", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+    std::fs::remove_file(env.aimed("manager", &q, &answer)).unwrap();
+    assert_kept(&env, &q);
+}
+
+/// The path index was built before the answer existed, and is still
+/// trusted. It says where sessions are, never who answered what.
+#[test]
+fn an_index_older_than_the_answer_still_finds_it() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    finish(&env, "worker");
+    build_index(&env);
+    let before = ask(&env, "worker", &[]);
+    assert_eq!(before.code, 1, "{}", before.stdout);
+    env.say_ok(&q, "manager", "yes");
+    let after = ask(&env, "worker", &[]);
+    assert_eq!((after.code, line(&after)), (0, "not needed".to_string()));
+}
+
+/// The anchor above `worker` was handed over with its run, and the run that
+/// took it over carries the question and answers it.
+#[test]
+fn carried_by_the_run_that_took_over_an_anchor_above() {
+    let env = Env::new();
+    let old = env.open_anchor("m-1", &[]);
+    let new = env.open_anchor("m-2", &[]);
+    start(&env, "manager", None);
+    start_with(&env, "boss", &[("KOTO_ANCHOR", &old)], &[]);
+    start(&env, "worker", Some(&old));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    start_with(
+        &env,
+        "boss2",
+        &[("KOTO_ANCHOR", &new)],
+        &["--continues", "boss", "--supersede"],
+    );
+    carry(&env, &q, "boss2", "boss2");
+    env.say_ok(&q, "boss2", "yes");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+}
+
+/// A successor that has answered nothing leaves the question open.
+#[test]
+fn a_successor_that_hasnt_answered_keeps_the_path() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    supersede(&env, "director");
+    finish(&env, "worker");
+    assert_kept(&env, &q);
+}
+
 /// Finish and supersede `worker` so that `q`, which it raised, reads as
 /// raised after that, then finish the session that took its place.
 fn make_question_late(env: &Env, q: &Q) {
@@ -327,7 +710,7 @@ fn a_late_question_answered_in_time_releases_the_path() {
 }
 
 /// The chain one level longer, with the raiser dispatched by the session
-/// it asked: each pass-up is found only once the session before it is read.
+/// it asked.
 #[test]
 fn passed_up_through_every_level_of_a_longer_chain() {
     let env = Env::new();
@@ -343,8 +726,8 @@ fn passed_up_through_every_level_of_a_longer_chain() {
     assert_released(&env, &q);
 }
 
-/// A pass-up that leads back to a session already read ends there, with the
-/// question still open. koto refuses to record one, and doesn't count one
+/// Pass-ups that lead back to a session already asked leave the question
+/// open. koto refuses to record one, and doesn't count one
 /// it finds, so this one is planted.
 #[test]
 fn a_loop_of_pass_ups_ends_and_keeps_the_path() {
@@ -361,7 +744,7 @@ fn a_loop_of_pass_ups_ends_and_keeps_the_path() {
     assert_kept(&env, &q);
 }
 
-/// Following the pass-ups reads each session of the chain once, and
+/// Each session holding a record about the question is read once, and
 /// besides them only `lead`, which is responsible for `worker`.
 #[test]
 fn each_session_of_the_chain_is_read_once() {
