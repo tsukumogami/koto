@@ -12,12 +12,13 @@
 //! beside the session in the local store, under either backend, and never
 //! pushed.
 //!
-//! A read by a script the session's own tick runs is appended here too, unless
-//! the log has been quiet for two minutes and takes it (koto#1240). Such a
-//! script may read every key many times over, and with a line in the log per
-//! read a long run's log outgrew what koto reads of another session. The log keeps the reads koto makes itself (a gate's, a
-//! result map's, a decider's) and, so that a script that only reads doesn't
-//! make its session look idle, the few of its reads that find the log quiet.
+//! A read by a script the session's own tick runs is appended here too,
+//! unless the log has been quiet for two minutes and takes it (koto#1240).
+//! Such a script may read every key many times over, and with a line in the
+//! log per read a long run's log outgrew what koto reads of another
+//! session. The log keeps the reads koto makes itself (a gate's, a result
+//! map's, a decider's) and, so that a script that only reads doesn't make
+//! its session look idle, the few of its reads that find the log quiet.
 //!
 //! There are two writers: `koto context get` and `exists` spool these reads
 //! themselves (`src/cli/context.rs`), on both backends, and the cloud
