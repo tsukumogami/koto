@@ -14,9 +14,15 @@
 //!   test partitions each run a share, so a command they cover names all of
 //!   them.
 //!
-//! The hosted tests also pass `--all-features`, which the map's commands
-//! don't. `all_features_only_adds_the_cloud_integration_tests` holds the
-//! reason that only adds tests.
+//! A command's first job runs on Linux, and so does every partition: a run
+//! places the command on the first job alone, and a macOS job builds none of
+//! the Linux-only code. `clippy` names the macOS job second, as an addition.
+//!
+//! The hosted tests differ from the map's commands in three ways that leave
+//! what is checked alone. nextest runs each test in its own process, as
+//! `scripts/run-tests.sh` does; coverage only instruments the build; and
+//! `--all-features` only adds tests, for the reason
+//! `all_features_only_adds_the_cloud_integration_tests` holds.
 //!
 //! The negative tests run the same check on altered copies of the files.
 
@@ -170,7 +176,7 @@ fn legs(id: &str, job: &Value) -> Vec<Leg> {
 }
 
 /// The commands `scripts/ci/run-suites.sh --list <list>` runs on every pull
-/// request, a draft included.
+/// request, a draft included, whatever paths it changes.
 fn list_plan(files: &Files, list: &str) -> Vec<String> {
     files
         .read(list)
@@ -179,13 +185,34 @@ fn list_plan(files: &Files, list: &str) -> Vec<String> {
         .filter(|line| !line.trim_start().starts_with('#'))
         .filter_map(|line| {
             let fields: Vec<&str> = line.splitn(5, " | ").map(str::trim).collect();
-            let [_, events, _, flags, command] = fields[..] else {
+            let [_, events, paths, flags, command] = fields[..] else {
                 return None;
             };
             let on_pull_requests = events.split(',').any(|event| event == "pr");
             let on_drafts = !flags.split(',').any(|flag| flag == "ready-only");
-            (on_pull_requests && on_drafts).then(|| command.to_string())
+            (on_pull_requests && on_drafts && paths == "*").then(|| command.to_string())
         })
+        .collect()
+}
+
+/// The variables a workflow, job or step sets that aren't known to leave its
+/// commands alone. Any other could change what a command checks (`RUSTFLAGS`
+/// can turn a lint off), so it has to be read and added here first.
+fn unknown_env(scope: &Value) -> Vec<&str> {
+    const KNOWN: [&str; 3] = [
+        // Read by the download steps' retry test.
+        "CI_INJECT_DOWNLOAD_FAILURE",
+        // Read by scripts/ci/run-suites.sh; `plan` and `list_plan` account
+        // for both.
+        "SUITE_EVENT",
+        "SUITE_READY",
+    ];
+    scope["env"]
+        .as_object()
+        .into_iter()
+        .flat_map(|env| env.keys())
+        .map(String::as_str)
+        .filter(|name| !KNOWN.contains(name))
         .collect()
 }
 
@@ -198,7 +225,8 @@ fn plan(files: &Files, job: &Value, leg: &Leg) -> Vec<String> {
         };
         let altered = ["continue-on-error", "working-directory", "shell"]
             .iter()
-            .any(|key| step.get(key).is_some());
+            .any(|key| step.get(key).is_some())
+            || !unknown_env(step).is_empty();
         if altered || !leg.runs_step(step) || run.trim().lines().count() != 1 {
             continue;
         }
@@ -230,7 +258,8 @@ fn covers(line: &str, argv: &[&str], leg: &Leg) -> bool {
     let line_words = words(line);
 
     let tests = match argv {
-        ["bash", "scripts/run-tests.sh", ..] => true,
+        // Without arguments the script runs the doctests too.
+        ["bash", "scripts/run-tests.sh", _, ..] => true,
         ["cargo", "test", "--locked", rest @ ..] => !rest.contains(&"--doc"),
         _ => false,
     };
@@ -293,6 +322,14 @@ fn trigger_problem(workflow: &Value, map: &Value, id: &str) -> Option<String> {
             return Some(format!("skips pull requests by {key}"));
         }
     }
+    for key in ["paths", "branches"] {
+        if let Some(pattern) = trigger
+            .get(key)
+            .and_then(|patterns| strings(patterns).into_iter().find(|p| p.starts_with('!')))
+        {
+            return Some(format!("leaves out {pattern} from its {key}"));
+        }
+    }
     if let Some(branches) = trigger.get("branches") {
         if !strings(branches).contains(&"main") {
             return Some("doesn't run on pull requests to main".to_string());
@@ -331,7 +368,7 @@ fn problems(files: &Files) -> Vec<String> {
         let argv = local_argv(command);
         let mut declared = Vec::new();
         let mut partitions: Vec<String> = Vec::new();
-        for entry in hosted.as_array().unwrap() {
+        for (position, entry) in hosted.as_array().unwrap().iter().enumerate() {
             let [path, name, runs] =
                 ["workflow", "job", "runs"].map(|key| entry[key].as_str().unwrap());
             declared.push(name);
@@ -361,7 +398,26 @@ fn problems(files: &Files) -> Vec<String> {
                     ));
                 }
             }
-            if runs.contains(" --partition ") {
+            for (scope, at) in [(&workflow, "the workflow"), (job, name)] {
+                for key in ["defaults", "container"] {
+                    if scope.get(key).is_some() {
+                        problem(format!("{at:?} has `{key}`, which changes how it runs"));
+                    }
+                }
+                for variable in unknown_env(scope) {
+                    problem(format!(
+                        "{at:?} sets {variable}, which may change the command"
+                    ));
+                }
+            }
+            let share = runs.contains(" --partition ");
+            let linux = job["runs-on"]
+                .as_str()
+                .is_some_and(|runner| runner.starts_with("ubuntu-"));
+            if !linux && (share || position == 0) {
+                problem(format!("{name:?} doesn't run on Linux"));
+            }
+            if share {
                 partitions.extend(all.iter().map(|leg| leg.name.clone()));
             }
             if !plan(files, job, &all[leg]).iter().any(|line| line == runs) {
@@ -518,6 +574,7 @@ fn a_suite_list_without_the_entry_is_a_problem() {
         "# fmt | pr,push | * | - | cargo fmt --check\n",
         "fmt | push | * | - | cargo fmt --check\n",
         "fmt | pr,push | * | ready-only | cargo fmt --check\n",
+        "fmt | pr,push | src/** | - | cargo fmt --check\n",
     ] {
         assert_problem(Files::replacing(STATIC_CHECKS, entry, changed), expected);
     }
@@ -543,11 +600,65 @@ fn a_job_that_can_be_skipped_is_a_problem() {
     );
     assert_problem(
         Files::replacing(
+            RUN_EVALS,
+            "      - '.github/workflows/run-evals.yml'\n",
+            "      - '.github/workflows/run-evals.yml'\n      - '!scripts/run-evals_test.sh'\n",
+        ),
+        "leaves out !scripts/run-evals_test.sh from its paths",
+    );
+    assert_problem(
+        Files::replacing(
             VALIDATE,
             "converted_to_draft]\n",
             "converted_to_draft]\n    paths: ['src/**']\n",
         ),
         "cargo-test: .github/workflows/validate.yml: filters by path",
+    );
+}
+
+#[test]
+fn a_job_that_runs_somewhere_else_is_a_problem() {
+    let moved = || Files::replacing(VALIDATE, "runs-on: ubuntu-latest", "runs-on: macos-latest");
+    assert_problem(moved(), "\"static-checks\" doesn't run on Linux");
+    assert_problem(moved(), "partition 2\" doesn't run on Linux");
+
+    // clippy with the macOS job alone.
+    let mut map: Value = serde_json::from_str(&Files::default().read(MAP).unwrap()).unwrap();
+    map["commands"]["clippy"]["hosted"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let files = Files {
+        altered: Some((MAP, Some(map.to_string()))),
+    };
+    assert_problem(files, "\"macOS build and clippy\" doesn't run on Linux");
+}
+
+#[test]
+fn a_job_that_changes_how_its_lines_run_is_a_problem() {
+    assert_problem(
+        Files::replacing(
+            VALIDATE,
+            "\njobs:\n",
+            "\ndefaults:\n  run:\n    working-directory: src\njobs:\n",
+        ),
+        "\"the workflow\" has `defaults`",
+    );
+    assert_problem(
+        Files::replacing(
+            VALIDATE,
+            "name: static-checks\n",
+            "name: static-checks\n    env:\n      RUSTFLAGS: --cap-lints=allow\n",
+        ),
+        "\"static-checks\" sets RUSTFLAGS",
+    );
+    assert_problem(
+        Files::replacing(
+            RUN_EVALS,
+            "        run: scripts/run-evals_test.sh\n",
+            "        env:\n          ONLY: one\n        run: scripts/run-evals_test.sh\n",
+        ),
+        "\"Eval Runner Tests\" doesn't run",
     );
 }
 
@@ -580,6 +691,7 @@ fn a_line_that_runs_part_of_the_command_is_a_problem() {
         &leg
     ));
     assert!(!covers(&line.replace("1/2", "1/3"), &argv, &leg));
+    assert!(!covers(line, &argv[..2], &leg));
 
     let purity = ["bash", "scripts/check-decider-purity.sh"];
     assert!(covers(
