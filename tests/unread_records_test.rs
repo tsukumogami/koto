@@ -887,3 +887,26 @@ fn a_question_of_a_session_and_its_import_is_listed_once() {
         assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
     }
 }
+
+/// A replaced session's question that is still listed is raised, now, by the
+/// session that replaced it.
+#[test]
+fn a_replaced_sessions_listed_question_names_its_successor() {
+    for extra in [&[][..], &["--as", "wf-next"]] {
+        let p = pair();
+        worked(&p.a, &p.top);
+        let id = p.a.ask("wf", "which-way", "person:owner");
+        let settle = ["decisions", "settle-on-intent", "wf", id_of(&id)];
+        let words = ["--words", "go with the smaller change"];
+        let link = ["--source-link", "https://example.invalid/m/1"];
+        let by = ["--in", &p.top, "--by", "session"];
+        p.a.ok(&[&settle[..], &by, &words, &link].concat());
+        floor(&p);
+        replace(&p.a, extra);
+        let read = p.a.fleet_read(&p.top);
+        assert_eq!(identities(&read), std::slice::from_ref(&id), "{read}");
+        assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
+        let name = extra.last().copied().unwrap_or("wf");
+        assert_eq!(read["items"][0]["raised_by_now"], name, "{read}");
+    }
+}
