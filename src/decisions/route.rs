@@ -55,6 +55,7 @@ use std::time::Duration;
 
 use crate::decisions::marker::{self, Successor, SupersedeMarker, MAX_MARKER_BYTES};
 use crate::decisions::owner_chain::{self, Holder};
+use crate::decisions::questions::CarryReach;
 use crate::engine::types::{Event, EventPayload, SessionKind};
 use crate::session::continues_bucket::{self, CONTINUED_BY};
 use crate::session::fleet::{self, DispatcherRecord, FleetBucket};
@@ -586,6 +587,44 @@ pub fn check_named<R: TreeReads>(
     }
 }
 
+/// Whether a question `raiser` raised may be carried to the session `name`:
+/// one in the raiser's tree ([`check_named`]), or the dispatcher the raiser's
+/// own link records ([`StoreReads::is_own_dispatcher`]). `near` is where to
+/// look for a raiser this host doesn't hold.
+///
+/// The write asks this before it records a carry and every read asks it
+/// again, so both answer alike. A session the plain reads place in the tree
+/// is taken as it is, with no lookup by name. Only when they don't is the tree
+/// read again as a raise reads it ([`StoreReads::for_question`]), which tells a
+/// lookup that failed from a session of another tree.
+pub fn carry_reach(backend: &Backend, raiser: &str, near: &[Place], name: &str) -> CarryReach {
+    let judged = |reads: &StoreReads| -> Result<Place, RouteError> {
+        let start = reads
+            .locate(raiser, near)
+            .map_err(RouteError::Unreadable)?
+            .ok_or(RouteError::Unknown)?;
+        let (position, _) = position_of(reads, &start)?;
+        check_named(reads, &position, name)
+    };
+    if judged(&StoreReads::new(backend)).is_ok() {
+        return CarryReach::Accepted;
+    }
+    let reads = StoreReads::for_question(backend);
+    let Err(tree) = judged(&reads) else {
+        return CarryReach::Accepted;
+    };
+    let linked = reads.locate(raiser, near).and_then(|start| match start {
+        Some(start) => reads.is_own_dispatcher(&start, name),
+        None => Ok(false),
+    });
+    match (linked, tree) {
+        (Ok(true), _) => CarryReach::Accepted,
+        // The tree's own failure is the first cause.
+        (_, RouteError::Unreadable(why)) | (Err(why), _) => CarryReach::Unreadable(why),
+        (Ok(false), _) => CarryReach::Outside,
+    }
+}
+
 /// What [`check_named`]'s acceptance of `name` from `position` rests on
 /// when it holds only through a supersede hop.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -954,6 +993,39 @@ impl<'a> StoreReads<'a> {
         Ok(true)
     }
 
+    /// Whether `name` is the dispatcher `koto session origin` reports from
+    /// `session`'s own dispatched-by link, and the session the link recorded
+    /// is there ([`StoreReads::linked_dispatcher_exists`]). An anchor has no
+    /// such link of its own: its record says who dispatched it.
+    pub fn is_own_dispatcher(&self, session: &Place, name: &str) -> Result<bool, String> {
+        let Some(seen) = self.read(session)? else {
+            return Ok(false);
+        };
+        if seen.kind == SessionKind::Anchor || !seen.dispatched_by.iter().any(|p| p.name == name) {
+            return Ok(false);
+        }
+        if seen.dispatched_by.len() > 1 && self.first_link(session, &seen)? != name {
+            return Ok(false);
+        }
+        self.linked_dispatcher_exists(session, name)
+    }
+
+    /// Of several dispatched-by links of `session`, the peer of the one
+    /// `koto session origin` goes by: the one written first, and among links
+    /// with one time, or none that can be read, the lowest name.
+    fn first_link(&self, session: &Place, seen: &Seen) -> Result<String, String> {
+        let mut links = Vec::new();
+        for peer in seen.dispatched_by.iter().map(|p| p.name.clone()) {
+            let at = self
+                .link_body(session, &peer)?
+                .flatten()
+                .and_then(|b| crate::engine::wake::parse_rfc3339_millis(&b.at));
+            links.push((at.is_none(), at, peer));
+        }
+        let first = links.into_iter().min();
+        Ok(first.map(|(_, _, peer)| peer).unwrap_or_default())
+    }
+
     /// `Err` when `session`'s own link leads to another session called
     /// `found.name` than the one at `found`, and that other one exists: two
     /// sessions of one name, reached by two ways. The text names both places.
@@ -990,18 +1062,34 @@ impl<'a> StoreReads<'a> {
     /// host held under that name when the link was written, so it can rule a
     /// session out and never picks one.
     fn linked_id(&self, session: &Place, peer: &str) -> Result<Option<String>, String> {
+        let Some(body) = self.link_body(session, peer)? else {
+            return Ok(None);
+        };
+        let body = body.ok_or_else(|| {
+            unsettled(
+                peer,
+                "the link to it can't be read: it doesn't parse".to_string(),
+            )
+        })?;
+        Ok(body.session_id.filter(|id| !id.is_empty()))
+    }
+
+    /// The body of `session`'s dispatched-by link to `peer`: `Ok(None)` when
+    /// it has no such link, `Ok(Some(None))` when the body doesn't parse.
+    fn link_body(
+        &self,
+        session: &Place,
+        peer: &str,
+    ) -> Result<Option<Option<links::LinkBody>>, String> {
         let unreadable =
             |why: String| unsettled(peer, format!("the link to it can't be read: {why}"));
-        let body = if self.is_local(session) {
+        if self.is_local(session) {
             let links = links::read_links(self.local(), &session.name)
                 .map_err(|e| unreadable(format!("{e:#}")))?;
             let link = links
                 .into_iter()
                 .find(|l| l.kind == LinkKind::DispatchedBy && l.peer == peer);
-            match link {
-                None => return Ok(None),
-                Some(link) => link.body,
-            }
+            Ok(link.map(|link| link.body))
         } else {
             let Some(cloud) = self.bucket() else {
                 return Ok(None);
@@ -1012,13 +1100,10 @@ impl<'a> StoreReads<'a> {
                 session.name,
                 links::link_key(LinkKind::DispatchedBy, peer)
             );
-            match get_if_listed(cloud, &key, links::MAX_LINK_BODY_BYTES).map_err(unreadable)? {
-                None => return Ok(None),
-                Some(bytes) => serde_json::from_slice::<links::LinkBody>(&bytes).ok(),
-            }
-        };
-        let body = body.ok_or_else(|| unreadable("it doesn't parse".to_string()))?;
-        Ok(body.session_id.filter(|id| !id.is_empty()))
+            let bytes =
+                get_if_listed(cloud, &key, links::MAX_LINK_BODY_BYTES).map_err(unreadable)?;
+            Ok(bytes.map(|bytes| serde_json::from_slice::<links::LinkBody>(&bytes).ok()))
+        }
     }
 
     /// This host's copy of `name`, when it has one.

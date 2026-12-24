@@ -18,6 +18,20 @@ use super::decider::Decider;
 use super::entry::Entry;
 use super::index::QuestionIndex;
 
+/// Whether a question may be carried to a named session
+/// ([`QuestionHost::carry_reach`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarryReach {
+    /// It is in the raiser's tree, or is the dispatcher the raiser's own
+    /// link records.
+    Accepted,
+    /// It is neither, or no session has that name.
+    Outside,
+    /// A read failed, or which session the name means couldn't be settled.
+    /// Nothing was decided; the text says why.
+    Unreadable(String),
+}
+
 /// The host reads the question rules make beyond the index.
 pub trait QuestionHost {
     /// The earlier members of `session`'s run: the sessions it continues
@@ -55,6 +69,19 @@ pub trait QuestionHost {
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
         let _ = (raiser, name);
         false
+    }
+
+    /// Whether a question `raiser` raised may be carried to the session
+    /// `name`. The write and every read of a carry ask this, so a carry koto
+    /// accepts is one its readers count. A host that only answers
+    /// [`QuestionHost::in_raiser_tree`] keeps the default, which never
+    /// reports a failed read.
+    fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
+        if self.in_raiser_tree(raiser, name) {
+            CarryReach::Accepted
+        } else {
+            CarryReach::Outside
+        }
     }
 
     /// The anchors superseding runs took over, read once for a whole read
@@ -169,6 +196,10 @@ pub mod reasons {
     /// A `carried` entry naming a holder outside the raiser's tree, or one
     /// that isn't a session or anchor.
     pub const OUTSIDE_TREE: &str = "outside_tree";
+    /// A `carried` entry whose holder couldn't be looked up, so whether the
+    /// raiser may carry a question there wasn't decided. It counts once a
+    /// read can look the holder up.
+    pub const DESTINATION_UNREADABLE: &str = "destination_unreadable";
     /// A need whose stored `need_kind` isn't one this version knows: it
     /// reads as an `ask`.
     pub const NEED_KIND_UNKNOWN: &str = "need_kind_unknown";
@@ -377,7 +408,7 @@ pub struct Runs<'a> {
     backend: &'a dyn QuestionHost,
     cache: RefCell<BTreeMap<String, Vec<String>>>,
     trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
-    in_tree: RefCell<BTreeMap<(String, String), bool>>,
+    reach: RefCell<BTreeMap<(String, String), CarryReach>>,
     takeovers: RefCell<Option<Takeovers>>,
 }
 
@@ -387,7 +418,7 @@ impl<'a> Runs<'a> {
             backend,
             cache: RefCell::new(BTreeMap::new()),
             trees: RefCell::new(BTreeMap::new()),
-            in_tree: RefCell::new(BTreeMap::new()),
+            reach: RefCell::new(BTreeMap::new()),
             takeovers: RefCell::new(None),
         }
     }
@@ -433,14 +464,14 @@ impl<'a> Runs<'a> {
         tree
     }
 
-    /// [`QuestionHost::in_raiser_tree`], read once per pair.
-    pub fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
+    /// [`QuestionHost::carry_reach`], read once per pair.
+    pub fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
         let key = (raiser.to_string(), name.to_string());
-        if let Some(hit) = self.in_tree.borrow().get(&key) {
-            return *hit;
+        if let Some(hit) = self.reach.borrow().get(&key) {
+            return hit.clone();
         }
-        let found = self.backend.in_raiser_tree(raiser, name);
-        self.in_tree.borrow_mut().insert(key, found);
+        let found = self.backend.carry_reach(raiser, name);
+        self.reach.borrow_mut().insert(key, found.clone());
         found
     }
 
@@ -575,7 +606,8 @@ pub fn is_lifecycle(kind: &str) -> bool {
 ///   one above it on its dispatcher chain, or one standing for an anchor
 ///   at that place or on that chain because its run took the anchor over
 ///   ([`Runs::took_over`]), and only to a session or anchor in the
-///   raiser's tree.
+///   raiser's tree, or to the dispatcher the raiser's own link records
+///   ([`Runs::carry_reach`]).
 /// - `moot` from the raiser, a session continuing it, or its dispatcher
 ///   chain.
 /// - `settled-on-intent` only from a root of the question's own tree.
@@ -625,10 +657,12 @@ pub fn lifecycle_rule(
                 return Some(reasons::WRITER);
             }
             match subject_str(e, "to").map(Recipient::parse) {
-                Some(Recipient::Session(n) | Recipient::Anchor(n))
-                    if runs.in_raiser_tree(raiser, &n) =>
-                {
-                    None
+                Some(Recipient::Session(n) | Recipient::Anchor(n)) => {
+                    match runs.carry_reach(raiser, &n) {
+                        CarryReach::Accepted => None,
+                        CarryReach::Outside => Some(reasons::OUTSIDE_TREE),
+                        CarryReach::Unreadable(_) => Some(reasons::DESTINATION_UNREADABLE),
+                    }
                 }
                 _ => Some(reasons::OUTSIDE_TREE),
             }
@@ -1516,6 +1550,59 @@ mod tests {
         );
         let index = Held(super::super::index::Maps::new(sessions, BTreeMap::new()));
         assert!(!verified_person(&index, &NotesEverything, &answer));
+    }
+
+    /// A host whose one judgment is where a question may be carried.
+    struct ReachHost(CarryReach);
+
+    impl QuestionHost for ReachHost {
+        fn run_predecessors(&self, _: &str) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn verified_in(&self, _: &str, _: &DecisionBody) -> bool {
+            false
+        }
+
+        fn carry_reach(&self, _: &str, _: &str) -> CarryReach {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_carry_counts_only_when_the_host_accepts_its_destination() {
+        let need = DecisionBody::parse(NEED.as_bytes()).unwrap();
+        let mut carry: Value = serde_json::from_str(NEED).unwrap();
+        carry["id"] = "000000000002".into();
+        carry["log_seq"] = 4.into();
+        carry["kind"] = "carried".into();
+        carry["outcome"] = "carried".into();
+        carry["subject"] = serde_json::json!({
+            "from": "person:owner", "id": need.id, "reason": "r",
+            "session": need.session.name, "to": "session:dispatcher"
+        });
+        carry["target"] = serde_json::json!({
+            "name": need.session.name, "id": need.session.id, "decision": need.id
+        });
+        let carry = DecisionBody::parse(carry.to_string().as_bytes()).unwrap();
+        let entries = [&need, &carry].map(|b| Entry::Decision(Box::new(b.clone())));
+        let sessions = BTreeMap::from([("raiser".to_string(), entries.to_vec())]);
+        let index = Held(super::super::index::Maps::new(sessions, BTreeMap::new()));
+        for (reach, reason, holder) in [
+            (CarryReach::Accepted, None, "session:dispatcher"),
+            (CarryReach::Outside, Some("outside_tree"), "person:owner"),
+            (
+                CarryReach::Unreadable("no answer".into()),
+                Some("destination_unreadable"),
+                "person:owner",
+            ),
+        ] {
+            let host = ReachHost(reach);
+            let runs = Runs::new(&host);
+            assert_eq!(lifecycle_rule(&index, &runs, &need, &carry), reason);
+            let last = addressees(&index, &runs, &need).pop().unwrap();
+            assert_eq!(label(&last), holder);
+        }
     }
 
     const HOST: [u8; 32] = [7; 32];

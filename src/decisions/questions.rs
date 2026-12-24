@@ -61,9 +61,9 @@ pub use koto_session_reader::decisions::questions::{
     is_program_answer, is_question, label, label_of, lifecycle_rule, may_pass, meaning_of,
     need_kind_anomaly, need_kind_of, need_of, options_of, person_handle, person_in_effect,
     question_of, raised_by, reasons, recipient_of, resolve, sequence_of, settle_basis, settled,
-    settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
-    NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, Takeovers, ROUTED_ON_TREE,
-    STOOD_FOR,
+    settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, CarryReach,
+    Judged, NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, Takeovers,
+    ROUTED_ON_TREE, STOOD_FOR,
 };
 pub(crate) use koto_session_reader::decisions::questions::{order_key, same, subject_str};
 
@@ -106,12 +106,11 @@ impl QuestionHost for Backend {
     }
 
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
-        use super::route::TreeReads;
-        let reads = super::route::StoreReads::new(self);
-        match reads.locate(raiser, &[]) {
-            Ok(Some(start)) => in_tree_at(&reads, &start, name),
-            _ => false,
-        }
+        self.carry_reach(raiser, name) == CarryReach::Accepted
+    }
+
+    fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
+        super::route::carry_reach(self, raiser, &[], name)
     }
 }
 
@@ -142,6 +141,10 @@ impl QuestionHost for Listed<'_> {
 
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
         self.backend.in_raiser_tree(raiser, name)
+    }
+
+    fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
+        self.backend.carry_reach(raiser, name)
     }
 
     fn takeovers(&self) -> Takeovers {
@@ -187,12 +190,11 @@ impl QuestionHost for Placed<'_> {
     }
 
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
-        use super::route::TreeReads;
-        let reads = super::route::StoreReads::new(self.backend);
-        match reads.locate(raiser, &self.near) {
-            Ok(Some(start)) => in_tree_at(&reads, &start, name),
-            _ => false,
-        }
+        self.carry_reach(raiser, name) == CarryReach::Accepted
+    }
+
+    fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
+        super::route::carry_reach(self.backend, raiser, &self.near, name)
     }
 }
 
@@ -239,19 +241,6 @@ pub(crate) fn tree_at<R: super::route::TreeReads>(
         above: chain.iter().skip(1).map(|p| p.name.clone()).collect(),
         roots,
     })
-}
-
-/// Whether `name` shares a root with the session at `start`.
-pub(crate) fn in_tree_at<R: super::route::TreeReads>(
-    reads: &R,
-    start: &super::route::Place,
-    name: &str,
-) -> bool {
-    use super::route;
-    let Ok((position, _)) = route::position_of(reads, start) else {
-        return false;
-    };
-    route::check_named(reads, &position, name).is_ok()
 }
 
 /// The dispatcher the destination rule accepts for a pass-up recorded in
@@ -1505,6 +1494,10 @@ impl QuestionHost for Without<'_> {
 
     fn in_raiser_tree(&self, raiser: &str, name: &str) -> bool {
         self.backend.in_raiser_tree(raiser, name)
+    }
+
+    fn carry_reach(&self, raiser: &str, name: &str) -> CarryReach {
+        self.backend.carry_reach(raiser, name)
     }
 }
 

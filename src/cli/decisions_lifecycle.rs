@@ -437,17 +437,33 @@ fn write(backend: &Backend, name: &str, id: &str, l: Lifecycle) -> Result<()> {
         let (Recipient::Session(holder) | Recipient::Anchor(holder)) = to else {
             unreachable!("checked when the flags were read")
         };
-        if !runs.in_raiser_tree(name, holder) {
-            refuse(
+        match runs.carry_reach(name, holder) {
+            questions::CarryReach::Accepted => {}
+            questions::CarryReach::Outside => refuse(
                 command,
                 &DecisionError::new(
                     codes::RECIPIENT_OUTSIDE_TREE,
                     format!(
                         "'{holder}' is outside the fleet tree of '{name}', which raised the \
-                         question, so the question can't be carried there; nothing was written"
+                         question, and isn't the dispatcher its own link records, so the \
+                         question can't be carried there; nothing was written"
                     ),
                 ),
-            );
+            ),
+            // A raise whose lookup fails is refused with the same code and
+            // exit.
+            questions::CarryReach::Unreadable(why) => super::exit_with_error_code(
+                serde_json::json!({
+                    "error": format!(
+                        "whether a question '{name}' raised can be carried to '{holder}' \
+                         couldn't be read: {why}; nothing was written"
+                    ),
+                    "code": codes::ROUTING_UNREADABLE,
+                    "command": command,
+                    "field": "to",
+                }),
+                super::EXIT_INFRASTRUCTURE,
+            ),
         }
         fields.push(("from".to_string(), questions::label(&current)));
     }
