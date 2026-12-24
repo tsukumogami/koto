@@ -760,6 +760,8 @@ mod tests {
             for name in names {
                 let dir = base.join(name);
                 fs::create_dir_all(&dir).unwrap();
+                // The session's own copy: the template is in no cache of koto's.
+                fs::copy(&compiled, dir.join(compiled.file_name().unwrap())).unwrap();
                 let header = json!({
                     "schema_version": 1,
                     "workflow": name,

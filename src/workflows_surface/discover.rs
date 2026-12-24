@@ -29,6 +29,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::session::context::ContextStore;
+use crate::session::local::LocalBackend;
 use crate::session::SessionBackend;
 
 /// Reserved context-store key holding a session's published `/workflows`
@@ -140,17 +141,22 @@ pub fn resolve_publish_location(
     backend: &dyn SessionBackend,
     store: &dyn ContextStore,
     session_id: &str,
-) -> Option<PathBuf> {
-    resolve_publish_owner(backend, store, session_id).map(|(_, location)| location)
+) -> anyhow::Result<Option<PathBuf>> {
+    let owner = resolve_publish_owner(backend, store, session_id)?;
+    Ok(owner.map(|(_, location)| location))
 }
 
 /// [`resolve_publish_location`], also naming the session the location was
 /// found on: `session_id` itself, or the ancestor that owns the key.
+///
+/// A parent's name comes from a log, which can come from a bucket, so one
+/// that can't be a session's is an error: followed, it could lead to a
+/// folder another session's context filled, and to a location in there.
 pub fn resolve_publish_owner(
     backend: &dyn SessionBackend,
     store: &dyn ContextStore,
     session_id: &str,
-) -> Option<(String, PathBuf)> {
+) -> anyhow::Result<Option<(String, PathBuf)>> {
     let mut current = session_id.to_string();
     let mut hops: u32 = 0;
     let mut seen: HashSet<String> = HashSet::new();
@@ -171,7 +177,7 @@ pub fn resolve_publish_owner(
                 if let Ok(s) = String::from_utf8(bytes) {
                     let trimmed = s.trim();
                     if !trimmed.is_empty() {
-                        return Some((current, PathBuf::from(trimmed)));
+                        return Ok(Some((current, PathBuf::from(trimmed))));
                     }
                 }
             }
@@ -183,19 +189,21 @@ pub fn resolve_publish_owner(
             Err(_) => break,
         };
         match header.parent_workflow {
-            Some(p) if !p.is_empty() => current = p,
+            Some(p) if !p.is_empty() => {
+                LocalBackend::recorded_path(&current, "parent_workflow", Path::new(""), &p)?;
+                current = p;
+            }
             _ => break,
         }
     }
 
-    None
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::types::{Event, EventPayload, StateFileHeader};
-    use crate::session::local::LocalBackend;
     use tempfile::TempDir;
 
     fn make_header(workflow: &str, parent: Option<&str>) -> StateFileHeader {
@@ -229,13 +237,29 @@ mod tests {
     }
 
     #[test]
+    fn a_parent_name_that_isnt_a_sessions_is_not_followed() {
+        let tmp = TempDir::new().unwrap();
+        let backend = LocalBackend::with_base_dir(tmp.path().to_path_buf());
+        for bad in ["root/ctx/evil", "../root", "/root", ".."] {
+            let name = format!("s{}", bad.len());
+            init_session(&backend, &name, Some(bad));
+            let e = resolve_publish_owner(&backend, &backend, &name).unwrap_err();
+            let said = e.to_string();
+            assert!(
+                said.contains(&name) && said.contains("parent_workflow"),
+                "{said}"
+            );
+        }
+    }
+
+    #[test]
     fn resolves_own_published_location() {
         let tmp = TempDir::new().unwrap();
         let backend = LocalBackend::with_base_dir(tmp.path().to_path_buf());
         init_session(&backend, "solo", None);
         publish_location(&backend, &backend, "solo", "/tmp/wf/solo").unwrap();
 
-        let got = resolve_publish_location(&backend, &backend, "solo");
+        let got = resolve_publish_location(&backend, &backend, "solo").unwrap();
         assert_eq!(got, Some(PathBuf::from("/tmp/wf/solo")));
     }
 
@@ -248,7 +272,7 @@ mod tests {
         // Only the ancestor published; the child inherits via the walk.
         publish_location(&backend, &backend, "root", "/tmp/wf/root").unwrap();
 
-        let got = resolve_publish_location(&backend, &backend, "child");
+        let got = resolve_publish_location(&backend, &backend, "child").unwrap();
         assert_eq!(got, Some(PathBuf::from("/tmp/wf/root")));
     }
 
@@ -263,7 +287,7 @@ mod tests {
         publish_location(&backend, &backend, "mid", "/tmp/wf/mid").unwrap();
 
         // The nearer ancestor (mid) wins over the farther one (root).
-        let got = resolve_publish_location(&backend, &backend, "leaf");
+        let got = resolve_publish_location(&backend, &backend, "leaf").unwrap();
         assert_eq!(got, Some(PathBuf::from("/tmp/wf/mid")));
     }
 
@@ -273,7 +297,10 @@ mod tests {
         let backend = LocalBackend::with_base_dir(tmp.path().to_path_buf());
         init_session(&backend, "lonely", None);
 
-        assert_eq!(resolve_publish_location(&backend, &backend, "lonely"), None);
+        assert_eq!(
+            resolve_publish_location(&backend, &backend, "lonely").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -286,17 +313,17 @@ mod tests {
         publish_location(&backend, &backend, "root", "/tmp/wf/root").unwrap();
 
         assert_eq!(
-            resolve_publish_owner(&backend, &backend, "leaf"),
+            resolve_publish_owner(&backend, &backend, "leaf").unwrap(),
             Some(("root".to_string(), PathBuf::from("/tmp/wf/root")))
         );
         assert_eq!(
-            resolve_publish_owner(&backend, &backend, "root"),
+            resolve_publish_owner(&backend, &backend, "root").unwrap(),
             Some(("root".to_string(), PathBuf::from("/tmp/wf/root")))
         );
 
         publish_location(&backend, &backend, "leaf", "/tmp/wf/leaf").unwrap();
         assert_eq!(
-            resolve_publish_owner(&backend, &backend, "leaf"),
+            resolve_publish_owner(&backend, &backend, "leaf").unwrap(),
             Some(("leaf".to_string(), PathBuf::from("/tmp/wf/leaf")))
         );
     }
@@ -314,7 +341,7 @@ mod tests {
             b"/tmp/wf/solo"
         );
         assert_eq!(
-            resolve_publish_location(&backend, &backend, "solo"),
+            resolve_publish_location(&backend, &backend, "solo").unwrap(),
             Some(PathBuf::from("/tmp/wf/solo"))
         );
         let (_, events) = backend.read_events("solo").unwrap();

@@ -893,6 +893,60 @@ impl<'a> StoreReads<'a> {
         Ok(out)
     }
 
+    /// [`TreeReads::locate`], calling `go_on` before each request to the
+    /// bucket and ending with its error. It looks for the session itself
+    /// under every prefix before it follows any pointer: a pointer outlives
+    /// the session it names, so one followed first could hide a live session
+    /// of that name under a later prefix.
+    pub(crate) fn locate_while(
+        &self,
+        name: &str,
+        near: &[Place],
+        go_on: impl Fn() -> Result<(), String>,
+    ) -> Result<Option<Place>, String> {
+        if !fleet::is_session_name(name) {
+            return Ok(None);
+        }
+        if self.local().exists(name) {
+            return Ok(Some(self.local_place(name)));
+        }
+        let Some(cloud) = self.bucket() else {
+            return Ok(None);
+        };
+        let mut prefixes: Vec<&str> = vec![cloud.workspace_prefix()];
+        for p in near {
+            if !prefixes.contains(&p.prefix.as_str()) {
+                prefixes.push(&p.prefix);
+            }
+        }
+        for prefix in prefixes {
+            if !fleet::is_workspace_prefix(prefix) {
+                continue;
+            }
+            go_on()?;
+            let state = format!("{prefix}/{name}/{}", state_file_name(name));
+            if get(cloud, &state, 1)?.is_some() {
+                return Ok(Some(Place::new(prefix, name)));
+            }
+        }
+        for p in near {
+            if !fleet::is_workspace_prefix(&p.prefix) {
+                continue;
+            }
+            go_on()?;
+            let root = fleet::dispatched_root(&p.prefix, &p.name);
+            for obj in list(cloud, &root)? {
+                let rest = obj.key.strip_prefix(&root).unwrap_or(&obj.key);
+                if let Ok((prefix, child)) = fleet::parse_pointer_key(rest) {
+                    if child == name {
+                        return Ok(Some(Place::new(prefix, child)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// [`TreeReads::locate`], then down the tree from the places of
     /// `near`, one level of dispatch pointers at a time and at most
     /// [`MAX_CLIMB`] levels: how a writer above a raiser (the root of its
@@ -993,45 +1047,7 @@ impl TreeReads for StoreReads<'_> {
     }
 
     fn locate(&self, name: &str, near: &[Place]) -> Result<Option<Place>, String> {
-        if !fleet::is_session_name(name) {
-            return Ok(None);
-        }
-        if self.local().exists(name) {
-            return Ok(Some(self.local_place(name)));
-        }
-        let Some(cloud) = self.bucket() else {
-            return Ok(None);
-        };
-        let mut prefixes: Vec<&str> = vec![cloud.workspace_prefix()];
-        for p in near {
-            if !prefixes.contains(&p.prefix.as_str()) {
-                prefixes.push(&p.prefix);
-            }
-        }
-        for prefix in prefixes {
-            if !fleet::is_workspace_prefix(prefix) {
-                continue;
-            }
-            let state = format!("{prefix}/{name}/{}", state_file_name(name));
-            if get(cloud, &state, 1)?.is_some() {
-                return Ok(Some(Place::new(prefix, name)));
-            }
-        }
-        for p in near {
-            if !fleet::is_workspace_prefix(&p.prefix) {
-                continue;
-            }
-            let root = fleet::dispatched_root(&p.prefix, &p.name);
-            for obj in list(cloud, &root)? {
-                let rest = obj.key.strip_prefix(&root).unwrap_or(&obj.key);
-                if let Ok((prefix, child)) = fleet::parse_pointer_key(rest) {
-                    if child == name {
-                        return Ok(Some(Place::new(prefix, child)));
-                    }
-                }
-            }
-        }
-        Ok(None)
+        self.locate_while(name, near, || Ok(()))
     }
 }
 

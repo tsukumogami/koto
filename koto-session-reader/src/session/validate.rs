@@ -35,6 +35,91 @@ pub fn validate_session_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A session name that can't be a folder's name, met where one is needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableSessionName {
+    pub name: String,
+}
+
+impl std::fmt::Display for UnusableSessionName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} isn't a name koto gives a session, so no file or object was looked up under it",
+            shown_name(&self.name)
+        )
+    }
+}
+
+impl std::error::Error for UnusableSessionName {}
+
+/// `name` for a message: on one line, quoted, with every character that
+/// doesn't print escaped ([`printed_start`]) and a long one cut.
+pub fn shown_name(name: &str) -> String {
+    const SHOWN: usize = 120;
+    let start = printed_start(name, SHOWN);
+    let more = if name.chars().nth(SHOWN).is_some() {
+        "..."
+    } else {
+        ""
+    };
+    format!("'{start}{more}'")
+}
+
+/// The first `most` characters of `text` for a message. One that doesn't
+/// print, such as a line end or a mark that turns the text's direction, is
+/// escaped: the text can come from a log or a bucket.
+#[doc(hidden)]
+pub fn printed_start(text: &str, most: usize) -> String {
+    let mut shown = String::new();
+    for c in text.chars().take(most) {
+        match c {
+            '\'' | '"' | '\\' => shown.push(c),
+            c => shown.extend(c.escape_debug()),
+        }
+    }
+    shown
+}
+
+/// Refuse `name` unless it is one koto gives a session
+/// ([`validate_session_id`]).
+///
+/// A name can come from a log or a listing another machine wrote, so every
+/// function that can fail asks this before it uses one. A function that
+/// can't builds its path with [`session_folder`].
+pub fn check_session_name(name: &str) -> Result<(), UnusableSessionName> {
+    validate_session_id(name).map_err(|_| UnusableSessionName {
+        name: name.to_string(),
+    })
+}
+
+/// What stands for a name that isn't a session's in a path or an object
+/// name. It holds a NUL, which no file system takes in a name, so a file
+/// call on such a path fails and reaches nothing.
+#[doc(hidden)]
+pub const NO_SESSION: &str = "not-a-session\0";
+
+/// `name` as one part of a path or of an object name: itself when it is a
+/// session's name, else [`NO_SESSION`].
+///
+/// The builders of paths and object names go through this, so a caller that
+/// passes on a recorded name unchecked gets a path that leads nowhere
+/// instead of one outside the store.
+#[doc(hidden)]
+pub fn session_part(name: &str) -> &str {
+    match validate_session_id(name) {
+        Ok(()) => name,
+        Err(_) => NO_SESSION,
+    }
+}
+
+/// The folder of the session `name` in the sessions directory `base`. For a
+/// name that isn't a session's, a path in `base` that no file call accepts.
+#[doc(hidden)]
+pub fn session_folder(base: &std::path::Path, name: &str) -> std::path::PathBuf {
+    base.join(session_part(name))
+}
+
 /// Longest context key the grammar accepts, in bytes.
 pub const MAX_CONTEXT_KEY_LEN: usize = 255;
 
@@ -147,6 +232,14 @@ pub fn unusable_context_key_reason(key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_in_a_message_is_one_short_quoted_line() {
+        assert_eq!(shown_name("a\n\u{1b}[2Jb"), "'a\\n\\u{1b}[2Jb'");
+        assert_eq!(shown_name("a\u{202e}b"), "'a\\u{202e}b'");
+        let long = shown_name(&"x".repeat(500));
+        assert!(long.len() < 130 && long.ends_with("...'"), "{long}");
+    }
 
     #[test]
     fn accepts_simple_name() {

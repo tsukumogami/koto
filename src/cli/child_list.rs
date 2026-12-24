@@ -757,6 +757,10 @@ pub enum RemovalCollection {
 /// in [`RemovalCollection::NotNeeded`], since there is then nothing this
 /// cleanup can record either; a lock or append that fails ends in
 /// [`RemovalCollection::Lost`].
+///
+/// A recorded parent that isn't a session's name is one of the things that
+/// can't be read. It is said in a warning, and the removal goes on: the
+/// session itself can still be cleaned up.
 pub fn collect_before_removal(backend: &dyn SessionBackend, child_name: &str) -> RemovalCollection {
     let Ok((child_header, child_events)) = backend.read_events(child_name) else {
         return RemovalCollection::NotNeeded;
@@ -764,6 +768,14 @@ pub fn collect_before_removal(backend: &dyn SessionBackend, child_name: &str) ->
     let Some(parent) = child_header.parent_workflow.clone() else {
         return RemovalCollection::NotNeeded;
     };
+    if let Err(e) =
+        crate::session::local::recorded_session_name(child_name, "parent_workflow", &parent)
+    {
+        if !parent.is_empty() {
+            eprintln!("warning: no parent was told of its result: {e}");
+        }
+        return RemovalCollection::NotNeeded;
+    }
     let find = |events: &[Event]| {
         uncollected_children(events)
             .into_iter()

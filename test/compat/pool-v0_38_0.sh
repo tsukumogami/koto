@@ -37,6 +37,10 @@
 # Needs bash and jq. Runs on Linux and macOS.
 set -euo pipefail
 
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURES="$SCRIPT_DIR/fixtures-pool"
 FLOOR_VERSION="0.38.0"
@@ -128,11 +132,11 @@ trap cleanup EXIT
 
 # koto_in BIN ARGS...: run BIN in the work dir with its own HOME, so the
 # koto root is $HOME_DIR/.koto, and with nothing from the caller's koto
-# environment.
+# environment. KOTO_HOME and KOTO_SESSION_* are gone since the top.
 UNSET=()
-for name in KOTO_HOME KOTO_SESSIONS_BASE KOTO_DECIDER KOTO_DECIDER_API_KEY \
+for name in KOTO_SESSIONS_BASE KOTO_DECIDER KOTO_DECIDER_API_KEY \
   KOTO_DECIDER_ENDPOINT KOTO_TICK_SESSION KOTO_POOL_HELD KOTO_POOL_ROOT \
-  CLAUDE_CODE_SESSION_ID $(env | sed -n 's/^\(KOTO_SESSION_[A-Z_]*\)=.*/\1/p'); do
+  CLAUDE_CODE_SESSION_ID; do
   UNSET+=(-u "$name")
 done
 koto_in() {

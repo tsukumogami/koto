@@ -458,3 +458,49 @@ fn packet(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
+
+/// [`pair`]'s tree widened to `n` children under its top anchor, each a copy
+/// in the bucket of the one child as it stands now, under its own name and
+/// session id. Planting copies keeps a wide tree from costing several koto
+/// runs a child.
+pub fn widen(p: &Pair, n: usize) {
+    copies(p, n, |own, _| own.to_string());
+}
+
+/// [`widen`], with each copy under a workspace prefix of its own, as
+/// children dispatched into a clone each have.
+pub fn widen_apart(p: &Pair, n: usize) {
+    copies(p, n, |own, i| format!("{}{i:04x}", &own[..own.len() - 4]));
+}
+
+/// `n` - 1 copies of the one child, the `i`th under `prefix_for(own, i)`
+/// where `own` is the child's prefix.
+fn copies(p: &Pair, n: usize, prefix_for: impl Fn(&str, usize) -> String) {
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    let own = format!("{bp}/{}/koto-{}.state.jsonl", p.child, p.child);
+    let log = String::from_utf8(p.s3.object(&own).expect("the child's state")).unwrap();
+    let header: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let id = header["session_id"].as_str().unwrap();
+    let objects: Vec<(String, String)> =
+        p.s3.keys()
+            .into_iter()
+            .filter(|k| k.contains(&p.child))
+            .map(|k| {
+                let body = String::from_utf8(p.s3.object(&k).unwrap()).unwrap();
+                (k, body)
+            })
+            .collect();
+    for i in 1..n {
+        let name = format!("{}-{i:03}", p.child);
+        let copy_id = format!("{}{i:04}", &id[..id.len() - 4]);
+        let prefix = prefix_for(&bp, i);
+        let rename = |s: &str| {
+            s.replace(&p.child, &name)
+                .replace(id, &copy_id)
+                .replace(&bp, &prefix)
+        };
+        for (key, body) in &objects {
+            p.s3.put(&rename(key), rename(body).as_bytes());
+        }
+    }
+}

@@ -1376,6 +1376,15 @@ fn a_copied_session_directory_or_a_hand_written_note_reads_remote() {
         .status()
         .unwrap();
     assert!(status.success());
+    // With the session's own copy of its template, so `next` runs there.
+    let log = copied
+        .join(RAISER)
+        .join(format!("koto-{RAISER}.state.jsonl"));
+    let log = std::fs::read_to_string(log).unwrap();
+    let first: Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    let cached = Path::new(first["payload"]["template_path"].as_str().unwrap());
+    let own = copied.join(RAISER).join(cached.file_name().unwrap());
+    std::fs::copy(cached, own).unwrap();
     let extra: [(&str, &Path); 2] = [("KOTO_HOME", &other), ("KOTO_SESSIONS_BASE", &copied)];
     let mut cmd = env.command(None, &["decisions", "show", ANSWERER, &id]);
     for (k, v) in &extra {

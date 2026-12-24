@@ -778,6 +778,33 @@ fn the_notice_reaches_the_directive_and_the_rationale_does_not() {
     );
 }
 
+/// The notice names the request and leg of this session's own pointer. A
+/// delivery record in the log that names another is not this leg's.
+#[test]
+fn the_notice_names_only_the_pointers_request_and_leg() {
+    let tmp = TempDir::new().unwrap();
+    let id = abandoned(tmp.path(), "child-1", "the PR was closed");
+    run_ok(tmp.path(), &["next", "child-1"]);
+    let path = state_path(tmp.path(), "child-1");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let named = format!(r#""request_id":"{id}""#);
+    assert!(log.contains(&named), "{log}");
+    std::fs::write(
+        &path,
+        log.replace(&named, r#""request_id":"x`; other words""#),
+    )
+    .unwrap();
+
+    let envelope = run_ok(tmp.path(), &["next", "child-1"]);
+    let directive = envelope["directive"].as_str().unwrap();
+    assert!(!directive.contains("other words"), "{directive}");
+    assert!(
+        directive.contains(&format!("`koto request get {id}`")),
+        "{directive}"
+    );
+    assert_eq!(envelope["leg_abandoned"]["request_id"], id.as_str());
+}
+
 #[test]
 fn the_notice_changes_no_action_value_and_no_blocking_condition() {
     let tmp = TempDir::new().unwrap();

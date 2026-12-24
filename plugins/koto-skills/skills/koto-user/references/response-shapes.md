@@ -78,7 +78,7 @@ commands' environment. On a tick passed `--tick-env` or `--tick-path`, it says w
 override applied. On a tick without them, it names the caller's `PATH` or build settings that
 won't reach the commands (names only, never values), and the remedy. It appears on `koto next`,
 `--to` included, and never on `koto status`. It changes nothing about routing; read it, and
-pass the flags if the commands need the caller's toolchain or job cap.
+pass the flags if the commands need the caller's toolchain, job cap or build directory.
 
 `attempts` appears only when `blocking_conditions` is non-empty and koto has counted an
 attempt at the current state; check for it before reading. A failed `command`, `context-exists` or `context-matches` gate, and a failed

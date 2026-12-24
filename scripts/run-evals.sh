@@ -50,6 +50,12 @@
 set -uo pipefail
 # Note: no set -e; we handle errors explicitly for --all resilience
 
+# The caller's koto settings could point an eval's koto at a real bucket; the
+# session gets a koto root of its own below. KOTO_SESSIONS_BASE, which a koto
+# gate sets, would move the sessions back out of that root.
+# tests/script_koto_env.rs keeps this line.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_) KOTO_SESSIONS_BASE; do unset "$name"; done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # RUN_EVALS_PLUGINS_DIR is a test seam for scripts/run-evals_test.sh, which
@@ -356,13 +362,16 @@ Follow the skill-creator workflow for running and evaluating test cases:
 
 Put every file you and your agents create inside the repository at $REPO_ROOT or
 the scratch directory $scratch: the Write and Edit tools are denied anywhere
-else, and your TMPDIR is the scratch directory. Tools the evals run (koto, gh)
-keep their own state where they normally do.
+else, and your TMPDIR is the scratch directory. A koto the evals run keeps its
+state there too (KOTO_HOME); gh keeps its own where it normally does.
 
 This is iteration $iteration for the $skill_name skill.
 PROMPT
 )"
-  (cd "$REPO_ROOT" && TMPDIR="$scratch" claude -p "$prompt" --model "$EVAL_MODEL" \
+  # HOME stays the caller's, for claude's login, so koto needs a root of its
+  # own to stay out of ~/.koto and any cloud backend set in its config.toml.
+  mkdir "$scratch/koto-home" || return 3
+  (cd "$REPO_ROOT" && TMPDIR="$scratch" KOTO_HOME="$scratch/koto-home" claude -p "$prompt" --model "$EVAL_MODEL" \
     --permission-mode "$PERMISSION_MODE" --allowedTools Bash --add-dir "$scratch" \
     --output-format stream-json --verbose >"$transcript") || claude_exit=$?
   rm -rf "$scratch"
