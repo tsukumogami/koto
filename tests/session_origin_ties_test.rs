@@ -589,6 +589,21 @@ fn a_dispatcher_that_never_changed_and_a_change_not_known_read_differently() {
             "unknown lead dispatcher change not readable -"
         ]
     );
+
+    // One whose payload koto can't parse at all.
+    append(
+        dir,
+        "anchor-worker",
+        &serde_json::json!({
+            "timestamp": "2099-01-02T00:00:00.000Z",
+            "type": "dispatcher_corrected",
+            "payload": {"old": 7},
+        }),
+    );
+    assert_eq!(
+        shown(&ties(dir, "anchor-worker"))[2..],
+        ["unknown null dispatcher change not readable -"]
+    );
 }
 
 /// A link written by hand is a tie of unknown kind, with the time its body
@@ -817,6 +832,116 @@ fn a_clear_beside_a_log_that_cant_be_read_names_no_predecessor() {
     );
 }
 
+/// Resuming a conversation another process opened, inside a process that
+/// already had an anchor, puts both in one agent session: the resumed one
+/// leads back to the other, and so does what a `/clear` opens after it.
+#[test]
+fn a_conversation_resumed_in_a_process_leads_back_to_its_earlier_anchor() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "lead", "startup", &token(100), None);
+    open(dir, "other", "startup", &token(101), None);
+    open(dir, "old", "startup", &token(150), Some("anchor-lead"));
+    open(dir, "manager-1", "startup", &manager, None);
+    open(dir, "old", "resume", &manager, Some("anchor-lead"));
+    correct(dir, "anchor-old", "anchor-lead", "anchor-other");
+    assert_eq!(
+        shown(&ties(dir, "anchor-old")),
+        [
+            "dispatch lead - -",
+            "succession manager-1 skipped -",
+            "correction other - lead"
+        ]
+    );
+    assert!(ties(dir, "anchor-manager-1").is_empty());
+    open(dir, "manager-2", "clear", &manager, None);
+    assert_eq!(
+        shown(&ties(dir, "anchor-manager-2")),
+        ["succession manager-1 clear -", "succession old skipped -"]
+    );
+}
+
+/// A conversation resumed by a process of its own has nothing before it.
+#[test]
+fn a_conversation_resumed_in_a_new_process_gains_no_tie() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "manager-1", "startup", &token(200), None);
+    open(dir, "manager-1", "resume", &token(201), None);
+    open(dir, "manager-1", "compact", &token(201), None);
+    assert!(ties(dir, "anchor-manager-1").is_empty());
+}
+
+/// `--source startup` says the process just began. Another anchor it opened
+/// before says otherwise, and is shown.
+#[test]
+fn an_earlier_anchor_of_the_process_is_shown_whatever_the_source_says() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(
+        dir,
+        "manager-2",
+        "startup",
+        &manager,
+        Some("anchor-manager-1"),
+    );
+    assert_eq!(
+        shown(&ties(dir, "anchor-manager-2")),
+        ["succession manager-1 skipped -", "dispatch manager-1 - -"]
+    );
+}
+
+/// A resume under a new id is linked to the anchor of the conversation that
+/// was written to last. One opened after that anchor is still shown.
+#[test]
+fn a_resume_under_a_new_id_shows_the_anchor_it_passed_over() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let resume = |name: &str, source: &str, pid: u32| {
+        koto(
+            dir,
+            &[
+                "session",
+                "anchor",
+                "open",
+                &format!("--harness-session={name}"),
+                &format!("--source={source}"),
+                &format!("--process={}", token(pid)),
+                "--transcript-path=/scratch/talk.jsonl",
+                "--observed-key=talk-key",
+            ],
+        );
+    };
+    resume("talk", "startup", 200);
+    koto(
+        dir,
+        &[
+            "session",
+            "anchor",
+            "close",
+            "--key=talk-key",
+            "--harness-session=talk",
+        ],
+    );
+    resume("talk", "resume", 201);
+    append(
+        dir,
+        "anchor-talk",
+        &serde_json::json!({
+            "type": "context_added",
+            "payload": {"key": "note", "hash": "x", "size": 1},
+        }),
+    );
+    resume("talk-again", "resume", 202);
+    assert_eq!(
+        shown(&ties(dir, "anchor-talk-again")),
+        ["succession talk resume -", "succession talk-s2 skipped -"]
+    );
+}
+
 // ===== From a second machine =====
 
 /// The two homes share a bucket and a workspace prefix; the second holds no
@@ -827,9 +952,13 @@ mod second_machine {
     use crate::fleet_home::{Home, Out, BUCKET};
 
     fn open(home: &Home, name: &str, source: &str, by: Option<&str>) {
+        open_in(home, name, source, &process(), by);
+    }
+
+    fn open_in(home: &Home, name: &str, source: &str, process: &str, by: Option<&str>) {
         let harness = format!("--harness-session={name}");
         let source = format!("--source={source}");
-        let process = format!("--process={}", process());
+        let process = format!("--process={process}");
         let by = by.map(|b| format!("--dispatched-by={b}"));
         let mut args = vec!["session", "anchor", "open", &harness, &source, &process];
         args.extend(by.as_deref());
@@ -874,31 +1003,55 @@ mod second_machine {
             ["succession manager-1 clear -", "dispatch lead - -"]
         );
         assert!(!b.home.join(".koto/sessions/anchor-manager-2").exists());
-        assert_eq!(ties(&b, "anchor-manager-2"), here);
+        // The same two, and that it couldn't look for others.
+        let mut there = ties(&b, "anchor-manager-2");
+        assert_eq!(
+            shown(&there)[1],
+            "unknown null skipped anchors not checked -"
+        );
+        there.remove(1);
+        assert_eq!(there, here);
         assert_eq!(ties(&b, "anchor-manager-1"), ties(&a, "anchor-manager-1"));
     }
 
-    /// The first anchor was written to before the last `/clear`, so an older
-    /// koto may have passed one over, and the second machine can't check.
+    /// The conversation resumed before the `/clear` is shown where it
+    /// happened. Its log isn't on the second machine, which says that one
+    /// may be missing.
     #[test]
-    fn it_says_when_a_skipped_anchor_cant_be_ruled_out() {
+    fn it_says_that_skipped_anchors_werent_checked() {
         let s3 = FakeS3::start(BUCKET);
         let (a, b) = homes(&s3);
-        open(&a, "manager-1", "startup", Some("anchor-lead"));
-        open(&a, "manager-1", "resume", Some("anchor-lead"));
-        open(&a, "manager-2", "clear", Some("anchor-lead"));
+        open_in(&a, "old", "startup", &token(150), None);
+        open(&a, "manager-1", "startup", None);
+        open(&a, "old", "resume", None);
+        open(&a, "manager-2", "clear", None);
         assert_eq!(
             shown(&ties(&a, "anchor-manager-2")),
-            ["succession manager-1 clear -", "dispatch lead - -"]
+            ["succession manager-1 clear -", "succession old skipped -"]
         );
+        for (anchor, first) in [
+            ("anchor-manager-2", Some("succession manager-1 clear -")),
+            ("anchor-old", None),
+        ] {
+            let mut want: Vec<&str> = first.into_iter().collect();
+            want.push("unknown null skipped anchors not checked -");
+            assert_eq!(shown(&ties(&b, anchor)), want, "{anchor}");
+        }
+    }
+
+    /// An anchor opened by hand under its own earlier one, whose log the
+    /// second machine reads because the anchor names it.
+    #[test]
+    fn it_recognises_a_dispatcher_of_the_same_process() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", None);
+        open(&a, "manager-2", "startup", Some("anchor-manager-1"));
         assert_eq!(
             shown(&ties(&b, "anchor-manager-2")),
-            [
-                "succession manager-1 clear -",
-                "unknown null skipped anchors not checked -",
-                "dispatch lead - -"
-            ]
+            ["succession manager-1 skipped -", "dispatch manager-1 - -"]
         );
+        assert_eq!(ties(&b, "anchor-manager-2"), ties(&a, "anchor-manager-2"));
     }
 
     /// An anchor whose log can't be read is a failed command, never an

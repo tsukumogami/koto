@@ -256,9 +256,9 @@ anchor's log already records; Key Interfaces has its shape.
   `unknown` entry with a fixed reason, never a `dispatch` inferred from a
   link. An `unknown` entry with no peer says a tie may be missing.
 - *No predecessor against one not known.* The creating event records how the
-  session started. An anchor that began with `startup` has none before it and
-  shows nothing. One that began with a `/clear`, a resume or a compaction and
-  names no predecessor shows `predecessor not recorded`.
+  session started. An anchor that began with `startup` and names no predecessor
+  shows nothing. One that began any other way, or that was opened again after
+  the first of its name was removed, shows `predecessor not recorded`.
 
 **A skipped anchor.** Up to koto 0.61, a `/clear` was linked to the anchor of
 its process whose log was written to last. A resume or a correction of an older
@@ -267,18 +267,40 @@ newer one. A `/clear` now follows the anchor created last, by the time in its
 creating event, and names nobody when two were created at the same time or a
 candidate's log can't be read.
 
-Stores written before that keep the gap, and the read finds it. The anchors one
-agent process opens carry the same process digest, so an anchor with this
-anchor's digest that the process opened first, and that following recorded
-predecessors doesn't reach, was passed over. It's listed as a `succession` with
-the reason `skipped`, on the first anchor opened after it. The recorded
-predecessor stays listed, because it is an earlier anchor of the same session
-too. This compares logs on the machine that created the anchor, where all of
-one process's anchors are. Another machine has only what it copied, so there
-the read looks at the predecessor's log instead. If its conversation was
-continued, its dispatcher changed or a link was added to it before the new
-anchor opened, a skip was possible and an `unknown` entry says `skipped anchors
-not checked`. If not, none was possible and the list is complete.
+An event names one predecessor at most, so an agent session can still have an
+earlier anchor that no event leads to:
+
+- one passed over in a store an older koto wrote
+- the one a process had before it resumed another process's conversation in
+  place, which adds a `continued` event and no predecessor
+- that resumed conversation, after the next `/clear`
+- one opened by hand with `--source startup` in a process that already had one
+- one passed over by a resume under a new id, which follows the anchor of the
+  conversation written to last
+
+The read finds these. The anchors one agent process opens or resumes carry the
+same process digest, and those of one conversation the same transcript digest.
+For each time an anchor joined a session, when it was created or when another
+process resumed it, the read looks for anchors that joined the same session
+earlier and that following recorded predecessors doesn't reach. Each is listed
+as a `succession` with the reason `skipped`, since that time, on the first
+anchor that joined after it. When a conversation was resumed in each of two
+processes, two anchors can name each other, so a reader that follows
+successions has to remember where it has been.
+
+The read compares logs on the machine that created the anchor, where the
+process ran. When it can't, an `unknown` entry says `skipped anchors not
+checked`: on another machine, beside a log that can't be read, or when the
+event names no process. An anchor created at `startup` is the exception.
+`startup` says that the process had just begun, and koto believes it unless a
+log shows an earlier anchor. Another machine still reads the log of the
+dispatcher such an anchor names, so one opened by hand under its own earlier
+anchor is recognised there too. Without the exception, every worker's answer
+from another machine would hold an `unknown` entry.
+
+The comparison reads every anchor's log on the machine, as a `/clear` does for
+those changed since its process started, so the verb's time grows with the
+number of anchors kept.
 
 *Alternative: keep choosing by the last write, and record the anchors passed
 over.* It needs a new field in the event and leaves every reader to put the
@@ -560,6 +582,11 @@ environment trust the hook already extends.
   at the live successor.
 - A skipped anchor that was since removed leaves nothing to find it by, so its
   successor's ties read as complete.
+- From another machine, an anchor opened by hand with `--source startup` whose
+  own earlier anchor isn't its dispatcher reads as having none before it.
+- A resume in place on a machine other than the one that created the anchor
+  isn't told apart from one on that machine, so an earlier anchor there is
+  missed when the ties are read where the anchor was created.
 - After the shirabe step retires, the dispatcher a decision record reads
   names the coordinator's anchor rather than its workflow run, until a reader
   walks from that anchor to its sessions.

@@ -74,17 +74,20 @@ pub const REASON_LINK_NOT_FOUND: &str = "link not found";
 /// root.
 pub const REASON_LEGACY: &str = "recorded before koto tracked origin";
 
-/// On a succession: the anchor belongs to the same agent process and was
-/// opened earlier, and nothing the new anchor recorded leads back to it. An
-/// older koto named the anchor written to last as the one before a `/clear`,
-/// which passed over a newer one.
+/// On a succession: the anchor belongs to the same agent process, or on a
+/// resume to the same conversation, and was opened earlier, and nothing the
+/// new anchor recorded leads back to it. A conversation resumed inside a
+/// process that already had an anchor gives one, and so does a `/clear` by
+/// an older koto, which named the anchor written to last and passed over a
+/// newer one.
 pub const REASON_SKIPPED: &str = "skipped";
-/// The anchor was opened by a `/clear` or a resume, and its creating event
-/// names no anchor before it.
+/// The anchor didn't begin with a plain `startup`, or it was opened again
+/// after the first of its name was removed, and its creating event names no
+/// anchor before it.
 pub const REASON_PREDECESSOR_NOT_RECORDED: &str = "predecessor not recorded";
-/// An anchor between this one and its recorded predecessor may have been
-/// passed over, and the logs that would show it aren't on this machine or
-/// can't be read.
+/// The same agent session may have had an earlier anchor that isn't listed:
+/// the logs that would show it aren't on this machine or can't be read, or
+/// the anchor doesn't say which process opened it.
 pub const REASON_SKIP_NOT_CHECKED: &str = "skipped anchors not checked";
 /// A dispatched-by link that nothing the session recorded accounts for, as
 /// `koto session link` writes one.
@@ -767,6 +770,8 @@ fn anchor_ties<S: OriginStore>(
     let linked = peers_of(store, anchor, LinkKind::DispatchedBy)?;
     let mut ties = Vec::new();
     let mut explained: Vec<&str> = Vec::new();
+    // Ties the log doesn't give in order, each put where its own time falls.
+    let mut loose = Vec::new();
 
     if let Some((started, at)) = creating(events) {
         let since = || Some(at.to_string());
@@ -780,7 +785,9 @@ fn anchor_ties<S: OriginStore>(
                 Tie::new(TieKind::Unknown, None, since()).because(REASON_PREDECESSOR_NOT_RECORDED),
             );
         }
-        ties.extend(skipped(store, anchor, events)?);
+        let (before, later) = skipped(store, anchor, events);
+        ties.extend(before);
+        loose.extend(later);
 
         let named = match &started.origin {
             Some(AnchorOrigin::Dispatched { dispatcher }) => Ok(Some(dispatcher)),
@@ -850,8 +857,7 @@ fn anchor_ties<S: OriginStore>(
         }
     }
 
-    // Links nothing above accounts for, each put where its own time falls.
-    let mut loose = Vec::new();
+    // Links nothing above accounts for.
     for peer in linked.iter().filter(|p| !explained.contains(&p.as_str())) {
         let at = link_body(store, anchor, LinkKind::DispatchedBy, peer)?.map(|b| b.at);
         loose.push(Tie::new(TieKind::Unknown, peer.clone(), at).because(REASON_LINK_UNEXPLAINED));
@@ -880,114 +886,118 @@ fn anchor_ties<S: OriginStore>(
     Ok(ties)
 }
 
-/// Another anchor of the process that opened the one asked about.
-struct Sibling {
-    name: String,
-    /// When the anchor was created, and whether this process created it.
-    created: Option<SystemTime>,
-    created_here: bool,
-    /// When this process first opened it.
-    joined: SystemTime,
+/// A time `anchor` joined an agent session that may have had other anchors
+/// before: it was created, or a process other than its creator resumed it.
+struct Join<'a> {
+    /// The digest that session's anchors share: the process's, or the
+    /// transcript's on a resume under a new id. `None` when none was given.
+    key: Option<&'a str>,
+    at: &'a str,
+    /// The anchor was created at `startup`, which says that the process had
+    /// just begun. It's believed unless a log shows an earlier anchor.
+    startup: bool,
 }
 
-/// The anchors the process that opened `anchor` had opened before it and
-/// that nothing recorded leads back to, each as a succession of reason
-/// [`REASON_SKIPPED`]; and an unknown tie when one may exist that this
-/// machine can't see.
-///
-/// An anchor that a later one of the same process was opened after is left
-/// to that later one, so going back anchor by anchor passes each once. The
-/// logs compared are this machine's copies: an agent process and the anchors
-/// it opens are on one machine, so nothing is missed where `anchor` was
-/// created, and elsewhere [`may_have_skipped`] says whether it matters.
-fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> anyhow::Result<Vec<Tie>> {
-    let Some((started, at)) = creating(events) else {
-        return Ok(Vec::new());
-    };
-    let (Some(process), Some(opened)) = (&started.process, time(at)) else {
-        return Ok(Vec::new());
-    };
-    // The process's first anchor has none before it.
-    if started.source == "startup" {
-        return Ok(Vec::new());
+fn joins(events: &[Event]) -> Vec<Join<'_>> {
+    let mut found: Vec<Join> = Vec::new();
+    for event in events {
+        let EventPayload::AnchorStarted(s) = &event.payload else {
+            continue;
+        };
+        let created = s.opened != "continued";
+        let key = s.process.as_deref();
+        // A compaction stays in the process it happens in.
+        let known = found.iter().any(|j| j.key == key) || s.source == "compact";
+        if created || !known {
+            found.push(Join {
+                key,
+                at: &event.timestamp,
+                startup: created && s.source == "startup",
+            });
+        }
+        if created && s.source == "resume" && s.transcript.is_some() {
+            found.push(Join {
+                key: s.transcript.as_deref(),
+                at: &event.timestamp,
+                startup: false,
+            });
+        }
     }
+    found
+}
 
+/// The earlier anchors of the agent sessions `anchor` was part of that
+/// nothing recorded leads back to, each as a succession of reason
+/// [`REASON_SKIPPED`]; and an unknown tie when there may be one that this
+/// machine can't see. First those from when `anchor` was created, then those
+/// from when it was resumed later.
+///
+/// An anchor that a later one joined the session after is left to that later
+/// one, so going back anchor by anchor passes each once. The logs compared
+/// are this machine's copies. An agent process and the anchors it opens are
+/// on one machine, taken to be the one `anchor` was created on, so elsewhere
+/// the copies can show an earlier anchor but not that there is none.
+fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> (Vec<Tie>, Vec<Tie>) {
+    let joins = joins(events);
     let session_dir = store.session_dir(anchor);
     let base = session_dir.parent().unwrap_or(&session_dir);
-    let (siblings, mut complete) = siblings(base, anchor, process);
     let created_on = events.iter().find_map(|e| match &e.payload {
         EventPayload::WorkflowInitialized { machine, .. } => machine.as_deref(),
         _ => None,
     });
-    if created_on != Some(crate::session::version::machine_name().as_str()) {
-        complete = !may_have_skipped(store, started, opened);
-    }
-
-    let reached = chain(base, started.predecessor.as_deref());
-    let since = Some(at.to_string());
-    let mut ties = Vec::new();
-    for s in siblings.iter().filter(|s| s.joined <= opened) {
-        let taken_over = siblings.iter().any(|m| {
-            m.created_here
-                && m.name != s.name
-                && m.created.is_some_and(|c| s.joined < c && c < opened)
-        });
-        if taken_over || reached.contains(&s.name) {
-            continue;
-        }
-        if s.joined == opened {
-            // Opened in the same instant: which came first isn't known.
-            complete = false;
-            continue;
-        }
-        ties.push((
-            s.joined,
-            Tie::new(TieKind::Succession, s.name.clone(), since.clone()).because(REASON_SKIPPED),
-        ));
-    }
-    ties.sort_by_key(|(joined, _)| *joined);
-    let mut ties: Vec<Tie> = ties.into_iter().map(|(_, t)| t).collect();
-    if !complete {
-        ties.push(Tie::new(TieKind::Unknown, None, since).because(REASON_SKIP_NOT_CHECKED));
-    }
-    Ok(ties)
-}
-
-/// Whether the `/clear` that opened an anchor at `opened` may have passed
-/// one over, judged from its predecessor's log alone. That takes a write to
-/// the predecessor after a newer anchor was opened: its conversation
-/// continued, its dispatcher changed or a link was added. A predecessor that
-/// can't be read may have had one.
-fn may_have_skipped<S: OriginStore>(
-    store: &S,
-    started: &AnchorStarted,
-    opened: SystemTime,
-) -> bool {
-    let Some(predecessor) = &started.predecessor else {
-        // The tie that says no predecessor was recorded covers this.
-        return false;
-    };
-    let Ok((_, events)) = store.read_events(predecessor) else {
-        return true;
-    };
-    let Some((created, _)) = creating(&events) else {
-        return true;
-    };
-    let own = [&created.predecessor, &created.dispatched_by].map(|peer| {
-        peer.as_ref()
-            .map(|p| links::link_key(LinkKind::DispatchedBy, p))
-    });
-    events.iter().any(|e| {
-        let written = match &e.payload {
-            EventPayload::AnchorStarted(s) => s.opened == "continued",
-            EventPayload::DispatcherCorrected(_) => true,
-            EventPayload::ContextAdded { key, .. } => {
-                key.starts_with(links::LINKS_PREFIX) && !own.contains(&Some(key.clone()))
+    let here = created_on == Some(crate::session::version::machine_name().as_str());
+    let keys: Vec<&str> = joins.iter().filter_map(|j| j.key).collect();
+    let (mut logs, readable) = logs_with(base, anchor, &keys);
+    let started = creating(events).map(|(s, _)| s);
+    if let (false, Some(named)) = (here, started.and_then(|s| s.dispatched_by.as_deref())) {
+        // The one other anchor whose name this machine has: an anchor opened
+        // by hand can name its own session's earlier one.
+        if !logs.iter().any(|(name, _)| name == named) {
+            if let Ok((_, events)) = store.read_events(named) {
+                logs.push((named.to_string(), starts_of(&events)));
             }
-            _ => false,
-        };
-        written && time(&e.timestamp).is_none_or(|at| at <= opened)
-    })
+        }
+    }
+
+    let mut reached = chain(base, started.and_then(|s| s.predecessor.as_deref()));
+    let (mut before, mut later) = (Vec::new(), Vec::new());
+    let mut said = false;
+    for join in &joins {
+        let since = || Some(join.at.to_string());
+        let mut ties = Vec::new();
+        let mut complete = join.startup || (here && readable && join.key.is_some());
+        if let (Some(key), Some(at)) = (join.key, time(join.at)) {
+            let (siblings, parsed) = siblings(&logs, key);
+            complete &= join.startup || parsed;
+            for (name, joined) in siblings.iter().filter(|(_, joined)| *joined <= at) {
+                let taken_over = siblings.iter().any(|(_, j)| joined < j && *j < at);
+                if taken_over || reached.iter().any(|r| r == name) {
+                    continue;
+                }
+                if *joined == at {
+                    // In the same instant: which came first isn't known.
+                    complete = false;
+                    continue;
+                }
+                reached.push(name.to_string());
+                ties.push(
+                    Tie::new(TieKind::Succession, name.to_string(), since())
+                        .because(REASON_SKIPPED),
+                );
+            }
+        }
+        // Once is enough: it says that the list may be short.
+        if !complete && !said {
+            said = true;
+            ties.push(Tie::new(TieKind::Unknown, None, since()).because(REASON_SKIP_NOT_CHECKED));
+        }
+        if join.at == joins[0].at {
+            before.extend(ties);
+        } else {
+            later.extend(ties);
+        }
+    }
+    (before, later)
 }
 
 /// An anchor's log as this machine holds it, or `None` when there is none.
@@ -1000,7 +1010,7 @@ fn local_log(base: &Path, name: &str) -> Option<std::io::Result<String>> {
 
 /// The `anchor_started` events in `log`, with their times. A line that names
 /// the event and can't be parsed is `None`.
-fn starts(log: &str) -> impl Iterator<Item = Option<(AnchorStarted, SystemTime)>> + '_ {
+fn starts(log: &str) -> impl Iterator<Item = Start> + '_ {
     log.lines()
         .skip(1)
         .filter(|l| l.contains(ANCHOR_STARTED))
@@ -1019,55 +1029,69 @@ fn starts(log: &str) -> impl Iterator<Item = Option<(AnchorStarted, SystemTime)>
         })
 }
 
-/// The other anchors under `base` that `process` opened, and whether every
-/// log there could be read.
-fn siblings(base: &Path, anchor: &str, process: &str) -> (Vec<Sibling>, bool) {
+/// An `anchor_started` event with its time, or `None` for one that can't be
+/// read.
+type Start = Option<(AnchorStarted, SystemTime)>;
+
+fn starts_of(events: &[Event]) -> Vec<Start> {
+    events
+        .iter()
+        .filter_map(|e| match &e.payload {
+            EventPayload::AnchorStarted(s) => Some(Some(s.clone()).zip(time(&e.timestamp))),
+            EventPayload::Unknown { type_name, .. } if type_name == ANCHOR_STARTED => Some(None),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The starts of each other anchor under `base` whose log holds one of
+/// `keys`, and whether every log there could be read.
+fn logs_with(base: &Path, anchor: &str, keys: &[&str]) -> (Vec<(String, Vec<Start>)>, bool) {
     let Ok(entries) = std::fs::read_dir(base) else {
         return (Vec::new(), false);
     };
-    let (mut found, mut complete) = (Vec::new(), true);
-    for entry in entries.flatten() {
+    let (mut found, mut readable) = (Vec::new(), true);
+    for entry in entries {
+        let Ok(entry) = entry else {
+            readable = false;
+            continue;
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
         if name == anchor || !name.starts_with(ANCHOR_PREFIX) || name.ends_with(CLOSED_SUFFIX) {
             continue;
         }
-        let log = match local_log(base, &name) {
-            None => continue,
-            Some(Ok(log)) => log,
-            Some(Err(_)) => {
-                complete = false;
-                continue;
+        match local_log(base, &name) {
+            Some(Ok(log)) if keys.iter().any(|k| log.contains(k)) => {
+                found.push((name, starts(&log).collect()));
             }
-        };
-        if !log.contains(process) {
-            continue;
-        }
-        let (mut created, mut created_here, mut joined) = (None, false, None);
-        for start in starts(&log) {
-            let Some((s, at)) = start else {
-                complete = false;
-                continue;
-            };
-            let ours = s.process.as_deref() == Some(process);
-            if created.is_none() && s.opened != "continued" {
-                (created, created_here) = (Some(at), ours);
-            }
-            if ours && joined.is_none() {
-                joined = Some(at);
-            }
-        }
-        if let Some(joined) = joined {
-            found.push(Sibling {
-                name,
-                created,
-                created_here,
-                joined,
-            });
+            Some(Err(_)) => readable = false,
+            _ => {}
         }
     }
-    (found, complete)
+    (found, readable)
+}
+
+/// The anchors among `logs` that belong to the agent session `key` names,
+/// oldest first, each with when it joined; and whether every start in them
+/// could be read.
+fn siblings<'a>(logs: &'a [(String, Vec<Start>)], key: &str) -> (Vec<(&'a str, SystemTime)>, bool) {
+    let ours = |s: &AnchorStarted| {
+        s.process.as_deref() == Some(key) || s.transcript.as_deref() == Some(key)
+    };
+    let mut found: Vec<(&str, SystemTime)> = logs
+        .iter()
+        .filter_map(|(name, starts)| {
+            let (_, at) = starts.iter().flatten().find(|(s, _)| ours(s))?;
+            Some((name.as_str(), *at))
+        })
+        .collect();
+    found.sort_by_key(|(_, joined)| *joined);
+    let parsed = logs
+        .iter()
+        .all(|(_, starts)| starts.iter().all(Option::is_some));
+    (found, parsed)
 }
 
 /// The anchors reached from `from` by each one's recorded predecessor, as

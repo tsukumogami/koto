@@ -1474,8 +1474,9 @@ fn an_older_record_is_a_dispatch_only_when_it_names_one_and_the_link_is_there() 
     );
 }
 
-/// A tie whose link the open couldn't write, and one it wasn't given a valid
-/// name for, both keep the reason `origin` gives.
+/// A dispatcher the open wasn't given a valid name for, and one whose link it
+/// couldn't write, both keep the reason `origin` gives, the second even when a
+/// later change names it as the dispatcher before.
 #[test]
 fn an_unrecorded_origin_is_an_unknown_tie_with_its_reason() {
     let (_tmp, b) = backend();
@@ -1487,6 +1488,30 @@ fn an_unrecorded_origin_is_an_unknown_tie_with_its_reason() {
         report(&b, "anchor-a").ties,
         [unknown(None, ORIGIN_MALFORMED, Some(CREATED))]
     );
+
+    let by_lead = serde_json::json!({
+        "dispatched_by": "anchor-lead",
+        "origin": {"state": "dispatched", "dispatcher": "anchor-lead"},
+    });
+    make_anchor(&b, "anchor-b", &[started("new", by_lead)]);
+    let failed = EventPayload::OriginUnrecorded(crate::engine::types::OriginUnrecorded {
+        named: "anchor-lead".to_string(),
+        reason: ORIGIN_LINK_FAILED.to_string(),
+    });
+    b.append_event("anchor-b", &failed, CREATED).unwrap();
+    let lost = unknown(Some("anchor-lead"), ORIGIN_LINK_FAILED, Some(CREATED));
+    assert_eq!(report(&b, "anchor-b").ties, std::slice::from_ref(&lost));
+    let changed = EventPayload::DispatcherCorrected(
+        serde_json::from_value(serde_json::json!({
+            "old": "anchor-lead", "new": "anchor-other", "cause": "correction",
+        }))
+        .unwrap(),
+    );
+    b.append_event("anchor-b", &changed, CREATED).unwrap();
+    let ties = report(&b, "anchor-b").ties;
+    assert_eq!(ties.len(), 2, "{ties:?}");
+    assert_eq!(ties[0], lost);
+    assert_eq!(ties[1].kind, TieKind::Correction);
 }
 
 /// The anchor a run was held by is gone, so what stood above it isn't known.
