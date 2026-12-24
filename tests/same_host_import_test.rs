@@ -1267,6 +1267,20 @@ fn sleep_until(at_ms: i64) {
     }
 }
 
+/// Set every event's timestamp in `name`'s local log to `ago` before now.
+fn set_event_times_back(h: &Host, name: &str, ago: std::time::Duration) {
+    let path = h.state_path(name);
+    let at = koto::engine::types::iso8601_at(std::time::SystemTime::now() - ago);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for line in lines.iter_mut().skip(1) {
+        let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+        event["timestamp"] = at.as_str().into();
+        *line = serde_json::to_string(&event).unwrap();
+    }
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+}
+
 /// The timestamp of the last event in `name`'s local log, in milliseconds.
 fn last_event_ms(h: &Host, name: &str) -> i64 {
     let log = std::fs::read_to_string(h.state_path(name)).unwrap();
@@ -1416,15 +1430,23 @@ fn a_held_by_naming_an_open_anchor_here_is_kept_whatever_its_workspace() {
 #[test]
 fn a_held_by_naming_a_closed_or_migrated_anchor_is_rewritten_to_the_importers() {
     // Closed: the anchor was imported first, from a bare shell, and has
-    // idled out since its import.
+    // idled out since its import. Its times are set back rather than waited
+    // for: the import judges the importer's anchor by the same idle period,
+    // so a short one could close that anchor too on a slow machine.
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3);
     let x = open_anchor(&h, &h.a, "X", Some("K-X"));
     start(&h, &h.a, "s", &[], &[("KOTO_ANCHOR", x.as_str())]);
     import(&h, &h.b, &x, &h.a, None, &[]);
-    let imported_at = last_event_ms(&h, &x);
+    let hour = [("KOTO_RETENTION_IDLE_PERIOD", "1h")];
+    let alive = |name: &str| {
+        let v = ok(&h, &h.b, &["session", "hierarchy", name, "--json"], &hour).json();
+        member(&v, name)["alive"].clone()
+    };
+    assert_eq!(alive(&x), true, "open until its times are set back");
+    set_event_times_back(&h, &x, std::time::Duration::from_secs(2 * 3600));
+    assert_eq!(alive(&x), false, "closed by its idle period");
     let imp = open_anchor(&h, &h.b, "IMP", None);
-    sleep_until(imported_at + 1300);
     let before = objects(&s3, &h.a, "s");
     import(
         &h,
@@ -1432,10 +1454,7 @@ fn a_held_by_naming_a_closed_or_migrated_anchor_is_rewritten_to_the_importers() 
         "s",
         &h.a,
         None,
-        &[
-            ("KOTO_ANCHOR", imp.as_str()),
-            ("KOTO_RETENTION_IDLE_PERIOD", "1s"),
-        ],
+        &[("KOTO_ANCHOR", imp.as_str()), hour[0]],
     );
     assert!(link(&h, "s", "held-by", &x).is_none());
     let held = link(&h, "s", "held-by", &imp).expect("rewritten to the importer");
@@ -1593,12 +1612,26 @@ fn an_imported_anchor_holds_what_it_held_until_it_idles_out() {
         .unwrap(),
         body
     );
-    let fast = [
-        ("KOTO_RETENTION_IDLE_PERIOD", "3s"),
-        ("KOTO_RETENTION_KEEP", "3s"),
-        ("KOTO_RETENTION_STALE_AFTER", "1h"),
-    ];
-    let hierarchy = ok(&h, &h.b, &["session", "hierarchy", "b", "--json"], &fast).json();
+    // Each step below runs with settings that hold however long after the
+    // import it runs: an hour where the time must not have passed, a second
+    // where it must have.
+    let settings = |idle: &'static str, keep: &'static str| {
+        [
+            ("KOTO_RETENTION_IDLE_PERIOD", idle),
+            ("KOTO_RETENTION_KEEP", keep),
+            ("KOTO_RETENTION_STALE_AFTER", "2h"),
+        ]
+    };
+    let inside_idle = settings("1h", "1s");
+    let inside_retention = settings("1s", "1h");
+    let past_both = settings("1s", "1s");
+    let hierarchy = ok(
+        &h,
+        &h.b,
+        &["session", "hierarchy", "b", "--json"],
+        &inside_idle,
+    )
+    .json();
     let a = member(&hierarchy, &anchor);
     assert_eq!(a["alive"], true, "{hierarchy:#}");
     assert_eq!(a["observed"], false);
@@ -1615,21 +1648,27 @@ fn an_imported_anchor_holds_what_it_held_until_it_idles_out() {
             "--all",
             "--confirm-short-retention",
         ],
-        &fast,
+        &inside_idle,
     )
     .json();
     assert!(kept_detail(&out, "b").contains(&anchor), "{out:#}");
 
     // Past it: the anchor reads closed, idle, from its import; b is kept
     // through the retention after that close.
-    sleep_until(imported_at + 3400);
-    let hierarchy = ok(&h, &h.b, &["session", "hierarchy", "b", "--json"], &fast).json();
+    sleep_until(imported_at + 1300);
+    let hierarchy = ok(
+        &h,
+        &h.b,
+        &["session", "hierarchy", "b", "--json"],
+        &inside_retention,
+    )
+    .json();
     let a = member(&hierarchy, &anchor);
     assert_eq!(a["alive"], false, "{hierarchy:#}");
     assert_eq!(a["close_kind"], "idle");
     assert_eq!(
         millis(a["stopped_at"].as_str().unwrap()),
-        imported_at + 3000
+        imported_at + 1000
     );
     let out = ok(
         &h,
@@ -1641,15 +1680,21 @@ fn an_imported_anchor_holds_what_it_held_until_it_idles_out() {
             "--all",
             "--confirm-short-retention",
         ],
-        &fast,
+        &inside_retention,
     )
     .json();
     let why = kept_detail(&out, "b");
     assert!(why.contains("idle"), "{why}");
 
     // Past the retention: removed, naming the idle close.
-    sleep_until(imported_at + 6400);
-    let hierarchy = ok(&h, &h.b, &["session", "hierarchy", "b", "--json"], &fast).json();
+    sleep_until(imported_at + 2300);
+    let hierarchy = ok(
+        &h,
+        &h.b,
+        &["session", "hierarchy", "b", "--json"],
+        &past_both,
+    )
+    .json();
     assert_eq!(hierarchy["kept"], false, "{hierarchy:#}");
     assert_eq!(hierarchy["retention"]["release"]["member"], anchor.as_str());
     assert_eq!(hierarchy["retention"]["release"]["close_kind"], "idle");
@@ -1663,7 +1708,7 @@ fn an_imported_anchor_holds_what_it_held_until_it_idles_out() {
             "--all",
             "--confirm-short-retention",
         ],
-        &fast,
+        &past_both,
     )
     .json();
     assert!(removed_names(&out).contains(&"b".to_string()), "{out:#}");
@@ -1675,7 +1720,7 @@ fn an_imported_anchor_holds_what_it_held_until_it_idles_out() {
         .unwrap_or_else(|| panic!("the anchor wasn't removed with b: {out:#}"));
     assert_eq!(
         millis(removed_anchor["stopped_at"].as_str().unwrap()),
-        imported_at + 3000,
+        imported_at + 1000,
         "the prune names the idle close as the anchor's stop"
     );
     assert!(!h.sessions().join("b").exists());
