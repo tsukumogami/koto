@@ -101,6 +101,19 @@ pub fn compile_cached_into(
     Ok((cache_path, hash))
 }
 
+/// Whether `path` is in a folder koto fills from a bucket: a session's
+/// ([`crate::engine::persistence::in_session_folder`]), or the template
+/// cache, which `koto session replace --trust-template` adds the bucket's
+/// compiled template to. No command starts in one, and no variable a
+/// command's environment is built from points into one.
+///
+/// Nothing else is refused. A recorded path may name any other folder on
+/// this machine, such as a checkout, and koto uses it.
+pub fn in_bucket_filled_folder(path: &Path) -> bool {
+    crate::engine::persistence::in_session_folder(path)
+        || crate::engine::persistence::is_inside(path, &cache_dir())
+}
+
 /// Compile a template source file with caching.
 ///
 /// The cache key is the SHA256 of the compiled JSON output. On a cache miss,

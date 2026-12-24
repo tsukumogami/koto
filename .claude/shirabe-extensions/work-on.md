@@ -17,6 +17,9 @@ source changes. It has no entry for `.github/**`, `scripts/**` outside the files
 `.tsuku-recipes/**` or `benches/**`-only checks, so a change confined to those paths falls to its
 default list and passes the gate without the checks this file names for them: run those by hand.
 For `scripts/ci/**` the JSON runs the first two commands of that entry below, the two test scripts. The third, `scripts/check-workflow-reservations.sh`, is run by hand like the rest: the JSON can't read its exit 1 as cannot-verify.
+A command's `hosted` names the PR CI jobs that run all of it, so a run may leave it to them. `tests/verification_map_hosted.rs`
+holds each name to its workflow and suite list. Each test partition runs a share, so a command they cover names every one.
+`evals-exist` and `session-start-workflows-hook` name none: their jobs skip drafts and some paths that select them.
 Each JSON command runs through `scripts/without-session-env.sh`, which removes `KOTO_SESSIONS_BASE`,
 every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_AUTHORITY`,
 `CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`, `KOTO_TICK_SESSION`, `KOTO_WORKFLOWS_HOST_SESSION`,

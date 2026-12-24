@@ -3850,14 +3850,21 @@ pub fn check_open_format(format: Option<&str>) {
 /// With `--format v1` a position the read can't take refuses in the v1
 /// read-error shape ([`super::read_error::ReadRefusal`]): exit 1 when the
 /// store holds no such session or anchor, exit 3 when it couldn't be read.
-pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str, v1: bool) -> Result<()> {
+pub fn handle_open_fleet(
+    backend: &Backend,
+    person: &str,
+    at: &str,
+    v1: bool,
+    deadline: &crate::read_deadline::DeadlineArgs,
+) -> Result<()> {
     check_person(person);
     if v1 {
         check_position_v1(backend, at);
     }
     check_position(backend, at);
     let out = serde_json::to_string(
-        &crate::decisions::fleet::open_family(backend, person, at).to_json(),
+        &crate::decisions::fleet::open_family(backend, person, at, tree_deadlines(deadline))
+            .to_json(),
     )?;
     crate::read_deadline::settle();
     println!("{out}");
@@ -3868,10 +3875,17 @@ pub fn handle_open_fleet(backend: &Backend, person: &str, at: &str, v1: bool) ->
 /// owner gate over the combined read ([`crate::decisions::fleet::Combined::gate_json`]).
 /// Exits 0 only when it passes, 1 when a question still waits, a part
 /// went unread, or a listed question predates the version it needs.
-pub fn handle_owner_gate(backend: &Backend, person: &str, at: &str) -> Result<()> {
+pub fn handle_owner_gate(
+    backend: &Backend,
+    person: &str,
+    at: &str,
+    deadline: &crate::read_deadline::DeadlineArgs,
+) -> Result<()> {
     check_person(person);
     check_position(backend, at);
-    let verdict = crate::decisions::fleet::open_fleet(backend, person, at).gate_json();
+    let verdict =
+        crate::decisions::fleet::open_fleet(backend, person, at, tree_deadlines(deadline))
+            .gate_json();
     let out = serde_json::to_string(&verdict)?;
     crate::read_deadline::settle();
     println!("{out}");
@@ -3882,6 +3896,15 @@ pub fn handle_owner_gate(backend: &Backend, person: &str, at: &str) -> Result<()
         crate::exit::exit(1);
     }
     Ok(())
+}
+
+/// The tree read's deadlines under `deadline`: the defaults, unless the
+/// caller said how long it will wait.
+fn tree_deadlines(
+    deadline: &crate::read_deadline::DeadlineArgs,
+) -> crate::decisions::fleet::Deadlines {
+    use crate::decisions::fleet::{Deadlines, DEADLINES};
+    deadline.left().map_or(DEADLINES, Deadlines::within)
 }
 
 /// Refuse a `decisions open --person` that isn't a handle.

@@ -74,9 +74,21 @@ fn liveness_token(liveness: Liveness) -> &'static str {
 }
 
 /// Replace tab and newline characters with single spaces so an appended column
-/// value can never break the tab-separated `--once` contract.
+/// value can never break the tab-separated `--once` contract, and write any
+/// other control or invisible character as `\u{..}`, so none reaches the
+/// terminal. Text the bucket sanitizer has been over is unchanged.
 fn sanitize_field(s: &str) -> String {
-    s.replace(['\t', '\n', '\r'], " ")
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if crate::session_view::needs_escape(c) => {
+                out.push_str(&format!("\\u{{{:X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Format an elapsed duration as a compact human-readable string.
@@ -1158,6 +1170,23 @@ mod tests {
             cols
         );
         assert!(!cols[4].contains('\n') && !cols[5].contains('\n'));
+    }
+
+    #[test]
+    fn once_line_prints_no_control_character_from_a_log() {
+        let odd = "a\u{1b}[31mb\u{9b}c\u{202e}d\u{7}";
+        let s = once_session(Some(odd), Some(odd), Some(odd), false, false);
+        let idle = std::time::Duration::ZERO;
+        let line = format_once_line("sess-3", &s, Liveness::Active, idle, false);
+        assert!(
+            line.chars().all(|c| c == '\t' || !c.is_control()),
+            "{line:?}"
+        );
+        let cols: Vec<&str> = line.split('\t').collect();
+        for col in [cols[1], cols[4], cols[5]] {
+            assert_eq!(col, r"a\u{1B}[31mb\u{9B}c\u{202E}d\u{7}");
+            assert_eq!(sanitize_field(col), col, "a second pass changes nothing");
+        }
     }
 
     #[test]

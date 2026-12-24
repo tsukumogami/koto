@@ -146,6 +146,34 @@ pub(crate) struct CompileErrorInfo {
     pub resolved_path: Option<PathBuf>,
 }
 
+/// Who named the template a session is made from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedBy {
+    /// The person or agent running `koto init`.
+    Caller,
+    /// A task list or a session's log.
+    Record,
+}
+
+/// Refuse a child template that is in a session's folder. A task list, a
+/// recorded source directory and a recorded submission directory all come
+/// from the parent's log, so what they name there is session data and not a
+/// template someone chose. `child` is the session it would be made for.
+pub(crate) fn refuse_session_template(
+    child: &str,
+    template_path: &std::path::Path,
+) -> Result<(), String> {
+    if crate::engine::persistence::in_session_folder(template_path) {
+        return Err(format!(
+            "session '{child}': its template {template_path:?} is in a session's folder, which \
+             holds session data, so koto won't use it. If you wrote the task list, name a \
+             template outside that folder. If you didn't, leave the parent session as it is, \
+             start a new one for the work, and check who can write to the store"
+        ));
+    }
+    Ok(())
+}
+
 /// Compile `template_path` once per cache, returning the cached
 /// [`CompiledTemplate`], its on-disk cache path (used as the stored
 /// `template_path` on the `WorkflowInitialized` event), and its hash
@@ -366,6 +394,7 @@ pub fn init_child_from_parent(
         parent_name,
         child_name,
         template_path,
+        NamedBy::Record,
         vars,
         cache,
         spawn_entry,
@@ -401,6 +430,7 @@ pub fn init_child_from_parent_at(
         parent_name,
         child_name,
         template_path,
+        NamedBy::Caller,
         vars,
         cache,
         spawn_entry,
@@ -433,6 +463,7 @@ pub(crate) fn init_child_from_parent_registered(
         Some(parent_name),
         child_name,
         template_path,
+        NamedBy::Caller,
         vars,
         cache,
         None,
@@ -463,6 +494,7 @@ pub(crate) fn init_session_with_id(
         None,
         name,
         template_path,
+        NamedBy::Caller,
         vars,
         cache,
         None,
@@ -502,6 +534,7 @@ pub fn init_child_as_skip_marker_from_parent(
         parent_name,
         child_name,
         template_path,
+        NamedBy::Record,
         vars,
         cache,
         spawn_entry,
@@ -533,6 +566,7 @@ pub fn init_child_from_parent_with_id(
         parent_name,
         child_name,
         template_path,
+        NamedBy::Record,
         vars,
         cache,
         spawn_entry,
@@ -565,6 +599,7 @@ pub fn init_child_as_skip_marker_from_parent_with_id(
         parent_name,
         child_name,
         template_path,
+        NamedBy::Record,
         vars,
         cache,
         spawn_entry,
@@ -792,6 +827,7 @@ fn init_child_core(
     parent_name: Option<&str>,
     child_name: &str,
     template_path: &Path,
+    named_by: NamedBy,
     vars: &[String],
     cache: &mut TemplateCompileCache,
     spawn_entry: Option<SpawnEntrySnapshot>,
@@ -800,6 +836,13 @@ fn init_child_core(
     legacy_environment: bool,
     session_id: ChildId<'_>,
 ) -> Result<Option<crate::engine::command_env::RecordReport>, TaskSpawnError> {
+    // Every spawn from a task or a log is checked here, whatever its caller
+    // checked.
+    if named_by == NamedBy::Record {
+        refuse_session_template(child_name, template_path).map_err(|message| {
+            TaskSpawnError::new(child_name, SpawnErrorKind::TemplateNotFound, message)
+        })?;
+    }
     let cached = compile_with_cache(template_path, cache).map_err(|info| {
         let mut err = TaskSpawnError::new(child_name, info.kind, info.message);
         // Forward the resolved template path when resolution
@@ -1633,6 +1676,56 @@ Done.
                 "top-level koto init must leave spawn_entry None"
             ),
             other => panic!("expected WorkflowInitialized, got {:?}", other),
+        }
+    }
+
+    /// A template in a session's folder is session data: a spawn from a
+    /// record never compiles it, and a person's own `koto init` still can.
+    #[test]
+    fn a_recorded_template_in_a_session_folder_is_refused_for_every_spawn() {
+        let _cache = TestCacheDir::new();
+        let sessions = TempDir::new().expect("sessions dir");
+        let backend = backend_in(sessions.path());
+        seed_parent(&backend, "parent");
+        let folder = sessions.path().join("parent/ctx");
+        std::fs::create_dir_all(&folder).unwrap();
+        let template = write_template(&folder, "child.md", SIMPLE_TEMPLATE);
+        let vars = ["TASK_ID=1".to_string()];
+        let mut cache = TemplateCompileCache::new();
+        let parent = Some("parent");
+        init_child_from_parent_at(
+            &backend,
+            parent,
+            "parent.chosen",
+            &template,
+            &vars,
+            &mut cache,
+            None,
+            None,
+            false,
+        )
+        .expect("a template the caller chose");
+
+        // Met before the cache, which holds the template by now.
+        let spawned = [
+            init_child_from_parent(
+                &backend, parent, "parent.a", &template, &vars, &mut cache, None,
+            ),
+            init_child_from_parent_with_id(
+                &backend, parent, "parent.b", &template, &vars, &mut cache, None, "id",
+            ),
+            init_child_as_skip_marker_from_parent(
+                &backend, parent, "parent.c", &template, &vars, &mut cache, None, "done",
+            ),
+        ];
+        for result in spawned {
+            let e = result.expect_err("a recorded template");
+            assert_eq!(e.kind, SpawnErrorKind::TemplateNotFound);
+            assert!(e.message.contains("session's folder"), "{}", e.message);
+            assert!(e.message.contains("session 'parent."), "{}", e.message);
+        }
+        for child in ["parent.a", "parent.b", "parent.c"] {
+            assert!(!backend.exists(child), "{child}");
         }
     }
 
