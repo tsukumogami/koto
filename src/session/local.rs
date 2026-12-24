@@ -1766,9 +1766,11 @@ pub(crate) fn ensure_koto_root(base_dir: &Path) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     /// Joins in the store's files that are right as they are: a context key
-    /// and a file's name under it, and a key whose two names the function
-    /// checks just above.
+    /// and a file's name under it, a key whose two names the function checks
+    /// just above, and koto's own probe folder, a constant and no session's
+    /// name.
     const KNOWN_JOINS: &[&str] = &[
+        "format!(\"{}/{PROBE_FOLDER}/decisions-{}\", self.prefix, &nonce[..16])",
         "format!(\"{key}/{name}\")",
         "format!(\n            \"{anchor_prefix}/{anchor}/ctx/{}/{}/{workflow}\"",
     ];

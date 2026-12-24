@@ -409,6 +409,12 @@ const PROBE_LIVE_REQUESTS: usize = 16;
 /// [`PROBE_LIVE_REQUESTS`].
 static PROBE_SLOTS: RequestSlots = RequestSlots::new(PROBE_LIVE_REQUESTS);
 
+/// The folder beside a workspace's sessions that holds the object
+/// [`CloudBackend::probe_conditional_puts`] writes. The object can outlive
+/// the probe, so a listing can hold this name, and [`left_out`] doesn't warn
+/// about it.
+const PROBE_FOLDER: &str = ".koto-probe";
+
 /// Where a source holds its replace attempts' records, under its own prefix.
 pub(crate) const REPLACE_RECORD_AREA: &str = "replace/";
 
@@ -4304,7 +4310,7 @@ impl CloudBackend {
         let nonce = crate::cache::sha256_hex(
             format!("{}{:?}", std::process::id(), std::time::SystemTime::now()).as_bytes(),
         );
-        let object = format!("{}/.koto-probe/decisions-{}", self.prefix, &nonce[..16]);
+        let object = format!("{}/{PROBE_FOLDER}/decisions-{}", self.prefix, &nonce[..16]);
         let first = self.put_state_if(&object, b"probe", None);
         if !first
             .as_ref()
@@ -6744,7 +6750,7 @@ fn staged_decision_records(ctx_dir: &Path) -> Vec<String> {
 /// The names in `listed`, folder names from a bucket listing, that koto
 /// gives a session. The others are left out, so one of them doesn't keep the
 /// sessions beside it from being listed, and named in one warning per
-/// process.
+/// process, all but koto's own [`PROBE_FOLDER`].
 fn only_session_names(listed: Vec<String>) -> Vec<String> {
     static WARNED: std::sync::Once = std::sync::Once::new();
     let (names, others): (Vec<String>, Vec<String>) = listed
@@ -6773,13 +6779,18 @@ fn left_in_the_bucket(session: &str, key: &str) -> bool {
 }
 
 /// What [`only_session_names`] says of the names it left out: the first few,
-/// and how many more there are.
+/// and how many more there are. koto's own [`PROBE_FOLDER`] is no sign of
+/// another writer, so it isn't among them.
 fn left_out(others: &[String]) -> Option<String> {
     const NAMED: usize = 5;
-    if others.is_empty() {
+    let mut shown: Vec<String> = others
+        .iter()
+        .filter(|name| *name != PROBE_FOLDER)
+        .map(|name| shown_name(name))
+        .collect();
+    if shown.is_empty() {
         return None;
     }
-    let mut shown: Vec<String> = others.iter().map(|name| shown_name(name)).collect();
     shown.sort();
     shown.dedup();
     let more = shown.len().saturating_sub(NAMED);
@@ -11926,6 +11937,31 @@ mod tests {
     use crate::session::SessionBackend;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The warning about names left out of a listing passes over koto's own
+    /// probe folder by its exact name, and over nothing else.
+    #[test]
+    fn the_left_out_warning_passes_over_only_the_probe_folder() {
+        let said = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            left_out(&names)
+        };
+        assert_eq!(said(&[]), None);
+        assert_eq!(said(&[PROBE_FOLDER]), None);
+        for other in [
+            "a b",
+            ".koto-probe2",
+            ".koto-prob",
+            "x.koto-probe",
+            ".koto-probe ",
+            ".Koto-probe",
+            "..",
+        ] {
+            let alone = said(&[other]).expect("another name is warned about");
+            assert!(alone.contains(&shown_name(other)), "{alone}");
+            assert_eq!(said(&[PROBE_FOLDER, other]), Some(alone));
+        }
+    }
 
     /// An import refuses a source whose log has a background run no tick
     /// settled, and takes one whose every run was settled (PRD R24).
