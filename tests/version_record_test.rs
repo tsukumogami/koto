@@ -277,9 +277,10 @@ fn kept_but_unpushed(out: &std::process::Output) -> bool {
 ///
 /// Until koto#1199 is fixed, an add can also answer `push_owed` because
 /// another add's push was still pending. It says its write is kept here, so
-/// its event must be on the log at once and its content in the bucket after
-/// the next tick. At least one add must still succeed plainly: adds push one
-/// after another, so the last to finish has no other add's push to wait for.
+/// its event must be on the log and its content on this host at once, and
+/// its key in the bucket after the next tick. At least one add must still
+/// succeed plainly: adds push one after another, so the last to finish has
+/// no other add's push to wait for.
 ///
 /// The adds that said their write was kept are counted before anything else
 /// can fail the test, so a lost write is reported as one whatever else went
@@ -316,7 +317,18 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
             .filter(|k| busy_add::times_added(&log, k) == 0)
             .collect()
     };
+    // The same adds, when this host doesn't hold what they added.
+    let note = std::fs::read(f.ws.join("note.txt")).unwrap();
+    let kept_but_not_here = |outs: &[std::process::Output]| -> Vec<String> {
+        let ctx = f.session_dir("s").join("ctx");
+        (0..20)
+            .filter(|&i| kept_but_unpushed(&outs[i]))
+            .map(key)
+            .filter(|k| std::fs::read(ctx.join(k)).ok().as_ref() != Some(&note))
+            .collect()
+    };
     let mut unlogged = kept_but_unlogged(&outs);
+    let mut not_here = kept_but_not_here(&outs);
     let refused_but_wrote = busy_add::rerun_refused(
         &mut outs,
         |i| {
@@ -336,6 +348,7 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
         |i| add(i).output().unwrap(),
     );
     unlogged.extend(kept_but_unlogged(&outs));
+    not_here.extend(kept_but_not_here(&outs));
 
     let next = f.next("s", STAY);
     let in_bucket: BTreeSet<String> =
@@ -365,6 +378,11 @@ fn twenty_concurrent_context_adds_on_one_host_lose_no_increment() {
     assert!(
         unlogged.is_empty(),
         "adds that said their write was kept here had no event on the log: {unlogged:?}"
+    );
+    assert!(
+        not_here.is_empty(),
+        "adds that said their write was kept here left other content or none on this host: \
+         {not_here:?}"
     );
     assert!(
         refused_but_wrote.is_empty(),
