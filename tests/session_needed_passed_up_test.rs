@@ -18,6 +18,8 @@
 
 #[path = "support/copied_records.rs"]
 mod copied_records;
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 #[path = "support/prompt_fixture.rs"]
@@ -2051,5 +2053,269 @@ fn a_long_session_name_never_hides_what_helps() {
         let (code, text) = needed(&env, "worker");
         assert_eq!(code, 2, "{text}");
         assert!(text.contains(helps), "{change}: {text}");
+    }
+}
+
+/// [`settled_on_an_answer_since_replaced`], the later answer signed with
+/// this host's key, and nothing but the signature vouching for it. Gives the
+/// question the person answered twice, and `worker`'s.
+fn reopened_by_a_signed_answer(env: &Env) -> (Q, Q) {
+    for (session, parent) in [
+        ("boss", None),
+        ("lead", Some("boss")),
+        ("worker", Some("lead")),
+        ("other", None),
+        ("bystander", None),
+    ] {
+        start(env, session, parent);
+    }
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let basis = format!("boss:{}", env.person(&first, "boss"));
+    env.settle_ok(&q, "worker", &basis);
+    koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
+    env.person_with(&first, "bystander", &["--basis", &basis]);
+    env.forget_verified("bystander");
+    finish(env, "worker");
+    (first, q)
+}
+
+/// Hold a copy of what `old` recorded in the new session `new`, as an import
+/// under another name leaves it: the records keep the name and the id they
+/// were made under, and `koto/imported-from` gives both.
+fn hold_as(env: &Env, old: &str, new: &str) {
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let to = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    start(env, new, None);
+    let from = env.sessions().join(old).join("ctx/koto");
+    let to = env.sessions().join(new).join("ctx/koto");
+    for part in ["decisions", "packets", "aimed"] {
+        if from.join(part).exists() {
+            copy(&from.join(part), &to.join(part));
+        }
+    }
+    let source = serde_json::json!({
+        "from_session": old,
+        "from_session_id": session_id(env, old),
+    });
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::write(to.join("imported-from"), source.to_string()).unwrap();
+}
+
+fn gone(env: &Env, session: &str) {
+    std::fs::remove_dir_all(env.sessions().join(session)).unwrap();
+}
+
+/// A signed answer counts only beside the question it answers. `other`, which
+/// asked it, is held under another name.
+#[test]
+fn a_signed_answer_to_a_session_held_under_another_name_keeps_the_path() {
+    let env = Env::new();
+    let (_, q) = reopened_by_a_signed_answer(&env);
+    assert_kept(&env, &q);
+    hold_as(&env, "other", "other-b");
+    gone(&env, "other");
+    assert_kept(&env, &q);
+}
+
+/// Two sessions hold what `other` recorded, and neither has its name.
+#[test]
+fn a_signed_answer_to_a_session_held_under_two_other_names_keeps_the_path() {
+    let env = Env::new();
+    let (_, q) = reopened_by_a_signed_answer(&env);
+    hold_as(&env, "other", "other-b");
+    hold_as(&env, "other", "other-c");
+    gone(&env, "other");
+    assert_kept(&env, &q);
+}
+
+/// `other` was replaced by a session under another name.
+#[test]
+fn a_signed_answer_to_a_session_replaced_under_another_name_keeps_the_path() {
+    let env = Env::new();
+    let (_, q) = reopened_by_a_signed_answer(&env);
+    let out = env.run(&["session", "replace", "other", "--as", "other-b"]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_kept(&env, &q);
+    // The successor alone, as once the replaced session is cleaned up.
+    let left = std::fs::read_dir(env.sessions()).unwrap();
+    let left = left.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let old: Vec<String> = left
+        .filter(|s| s == "other" || s.starts_with("other_r"))
+        .collect();
+    assert_eq!(old.len(), 1, "{old:?}");
+    gone(&env, &old[0]);
+    assert_kept(&env, &q);
+}
+
+/// The other way round: the settle rests on the signed answer, which stands
+/// once the question it answers is found.
+#[test]
+fn settled_on_a_signed_answer_to_a_session_held_under_another_name() {
+    let env = Env::new();
+    for (session, parent) in [
+        ("lead", None),
+        ("worker", Some("lead")),
+        ("other", None),
+        ("bystander", None),
+    ] {
+        start(&env, session, parent);
+    }
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
+    let basis = format!("bystander:{}", env.person(&first, "bystander"));
+    env.settle_ok(&q, "worker", &basis);
+    env.forget_verified("bystander");
+    finish(&env, "worker");
+    assert_released(&env, &q);
+    hold_as(&env, "other", "other-b");
+    gone(&env, "other");
+    assert_released(&env, &q);
+}
+
+/// `other` is nowhere here, so whether the signed answer to its question
+/// counts can't be told, and it would open `worker`'s question.
+#[test]
+fn a_signed_answer_to_a_question_not_here_leaves_the_question_undecided() {
+    let env = Env::new();
+    let (first, _) = reopened_by_a_signed_answer(&env);
+    gone(&env, "other");
+    let want = format!(
+        "can't decide: question {} isn't here, so whether a signed answer to it counts isn't known",
+        first.identity()
+    );
+    assert_eq!(needed(&env, "worker"), (2, want));
+}
+
+/// `other` is nowhere here, and no other answer to its question is.
+#[test]
+fn a_question_not_here_with_no_later_answer_keeps_nothing() {
+    let env = Env::new();
+    let q = settled_on_an_answer_since_replaced(&env);
+    std::fs::remove_dir_all(later_answer(&env).parent().unwrap()).unwrap();
+    assert_released(&env, &q);
+    gone(&env, "other");
+    assert_released(&env, &q);
+}
+
+/// `worker`'s question is settled on the answer `clerk` holds. Gives the
+/// question and that answer's id.
+fn settled_on_clerks_answer(env: &Env) -> (Q, String) {
+    for (session, parent) in [
+        ("lead", None),
+        ("worker", Some("lead")),
+        ("other", None),
+        ("clerk", None),
+    ] {
+        start(env, session, parent);
+    }
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let answer = env.person(&first, "clerk");
+    env.settle_ok(&q, "worker", &format!("clerk:{answer}"));
+    finish(env, "worker");
+    assert_released(env, &q);
+    (q, answer)
+}
+
+/// A settle cites an answer by its session's name alone. With no session of
+/// that name the answer doesn't read back, whoever holds a copy, and the
+/// question is open.
+#[test]
+fn an_answer_cited_under_a_name_no_session_has_keeps_the_path() {
+    let env = Env::new();
+    let (q, _) = settled_on_clerks_answer(&env);
+    hold_as(&env, "clerk", "clerk-b");
+    let kept = env.root.join("clerk-aside");
+    std::fs::rename(env.sessions().join("clerk"), &kept).unwrap();
+    assert_kept(&env, &q);
+    std::fs::rename(&kept, env.sessions().join("clerk")).unwrap();
+    hold_as(&env, "clerk", "clerk-c");
+    gone(&env, "clerk");
+    assert_kept(&env, &q);
+}
+
+/// Another session has the cited name now, and its answer has the cited id.
+#[test]
+fn an_answer_of_a_later_session_of_the_cited_name_isnt_the_one_cited() {
+    let env = Env::new();
+    let (q, answer) = settled_on_clerks_answer(&env);
+    gone(&env, "clerk");
+    start(&env, "clerk", None);
+    let another = env.raise("other", "q3", "person:owner", &["label=same"]);
+    assert_eq!(env.person(&another, "clerk"), answer, "the ids differ");
+    assert_kept(&env, &q);
+}
+
+/// The same through koto's own import, with the in-process stand-in of
+/// `tests/support/fake_s3.rs` for a bucket. Every session is anchored in the
+/// one workspace the import reads from, and `needed` reads this host's copies
+/// alone, from an index and from a scan.
+#[test]
+fn a_signed_answer_to_a_session_imported_under_another_name_keeps_the_path() {
+    let env = Env::cloud_copy();
+    let s3 = fake_s3::FakeS3::start("koto-needed-import");
+    let config = format!(
+        "[session]\nbackend = \"cloud\"\n\n[session.cloud]\nendpoint = \"{}\"\n\
+         bucket = \"koto-needed-import\"\nregion = \"us-east-1\"\npath_style = true\n\
+         access_key = \"test-access-key\"\nsecret_key = \"test-secret-key\"\n",
+        s3.endpoint()
+    );
+    std::fs::write(env.root.join("home/.koto/config.toml"), config).unwrap();
+    env.init("boss", &[]);
+    env.init("lead", &["--dispatched-by", "boss"]);
+    env.init("worker", &["--dispatched-by", "lead"]);
+    env.init("other", &[]);
+    env.init("bystander", &[]);
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let basis = format!("boss:{}", env.person(&first, "boss"));
+    env.settle_ok(&q, "worker", &basis);
+    koto::decisions::attest::create_key(&env.root.join("home/.koto")).unwrap();
+    env.person_with(&first, "bystander", &["--basis", &basis]);
+    env.forget_verified("bystander");
+
+    let from = env.root.join("ws");
+    let elsewhere = env.root.join("ws-b");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let from = from.to_str().unwrap();
+    let import = [
+        "session", "import", "other", "--from", from, "--as", "other-b",
+    ];
+    let out = env.command(&[], &import).current_dir(&elsewhere).output();
+    let out = out.unwrap();
+    assert!(out.status.success(), "{out:?}");
+    if env.sessions().join("other").exists() {
+        gone(&env, "other");
+    }
+    for session in ["worker", "lead", "boss", "bystander"] {
+        let go = r#"{"go": "go"}"#;
+        env.ok(&["next", session, "--with-data", go, "--no-cleanup"]);
+    }
+
+    let local = ("KOTO_SESSION_BACKEND", "local");
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    let built = env.run_env(&[FSTYPE, local], &["session", "path-index", "rebuild"]);
+    assert_eq!(built.code, 0, "{}", built.all());
+    let kept = format!("undecided question {}", q.identity());
+    for scan in [false, true] {
+        if scan {
+            std::fs::remove_file(index(&env)).unwrap();
+        }
+        let out = env.run_env(&[FSTYPE, local], &["session", "needed", from]);
+        assert_eq!(out.stderr.contains("full scan"), scan, "{}", out.all());
+        assert_eq!(out.code, 1, "{}", out.all());
+        assert!(line(&out).contains(&kept), "{}", out.all());
     }
 }

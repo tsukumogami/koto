@@ -74,7 +74,7 @@ pub(super) mod left_out;
 
 use left_out::{anchors_of, fate, Fate, Noted};
 
-use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, MAX_BODY_BYTES};
+use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, Target, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::read::{
@@ -498,6 +498,9 @@ pub(super) struct Reads<'a> {
     /// The sessions a verdict that a question is closed rests on, whose
     /// [`Reads::damage`] keeps it from being given.
     relied: BTreeSet<String>,
+    /// The sessions of this host by the ids each one's records may carry,
+    /// listed on first ask ([`by_id`]).
+    holders: Option<BTreeMap<String, Vec<String>>>,
 }
 
 impl<'a> Reads<'a> {
@@ -507,6 +510,7 @@ impl<'a> Reads<'a> {
             entries: BTreeMap::new(),
             refused: BTreeMap::new(),
             relied: BTreeSet::new(),
+            holders: None,
         }
     }
 
@@ -560,6 +564,23 @@ impl<'a> Reads<'a> {
             && crate::session::SessionBackend::exists(local_of(self.backend), session)
         {
             self.rely(session);
+        }
+    }
+
+    /// [`Reads::rely`] on the session that made the decision `target` names:
+    /// the one of that name, and when that isn't the session `target` means,
+    /// every session here that holds its records under another name.
+    fn rely_on_target(&mut self, target: &Target) {
+        self.rely_if_held(&target.name);
+        let backend = self.backend;
+        let named = crate::session::validate::validate_session_id(&target.name).is_ok()
+            && read::local_session_id(backend, &target.name).as_ref() == Some(&target.id);
+        if named {
+            return;
+        }
+        let holders = self.holders.get_or_insert_with(|| by_id(backend));
+        for s in holders.get(&target.id).cloned().unwrap_or_default() {
+            self.rely(&s);
         }
     }
 
@@ -725,6 +746,29 @@ impl<'a> Reads<'a> {
         });
         (!held).then(|| format!("session {session} was replaced by one that isn't here"))
     }
+}
+
+/// The sessions of this host by session id: each one's own, those of the
+/// sessions it replaced, and the one it was imported from. A session whose
+/// header can't be read is left out. This rests on what a session says of
+/// itself, never on the folder a record is filed in.
+fn by_id(backend: &Backend) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let listed = std::fs::read_dir(local_of(backend).base_dir());
+    for entry in listed.into_iter().flatten().flatten() {
+        let s = entry.file_name().to_string_lossy().into_owned();
+        if crate::session::validate::validate_session_id(&s).is_err() || entry.path().is_file() {
+            continue;
+        }
+        let replaced = read::absorbed_pairs(backend, &s).into_iter();
+        let mut ids: BTreeSet<String> = replaced.map(|(_, id)| id).collect();
+        ids.extend(read::local_session_id(backend, &s));
+        ids.extend(read::imported_from_id(backend, &s));
+        for id in ids {
+            out.entry(id).or_default().push(s.clone());
+        }
+    }
+    out
 }
 
 /// The local sessions holding records aimed at other sessions' decisions, by
@@ -1087,7 +1131,7 @@ pub fn judge_items(
                 follow.push((sid.into(), id.into()));
             }
             if let Some(t) = &b.target {
-                reads.rely_if_held(&t.name);
+                reads.rely_on_target(t);
                 follow.push((t.id.clone(), t.decision.clone()));
             }
             for c in &b.basis {
@@ -1210,6 +1254,8 @@ pub fn judge_items(
                 // for.
                 let unknown = format!("who may close question {identity}");
                 unread(&mut verdict, broken.line(&unknown));
+            } else if let Some(lost) = noted.lost_that(|| open(raiser, identity)) {
+                unread(&mut verdict, lost);
             }
         }
         for OpenCopy { identity, what, .. } in copy_items.get(s).into_iter().flatten() {

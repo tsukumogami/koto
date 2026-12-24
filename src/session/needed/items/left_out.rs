@@ -31,6 +31,11 @@
 //! supersede marker removed by hand reads as a handover by a koto from
 //! before the marker.
 //!
+//! A signed answer can't be checked when the question it answers is nowhere
+//! here, and the rules then pass it over. [`Noted::lost_that`] asks them
+//! again with such answers counted: if that opens the question, `needed`
+//! can't decide.
+//!
 //! **Was every record weighed?** [`fate`] says what became of a record aimed
 //! at a question. The path goes only on one of these, each of which can't
 //! change how the question stands:
@@ -49,7 +54,7 @@
 //! record. Anything else is [`Fate::Unread`], and `needed` can't decide.
 //! Records koto refuses never get here: `Reads::refused_on` reports them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -234,6 +239,11 @@ pub(in crate::session::needed) struct Noted<'a> {
     asks: RefCell<Asks>,
     trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
     taken: RefCell<Option<Takeovers>>,
+    /// The question of a signed answer passed over because nothing here
+    /// holds that question.
+    lost: RefCell<Option<String>>,
+    /// Whether such an answer counts, which only [`Noted::lost_that`] asks.
+    count_lost: Cell<bool>,
 }
 
 impl QuestionHost for Noted<'_> {
@@ -260,7 +270,13 @@ impl QuestionHost for Noted<'_> {
                     .map(str::to_string),
             });
         }
-        self.backend.attestation_verified(body, question)
+        let verdict = attest::verdict(self.backend, body, question);
+        if question.is_none() && lacks_its_question(body, &verdict) {
+            let of = body.target.as_ref();
+            *self.lost.borrow_mut() = of.map(|t| format!("{}/{}", t.id, t.decision));
+            return self.count_lost.get();
+        }
+        verdict.verified()
     }
 
     fn raiser_tree(&self, raiser: &str) -> Option<RaiserTree> {
@@ -300,7 +316,24 @@ impl<'a> Noted<'a> {
             asks: RefCell::default(),
             trees: RefCell::default(),
             taken: RefCell::default(),
+            lost: RefCell::default(),
+            count_lost: Cell::new(false),
         }
+    }
+
+    /// The line for a signed answer the rules passed over because its
+    /// question isn't here, when `open`, which judges a question they read
+    /// as closed, finds it open with such answers counted.
+    pub(super) fn lost_that(&self, open: impl FnOnce() -> bool) -> Option<String> {
+        self.lost.take()?;
+        self.count_lost.set(true);
+        let reopened = open();
+        self.count_lost.set(false);
+        self.asks.take();
+        let question = self.lost.take().filter(|_| reopened)?;
+        Some(format!(
+            "question {question} isn't here, so whether a signed answer to it counts isn't known"
+        ))
     }
 
     /// The first file that can't be read behind what the rules asked since
@@ -585,6 +618,22 @@ impl<'a> Noted<'a> {
     fn dir(&self, session: &str) -> std::path::PathBuf {
         SessionBackend::session_dir(self.backend, session)
     }
+}
+
+/// Whether `verdict` turned `answer` down for want of its question alone:
+/// all that is checked before that held, and a machine trusted here signed
+/// it.
+fn lacks_its_question(answer: &DecisionBody, verdict: &attest::Verdict) -> bool {
+    let reason = attest::reasons::CONTENT_DIGEST;
+    if !matches!(verdict, attest::Verdict::Unverified { reason: r, .. } if *r == reason) {
+        return false;
+    }
+    let raw = answer.attestation.clone().unwrap_or_default();
+    let keys = attest::Keys::here();
+    serde_json::from_value::<attest::Attestation>(raw).is_ok_and(|a| {
+        let mut trusted = keys.own.iter().chain(&keys.trusted);
+        trusted.any(|(_, key)| a.signed_by(key))
+    })
 }
 
 /// The bytes of the file at `path`: `None` when nothing is there, and `Err`
