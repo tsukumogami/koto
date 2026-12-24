@@ -334,3 +334,194 @@ fn a_failed_upload_refuses_the_attach_and_keeps_the_local_origin() {
     host.attach(&cloud).ok("attach once the bucket answers");
     assert_eq!(host.origin()["store"]["kind"], "cloud");
 }
+
+// ===== A session whose directory was changed =====
+
+impl Host {
+    /// A canonical directory beside the workspace.
+    fn dir(&self, name: &str) -> PathBuf {
+        let dir = self.ws.parent().unwrap().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn move_to(&self, dir: &Path, env: &[(&str, String)]) {
+        self.koto(
+            &[
+                "session",
+                "update",
+                "s",
+                "--execution-dir",
+                dir.to_str().unwrap(),
+            ],
+            env,
+        )
+        .ok("session update");
+    }
+
+    /// An attach from `cwd` is refused, sends the caller to `belongs`, and
+    /// leaves the session's file as it was.
+    fn refused_towards(&self, cwd: &Path, belongs: &Path, env: &[(&str, String)]) {
+        let before = std::fs::read(self.state_file()).unwrap();
+        let err = self.attach_in(cwd, env).err("attach elsewhere");
+        assert_eq!(err["code"], "origin_mismatch", "{err}");
+        let msg = err["error"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!(
+                "run the command from {}, where the session belongs",
+                belongs.display()
+            )),
+            "{msg}"
+        );
+        assert_eq!(std::fs::read(self.state_file()).unwrap(), before);
+    }
+}
+
+impl Host {
+    /// Drop every koto file this host keeps, leaving the bucket: a second
+    /// host with the same paths.
+    fn become_second_host(&self) {
+        std::fs::remove_dir_all(self.home.join(".koto")).unwrap();
+        std::fs::remove_dir_all(&self.cache).unwrap();
+        std::fs::create_dir(&self.cache).unwrap();
+    }
+}
+
+/// The bucket prefixes that hold a state file for the session.
+fn state_prefixes(s3: &FakeS3) -> Vec<String> {
+    s3.keys()
+        .iter()
+        .filter_map(|k| k.strip_suffix("/s/koto-s.state.jsonl"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// koto#1186 under the cloud backend, on the host that moved the session and
+/// on a second one that fetches it from the bucket. The second host has the
+/// same paths and none of the first one's files: the origin record names the
+/// sessions directory by path, and no machine.
+#[test]
+fn a_moved_cloud_session_attaches_from_its_new_directory_on_either_host() {
+    let host = Host::new();
+    let s3 = FakeS3::start("koto-moved");
+    let cloud = cloud_env(&s3);
+    host.koto(
+        &[
+            "init",
+            "s",
+            "--template",
+            "switch.md",
+            "--vars-file",
+            "vars.json",
+        ],
+        &cloud,
+    )
+    .ok("cloud init");
+    let (b, c) = (host.dir("b"), host.dir("c"));
+    host.move_to(&b, &cloud);
+
+    let attached = host.attach_in(&b, &cloud).ok("attach from b");
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+    host.refused_towards(&c, &b, &cloud);
+    host.refused_towards(&host.ws, &b, &cloud);
+
+    host.become_second_host();
+    let attached = host.attach_in(&b, &cloud).ok("attach from b, second host");
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+    host.refused_towards(&c, &b, &cloud);
+    host.refused_towards(&host.ws, &b, &cloud);
+    host.koto_in(&b, &["next", "s"], &cloud)
+        .ok("next from b, second host");
+}
+
+/// Moved by the local store, then attached once the host runs on the cloud
+/// backend: adopted from its new directory, with the directory it was
+/// started in still on record.
+#[test]
+fn a_session_moved_locally_is_adopted_from_its_new_directory() {
+    let host = Host::new();
+    host.local_session();
+    let b = host.dir("b");
+    host.move_to(&b, &[]);
+    let moved = host.origin();
+    assert!(moved["store"].get("prefix").is_none(), "{moved}");
+
+    let s3 = FakeS3::start("koto-moved");
+    let cloud = cloud_env(&s3);
+    host.refused_towards(&host.ws, &b, &cloud);
+    host.attach_in(&b, &cloud).ok("adopting attach");
+    let origin = host.origin();
+    assert_eq!(origin["anchor"], host.ws.to_str().unwrap(), "{origin}");
+    assert_eq!(origin["store"]["kind"], "cloud", "{origin}");
+    assert_eq!(origin["store"]["bucket"], "koto-moved", "{origin}");
+    assert_eq!(
+        state_prefixes(&s3),
+        [origin["store"]["prefix"].as_str().unwrap()]
+    );
+
+    host.attach_in(&b, &cloud).ok("second cloud attach");
+    host.koto_in(&b, &["next", "s"], &cloud).ok("next from b");
+    host.refused_towards(&host.ws, &b, &cloud);
+}
+
+/// Moved after the switch to the cloud backend and before any attach: the
+/// move recorded the prefix the session lives under, and adopting it from
+/// its new directory keeps that prefix rather than taking the caller's.
+#[test]
+fn adopting_a_session_moved_under_cloud_keeps_its_bucket_prefix() {
+    let host = Host::new();
+    host.local_session();
+    let s3 = FakeS3::start("koto-moved");
+    let cloud = cloud_env(&s3);
+    host.koto(&["next", "s"], &cloud).ok("cloud next");
+    let b = host.dir("b");
+    host.move_to(&b, &cloud);
+    let moved = host.origin();
+    assert_eq!(moved["store"]["kind"], "local", "{moved}");
+
+    host.attach_in(&b, &cloud).ok("adopting attach");
+    let origin = host.origin();
+    assert_eq!(origin["store"]["kind"], "cloud", "{origin}");
+    assert_eq!(origin["store"]["prefix"], moved["store"]["prefix"]);
+    assert_eq!(origin["pointers"], moved["pointers"]);
+    assert_eq!(origin["anchor"], moved["anchor"]);
+
+    host.koto_in(&b, &["next", "s"], &cloud).ok("next from b");
+    host.attach_in(&b, &cloud).ok("second cloud attach");
+    assert_eq!(
+        state_prefixes(&s3),
+        [origin["store"]["prefix"].as_str().unwrap()]
+    );
+
+    host.become_second_host();
+    host.attach_in(&b, &cloud).ok("attach from b, second host");
+    assert_eq!(host.origin(), origin);
+    assert_eq!(
+        state_prefixes(&s3),
+        [origin["store"]["prefix"].as_str().unwrap()]
+    );
+}
+
+/// A session that was never moved records no prefix under the local store,
+/// and takes the caller's when it is adopted.
+#[test]
+fn adopting_an_unmoved_session_records_the_callers_origin() {
+    let host = Host::new();
+    host.local_session();
+    let started = host.origin();
+    let s3 = FakeS3::start("koto-moved");
+    let cloud = cloud_env(&s3);
+    host.attach(&cloud).ok("adopting attach");
+    let origin = host.origin();
+    assert_eq!(origin["anchor"], started["anchor"]);
+    assert_eq!(
+        origin["store"],
+        serde_json::json!({
+            "kind": "cloud",
+            "base": started["store"]["base"],
+            "bucket": "koto-moved",
+            "prefix": state_prefixes(&s3).concat(),
+        })
+    );
+    assert!(origin.get("pointers").is_none(), "{origin}");
+}

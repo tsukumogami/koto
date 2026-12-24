@@ -1622,3 +1622,310 @@ fn a_plus_value_carrying_a_metacharacter_is_still_invalid_var() {
         assert!(!state_path(dir, "p").exists(), "{bad}: no session");
     }
 }
+
+// ===== --attach-live on a session whose directory was changed =====
+
+/// `create_session` in `<home>/a`, then `koto session <change> <dir b>`.
+/// Returns the canonical `(a, b)`.
+fn moved_session(home: &Path, name: &str, change: &[&str]) -> (PathBuf, PathBuf) {
+    let dir = |n: &str| {
+        let d = home.join(n);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::canonicalize(d).unwrap()
+    };
+    let (a, b) = (dir("a"), dir("b"));
+    write_template(home, "scope.md");
+    let vars = vars_file(home, "create.json", &[("TOPIC", "t1")]);
+    let (code, stdout, stderr) = run_in(
+        home,
+        &a,
+        &as_strs(&init_args(home, name, "scope.md", &vars, &[])),
+    );
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let mut args = vec!["session", change[0], name];
+    args.extend(&change[1..]);
+    args.push(b.to_str().unwrap());
+    let (code, stdout, stderr) = run_in(home, &a, &args);
+    assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+    (a, b)
+}
+
+/// Attach to `name` from `cwd`, passing `MERGE=true`, its rebind variable.
+fn attach_merge(home: &Path, cwd: &Path, name: &str) -> (i32, serde_json::Value) {
+    let vars = vars_file(home, "attach.json", &[("TOPIC", "t1"), ("MERGE", "true")]);
+    let (code, stdout, stderr) = run_in(
+        home,
+        cwd,
+        &as_strs(&init_args(
+            home,
+            name,
+            "scope.md",
+            &vars,
+            &["--attach-live"],
+        )),
+    );
+    assert!(!stdout.trim().is_empty(), "no output: {stderr}");
+    (code, json(&stdout))
+}
+
+/// `name` refuses an attach from `cwd`, writes nothing, and sends the caller
+/// to `belongs`.
+fn assert_refused_towards(home: &Path, cwd: &Path, name: &str, belongs: &Path) {
+    let before = state_bytes(home, name);
+    let (code, err) = attach_merge(home, cwd, name);
+    assert_eq!(code, 2, "{err}");
+    assert_eq!(err["code"], "origin_mismatch", "{err}");
+    let msg = err["error"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "run the command from {}, where the session belongs",
+            belongs.display()
+        )),
+        "{msg}"
+    );
+    assert_names_no_removal(msg);
+    let names = |field: &str, dir: &Path| {
+        let text = err[field].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!("{} (", dir.display())),
+            "{field}: {text}"
+        );
+    };
+    names("recorded", belongs);
+    names("requested", cwd);
+    assert_eq!(state_bytes(home, name), before);
+}
+
+fn header(home: &Path, name: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(state_path(home, name)).unwrap();
+    serde_json::from_str(text.lines().next().unwrap()).unwrap()
+}
+
+/// Rewrite `name`'s header without `field`.
+fn strip_header_field(home: &Path, name: &str, field: &str) {
+    let path = state_path(home, name);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+    header.as_object_mut().unwrap().remove(field).unwrap();
+    std::fs::write(&path, format!("{header}\n{rest}")).unwrap();
+}
+
+/// koto#1186: the session's directory is the one it was last set to run in,
+/// not the one it was started in.
+#[test]
+fn a_moved_session_attaches_from_its_new_directory_only() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b) = moved_session(tmp.path(), "s", &["update", "--execution-dir"]);
+
+    let (code, out) = attach_merge(tmp.path(), &b, "s");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out["outcome"], "attached", "{out}");
+    assert_eq!(binding(tmp.path(), "s", "MERGE"), "true");
+    // Where it was started stays on record.
+    assert_eq!(
+        header(tmp.path(), "s")["origin"]["anchor"],
+        a.to_str().unwrap()
+    );
+
+    let c = std::fs::canonicalize(tmp.path()).unwrap().join("c");
+    std::fs::create_dir(&c).unwrap();
+    assert_refused_towards(tmp.path(), &c, "s", &b);
+    // The directory it was started in no longer counts.
+    assert_refused_towards(tmp.path(), &a, "s", &b);
+    let (_, err) = attach_merge(tmp.path(), &a, "s");
+    let msg = err["error"].as_str().unwrap();
+    assert!(
+        msg.contains(&format!(
+            "it was started in {} and now runs in {} (",
+            a.display(),
+            b.display()
+        )),
+        "{msg}"
+    );
+}
+
+/// The refusal of a session that was never moved, word for word: a caller
+/// may read the sentence.
+#[test]
+fn an_unmoved_sessions_refusal_text_is_unchanged() {
+    let tmp = TempDir::new().unwrap();
+    create_session(tmp.path(), "s", &[("TOPIC", "t1")]);
+    let home = std::fs::canonicalize(tmp.path()).unwrap();
+    let c = home.join("c");
+    std::fs::create_dir(&c).unwrap();
+    let (code, err) = attach_merge(tmp.path(), &c, "s");
+    assert_eq!(code, 2);
+    let (home, c) = (home.display(), c.display());
+    assert_eq!(
+        err["error"],
+        format!(
+            "session 's' belongs to another worktree or session store: it was started in \
+             {home} (local store {home}/sessions), and this invocation runs in {c} (local \
+             store {home}/sessions); use another session name, or run the command from {home}, \
+             where the session belongs"
+        )
+    );
+}
+
+#[test]
+fn a_session_moved_by_the_deprecated_rebind_attaches_from_its_new_directory() {
+    let tmp = TempDir::new().unwrap();
+    let (a, b) = moved_session(tmp.path(), "s", &["rebind", "--to"]);
+    let (code, out) = attach_merge(tmp.path(), &b, "s");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(binding(tmp.path(), "s", "MERGE"), "true");
+    assert_refused_towards(tmp.path(), &a, "s", &b);
+}
+
+/// A header with no execution directory is compared by the origin's anchor.
+#[test]
+fn a_session_with_no_execution_directory_attaches_from_where_it_was_started() {
+    let tmp = TempDir::new().unwrap();
+    create_session(tmp.path(), "s", &[("TOPIC", "t1")]);
+    strip_header_field(tmp.path(), "s", "execution_dir");
+    let started = std::fs::canonicalize(tmp.path()).unwrap();
+    let other = started.join("other");
+    std::fs::create_dir(&other).unwrap();
+    assert_refused_towards(tmp.path(), &other, "s", &started);
+    let (code, out) = attach_merge(tmp.path(), &started, "s");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(binding(tmp.path(), "s", "MERGE"), "true");
+}
+
+/// A recorded execution directory doesn't stand in for a missing origin
+/// record.
+#[test]
+fn a_moved_session_with_no_origin_record_is_still_refused() {
+    let tmp = TempDir::new().unwrap();
+    let (_, b) = moved_session(tmp.path(), "s", &["update", "--execution-dir"]);
+    strip_header_field(tmp.path(), "s", "origin");
+    let before = state_bytes(tmp.path(), "s");
+    let (code, err) = attach_merge(tmp.path(), &b, "s");
+    assert_eq!(code, 2);
+    assert_eq!(err["code"], "origin_mismatch", "{err}");
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.contains("no origin record"), "{msg}");
+    assert_eq!(state_bytes(tmp.path(), "s"), before);
+}
+
+/// The right directory over another sessions directory is still another
+/// store's session.
+#[test]
+fn a_moved_session_in_another_store_is_still_refused() {
+    let tmp = TempDir::new().unwrap();
+    let (_, b) = moved_session(tmp.path(), "s", &["update", "--execution-dir"]);
+    let other_base = tmp.path().join("other-sessions");
+    let copy = other_base.join("s").join("koto-s.state.jsonl");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(state_path(tmp.path(), "s"), &copy).unwrap();
+    let before = std::fs::read(&copy).unwrap();
+    let vars = vars_file(tmp.path(), "v.json", &[("TOPIC", "t1")]);
+    let output = koto_cmd(tmp.path(), &b)
+        .env("KOTO_SESSIONS_BASE", &other_base)
+        .args(as_strs(&init_args(
+            tmp.path(),
+            "s",
+            "scope.md",
+            &vars,
+            &["--attach-live"],
+        )))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let err = json(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(err["code"], "origin_mismatch", "{err}");
+    let msg = err["error"].as_str().unwrap();
+    assert!(msg.contains("the session store it was started in"), "{msg}");
+    assert_eq!(std::fs::read(&copy).unwrap(), before);
+}
+
+/// The reported case whole: a state whose own action re-applies a rebind
+/// variable, ticked from the directory the session was moved to.
+#[test]
+fn a_moved_sessions_own_action_attaches_on_the_next_tick() {
+    let tmp = TempDir::new().unwrap();
+    let home = std::fs::canonicalize(tmp.path()).unwrap();
+    let (a, b) = (home.join("a"), home.join("b"));
+    std::fs::create_dir(&a).unwrap();
+    std::fs::create_dir(&b).unwrap();
+    let template = home.join("level.md");
+    let attach = format!(
+        "'{}' init s --template '{}' --attach-live --var LEVEL=full",
+        koto_command::koto_bin().display(),
+        template.display()
+    );
+    std::fs::write(
+        &template,
+        format!(
+            r#"---
+name: level
+version: "1.0"
+initial_state: wait
+variables:
+  LEVEL:
+    values: ["light", "full"]
+    default: "light"
+    rebind: true
+states:
+  wait:
+    accepts:
+      status:
+        type: string
+        required: true
+    transitions:
+      - target: check
+  check:
+    default_action:
+      command: "{attach} > attach.json"
+    accepts:
+      status:
+        type: string
+        required: true
+    transitions:
+      - target: done
+  done:
+    terminal: true
+---
+
+## wait
+
+Wait.
+
+## check
+
+Check.
+
+## done
+
+Done.
+"#
+        ),
+    )
+    .unwrap();
+    let ok = |cwd: &Path, args: &[&str]| {
+        let (code, stdout, stderr) = run_in(&home, cwd, args);
+        assert_eq!(code, 0, "{args:?}: {stdout}\n{stderr}");
+        json(&stdout)
+    };
+    let template = template.to_str().unwrap();
+    ok(&a, &["init", "s", "--template", template]);
+    ok(
+        &a,
+        &[
+            "session",
+            "update",
+            "s",
+            "--execution-dir",
+            b.to_str().unwrap(),
+        ],
+    );
+    // An attach by hand first, as the report's workaround did.
+    ok(&b, &["init", "s", "--template", template, "--attach-live"]);
+
+    let out = ok(&b, &["next", "s", "--with-data", r#"{"status":"go"}"#]);
+    assert_eq!(out["state"], "check", "{out}");
+    let attached = json(&std::fs::read_to_string(b.join("attach.json")).unwrap());
+    assert_eq!(attached["outcome"], "attached", "{attached}");
+    assert_eq!(binding(&home, "s", "LEVEL"), "full");
+}
