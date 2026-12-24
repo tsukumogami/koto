@@ -524,6 +524,59 @@ fn a_descendant_that_left_with_setsid_is_stopped_when_the_runner_ends() {
     assert_eq!(reasons(&host.events(&ws, "s")), ["done"]);
 }
 
+/// macOS has no child subreaper, so a process that left the command's group
+/// is out of the runner's reach: it outlives the run and keeps the slot, so
+/// another session stays queued, and the slot frees once it exits.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_descendant_that_left_with_setsid_keeps_the_slot_until_it_exits() {
+    let host = Host::new(SIZE_ONE);
+    let ws = host.workspace("ws-s");
+    let ws_w = host.workspace("ws-w");
+    let escaped = ws.join("escaped");
+    // macOS has no setsid(1), so perl, which it ships, makes the call. The
+    // sleep ends by itself after a minute should the test die before it
+    // kills it; the wait for the pid ends as in the Linux case above.
+    let command = format!(
+        "( perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' \
+         sh -c 'echo $$ > {esc}; exec sleep 60' > /dev/null 2>&1 & ); \
+         i=0; while [ ! -s {esc} ] && [ -d {ws} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exit 0",
+        esc = escaped.display(),
+        ws = ws.display(),
+    );
+    host.init(&ws, "s", &template(&command, POOLED));
+
+    in_flight(&host.next(&ws, "s"), "running");
+    let pid = read_pid(&escaped);
+    let run_dir = host.runs(&ws, "s")[0].clone();
+    wait_for(Duration::from_secs(10), "the result", || {
+        run_dir.join("result.json").exists()
+    });
+    wait_for(Duration::from_secs(5), "the runner to end", || {
+        !held(&run_dir.join("runner.lock"))
+    });
+
+    // The run is over and its result is delivered, with the slot still held.
+    let done = host.next(&ws, "s");
+    assert_eq!(done["state"], "done", "got {done}");
+    assert!(alive(pid), "the setsid process {pid} was stopped");
+    assert!(host.slot_held(), "the slot freed under a live process");
+    assert!(reasons(&host.events(&ws, "s")).is_empty());
+    let (code, status) = host.run(&ws, &["pool", "status"]);
+    assert_eq!(code, Some(0), "pool status failed: {status}");
+    let shown = status["stdout"].as_str().unwrap_or_default();
+    assert!(shown.contains("held 1, free 0"), "got {status}");
+    host.init(&ws_w, "w", &template("sleep 1", POOLED));
+    queued(&host.next(&ws_w, "w"));
+
+    kill9(pid);
+    let freed = wait_for(Duration::from_secs(5), "the slot to free", || {
+        !host.slot_held()
+    });
+    println!("slot free {freed:?} after the escaped process exited");
+    in_flight(&host.next(&ws_w, "w"), "running");
+}
+
 /// How many children `parent` has besides `skip`, read from `/proc`: those
 /// still running, and those that exited and wait to be reaped (zombies).
 #[cfg(target_os = "linux")]
