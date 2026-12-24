@@ -47,9 +47,11 @@
 //! refused record is read from a session's own records or from a copy
 //! ([`Copied`]). A copy that doesn't check out itself, or sits at a key koto
 //! can't read, can't be taken at its word, so it counts for every question.
+//! A carry whose place in the asking session's tree can't be read leaves
+//! its question undecided too.
 //! A record deleted outright leaves no trace to notice.
 //!
-//! Every read here is local. Each session's decision areas, its spool
+//! Every read here is local. In this rule each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
 //! session's entries are read at most once per call. A debug build prints
 //! one stderr line for each of those under `KOTO_TEST_NEEDED_READ_PROBE`,
@@ -73,7 +75,7 @@ use crate::decisions::children::{self, carry, unchecked, Decider, Kind, RecordPa
 use crate::decisions::marker;
 use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
-use crate::decisions::route::{self, Responsible, StoreReads};
+use crate::decisions::route::{self, Responsible, RouteError, StoreReads, TreeReads};
 use crate::decisions::standing::{Index, QuestionIndex};
 use crate::decisions::store::{is_target_id, Area, Found, Listing};
 use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION};
@@ -152,7 +154,8 @@ struct Named {
 
 /// What the refused record in `file` names, or `None` when it can't be
 /// taken at its word: bytes that aren't JSON, a format version koto doesn't
-/// know, where the fields may mean something else, or no target. A question
+/// know, where the fields may mean something else, no target, a body over
+/// the size limit, or a name or target other than where it is filed. A question
 /// is about itself, whatever it names, so one koto refuses isn't either.
 fn named(file: &Found) -> Option<Named> {
     let bytes = file.bytes.as_ref()?.as_ref().ok()?;
@@ -538,6 +541,48 @@ impl<'a> Reads<'a> {
             return Some(why);
         }
         self.refused_on(session, grounds)
+    }
+
+    /// The line for the first carry of a question in `grounds` that koto
+    /// can't judge, because a log that shows whether its writer or its
+    /// recipient is in the asking session's tree can't be read. The question
+    /// rules skip such a carry, and the question then looks as if it still
+    /// waited where it was before.
+    fn unjudged_carry(&self, grounds: &Grounds) -> Option<String> {
+        let tree = StoreReads::new(self.backend);
+        let unreadable = |raiser: &str, name: &str| -> bool {
+            let judged = match tree.locate(raiser, &[]) {
+                Ok(Some(start)) => route::position_of(&tree, &start)
+                    .and_then(|(at, _)| route::check_named(&tree, &at, name)),
+                Ok(None) => return false,
+                Err(_) => return true,
+            };
+            matches!(judged, Err(RouteError::Unreadable(_)))
+        };
+        let read = self.relied.iter().filter_map(|s| self.entries.get(s));
+        read.flatten().flatten().find_map(|e| {
+            let Entry::Decision(b) = e else { return None };
+            let t = b.target.as_ref().filter(|_| b.kind == "carried")?;
+            if !grounds
+                .questions
+                .contains(&(t.id.clone(), t.decision.clone()))
+            {
+                return None;
+            }
+            let to = match questions::subject_str(b, "to").map(Recipient::parse) {
+                Some(Recipient::Session(n) | Recipient::Anchor(n)) => n,
+                _ => return None,
+            };
+            let names = [to.as_str(), questions::writer_of(b)];
+            let unknown = names.iter().any(|name| unreadable(&t.name, name));
+            unknown.then(|| {
+                format!(
+                    "whether the carry of question {}/{} counts can't be told: a session's log \
+                     can't be read",
+                    t.id, t.decision
+                )
+            })
+        })
     }
 
     /// The line for the first record `session` holds that koto refuses and
@@ -946,6 +991,8 @@ pub fn judge_items(
     // decision id): a question, the original it was adopted from, each
     // decision a record about it cites, and the question that decision
     // answers, since a later record may withdraw or replace what closed it.
+    // The sessions holding records aimed at one of those records are read
+    // too.
     // Each is looked up once, so this ends. A session among them that can't
     // be read, whole or in part, may hold the record that reopens a
     // question, so the path isn't released on it.
@@ -996,6 +1043,10 @@ pub fn judge_items(
             .cloned()
             .collect();
         for b in about {
+            // A refused record about this one may be about the question.
+            for holder in holders.by_target.get(&b.session.id).into_iter().flatten() {
+                reads.rely(holder);
+            }
             if questions::is_question(&b) {
                 grounds
                     .questions
@@ -1027,6 +1078,9 @@ pub fn judge_items(
         if let Some(why) = reads.damage(&s, &grounds) {
             unread(&mut verdict, why);
         }
+    }
+    if let Some(why) = reads.unjudged_carry(&grounds) {
+        unread(&mut verdict, why);
     }
     // What a session recorded after it was superseded closes nothing, as
     // `koto decisions history` reads it.

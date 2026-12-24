@@ -385,6 +385,43 @@ fn carried_to_another_session_and_answered_there() {
     assert_released(&env, &q);
 }
 
+/// Damage an event in `session`'s log, leaving its header readable.
+fn damage_log(env: &Env, session: &str) {
+    let log = env
+        .sessions()
+        .join(format!("{session}/koto-{session}.state.jsonl"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let mut lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() > 2, "no event to damage in {session}'s log");
+    lines[1] = "{not json";
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+}
+
+/// While the log of a session above the asking one can't be read, nothing
+/// shows whether a carry counts, so an answer from the session the question
+/// had already left doesn't release the path.
+#[test]
+fn a_carry_that_cant_be_judged_doesnt_release_the_path() {
+    for damaged in ["lead", "aide"] {
+        let env = Env::new();
+        start(&env, "director", None);
+        start(&env, "manager", Some("director"));
+        start(&env, "lead", None);
+        start(&env, "aide", Some("lead"));
+        start(&env, "worker", Some("lead"));
+        let q = env.raise("worker", "q1", "session:manager", &[]);
+        env.readdress(&q, "manager", "session:director");
+        carry(&env, &q, "lead", "aide");
+        finish(&env, "worker");
+        assert_eq!(needed(&env, "worker").0, 1, "{damaged}");
+        damage_log(&env, damaged);
+        env.say_ok(&q, "director", "yes");
+        let (code, text) = needed(&env, "worker");
+        assert_eq!(code, 2, "{damaged}: {text}");
+        assert!(text.contains(&q.identity()), "{damaged}: {text}");
+    }
+}
+
 /// `boss` runs under the anchor that dispatched `worker`, which names the
 /// anchor alone.
 #[test]
@@ -399,6 +436,21 @@ fn carried_by_a_run_under_an_anchor_above() {
     env.say_ok(&q, "boss", "yes");
     finish(&env, "worker");
     assert_released(&env, &q);
+}
+
+/// An inherited question is closed by an answer to the one it came from.
+#[test]
+fn inherited_and_the_original_answered_in_another_session() {
+    let env = chain();
+    let q = env.raise("worker", "q1", "person:owner", &[]);
+    finish(&env, "worker");
+    let identity = q.identity();
+    let args = ["decisions", "inherit", &identity, "--in", "lead"];
+    env.ok(&[&args[..], &["--by", "session"]].concat());
+    finish(&env, "lead");
+    assert_eq!(needed(&env, "lead").0, 1);
+    env.person(&q, "director");
+    assert_eq!(needed(&env, "lead"), not_needed());
 }
 
 /// A person's answer counts in whichever session they gave it.
@@ -1063,7 +1115,6 @@ fn a_refused_record_a_settle_rests_on_doesnt_release_the_path() {
 fn a_refused_record_about_an_answer_counts_for_its_question() {
     let (env, q, _, answer) = two_answered();
     let from = env.stored("director", &q, &answer);
-    keeps_copies(&env, "bystander");
     let about = Q {
         session_id: session_id(&env, "director"),
         id: answer,
