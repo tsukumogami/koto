@@ -46,7 +46,7 @@ states:
       script:
         type: command
         timeout: 60
-        command: 'touch DIR/started; n=1; while [ ! -f DIR/end ] && kill -0 $PPID 2>/dev/null; do if [ -f DIR/go$n ]; then KOTO context get src note >/dev/null; touch DIR/did$n; n=$((n+1)); fi; sleep 0.02; done; false'
+        command: 'touch DIR/started; n=1; while [ ! -f DIR/end ] && kill -0 $PPID 2>/dev/null; do if [ -f DIR/go$n ]; then KOTO context get src note >/dev/null 2>>DIR/err; touch DIR/did$n; n=$((n+1)); fi; sleep 0.02; done; false'
     transitions:
       - target: done
         when:
@@ -441,7 +441,8 @@ fn an_imports_source_stays_alive_while_its_script_only_reads() {
     }
 }
 
-/// It goes into one place or neither, so no visit counts a read twice.
+/// It goes into one place or neither, so no visit counts a read twice, and
+/// the script is told of one that went into neither.
 #[test]
 fn a_read_an_imports_source_refuses_is_not_spooled_instead() {
     let w = World::new(true);
@@ -449,6 +450,11 @@ fn a_read_an_imports_source_refuses_is_not_spooled_instead() {
     w.import();
     tick.read();
     assert_eq!((w.logged_reads(), w.spooled_reads()), (0, 0));
+    let warned = std::fs::read_to_string(w.steps.join("err")).unwrap();
+    assert!(
+        warned.contains("failed to record context_read") && warned.contains("session_migrated"),
+        "{warned}"
+    );
     assert!(!w.source_alive());
 }
 
