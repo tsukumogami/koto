@@ -22,9 +22,10 @@
 //! An item is closed by what `is_open` reads (an answer, a withdrawal, a
 //! settle, an adoption whose original was answered). For a question that
 //! was passed up, that includes what the sessions it was passed to
-//! recorded, however many there were. None of these counts when its session
-//! recorded it after being superseded, except on a question that session
-//! itself raised after that.
+//! recorded, however many there were. For an item read from a session's own
+//! records, none of these counts when its session recorded it after being
+//! superseded, except on a question that session itself raised after that.
+//! An item read from a copy is judged without that rule.
 //!
 //! An item is closed also by an inherit or dismissal: a `moot` with a
 //! disposition, aimed at the item, in the aimed entries of the session
