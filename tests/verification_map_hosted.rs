@@ -267,7 +267,6 @@ fn tested_packages<'a>(argv: &[&'a str]) -> Option<Vec<&'a str>> {
             }
             ["--test", _, rest @ ..] => rest,
             ["--lib", filter, rest @ ..] if !filter.starts_with('-') => rest,
-            ["--lib", rest @ ..] => rest,
             _ => return None,
         };
     }
@@ -432,7 +431,8 @@ fn problems(files: &Files) -> Vec<String> {
                 }
                 for variable in unknown_env(scope) {
                     problem(format!(
-                        "{at:?} sets {variable}, which may change the command"
+                        "{at:?} sets {variable}, which may change the command; if it can't, \
+                         add it to `KNOWN` in tests/verification_map_hosted.rs"
                     ));
                 }
             }
@@ -522,6 +522,10 @@ fn all_features_only_adds_the_cloud_integration_tests() {
         } else {
             &[]
         };
+        assert!(
+            !text.contains("optional = true"),
+            "{manifest} has an optional dependency, a feature --all-features turns on"
+        );
         assert_eq!(
             features, expected,
             "{manifest}'s features changed; check that a run with --all-features still \
@@ -559,6 +563,23 @@ fn all_features_only_adds_the_cloud_integration_tests() {
         [GATED],
         "the feature now decides more than {GATED}, so a run with --all-features may \
          not run what a run without it does"
+    );
+}
+
+/// `covers` stands `scripts/run-tests.sh` for one nextest command, so the
+/// script has to keep running that one.
+#[test]
+fn run_tests_script_runs_the_nextest_command_the_check_assumes() {
+    let script = Files::default().read("scripts/run-tests.sh").unwrap();
+    let runs: Vec<&str> = script
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("cargo nextest run"))
+        .collect();
+    assert_eq!(
+        runs,
+        ["cargo nextest run --locked --profile ci \"$@\""],
+        "scripts/run-tests.sh changed what it runs; change `covers` to match"
     );
 }
 
@@ -795,6 +816,7 @@ fn a_line_that_runs_part_of_the_command_is_a_problem() {
     let covered = |command: &str| covers(line, &words(command), &leg);
     assert!(covered("cargo test --locked --test doc_names"));
     assert!(covered("cargo test --locked --lib shipped_spec"));
+    assert!(!covered("cargo test --locked --lib"));
     assert!(!covered("cargo test --locked --workspace"));
     assert!(!covered("cargo test --locked -p koto-stability-tests"));
     assert!(!covered(
