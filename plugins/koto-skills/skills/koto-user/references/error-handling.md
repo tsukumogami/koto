@@ -352,9 +352,9 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 | Code | Exit | Cause | What to do |
 |------|------|-------|------------|
 | `no_live_owner` | 2 | Every dispatcher above the recorder has ended (closed or cancelled) with no live successor, or the recorder has no dispatcher. `climbed` lists the ended sessions passed. | Name a recipient, usually `person:owner`, and raise again |
-| `recipient_outside_tree` | 2 | The named session or anchor's dispatcher chain doesn't reach the recorder's root | Name a session or anchor of your own tree, or `person:owner`; don't retry the same name |
+| `recipient_outside_tree` | 2 | The named session or anchor's dispatcher chain doesn't reach the recorder's root, and the recorder's own dispatched-by link doesn't name it | Name a session or anchor of your own tree, or `person:owner`; don't retry the same name |
 | `recipient_unknown` | 2 | The named session or anchor resolves to nothing, here or in the bucket | Check the name (`koto session origin` shows your dispatcher); leave the recipient out to go to your live owner |
-| `routing_unreadable` | 3 | A session routing had to read couldn't be read (bucket unreachable, a state file that doesn't parse) | Run it again once the bucket answers; tell the user if it persists |
+| `routing_unreadable` | 3 | A session routing had to read couldn't be read (bucket unreachable, a state file that doesn't parse), or two workspaces hold a session of the recorded dispatcher's name (`each hold one` in `error`) | Run it again once the bucket answers. For two sessions of one name a retry won't help: name `person:owner`, or record the right one with `koto session anchor correct --anchor <yours> --old <name> --new <name> --new-prefix <its workspace prefix>` |
 
 `person:` recipients are never refused by the tree; the limit of twenty still applies to them.
 

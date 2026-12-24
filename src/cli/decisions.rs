@@ -344,6 +344,32 @@ struct Routed {
     on_tree: bool,
 }
 
+/// Whether `name` is the dispatcher `koto session origin` reports from
+/// `session`'s own dispatched-by link, and exactly one session has that
+/// name. That link stands even when the anchor holding `session` records no
+/// dispatcher, or another one. `Err` when the origin or the lookup can't be
+/// read, or when two workspaces hold the name.
+///
+/// It only lets a question be raised there. A pass-up still has to keep the
+/// recorded-dispatcher rule, since this isn't a judgment on the tree.
+fn own_dispatcher(
+    backend: &Backend,
+    reads: &crate::decisions::route::StoreReads,
+    session: &str,
+    name: &str,
+) -> Result<bool, String> {
+    use crate::session::origin::{origin_of, DispatcherKind, Origin};
+    let report = origin_of(backend, session).map_err(|e| format!("{e:#}"))?;
+    match report.origin {
+        Origin::Dispatched {
+            dispatcher,
+            dispatcher_kind: DispatcherKind::Workflow,
+            ..
+        } if dispatcher == name => Ok(reads.sole_session(name)?.is_some()),
+        _ => Ok(false),
+    }
+}
+
 /// Route a raise or pass-up recorded in `session` ([`crate::decisions::route`]).
 ///
 /// With no `named` recipient the question goes to the live owner of the
@@ -351,7 +377,8 @@ struct Routed {
 /// command exits 2 naming the ended sessions climbed through. A named
 /// session or anchor recipient is checked against the tree when the
 /// session's place is an anchor (the session is one, or an anchor holds
-/// it): it must reach the same root, else exit 2 naming it. A person
+/// it): it must reach the same root, or be the dispatcher the session's own
+/// link names ([`own_dispatcher`]), else exit 2 naming it. A person
 /// recipient, and any recipient of a session no anchor holds, is taken as
 /// it is, under the rules that held before. A read that fails exits 3.
 /// Every refusal writes nothing and names `field` and the recipient.
@@ -364,7 +391,7 @@ fn route_recipient(
 ) -> Routed {
     use crate::decisions::body::Recipient;
     use crate::decisions::route::{self, RouteError, StoreReads};
-    let reads = StoreReads::new(backend);
+    let reads = StoreReads::for_question(backend);
     let start = reads.local_place(session);
     let shown = named.unwrap_or("");
     let fail = |code: &'static str, message: String, extra: serde_json::Value| -> ! {
@@ -453,7 +480,20 @@ fn route_recipient(
             on_tree: false,
         };
     }
-    match route::check_named(&reads, &position, &name) {
+    let checked = route::check_named(&reads, &position, &name);
+    if matches!(checked, Err(RouteError::OutsideTree | RouteError::Unknown)) {
+        match own_dispatcher(backend, &reads, session, &name) {
+            Ok(true) => {
+                return Routed {
+                    recipient: named.to_string(),
+                    on_tree: false,
+                }
+            }
+            Ok(false) => {}
+            Err(e) => unreadable(e),
+        }
+    }
+    match checked {
         Ok(_) => Routed {
             recipient: named.to_string(),
             on_tree: true,

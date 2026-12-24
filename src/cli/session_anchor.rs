@@ -75,7 +75,8 @@ pub enum AnchorCommand {
 
         /// The dispatcher's workspace prefix in the shared bucket, recorded
         /// beside the dispatcher when the anchor is created; when not given,
-        /// KOTO_DISPATCHER_PREFIX, else the anchor's own prefix. A value
+        /// KOTO_DISPATCHER_PREFIX, else the prefix the dispatcher is found
+        /// under, and none when it can't be found or told apart. A value
         /// that isn't 16 lowercase hex digits is dropped, not refused
         #[arg(long = "dispatcher-prefix", value_name = "PREFIX")]
         dispatcher_prefix: Option<String>,
@@ -194,6 +195,20 @@ pub enum AnchorCommand {
     },
 }
 
+/// The workspace prefix to record beside `dispatcher` when the open was
+/// given none: where the dispatcher is found, or `None` when it can't be
+/// told, never a guess (koto#1187). Only an open that creates an anchor
+/// records it, so one that continues an open anchor asks nothing.
+fn looked_up_prefix(backend: &Backend, harness: &str, dispatcher: &str) -> Option<String> {
+    let cloud = backend.as_cloud()?;
+    let name = anchor::anchor_name(harness);
+    if cloud.local().exists(&name) && !anchor::close_check(cloud.local(), &name).is_closed() {
+        return None;
+    }
+    crate::decisions::route::StoreReads::new(backend)
+        .dispatcher_prefix(cloud.workspace_prefix(), dispatcher)
+}
+
 /// Run one `koto session anchor` verb.
 pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
     match command {
@@ -215,10 +230,7 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
             let dispatcher_prefix = dispatcher_prefix
                 .filter(|p| !p.is_empty())
                 .or_else(|| from_env(fleet::DISPATCHER_PREFIX_ENV))
-                .or_else(|| match backend {
-                    Backend::Cloud(c) => Some(c.workspace_prefix().to_string()),
-                    Backend::Local(_) => None,
-                });
+                .or_else(|| looked_up_prefix(backend, &harness_session, dispatched_by.as_deref()?));
             let source = Source::parse(&source).unwrap_or(Source::Other);
             let workspace = workspace
                 .or_else(|| std::env::current_dir().ok())

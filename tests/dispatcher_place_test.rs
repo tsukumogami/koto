@@ -530,3 +530,29 @@ fn a_right_record_on_this_host_asks_the_index_nothing() {
         .collect();
     assert!(looked.is_empty(), "{looked:?}");
 }
+
+/// What the lookup adds to a raise when the record may be wrong and the
+/// dispatcher is on this host: one listing of the name's index entries, and
+/// one that finds no such session in the recorded workspace.
+#[test]
+fn a_wrong_record_on_this_host_costs_two_listings() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = workspace(&a, "ws-b");
+    let wrong = workspace_prefix(&b.ws);
+    dispatched(CLOUD, &a, &b, Some(&wrong));
+    s3.clear_requests();
+    went_to(
+        &CLOUD.raise(&b, "run-b", "q", Some("session:run-a")),
+        "session:run-a",
+    );
+    let index = "koto-names/anchor-top/".to_string();
+    let copy = format!("{wrong}/anchor-top/koto-anchor-top.state.jsonl");
+    let looked: Vec<_> = s3
+        .requests()
+        .into_iter()
+        .filter_map(|r| r.list_prefix)
+        .filter(|p| *p == index || *p == copy)
+        .collect();
+    assert_eq!(looked, [index, copy]);
+}

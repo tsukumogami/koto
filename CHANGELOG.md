@@ -932,6 +932,21 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A question to the session that dispatched the run is no longer refused as
+  outside the tree
+  ([koto#1187](https://github.com/tsukumogami/koto/issues/1187)).** Under the
+  cloud backend, `koto session anchor open` given a dispatcher and no
+  `KOTO_DISPATCHER_PREFIX` recorded the anchor's own workspace as the
+  dispatcher's. A dispatcher in another workspace then counted as a session of
+  another tree, and a raise or pass-up naming it, or its anchor, exited 2 with
+  `recipient_outside_tree`. The open now looks the dispatcher up and records
+  where it is, or no prefix when it can't tell. Routing looks it up too when
+  the record may be wrong, so anchors opened before this release work without
+  being opened again. When two workspaces hold a session of that name, or the
+  bucket doesn't answer, the question exits 3 with `routing_unreadable`. A
+  recipient that the run's own dispatched-by link names is accepted as well,
+  on both backends, when exactly one session has that name.
+
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or
