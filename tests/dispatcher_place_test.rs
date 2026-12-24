@@ -1113,7 +1113,8 @@ enum Linked {
 
 /// `anchor-top` holding `run-a` in A, `anchor-other` beside it, and `run-b`
 /// in B, held by `anchor-child`, with `record` and `linked` as they say.
-fn recorded_and_linked(store: Store, s3: &FakeS3, record: Record, linked: Linked) -> Home {
+/// Returns both, A first: the scratch home they share goes when A does.
+fn recorded_and_linked(store: Store, s3: &FakeS3, record: Record, linked: Linked) -> (Home, Home) {
     let a = Home::new(s3, "machine-a");
     let b = workspace(&a, "ws-b");
     let top = store.anchor(&a, "top", &[]);
@@ -1147,7 +1148,7 @@ fn recorded_and_linked(store: Store, s3: &FakeS3, record: Record, linked: Linked
     if record == Record::Unreadable {
         s3.fail("LIST", "koto-names/anchor-top/", 503);
     }
-    b
+    (a, b)
 }
 
 /// What a question to `run-a` gets: accepted, with or without the record
@@ -1176,7 +1177,7 @@ fn answers(stores: &[Store], record: Record, expected: [Answer; 5]) {
     for &store in stores {
         for (linked, answer) in links.into_iter().zip(expected) {
             let s3 = FakeS3::start(BUCKET);
-            let b = recorded_and_linked(store, &s3, record, linked);
+            let (_a, b) = recorded_and_linked(store, &s3, record, linked);
             let out = store.raise(&b, "run-b", "q", Some("session:run-a"));
             let case = format!(
                 "{} {record:?}/{linked:?}: {}\n{}",
