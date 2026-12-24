@@ -31,6 +31,10 @@
 # checksum or the version check failed; 2 usage.
 set -euo pipefail
 
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 usage() {
   echo "usage: $0 install <version> | run <version> <command> [args...]" >&2
   exit 2
