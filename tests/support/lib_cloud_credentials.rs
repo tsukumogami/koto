@@ -10,7 +10,8 @@
 //!
 //! The test below fails when either cleanup is gone. It is here, in the
 //! library's binary, because `tests/session_store_env.rs` shows the same only
-//! for a binary of its own.
+//! for a binary of its own. It would go with this module, so
+//! `tests/test_home_env.rs` fails when `src/lib.rs` stops including it.
 //!
 //! Unix only, as `test_home.rs` is.
 
@@ -48,15 +49,15 @@ fn probe_prints_the_store_and_credential_variables() {
     }
     for (name, _) in std::env::vars_os() {
         let name = name.to_string_lossy();
-        if name == "KOTO_HOME" || name.starts_with("KOTO_SESSION_") || name.starts_with(AWS_PREFIX)
-        {
+        let chosen = ["KOTO_HOME", "KOTO_SESSIONS_BASE"].contains(&&*name);
+        if chosen || name.starts_with("KOTO_SESSION_") || name.starts_with(AWS_PREFIX) {
             println!("saw {name}");
         }
     }
 }
 
 /// What a library test sees when the shell that starts this binary has the
-/// markers and a `KOTO_HOME`. With `redirected`, the binary starts as a test
+/// markers, a `KOTO_HOME` and a `KOTO_SESSIONS_BASE`. With `redirected`, the binary starts as a test
 /// process's child does, which keeps the store variables it was given.
 fn seen_by_a_library_test(redirected: bool) -> Vec<String> {
     let scratch = tempfile::tempdir().unwrap();
@@ -69,6 +70,7 @@ fn seen_by_a_library_test(redirected: bool) -> Vec<String> {
     cmd.args(["--exact", "--nocapture", probe])
         .env(PROBE, "1")
         .env("KOTO_HOME", scratch.path())
+        .env("KOTO_SESSIONS_BASE", scratch.path())
         .envs(MARKERS.map(|name| (name, "1")));
     if !redirected {
         cmd.env_remove(crate::test_home::TEST_HOME_ENV);
@@ -92,8 +94,13 @@ fn seen_by_a_library_test(redirected: bool) -> Vec<String> {
 #[test]
 fn a_library_test_sees_no_store_or_credential_variable_it_did_not_set() {
     let kept = seen_by_a_library_test(true);
+    let store = [
+        "KOTO_HOME",
+        "KOTO_SESSIONS_BASE",
+        "KOTO_SESSION_TEST_MARKER",
+    ];
     assert!(
-        kept.iter().any(|name| name == "KOTO_SESSION_TEST_MARKER"),
+        store.iter().all(|name| kept.iter().any(|k| k == name)),
         "the probe doesn't report what its process has, so a clean run proves \
          nothing: it saw {kept:?}"
     );

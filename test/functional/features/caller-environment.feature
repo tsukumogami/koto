@@ -12,3 +12,4 @@ Feature: The caller's koto settings stay out of the suite
     And the output contains "KOTO_DECIDER"
     And the output does not contain "KOTO_HOME"
     And the output does not contain "KOTO_SESSION_"
+    And the output does not contain "KOTO_SESSIONS_BASE"

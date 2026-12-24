@@ -233,12 +233,13 @@ func iRun(command string) error {
 }
 
 // withoutKotoSettings returns env without the variables that choose koto's
-// root and session store. They come before any config file, so a scratch HOME
+// root and session store. A koto gate sets KOTO_SESSIONS_BASE on what it runs. They come before any config file, so a scratch HOME
 // doesn't keep koto away from a store the caller's shell names.
 func withoutKotoSettings(env []string) []string {
 	kept := make([]string, 0, len(env))
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "KOTO_HOME=") || strings.HasPrefix(kv, "KOTO_SESSION_") {
+		if strings.HasPrefix(kv, "KOTO_HOME=") || strings.HasPrefix(kv, "KOTO_SESSIONS_BASE=") ||
+			strings.HasPrefix(kv, "KOTO_SESSION_") {
 			continue
 		}
 		kept = append(kept, kv)
@@ -276,6 +277,9 @@ func theCallersShellSetsKotoVariables() error {
 	saved := savedEnv{}
 	sc.koto = &saved
 	if err := saved.set("KOTO_HOME", filepath.Join(sc.tempDir, "caller-koto-home")); err != nil {
+		return err
+	}
+	if err := saved.set("KOTO_SESSIONS_BASE", filepath.Join(sc.tempDir, "caller-sessions")); err != nil {
 		return err
 	}
 	return saved.set("KOTO_SESSION_TEST_MARKER", "1")

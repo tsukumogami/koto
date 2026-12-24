@@ -1,5 +1,5 @@
-//! Every shell script that runs a koto binary in CI, or compares two koto
-//! releases, first unsets `KOTO_HOME` and each `KOTO_SESSION_*` variable it
+//! Every shell script that CI starts and that runs a koto binary, and every one
+//! that compares two koto releases, first unsets `KOTO_HOME` and each `KOTO_SESSION_*` variable it
 //! inherited. Those variables choose koto's root and session store and win
 //! over a scratch `HOME`, so a script started from a shell configured for a
 //! cloud backend would otherwise work on that shell's bucket.
@@ -7,10 +7,13 @@
 //!
 //! Two kinds of check:
 //!
-//! - Reading. Each script in scope that names a koto binary has the cleanup
-//!   line, and has it before the first line that names one, `koto version`
-//!   included. Scope is `test/compat/`, `scripts/ci/`, and every script those,
-//!   the workflows or the suite lists name.
+//! - Reading. Each script in scope that has the word koto outside a comment
+//!   has the cleanup line, and has it before that word, `koto version`
+//!   included. Asking for the word, not for a call, leaves no way to write a
+//!   call that isn't seen; a script that only prints it goes in `EXEMPT`.
+//!   Scope is `test/compat/`, `scripts/ci/`, and every script those, the
+//!   workflows or the suite lists name. Commands written in a workflow itself
+//!   aren't read.
 //! - Running. The scripts that get as far as a koto call without a build, a
 //!   download or a credential are run with a stand-in koto, which records the
 //!   names of the variables it was given, never a value. No real koto can
@@ -36,7 +39,7 @@ const CLEANUP: &str =
 
 const MARKER: &str = "KOTO_SESSION_TEST_MARKER";
 
-/// Scripts in scope that name a koto binary and need no cleanup, and why.
+/// Scripts in scope that have the word koto and need no cleanup, and why.
 /// The shipped ones must see their user's settings.
 const EXEMPT: &[(&str, &str)] = &[
     ("install.sh", "the installer users run"),
@@ -53,8 +56,16 @@ const EXEMPT: &[(&str, &str)] = &[
         "runs each koto under `env -i`",
     ),
     (
+        "plugins/koto-skills/hooks/test/session-start-workflows.test.sh",
+        "koto stands only in the hook output it compares",
+    ),
+    (
         "scripts/check-inline-evidence_test.sh",
         "koto stands only in the text it checks",
+    ),
+    (
+        "scripts/ci/reader-version.sh",
+        "koto stands only in crate names and messages",
     ),
 ];
 
@@ -85,45 +96,67 @@ fn files_under(dir: &str) -> Vec<String> {
     out
 }
 
-/// The repository's scripts that `text` names outside comments.
-fn scripts_named_in(text: &str) -> Vec<String> {
+/// Whether a file is a shell script, by its name or its first line.
+fn is_script(path: &str) -> bool {
+    if path.ends_with(".sh") {
+        return true;
+    }
+    let bytes = std::fs::read(repo().join(path)).unwrap();
+    let first = bytes.split(|b| *b == b'\n').next().unwrap_or_default();
+    let first = String::from_utf8_lossy(first);
+    first.starts_with("#!") && first.trim_end().ends_with("sh")
+}
+
+/// The repository's scripts that `caller` names outside comments, from the
+/// repository root or from its own directory. A variable before the path,
+/// as in `$ROOT/scripts/x.sh`, leaves a leading slash.
+fn scripts_named_in(caller: &str) -> Vec<String> {
     let name = regex::Regex::new(r"[A-Za-z0-9_./-]+\.sh\b").unwrap();
-    text.lines()
+    let beside = Path::new(caller).parent().unwrap();
+    let root = repo().canonicalize().unwrap();
+    read(caller)
+        .lines()
         .filter(|line| !is_comment(line))
         .flat_map(|line| name.find_iter(line))
-        .map(|m| m.as_str().trim_start_matches("./").to_string())
-        .filter(|path| !path.starts_with('/') && !path.contains(".."))
-        .filter(|path| repo().join(path).is_file())
+        .map(|m| m.as_str().trim_start_matches('/'))
+        .flat_map(|path| [root.join(path), root.join(beside).join(path)])
+        .filter(|path| path.is_file())
+        .filter_map(|path| {
+            let path = path.canonicalize().unwrap();
+            let inside = path.strip_prefix(&root).ok()?;
+            Some(inside.to_str().unwrap().to_string())
+        })
         .collect()
 }
 
 fn scripts_in_scope() -> BTreeSet<String> {
     let mut pending: Vec<String> = files_under("test/compat");
     pending.extend(files_under("scripts/ci"));
-    pending.retain(|path| path.ends_with(".sh"));
+    pending.retain(|path| is_script(path));
     let mut callers = files_under(".github");
     callers.extend(files_under("scripts/ci"));
     callers.retain(|path| [".yml", ".yaml", ".list"].iter().any(|e| path.ends_with(e)));
     for caller in callers {
-        pending.extend(scripts_named_in(&read(&caller)));
+        pending.extend(scripts_named_in(&caller));
     }
 
     let mut scope = BTreeSet::new();
     while let Some(script) = pending.pop() {
         if scope.insert(script.clone()) {
-            pending.extend(scripts_named_in(&read(&script)));
+            pending.extend(scripts_named_in(&script));
         }
     }
     scope
 }
 
-/// The index of the first line that names a koto binary: a `KOTO_*BIN`
-/// variable, a path ending in `/koto`, a `koto` looked up or defaulted to, or
-/// `koto <verb>` where a command stands.
+/// The index of the first line that can stand for a koto binary: one with the
+/// word koto, a variable such as `KOTO`, `koto_bin` or `KOTO_NEW_BIN`, or
+/// `cargo run`. Names that only begin or end with koto, such as
+/// `koto-session-list`, `koto.toml` or `koto/src`, don't count.
 fn first_koto_line(text: &str) -> Option<usize> {
     let names_koto = regex::Regex::new(concat!(
-        r#"KOTO_[A-Z0-9_]*BIN\b|/koto(["'\s)]|$)|:-koto\b|command -v koto\b"#,
-        r#"|(^|[;&|(!]|\b(if|then|do|else|while|until)\s)\s*koto\s+[a-z]"#,
+        r"(^|[^A-Za-z0-9_.-])koto([^A-Za-z0-9_./:-]|$)",
+        r"|(?i:\bkoto(_\w*bin)?=|\w*koto\w*bin\b)|\bcargo run\b",
     ))
     .unwrap();
     text.lines()
@@ -132,8 +165,12 @@ fn first_koto_line(text: &str) -> Option<usize> {
 
 /// The index of the line that starts the cleanup, which stands on its own at
 /// the left margin so it runs whatever the script is asked to do. The loop
-/// may name more variables after the two koto ones.
+/// may name more variables after the two koto ones. `compgen` is bash's, so
+/// the line does nothing in a script another shell runs.
 fn cleanup_line(text: &str) -> Option<usize> {
+    if !text.lines().next()?.ends_with("bash") {
+        return None;
+    }
     let cleanup = regex::Regex::new(concat!(
         r"(?m)^for (\w+) in KOTO_HOME \$\(compgen -v KOTO_SESSION_\)[^;\n]*; do",
         r#"(?:\n  | )unset "\$(\w+)"(?:\n|; )done$"#,
@@ -146,12 +183,12 @@ fn cleanup_line(text: &str) -> Option<usize> {
     Some(text[..found.get(0).unwrap().start()].matches('\n').count())
 }
 
-/// What is wrong with a script's text, if it names a koto binary.
+/// What is wrong with a script's text, if it names koto.
 fn problem(text: &str) -> Option<String> {
     let koto = first_koto_line(text)?;
     match cleanup_line(text) {
         None => Some(format!(
-            "names koto on line {} and has no cleanup",
+            "names koto on line {} and has no cleanup that bash runs",
             koto + 1
         )),
         Some(cleanup) if cleanup > koto => Some(format!(
@@ -211,11 +248,43 @@ fn every_script_that_runs_koto_clears_its_settings_first() {
         "these scripts can run koto with the caller's KOTO_HOME and KOTO_SESSION_* \
          variables, which can send their sessions to a real bucket. Put this line \
          right after `set -euo pipefail`, before anything names koto:\n  {CLEANUP}\n\
-         or, for a script that never runs koto, add it to EXEMPT in {} with the \
-         reason:\n  {}",
+         or, for a script that never runs koto or gives it an environment of its \
+         own, add it to EXEMPT in {} with the reason:\n  {}",
         file!(),
         wrong.join("\n  ")
     );
+}
+
+/// Ways to start koto that a check for `koto <verb>` at the start of a
+/// command would miss.
+#[test]
+fn any_way_of_starting_koto_is_seen() {
+    for call in [
+        "KOTO_DECIDER=off koto init x",
+        "exec koto next x",
+        "timeout 5 koto next x",
+        "env -u A koto next x",
+        "xargs koto template compile",
+        "{ koto version; }",
+        "elif koto status x; then",
+        "koto --version",
+        "\"$ROOT/target/debug/koto\" version",
+        "\"$ROOT/target/debug/koto\";",
+        "\"$koto_bin\" version",
+        "\"$koto\" version",
+        "KOTO=\"$1\"",
+        "\"${KOTO_NEW_BIN}\" version",
+        "cargo run -- version",
+    ] {
+        let script = format!("#!/usr/bin/env bash\nset -euo pipefail\n{call}\n");
+        assert!(problem(&script).is_some(), "`{call}` isn't seen");
+        let late = format!("{script}{CLEANUP}\n");
+        assert!(problem(&late).is_some(), "a cleanup after `{call}` passes");
+        let clean = script.replace("pipefail\n", &format!("pipefail\n{CLEANUP}\n"));
+        assert_eq!(problem(&clean), None, "`{call}`");
+        let sh = clean.replace("/usr/bin/env bash", "/bin/sh");
+        assert!(problem(&sh).is_some(), "sh can't run the cleanup");
+    }
 }
 
 /// The Go suite isn't part of a pull request's checks, so its scenario can't
@@ -303,7 +372,8 @@ fn tree_with(tree: &Path, script: &str, text: &str) {
         std::fs::create_dir_all(&to).unwrap();
         for entry in std::fs::read_dir(&from).unwrap() {
             let entry = entry.unwrap();
-            if entry.file_name() != part {
+            // Without `target`, no script finds a koto the suite built.
+            if entry.file_name() != part && entry.file_name() != "target" {
                 std::os::unix::fs::symlink(entry.path(), to.join(entry.file_name())).unwrap();
             }
         }
