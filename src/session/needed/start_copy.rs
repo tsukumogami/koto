@@ -640,7 +640,9 @@ fn fence_here(base: &Path, pred: &str) -> FenceRead {
 /// id ([`successor_listed`] otherwise). A fence a replace wrote
 /// (`replaced`) hands no copies over and isn't followed by a marker, and
 /// with no fence nothing was superseded: both clear. What can't be read
-/// (the log, the successor's header, the bucket) is undecided.
+/// (the log, the successor's header, the bucket) is undecided, and so is a
+/// fence whose successor's name isn't one koto gives a session: nothing is
+/// looked up under it.
 ///
 /// `fence` is what [`look`] already read under the cloud backend; under the
 /// local backend the log is read here, only for a session that reaches this
@@ -656,6 +658,12 @@ fn unmarked(base: &Path, pred: &str, fence: Option<&FenceRead>, bucket: &Bucket)
         Err(why) => return Seen::Unread(why),
     };
     let succ = &fence.by;
+    if crate::session::validate::check_session_name(succ).is_err() {
+        return Seen::Unread(format!(
+            "its supersede fence names {}, which isn't a name koto gives a session",
+            shown(succ)
+        ));
+    }
     if base.join(succ).exists() {
         match read_header(base, succ) {
             Ok(h) if is_or_absorbed(&h, &fence.by_session_id) => return Seen::Clear,

@@ -101,6 +101,14 @@ impl Hosts {
             )
             .unwrap();
         }
+        // The hosts stand for machines with the same home path, so a template
+        // cached on one is at the same place on the others.
+        let cache = root.join("koto-home1/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        for host in HOSTS.into_iter().filter(|h| *h != 1) {
+            let own = root.join(format!("koto-home{host}/cache"));
+            std::os::unix::fs::symlink(&cache, own).unwrap();
+        }
         let template = root.join("work.md");
         std::fs::write(&template, TEMPLATE).unwrap();
         let hosts = Hosts {

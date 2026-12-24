@@ -1504,10 +1504,7 @@ fn build_orphan_candidates(
 /// when the template has no hook at all; `None` when we cannot read
 /// the template (fallback allows sticky_coordinators to fill in).
 fn detect_child_role(events: &[Event]) -> Option<ChildRole> {
-    let template_path = events.iter().find_map(|e| match &e.payload {
-        EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path.clone()),
-        _ => None,
-    })?;
+    let template_path = crate::engine::persistence::recorded_template_path(events)?;
     let bytes = std::fs::read(&template_path).ok()?;
     let compiled: CompiledTemplate = serde_json::from_slice(&bytes).ok()?;
     let has_hook = compiled
@@ -1534,10 +1531,7 @@ fn compute_subbatch_status(
     // `materialize_children` hook. If the current state has no hook,
     // try any state with a hook that appears in the child's log.
     let current_state = derive_state_from_log(child_events)?;
-    let template_path = child_events.iter().find_map(|e| match &e.payload {
-        EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path.clone()),
-        _ => None,
-    })?;
+    let template_path = crate::engine::persistence::recorded_template_path(child_events)?;
     let bytes = std::fs::read(&template_path).ok()?;
     let compiled: CompiledTemplate = serde_json::from_slice(&bytes).ok()?;
     // Prefer the current state's hook; if absent, fall back to any
@@ -2008,6 +2002,26 @@ fn spawn_ready_task(
     let vars = vars_to_cli_args(&task.vars);
     let snapshot = build_spawn_entry_snapshot(task, &raw_template);
     let template_source = template_source_of(task.template.as_ref());
+    let child = registration.name_of(parent_name, &task.name);
+    if let Err(msg) = crate::cli::init_child::refuse_session_template(&child, &resolution.resolved)
+    {
+        errored.push(enrich_spawn_error(
+            TaskSpawnError::new(
+                child,
+                crate::cli::task_spawn_error::SpawnErrorKind::TemplateNotFound,
+                msg,
+            ),
+            canonical_paths_tried(
+                &raw_template,
+                template_source_dir,
+                template_source_dir_exists,
+                submitter_cwd,
+            ),
+            template_source,
+        ));
+        classifications.insert(task.name.clone(), TaskClassification::Failure);
+        return;
+    }
 
     let (child_name, session_id) =
         match registration.name_and_id_for(backend, parent_name, &task.name) {
@@ -2084,11 +2098,12 @@ fn spawn_skip_marker_task(
         template_source_dir_exists,
         submitter_cwd,
     );
-    let skipped_state = match find_skipped_state_name(&resolution.resolved) {
+    let child = registration.name_of(parent_name, &task.name);
+    let skipped_state = match find_skipped_state_name(&child, &resolution.resolved) {
         Ok(name) => name,
         Err(msg) => {
             let base_err = TaskSpawnError::new(
-                registration.name_of(parent_name, &task.name),
+                child,
                 crate::cli::task_spawn_error::SpawnErrorKind::TemplateCompileFailed,
                 msg,
             );
@@ -2141,7 +2156,8 @@ fn spawn_skip_marker_task(
 /// true`. F5 guarantees at least one such state exists on any
 /// batch-eligible child template; if none is found, return an error
 /// message the caller surfaces as `TaskSpawnError`.
-fn find_skipped_state_name(template_path: &std::path::Path) -> Result<String, String> {
+fn find_skipped_state_name(child: &str, template_path: &std::path::Path) -> Result<String, String> {
+    crate::cli::init_child::refuse_session_template(child, template_path)?;
     let canonical = std::fs::canonicalize(template_path).map_err(|e| {
         format!(
             "failed to resolve template {}: {}",
@@ -2369,10 +2385,7 @@ pub(crate) fn child_state_flags(
     events: &[Event],
     current_state: &str,
 ) -> Option<(bool, bool, bool)> {
-    let template_path = events.iter().find_map(|e| match &e.payload {
-        EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path.clone()),
-        _ => None,
-    })?;
+    let template_path = crate::engine::persistence::recorded_template_path(events)?;
     let bytes = std::fs::read(&template_path).ok()?;
     let compiled: CompiledTemplate = serde_json::from_slice(&bytes).ok()?;
     let state = compiled.states.get(current_state)?;
@@ -5908,6 +5921,59 @@ mod tests {
             !child_tmp.exists(),
             "stale tempfile in child dir must be swept"
         );
+    }
+
+    #[test]
+    fn repair_removes_nothing_under_a_name_that_isnt_a_sessions() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("sessions");
+        std::fs::create_dir_all(&base).unwrap();
+        let backend = crate::session::local::LocalBackend::with_base_dir(base);
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let long_ago = SystemTime::now() - Duration::from_secs(300);
+        let kept = [tmp.path().join(".koto-a.tmp"), outside.join(".koto-b.tmp")];
+        for path in &kept {
+            std::fs::write(path, b"not koto's").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+        let names = ["..", outside.to_str().unwrap()].map(String::from);
+        repair_half_initialized_children(&backend, "p", &names);
+        for path in &kept {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    /// A child's recorded name that leads to a folder elsewhere with a
+    /// header-only log in it, which is what a half-started child looks like.
+    #[test]
+    fn repair_removes_no_folder_outside_the_sessions_folder() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("sessions");
+        std::fs::create_dir_all(&base).unwrap();
+        write_half_init_state_file(&base, "half");
+        let backend = crate::session::local::LocalBackend::with_base_dir(base.clone());
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("note.txt"), b"keep").unwrap();
+        let name = outside.to_str().unwrap().to_string();
+        let log = std::fs::read(base.join("half").join(state_file_name("half"))).unwrap();
+        for at in [
+            outside.join(format!("koto-{name}.state.jsonl")),
+            tmp.path().join("koto-...state.jsonl"),
+        ] {
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, &log).unwrap();
+        }
+        repair_half_initialized_children(&backend, "p", &["..".to_string(), name]);
+        assert_eq!(std::fs::read(outside.join("note.txt")).unwrap(), b"keep");
+        assert!(tmp.path().join("koto-...state.jsonl").exists());
+        assert!(base.join("half").exists());
     }
 
     #[test]

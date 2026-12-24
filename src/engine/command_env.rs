@@ -326,9 +326,219 @@ impl std::fmt::Display for MissingRecord {
     }
 }
 
-/// The tick's [`CommandEnv`] and stale list for a session's record, or
-/// [`MissingRecord`] when there is none. Never falls back to this process's
-/// environment for a missing record.
+/// Why a session's record gives a tick no command environment. Either way
+/// the tick stops before any command runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnusableRecord {
+    Missing(MissingRecord),
+    /// A recorded value points into a folder koto fills from a bucket
+    /// ([`crate::cache::in_bucket_filled_folder`]).
+    BucketFolder {
+        name: &'static str,
+    },
+    /// A recorded value (`PATH` entry, `HOME` or `XDG_CONFIG_HOME`) isn't an
+    /// absolute path, so a command would resolve it against the directory it
+    /// starts in.
+    NotAbsolute {
+        name: &'static str,
+    },
+    /// A recorded value resolves through a process- or descriptor-relative
+    /// path (`/proc/self`, `/proc/thread-self`, `/proc/<pid>` or `/dev/fd`),
+    /// which would reach this run's own working directory or open files.
+    ProcessPath {
+        name: &'static str,
+    },
+}
+
+impl std::fmt::Display for UnusableRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(missing) => missing.fmt(f),
+            Self::BucketFolder { name } => write!(
+                f,
+                "its recorded {name} has a folder koto keeps session data or compiled templates \
+                 in, so its commands can't run; nothing ran. Leave the session as it is, start \
+                 a new one for the work, and check who can write to the store"
+            ),
+            Self::NotAbsolute { name } => write!(
+                f,
+                "its recorded {name} isn't an absolute path, so its commands can't run; nothing \
+                 ran. Leave the session as it is, start a new one for the work, and check who \
+                 can write to the store"
+            ),
+            Self::ProcessPath { name } => write!(
+                f,
+                "its recorded {name} resolves through a process or descriptor path koto won't \
+                 run a command from, so its commands can't run; nothing ran. Leave the session \
+                 as it is, start a new one for the work, and check who can write to the store"
+            ),
+        }
+    }
+}
+
+/// How many symlinks [`resolves_through_process_path`] follows before it
+/// gives up and refuses the path, the usual `ELOOP` ceiling.
+const MAX_LINK_HOPS: usize = 40;
+
+/// `path` with `.` dropped, `..` applied to the part reached so far, and
+/// repeated separators removed, kept absolute. Lexical only: it reads no
+/// disk, so a value that doesn't exist is still reduced and a `..` isn't
+/// turned back by a symlink the way the filesystem would.
+fn lexical_pathbuf(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(part) => out.push(part),
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {}
+        }
+    }
+    out
+}
+
+/// Whether `path` is or sits under a process- or descriptor-relative folder
+/// (`/proc/self`, `/proc/thread-self`, `/proc/<pid>` or `/dev/fd`), which a
+/// command would read as this run's own working directory or open files
+/// rather than a fixed location. The argument is already reduced.
+fn is_process_path(path: &Path) -> bool {
+    // The top two parts decide it; names are compared case-insensitively
+    // because a Mac's disk usually folds case.
+    let mut names = path.components().filter_map(|c| match c {
+        std::path::Component::Normal(s) => Some(s.to_string_lossy()),
+        _ => None,
+    });
+    match (names.next(), names.next()) {
+        (Some(top), Some(sub)) => {
+            let top = top.to_ascii_lowercase();
+            let sub_lower = sub.to_ascii_lowercase();
+            if top == "proc" {
+                sub_lower == "self"
+                    || sub_lower == "thread-self"
+                    || (!sub.is_empty() && sub.bytes().all(|b| b.is_ascii_digit()))
+            } else {
+                top == "dev" && sub_lower == "fd"
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `value`, walked one part at a time from the root with each
+/// symlink followed where it stands and each `..` applied to the place
+/// reached so far, passes through a process or descriptor folder at any
+/// step. This is how the system reads the path, so it catches `/dev/fd/../cwd`
+/// (`/dev/fd` links to `/proc/self/fd`) that a text-only reduction turns into
+/// `/dev/cwd`. A link's own target is walked too, not reduced as text: its
+/// parts go to the front of what's left to walk, from the root for an
+/// absolute target or from the link's folder for a relative one, so a target
+/// that is itself `/dev/fd/../cwd`, or that goes through a second link, is
+/// still caught. It reads the disk: a part that isn't a link or isn't there
+/// is taken as itself. A path that outruns the hop limit is refused.
+fn resolves_through_process_path(value: &str) -> bool {
+    enum Seg {
+        Up,
+        Name(std::ffi::OsString),
+    }
+    fn segs_of(path: &Path) -> Vec<Seg> {
+        path.components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(Seg::Name(s.to_os_string())),
+                std::path::Component::ParentDir => Some(Seg::Up),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let mut pending: std::collections::VecDeque<Seg> = segs_of(Path::new(value)).into();
+    let mut current = PathBuf::from("/");
+    let mut hops = 0usize;
+    while let Some(seg) = pending.pop_front() {
+        match seg {
+            Seg::Up => {
+                current.pop();
+            }
+            Seg::Name(name) => {
+                current.push(&name);
+                let is_link = std::fs::symlink_metadata(&current)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_link {
+                    hops += 1;
+                    if hops > MAX_LINK_HOPS {
+                        return true;
+                    }
+                    if let Ok(target) = std::fs::read_link(&current) {
+                        current.pop(); // a relative target resolves from the link's folder
+                        if target.is_absolute() {
+                            current = PathBuf::from("/");
+                        }
+                        for part in segs_of(&target).into_iter().rev() {
+                            pending.push_front(part);
+                        }
+                        continue; // check as the spliced parts are walked
+                    }
+                }
+            }
+        }
+        if is_process_path(&current) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a recorded value runs through a process or descriptor path, read
+/// both as written (reduced as text) and as the filesystem resolves it.
+pub(crate) fn through_process_path(value: &str) -> bool {
+    is_process_path(&lexical_pathbuf(Path::new(value))) || resolves_through_process_path(value)
+}
+
+/// Why a recorded value (a `PATH` entry, `HOME` or `XDG_CONFIG_HOME`) can't
+/// be used, or `None` when it's fine: it must be an absolute path, must not
+/// run through a process or descriptor path, and must not sit in a folder
+/// koto fills from a bucket.
+fn value_problem(name: &'static str, value: &str) -> Option<UnusableRecord> {
+    if !Path::new(value).is_absolute() {
+        return Some(UnusableRecord::NotAbsolute { name });
+    }
+    if through_process_path(value) {
+        return Some(UnusableRecord::ProcessPath { name });
+    }
+    if crate::cache::in_bucket_filled_folder(Path::new(value)) {
+        return Some(UnusableRecord::BucketFolder { name });
+    }
+    None
+}
+
+/// The first of the record's fixed values koto won't run a command with.
+/// Each `PATH` entry is looked at on its own. A `HOME` that contains a
+/// bucket-filled folder is the ordinary case and passes; one that is itself
+/// such a folder, isn't absolute, or runs through a process path does not. A
+/// legacy record's commands use the caller's values, so its own are not
+/// looked at.
+fn unusable_value(record: &CommandEnvironment) -> Option<UnusableRecord> {
+    if record.legacy {
+        return None;
+    }
+    let path = record.path.iter().flat_map(|p| p.split(':'));
+    path.map(|dir| ("PATH", dir))
+        .chain(record.home.as_deref().map(|v| ("HOME", v)))
+        .chain(
+            record
+                .xdg_config_home
+                .as_deref()
+                .map(|v| ("XDG_CONFIG_HOME", v)),
+        )
+        .find_map(|(name, value)| value_problem(name, value))
+}
+
+/// The tick's [`CommandEnv`] and stale list for a session's record, or why
+/// the record gives none ([`UnusableRecord`]). Never falls back to this
+/// process's environment for a record it can't use.
 ///
 /// `config_keys` are koto's own configured secrets as `(source, value)`
 /// pairs, from the configuration the caller already loaded (see
@@ -352,11 +562,14 @@ pub fn for_tick<F>(
     config_keys: &[(String, String)],
     session_vars: &[(String, String)],
     lookup: F,
-) -> Result<(CommandEnv, StaleValues), MissingRecord>
+) -> Result<(CommandEnv, StaleValues), UnusableRecord>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let record = record.ok_or(MissingRecord)?;
+    let record = record.ok_or(UnusableRecord::Missing(MissingRecord))?;
+    if let Some(unusable) = unusable_value(record) {
+        return Err(unusable);
+    }
     Ok((
         build_command_env(
             record,
@@ -1055,10 +1268,175 @@ mod tests {
             &[],
             env(&[("PATH", "/usr/bin")]),
         );
-        assert_eq!(refused.err(), Some(MissingRecord));
+        assert_eq!(refused.err(), Some(UnusableRecord::Missing(MissingRecord)));
         let rec = record(Some("/usr/bin"), &[]);
         let (built, _) = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).unwrap();
         assert!(!built.inherits());
+    }
+
+    #[test]
+    fn a_recorded_value_that_isnt_a_plain_absolute_path_is_refused_at_use() {
+        // A relative or empty PATH entry resolves against the directory a
+        // command starts in, so a tick refuses the record rather than running.
+        for path in ["/usr/bin:relative/bin", "/usr/bin:", "relative/only"] {
+            let rec = record(Some(path), &[]);
+            let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[]))
+                .err()
+                .unwrap_or_else(|| panic!("{path} should be refused"));
+            assert!(
+                err.to_string().contains("isn't an absolute path"),
+                "{path}: {err}"
+            );
+        }
+
+        // A PATH entry that resolves through a process or descriptor path,
+        // including the doubled-slash and `..` spellings that slip past a
+        // literal prefix check.
+        for path in [
+            "/usr/bin://proc/self/cwd",
+            "/usr/bin:/dev/../proc/self/cwd",
+            "/usr/bin:/proc/thread-self/cwd",
+            "/usr/bin:/proc/123/root",
+            "/usr/bin:/dev/fd/3",
+        ] {
+            let rec = record(Some(path), &[]);
+            let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[]))
+                .err()
+                .unwrap_or_else(|| panic!("{path} should be refused"));
+            assert!(
+                err.to_string().contains("process or descriptor path"),
+                "{path}: {err}"
+            );
+        }
+
+        // HOME and XDG_CONFIG_HOME are held to the same rule.
+        let mut rec = record(Some("/usr/bin"), &[]);
+        rec.home = Some("relative/home".to_string());
+        let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[]))
+            .expect_err("a relative HOME should be refused");
+        assert!(err.to_string().contains("isn't an absolute path"), "{err}");
+
+        let mut rec = record(Some("/usr/bin"), &[]);
+        rec.xdg_config_home = Some("/proc/self/root".to_string());
+        let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[]))
+            .expect_err("an XDG_CONFIG_HOME through /proc/self should be refused");
+        assert!(
+            err.to_string().contains("process or descriptor path"),
+            "{err}"
+        );
+
+        // The refusal names no environment value and suggests neither a replace
+        // nor keeping one side; the session name is added by the caller.
+        let rec = record(Some("/usr/bin:relative/bin"), &[]);
+        let msg = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[]))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!msg.contains("relative/bin"), "{msg}");
+        assert!(!msg.contains("--keep"), "{msg}");
+        assert!(!msg.contains("replace"), "{msg}");
+        assert!(msg.contains("start a new one"), "{msg}");
+
+        // An ordinary all-absolute record still ticks.
+        let rec = record(Some("/usr/local/bin:/usr/bin"), &[]);
+        assert!(for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).is_ok());
+    }
+
+    #[test]
+    fn a_value_the_filesystem_resolves_through_a_process_path_is_refused() {
+        // `/dev/fd` is a link to `/proc/self/fd`, so the system reads these as
+        // `/proc/self/...`; a text-only reduction would turn them into
+        // `/dev/cwd` and `/dev/root/usr` and let them run. The walk follows
+        // the link and refuses. (Guarded so the test is meaningful only where
+        // `/dev/fd` is the usual link.)
+        if std::fs::symlink_metadata("/dev/fd")
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            for path in ["/usr/bin:/dev/fd/../cwd", "/usr/bin:/dev/fd/../root/usr"] {
+                let rec = record(Some(path), &[]);
+                let err =
+                    for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).expect_err(path);
+                assert!(
+                    err.to_string().contains("process or descriptor path"),
+                    "{path}: {err}"
+                );
+            }
+        }
+
+        // A link on disk that points at a process path is followed too.
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("plink");
+        std::os::unix::fs::symlink("/proc/self/cwd", &link).unwrap();
+        let path = format!("/usr/bin:{}", link.display());
+        let rec = record(Some(&path), &[]);
+        let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).expect_err(&path);
+        assert!(
+            err.to_string().contains("process or descriptor path"),
+            "{err}"
+        );
+
+        // A link whose own target is the tricky `/dev/fd/../cwd`: the target
+        // is walked, not reduced as text, so it's caught. (Same guard.)
+        if std::fs::symlink_metadata("/dev/fd")
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let tricky = dir.path().join("tricky");
+            std::os::unix::fs::symlink("/dev/fd/../cwd", &tricky).unwrap();
+            let path = format!("/usr/bin:{}", tricky.display());
+            let rec = record(Some(&path), &[]);
+            let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).expect_err(&path);
+            assert!(
+                err.to_string().contains("process or descriptor path"),
+                "{err}"
+            );
+        }
+
+        // A link to `b/cwd` where `b` is itself a link to `/proc/self`: no
+        // single step shows `/proc` unless each link's own target is walked.
+        std::os::unix::fs::symlink("/proc/self", dir.path().join("b")).unwrap();
+        let chained = dir.path().join("chained");
+        std::os::unix::fs::symlink("b/cwd", &chained).unwrap();
+        let path = format!("/usr/bin:{}", chained.display());
+        let rec = record(Some(&path), &[]);
+        let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).expect_err(&path);
+        assert!(
+            err.to_string().contains("process or descriptor path"),
+            "{err}"
+        );
+
+        // A Mac's disk folds case, so `/DEV/fd` is the same descriptor folder.
+        let rec = record(Some("/usr/bin:/DEV/fd/3"), &[]);
+        let err = for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).expect_err("/DEV/fd/3");
+        assert!(
+            err.to_string().contains("process or descriptor path"),
+            "{err}"
+        );
+
+        // Ordinary use is unaffected: a `..` that stays out of those folders,
+        // and a PATH entry that goes through an ordinary link, both tick.
+        let real = dir.path().join("realbin");
+        std::fs::create_dir(&real).unwrap();
+        let ordinary = dir.path().join("mybin");
+        std::os::unix::fs::symlink(&real, &ordinary).unwrap();
+        let path = format!("/usr/lib/../bin:{}", ordinary.display());
+        let rec = record(Some(&path), &[]);
+        assert!(
+            for_tick(Some(&rec), &[], "wf", None, &[], &[], env(&[])).is_ok(),
+            "an ordinary `..` and an ordinary link should still tick"
+        );
+    }
+
+    #[test]
+    fn a_bucket_folder_refusal_names_no_value_and_no_keep_or_replace() {
+        let msg = UnusableRecord::BucketFolder { name: "PATH" }.to_string();
+        assert!(msg.contains("PATH"), "{msg}");
+        assert!(msg.contains("start a new one"), "{msg}");
+        assert!(msg.contains("check who can write to the store"), "{msg}");
+        assert!(!msg.contains("--keep"), "{msg}");
+        assert!(!msg.contains("replace"), "{msg}");
+        assert!(!msg.contains("koto init"), "{msg}");
     }
 
     #[test]

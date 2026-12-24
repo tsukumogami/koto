@@ -590,7 +590,9 @@ impl QuestionIndex for Index {
     /// id), wherever it is held.
     fn need_target(&self, target: &str) {
         if let Some(l) = &self.lazy {
-            if !l.all && !l.swept && !l.indexed.contains(target) {
+            // No area is kept for an id koto doesn't give a session.
+            let kept = koto_session_reader::decisions::entry::is_target_id(target);
+            if kept && !l.all && !l.swept && !l.indexed.contains(target) {
                 l.asked.borrow_mut().targets.insert(target.to_string());
             }
         }

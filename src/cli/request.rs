@@ -1650,8 +1650,10 @@ pub(crate) fn attaching_session(
         .map_err(|e| unreadable(format!("log: {e}")))?;
     let machine = crate::engine::persistence::derive_machine_state(header, &events, session_dir)
         .ok_or_else(|| unreadable("template: the log names none".to_string()))?;
-    let content = std::fs::read_to_string(&machine.template_path)
-        .map_err(|e| unreadable(format!("compiled template: {e}")))?;
+    let content = std::fs::read_to_string(&machine.template_path).map_err(|e| {
+        let why = super::why_no_template(session, &events, &machine.template_path, e);
+        unreadable(format!("compiled template: {why}"))
+    })?;
     let compiled: crate::template::types::CompiledTemplate = serde_json::from_str(&content)
         .map_err(|e| unreadable(format!("compiled template: {e}")))?;
     let pointer = read_session_pointer(session, session_dir)?;

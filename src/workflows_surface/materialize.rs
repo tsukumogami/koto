@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::session::context::ContextStore;
+use crate::session::local::LocalBackend;
 use crate::session::SessionBackend;
 
 use super::contract::{
@@ -116,7 +117,7 @@ fn try_materialize(
     }
 
     // Render gate: resolve the target directory, or return writing nothing.
-    let dir = match resolve_target_dir(backend, store, session_id) {
+    let dir = match resolve_target_dir(backend, store, session_id)? {
         Some(d) => d,
         None => return Ok(()),
     };
@@ -133,8 +134,21 @@ fn try_materialize(
         return Ok(());
     }
 
-    let target = dir.join(workflow_filename(&proj.session_id));
-    let start_time = stable_start_time(&target);
+    let target = LocalBackend::recorded_path(
+        session_id,
+        "session_id",
+        &dir,
+        &workflow_filename(&proj.session_id),
+    )?;
+    let start_time = match std::fs::read(&target) {
+        Ok(entry) => {
+            may_replace(backend, session_id, &proj.session_id, &entry)
+                .map_err(|why| anyhow::anyhow!("{} is left as it is: {why}", target.display()))?;
+            stable_start_time(&entry)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => now_millis(),
+        Err(e) => return Err(anyhow::anyhow!("{} can't be read: {e}", target.display())),
+    };
     let active = active_step(
         proj.status,
         enriched.blocked_gate.as_deref(),
@@ -400,22 +414,22 @@ fn resolve_target_dir(
     backend: &dyn SessionBackend,
     store: &dyn ContextStore,
     session_id: &str,
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     // 1. Explicit host handoff.
     if let Some(env_dir) = host_env(WORKFLOWS_DIR_ENV) {
         let env_dir = env_dir.trim().to_string();
         if !env_dir.is_empty() {
             self_publish_if_absent(backend, store, session_id, &env_dir);
-            return Some(PathBuf::from(env_dir));
+            return Ok(Some(PathBuf::from(env_dir)));
         }
     }
     // 2. Nearest published ancestor (self-published or hierarchy), moved to
     //    the driving Claude Code session's folder when that has changed.
-    if let Some((owner, stored)) = discover::resolve_publish_owner(backend, store, session_id) {
+    if let Some((owner, stored)) = discover::resolve_publish_owner(backend, store, session_id)? {
         if let Some(moved) = follow_driving_session(backend, store, session_id, &owner, &stored) {
-            return Some(moved);
+            return Ok(Some(moved));
         }
-        return Some(stored);
+        return Ok(Some(stored));
     }
     // 3. Config gate (on by default): self-discover from the Claude Code
     //    session environment unless the operator opted out.
@@ -424,10 +438,10 @@ fn resolve_target_dir(
             if let Some(s) = dir.to_str() {
                 self_publish_if_absent(backend, store, session_id, s);
             }
-            return Some(dir);
+            return Ok(Some(dir));
         }
     }
-    None
+    Ok(None)
 }
 
 /// The driving Claude Code session's `/workflows` folder, when the stored
@@ -574,15 +588,30 @@ fn find_session_project_dir(projects: &Path, session_id: &str) -> Option<PathBuf
 
 /// A stable `startTime`: reuse the value already on disk (so the entry's start
 /// does not jump on each re-write), else the current epoch-millis.
-fn stable_start_time(target: &Path) -> u64 {
-    if let Ok(bytes) = std::fs::read(target) {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(n) = v.get("startTime").and_then(serde_json::Value::as_u64) {
-                return n;
-            }
-        }
-    }
-    now_millis()
+fn stable_start_time(entry: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(entry)
+        .ok()
+        .and_then(|v| v.get("startTime").and_then(serde_json::Value::as_u64))
+        .unwrap_or_else(now_millis)
+}
+
+/// Whether `session` may write over the entry `entry` kept under its id
+/// ([`crate::session::same_id`]). Every koto that writes entries names the
+/// session in them, and writes them whole, so one that names none isn't
+/// koto's and is left.
+fn may_replace(
+    backend: &dyn SessionBackend,
+    session: &str,
+    id: &str,
+    entry: &[u8],
+) -> Result<(), String> {
+    let entry: serde_json::Value =
+        serde_json::from_slice(entry).map_err(|_| "it isn't an entry koto wrote".to_string())?;
+    let named = entry
+        .pointer("/koto/workflow")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("it doesn't name the session it is for")?;
+    crate::session::same_id::may_change(|name| backend.session_dir(name), session, id, named)
 }
 
 fn now_millis() -> u64 {
@@ -623,8 +652,12 @@ mod tests {
     use super::*;
     use crate::engine::types::{Event, EventPayload, StateFileHeader};
     use crate::host_env::set_host_env_for_test;
-    use crate::session::local::LocalBackend;
     use tempfile::TempDir;
+
+    /// The name an inline session's log records for the compiled template
+    /// in its own directory.
+    const OWN_TEMPLATE: &str =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json";
 
     fn make_header(workflow: &str) -> StateFileHeader {
         let mut h: StateFileHeader = serde_json::from_str(
@@ -643,7 +676,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             event_type: "workflow_initialized".to_string(),
             payload: EventPayload::WorkflowInitialized {
-                template_path: "template.json".to_string(),
+                template_path: OWN_TEMPLATE.to_string(),
                 variables: Default::default(),
                 spawn_entry: None,
                 machine: None,
@@ -697,10 +730,10 @@ mod tests {
         }
     }"#;
 
-    /// Write a compiled template at the session's `template.json` (the path the
+    /// Write a compiled template at the session's own copy (the path the
     /// init event references, resolved relative to the session dir).
     fn write_template(backend: &LocalBackend, id: &str, json: &str) {
-        let path = backend.session_dir(id).join("template.json");
+        let path = backend.session_dir(id).join(OWN_TEMPLATE);
         std::fs::write(path, json).expect("write template");
     }
 
@@ -1259,6 +1292,78 @@ mod tests {
             .starts_with("koto \u{b7} solo"));
     }
 
+    /// Two sessions whose headers hold one id: the entry stays with the one
+    /// it names. A session that was renamed, with or without a new session
+    /// under its old name, keeps its entry.
+    #[test]
+    fn an_entry_stays_with_the_session_it_names() {
+        let base = TempDir::new().unwrap();
+        let wf = TempDir::new().unwrap();
+        let backend = LocalBackend::with_base_dir(base.path().to_path_buf());
+        let publish = |name: &str| {
+            discover::publish_location(&backend, &backend, name, wf.path().to_str().unwrap())
+                .unwrap();
+        };
+        let entry = || std::fs::read(wf.path().join(workflow_filename("solo-uuid"))).unwrap();
+        let named = || read_file(wf.path(), "solo-uuid").unwrap()["koto"]["workflow"].clone();
+        init_session(&backend, "solo");
+        write_template(&backend, "solo", MULTI_PHASE_TEMPLATE);
+        publish("solo");
+        assert_eq!(named(), "solo");
+        let before = entry();
+
+        let mut header = make_header("copied");
+        header.session_id = "solo-uuid".to_string();
+        backend.init_state_file("copied", header, vec![]).unwrap();
+        publish("copied");
+        transition(&backend, "copied", "implement");
+        assert_eq!(entry(), before, "the other session's entry is unchanged");
+        backend.cleanup("copied").unwrap();
+
+        backend.relocate("solo", "moved").unwrap();
+        init_session(&backend, "solo");
+        backend
+            .rewrite_header("solo", &|mut h| {
+                h.session_id = "a-new-uuid".to_string();
+                h
+            })
+            .unwrap();
+        transition(&backend, "moved", "implement");
+        assert_eq!(named(), "moved");
+        backend.cleanup("solo").unwrap();
+        backend.relocate("moved", "again").unwrap();
+        transition(&backend, "again", "verify");
+        assert_eq!(named(), "again");
+    }
+
+    /// An entry whose session can't be checked is left as it is.
+    #[test]
+    fn an_entry_whose_session_cant_be_checked_is_left() {
+        let base = TempDir::new().unwrap();
+        let wf = TempDir::new().unwrap();
+        let backend = LocalBackend::with_base_dir(base.path().to_path_buf());
+        init_session(&backend, "solo");
+        discover::publish_location(&backend, &backend, "solo", wf.path().to_str().unwrap())
+            .unwrap();
+        let broken = backend.session_dir("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(crate::session::state_file_name("broken")), "no").unwrap();
+        let path = wf.path().join(workflow_filename("solo-uuid"));
+        for (i, text) in [
+            r#"{"koto":{"workflow":"broken"}}"#,
+            r#"{"koto":{"workflow":"../solo"}}"#,
+            r#"{"koto":{}}"#,
+            "not an entry",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(&path, text).unwrap();
+            transition(&backend, "solo", ["implement", "verify"][i % 2]);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
     fn read_file(dir: &Path, uuid: &str) -> Option<serde_json::Value> {
         let path = dir.join(workflow_filename(uuid));
         let bytes = std::fs::read(path).ok()?;
@@ -1656,7 +1761,7 @@ mod tests {
             timestamp: "2026-01-01T00:00:00Z".to_string(),
             event_type: "workflow_initialized".to_string(),
             payload: EventPayload::WorkflowInitialized {
-                template_path: "template.json".to_string(),
+                template_path: OWN_TEMPLATE.to_string(),
                 variables: Default::default(),
                 spawn_entry: None,
                 machine: None,

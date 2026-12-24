@@ -8,9 +8,10 @@
 //!
 //! Every test drives the koto binary against the in-process endpoint in
 //! `tests/support/fake_s3.rs`, with the backend chosen through
-//! `KOTO_SESSION_*` variables alone. Each simulated host is its own `HOME`
-//! and cache; the two hosts here share one workspace, so both derive the
-//! same bucket prefix.
+//! `KOTO_SESSION_*` variables alone. Each simulated host is its own `HOME`;
+//! the two hosts here share one workspace, so both derive the same bucket
+//! prefix, and one template cache, as machines with the same home path
+//! have it at the same place.
 
 #![cfg(unix)]
 
@@ -138,8 +139,8 @@ impl Out {
     }
 }
 
-/// One simulated host: its own `HOME` and template cache, a workspace, and
-/// the shared bucket.
+/// One simulated host: its own `HOME`, a workspace with the template cache
+/// beside it, and the shared bucket.
 struct Host {
     _root: tempfile::TempDir,
     home: PathBuf,
@@ -156,7 +157,7 @@ impl Host {
     }
 
     /// A host with its own `HOME` working in `ws`, which another host
-    /// shares, so both derive the same bucket prefix.
+    /// shares, so both derive the same bucket prefix and use one cache.
     fn sharing(s3: &FakeS3, ws: &Path) -> Self {
         let root = tempfile::TempDir::new().unwrap();
         Self::with_workspace(s3, root, ws.to_path_buf())
@@ -169,7 +170,7 @@ impl Host {
         };
         Host {
             home: mk(root.path().join("home")),
-            cache: mk(root.path().join("cache")),
+            cache: mk(ws.parent().unwrap().join("cache")),
             ws: mk(ws),
             _root: root,
             endpoint: s3.endpoint(),
@@ -512,6 +513,52 @@ fn a_rewind_on_a_host_without_the_children_registers_them_first() {
     let at = |kind: &str| log.iter().position(|l| l["type"] == kind).unwrap();
     assert!(at("child_list_begun") < at("rewound"));
     assert_eq!(log[at("rewound")]["payload"]["opens_epoch"], true);
+}
+
+/// Where the parent's template is missing, a rewind can't read whether the
+/// state it leaves materializes children, and the log's own records decide:
+/// the children are registered first, and the batch run next is a new
+/// epoch's.
+#[test]
+fn a_rewind_without_the_template_registers_the_children_and_opens_an_epoch() {
+    let t = OlderBatch::start();
+    let away = t.a.cache.with_file_name("cache-away");
+    std::fs::rename(&t.a.cache, &away).unwrap();
+    std::fs::create_dir(&t.a.cache).unwrap();
+    let out = t.b.koto(&["next", "parent"]);
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+    assert!(
+        out.stdout.contains("failed to read template"),
+        "{}",
+        out.describe()
+    );
+
+    let out = t.b.koto(&["rewind", "parent"]);
+    assert!(out.ok(), "B's rewind: {}", out.describe());
+    t.assert_converted();
+    let log = t.parent_log();
+    let at = |kind: &str| log.iter().position(|l| l["type"] == kind).unwrap();
+    assert!(at("child_list_begun") < at("rewound"));
+    assert!(log[at("rewound")]["payload"]["opens_epoch"].is_null());
+
+    std::fs::remove_dir_all(&t.a.cache).unwrap();
+    std::fs::rename(&away, &t.a.cache).unwrap();
+    for data in [
+        r#"{"go":"yes"}"#,
+        r#"{"tasks":[{"name":"alpha"},{"name":"beta"}]}"#,
+    ] {
+        let out = t.b.koto(&["next", "parent", "--with-data", data]);
+        assert!(out.ok(), "{data}: {}", out.describe());
+    }
+    let epochs: Vec<_> = registrations(&t.parent_log())
+        .into_iter()
+        .map(|(_, task, _, epoch)| (task, epoch))
+        .collect();
+    let mut expected = Vec::new();
+    for task in ["alpha", "beta"] {
+        expected.extend([(task.to_string(), 0), (task.to_string(), 1)]);
+    }
+    assert_eq!(epochs, expected);
 }
 
 /// A child whose header the bucket won't serve fails the advance and the

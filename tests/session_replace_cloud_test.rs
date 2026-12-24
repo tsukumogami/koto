@@ -156,6 +156,14 @@ impl Hosts {
             )
             .unwrap();
         }
+        // The hosts stand for machines with the same home path, so a template
+        // cached on one is at the same place on the others.
+        let cache = root.join("koto-home1/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        for host in 2..=2 {
+            let own = root.join(format!("koto-home{host}/cache"));
+            std::os::unix::fs::symlink(&cache, own).unwrap();
+        }
         let template = root.join("work.md");
         std::fs::write(&template, TEMPLATE).unwrap();
         let hosts = Hosts {
@@ -3012,5 +3020,494 @@ fn areas_that_cant_be_listed_again_before_the_seal_keep_the_attempt() {
         v["successor"]["id"],
         successor_on_stderr(&out).as_str(),
         "the same attempt finished: {v:#}"
+    );
+}
+
+// ---- names in the bucket that can't be file names here ----
+
+/// Put `bytes` at `key`, and at the name a client shortens it to before it
+/// asks, so a read of either finds them.
+fn put_at_both(h: &Hosts, key: &str, bytes: &[u8]) {
+    let mut short: Vec<&str> = Vec::new();
+    for part in key.split('/') {
+        if part == ".." {
+            short.pop();
+        } else {
+            short.push(part);
+        }
+    }
+    h.s3.put(key, bytes);
+    h.s3.put(&short.join("/"), bytes);
+}
+
+/// The files under the test's directory whose bytes are `bytes`.
+fn files_holding(h: &Hosts, bytes: &[u8]) -> Vec<PathBuf> {
+    fn walk(dir: &Path, bytes: &[u8], out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, bytes, out);
+            } else if std::fs::read(&path).is_ok_and(|b| b == bytes) {
+                out.push(path);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&h.root, bytes, &mut out);
+    out
+}
+
+/// Change the bucket's copy of `n`'s log line by line.
+fn edit_source(h: &Hosts, change: impl Fn(&mut Value)) {
+    let key = Hosts::log_key(&h.p(), "n");
+    let mut out = String::new();
+    for mut line in h.lines(&key) {
+        change(&mut line);
+        out += &format!("{line}\n");
+    }
+    h.s3.put(&key, out.as_bytes());
+}
+
+const PLANTED: &[u8] = b"bytes no file here may hold";
+
+fn refused_unsealed(h: &Hosts, args: &[&str], object: &str) {
+    // Host 2 has no copy of its own, so it reads the bucket's log.
+    let out = h.replace_in(2, &h.w1, args);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(3), "{object}: {said}");
+    assert!(said.contains("'n'") && said.contains(object), "{said}");
+    assert_eq!(files_holding(h, PLANTED), Vec::<PathBuf>::new(), "{object}");
+    assert!(h.fences("n").is_empty(), "{object}: {said}");
+}
+
+#[test]
+fn a_context_key_that_cant_be_a_file_name_refuses_before_the_seal() {
+    for key in [
+        "../../../../written",
+        "/tmp/koto-test-never-written",
+        "a//b",
+    ] {
+        let h = Hosts::new();
+        h.source();
+        edit_source(&h, |v| {
+            if v["type"] == "context_added" && v["payload"]["key"] == "notes/a" {
+                v["payload"]["key"] = json!(key);
+            }
+        });
+        put_at_both(&h, &format!("{}/n/ctx/{key}", h.p()), PLANTED);
+        refused_unsealed(&h, &["n"], key);
+    }
+}
+
+#[test]
+fn a_decision_record_that_cant_be_a_file_name_refuses_before_the_seal() {
+    let h = Hosts::new();
+    h.source();
+    let object = "ctx/koto/decisions/../../../../../written";
+    put_at_both(&h, &format!("{}/n/{object}", h.p()), PLANTED);
+    refused_unsealed(&h, &["n"], object);
+}
+
+#[test]
+fn a_recorded_session_id_that_cant_be_a_file_name_refuses_before_the_seal() {
+    let bad = "../../../../written";
+    let h = Hosts::new();
+    h.source();
+    edit_source(&h, |v| {
+        if v.get("template_hash").is_some() {
+            v["absorbed"] = json!([{"session_id": bad, "name": "x", "kind": "replaced"}]);
+        }
+    });
+    refused_unsealed(&h, &["n"], bad);
+
+    let h = Hosts::new();
+    h.source();
+    edit_source(&h, |v| {
+        if v.get("template_hash").is_some() {
+            v["session_id"] = json!(bad);
+        }
+    });
+    refused_unsealed(&h, &["n", "--restart"], bad);
+}
+
+#[test]
+fn an_attempt_record_naming_no_session_refuses_before_the_seal() {
+    let h = Hosts::new();
+    h.source();
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-record")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let key = h.records("n").remove(0);
+    let mut rec: Value = serde_json::from_slice(&h.s3.object(&key).unwrap()).unwrap();
+    rec["sid"] = json!("../../written");
+    h.s3.put(&key, rec.to_string().as_bytes());
+    refused_unsealed(&h, &["n"], "../../written");
+}
+
+#[test]
+fn a_late_record_that_cant_be_a_file_name_refuses_and_a_rerun_finishes() {
+    let h = Hosts::new();
+    h.source();
+    let object = "ctx/koto/decisions/../../../../../written";
+    let late = format!("{}/n/{object}", h.p());
+    let pause = h.root.join("seal.pause");
+    let child = h
+        .std_cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env(
+            "KOTO_TEST_REPLACE_PAUSE",
+            format!("seal:{}", pause.display()),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&pause);
+    put_at_both(&h, &late, PLANTED);
+    std::fs::remove_file(&pause).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(said.contains("'n'") && said.contains(object), "{said}");
+    assert_eq!(files_holding(&h, PLANTED), Vec::<PathBuf>::new());
+    h.s3.remove(&late);
+    h.replaced(&["n"]);
+    assert_eq!(h.state(1, "n"), "middle");
+}
+
+#[test]
+fn a_rerun_that_fetches_the_successor_refuses_a_name_it_cant_use() {
+    let hash_named = format!("{}.json", "a".repeat(64));
+    let hash_capitals = format!("{}.json", "A".repeat(64));
+    for object in [
+        "ctx/../../../../written",
+        "../../written",
+        &hash_named,
+        &hash_capitals,
+        "KOTO-n.state.jsonl",
+        "Ctx/note",
+        "ctx/Koto/note",
+    ] {
+        rerun_refuses_object(object);
+    }
+}
+
+#[test]
+fn a_rerun_that_fetches_the_successor_refuses_a_name_koto_doesnt_upload() {
+    for object in [
+        "cloud-owed.json",
+        "cloud-ctx-owed.json",
+        "Cloud-Manifest.json",
+        "runs/r1/status.json",
+        "ctx/workflows/publish-location",
+        "ctx/Workflows/Publish-Explicit",
+        "something-else.json",
+    ] {
+        rerun_refuses_object(object);
+    }
+}
+
+/// With `object` beside the successor in the bucket, a re-run that has to
+/// fetch it names the object and writes nothing, and finishes once it's gone.
+fn rerun_refuses_object(object: &str) {
+    let h = Hosts::new();
+    h.source();
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let sid = successor_on_stderr(&out);
+    // This host's staged copy is gone, so the re-run fetches it.
+    std::fs::remove_dir_all(h.sessions(1).join(format!(".replace-n-{sid}"))).unwrap();
+    let key = format!("{}/n/{object}", synthetic(&sid));
+    put_at_both(&h, &key, PLANTED);
+    let out = h.replace(&["n"]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(3), "{object}: {said}");
+    assert!(said.contains("'n'") && said.contains(object), "{said}");
+    assert_eq!(
+        files_holding(&h, PLANTED),
+        Vec::<PathBuf>::new(),
+        "{object}"
+    );
+    h.s3.remove(&key);
+    h.replaced(&["n"]);
+    assert_eq!(h.state(1, "n"), "middle", "{object}");
+}
+
+/// The manifest can name such a key with no object for it.
+#[test]
+fn a_rerun_that_fetches_the_successor_refuses_a_manifest_with_a_machines_key() {
+    let h = Hosts::new();
+    h.source();
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "n"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let sid = successor_on_stderr(&out);
+    std::fs::remove_dir_all(h.sessions(1).join(format!(".replace-n-{sid}"))).unwrap();
+    let key = format!("{}/n/ctx/manifest.json", synthetic(&sid));
+    let own = h.s3.object(&key).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&own).unwrap();
+    manifest["keys"]["workflows/publish-location"] =
+        json!({"created_at": "2026-01-01T00:00:00Z", "size": 1, "hash": "h"});
+    h.s3.put(&key, manifest.to_string().as_bytes());
+    let out = h.replace(&["n"]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(3), "{said}");
+    assert!(said.contains("'n'"), "{said}");
+    assert!(said.contains("ctx/workflows/publish-location"), "{said}");
+    h.s3.put(&key, &own);
+    h.replaced(&["n"]);
+    assert_eq!(h.state(1, "n"), "middle");
+}
+
+#[test]
+fn a_recorded_template_in_a_session_folder_is_not_sent_as_the_successors() {
+    let h = Hosts::new();
+    h.source();
+    let planted = String::from_utf8(PLANTED.to_vec()).unwrap();
+    h.add("n", "notes/b", &planted);
+    let path = h.sessions(1).join("n/ctx/notes/b");
+    assert_eq!(std::fs::read(&path).unwrap(), PLANTED);
+    let template = |h: &Hosts, place: &str| h.s3.object(&format!("{place}/n/template.json"));
+    let own = template(&h, &h.p()).unwrap();
+    edit_source(&h, |v| {
+        if v["type"] == "workflow_initialized" {
+            v["payload"]["template_path"] = json!(path);
+        }
+    });
+    // The host's cache holds the template, so the replace itself goes on.
+    let log = h.sessions(1).join("n/koto-n.state.jsonl");
+    std::fs::write(&log, h.s3.object(&Hosts::log_key(&h.p(), "n")).unwrap()).unwrap();
+    let v = h.replaced(&["n"]);
+    let place = v["successor"]["place"]["prefix"].as_str().unwrap();
+    assert_eq!(template(&h, place).unwrap(), own, "{v:#}");
+}
+
+/// Keys of every bucket object whose bytes contain `needle`.
+fn bucket_keys_holding(h: &Hosts, needle: &[u8]) -> Vec<String> {
+    h.bucket()
+        .into_iter()
+        .filter(|(_, b)| b.windows(needle.len()).any(|w| w == needle))
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Point the first `workflow_initialized` of the log at `key` at `path`, and
+/// set its `template_hash` to `hash`, the way a changed bucket log reads.
+fn retarget_template(h: &Hosts, key: &str, path: &Path, hash: &str) {
+    let mut out = String::new();
+    for mut line in h.lines(key) {
+        if line["type"] == "workflow_initialized" {
+            line["payload"]["template_path"] = json!(path.to_str().unwrap());
+            line["payload"]["template_hash"] = json!(hash);
+        }
+        out += &format!("{line}\n");
+    }
+    h.s3.put(key, out.as_bytes());
+}
+
+/// Row 7: a replace won't upload a file the bucket's log names outside the
+/// session folder as the successor's template, even when the log also carries
+/// that file's hash: the bytes don't parse as a compiled template, so the
+/// host's own cached template is placed instead and the named file never
+/// reaches the bucket. Fails before the template-upload check: the planted
+/// bytes were read from the named path and placed verbatim.
+#[test]
+fn a_replace_wont_send_a_log_named_outside_file_as_the_template() {
+    let h = Hosts::new();
+    h.source();
+    // A secret outside every session folder, with the log pointed at it and
+    // its own hash recorded, so only the parse can tell it from a template.
+    let secret = h.root.join("home1/outside-secret");
+    std::fs::write(&secret, PLANTED).unwrap();
+    let hash = format!("{:x}", Sha256::digest(PLANTED));
+    let template = |h: &Hosts, place: &str| h.s3.object(&format!("{place}/n/template.json"));
+    let own = template(&h, &h.p()).unwrap();
+    retarget_template(&h, &Hosts::log_key(&h.p(), "n"), &secret, &hash);
+    // The host's cache holds the real template, so the replace itself goes on.
+    let log = h.sessions(1).join("n/koto-n.state.jsonl");
+    std::fs::write(&log, h.s3.object(&Hosts::log_key(&h.p(), "n")).unwrap()).unwrap();
+    let v = h.replaced(&["n"]);
+    let place = v["successor"]["place"]["prefix"].as_str().unwrap();
+    assert_eq!(template(&h, place).unwrap(), own, "{v:#}");
+    assert_eq!(
+        bucket_keys_holding(&h, PLANTED),
+        Vec::<String>::new(),
+        "{v:#}"
+    );
+}
+
+/// Row 8: an owed template upload won't send a file the bucket's log names,
+/// even when the log carries that file's hash, because the bytes don't parse
+/// as a compiled template; nothing is sent and the refusal names the session
+/// without printing the file or suggesting a replace or a keep. Fails before
+/// the template-upload check: the owed push read the named path and uploaded
+/// it. The failure is only a warning, so the command still exits 0.
+#[test]
+fn an_owed_template_upload_wont_send_a_log_named_file() {
+    let h = Hosts::new();
+    h.source();
+    let secret = h.root.join("home1/outside-secret");
+    std::fs::write(&secret, PLANTED).unwrap();
+    let hash = format!("{:x}", Sha256::digest(PLANTED));
+    // The state a failed template upload leaves: the template is owed.
+    std::fs::write(
+        h.sessions(1).join("n/cloud-owed.json"),
+        br#"{"owed":{"template":1}}"#,
+    )
+    .unwrap();
+    retarget_template(&h, &Hosts::log_key(&h.p(), "n"), &secret, &hash);
+    // This host reads the bucket's edited log, so its copy agrees and the
+    // context add pushes without a conflict, reaching the owed template.
+    let log = h.sessions(1).join("n/koto-n.state.jsonl");
+    std::fs::write(&log, h.s3.object(&Hosts::log_key(&h.p(), "n")).unwrap()).unwrap();
+    let mut said = String::new();
+    for _ in 0..2 {
+        let out = h
+            .cmd(1, &h.w1)
+            .args(["context", "add", "n", "notes/b"])
+            .write_stdin("x")
+            .output()
+            .unwrap();
+        said = text(&out);
+    }
+    assert_eq!(
+        bucket_keys_holding(&h, PLANTED),
+        Vec::<String>::new(),
+        "{said}"
+    );
+    // The refusal names the session, prints no file content, and steers the
+    // reader away from a replace or a keep toward a fresh session.
+    assert!(said.contains("session 'n'"), "{said}");
+    assert!(said.contains("start a new one"), "{said}");
+    assert!(!String::from_utf8_lossy(PLANTED).is_empty());
+    assert!(
+        !said.contains(&String::from_utf8_lossy(PLANTED).to_string()),
+        "{said}"
+    );
+    let low = said.to_lowercase();
+    assert!(!low.contains("replace"), "{said}");
+    assert!(!low.contains("--keep"), "{said}");
+    // The refusal gets its own reason, not the retry framing: it isn't
+    // reported as unreachable and offers no flush command to run later.
+    assert!(said.contains("\"reason\":\"refused\""), "{said}");
+    assert!(!said.contains("once the bucket is reachable"), "{said}");
+    assert!(said.contains("\"push_command\":null"), "{said}");
+    assert!(!said.contains("koto session flush"), "{said}");
+}
+
+/// A compiled template kept outside koto's cache, which session `n`'s log
+/// then names with its hash, here and in the bucket. Returns its bytes.
+fn name_a_template_kept_elsewhere(h: &Hosts) -> Vec<u8> {
+    let md = h.root.join("elsewhere.md");
+    let text = std::fs::read_to_string(&h.template).unwrap();
+    std::fs::write(&md, text + "\nKept elsewhere.\n").unwrap();
+    let out = h.ok(1, &h.w1, &["template", "compile", md.to_str().unwrap()]);
+    let cached = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    let bytes = std::fs::read(&cached).unwrap();
+    std::fs::remove_file(&cached).unwrap();
+    let file = h.root.join("home1").join(cached.file_name().unwrap());
+    std::fs::write(&file, &bytes).unwrap();
+    let key = Hosts::log_key(&h.p(), "n");
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    retarget_template(h, &key, &file, &hash);
+    let mut lines = h.lines(&key);
+    lines[0]["template_hash"] = json!(hash);
+    let log: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    h.s3.put(&key, log.as_bytes());
+    std::fs::write(h.sessions(1).join("n/koto-n.state.jsonl"), log).unwrap();
+    bytes
+}
+
+/// A file that is a compiled template, and has the hash the log records, is
+/// still not sent from a folder that isn't koto's cache.
+#[test]
+fn a_replace_sends_no_template_kept_outside_the_cache() {
+    let h = Hosts::new();
+    h.source();
+    let bytes = name_a_template_kept_elsewhere(&h);
+    let out = h.replace(&["n"]);
+    let said = text(&out);
+    assert_eq!(
+        bucket_keys_holding(&h, &bytes),
+        Vec::<String>::new(),
+        "{said}"
+    );
+    assert_ne!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("isn't in the template cache"), "{said}");
+    assert!(h.fences("n").is_empty(), "{said}");
+}
+
+#[test]
+fn an_owed_upload_sends_no_template_kept_outside_the_cache() {
+    let h = Hosts::new();
+    h.source();
+    let bytes = name_a_template_kept_elsewhere(&h);
+    std::fs::write(
+        h.sessions(1).join("n/cloud-owed.json"),
+        br#"{"owed":{"template":1}}"#,
+    )
+    .unwrap();
+    let mut said = String::new();
+    for _ in 0..2 {
+        let mut cmd = h.cmd(1, &h.w1);
+        let out = cmd
+            .args(["context", "add", "n", "notes/b"])
+            .write_stdin("x")
+            .output()
+            .unwrap();
+        said = text(&out);
+    }
+    assert_eq!(
+        bucket_keys_holding(&h, &bytes),
+        Vec::<String>::new(),
+        "{said}"
+    );
+    assert!(said.contains("session 'n'"), "{said}");
+    assert!(said.contains("koto doesn't upload it"), "{said}");
+    assert!(said.contains("\"reason\":\"refused\""), "{said}");
+}
+
+/// A log's parent can name a folder in another session's context, and that
+/// folder's own files a place to write the display file.
+#[test]
+fn a_parent_name_that_isnt_a_sessions_gives_no_display_folder() {
+    let h = Hosts::new();
+    h.source();
+    let chosen = h.root.join("chosen/folder");
+    let log = Hosts::log_key(&h.p(), "n");
+    let mut lines = h.lines(&log);
+    lines[0]["parent_workflow"] = json!("n/ctx/evil");
+    let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    h.s3.put(&log, body.as_bytes());
+    let key = format!("{}/n/ctx/evil/ctx/workflows/publish-location", h.p());
+    h.s3.put(&key, chosen.to_str().unwrap().as_bytes());
+    let _ = std::fs::remove_dir_all(h.sessions(1).join("n/ctx/workflows"));
+    let placed = h.sessions(1).join("n/ctx/evil/ctx/workflows");
+    std::fs::create_dir_all(&placed).unwrap();
+    std::fs::write(placed.join("publish-location"), chosen.to_str().unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = h.cmd(1, &h.w1);
+        let cmd = cmd.args(args).env_remove("KOTO_WORKFLOWS_DIR");
+        text(&cmd.output().unwrap())
+    };
+    let mut said = run(&["session", "resolve", "n", "--keep", "remote"]);
+    said += &run(&["next", "n", "--with-data", r#"{"go":"yes"}"#]);
+    assert!(!chosen.exists(), "{said}");
+    assert!(
+        said.contains("session 'n'") && said.contains("parent_workflow"),
+        "{said}"
     );
 }

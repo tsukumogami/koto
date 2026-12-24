@@ -479,6 +479,66 @@ fn under_an_anchor_the_record_writes_the_pointer_and_raises_the_flag() {
     assert!(!flag.exists(), "the flag is dropped");
 }
 
+/// Leaving a state, by a tick or by `--to`, drops the flag of the session's
+/// own wait. The log can name a harness session that waits on another
+/// session; that one's flag stays.
+#[test]
+fn leaving_drops_only_the_flag_of_the_sessions_own_wait() {
+    for (tick, own) in [(true, true), (true, false), (false, true), (false, false)] {
+        let dir = session();
+        open_anchor(dir.path(), "h1");
+        open_anchor(dir.path(), "h9");
+        let flag = |h: &str| dir.path().join("koto-home").join("waits").join(h);
+        output(
+            koto(dir.path()).env("KOTO_ANCHOR", "anchor-h9"),
+            &["next", "wf", "--with-data", r#"{"go":"wait"}"#],
+            0,
+        );
+        assert!(flag("h9").exists());
+        if !own {
+            koto(dir.path())
+                .args([
+                    "init",
+                    "theirs",
+                    "--from-stdin",
+                    "--var",
+                    &format!("PR_URL={PR}"),
+                ])
+                .write_stdin(DEFINITION)
+                .assert()
+                .success();
+            output(
+                koto(dir.path()).env("KOTO_ANCHOR", "anchor-h1"),
+                &[
+                    "wait",
+                    "set",
+                    "theirs",
+                    "--items",
+                    r#"[{"kind":"task","task":"b8"}]"#,
+                ],
+                0,
+            );
+            let log = std::fs::read_to_string(state_file(dir.path(), "wf")).unwrap();
+            let named = log.replace(r#""harness_session":"h9""#, r#""harness_session":"h1""#);
+            assert_ne!(named, log);
+            std::fs::write(state_file(dir.path(), "wf"), named).unwrap();
+        }
+
+        if tick {
+            std::fs::write(dir.path().join("ready.flag"), "").unwrap();
+            run(dir.path(), &["next", "wf"]);
+        } else {
+            move_to(dir.path(), "other");
+        }
+        let ends = lines(dir.path());
+        let ends = of_type(&ends, "wait_ended");
+        assert_eq!(ends.len(), 1, "tick: {tick}, own: {own}");
+        assert_eq!(ends[0]["payload"]["reason"], "transition");
+        let named = if own { "h9" } else { "h1" };
+        assert_eq!(flag(named).exists(), !own, "tick: {tick}, own: {own}");
+    }
+}
+
 // ===== children: true =====
 
 const COORDINATOR: &str = r#"---
