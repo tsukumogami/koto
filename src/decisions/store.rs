@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use super::body::{DecisionBody, MAX_BODY_BYTES};
 use super::{
     codes, is_decision_id, DecisionError, AIMED_AREA, COPIES_AREA, DECISIONS_AREA,
-    MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_PROBLEM,
+    MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_MARKER, REPLACED_PROBLEM,
 };
 use crate::session::Backend;
 
@@ -207,6 +207,14 @@ pub fn merge_remote(listing: &mut Listing, remote: Vec<RemoteObject>) {
         index.insert((f.area.clone(), f.name.clone()), i);
     }
     for (key, bytes) in remote {
+        // The replace marker says where the decisions went, as it does in
+        // the local copy: it isn't damage.
+        if key == REPLACED_MARKER {
+            listing
+                .problem
+                .get_or_insert_with(|| REPLACED_PROBLEM.to_string());
+            continue;
+        }
         let Some((area, name)) = Area::of_key(&key) else {
             listing.problem = Some(format!(
                 "the bucket holds '{key}', which isn't a decision key"
