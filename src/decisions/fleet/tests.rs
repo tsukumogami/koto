@@ -995,11 +995,21 @@ fn a_position_names_what_its_listing_couldnt_take() {
 
 /// A question of session `sid-top`, as its recorder stores it.
 fn question(id: &str) -> Vec<u8> {
+    let seen = |value: &str| serde_json::json!({"value": value, "source": "observed"});
     serde_json::to_vec(&serde_json::json!({
         "v": 1, "id": id, "session": {"id": "sid-top", "name": "top"},
-        "time": "2026-12-24T00:00:00.000Z", "state": "", "kind": "escalate",
-        "outcome": "raised", "rule": "", "basis": [],
+        "time": "2026-12-24T00:00:00.000Z", "state": "", "log_seq": 1,
+        "kind": "escalate", "outcome": "escalated",
         "subject": {"recipient": "person:owner", "text": "which way?"},
+        "decider": {
+            "kind": "session", "session": seen("top"), "harness": seen(""),
+            "anchor": seen(""), "agent": seen("unknown"), "defaulted": false,
+        },
+        "authority": {
+            "kind": "dispatch", "level": null, "grants": [], "source": "handed",
+            "dispatcher": "none", "run_mode": seen("unknown"),
+        },
+        "chain": {"links": [], "incomplete": false},
     }))
     .unwrap()
 }
