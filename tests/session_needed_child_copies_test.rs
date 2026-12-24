@@ -257,6 +257,37 @@ impl<'s> Host<'s> {
 }
 
 /// Every file under `root`, with its bytes.
+/// Take koto's `stood_for` stamp off each answer `holder` recorded about
+/// another session's question, here and in the bucket; how many had one.
+fn unstamp_answers(host: &Host, holder: &str) -> usize {
+    let unstamped = |bytes: &[u8]| {
+        let mut body: Value = serde_json::from_slice(bytes).ok()?;
+        body["subject"].as_object_mut()?.remove("stood_for")?;
+        Some(body.to_string().into_bytes())
+    };
+    let aimed = format!("/{holder}/ctx/koto/aimed/");
+    let mut count = 0;
+    for key in host.s3.keys_under(&host.prefix()) {
+        if !key.contains(&aimed) {
+            continue;
+        }
+        if let Some(new) = unstamped(&host.s3.object(&key).unwrap()) {
+            host.s3.put(&key, &new);
+            count += 1;
+        }
+    }
+    for (path, bytes) in files(&host.home.home) {
+        if !path.to_string_lossy().contains(&aimed) {
+            continue;
+        }
+        if let Some(new) = unstamped(&bytes) {
+            std::fs::write(&path, new).unwrap();
+            count += 1;
+        }
+    }
+    count
+}
+
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut out = BTreeMap::new();
     let mut dirs = vec![root.to_path_buf()];
@@ -677,11 +708,12 @@ fn a_refused_record_about_a_copied_question_leaves_the_path_undecided() {
     }
 }
 
-/// `cp`, which took over the run an anchor held, answered a removed child's
+/// `cp`, which took over a run an anchor held, answered a removed child's
 /// question for that anchor. The child asked the anchor itself, or asked `cp`,
-/// which passed the question up to it. Only the links of every session say
-/// that no other run answers for the anchor, so while one session's can't be
-/// read, the copy of the question isn't taken as closed, wherever it is kept.
+/// which passed the question up to it. `other` still runs under the anchor, so
+/// `cp` doesn't answer for it, and the answer lacks koto's stamp that it did:
+/// the question is open. With `other`'s links unreadable the anchor looks
+/// taken over and the question closed, wherever its copy is kept.
 #[test]
 fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
     for (cloud, passed_up) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -699,7 +731,6 @@ fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
         let old = host.anchor_under("h-old", under);
         let new = host.anchor_under("h-new", under);
         host.init(&[("KOTO_ANCHOR", &old)], "cp0");
-        host.init(&[], "other");
         let template = host.home.ws.join("work.md");
         let start = ["init", "cp", "--template", template.to_str().unwrap()];
         let on = ["--continues", "cp0", "--supersede"];
@@ -716,15 +747,17 @@ fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
         }
         let answer = ["--in", "cp", "--text", "yes", "--by", "session"];
         host.ok(&[&["decisions", "answer", "cpw", id][..], &answer].concat());
+        host.init(&[("KOTO_ANCHOR", &old)], "other");
         host.remove("cpw");
         host.finish("cp");
-        host.finish("other");
-        assert_eq!(host.needed(&["--owner-ended"]), not_needed(), "{case}");
+        assert!(unstamp_answers(&host, "cp") > 0, "{case}");
+        let (code, line) = host.needed(&["--owner-ended"]);
+        assert_eq!(code, Some(1), "{case}: {line}");
 
         let log = files(&host.home.home).into_keys();
         let log = log.filter(|p| p.ends_with("other/koto-other.state.jsonl"));
         let links = log.max().unwrap().with_file_name("ctx/koto/links");
-        std::fs::create_dir_all(&links).unwrap();
+        std::fs::remove_dir_all(links.join("held-by")).unwrap();
         std::fs::write(links.join("held-by"), "").unwrap();
         // The anchors under the path hold copies too, so there may be more
         // reads than one that can't be made.
