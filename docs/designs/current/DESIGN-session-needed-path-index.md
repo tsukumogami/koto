@@ -406,17 +406,20 @@ open.
   after a question was raised, or deleted and built again, holds the same rows
   as one that was there all along. Closed questions get a row too.
 - **A refresh** does the same for each session it vouches for again, before
-  the witness, and appends only the rows the index lacks.
+  the witness, and appends only the rows the index lacks. If another process
+  replaced the index after the refresh read it, the refresh appends nothing:
+  the new file may lack a row it would skip.
 - **Records that can't be read** (an area that can't be listed, or one entry
   that can't be parsed) leave the session without a witness. It's read on
-  every call, and the answer is the one the full scan gives. The questions
-  that could be read still get their rows.
+  every call, and the answer is the one the full scan gives. A rebuild still
+  writes rows for the questions it could read; a refresh writes none.
 - **An answer** is kept by the session that gave it. After a question was
   passed on, that may be a session neither the raiser nor the addressee leads
   to, so the closure also takes every session with a `koto/aimed/<raiser id>/`
-  directory for a raiser whose question names, or came from, a candidate. The
-  candidates' own questions come from their records and not from the rows,
-  since a session without a witness may have questions and no rows.
+  directory for a raiser whose question names, or came from, a candidate, or
+  came from a session a candidate's run continues. Those last two are read from
+  the sessions' records and not from the rows, since a session without a witness
+  may have questions and no rows.
 
 A raise during a rebuild isn't lost. The question is on disk before the raise
 looks for the index. A rebuild that starts later reads it. One already running

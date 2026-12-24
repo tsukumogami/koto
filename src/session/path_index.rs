@@ -51,7 +51,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -171,6 +171,8 @@ pub struct Built {
 
 #[derive(Debug, Default)]
 struct Index {
+    /// The file it was read from.
+    file: Option<(u64, u64)>,
     /// The last rebuild.
     built: Option<Built>,
     sessions: BTreeMap<String, Entry>,
@@ -356,14 +358,20 @@ fn fold_row(index: &mut Index, row: &Value) -> Result<(), String> {
 /// final line with no newline, which is a crashed append and is skipped.
 fn read_index(base: &Path) -> Result<Index, String> {
     let path = base.join(INDEX_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(b) => b,
+    let mut bytes = Vec::new();
+    let file = match fs::File::open(&path)
+        .and_then(|mut f| f.read_to_end(&mut bytes).and_then(|_| f.metadata()))
+    {
+        Ok(meta) => file_identity(&meta),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("there is no path index".to_string())
         }
         Err(e) => return Err(format!("the path index can't be read: {e}")),
     };
-    let mut index = Index::default();
+    let mut index = Index {
+        file,
+        ..Index::default()
+    };
     let mut rest = bytes.as_slice();
     while !rest.is_empty() {
         let (line, complete, next) = match rest.iter().position(|b| *b == b'\n') {
@@ -441,6 +449,18 @@ fn fs_trusted(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn fs_trusted(_path: &Path) -> bool {
     false
+}
+
+/// The device and inode of a file, which a rebuild's rename changes.
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(unix)]
@@ -639,15 +659,20 @@ pub fn candidates(base: &Path, target: &Path) -> Result<Candidates, String> {
         .collect();
     if closure.len() < listed.len() {
         // Whose questions the call may judge: those asked of a candidate, by
-        // the rows, and the candidates' own, by their records, since a
-        // session without a witness can have questions and no rows.
+        // the rows, and the candidates' own and their run predecessors', by
+        // their records, since a session without a witness can have
+        // questions and no rows.
         let mut asked: BTreeSet<String> = waits
             .iter()
             .filter(|w| candidates.contains(&w.recipient))
             .map(|w| w.raiser_id.clone())
             .collect();
         let backend = local_backend(base);
+        let mut own = candidates.clone();
         for name in &candidates {
+            own.extend(crate::decisions::chain::run_predecessors(&backend, name));
+        }
+        for name in &own {
             let raised = raised_by(&backend, name);
             asked.extend(raised.questions.into_iter().map(|body| body.session.id));
         }
@@ -1328,9 +1353,10 @@ fn maintain_inner(base: &Path) -> Result<()> {
         Ok(index) if !is_an_older_kotos(&index) && !is_oversized(&index, names.len()) => {
             // Downgrade to shared, then append what the sweep finds. The
             // conversion isn't atomic, so another process could take the
-            // lock in between; that is safe because the refresh only
-            // appends rows, each describing a log it lstatted first, and
-            // never rewrites the index.
+            // lock in between. Rows it appended do no harm, since the
+            // refresh only appends too, each row describing a log it
+            // lstatted first. An index it replaced is left alone:
+            // `refresh_rows` checks for that.
             if flock_shared_within(&claimed, Duration::ZERO)? {
                 refresh_rows(base, &index, &names)?;
             }
@@ -1394,13 +1420,18 @@ fn claim(_base: &Path, _now: SystemTime) -> Result<Option<fs::File>> {
 /// from its own files, and a `waits` row for each of its questions the index
 /// doesn't hold. Each session's lstat comes before its header read, its fact row
 /// before its witness, and the witness only once the log's ctime is old
-/// enough. The caller holds the lock shared.
+/// enough. The caller holds the lock shared. Appends nothing when the file is
+/// no longer the one `index` was read from: the new one may lack a question's
+/// row that `index` holds, and a witness would then vouch for its absence.
 fn refresh_rows(base: &Path, index: &Index, names: &[String]) -> Result<()> {
     let path = base.join(INDEX_FILE);
     let mut file = fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .with_context(|| format!("failed to open {}", path.display()))?;
+    if file_identity(&file.metadata()?) != index.file {
+        return Ok(());
+    }
     let backend = local_backend(base);
     let mut wrote = false;
     for name in names {
@@ -1750,6 +1781,27 @@ mod tests {
         assert!(!anchor_under("/w/instance-two", target));
         assert!(!anchor_under("/w", target));
         assert!(!anchor_under("", target));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refresh_leaves_an_index_replaced_since_it_was_read_alone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path();
+        let names = ["s".to_string()];
+        fs::create_dir(base.join("s")).unwrap();
+        fs::write(base.join("s").join(state_file_name("s")), "{}\n").unwrap();
+        let path = base.join(INDEX_FILE);
+        let built = row("built", json!({ "koto": "x", "at": "y" }));
+        fs::write(&path, &built).unwrap();
+        let read = read_index(base).unwrap();
+        fs::write(base.join("new"), &built).unwrap();
+        fs::rename(base.join("new"), &path).unwrap();
+        refresh_rows(base, &read, &names).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), built);
+        // The file it was read from does get the session's row.
+        refresh_rows(base, &read_index(base).unwrap(), &names).unwrap();
+        assert_ne!(fs::read_to_string(&path).unwrap(), built);
     }
 
     #[cfg(unix)]

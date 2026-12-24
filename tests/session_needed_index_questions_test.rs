@@ -765,6 +765,39 @@ fn an_answer_kept_by_a_session_further_up_closes_the_question() {
     }
 }
 
+/// The same for a question an earlier session of a run raised: the scan judges
+/// it for the directory of the session that took the run over, so the index
+/// looks for its answer too.
+#[test]
+fn an_answer_to_a_run_predecessors_question_closes_it_for_the_successor() {
+    let env = Env::new();
+    env.init("top", &[]);
+    env.three_sessions();
+    env.ok(
+        "director",
+        &["session", "link", "director", "--dispatched-by", "top"],
+    );
+    let id = env.raise("session:manager");
+    for (from, to) in [("manager", "session:director"), ("director", "session:top")] {
+        let mut args = vec!["decisions", "readdress", "worker", &id, "--in", from];
+        args.extend(["--to", to, "--by", "session"]);
+        env.ok(from, &args);
+    }
+    env.init("successor", &["--continues", "worker", "--supersede"]);
+    for name in ["successor", "manager", "director"] {
+        env.finish(name);
+    }
+    env.drop_index();
+    env.build(By::Verb);
+    assert_eq!(env.same_as_scan("successor").code, 1);
+    let mut args = vec!["decisions", "answer", "worker", &id, "--in", "top"];
+    args.extend(["--text", "that one", "--by", "session"]);
+    env.ok("top", &args);
+    env.finish("top");
+    let successor = env.same_as_scan("successor");
+    assert_eq!(successor.code, 0, "{successor:?}");
+}
+
 /// A question `worker` raised to `manager`, with `lead` responsible for
 /// `worker`, both runs over, and an index that vouches for every session.
 /// Returns the question's identity.
