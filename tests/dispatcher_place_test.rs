@@ -1363,3 +1363,66 @@ fn a_successor_elsewhere_gets_no_guessed_place() {
     CLOUD.anchor(&d, "top", &[]);
     went_to(&CLOUD.raise(&c, "run-c", "q", None), "session:anchor-top");
 }
+
+/// `run-c`, in a third workspace, continues `run-b`, whose anchor's record
+/// wrongly names its own workspace. Unlike a successor beside it, this one
+/// would take that for a place somebody gave it, so it isn't handed on: the
+/// successor's routing looks the dispatcher up itself.
+fn successor_elsewhere(b: &Home) -> Home {
+    let c = workspace(b, "ws-c");
+    let first = CLOUD.anchor(&c, "first", &[]);
+    let next = CLOUD.anchor(&c, "next", &[("KOTO_DISPATCHER_ANCHOR", &first)]);
+    c.continues(&next, "run-c", "run-b");
+    let events = corrections(&c, &next);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["new"], "anchor-top");
+    assert_ne!(events[0]["new_prefix"], workspace_prefix(&b.ws));
+    c
+}
+
+#[test]
+fn a_successor_elsewhere_gets_no_wrong_place_from_a_failed_lookup() {
+    let s3 = FakeS3::start(BUCKET);
+    let (_a, b) = two_machines(&s3);
+    s3.fail("LIST", "koto-names/anchor-top/", 503);
+    let c = successor_elsewhere(&b);
+    s3.clear_faults();
+    for (q, to) in [("q1", Some("anchor:anchor-top")), ("q2", None)] {
+        let out = CLOUD.raise(&c, "run-c", q, to);
+        went_to(&out, to.unwrap_or("session:anchor-top"));
+    }
+}
+
+#[test]
+fn a_successor_elsewhere_gets_no_wrong_place_from_a_record_a_raise_would_keep() {
+    let s3 = FakeS3::start(BUCKET);
+    let (_a, b) = two_machines(&s3);
+    workflow_named_top(&s3, &b);
+    let c = successor_elsewhere(&b);
+    went_to(
+        &CLOUD.raise(&c, "run-c", "q", Some("anchor:anchor-top")),
+        "anchor:anchor-top",
+    );
+}
+
+/// With no recipient named the question goes by the anchor's record alone,
+/// whatever the run's own link says.
+#[test]
+fn a_question_with_no_recipient_goes_by_the_record() {
+    for (record, to) in [
+        (Record::Right, Some("session:anchor-top")),
+        (Record::WrongPlace, Some("session:anchor-top")),
+        (Record::Another, Some("session:anchor-other")),
+        (Record::Unreadable, None),
+        (Record::Missing, None),
+    ] {
+        let s3 = FakeS3::start(BUCKET);
+        let (_a, b) = recorded_and_linked(CLOUD, &s3, record, Linked::Right);
+        let out = CLOUD.raise(&b, "run-b", "q", None);
+        match (to, record) {
+            (Some(to), _) => went_to(&out, to),
+            (None, Record::Unreadable) => drop(refused(&out, "routing_unreadable", 3)),
+            (None, _) => drop(refused(&out, "no_live_owner", 2)),
+        }
+    }
+}
