@@ -783,3 +783,291 @@ fn a_gone_raisers_unanswered_question_keeps_its_owners_path() {
     );
     assert_eq!(needed(&env, "manager"), (1, want));
 }
+
+/// The session id in `session`'s header.
+fn session_id(env: &Env, session: &str) -> String {
+    let log = env
+        .sessions()
+        .join(format!("{session}/koto-{session}.state.jsonl"));
+    let text = std::fs::read_to_string(log).unwrap();
+    let header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    header["session_id"].as_str().unwrap().to_string()
+}
+
+/// `worker` and `worker2` each asked a question that was answered, and are
+/// finished, as is `quiet`, which asked nothing. `director` holds the answer
+/// to `worker`'s, whose id is given last.
+fn two_answered() -> (Env, Q, Q, String) {
+    let env = chain();
+    start(&env, "bystander", None);
+    start(&env, "quiet", None);
+    start(&env, "worker2", Some("lead"));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    let answer = env.say_ok(&q, "director", "yes");
+    let q2 = env.raise("worker2", "q2", "session:lead", &[]);
+    env.say_ok(&q2, "lead", "yes");
+    for s in ["worker", "worker2", "quiet"] {
+        finish(&env, s);
+    }
+    (env, q, q2, answer)
+}
+
+/// A whole answer to `q` by `holder`, numbered `id`, for a test to change
+/// and store. It is `from` with its recorder and question replaced.
+fn record(env: &Env, from: &serde_json::Value, holder: &str, q: &Q, id: &str) -> serde_json::Value {
+    let mut body = from.clone();
+    body["id"] = id.into();
+    body["session"] = serde_json::json!({"name": holder, "id": session_id(env, holder)});
+    let (session, decision) = (q.session_id.as_str(), q.id.as_str());
+    body["target"]["id"] = session.into();
+    body["target"]["decision"] = decision.into();
+    body
+}
+
+/// Store in `holder` a record about `q` of a kind this koto doesn't know,
+/// as a newer koto might.
+fn newer(env: &Env, from: &serde_json::Value, holder: &str, q: &Q, id: &str) {
+    let mut body = record(env, from, holder, q, id);
+    body["kind"] = "future-kind".into();
+    body["outcome"] = "done".into();
+    env.plant(holder, q, id, &body);
+}
+
+/// Give `session` the area that holds copies of others' records, which has
+/// `needed` read it for every question it judges.
+fn keeps_copies(env: &Env, session: &str) -> PathBuf {
+    let area = env.sessions().join(session).join("ctx/koto/copies");
+    std::fs::create_dir_all(&area).unwrap();
+    area
+}
+
+/// The answer for a directory whose question `q` record `id` in `holder`,
+/// of an unknown kind, is about.
+fn unknown_kind(holder: &str, id: &str, q: &Q) -> (i32, String) {
+    let line = format!(
+        "can't decide: decision {id} in session {holder} on question {} has a kind this koto \
+         doesn't know; a newer koto may",
+        q.identity()
+    );
+    (2, line)
+}
+
+fn not_needed() -> (i32, String) {
+    (0, "not needed".to_string())
+}
+
+const ID: &str = "000000000090";
+const ID2: &str = "000000000091";
+
+/// A record of a kind only a newer koto knows, in each place it can sit,
+/// leaves the question it names undecided and no other.
+#[test]
+fn a_newer_kind_in_the_asking_session_counts_for_the_question_it_names() {
+    let (env, q, q2, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    newer(&env, &from, "worker", &q2, ID);
+    assert_eq!(needed(&env, "worker"), not_needed());
+    assert_eq!(needed(&env, "worker2"), unknown_kind("worker", ID, &q2));
+    newer(&env, &from, "worker", &q, ID2);
+    assert_eq!(needed(&env, "worker"), unknown_kind("worker", ID2, &q));
+}
+
+#[test]
+fn a_newer_kind_in_a_session_that_asked_nothing_doesnt_hold_its_own_directory() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    newer(&env, &from, "quiet", &q, ID);
+    assert_eq!(needed(&env, "quiet"), not_needed());
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    assert_eq!(needed(&env, "worker"), unknown_kind("quiet", ID, &q));
+}
+
+#[test]
+fn a_newer_kind_beside_copies_of_others_records_counts_for_its_question_only() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    keeps_copies(&env, "bystander");
+    newer(&env, &from, "bystander", &q, ID);
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    assert_eq!(needed(&env, "quiet"), not_needed());
+    assert_eq!(needed(&env, "worker"), unknown_kind("bystander", ID, &q));
+}
+
+#[test]
+fn a_newer_kind_in_a_session_the_chain_never_names_counts_for_its_question() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    newer(&env, &from, "bystander", &q, ID);
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    assert_eq!(needed(&env, "worker"), unknown_kind("bystander", ID, &q));
+}
+
+/// The bytes are whole, but the record sits under an id that it doesn't
+/// name.
+#[test]
+fn a_record_filed_under_an_id_it_doesnt_name_counts_for_its_question_only() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    let dir = keeps_copies(&env, "bystander").join(session_id(&env, "lead"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let body = record(&env, &from, "director", &q, ID);
+    std::fs::write(dir.join(ID), serde_json::to_vec(&body).unwrap()).unwrap();
+    assert_eq!(needed(&env, "worker2"), not_needed());
+    let want = format!(
+        "can't decide: decision {ID} in session bystander on question {} is filed under an id \
+         that it doesn't name; koto can't fix it",
+        q.identity()
+    );
+    assert_eq!(needed(&env, "worker"), (2, want));
+}
+
+/// In another format version the field that names the question may mean
+/// something else, so the record may be about any question.
+#[test]
+fn an_unknown_format_version_isnt_taken_at_its_word() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    keeps_copies(&env, "bystander");
+    let mut body = record(&env, &from, "bystander", &q, ID);
+    body["v"] = 2.into();
+    env.plant("bystander", &q, ID, &body);
+    let want = format!(
+        "can't decide: decision {ID} of session bystander can't be read by this koto, but a newer \
+         one may: body is format version 2"
+    );
+    for session in ["worker", "worker2"] {
+        assert_eq!(needed(&env, session), (2, want.clone()), "{session}");
+    }
+}
+
+/// A record that doesn't say what it is about, contradicts where it is
+/// filed, or is a question itself may be about any question too.
+#[test]
+fn a_record_that_names_no_question_counts_for_every_question() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    keeps_copies(&env, "bystander");
+    let whole = {
+        let mut body = record(&env, &from, "bystander", &q, ID);
+        body["kind"] = "future-kind".into();
+        body
+    };
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut body = whole.clone();
+        change(&mut body);
+        body
+    };
+    let cases = [
+        with(&|b| drop(b.as_object_mut().unwrap().remove("target"))),
+        with(&|b| b["target"]["decision"] = "the first one".into()),
+        with(&|b| b["target"]["id"] = "another-session".into()),
+        with(&|b| b["id"] = ID2.into()),
+        with(&|b| {
+            b["kind"] = "escalate".into();
+            b["outcome"] = "asked".into();
+        }),
+    ];
+    for body in cases {
+        env.plant("bystander", &q, ID, &body);
+        let (code, line) = needed(&env, "worker2");
+        let want = format!(
+            "can't decide: decision {ID} of session bystander can't be read or fixed by koto: "
+        );
+        assert_eq!(code, 2, "{line}\n{body}");
+        assert!(line.starts_with(&want), "{line}\n{body}");
+    }
+}
+
+#[test]
+fn two_refused_records_in_one_session_each_count_for_their_own_question() {
+    let (env, q, q2, answer) = two_answered();
+    start(&env, "worker3", Some("lead"));
+    let q3 = env.raise("worker3", "q3", "session:lead", &[]);
+    env.say_ok(&q3, "lead", "yes");
+    finish(&env, "worker3");
+    let from = env.stored("director", &q, &answer);
+    keeps_copies(&env, "bystander");
+    newer(&env, &from, "bystander", &q, ID);
+    newer(&env, &from, "bystander", &q2, ID2);
+    assert_eq!(needed(&env, "worker"), unknown_kind("bystander", ID, &q));
+    assert_eq!(needed(&env, "worker2"), unknown_kind("bystander", ID2, &q2));
+    assert_eq!(needed(&env, "worker3"), not_needed());
+}
+
+/// `worker`'s question was settled on an answer that a later one replaced,
+/// which opens it again. When koto refuses that later one, the question
+/// isn't taken as closed.
+#[test]
+fn a_refused_record_that_would_reopen_the_question_doesnt_release_the_path() {
+    let env = Env::new();
+    settled_on_an_answer_since_replaced(&env);
+    let path = later_answer(&env);
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    body["kind"] = "future-kind".into();
+    std::fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    let want = format!(
+        "can't decide: decision {} in session bystander on question {}/{} has a kind this koto \
+         doesn't know; a newer koto may",
+        text(&body["id"]),
+        text(&body["target"]["id"]),
+        text(&body["target"]["decision"]),
+    );
+    assert_eq!(needed(&env, "worker"), (2, want));
+}
+
+/// `worker`'s question was settled on two answers to other questions, and
+/// koto refuses one. The settle still stands on the other, but it rests on
+/// the refused one as well, though that names neither `worker`'s question
+/// nor `worker`. With both refused, the settle doesn't stand at all.
+#[test]
+fn a_refused_record_a_settle_rests_on_doesnt_release_the_path() {
+    let env = Env::new();
+    start(&env, "boss", None);
+    start(&env, "lead", Some("boss"));
+    start(&env, "worker", Some("lead"));
+    start(&env, "other", None);
+    let [first, second] = ["q1", "q2"].map(|text| {
+        let about = env.raise("other", text, "person:owner", &["label=same"]);
+        let answer = env.person(&about, "boss");
+        (about, answer)
+    });
+    let q = env.raise("worker", "q3", "person:owner", &["label=same"]);
+    let basis = [&first, &second].map(|(_, answer)| format!("boss:{answer}"));
+    let settled = env.settle(&q, "worker", &["--basis", &basis[0], "--basis", &basis[1]]);
+    assert_eq!(settled.code, 0, "{}", settled.all());
+    finish(&env, "worker");
+    assert_released(&env, &q);
+
+    let refuse = |(about, answer): &(Q, String)| {
+        let mut body = env.stored("boss", about, answer);
+        body["kind"] = "future-kind".into();
+        env.plant("boss", about, answer, &body);
+    };
+    refuse(&first);
+    assert!(!history_open(&env, &q));
+    let (code, line) = needed(&env, "worker");
+    let want = format!("can't decide: decision {} in session boss on ", first.1);
+    assert_eq!(code, 2, "{line}");
+    assert!(line.starts_with(&want), "{line}");
+    refuse(&second);
+    assert_kept(&env, &q);
+}
+
+/// A record about the answer to a question is about the question.
+#[test]
+fn a_refused_record_about_an_answer_counts_for_its_question() {
+    let (env, q, _, answer) = two_answered();
+    let from = env.stored("director", &q, &answer);
+    keeps_copies(&env, "bystander");
+    let about = Q {
+        session_id: session_id(&env, "director"),
+        id: answer,
+        ..q.clone()
+    };
+    newer(&env, &from, "bystander", &about, ID);
+    assert_eq!(needed(&env, "worker"), unknown_kind("bystander", ID, &q));
+    assert_eq!(needed(&env, "worker2"), not_needed());
+}

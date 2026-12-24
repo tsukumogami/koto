@@ -40,8 +40,10 @@
 //! A question looks closed only as far as the records about it can be read.
 //! When one of the sessions holding them, or a session under the path, is
 //! damaged or half replaced, the verdict is that nothing can be decided,
-//! unless something else keeps the path. A record deleted outright leaves no
-//! trace to notice.
+//! unless something else keeps the path. A record koto refuses whose format
+//! version it knows, and which names the question it is about, counts as
+//! damage for that question alone ([`Refused`]). A record deleted outright
+//! leaves no trace to notice.
 //!
 //! Every read here is local. Each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
@@ -57,7 +59,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use crate::decisions::body::{DecisionBody, Recipient};
+use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::settlers::Settlers;
@@ -67,7 +69,8 @@ use crate::decisions::questions::{self, Runs};
 use crate::decisions::read::{self, fence_key, Entry};
 use crate::decisions::route::{self, Responsible, StoreReads};
 use crate::decisions::standing::{Index, QuestionIndex};
-use crate::decisions::{AIMED_AREA, COPIES_AREA};
+use crate::decisions::store::{is_target_id, Area, Found};
+use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION};
 use crate::session::hierarchy::is_session_entry;
 use crate::session::local::LocalBackend;
 use crate::session::path_index::Wait;
@@ -112,10 +115,123 @@ fn probe(what: &str, session: &str) {
     }
 }
 
+/// A decision, as (its session's id, its own id).
+type Key = (String, String);
+
+/// A stored record koto refuses, and the decisions it says it is about.
+struct Refused {
+    /// Its file name, when that is a decision id.
+    id: Option<String>,
+    /// Why koto refuses it.
+    reason: String,
+    /// `None` when what it is about can't be told, so it may be about any
+    /// question.
+    about: Option<Vec<Named>>,
+    /// Whether its format version is one only a newer koto knows.
+    newer: bool,
+}
+
+/// What a refused record can still be trusted to say of itself.
+struct Named {
+    target: Key,
+    /// The name and session id it gives for the session that recorded it.
+    recorder: (Option<String>, Option<String>),
+    /// What is wrong with it and what helps, for the line.
+    fault: Option<&'static str>,
+}
+
+/// What the refused record in `file` names, or `None` when it can't be
+/// taken at its word: bytes that aren't JSON, a format version koto doesn't
+/// know, where the fields may mean something else, or no target. A question
+/// is about itself, whatever it names, so one koto refuses isn't either.
+fn named(file: &Found) -> Option<Named> {
+    let bytes = file.bytes.as_ref()?.as_ref().ok()?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let text = |v: &serde_json::Value| v.as_str().map(str::to_string);
+    if body["v"].as_u64() != Some(u64::from(FORMAT_VERSION))
+        || body["id"].as_str() != Some(file.name.as_str())
+    {
+        return None;
+    }
+    let kind = body["kind"].as_str().filter(|k| *k != "escalate")?;
+    let target = (
+        text(&body["target"]["id"]).filter(|t| is_target_id(t))?,
+        text(&body["target"]["decision"]).filter(|d| is_decision_id(d))?,
+    );
+    if matches!(&file.area, Area::Aimed(dir) if *dir != target.0) {
+        return None;
+    }
+    let recorder = (text(&body["session"]["name"]), text(&body["session"]["id"]));
+    let fault = match (outcomes_of(kind), &file.area) {
+        (None, _) => Some("has a kind this koto doesn't know; a newer koto may"),
+        (Some(known), _) if !body["outcome"].as_str().is_some_and(|o| known.contains(&o)) => {
+            Some("has an outcome this koto doesn't know; a newer koto may")
+        }
+        (_, Area::Copies(dir)) if recorder.1.as_ref() != Some(dir) => {
+            Some("is filed under an id that it doesn't name; koto can't fix it")
+        }
+        _ => None,
+    };
+    Some(Named {
+        target,
+        recorder,
+        fault,
+    })
+}
+
+/// Whether the record in `file` gives a format version above koto's own.
+fn newer_format(file: &Found) -> bool {
+    let bytes = file.bytes.as_ref().and_then(|b| b.as_ref().ok());
+    bytes
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|body| body["v"].as_u64())
+        .is_some_and(|v| v > u64::from(FORMAT_VERSION))
+}
+
+/// The entries among `entries` koto refuses, with what the files they were
+/// read from, among `found`, say they are about. Two files can share an id,
+/// and an entry doesn't say which it is, so it is about what either names.
+fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            Entry::Unreadable { id, reason, .. } => Some(Refused {
+                id: id.clone(),
+                reason: reason.clone(),
+                about: id.as_ref().and_then(|id| {
+                    let files = found.iter().filter(|f| f.name == *id);
+                    let about = files.map(named).collect::<Option<Vec<Named>>>();
+                    about.filter(|a| !a.is_empty())
+                }),
+                newer: found
+                    .iter()
+                    .any(|f| Some(&f.name) == id.as_ref() && newer_format(f)),
+            }),
+            Entry::Decision(_) => None,
+        })
+        .collect()
+}
+
+/// What the verdict on the candidate questions rests on.
+#[derive(Default)]
+struct Grounds {
+    /// The candidate questions, and every decision followed from them.
+    followed: BTreeSet<Key>,
+    /// Those of them that are questions, for the line.
+    questions: BTreeSet<Key>,
+    /// The decisions their records cite, as (session name, decision id).
+    cited: BTreeSet<Key>,
+}
+
 /// The reads the rule makes, each at most once per call.
 struct Reads<'a> {
     backend: &'a Backend,
     entries: BTreeMap<String, Result<Vec<Entry>, String>>,
+    /// The records in `entries` koto refuses, by the session holding them.
+    refused: BTreeMap<String, Vec<Refused>>,
     /// The sessions a verdict that a question is closed rests on, whose
     /// [`Reads::damage`] keeps it from being given.
     relied: BTreeSet<String>,
@@ -126,6 +242,7 @@ impl<'a> Reads<'a> {
         Reads {
             backend,
             entries: BTreeMap::new(),
+            refused: BTreeMap::new(),
             relied: BTreeSet::new(),
         }
     }
@@ -140,12 +257,16 @@ impl<'a> Reads<'a> {
                 Some(problem) => Err(format!(
                     "session {session}'s decision areas can't be read: {problem}"
                 )),
-                None => Ok(crate::decisions::read::read_listed(
-                    self.backend,
-                    session,
-                    listing,
-                    false,
-                )),
+                None => {
+                    let found = listing.found.clone();
+                    let entries =
+                        crate::decisions::read::read_listed(self.backend, session, listing, false);
+                    let refused = refused_among(&entries, &found);
+                    if !refused.is_empty() {
+                        self.refused.insert(session.to_string(), refused);
+                    }
+                    Ok(entries)
+                }
             };
             self.entries.insert(session.to_string(), read);
         }
@@ -170,8 +291,9 @@ impl<'a> Reads<'a> {
         }
     }
 
-    /// Why what `session` recorded isn't all known, if it isn't.
-    fn damage(&mut self, session: &str) -> Option<String> {
+    /// Why what `session` recorded about the questions `grounds` rests on
+    /// isn't all known, if it isn't.
+    fn damage(&mut self, session: &str, grounds: &Grounds) -> Option<String> {
         let dir = crate::session::SessionBackend::session_dir(self.backend, session);
         if crate::session::tombstone::is_replaced(&dir, session) {
             return self.lost_successor(session);
@@ -182,15 +304,88 @@ impl<'a> Reads<'a> {
         if let Err(why) = marker::read(&dir.join("ctx")) {
             return Some(format!("session {session} can't be read: {why}"));
         }
-        match self.entries(session) {
-            Err(why) => Some(why),
-            Ok(entries) => entries.iter().find_map(|e| match e {
-                Entry::Unreadable { reason, .. } => Some(format!(
-                    "a decision of session {session} can't be read: {reason}"
-                )),
-                Entry::Decision(_) => None,
-            }),
+        if let Err(why) = self.entries(session) {
+            return Some(why);
         }
+        let refused = self.refused.get(session)?;
+        refused.iter().find_map(|r| self.bears(session, r, grounds))
+    }
+
+    /// The line for `record`, which koto refuses, in `session`, when it may
+    /// change what the questions `grounds` rests on read as.
+    fn bears(&self, session: &str, record: &Refused, grounds: &Grounds) -> Option<String> {
+        let (Some(id), Some(about)) = (&record.id, &record.about) else {
+            let which = match &record.id {
+                Some(id) => format!("decision {id}"),
+                None => "a decision".to_string(),
+            };
+            let helps = if record.newer {
+                "by this koto, but a newer one may"
+            } else {
+                "or fixed by koto"
+            };
+            return Some(format!(
+                "{which} of session {session} can't be read {helps}: {}",
+                record.reason
+            ));
+        };
+        about.iter().find_map(|n| {
+            let cited = [Some(session), n.recorder.0.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|name| grounds.cited.contains(&(name.to_string(), id.clone())));
+            let on = if cited {
+                &n.target
+            } else {
+                self.reached(&n.target, grounds)?
+            };
+            let what = if grounds.questions.contains(on) {
+                "question"
+            } else {
+                "decision"
+            };
+            Some(refused_line(session, id, what, on, n.fault, &record.reason))
+        })
+    }
+
+    /// The decision among those `grounds` rests on that a record aimed at
+    /// `target` is about: `target`, or what that one is aimed at, and so
+    /// on. Only sessions relied on are looked in, which both routes read.
+    fn reached<'g>(&self, target: &Key, grounds: &'g Grounds) -> Option<&'g Key> {
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        let mut next = vec![target.clone()];
+        while let Some(at) = next.pop() {
+            if let Some(on) = grounds.followed.get(&at) {
+                return Some(on);
+            }
+            if !seen.insert(at.clone()) {
+                continue;
+            }
+            for s in &self.relied {
+                let read = self.entries.get(s).and_then(|e| e.as_ref().ok());
+                next.extend(read.into_iter().flatten().filter_map(|e| {
+                    match e {
+                        Entry::Decision(b) if b.session.id == at.0 && b.id == at.1 => b
+                            .target
+                            .as_ref()
+                            .map(|t| (t.id.clone(), t.decision.clone())),
+                        _ => None,
+                    }
+                }));
+                for r in self.refused.get(s).into_iter().flatten() {
+                    if r.id.as_ref() == Some(&at.1) {
+                        next.extend(
+                            r.about
+                                .iter()
+                                .flatten()
+                                .filter(|n| n.recorder.1.as_ref() == Some(&at.0))
+                                .map(|n| n.target.clone()),
+                        );
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Why the decisions of `session`, which `koto session replace` sealed,
@@ -469,10 +664,11 @@ pub fn judge_items(
     for r in &responsible_sessions {
         let _ = reads.entries(r);
     }
-    let mut follow: Vec<(String, String)> = Vec::new();
+    let mut follow: Vec<Key> = Vec::new();
     for (identity, ..) in candidates.values().flatten() {
         follow.extend(identity.split_once('/').map(|(s, d)| (s.into(), d.into())));
     }
+    let mut grounds = Grounds::default();
     own_read.iter().for_each(|s| reads.rely(s));
     let mut holders = Holders::default();
     if !follow.is_empty() {
@@ -484,9 +680,8 @@ pub fn judge_items(
     // Read before the loop, which looks for records in the entries read so
     // far: a target's holders may leave these sessions out.
     holders.any.iter().for_each(|h| reads.rely(h));
-    let mut followed: BTreeSet<(String, String)> = BTreeSet::new();
     while let Some(key) = follow.pop() {
-        if !followed.insert(key.clone()) {
+        if !grounds.followed.insert(key.clone()) {
             continue;
         }
         for holder in holders.by_target.get(&key.0).into_iter().flatten() {
@@ -510,6 +705,11 @@ pub fn judge_items(
             .cloned()
             .collect();
         for b in about {
+            if questions::is_question(&b) {
+                grounds
+                    .questions
+                    .insert((b.session.id.clone(), b.id.clone()));
+            }
             if let Some((sid, id)) = koto_session_reader::decisions::questions::adopted_from(&b) {
                 follow.push((sid.into(), id.into()));
             }
@@ -519,6 +719,7 @@ pub fn judge_items(
             }
             for c in &b.basis {
                 reads.rely_if_held(&c.session);
+                grounds.cited.insert((c.session.clone(), c.id.clone()));
                 if let Some(Ok(entries)) = reads.entries.get(&c.session) {
                     follow.extend(entries.iter().filter_map(|e| match e {
                         Entry::Decision(d) if d.id == c.id => {
@@ -531,7 +732,7 @@ pub fn judge_items(
         }
     }
     for s in reads.relied.clone() {
-        if let Some(why) = reads.damage(&s) {
+        if let Some(why) = reads.damage(&s, &grounds) {
             unread(&mut verdict, why);
         }
     }
@@ -657,6 +858,30 @@ pub fn kept_line(kept: &[Kept], responsible: &Result<Option<String>, String>) ->
         " for ",
         &for_whom,
     )
+}
+
+/// The reason a refused record keeps the verdict open: decision `id` that
+/// `session` holds, `what` it is about (`on`), and its `fault`, or koto's
+/// `reason` when it has none of the known ones. The session's name is cut
+/// when the line `needed` prints would otherwise lose its end.
+fn refused_line(
+    session: &str,
+    id: &str,
+    what: &str,
+    on: &Key,
+    fault: Option<&str>,
+    reason: &str,
+) -> String {
+    let lead = format!("decision {id} in session ");
+    let about = format!(" on {what} {}/{} ", on.0, on.1);
+    let Some(fault) = fault else {
+        return format!("{lead}{session}{about}can't be read or fixed by koto: {reason}");
+    };
+    // What `needed` puts before a reason, with room for a count of reads.
+    let before = "can't decide (99 reads): ".len();
+    let fixed = before + lead.len() + about.len() + fault.len();
+    let room = super::MAX_LINE_BYTES.saturating_sub(fixed).max(4);
+    format!("{lead}{}{about}{fault}", cut(session, room))
 }
 
 /// Join the parts within [`super::MAX_LINE_BYTES`]. When they don't fit,
