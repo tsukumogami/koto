@@ -5,6 +5,11 @@ use super::*;
 use crate::engine::types::{AnchorStarted, Event, ANCHOR_STARTED};
 use crate::session::fleet::{pointer_key, Listed};
 
+// The cloud store's own tests load it too.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/fake_s3.rs"]
+mod fake_s3;
+
 const PA: &str = "aaaaaaaaaaaaaaaa";
 const PB: &str = "bbbbbbbbbbbbbbbb";
 
@@ -16,6 +21,8 @@ struct Mem {
     failing: Vec<String>,
     /// Keys (or listing prefixes) whose reads take this long to answer.
     stalls: Vec<(String, Duration)>,
+    /// How long every other read takes to answer.
+    latency: Duration,
 }
 
 impl Mem {
@@ -29,11 +36,10 @@ impl Mem {
     /// Wait as a stalled read of `key` would, at most `wait`; an error
     /// when the answer would come later than that.
     fn stall(&self, key: &str, wait: Duration) -> Result<(), String> {
-        let Some((_, d)) = self.stalls.iter().find(|(k, _)| k == key) else {
-            return Ok(());
-        };
-        std::thread::sleep((*d).min(wait));
-        if *d > wait {
+        let stalled = self.stalls.iter().find(|(k, _)| k == key);
+        let d = stalled.map_or(self.latency, |(_, d)| *d);
+        std::thread::sleep(d.min(wait));
+        if d > wait {
             return Err("no answer in time".to_string());
         }
         Ok(())
@@ -108,6 +114,7 @@ fn quick() -> Walk {
 fn root(prefix: &str, name: &str) -> Node {
     Node {
         prefix: prefix.to_string(),
+        linked_at: prefix.to_string(),
         name: name.to_string(),
         machine: "here".to_string(),
         session_id: Some(format!("sid-{name}")),
@@ -521,6 +528,127 @@ fn the_listing_stops_at_its_deadline_and_names_everything_not_read() {
     }
 }
 
+/// A position with `n` children, every read of the bucket taking 50 ms.
+fn wide(n: usize) -> Mem {
+    let m = Mem {
+        latency: Duration::from_millis(50),
+        ..Default::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    for i in 0..n {
+        plant(&m, PB, &format!("anchor-w{i:03}"), PA, "anchor-a");
+    }
+    m
+}
+
+#[test]
+fn time_a_subtree_spends_queued_isnt_charged_to_it() {
+    // Each child needs 200 ms of reads, and waits about 1.5 s
+    // between its first two and its last two while every sibling's first
+    // two run: longer than a subtree gets, which is itself far more than the
+    // reads need, so a slow machine doesn't fail it.
+    let n = LEVEL_WORKERS * 15;
+    let opts = Walk {
+        deadlines: Deadlines {
+            request: Duration::from_secs(2),
+            subtree: Duration::from_secs(1),
+            listing: Duration::from_secs(60),
+        },
+        areas: Vec::new(),
+    };
+    let started = Instant::now();
+    let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
+    assert!(
+        started.elapsed() > Duration::from_secs(2),
+        "the children never queued, so this shows nothing"
+    );
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+    assert_eq!(tree.nodes.len(), n + 1);
+}
+
+#[test]
+fn reads_queued_past_the_listing_deadline_are_cut_there() {
+    // The same tree with a listing deadline its queue outlasts: a clock
+    // that stops while a subtree waits never carries the walk past it.
+    let n = LEVEL_WORKERS * 10;
+    let listing = Duration::from_millis(600);
+    let opts = Walk {
+        deadlines: Deadlines {
+            request: Duration::from_millis(500),
+            subtree: Duration::from_secs(30),
+            listing,
+        },
+        areas: Vec::new(),
+    };
+    let started = Instant::now();
+    let tree = walk_with(&wide(n), root(PA, "anchor-a"), &opts);
+    let took = started.elapsed();
+    // Uncut, the reads take two seconds.
+    assert!(took < listing + Duration::from_millis(900), "took {took:?}");
+    // Every child is either reached or named. The first two reads of each
+    // take the whole listing, so no child's own children are read, and
+    // each one reached has them named.
+    for i in 0..n {
+        let name = format!("anchor-w{i:03}");
+        let named = |part: String| tree.unread.iter().any(|u| u.part == part);
+        let child = format!("{PB}/{name}");
+        let reached = names(&tree).contains(&name.as_str());
+        assert!(
+            reached || named(child.clone()),
+            "{name} is neither reached nor named"
+        );
+        assert!(
+            !reached || named(format!("children of {child}")),
+            "{name}'s children weren't read and aren't named"
+        );
+    }
+    assert!(tree
+        .unread
+        .iter()
+        .any(|u| u.reason.contains("listing passed")));
+}
+
+#[test]
+fn a_callers_deadline_only_ever_lengthens_the_walks() {
+    let secs = Duration::from_secs;
+    for short in [0, 1, 5, 20, 25] {
+        assert_eq!(Deadlines::within(secs(short)), DEADLINES, "{short} s");
+    }
+    assert_eq!(
+        Deadlines::within(secs(250)),
+        Deadlines {
+            request: secs(30),
+            subtree: secs(200),
+            listing: secs(200),
+        }
+    );
+    for passed in 1..=120 {
+        let d = Deadlines::within(secs(passed));
+        assert!(d.request >= DEADLINES.request, "{passed} s");
+        assert!(d.subtree >= DEADLINES.subtree, "{passed} s");
+        assert!(d.listing >= DEADLINES.listing, "{passed} s");
+        assert_eq!(d == DEADLINES, passed < 27, "{passed} s");
+        // The lookups after a lengthened walk get time of their own and
+        // stop with some left to answer in.
+        if let Some(lookups) = d.lookups() {
+            assert!(d.listing + secs(2) < lookups, "{passed} s");
+            assert!(lookups + secs(2) < secs(passed), "{passed} s");
+        }
+    }
+    assert_eq!(DEADLINES.lookups(), None);
+    // A deadline is read off a running clock, and a reason still shows it
+    // in whole seconds.
+    let ran = Deadlines::within(Duration::from_millis(299_873));
+    assert_eq!(ran.listing, secs(239));
+    assert_eq!(Deadlines::within(secs(3600)).request, secs(60));
+    // The most seconds the flag takes still make a clock.
+    let most = Deadlines::within(secs(u64::MAX));
+    assert!(Clock::start(most).cut().is_none());
+    let just_past = Deadlines::within(Duration::from_millis(25_001));
+    assert!(just_past.request >= DEADLINES.request);
+    assert!(just_past.subtree >= DEADLINES.subtree);
+}
+
 // ===== The sessions below the position on this host =====
 
 /// A workflow session in `store` holding just a header.
@@ -583,6 +711,79 @@ fn the_sessions_below_the_position_are_read_without_asking_the_bucket() {
         asked.is_empty(),
         "the below walk must read local copies only, but it asked the bucket: {asked:?}"
     );
+}
+
+/// The search for a raiser the walk never placed stops at the lookups'
+/// limit and names it, where trying all of these prefixes takes most of a
+/// minute.
+#[test]
+fn the_search_for_a_raiser_with_no_known_place_stops_at_the_limit() {
+    use crate::session::cloud::test_support::cloud_backend_at;
+    use questions::QuestionHost;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let s3 = fake_s3::FakeS3::start("test-bucket");
+    let cloud = cloud_backend_at(&tmp.path().join("sessions"), s3.endpoint());
+    let backend = Backend::Cloud(cloud);
+    s3.set_latency(Duration::from_millis(100));
+    let placed = questions::Placed {
+        backend: &backend,
+        near: (0..40)
+            .map(|i| crate::decisions::route::Place::new(format!("{i:016x}"), format!("w{i}")))
+            .collect(),
+    };
+    let started = Instant::now();
+    let limit = Some(started + Duration::from_secs(1));
+    let timed = Timed::new(placed, BTreeMap::new(), limit);
+    assert!(timed.raiser_tree("nowhere").is_none());
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    assert_eq!(
+        timed.missed.into_inner(),
+        BTreeMap::from([(
+            "nowhere".to_string(),
+            "the read's deadline left no time to look for it".to_string()
+        )])
+    );
+}
+
+/// Once no prefix holds the raiser, the search follows the places' pointers
+/// one by one, and stops at the limit between two of those too.
+#[test]
+fn the_search_for_a_raiser_stops_at_the_limit_among_the_pointers() {
+    use crate::session::cloud::test_support::{cloud_backend_under, PREFIX};
+    use questions::QuestionHost;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let s3 = fake_s3::FakeS3::start("test-bucket");
+    let cloud = cloud_backend_under(&tmp.path().join("sessions"), s3.endpoint(), PREFIX);
+    let backend = Backend::Cloud(cloud);
+    s3.set_latency(Duration::from_millis(250));
+    // Every place shares the workspace's own prefix, so one lookup for the
+    // session is all that comes before the 60 listings.
+    let placed = questions::Placed {
+        backend: &backend,
+        near: (0..60)
+            .map(|i| crate::decisions::route::Place::new(PREFIX, format!("w{i}")))
+            .collect(),
+    };
+    let started = Instant::now();
+    let limit = Some(started + Duration::from_secs(4));
+    let timed = Timed::new(placed, BTreeMap::new(), limit);
+    assert!(timed.raiser_tree("nowhere").is_none());
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(9), "took {took:?}");
+    assert_eq!(
+        timed.missed.into_inner()["nowhere"],
+        "the read's deadline left no time to look for it"
+    );
+    let requests = s3.requests();
+    let listed = requests
+        .iter()
+        .filter_map(|r| r.list_prefix.as_ref())
+        .filter(|p| p.contains("/koto/dispatched/"))
+        .count();
+    assert!((1..60).contains(&listed), "{listed} places listed");
 }
 
 /// Seal the log of `name` at `prefix` with a replace that kept the name,
@@ -648,6 +849,9 @@ fn a_replaced_child_or_held_workflow_is_reached_at_its_live_session() {
     assert_eq!(at("anchor-b").prefix, b);
     assert_eq!(at("anchor-b").session_id.as_deref(), Some("sid-b2"));
     assert_eq!(at("wf").prefix, wf);
+    // Its links stay where the pointers name them.
+    assert_eq!(at("anchor-b").linked_at, PB);
+    assert_eq!(at("wf").linked_at, PB);
     assert_eq!(at("wf").session_id.as_deref(), Some("sid-wf2"));
 
     // A successor that doesn't check out is named unread, not taken.
@@ -708,4 +912,73 @@ fn a_close_check_fails_only_when_nothing_else_settles_it() {
     assert_eq!(check(&[(&marker, &own)], &[&session]), Some(true));
     assert_eq!(check(&[], &[&marker]), None);
     assert_eq!(check(&[], &[&session]), None);
+}
+
+#[test]
+fn a_position_names_what_its_listing_couldnt_take() {
+    let record = |area, name: &str, bytes| store::Found {
+        area,
+        name: name.to_string(),
+        bytes,
+    };
+    let failed = || Some(Err("HTTP 503".to_string()));
+    let mut listing = store::Listing {
+        found: vec![
+            record(store::Area::Decisions, "000000000001", Some(Ok(vec![]))),
+            record(store::Area::Decisions, "000000000002", failed()),
+            record(
+                store::Area::Aimed("q".to_string()),
+                "000000000003",
+                failed(),
+            ),
+        ],
+        problem: None,
+    };
+    let named = |l: &store::Listing| -> Vec<(String, String)> {
+        unlisted(l, "here", "p/top")
+            .into_iter()
+            .map(|u| (u.part, u.reason))
+            .collect()
+    };
+    let pair = |part: &str, reason: &str| (part.to_string(), reason.to_string());
+    assert_eq!(
+        named(&listing),
+        [
+            pair("decision 000000000002 of p/top", "HTTP 503"),
+            pair(
+                "record 000000000003 of p/top aimed at a question of q",
+                "HTTP 503"
+            ),
+        ]
+    );
+
+    listing.problem = Some("can't be listed".to_string());
+    assert_eq!(named(&listing), [pair("p/top", "can't be listed")]);
+
+    // Whatever characters the bucket holds, none reaches a terminal raw.
+    let raw = "a\u{1b}[31m\u{202e}b";
+    let escaped = "a\\u{1b}[31m\\u{202e}b";
+    let why = || Some(Err(format!("can't read '{raw}'")));
+    let odd = store::Listing {
+        found: vec![
+            record(store::Area::Decisions, raw, why()),
+            record(store::Area::Aimed(raw.to_string()), raw, why()),
+        ],
+        problem: None,
+    };
+    let reason = format!("can't read '{escaped}'");
+    assert_eq!(
+        named(&odd),
+        [
+            pair(&format!("decision {escaped} of p/top"), &reason),
+            pair(
+                &format!("record {escaped} of p/top aimed at a question of {escaped}"),
+                &reason
+            ),
+        ]
+    );
+
+    // A replaced session's decisions are read in its successor.
+    listing.problem = Some(crate::decisions::REPLACED_PROBLEM.to_string());
+    assert_eq!(named(&listing), []);
 }
