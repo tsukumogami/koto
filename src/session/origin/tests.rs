@@ -206,6 +206,11 @@ fn the_json_carries_the_fields_of_each_state_only() {
                 "dispatcher": "anchor-parent",
                 "dispatcher_kind": "anchor",
             },
+            "ties": [{
+                "peer": "anchor-parent",
+                "kind": "dispatch",
+                "since": v["ties"][0]["since"],
+            }],
         })
     );
     let v = serde_json::to_value(report(&b, "anchor-j2")).unwrap();
@@ -224,7 +229,7 @@ fn the_json_carries_the_fields_of_each_state_only() {
     let v = serde_json::to_value(report(&b, "lone")).unwrap();
     assert_eq!(
         v,
-        serde_json::json!({"session": "lone", "via": null, "origin": {"state": "none"}})
+        serde_json::json!({"session": "lone", "via": null, "origin": {"state": "none"}, "ties": []})
     );
 }
 
@@ -1394,4 +1399,135 @@ fn the_downward_walk_reads_an_unlinked_anchor_once() {
     let listings = store.listings.lock().unwrap();
     let repeated: Vec<_> = listings.iter().filter(|(_, n)| **n > 1).collect();
     assert!(repeated.is_empty(), "listed more than once: {repeated:?}");
+}
+
+// ===== Ties =====
+
+fn unknown(peer: Option<&str>, reason: &str, since: Option<&str>) -> Tie {
+    Tie {
+        peer: peer.map(str::to_string),
+        kind: TieKind::Unknown,
+        reason: Some(reason.to_string()),
+        since: since.map(str::to_string),
+        replaced: None,
+    }
+}
+
+const CREATED: &str = "2026-01-01T00:00:00.000Z";
+
+/// A succession carries the reason koto recorded, whichever it is.
+#[test]
+fn a_succession_carries_the_recorded_reason() {
+    for reason in ["clear", "resume", "closed", "migrated"] {
+        let (_tmp, b) = backend();
+        let event = started(
+            "successor",
+            serde_json::json!({
+                "predecessor": "anchor-a",
+                "reason": reason,
+                "origin": {"state": "none"},
+            }),
+        );
+        make_anchor(&b, "anchor-b", &[event]);
+        link(&b, "anchor-b", LinkKind::DispatchedBy, "anchor-a");
+        assert_eq!(
+            report(&b, "anchor-b").ties,
+            [Tie::new(
+                TieKind::Succession,
+                "anchor-a".to_string(),
+                Some(CREATED.to_string())
+            )
+            .because(reason)]
+        );
+    }
+}
+
+/// An anchor from before koto recorded origin: naming nobody, it may have
+/// lost its dispatcher; naming one, it is a dispatch only with the link.
+#[test]
+fn an_older_record_is_a_dispatch_only_when_it_names_one_and_the_link_is_there() {
+    let (_tmp, b) = backend();
+    make_anchor(&b, "anchor-a", &[started("new", serde_json::json!({}))]);
+    assert_eq!(
+        report(&b, "anchor-a").ties,
+        [unknown(None, REASON_LEGACY, Some(CREATED))]
+    );
+
+    let named = started("new", serde_json::json!({"dispatched_by": "anchor-lead"}));
+    make_anchor(&b, "anchor-b", &[named]);
+    assert_eq!(
+        report(&b, "anchor-b").ties,
+        [unknown(
+            Some("anchor-lead"),
+            REASON_LINK_NOT_FOUND,
+            Some(CREATED)
+        )]
+    );
+    link(&b, "anchor-b", LinkKind::DispatchedBy, "anchor-lead");
+    assert_eq!(
+        report(&b, "anchor-b").ties,
+        [Tie::new(
+            TieKind::Dispatch,
+            "anchor-lead".to_string(),
+            Some(CREATED.to_string())
+        )]
+    );
+}
+
+/// A tie whose link the open couldn't write, and one it wasn't given a valid
+/// name for, both keep the reason `origin` gives.
+#[test]
+fn an_unrecorded_origin_is_an_unknown_tie_with_its_reason() {
+    let (_tmp, b) = backend();
+    let origin = serde_json::json!({
+        "origin": {"state": "unrecorded", "named": "x", "reason": ORIGIN_MALFORMED}
+    });
+    make_anchor(&b, "anchor-a", &[started("new", origin)]);
+    assert_eq!(
+        report(&b, "anchor-a").ties,
+        [unknown(None, ORIGIN_MALFORMED, Some(CREATED))]
+    );
+}
+
+/// The anchor a run was held by is gone, so what stood above it isn't known.
+#[test]
+fn a_run_whose_anchor_is_gone_has_an_unknown_tie() {
+    let (_tmp, b) = backend();
+    make_session(&b, "run");
+    link(&b, "run", LinkKind::HeldBy, "anchor-gone");
+    assert_eq!(
+        report(&b, "run").ties,
+        [unknown(None, REASON_ANCHOR_NOT_FOUND, None)]
+    );
+}
+
+/// An adopted-by link beside no change event is unknown, unless its adopter
+/// was the dispatcher already, when koto writes the link alone.
+#[test]
+fn an_adoption_link_with_no_event_is_unknown_unless_it_changed_nothing() {
+    let (_tmp, b) = backend();
+    let by_lead = started(
+        "new",
+        serde_json::json!({
+            "dispatched_by": "anchor-lead",
+            "origin": {"state": "dispatched", "dispatcher": "anchor-lead"},
+        }),
+    );
+    make_anchor(&b, "anchor-a", &[by_lead]);
+    link(&b, "anchor-a", LinkKind::DispatchedBy, "anchor-lead");
+    link(&b, "anchor-a", LinkKind::AdoptedBy, "anchor-lead");
+    let dispatch = report(&b, "anchor-a").ties;
+    assert_eq!(dispatch.len(), 1, "{dispatch:?}");
+    assert_eq!(dispatch[0].kind, TieKind::Dispatch);
+
+    let at = "2025-01-01T00:00:00.000Z";
+    link_at(&b, "anchor-a", LinkKind::AdoptedBy, "anchor-other", at);
+    assert_eq!(
+        report(&b, "anchor-a").ties,
+        [
+            // Oldest first, by the link's own time.
+            unknown(Some("anchor-other"), REASON_CHANGE_UNREADABLE, Some(at)),
+            dispatch[0].clone(),
+        ]
+    );
 }

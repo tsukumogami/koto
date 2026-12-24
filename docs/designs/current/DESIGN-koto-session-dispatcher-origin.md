@@ -241,6 +241,49 @@ as a root.
   directory, so on a host using the cloud store it answers the wrong question,
   and its output is far larger than one state.
 
+**Added later: `ties`** ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).
+`origin` names the present dispatcher only. A reader that weighs an answer by
+who gave it also needs to know whether a session above is the dispatcher or an
+earlier anchor of the same agent session, since when, and who stood there
+before. The verb therefore always prints a `ties` list, taken from what the
+anchor's log already records; Key Interfaces has its shape.
+
+- *One entry per tie, oldest first, and none rewritten.* A change of
+  dispatcher adds an entry and leaves the earlier ones, so a succession can't
+  be hidden by a later correction.
+- *What koto doesn't know is `unknown`.* A link written by hand, a log from
+  before koto recorded origin and a change event koto can't read each give an
+  `unknown` entry with a fixed reason, never a `dispatch` inferred from a
+  link. An `unknown` entry with no peer says a tie may be missing.
+- *No predecessor against one not known.* The creating event records how the
+  session started. An anchor that began with `startup` has none before it and
+  shows nothing. One that began with a `/clear`, a resume or a compaction and
+  names no predecessor shows `predecessor not recorded`.
+
+**A skipped anchor.** Up to koto 0.61, a `/clear` was linked to the anchor of
+its process whose log was written to last. A resume or a correction of an older
+anchor writes to its log, so the next `/clear` named that one and passed over a
+newer one. A `/clear` now follows the anchor created last, by the time in its
+creating event, and names nobody when two were created at the same time or a
+candidate's log can't be read.
+
+Stores written before that keep the gap, and the read finds it. The anchors one
+agent process opens carry the same process digest, so an anchor with this
+anchor's digest that the process opened first, and that following recorded
+predecessors doesn't reach, was passed over. It's listed as a `succession` with
+the reason `skipped`, on the first anchor opened after it. The recorded
+predecessor stays listed, because it is an earlier anchor of the same session
+too. This compares logs on the machine that created the anchor, where all of
+one process's anchors are. Another machine has only what it copied, so there
+the read looks at the predecessor's log instead. If its conversation was
+continued, its dispatcher changed or a link was added to it before the new
+anchor opened, a skip was possible and an `unknown` entry says `skipped anchors
+not checked`. If not, none was possible and the list is complete.
+
+*Alternative: keep choosing by the last write, and record the anchors passed
+over.* It needs a new field in the event and leaves every reader to put the
+order right.
+
 ### Decision 4: Retiring the manual link step
 
 Resolved inline.
@@ -355,11 +398,42 @@ reader: koto session origin <workflow session | anchor>  -> JSON
 
 with `origin` being `{"state": "none"}` or
 `{"state": "unrecorded", "named": "<preview>", "reason": "<text>"}` in the
-other states. In the dispatched state `dispatcher_kind` says what
+other states, and with `ties` beside it, below. In the dispatched state `dispatcher_kind` says what
 `dispatcher` names: `anchor` when the answer came through an anchor, or
 `workflow` when it came from a link on the workflow session itself, as the
-older manual step wrote. The verb's reference documents the `origin` field (AC6). The
-anchor open's output gains `origin=<state>`; the hook doesn't need to read it.
+older manual step wrote. The verb's reference documents the `origin` field (AC6).
+
+`ties` is always there, and an empty list means the session has none above it.
+A koto from before the field prints no `ties`, which is how a reader tells the
+two apart.
+
+```json
+{"session": "anchor-manager-2", "via": "anchor-manager-2",
+ "origin": {"state": "dispatched", "dispatcher": "anchor-other",
+            "dispatcher_kind": "anchor", "changed_by": "continues"},
+ "ties": [
+  {"peer": "anchor-manager-1", "kind": "succession", "reason": "clear",
+   "since": "2026-01-01T10:00:00.000Z"},
+  {"peer": "anchor-lead", "kind": "dispatch",
+   "since": "2026-01-01T10:00:00.000Z"},
+  {"peer": "anchor-other", "kind": "continues",
+   "since": "2026-01-01T10:20:00.000Z", "replaced": "anchor-lead"}]}
+```
+
+| Field | Value |
+|-------|-------|
+| `peer` | the session above, or `null` when no name is known |
+| `kind` | `dispatch`, `succession`, `continues`, `correction`, `adopted` or `unknown` |
+| `reason` | on a succession, `clear`, `resume`, `closed`, `migrated` or `skipped`; on an unknown tie, what isn't known |
+| `since` | since when it has held; left out when that isn't known |
+| `replaced` | on the three changes, the dispatcher before, `null` when there was none |
+
+The ties are those of the session `via` names. With `via` null they are the
+session's own dispatched-by links: a `dispatch` when `koto init
+--dispatched-by` or a request leg wrote the link, else `unknown`. A list with
+no change and no `unknown` in it says the dispatcher never changed.
+
+The anchor open's output gains `origin=<state>`; the hook doesn't need to read it.
 
 ### Data Flow
 
@@ -484,6 +558,8 @@ environment trust the hook already extends.
 - When a timed-out open would have opened a successor, the shells name the
   family's first anchor instead, and held-by links point at it rather than
   at the live successor.
+- A skipped anchor that was since removed leaves nothing to find it by, so its
+  successor's ties read as complete.
 - After the shirabe step retires, the dispatcher a decision record reads
   names the coordinator's anchor rather than its workflow run, until a reader
   walks from that anchor to its sessions.

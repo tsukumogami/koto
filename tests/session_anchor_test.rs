@@ -1126,6 +1126,11 @@ fn session_origin_reports_each_state_for_anchors_and_the_sessions_they_hold() {
                 "dispatcher": "anchor-coord",
                 "dispatcher_kind": "anchor",
             },
+            "ties": [{
+                "peer": "anchor-coord",
+                "kind": "dispatch",
+                "since": origin(dir, "anchor-w1")["ties"][0]["since"],
+            }],
         })
     );
     assert_eq!(
@@ -1138,6 +1143,11 @@ fn session_origin_reports_each_state_for_anchors_and_the_sessions_they_hold() {
                 "dispatcher": "anchor-coord",
                 "dispatcher_kind": "anchor",
             },
+            "ties": [{
+                "peer": "anchor-coord",
+                "kind": "dispatch",
+                "since": origin(dir, "anchor-w1")["ties"][0]["since"],
+            }],
         })
     );
     for name in ["anchor-w2", "s2"] {
@@ -1162,7 +1172,7 @@ fn session_origin_reports_each_state_for_anchors_and_the_sessions_they_hold() {
     }
     assert_eq!(
         origin(dir, "plain"),
-        serde_json::json!({"session": "plain", "via": null, "origin": {"state": "none"}})
+        serde_json::json!({"session": "plain", "via": null, "origin": {"state": "none"}, "ties": []})
     );
     assert_eq!(store_hashes(dir, &[]), before);
 

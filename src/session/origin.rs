@@ -21,13 +21,19 @@
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
+use std::time::SystemTime;
 
-use crate::engine::types::{AnchorOrigin, AnchorStarted, Event, EventPayload, SessionKind};
-use crate::session::anchor::{named_preview, ORIGIN_LINK_FAILED};
+use crate::engine::types::{
+    AnchorOrigin, AnchorStarted, Event, EventPayload, SessionKind, ANCHOR_STARTED,
+    DISPATCHER_CORRECTED,
+};
+use crate::session::anchor::{named_preview, ANCHOR_PREFIX, CLOSED_SUFFIX, ORIGIN_LINK_FAILED};
 use crate::session::context::ContextStore;
+use crate::session::fleet::{self, record::cause};
 use crate::session::links::{self, Link, LinkBody, LinkKind};
 use crate::session::local::LocalBackend;
-use crate::session::{Backend, SessionBackend};
+use crate::session::{state_file_name, Backend, SessionBackend};
 
 /// The store the origin read goes through: its session and context reads,
 /// plus a read of a key's content that never writes to the store.
@@ -67,6 +73,25 @@ pub const REASON_LINK_NOT_FOUND: &str = "link not found";
 /// no dispatcher. Its dispatcher may have been lost, so it isn't shown as a
 /// root.
 pub const REASON_LEGACY: &str = "recorded before koto tracked origin";
+
+/// On a succession: the anchor belongs to the same agent process and was
+/// opened earlier, and nothing the new anchor recorded leads back to it. An
+/// older koto named the anchor written to last as the one before a `/clear`,
+/// which passed over a newer one.
+pub const REASON_SKIPPED: &str = "skipped";
+/// The anchor was opened by a `/clear` or a resume, and its creating event
+/// names no anchor before it.
+pub const REASON_PREDECESSOR_NOT_RECORDED: &str = "predecessor not recorded";
+/// An anchor between this one and its recorded predecessor may have been
+/// passed over, and the logs that would show it aren't on this machine or
+/// can't be read.
+pub const REASON_SKIP_NOT_CHECKED: &str = "skipped anchors not checked";
+/// A dispatched-by link that nothing the session recorded accounts for, as
+/// `koto session link` writes one.
+pub const REASON_LINK_UNEXPLAINED: &str = "link of unknown kind";
+/// A change of dispatcher koto can't read: its event is malformed, or an
+/// adopted-by link has no event beside it.
+pub const REASON_CHANGE_UNREADABLE: &str = "dispatcher change not readable";
 
 /// What `dispatcher` names in a `dispatched` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -130,6 +155,74 @@ pub struct OriginReport {
     /// no link at all).
     pub via: Option<String>,
     pub origin: Origin,
+    /// Every tie from `via` (from the session itself when `via` is `null`)
+    /// to a session above it, now or earlier, oldest first. Always printed:
+    /// empty means there are none, and a koto too old to know prints no
+    /// field. See [`Tie`].
+    pub ties: Vec<Tie>,
+}
+
+/// What a [`Tie`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TieKind {
+    /// The dispatcher named when the session was opened.
+    Dispatch,
+    /// An earlier anchor of the same agent session.
+    Succession,
+    /// A dispatcher set by a recorded `continues`.
+    Continues,
+    /// A dispatcher set by a launcher's correction.
+    Correction,
+    /// A dispatcher set by an owner's adoption.
+    Adopted,
+    /// koto doesn't know, and `reason` says what it doesn't know. With no
+    /// peer, a tie may be missing from the list.
+    Unknown,
+}
+
+/// One tie between a session and one above it. There is one per tie, not
+/// per peer, and none is dropped or rewritten when a later one is added, so
+/// a list with no change and no `unknown` in it says the dispatcher never
+/// changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Tie {
+    /// The session above, `null` when no name is known.
+    pub peer: Option<String>,
+    pub kind: TieKind,
+    /// On a succession, why koto opened the new anchor (`clear`, `resume`,
+    /// `closed` or `migrated`), or [`REASON_SKIPPED`]. On an unknown tie,
+    /// what isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Since when the tie has held, RFC 3339. Absent when that isn't known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// On the three changes only: the dispatcher this one replaced, `null`
+    /// when there was none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<Option<String>>,
+}
+
+impl Tie {
+    fn new(kind: TieKind, peer: impl Into<Option<String>>, since: Option<String>) -> Self {
+        Tie {
+            peer: peer.into(),
+            kind,
+            reason: None,
+            since: since.filter(|s| time(s).is_some()),
+            replaced: None,
+        }
+    }
+
+    fn because(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+}
+
+fn time(at: &str) -> Option<SystemTime> {
+    crate::engine::wake::parse_rfc3339_millis(at)
 }
 
 /// Why no origin could be given at all, which is not one of the three
@@ -157,7 +250,30 @@ impl std::error::Error for OriginRefusal {}
 /// and a name with no session. A read that fails for any other reason (an
 /// unreachable store, a log that can't be parsed) is returned as is.
 pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<OriginReport> {
-    origin_in(&Reads::new(store), name)
+    let reads = Reads {
+        logs: Some(RefCell::new(HashMap::new())),
+        ..Reads::new(store)
+    };
+    let Found { via, origin } = origin_in(&reads, name)?;
+    let ties = match &via {
+        None => own_ties(store, name)?,
+        Some(anchor) => match reads.log(anchor) {
+            Some(events) => anchor_ties(store, anchor, &events)?,
+            None => vec![Tie::new(TieKind::Unknown, None, None).because(REASON_ANCHOR_NOT_FOUND)],
+        },
+    };
+    Ok(OriginReport {
+        session: name.to_string(),
+        via,
+        origin,
+        ties,
+    })
+}
+
+/// What [`origin_in`] finds: [`OriginReport`]'s fields of the same names.
+struct Found {
+    via: Option<String>,
+    origin: Origin,
 }
 
 /// The reads one walk shares: each session's links of each kind, and each
@@ -170,6 +286,9 @@ struct Reads<'s, S> {
     store: &'s S,
     links: RefCell<LinkReads>,
     anchors: RefCell<HashMap<String, Kept<AnchorRead>>>,
+    /// The logs behind `anchors`, kept for [`origin_of`] alone, whose ties
+    /// come from the same read as its origin.
+    logs: Option<RefCell<HashMap<String, Vec<Event>>>>,
 }
 
 /// A read [`Reads`] keeps: its answer, or the message of its failure.
@@ -184,7 +303,13 @@ impl<'s, S: OriginStore> Reads<'s, S> {
             store,
             links: RefCell::new(HashMap::new()),
             anchors: RefCell::new(HashMap::new()),
+            logs: None,
         }
+    }
+
+    /// `anchor`'s log, when this reader keeps logs and has read it.
+    fn log(&self, anchor: &str) -> Option<Vec<Event>> {
+        self.logs.as_ref()?.borrow_mut().remove(anchor)
     }
 
     fn links(&self, session: &str, kind: LinkKind) -> anyhow::Result<Vec<Link>> {
@@ -205,7 +330,13 @@ impl<'s, S: OriginStore> Reads<'s, S> {
         if let Some(kept) = self.anchors.borrow().get(anchor) {
             return kept.clone().map_err(anyhow::Error::msg);
         }
-        let read = anchor_read(self.store, anchor);
+        let read = self.store.read_events(anchor).and_then(|(_, events)| {
+            let read = anchor_read(self.store, anchor, &events)?;
+            if let Some(logs) = &self.logs {
+                logs.borrow_mut().insert(anchor.to_string(), events);
+            }
+            Ok(read)
+        });
         let kept = match &read {
             Ok(r) => Ok(r.clone()),
             Err(e) => Err(format!("{e:#}")),
@@ -219,7 +350,7 @@ impl<'s, S: OriginStore> Reads<'s, S> {
     }
 }
 
-fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result<OriginReport> {
+fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result<Found> {
     let store = reads.store;
     crate::discover::validate_workflow_name(name).map_err(OriginRefusal::InvalidName)?;
     if !store.exists(name) {
@@ -227,8 +358,7 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
     }
     let header = store.read_header(name)?;
     if header.session_kind() == SessionKind::Anchor {
-        return Ok(OriginReport {
-            session: name.to_string(),
+        return Ok(Found {
             via: Some(name.to_string()),
             origin: reads.anchor_origin(name)?,
         });
@@ -236,8 +366,7 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
 
     let dispatched_by = reads.links(name, LinkKind::DispatchedBy)?;
     if let Some(link) = earliest(&dispatched_by) {
-        return Ok(OriginReport {
-            session: name.to_string(),
+        return Ok(Found {
             via: None,
             origin: Origin::Dispatched {
                 dispatcher: link.peer.clone(),
@@ -249,8 +378,7 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
     }
     let held_by = reads.links(name, LinkKind::HeldBy)?;
     let Some(link) = earliest(&held_by) else {
-        return Ok(OriginReport {
-            session: name.to_string(),
+        return Ok(Found {
             via: None,
             origin: Origin::NoDispatcher,
         });
@@ -267,8 +395,7 @@ fn origin_in<S: OriginStore>(reads: &Reads<'_, S>, name: &str) -> anyhow::Result
     } else {
         Origin::unrecorded("", REASON_ANCHOR_NOT_FOUND)
     };
-    Ok(OriginReport {
-        session: name.to_string(),
+    Ok(Found {
         via: Some(anchor),
         origin,
     })
@@ -463,9 +590,12 @@ struct AnchorRead {
 /// named dispatcher, and no other, is what keeps a successor's
 /// dispatched-by link to its predecessor from being read as its
 /// dispatcher's.
-fn anchor_read<S: OriginStore>(store: &S, anchor: &str) -> anyhow::Result<AnchorRead> {
-    let (_, events) = store.read_events(anchor)?;
-    let (named, reason) = match logged_origin(&events) {
+fn anchor_read<S: OriginStore>(
+    store: &S,
+    anchor: &str,
+    events: &[Event],
+) -> anyhow::Result<AnchorRead> {
+    let (named, reason) = match logged_origin(events) {
         LoggedOrigin::Settled(origin) => {
             return Ok(AnchorRead {
                 origin,
@@ -573,6 +703,390 @@ pub(crate) fn logged_origin(events: &[Event]) -> LoggedOrigin {
         dispatcher: named,
         reason,
     }
+}
+
+// ---------------------------------------------------------------------
+// Ties
+// ---------------------------------------------------------------------
+
+/// The ties of a session no anchor answers for: its own dispatched-by
+/// links. Only a link `koto init --dispatched-by` or a request leg wrote is
+/// known to be a dispatch.
+fn own_ties<S: OriginStore>(store: &S, session: &str) -> anyhow::Result<Vec<Tie>> {
+    let mut ties = Vec::new();
+    for peer in peers_of(store, session, LinkKind::DispatchedBy)? {
+        let body = link_body(store, session, LinkKind::DispatchedBy, &peer)?;
+        let (at, via) = body.map_or((None, None), |b| (Some(b.at), b.via));
+        ties.push(match via.as_deref() {
+            Some("init" | "leg") => Tie::new(TieKind::Dispatch, peer, at),
+            _ => Tie::new(TieKind::Unknown, peer, at).because(REASON_LINK_UNEXPLAINED),
+        });
+    }
+    ties.sort_by_key(|t| {
+        let at = t.since.as_deref().and_then(time);
+        (at.is_none(), at)
+    });
+    Ok(ties)
+}
+
+/// The body of `session`'s `kind` link to `peer`, `None` when it isn't one.
+fn link_body<S: OriginStore>(
+    store: &S,
+    session: &str,
+    kind: LinkKind,
+    peer: &str,
+) -> anyhow::Result<Option<LinkBody>> {
+    let bytes = store.read_key(session, &links::link_key(kind, peer))?;
+    Ok((bytes.len() <= links::MAX_LINK_BODY_BYTES)
+        .then(|| serde_json::from_slice::<LinkBody>(&bytes).ok())
+        .flatten())
+}
+
+/// The event that created an anchor, with its timestamp: the first
+/// `anchor_started` that isn't a continue.
+fn creating(events: &[Event]) -> Option<(&AnchorStarted, &str)> {
+    events.iter().find_map(|e| match &e.payload {
+        EventPayload::AnchorStarted(s) if s.opened != "continued" => {
+            Some((s, e.timestamp.as_str()))
+        }
+        _ => None,
+    })
+}
+
+/// Anchor `anchor`'s ties, from its log `events` and its links.
+///
+/// The creating event gives the succession and the dispatch, each
+/// `dispatcher_corrected` event one change, in the log's order. What the log
+/// doesn't account for (a link written by hand, an older record, an anchor
+/// passed over) is added as what is known of it, never as a guess.
+fn anchor_ties<S: OriginStore>(
+    store: &S,
+    anchor: &str,
+    events: &[Event],
+) -> anyhow::Result<Vec<Tie>> {
+    let linked = peers_of(store, anchor, LinkKind::DispatchedBy)?;
+    let mut ties = Vec::new();
+    let mut explained: Vec<&str> = Vec::new();
+
+    if let Some((started, at)) = creating(events) {
+        let since = || Some(at.to_string());
+        if let Some(p) = &started.predecessor {
+            explained.push(p);
+            let mut tie = Tie::new(TieKind::Succession, p.clone(), since());
+            tie.reason = started.reason.clone();
+            ties.push(tie);
+        } else if started.opened == "reopened" || started.source != "startup" {
+            ties.push(
+                Tie::new(TieKind::Unknown, None, since()).because(REASON_PREDECESSOR_NOT_RECORDED),
+            );
+        }
+        ties.extend(skipped(store, anchor, events)?);
+
+        let named = match &started.origin {
+            Some(AnchorOrigin::Dispatched { dispatcher }) => Ok(Some(dispatcher)),
+            Some(AnchorOrigin::NoDispatcher) => Ok(None),
+            Some(AnchorOrigin::Unrecorded { reason, .. }) => Err(reason.as_str()),
+            None => started
+                .dispatched_by
+                .as_ref()
+                .map(Some)
+                .ok_or(REASON_LEGACY),
+        };
+        match named {
+            Ok(Some(d)) => {
+                explained.push(d);
+                let failed = events
+                    .iter()
+                    .any(|e| matches!(&e.payload, EventPayload::OriginUnrecorded(_)));
+                // A change that names it as the dispatcher before confirms
+                // the dispatch, whatever became of the link since.
+                let replaced = events.iter().any(|e| {
+                    matches!(&e.payload, EventPayload::DispatcherCorrected(c)
+                        if c.old.as_ref() == Some(d))
+                });
+                ties.push(if linked.contains(d) || (replaced && !failed) {
+                    Tie::new(TieKind::Dispatch, d.clone(), since())
+                } else {
+                    Tie::new(TieKind::Unknown, d.clone(), since()).because(if failed {
+                        ORIGIN_LINK_FAILED
+                    } else {
+                        REASON_LINK_NOT_FOUND
+                    })
+                });
+            }
+            Ok(None) => {}
+            Err(reason) => ties.push(Tie::new(TieKind::Unknown, None, since()).because(reason)),
+        }
+    } else {
+        ties.push(Tie::new(TieKind::Unknown, None, None).because(REASON_LEGACY));
+    }
+
+    for event in events {
+        let since = Some(event.timestamp.clone());
+        match &event.payload {
+            EventPayload::DispatcherCorrected(c) => {
+                let kind = match c.cause.as_str() {
+                    cause::CONTINUES => TieKind::Continues,
+                    cause::CORRECTION => TieKind::Correction,
+                    cause::ADOPTED => TieKind::Adopted,
+                    _ => TieKind::Unknown,
+                };
+                let valid = fleet::is_session_name(&c.new);
+                explained.push(&c.new);
+                let peer = valid.then(|| c.new.clone());
+                ties.push(if valid && kind != TieKind::Unknown {
+                    Tie {
+                        replaced: Some(c.old.clone()),
+                        ..Tie::new(kind, peer, since)
+                    }
+                } else {
+                    Tie::new(TieKind::Unknown, peer, since).because(REASON_CHANGE_UNREADABLE)
+                });
+            }
+            EventPayload::Unknown { type_name, .. } if type_name == DISPATCHER_CORRECTED => {
+                ties.push(Tie::new(TieKind::Unknown, None, since).because(REASON_CHANGE_UNREADABLE))
+            }
+            _ => {}
+        }
+    }
+
+    // Links nothing above accounts for, each put where its own time falls.
+    let mut loose = Vec::new();
+    for peer in linked.iter().filter(|p| !explained.contains(&p.as_str())) {
+        let at = link_body(store, anchor, LinkKind::DispatchedBy, peer)?.map(|b| b.at);
+        loose.push(Tie::new(TieKind::Unknown, peer.clone(), at).because(REASON_LINK_UNEXPLAINED));
+    }
+    for peer in peers_of(store, anchor, LinkKind::AdoptedBy)? {
+        // An adopter that already was the dispatcher gets the link alone.
+        let known = |t: &Tie| t.kind != TieKind::Succession && t.peer.as_ref() == Some(&peer);
+        if !ties.iter().any(known) {
+            let at = link_body(store, anchor, LinkKind::AdoptedBy, &peer)?.map(|b| b.at);
+            loose.push(
+                Tie::new(TieKind::Unknown, peer.clone(), at).because(REASON_CHANGE_UNREADABLE),
+            );
+        }
+    }
+    for tie in loose {
+        let after =
+            |t: &Tie, at: SystemTime| t.since.as_deref().and_then(time).is_none_or(|m| m > at);
+        let place = tie
+            .since
+            .as_deref()
+            .and_then(time)
+            .and_then(|at| ties.iter().position(|t| after(t, at)))
+            .unwrap_or(ties.len());
+        ties.insert(place, tie);
+    }
+    Ok(ties)
+}
+
+/// Another anchor of the process that opened the one asked about.
+struct Sibling {
+    name: String,
+    /// When the anchor was created, and whether this process created it.
+    created: Option<SystemTime>,
+    created_here: bool,
+    /// When this process first opened it.
+    joined: SystemTime,
+}
+
+/// The anchors the process that opened `anchor` had opened before it and
+/// that nothing recorded leads back to, each as a succession of reason
+/// [`REASON_SKIPPED`]; and an unknown tie when one may exist that this
+/// machine can't see.
+///
+/// An anchor that a later one of the same process was opened after is left
+/// to that later one, so going back anchor by anchor passes each once. The
+/// logs compared are this machine's copies: an agent process and the anchors
+/// it opens are on one machine, so nothing is missed where `anchor` was
+/// created, and elsewhere [`may_have_skipped`] says whether it matters.
+fn skipped<S: OriginStore>(store: &S, anchor: &str, events: &[Event]) -> anyhow::Result<Vec<Tie>> {
+    let Some((started, at)) = creating(events) else {
+        return Ok(Vec::new());
+    };
+    let (Some(process), Some(opened)) = (&started.process, time(at)) else {
+        return Ok(Vec::new());
+    };
+    // The process's first anchor has none before it.
+    if started.source == "startup" {
+        return Ok(Vec::new());
+    }
+
+    let session_dir = store.session_dir(anchor);
+    let base = session_dir.parent().unwrap_or(&session_dir);
+    let (siblings, mut complete) = siblings(base, anchor, process);
+    let created_on = events.iter().find_map(|e| match &e.payload {
+        EventPayload::WorkflowInitialized { machine, .. } => machine.as_deref(),
+        _ => None,
+    });
+    if created_on != Some(crate::session::version::machine_name().as_str()) {
+        complete = !may_have_skipped(store, started, opened);
+    }
+
+    let reached = chain(base, started.predecessor.as_deref());
+    let since = Some(at.to_string());
+    let mut ties = Vec::new();
+    for s in siblings.iter().filter(|s| s.joined <= opened) {
+        let taken_over = siblings.iter().any(|m| {
+            m.created_here
+                && m.name != s.name
+                && m.created.is_some_and(|c| s.joined < c && c < opened)
+        });
+        if taken_over || reached.contains(&s.name) {
+            continue;
+        }
+        if s.joined == opened {
+            // Opened in the same instant: which came first isn't known.
+            complete = false;
+            continue;
+        }
+        ties.push((
+            s.joined,
+            Tie::new(TieKind::Succession, s.name.clone(), since.clone()).because(REASON_SKIPPED),
+        ));
+    }
+    ties.sort_by_key(|(joined, _)| *joined);
+    let mut ties: Vec<Tie> = ties.into_iter().map(|(_, t)| t).collect();
+    if !complete {
+        ties.push(Tie::new(TieKind::Unknown, None, since).because(REASON_SKIP_NOT_CHECKED));
+    }
+    Ok(ties)
+}
+
+/// Whether the `/clear` that opened an anchor at `opened` may have passed
+/// one over, judged from its predecessor's log alone. That takes a write to
+/// the predecessor after a newer anchor was opened: its conversation
+/// continued, its dispatcher changed or a link was added. A predecessor that
+/// can't be read may have had one.
+fn may_have_skipped<S: OriginStore>(
+    store: &S,
+    started: &AnchorStarted,
+    opened: SystemTime,
+) -> bool {
+    let Some(predecessor) = &started.predecessor else {
+        // The tie that says no predecessor was recorded covers this.
+        return false;
+    };
+    let Ok((_, events)) = store.read_events(predecessor) else {
+        return true;
+    };
+    let Some((created, _)) = creating(&events) else {
+        return true;
+    };
+    let own = [&created.predecessor, &created.dispatched_by].map(|peer| {
+        peer.as_ref()
+            .map(|p| links::link_key(LinkKind::DispatchedBy, p))
+    });
+    events.iter().any(|e| {
+        let written = match &e.payload {
+            EventPayload::AnchorStarted(s) => s.opened == "continued",
+            EventPayload::DispatcherCorrected(_) => true,
+            EventPayload::ContextAdded { key, .. } => {
+                key.starts_with(links::LINKS_PREFIX) && !own.contains(&Some(key.clone()))
+            }
+            _ => false,
+        };
+        written && time(&e.timestamp).is_none_or(|at| at <= opened)
+    })
+}
+
+/// An anchor's log as this machine holds it, or `None` when there is none.
+fn local_log(base: &Path, name: &str) -> Option<std::io::Result<String>> {
+    match std::fs::read_to_string(base.join(name).join(state_file_name(name))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        read => Some(read),
+    }
+}
+
+/// The `anchor_started` events in `log`, with their times. A line that names
+/// the event and can't be parsed is `None`.
+fn starts(log: &str) -> impl Iterator<Item = Option<(AnchorStarted, SystemTime)>> + '_ {
+    log.lines()
+        .skip(1)
+        .filter(|l| l.contains(ANCHOR_STARTED))
+        .filter_map(|l| {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
+                return Some(None);
+            };
+            if v.get("type").and_then(|t| t.as_str()) != Some(ANCHOR_STARTED) {
+                return None;
+            }
+            let at = v.get("timestamp").and_then(|t| t.as_str()).and_then(time);
+            let started = v
+                .get("payload")
+                .and_then(|p| serde_json::from_value::<AnchorStarted>(p.clone()).ok());
+            Some(started.zip(at))
+        })
+}
+
+/// The other anchors under `base` that `process` opened, and whether every
+/// log there could be read.
+fn siblings(base: &Path, anchor: &str, process: &str) -> (Vec<Sibling>, bool) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return (Vec::new(), false);
+    };
+    let (mut found, mut complete) = (Vec::new(), true);
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == anchor || !name.starts_with(ANCHOR_PREFIX) || name.ends_with(CLOSED_SUFFIX) {
+            continue;
+        }
+        let log = match local_log(base, &name) {
+            None => continue,
+            Some(Ok(log)) => log,
+            Some(Err(_)) => {
+                complete = false;
+                continue;
+            }
+        };
+        if !log.contains(process) {
+            continue;
+        }
+        let (mut created, mut created_here, mut joined) = (None, false, None);
+        for start in starts(&log) {
+            let Some((s, at)) = start else {
+                complete = false;
+                continue;
+            };
+            let ours = s.process.as_deref() == Some(process);
+            if created.is_none() && s.opened != "continued" {
+                (created, created_here) = (Some(at), ours);
+            }
+            if ours && joined.is_none() {
+                joined = Some(at);
+            }
+        }
+        if let Some(joined) = joined {
+            found.push(Sibling {
+                name,
+                created,
+                created_here,
+                joined,
+            });
+        }
+    }
+    (found, complete)
+}
+
+/// The anchors reached from `from` by each one's recorded predecessor, as
+/// far as this machine's copies lead.
+fn chain(base: &Path, from: Option<&str>) -> Vec<String> {
+    let mut reached: Vec<String> = Vec::new();
+    let mut next = from.map(str::to_string);
+    while let Some(name) = next
+        .filter(|n| reached.len() < crate::session::anchor_chain::MAX_CHAIN && !reached.contains(n))
+    {
+        next = local_log(base, &name).and_then(Result::ok).and_then(|log| {
+            starts(&log)
+                .flatten()
+                .find(|(s, _)| s.opened != "continued")
+                .and_then(|(s, _)| s.predecessor)
+        });
+        reached.push(name);
+    }
+    reached
 }
 
 #[cfg(test)]

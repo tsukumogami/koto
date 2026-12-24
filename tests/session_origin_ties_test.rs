@@ -8,6 +8,10 @@
 
 #![cfg(unix)]
 
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -150,4 +154,768 @@ fn a_clear_after_a_correction_of_the_first_anchor_follows_the_anchor_opened_last
         recorded_predecessor(dir, "anchor-manager-3").as_deref(),
         Some("anchor-manager-2")
     );
+}
+
+// ===== The ties of an anchor =====
+
+/// `koto session origin <name>`'s `ties`, which must be there.
+fn ties(dir: &Path, name: &str) -> Vec<Value> {
+    let v: Value = serde_json::from_str(&koto(dir, &["session", "origin", name])).unwrap();
+    v["ties"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no ties: {v}"))
+        .clone()
+}
+
+/// Each tie as `kind peer reason replaced`, with `-` for what is absent.
+fn shown(ties: &[Value]) -> Vec<String> {
+    ties.iter()
+        .map(|t| {
+            let field = |f: &str| match t.get(f) {
+                None => "-".to_string(),
+                Some(Value::Null) => "null".to_string(),
+                Some(v) => v.as_str().unwrap().replace("anchor-", ""),
+            };
+            let [kind, peer, reason, replaced] = ["kind", "peer", "reason", "replaced"].map(field);
+            format!("{kind} {peer} {reason} {replaced}")
+        })
+        .collect()
+}
+
+/// Every anchor reached from `anchor` by following succession ties alone,
+/// nearest first.
+fn earlier(dir: &Path, anchor: &str) -> Vec<String> {
+    let mut reached: Vec<String> = Vec::new();
+    let mut at = 0;
+    let mut next = vec![anchor.to_string()];
+    while at < next.len() {
+        for tie in ties(dir, &next[at]) {
+            let peer = tie["peer"].as_str().unwrap_or_default().to_string();
+            if tie["kind"] == "succession" && !next.contains(&peer) {
+                next.push(peer.clone());
+                reached.push(peer);
+            }
+        }
+        at += 1;
+    }
+    reached
+}
+
+/// A two-state workflow's template.
+fn template(dir: &Path) -> std::path::PathBuf {
+    let template = dir.join("work.md");
+    std::fs::write(
+        &template,
+        "---\nname: work\nversion: \"1.0\"\ninitial_state: work\nstates:\n  work:\n    \
+         transitions:\n      - target: done\n  done:\n    terminal: true\n---\n\n## work\n\n\
+         Work.\n\n## done\n\nDone.\n",
+    )
+    .unwrap();
+    template
+}
+
+/// Start workflow `name` under `anchor`, taking over `continues` when given.
+fn start(dir: &Path, name: &str, anchor: &str, continues: Option<&str>) {
+    let template = template(dir);
+    let mut args = vec!["init", name, "--template", template.to_str().unwrap()];
+    if let Some(run) = continues {
+        args.extend(["--continues", run, "--supersede"]);
+    }
+    under(dir, anchor, &args);
+}
+
+/// Run koto as the agent session whose anchor is `anchor`.
+fn under(dir: &Path, anchor: &str, args: &[&str]) {
+    let out = koto_cmd(dir)
+        .env("KOTO_ANCHOR", anchor)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{args:?}\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Takeover,
+    Adoption,
+    Correction,
+}
+
+const CHANGES: [Change; 3] = [Change::Takeover, Change::Adoption, Change::Correction];
+
+impl Change {
+    /// Move `anchor` from under `lead` to under `other`, in this way.
+    /// `run-mate` belongs to a worker of `other`, so taking it over does.
+    fn make(self, dir: &Path, anchor: &str) {
+        match self {
+            Change::Takeover => start(dir, "run-mate-2", anchor, Some("run-mate")),
+            Change::Adoption => {
+                let args = ["session", "link", anchor, "--adopted-by", "anchor-other"];
+                koto(dir, &args);
+            }
+            Change::Correction => correct(dir, anchor, "anchor-lead", "anchor-other"),
+        }
+    }
+
+    fn shown(self) -> String {
+        let kind = match self {
+            Change::Takeover => "continues",
+            Change::Adoption => "adopted",
+            Change::Correction => "correction",
+        };
+        format!("{kind} other - lead")
+    }
+}
+
+/// [`cleared_once`], with the runs of the cases below: `run` is held by a
+/// worker `manager-1` started, `run-mate` by a worker `other` started.
+fn tree(dir: &Path) -> String {
+    let manager = token(200);
+    open(dir, "lead", "startup", &token(100), None);
+    open(dir, "other", "startup", &token(101), Some("anchor-lead"));
+    open(dir, "mate", "startup", &token(102), Some("anchor-other"));
+    start(dir, "run-mate", "anchor-mate", None);
+    open(dir, "manager-1", "startup", &manager, Some("anchor-lead"));
+    open(
+        dir,
+        "worker",
+        "startup",
+        &token(201),
+        Some("anchor-manager-1"),
+    );
+    start(dir, "run", "anchor-worker", None);
+    open(dir, "manager-2", "clear", &manager, Some("anchor-lead"));
+    manager
+}
+
+/// The second worker, which the manager starts between two `/clear`s.
+fn second_worker(dir: &Path) {
+    open(
+        dir,
+        "worker-b",
+        "startup",
+        &token(202),
+        Some("anchor-manager-2"),
+    );
+    start(dir, "run-b", "anchor-worker-b", None);
+}
+
+fn tick(dir: &Path, anchor: &str, run: &str) {
+    under(dir, anchor, &["next", run, "--no-cleanup"]);
+}
+
+/// One `/clear`, then a change of dispatcher, with the manager ticking the
+/// worker's run before or after it. The succession stays as it was.
+#[test]
+fn after_one_clear_the_succession_stands_whatever_changes_the_dispatcher() {
+    for change in CHANGES {
+        for tick_first in [true, false] {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path();
+            tree(dir);
+            let before = ties(dir, "anchor-manager-2");
+            assert_eq!(
+                shown(&before),
+                ["succession manager-1 clear -", "dispatch lead - -"]
+            );
+            assert!(before.iter().all(|t| t["since"].is_string()), "{before:?}");
+
+            if tick_first {
+                tick(dir, "anchor-manager-2", "run");
+            }
+            change.make(dir, "anchor-manager-2");
+            if !tick_first {
+                tick(dir, "anchor-manager-2", "run");
+            }
+
+            let after = ties(dir, "anchor-manager-2");
+            assert_eq!(after[..2], before[..], "{change:?} {tick_first}");
+            assert_eq!(shown(&after[2..]), [change.shown()], "{change:?}");
+            assert!(
+                after[2]["since"].as_str() > after[1]["since"].as_str(),
+                "{after:?}"
+            );
+            assert_eq!(earlier(dir, "anchor-manager-2"), ["anchor-manager-1"]);
+        }
+    }
+}
+
+/// The manager starts a second worker between two `/clear`s, then takes over
+/// that worker's run (or only ticks it) and the first worker's.
+#[test]
+fn after_two_clears_and_two_takeovers_the_ties_lead_back_through_each_anchor() {
+    for takes_over_second in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let manager = tree(dir);
+        second_worker(dir);
+        open(dir, "manager-3", "clear", &manager, Some("anchor-lead"));
+        let mut want = vec!["succession manager-2 clear -", "dispatch lead - -"];
+        if takes_over_second {
+            start(dir, "run-b-2", "anchor-manager-3", Some("run-b"));
+            start(dir, "run-2", "anchor-manager-3", Some("run"));
+            want.extend([
+                "continues manager-2 - lead",
+                "continues manager-1 - manager-2",
+            ]);
+        } else {
+            tick(dir, "anchor-manager-3", "run-b");
+            start(dir, "run-2", "anchor-manager-3", Some("run"));
+            want.push("continues manager-1 - lead");
+        }
+        assert_eq!(shown(&ties(dir, "anchor-manager-3")), want);
+        assert_eq!(
+            earlier(dir, "anchor-manager-3"),
+            ["anchor-manager-2", "anchor-manager-1"]
+        );
+    }
+}
+
+/// The manager's dispatcher changes between two `/clear`s, in each of the
+/// three ways, and it takes over its first worker's run after the second.
+#[test]
+fn a_change_between_two_clears_leaves_the_ties_leading_back_through_each_anchor() {
+    for change in CHANGES {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let manager = tree(dir);
+        change.make(dir, "anchor-manager-2");
+        open(dir, "manager-3", "clear", &manager, Some("anchor-lead"));
+        start(dir, "run-2", "anchor-manager-3", Some("run"));
+        assert_eq!(
+            shown(&ties(dir, "anchor-manager-3")),
+            [
+                "succession manager-2 clear -",
+                "dispatch lead - -",
+                "continues manager-1 - lead"
+            ],
+            "{change:?}"
+        );
+        assert_eq!(
+            earlier(dir, "anchor-manager-3"),
+            ["anchor-manager-2", "anchor-manager-1"],
+            "{change:?}"
+        );
+    }
+}
+
+/// The dispatcher named at the start stays a dispatch when its link is gone
+/// after a change, and a link to the new dispatcher adds no second tie.
+#[test]
+fn a_change_keeps_the_dispatch_and_lists_the_new_dispatcher_once() {
+    for change in CHANGES {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        tree(dir);
+        change.make(dir, "anchor-manager-2");
+        let before = ties(dir, "anchor-manager-2");
+        let changed = change.shown();
+        let want = [
+            "succession manager-1 clear -",
+            "dispatch lead - -",
+            changed.as_str(),
+        ];
+        assert_eq!(shown(&before), want, "{change:?}");
+
+        let args = ["--dispatched-by", "anchor-other"];
+        koto(
+            dir,
+            &[&["session", "link", "anchor-manager-2"][..], &args].concat(),
+        );
+        remove_link(dir, "anchor-manager-2", "anchor-lead");
+        assert_eq!(ties(dir, "anchor-manager-2"), before, "{change:?}");
+    }
+}
+
+/// A manager ticks a run that a worker of another session holds, and adopts
+/// that worker after one `/clear` or two. Each later anchor leads back to
+/// the one that ticked the run.
+#[test]
+fn an_adopter_leads_back_to_its_anchor_that_worked_on_the_run() {
+    for clears in [1, 2] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let manager = token(200);
+        open(dir, "lead", "startup", &token(100), None);
+        open(dir, "worker", "startup", &token(201), Some("anchor-lead"));
+        start(dir, "run", "anchor-worker", None);
+        open(dir, "manager-1", "startup", &manager, None);
+        tick(dir, "anchor-manager-1", "run");
+        let mut want = vec!["anchor-manager-1".to_string()];
+        for n in 2..clears + 2 {
+            open(dir, &format!("manager-{n}"), "clear", &manager, None);
+            want.insert(0, format!("anchor-manager-{n}"));
+        }
+        let last = want.remove(0);
+        koto(
+            dir,
+            &["session", "link", "anchor-worker", "--adopted-by", &last],
+        );
+
+        assert_eq!(earlier(dir, &last), want);
+        let adopted = format!("adopted {} - lead", last.replace("anchor-", ""));
+        for name in ["anchor-worker", "run"] {
+            assert_eq!(
+                shown(&ties(dir, name)),
+                ["dispatch lead - -", adopted.as_str()]
+            );
+        }
+    }
+}
+
+/// A run's own session adopts the anchor that holds the run, after one
+/// `/clear` or two. The adopter still reads as a later anchor of the session.
+#[test]
+fn a_session_that_adopts_its_own_earlier_anchor_leads_back_to_it() {
+    for clears in [1, 2] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let worker = token(201);
+        open(dir, "lead", "startup", &token(100), None);
+        open(dir, "worker-1", "startup", &worker, Some("anchor-lead"));
+        start(dir, "run", "anchor-worker-1", None);
+        let mut want = vec!["anchor-worker-1".to_string()];
+        for n in 2..clears + 2 {
+            open(
+                dir,
+                &format!("worker-{n}"),
+                "clear",
+                &worker,
+                Some("anchor-lead"),
+            );
+            want.insert(0, format!("anchor-worker-{n}"));
+        }
+        let last = want.remove(0);
+        let before = ties(dir, &last);
+        koto(
+            dir,
+            &["session", "link", "anchor-worker-1", "--adopted-by", &last],
+        );
+
+        assert_eq!(ties(dir, &last), before);
+        assert_eq!(earlier(dir, &last), want);
+        let adopted = format!("adopted {} - lead", last.replace("anchor-", ""));
+        assert_eq!(
+            shown(&ties(dir, "run")),
+            ["dispatch lead - -", adopted.as_str()]
+        );
+        // One more `/clear`: the adoption wrote to the first anchor's log.
+        open(dir, "worker-9", "clear", &worker, Some("anchor-lead"));
+        want.insert(0, last);
+        assert_eq!(earlier(dir, "anchor-worker-9"), want);
+    }
+}
+
+/// A worker started after a `/clear` has its manager's anchor as its
+/// dispatcher, never as an earlier anchor of its own.
+#[test]
+fn a_worker_started_after_a_clear_has_no_succession() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    tree(dir);
+    second_worker(dir);
+    let worker = ties(dir, "anchor-worker-b");
+    assert_eq!(shown(&worker), ["dispatch manager-2 - -"]);
+    // The run it holds is answered through it.
+    assert_eq!(ties(dir, "run-b"), worker);
+}
+
+/// The earlier anchor named as the dispatcher too: two ties, one peer.
+#[test]
+fn an_anchor_opened_under_its_own_earlier_anchor_has_that_peer_twice() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(
+        dir,
+        "manager-2",
+        "clear",
+        &manager,
+        Some("anchor-manager-1"),
+    );
+    assert_eq!(
+        shown(&ties(dir, "anchor-manager-2")),
+        ["succession manager-1 clear -", "dispatch manager-1 - -"]
+    );
+}
+
+// ===== Nothing above, and not known =====
+
+/// An anchor that had none before it has an empty list. One opened by a
+/// `/clear` for which koto settled on no anchor says that it isn't known.
+#[test]
+fn no_predecessor_and_an_unsettled_one_read_differently() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "first", "startup", &token(300), None);
+    open(dir, "cleared", "clear", &token(301), None);
+    assert_eq!(ties(dir, "anchor-first"), Vec::<Value>::new());
+    assert_eq!(
+        shown(&ties(dir, "anchor-cleared")),
+        ["unknown null predecessor not recorded -"]
+    );
+}
+
+/// The change event an anchor's dispatcher never had, beside one koto can't
+/// read: the first list has no change and nothing unknown in it.
+#[test]
+fn a_dispatcher_that_never_changed_and_a_change_not_known_read_differently() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "lead", "startup", &token(100), None);
+    open(dir, "worker", "startup", &token(201), Some("anchor-lead"));
+    assert_eq!(shown(&ties(dir, "anchor-worker")), ["dispatch lead - -"]);
+
+    append(
+        dir,
+        "anchor-worker",
+        &serde_json::json!({
+            "timestamp": "2099-01-01T00:00:00.000Z",
+            "type": "dispatcher_corrected",
+            "payload": {"old": "anchor-lead", "new": "anchor-lead", "cause": "moved"},
+        }),
+    );
+    assert_eq!(
+        shown(&ties(dir, "anchor-worker")),
+        [
+            "dispatch lead - -",
+            "unknown lead dispatcher change not readable -"
+        ]
+    );
+}
+
+/// A link written by hand is a tie of unknown kind, with the time its body
+/// carries, and without one when the body has none koto can read.
+#[test]
+fn a_link_written_by_hand_is_a_tie_of_unknown_kind() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    open(dir, "worker", "startup", &token(201), None);
+    let args = [
+        "session",
+        "link",
+        "anchor-worker",
+        "--dispatched-by",
+        "anchor-hand",
+    ];
+    koto(dir, &args);
+    let got = ties(dir, "anchor-worker");
+    assert_eq!(shown(&got), ["unknown hand link of unknown kind -"]);
+    assert!(got[0]["since"].is_string(), "{got:?}");
+
+    let body = dir.join("sessions/anchor-worker/ctx/koto/links/dispatched-by/anchor-hand");
+    let mut link: Value = serde_json::from_slice(&std::fs::read(&body).unwrap()).unwrap();
+    link["at"] = serde_json::json!("some time ago");
+    std::fs::write(&body, link.to_string()).unwrap();
+    let got = ties(dir, "anchor-worker");
+    assert_eq!(shown(&got), ["unknown hand link of unknown kind -"]);
+    assert!(got[0].get("since").is_none(), "{got:?}");
+}
+
+/// A workflow session's own link: a dispatch when `koto init` wrote it, of
+/// unknown kind when a person did, and an empty list with no link at all.
+#[test]
+fn a_workflow_sessions_own_links_are_its_ties() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    for (name, extra) in [("plain", None), ("child", Some("coordinator"))] {
+        let template = template(dir);
+        let mut args = vec!["init", name, "--template", template.to_str().unwrap()];
+        args.extend(extra.iter().flat_map(|d| ["--dispatched-by", *d]));
+        koto(dir, &args);
+    }
+    assert_eq!(ties(dir, "plain"), Vec::<Value>::new());
+    assert_eq!(shown(&ties(dir, "child")), ["dispatch coordinator - -"]);
+    koto(
+        dir,
+        &["session", "link", "plain", "--dispatched-by", "hand"],
+    );
+    assert_eq!(
+        shown(&ties(dir, "plain")),
+        ["unknown hand link of unknown kind -"]
+    );
+}
+
+// ===== A store that already holds a gap =====
+
+/// `anchor`'s log on this machine.
+fn log(dir: &Path, anchor: &str) -> std::path::PathBuf {
+    dir.join("sessions")
+        .join(anchor)
+        .join(format!("koto-{anchor}.state.jsonl"))
+}
+
+/// The body of `anchor`'s dispatched-by link to `peer`.
+fn link_path(dir: &Path, anchor: &str, peer: &str) -> std::path::PathBuf {
+    dir.join("sessions")
+        .join(anchor)
+        .join("ctx/koto/links/dispatched-by")
+        .join(peer)
+}
+
+/// Take `anchor`'s dispatched-by link to `peer` out of its store, body and
+/// manifest entry, and return the body.
+fn remove_link(dir: &Path, anchor: &str, peer: &str) -> String {
+    let path = link_path(dir, anchor, peer);
+    let body = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let manifest = dir.join("sessions").join(anchor).join("ctx/manifest.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let key = format!("koto/links/dispatched-by/{peer}");
+    v["keys"].as_object_mut().unwrap().remove(&key).unwrap();
+    std::fs::write(&manifest, v.to_string()).unwrap();
+    body
+}
+
+/// Append `event` to `session`'s log, with the next sequence number.
+fn append(dir: &Path, session: &str, event: &Value) {
+    let path = log(dir, session);
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    let mut event = event.clone();
+    event["seq"] = serde_json::json!(last["seq"].as_u64().unwrap() + 1);
+    text.push_str(&format!("{event}\n"));
+    std::fs::write(&path, text).unwrap();
+}
+
+/// Make `anchor`'s creating event name `predecessor`, or none, as a koto
+/// that chose by the last write recorded it, and leave the link such a koto
+/// writes in place of the one there.
+fn record_predecessor(dir: &Path, anchor: &str, was: &str, now: &str) {
+    let path = log(dir, anchor);
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.replace(was, now)).unwrap();
+    let body = remove_link(dir, anchor, was);
+    let peer = format!("--dispatched-by={now}");
+    koto(dir, &["session", "link", anchor, &peer]);
+    let link = link_path(dir, anchor, now);
+    std::fs::write(link, body.replace(was, now)).unwrap();
+}
+
+/// Three anchors of the manager, the third recorded as an older koto did
+/// after the first was resumed: it names the first and passes over the
+/// second.
+fn store_with_a_gap(dir: &Path) -> String {
+    let manager = cleared_once(dir);
+    open(dir, "manager-1", "resume", &manager, Some("anchor-lead"));
+    open(dir, "manager-3", "clear", &manager, Some("anchor-lead"));
+    record_predecessor(
+        dir,
+        "anchor-manager-3",
+        "anchor-manager-2",
+        "anchor-manager-1",
+    );
+    manager
+}
+
+/// The gap is shown on the anchor that has it, and only there, and a
+/// `/clear` after it leads back through every anchor.
+#[test]
+fn an_anchor_an_older_koto_passed_over_is_shown_as_skipped() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = store_with_a_gap(dir);
+    let gap = [
+        "succession manager-1 clear -",
+        "succession manager-2 skipped -",
+        "dispatch lead - -",
+    ];
+    assert_eq!(shown(&ties(dir, "anchor-manager-3")), gap);
+    open(dir, "manager-4", "clear", &manager, Some("anchor-lead"));
+    assert_eq!(
+        shown(&ties(dir, "anchor-manager-4")),
+        ["succession manager-3 clear -", "dispatch lead - -"]
+    );
+    let mut all = earlier(dir, "anchor-manager-4");
+    all.sort();
+    assert_eq!(
+        all,
+        ["anchor-manager-1", "anchor-manager-2", "anchor-manager-3"]
+    );
+    // What came later doesn't change what the third anchor shows.
+    correct(dir, "anchor-manager-3", "anchor-lead", "anchor-other");
+    assert_eq!(shown(&ties(dir, "anchor-manager-3"))[..3], gap);
+}
+
+/// The anchor passed over can't be read, so nothing says whose it is.
+#[test]
+fn a_log_that_cant_be_read_leaves_the_gap_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    store_with_a_gap(dir);
+    std::fs::write(log(dir, "anchor-manager-2"), [0xff, 0xfe, b'\n']).unwrap();
+    assert_eq!(
+        shown(&ties(dir, "anchor-manager-3")),
+        [
+            "succession manager-1 clear -",
+            "unknown null skipped anchors not checked -",
+            "dispatch lead - -"
+        ]
+    );
+}
+
+/// Two anchors created at the same instant can't be ordered: the `/clear`
+/// names neither, and the ties say so and still list both.
+#[test]
+fn two_anchors_created_together_leave_the_predecessor_unknown() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = token(200);
+    open(dir, "manager-1", "startup", &manager, None);
+    open(dir, "twin", "startup", &manager, None);
+    for anchor in ["anchor-manager-1", "anchor-twin"] {
+        let path = log(dir, anchor);
+        let mut lines: Vec<Value> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        for line in lines.iter_mut().skip(1) {
+            line["timestamp"] = serde_json::json!("2026-01-01T10:00:00.000Z");
+        }
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, text).unwrap();
+    }
+    open(dir, "manager-2", "clear", &manager, None);
+    assert_eq!(recorded_predecessor(dir, "anchor-manager-2"), None);
+    let mut got = shown(&ties(dir, "anchor-manager-2"));
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "succession manager-1 skipped -",
+            "succession twin skipped -",
+            "unknown null predecessor not recorded -"
+        ]
+    );
+}
+
+/// An anchor's log that changed since the process started and can't be read
+/// may be the one opened last, so the `/clear` names nobody.
+#[test]
+fn a_clear_beside_a_log_that_cant_be_read_names_no_predecessor() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = cleared_once(dir);
+    std::fs::write(log(dir, "anchor-manager-2"), [0xff, 0xfe, b'\n']).unwrap();
+    open(dir, "manager-3", "clear", &manager, None);
+    assert_eq!(recorded_predecessor(dir, "anchor-manager-3"), None);
+    assert_eq!(
+        shown(&ties(dir, "anchor-manager-3")),
+        [
+            "unknown null predecessor not recorded -",
+            "succession manager-1 skipped -",
+            "unknown null skipped anchors not checked -"
+        ]
+    );
+}
+
+// ===== From a second machine =====
+
+/// The two homes share a bucket and a workspace prefix; the second holds no
+/// copy of the anchors.
+mod second_machine {
+    use super::{shown, token, Value};
+    use crate::fake_s3::FakeS3;
+    use crate::fleet_home::{Home, Out, BUCKET};
+
+    fn open(home: &Home, name: &str, source: &str, by: Option<&str>) {
+        let harness = format!("--harness-session={name}");
+        let source = format!("--source={source}");
+        let process = format!("--process={}", process());
+        let by = by.map(|b| format!("--dispatched-by={b}"));
+        let mut args = vec!["session", "anchor", "open", &harness, &source, &process];
+        args.extend(by.as_deref());
+        let out = home.run(&args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+
+    /// One token for the whole test: it carries the time it was made.
+    fn process() -> String {
+        static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        TOKEN.get_or_init(|| token(200)).clone()
+    }
+
+    /// Two homes, the second working in the first one's workspace.
+    fn homes(s3: &FakeS3) -> (Home, Home) {
+        let a = Home::new(s3, "machine-a");
+        let mut b = Home::new(s3, "machine-b");
+        b.ws = a.ws.clone();
+        (a, b)
+    }
+
+    fn ties(home: &Home, name: &str) -> Vec<Value> {
+        home.ok(&["session", "origin", name])["ties"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    fn origin(home: &Home, name: &str) -> Out {
+        home.run(&["session", "origin", name])
+    }
+
+    #[test]
+    fn it_reads_the_same_ties_through_the_bucket() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", Some("anchor-lead"));
+        open(&a, "manager-2", "clear", Some("anchor-lead"));
+        let here = ties(&a, "anchor-manager-2");
+        assert_eq!(
+            shown(&here),
+            ["succession manager-1 clear -", "dispatch lead - -"]
+        );
+        assert!(!b.home.join(".koto/sessions/anchor-manager-2").exists());
+        assert_eq!(ties(&b, "anchor-manager-2"), here);
+        assert_eq!(ties(&b, "anchor-manager-1"), ties(&a, "anchor-manager-1"));
+    }
+
+    /// The first anchor was written to before the last `/clear`, so an older
+    /// koto may have passed one over, and the second machine can't check.
+    #[test]
+    fn it_says_when_a_skipped_anchor_cant_be_ruled_out() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", Some("anchor-lead"));
+        open(&a, "manager-1", "resume", Some("anchor-lead"));
+        open(&a, "manager-2", "clear", Some("anchor-lead"));
+        assert_eq!(
+            shown(&ties(&a, "anchor-manager-2")),
+            ["succession manager-1 clear -", "dispatch lead - -"]
+        );
+        assert_eq!(
+            shown(&ties(&b, "anchor-manager-2")),
+            [
+                "succession manager-1 clear -",
+                "unknown null skipped anchors not checked -",
+                "dispatch lead - -"
+            ]
+        );
+    }
+
+    /// An anchor whose log can't be read is a failed command, never an
+    /// anchor with nothing above it.
+    #[test]
+    fn an_anchor_it_cant_read_is_an_error() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", None);
+        let key = s3
+            .keys()
+            .into_iter()
+            .find(|k| k.ends_with("/koto-anchor-manager-1.state.jsonl"))
+            .unwrap();
+        s3.put(&key, b"not a log\n");
+        let out = origin(&b, "anchor-manager-1");
+        assert_eq!(out.code, Some(3), "{}\n{}", out.stdout, out.stderr);
+        assert!(!out.stdout.contains("ties"), "{}", out.stdout);
+    }
 }
