@@ -9,7 +9,7 @@ time a response hands back a failed criterion's rule, each time an override
 or a dispute is recorded, once per state
 visit for the context keys the visit read, and each time `koto next` or
 `koto status` prints a state's directive. The journal is
-append-only: koto never rewrites or reads back its records, so a
+append-only: koto never rewrites its records or acts on them, so a
 session's lines outlive the session itself, including sessions koto removes
 at their terminal tick or on `koto session cleanup`.
 
@@ -56,7 +56,7 @@ Records start with these fields:
 |-------|------|-------------|
 | `kind` | string | The record kind (see below). |
 | `v` | integer | The line format's version, currently `1`. |
-| `at` | string | When the record was written: UTC, RFC 3339, millisecond precision, `Z` suffix, such as `2026-10-10T03:09:22.599Z`. |
+| `at` | string | When koto made the record, which is when it was written unless the write had to wait for a later one (see [Waiting for the lock](#waiting-for-the-lock)): UTC, RFC 3339, millisecond precision, `Z` suffix, such as `2026-10-10T03:09:22.599Z`. |
 | `session` | string | The session's name, such as `issue_42` or `parent.task-a`. |
 | `koto.session.id` | string | The session's `session_id` from its header. Left out for a session whose header has no `session_id` (one created by a koto that predates the field). Such a session's records carry a `koto.run.id` only when it is a child whose root has a `session_id`. |
 | `koto.run.id` | string | The run the session belongs to (see [Run ids](#run-ids)). Left out when it can't be resolved. |
@@ -98,6 +98,7 @@ their digest (see
 | `decider_check_answered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.answer`, `koto.decider.reason`, `koto.decider.fallback_seq` | `koto decider answer` records the agent's answer to a criterion handed to it. |
 | `rule_delivered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check.name`, `koto.rule.id`, `koto.rule.extent`, `koto.rule.unit_count`, `koto.rule.via`, `koto.rule.delivery` | A `koto next` response hands back a failed criterion's rule, a command check reports a rule it printed or refused, or `koto next` prints a directive that carries a rule its state declares in `directive_rules`. |
 | `check_overridden` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check` | An override is recorded for a gate. |
+| `records_dropped` | `koto.dropped.count` | Records of this session were dropped and are missing from the journal; the count says how many (see [Waiting for the lock](#waiting-for-the-lock)). |
 | `review_round` | `koto.seq`, `koto.visit.seq`, `koto.doc.type`, `koto.doc.format`, `koto.doc.schema`, `koto.review.round`, `koto.review.seat_count`, `koto.review.fallback` | `koto review record ... round-started` records that a document review round's seats were spawned. |
 | `review_verdict` | `koto.seq`, `koto.visit.seq`, `koto.doc.type`, `koto.doc.format`, `koto.doc.schema`, `koto.review.round`, `koto.review.seat`, `koto.rule.id`, `koto.review.section`, `koto.review.verdict` | Once for each entry `koto review record ... verdicts` records. |
 | `review_decision` | `koto.seq`, `koto.visit.seq`, `koto.doc.type`, `koto.doc.format`, `koto.doc.schema`, `koto.review.round`, `koto.review.decision` | `koto review record ... decision` records what follows a review round. |
@@ -870,8 +871,9 @@ These write no `response` record:
 - A `koto status` response that finds the journal locked by another
   writer for more than about 30 milliseconds. A writer that stopped while
   holding the lock must not hold up `koto status`, which an agent relies
-  on to recover, so the record is skipped with the warning
-  [Failures](#failures) describes. A `koto next` response waits for the
+  on to recover, so the record is put off with the warning
+  [Failures](#failures) describes and written by a later write. A `koto
+  next` response waits for the
   lock as long as every other journal write, up to five seconds (see
   [Waiting for the lock](#waiting-for-the-lock)).
 
@@ -1038,11 +1040,15 @@ An imported session is a new run: its own id is its run id.
 - Writers take an advisory lock on the file for each commit's records,
   so records are never interleaved. Records from concurrent commands on
   different sessions interleave line by line in the order they were
-  written. A writer that can't take the lock in time skips its records
-  (see [Waiting for the lock](#waiting-for-the-lock)).
-- `at` is the time the record was written, not the time of the event it
+  written. The records of a writer that can't take the lock in time are
+  written by a later write (see
+  [Waiting for the lock](#waiting-for-the-lock)), so they can come after
+  newer records of other sessions, with an older `at`.
+- `at` is the time koto made the record, not the time of the event it
   describes, and it isn't guaranteed to increase down the file across
-  processes. Use file order within a session.
+  processes. Use file order within a session. One session's commands that
+  run one after the other keep their order in the file, late records
+  included; commands that run at the same time have none to keep.
 - Order one session's check, decider, override and response records by
   `koto.seq`, then by file order. A `check_evaluated` comes before its own
   `check_rule` records and then its `check_finding` records, all in one
@@ -1151,21 +1157,77 @@ line is lost.
 
 ### Waiting for the lock
 
-Every write waits at most five seconds for the journal's lock, so ordinary
-contention between koto commands doesn't lose records. A `koto status`
-response waits at most 30 milliseconds. When the wait runs out, because
-another process holds the lock (one that stopped or hung while writing,
-say), the write's records are skipped with the warning above and the
-command carries on. Its standard output and exit code are the ones it
-would have had, and so is everything it does after the write: a terminal
-tick that can't write its `terminal` record still notifies the session's
-parent and removes the session, or keeps it, as it would have. The skipped
-records aren't written later. The wait isn't configurable.
+Every write waits at most five seconds for the journal's lock. A `koto
+status` response waits at most 30 milliseconds. Waiting writers get no turn
+at the lock, so the wait can run out behind a process that stopped or hung
+while writing, and on a busy machine behind ordinary koto commands too. The
+wait isn't configurable.
+
+When it runs out, koto prints the warning above and the command carries on.
+Its standard output and exit code are the ones it would have had, and so is
+everything it does after the write: a terminal tick that can't write its
+`terminal` record still notifies the session's parent and removes the
+session, or keeps it, as it would have. The records are kept and written
+later, once each and in their order:
+
+- **By the same process.** Its next write that takes the lock writes the
+  kept records first. As it ends, it tries the lock once more without
+  waiting.
+- **By a later process.** Records still kept when the process ends are saved
+  to a file of their own in `_run_journal.waiting/` beside the journal. The
+  next koto command that writes to the journal, whichever it is, appends the
+  records from those files before its own, oldest file first, and removes
+  the files.
+
+Records whose write ran out of time are lost in these cases only:
+
+- **The process is killed or crashes** while it still keeps records in
+  memory. Nothing counts them.
+- **Too many are waiting.** One process keeps at most 1024 records for a
+  journal, and drops the least telling first: a `session_started`,
+  `terminal`, `cancelled` or `driver_seen` goes last, a `state_entered`
+  before those, and any other record before that, the oldest first each
+  time. The waiting files hold at most 1024 files or 8 MiB, whichever comes
+  first; commands that end at the same moment can each add a file past that.
+  Files that hold only the number of dropped records are still added up to
+  twice either limit.
+- **The file can't be saved**, on a full disk, say.
+
+In the last two cases the next write that takes the lock starts with one
+`records_dropped` record for each session that lost any, with the number in
+`koto.dropped.count`. Its place in the file says that the records were
+dropped before it, not where they belong. A command that ends before that
+write prints the number on standard error too, and when not even the number
+can be saved, that's the only place it is.
+
+A write that fails for another reason than the lock (see
+[Failures](#failures)) isn't tried again, since part of it may have been
+written. Only the records it was carrying for an earlier write are counted
+in a `records_dropped`.
+
+`_run_journal.waiting/` has mode 0700 and its files 0600, and koto refuses a
+symlink in its place. The files aren't part of the journal: don't read them
+as records, since their records reach the journal by themselves. A name
+ending in `.tmp` is a file a command is still writing; if that command was
+killed, a later write removes it. A waiting record is never written twice,
+even when the command writing it is killed halfway or the power fails:
+before it appends a file's records, koto renames the file to say where in
+the journal they go, and the next command looks there for the ones already
+written. That's the one time koto reads the journal back. It knows the
+journal file by its device and inode, and finds it after a rotation too. If
+that file has been removed since, by retention say, the records are written
+to the current journal; if it was replaced with a copy, records can repeat.
+koto versions that don't know the directory ignore it:
+the records wait until a version that does writes to the journal.
+
+A command writes all the waiting records at once, holding the lock. That's
+quick next to the wait: 8 MiB in 1024 files took about 0.2 seconds on a
+local disk.
 
 A process waits out a held lock once. After one write has waited the full
 five seconds and given up, the process's later writes try the lock once,
-without waiting, and are skipped too if it's still held (the warning isn't
-repeated), so a command that writes several batches while the lock stays
+without waiting, and keep their records too if it's still held (the warning
+isn't repeated), so a command that writes several batches while the lock stays
 held takes about five seconds, not five per batch. The first later write
 that finds the lock free is written as usual and gives the writes after it
 their full wait again, so a long-running command (a `koto next` polling a
@@ -1178,9 +1240,9 @@ lock (see [Rotation](#rotation)); on a slow disk that can take longer than
 the wait, and it isn't cut short. The writers waiting behind it are the
 ones that give up, each after its own wait. The rotating writer then gets
 a full wait of its own for the fresh file's lock, so a slow rotation
-doesn't make it drop the records it rotated for. If it still can't take
-that lock, its records are skipped, and the process's later writes keep
-their full wait.
+doesn't make it give up on the records it rotated for. If it still can't
+take that lock, its records are kept like any others, and the process's
+later writes get their full wait.
 
 ## Durability
 
@@ -1286,6 +1348,9 @@ file. The journal is never truncated or rewritten in place:
   isn't timed: its flush and its retention pass run under the lock to the
   end, and the writers behind them wait no longer for it. The writer that
   rotated then gets a full wait of its own for the fresh file's lock.
+- **Waiting records.** Records saved by an earlier command go to the journal
+  before the next write checks its size, so they can take it past the bound
+  just before it's rotated.
 - **Failure.** A move that fails prints one warning on standard error, and
   the record goes to the unrotated journal. That command doesn't try to
   rotate again.

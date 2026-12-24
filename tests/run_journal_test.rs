@@ -470,6 +470,7 @@ fn allowed_fields(kind: &str) -> &'static [&'static str] {
         "terminal" => &["koto.terminal"],
         "cancelled" => &[],
         "driver_seen" => &["koto.driver.session.id"],
+        "records_dropped" => &["koto.dropped.count"],
         "check_evaluated" => &[
             "koto.seq",
             "koto.visit.seq",
@@ -2215,19 +2216,28 @@ fn eight_concurrent_processes_append_whole_lines() {
             std::thread::spawn(move || cmd.output().unwrap())
         })
         .collect();
+    let mut stderrs = String::new();
     for h in handles {
         let out = h.join().unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        stderrs.push_str(&stderr);
     }
-    let journal = env.journal();
-    assert_eq!(journal.len(), 800);
+    // On a busy machine a process can end with records it had no turn to
+    // write; the next command writes them.
+    let last = env.koto_as(None, &["init", "last", "--template", t.to_str().unwrap()]);
+    assert!(last.ok, "{}", last.stderr);
+    stderrs.push_str(&last.stderr);
+    let mut journal = env.journal();
+    journal.retain(|r| r["session"] != "last");
+    assert_eq!(journal.len(), 800, "the processes printed:\n{stderrs}");
     for w in 0..8 {
         let records = env.records(&format!("w{w}"));
-        assert_eq!(records.len(), 100, "w{w}");
+        assert_eq!(
+            records.len(),
+            100,
+            "w{w}, the processes printed:\n{stderrs}"
+        );
         let expected: Vec<String> = (0..98).map(|i| format!("s{i}")).collect();
         assert_eq!(states(&records), expected);
         assert_eq!(kinds(&records).last(), Some(&"terminal"));

@@ -932,6 +932,19 @@ to `0.9.x`).
 
 ### Fixed
 
+- **Run journal records whose write times out are kept
+  ([koto#1194](https://github.com/tsukumogami/koto/issues/1194)).** On a
+  busy machine a command could wait its five seconds for the journal's lock
+  behind other koto commands and lose its records, though the reference said
+  it wouldn't. The process's next write now writes them, and records a
+  command still holds when it ends are saved in `_run_journal.waiting/`
+  beside the journal, for the next command that writes to it. Each is
+  written once, in order. Up to 1024 records are kept per process, and up to
+  1024 files or 8 MiB between processes (files that hold only the number of
+  dropped records are allowed twice that). What doesn't fit is dropped and
+  counted in the new `records_dropped` record, and on standard error when a
+  command can't save its records as it ends. A process that is killed still
+  loses the records it holds, uncounted. No command waits longer than before.
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or

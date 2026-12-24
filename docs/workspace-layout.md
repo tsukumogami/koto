@@ -54,6 +54,7 @@ of authority for this document).
 ├── _run_journal.jsonl                         # host-local record for external readers (see below)
 ├── _run_journal.NNNNNNNNNN.jsonl              # rotated journal files, when rotation is on
 ├── _run_journal.readers/                      # reader positions, written by readers (see below)
+├── _run_journal.waiting/                      # records waiting for the journal's lock (see below)
 ├── _old_forms.jsonl                           # host-local record of old command forms run (see below)
 ├── _terminal_index.jsonl                      # derived (request-store skip-list)
 └── _terminal_index.compact.lock               # derived (request-store compaction lease)
@@ -400,7 +401,7 @@ than the last one recorded. It sits beside the decider ledger and the
 terminal index and, like them, stays on this host: cloud sync never
 carries it. It's derived, written from what sessions commit, and isn't
 session state: `koto session import` doesn't carry it, nothing resumes
-from it, and koto never reads its records back, so deleting it changes
+from it, and koto never acts on its records, so deleting it changes
 nothing koto does. Unlike the terminal index it can't be rebuilt, though:
 its lines outlive the sessions they describe.
 
@@ -420,6 +421,9 @@ files older than the retention bound (30 days by default) are removed at a
 later rotation unless a reader's position in `_run_journal.readers/` still
 needs them. The rotated files are as derived as the journal itself; the
 readers directory holds files readers write, which koto only reads.
+`_run_journal.waiting/` holds the records of commands that ended before they
+could take the journal's lock. The next command that writes to the journal
+adds them to it and removes the files; deleting them loses those records.
 `docs/reference/run-journal.md` documents the record format, the rotation
 and reader rules, the settings and how to remove the journal by hand.
 

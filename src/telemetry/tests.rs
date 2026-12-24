@@ -2027,7 +2027,8 @@ fn after_one_write_gives_up_later_writes_in_the_process_do_not_wait() {
     // The lock is free: the single try takes it, and clears the state.
     let (_, allowed) = next();
     assert_eq!(allowed, vec![Duration::ZERO]);
-    assert_eq!(response_records(&f.journal()).len(), 1);
+    // With the two kept ones in front of its own.
+    assert_eq!(response_records(&f.journal()).len(), 3);
     assert_eq!(warnings_for_test().len(), 1);
     assert!(!gave_up());
 }
@@ -2074,7 +2075,7 @@ fn a_write_that_takes_the_lock_restores_the_full_wait() {
     let (_, allowed) = next();
     assert_eq!(allowed, vec![Duration::ZERO]);
     assert!(!gave_up());
-    assert_eq!(response_records(&f.journal()).len(), 1);
+    assert_eq!(response_records(&f.journal()).len(), 2);
 
     // The next contended write is allowed its full bound again, and gets
     // the lock once it is released within that bound. The bound here is
@@ -2092,7 +2093,7 @@ fn a_write_that_takes_the_lock_restores_the_full_wait() {
     release.join().unwrap();
     assert_eq!(allowed, vec![long], "the full wait is back");
     assert!(contended >= pause, "{contended:?}");
-    assert_eq!(response_records(&f.journal()).len(), 2);
+    assert_eq!(response_records(&f.journal()).len(), 3);
     assert!(!gave_up());
     // The one warning, from the stall.
     assert_eq!(warnings_for_test().len(), 1, "{:?}", warnings_for_test());
@@ -2140,7 +2141,7 @@ fn a_write_that_fails_for_another_reason_keeps_the_wait() {
 /// and one warning, so the tick's cleanup that follows it still runs.
 #[cfg(unix)]
 #[test]
-fn a_terminal_record_is_skipped_and_returns_once_the_bound_passes() {
+fn a_terminal_record_is_kept_and_returns_once_the_bound_passes() {
     use std::time::{Duration, Instant};
     let f = session_in_a();
     let journal = f.home.join(JOURNAL_FILE);
@@ -2165,7 +2166,7 @@ fn a_terminal_record_is_skipped_and_returns_once_the_bound_passes() {
     assert_eq!(warnings_for_test().len(), 1, "{:?}", warnings_for_test());
     assert_eq!(batches_for_test(), batches);
 
-    // With the lock free again the next terminal is written.
+    // With the lock free again the next write brings the kept one along.
     terminal(
         Some(&f.home),
         &f.backend,
@@ -2173,9 +2174,9 @@ fn a_terminal_record_is_skipped_and_returns_once_the_bound_passes() {
         &header("wf", "wf-id", None),
         "done",
     );
-    let last = f.journal().pop().unwrap();
-    assert_eq!(last["kind"], "terminal");
-    assert_eq!(last["koto.terminal"], "done");
+    let terminals = of_kind(&f.journal(), "terminal");
+    assert_eq!(terminals.len(), 2);
+    assert_eq!(terminals[1]["koto.terminal"], "done");
 }
 
 /// Rotation with a bound every journal is past.
@@ -6356,4 +6357,281 @@ fn a_disabled_journal_is_never_written_and_the_sidecar_still_is() {
     let j = f.journal();
     assert_eq!(kinds(&j), vec!["state_entered"]);
     assert_eq!(j[0]["koto.state"], "c");
+}
+
+// ----- Records whose write timed out on the lock -----
+
+fn of_kind(journal: &[serde_json::Value], kind: &str) -> Vec<serde_json::Value> {
+    journal
+        .iter()
+        .filter(|r| r["kind"] == kind)
+        .cloned()
+        .collect()
+}
+
+/// `n` as a record of `kind`, told apart by its state.
+fn numbered(kind: &'static str, session: &str, n: usize) -> Record {
+    Record::new(kind, session, &format!("{session}-id"), None)
+        .name("koto.state", Some(&format!("s{n}")))
+}
+
+/// The states [`numbered`] gave the records of `session` in the journal.
+fn numbers(f: &Fixture, session: &str) -> Vec<String> {
+    f.journal()
+        .iter()
+        .filter(|r| r["session"] == session && r["kind"] != "records_dropped")
+        .filter_map(|r| r["koto.state"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// End this thread's journal writes as the process's exit does.
+fn end_process() {
+    kept::settle();
+}
+
+/// Start over as another process would.
+fn new_process() {
+    reset_for_test();
+    set_lock_wait_for_test(std::time::Duration::from_millis(20));
+}
+
+/// (session, number) of each mark in the journal.
+fn marks(f: &Fixture) -> Vec<(String, u64)> {
+    of_kind(&f.journal(), "records_dropped")
+        .iter()
+        .map(|r| {
+            (
+                r["session"].as_str().unwrap().to_string(),
+                r["koto.dropped.count"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A record of `kind` that times out on the lock is written once, in order,
+/// by the same process's next write, or by the next process's when this one
+/// ends with the lock still held.
+fn a_timed_out_record_is_written_later(kind: &'static str) {
+    for ends_first in [false, true] {
+        let f = Fixture::new();
+        new_process();
+        write(&f.home, &[numbered("state_entered", "s", 0)]);
+        let before = std::fs::read_to_string(f.home.join(JOURNAL_FILE)).unwrap();
+        let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+        write(&f.home, &[numbered(kind, "s", 1)]);
+        write(&f.home, &[numbered("state_entered", "s", 2)]);
+        if ends_first {
+            end_process();
+        }
+        assert_eq!(
+            std::fs::read_to_string(f.home.join(JOURNAL_FILE)).unwrap(),
+            before
+        );
+        assert_eq!(warnings_for_test().len(), 1, "{:?}", warnings_for_test());
+        drop(holder);
+        if ends_first {
+            new_process();
+        }
+        write(&f.home, &[numbered("state_entered", "s", 3)]);
+        write(&f.home, &[numbered("state_entered", "s", 4)]);
+        assert_eq!(numbers(&f, "s"), ["s0", "s1", "s2", "s3", "s4"]);
+        assert_eq!(f.journal()[1]["kind"], kind);
+        assert!(marks(&f).is_empty());
+    }
+}
+
+#[test]
+fn a_timed_out_session_started_is_written_later() {
+    a_timed_out_record_is_written_later("session_started");
+}
+
+#[test]
+fn a_timed_out_terminal_is_written_later() {
+    a_timed_out_record_is_written_later("terminal");
+}
+
+#[test]
+fn a_timed_out_cancelled_is_written_later() {
+    a_timed_out_record_is_written_later("cancelled");
+}
+
+#[test]
+fn a_timed_out_driver_seen_is_written_later() {
+    a_timed_out_record_is_written_later("driver_seen");
+}
+
+/// With no write left to carry them, the exit tries the lock once more.
+#[test]
+fn kept_records_are_written_at_exit_when_the_lock_is_free() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    write(&f.home, &[numbered("terminal", "s", 1)]);
+    drop(holder);
+    end_process();
+    assert_eq!(numbers(&f, "s"), ["s0", "s1"]);
+    assert!(!f.home.join(waiting::WAITING_DIR).exists());
+}
+
+/// Exit hooks that write after the journal's own still lose nothing.
+#[test]
+fn a_write_that_times_out_after_the_exit_hook_is_saved_too() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    write(&f.home, &[numbered("terminal", "s", 1)]);
+    end_process();
+    write(&f.home, &[numbered("state_entered", "s", 2)]);
+    drop(holder);
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 3)]);
+    assert_eq!(numbers(&f, "s"), ["s0", "s1", "s2", "s3"]);
+}
+
+/// Past the bound the least telling records go, oldest first, and one mark
+/// per session says how many.
+#[test]
+fn records_past_the_bound_are_dropped_and_marked_once() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    write(&f.home, &[numbered("session_started", "s", 1)]);
+    write(&f.home, &[numbered("state_entered", "s", 2)]);
+    write(&f.home, &[numbered("response", "t", 3)]);
+    write(&f.home, &[numbered("response", "s", 4)]);
+    let many: Vec<Record> = (0..kept::MAX_KEPT - 1)
+        .map(|n| numbered("terminal", "u", n))
+        .collect();
+    write(&f.home, &many);
+    drop(holder);
+    write(&f.home, &[numbered("state_entered", "s", 5)]);
+    // Three too many: both responses, then the state entry.
+    assert_eq!(numbers(&f, "s"), ["s0", "s1", "s5"]);
+    assert!(numbers(&f, "t").is_empty());
+    assert_eq!(numbers(&f, "u").len(), kept::MAX_KEPT - 1);
+    assert_eq!(marks(&f), [("t".to_string(), 1), ("s".to_string(), 2)]);
+    let mark = of_kind(&f.journal(), "records_dropped").remove(1);
+    assert_eq!(mark["v"], 1);
+    assert_eq!(mark["koto.session.id"], "s-id");
+    assert!(mark["at"].is_string());
+    write(&f.home, &[numbered("state_entered", "s", 6)]);
+    assert_eq!(marks(&f).len(), 2);
+}
+
+/// With no room left for the records of a process that ends, their number
+/// is printed, and reaches the journal with the next write.
+#[test]
+fn with_the_waiting_files_full_the_number_dropped_is_printed_and_marked() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let dir = f.home.join(waiting::WAITING_DIR);
+    std::fs::create_dir(&dir).unwrap();
+    for n in 0..waiting::MAX_FILES {
+        std::fs::write(dir.join(format!("01-2-{n}.jsonl")), "").unwrap();
+    }
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    write(
+        &f.home,
+        &[numbered("terminal", "s", 1), numbered("cancelled", "t", 2)],
+    );
+    write(&f.home, &[numbered("driver_seen", "s", 3)]);
+    end_process();
+    let warnings = warnings_for_test();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("3 records dropped"), "{warnings:?}");
+    drop(holder);
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 4)]);
+    assert_eq!(numbers(&f, "s"), ["s0", "s4"]);
+    assert_eq!(marks(&f), [("s".to_string(), 2), ("t".to_string(), 1)]);
+}
+
+/// Records dropped before the end are counted on standard error too, though
+/// the rest are saved and the number with them.
+#[test]
+fn the_number_dropped_is_printed_though_the_rest_are_saved() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    let many: Vec<Record> = (1..=kept::MAX_KEPT + 2)
+        .map(|n| numbered("state_entered", "s", n))
+        .collect();
+    write(&f.home, &many);
+    end_process();
+    drop(holder);
+    let warnings = warnings_for_test();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("2 records dropped"), "{warnings:?}");
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 9999)]);
+    assert_eq!(numbers(&f, "s").len(), kept::MAX_KEPT + 2);
+    assert_eq!(marks(&f), [("s".to_string(), 2)]);
+}
+
+/// When not even the number can be saved, standard error has it.
+#[test]
+fn with_nowhere_to_save_the_number_dropped_is_printed() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    std::fs::write(f.home.join(waiting::WAITING_DIR), "in the way").unwrap();
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    write(&f.home, &[numbered("terminal", "s", 1)]);
+    end_process();
+    drop(holder);
+    let warnings = warnings_for_test();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[1].contains("1 record dropped"), "{warnings:?}");
+}
+
+/// A write that fails for another reason than the lock may have written
+/// some of its lines, so nothing of it is written again; the records it was
+/// carrying for an earlier write are counted.
+#[test]
+fn kept_records_lost_to_another_failure_are_marked() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let journal = f.home.join(JOURNAL_FILE);
+    let holder = hold_journal_lock(&journal);
+    write(&f.home, &[numbered("terminal", "s", 1)]);
+    drop(holder);
+    let aside = f.home.join("aside");
+    std::fs::rename(&journal, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &journal).unwrap();
+    write(&f.home, &[numbered("state_entered", "s", 2)]);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::rename(&aside, &journal).unwrap();
+    write(&f.home, &[numbered("state_entered", "s", 3)]);
+    assert_eq!(numbers(&f, "s"), ["s0", "s3"]);
+    assert_eq!(marks(&f), [("s".to_string(), 1)]);
+}
+
+/// Waiting files and a rotation in one write: the records stay whole, once
+/// each, and the caller's own go to the fresh file.
+#[test]
+fn waiting_records_are_written_before_a_rotation() {
+    let f = Fixture::new();
+    new_process();
+    write(&f.home, &[numbered("state_entered", "s", 0)]);
+    let holder = hold_journal_lock(&f.home.join(JOURNAL_FILE));
+    write(&f.home, &[numbered("terminal", "s", 1)]);
+    end_process();
+    drop(holder);
+    new_process();
+    rotate::set_settings_for_test(rotate::Settings {
+        rotate_bytes: 1,
+        retain_days: 30,
+        reader_stale_days: 7,
+    });
+    write(&f.home, &[numbered("state_entered", "s", 2)]);
+    let rotated = std::fs::read_to_string(f.home.join(rotate::rotated_name(1))).unwrap();
+    assert_eq!(rotated.lines().count(), 2);
+    assert!(rotated.contains("\"kind\":\"terminal\""));
+    assert_eq!(numbers(&f, "s"), ["s2"]);
 }

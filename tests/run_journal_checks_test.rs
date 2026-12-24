@@ -1694,19 +1694,21 @@ fn status_while_the_journal_lock_is_held(rotate_bytes: Option<u64>) {
 
     env.ok_in(&dir, &["status", "held"]);
     if rotate_bytes.is_none() {
-        assert_eq!(env.responses("held").len(), 2);
+        // The one that found the lock held came with this one.
+        assert_eq!(env.responses("held").len(), 3);
         assert!(rotated_journals(&env).is_empty());
         return;
     }
-    // The journal as it stood moved, byte for byte, to the first rotated
-    // name; the fresh journal holds the one response and nothing else.
+    // The journal as it stood, with the response that found the lock held
+    // added, moved to the first rotated name; the fresh journal holds the
+    // one response and nothing else.
     let rotated = rotated_journals(&env);
     assert_eq!(rotated.len(), 1, "{rotated:?}");
     assert!(rotated[0].ends_with("_run_journal.0000000001.jsonl"));
-    assert_eq!(
-        std::fs::read_to_string(&rotated[0]).unwrap(),
-        journal_before
-    );
+    let moved = std::fs::read_to_string(&rotated[0]).unwrap();
+    let added = moved.strip_prefix(&journal_before).unwrap();
+    assert_eq!(added.lines().count(), 1, "{added}");
+    assert!(added.contains(r#""kind":"response""#), "{added}");
     let fresh = std::fs::read_to_string(env.journal_path()).unwrap();
     assert_eq!(fresh.lines().count(), 1, "{fresh}");
     assert!(fresh.ends_with('\n'), "{fresh:?}");
@@ -1852,8 +1854,8 @@ fn koto_next_exits_normally_while_the_journal_lock_is_held_past_the_bound() {
         std::fs::read_to_string(env.journal_path()).unwrap(),
         journal_before
     );
-    // The session is where the free one is: the skipped records were the
-    // journal's only loss.
+    // The session is where the free one is: only the journal's records are
+    // late.
     let state = |name: &str| -> Vec<String> {
         env.events(name)
             .iter()
@@ -1863,14 +1865,20 @@ fn koto_next_exits_normally_while_the_journal_lock_is_held_past_the_bound() {
     };
     assert_eq!(state("held"), state("free"));
 
+    // The next command writes the held one's response before its own.
     env.ok_in(&dir, &["status", "held"]);
-    assert_eq!(env.responses("held").len(), 1);
+    let sources: Vec<Value> = env
+        .responses("held")
+        .iter()
+        .map(|r| r["koto.response.source"].clone())
+        .collect();
+    assert_eq!(sources, ["next", "status"]);
 }
 
 /// A held lock costs a command one wait, not one per batch: a `koto next`
 /// that chains through four states writes five batches with the lock free,
 /// and with the lock held it gives up on the first after the bound and
-/// skips the other four without waiting. It finishes in about one bound,
+/// puts off the other four without waiting. It finishes in about one bound,
 /// with the free run's exit code and standard output and one warning.
 #[test]
 fn a_chained_koto_next_waits_out_a_held_lock_once_not_once_per_batch() {
@@ -1989,7 +1997,7 @@ fn a_terminal_tick_finishes_its_cleanup_while_the_journal_lock_is_held() {
         }
 
         // The finished record is written just before the removal, after
-        // the skipped `terminal` record, and only when the session is
+        // the `terminal` record that timed out, and only when the session is
         // removed; `koto status` reads it back.
         let record = |name: &str| {
             env.koto_home()
@@ -2053,7 +2061,7 @@ Done.
 /// A child's terminal tick under a held journal lock finishes as one with
 /// the lock free: with one child finishing with the lock free and its twin
 /// with the lock held, neither writes to the parent's log, and both
-/// children are kept. The held tick skips its journal records with one
+/// children are kept. The held tick puts off its journal records with one
 /// warning and exits as the free one does.
 #[test]
 fn a_terminal_tick_finishes_alike_while_the_journal_lock_is_held() {
@@ -2198,13 +2206,19 @@ fn koto_next_gives_up_at_the_bound_behind_a_slow_rotation_that_still_finishes() 
         std::fs::read_to_string(&rotated[0]).unwrap(),
         journal_before
     );
-    let fresh = env.journal();
+    // The command that gave up left its records to the rotating one's later
+    // writes: the same kinds, once each.
+    let (fresh, late): (Vec<Value>, Vec<Value>) = env
+        .journal()
+        .into_iter()
+        .partition(|r| r["session"] == "slow");
+    assert!(late.iter().all(|r| r["session"] == "waiting"), "{late:#?}");
+    assert_eq!(kinds(&late), kinds(&fresh));
     assert_eq!(
         kinds(&fresh),
         vec!["evidence_field", "state_entered", "response"],
         "{fresh:#?}"
     );
-    assert!(fresh.iter().all(|r| r["session"] == "slow"), "{fresh:#?}");
     // The evidence's field belongs to the state it was submitted in; the
     // records of the arrival name the state arrived at.
     assert_eq!(fresh[0]["koto.state"], "wait", "{fresh:#?}");
@@ -3999,4 +4013,412 @@ fn an_unwritable_journal_changes_nothing_in_the_context_scenario() {
         }
         assert_eq!(log, expected_log, "{label}");
     }
+}
+
+// ----- Records whose write timed out on the lock are written later -----
+
+/// The journal's lines from `from` on, parsed.
+fn journal_since(env: &Env, from: usize) -> Vec<Value> {
+    env.journal().split_off(from)
+}
+
+/// `records` without the times and ids that differ between two sessions.
+fn shapes(records: &[Value], session: &str) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|r| r["session"] == session)
+        .map(|r| {
+            let state = r["koto.state"].as_str().unwrap_or_default();
+            (r["kind"].as_str().unwrap().to_string(), state.to_string())
+        })
+        .collect()
+}
+
+/// Run `args` with `NAME` as the session `free` while the lock is free, then
+/// as `held` with the test holding the lock until the command has ended. The
+/// next koto command, of another session, must then write what `held` could
+/// not: the records `free` got, in the same order, once each, `kind` among
+/// them, ahead of its own.
+fn a_later_command_writes(kind: &str, prepare: &[&[&str]], args: &[&str]) {
+    if !seams_available() {
+        return;
+    }
+    let env = Env::new();
+    let dir = env.work.join("written-later");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = env.template(&dir, CHAINED);
+    let t = t.to_str().unwrap();
+    env.ok_in(&dir, &["init", "other", "--template", t]);
+    let named = |args: &[&str], name: &str| -> Vec<String> {
+        args.iter()
+            .map(|a| a.replace("NAME", name).replace("TEMPLATE", t))
+            .collect()
+    };
+    // The command under test runs under a driver of its own.
+    let run = |name: &str| {
+        let args = named(args, name);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        let child = bounded_cmd(&env, &dir, &args)
+            .env(
+                "CLAUDE_CODE_SESSION_ID",
+                "1f1e1d1c-1111-4222-8333-444455556666",
+            )
+            .spawn()
+            .unwrap();
+        let (out, took) = finish(child, started, &format!("koto {args:?}"));
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        assert!(took < JOURNAL_BOUND, "took {took:?}");
+        out
+    };
+    for name in ["free", "held"] {
+        for step in prepare {
+            let step = named(step, name);
+            let step: Vec<&str> = step.iter().map(String::as_str).collect();
+            env.ok_in(&dir, &step);
+        }
+    }
+    let start = env.journal().len();
+    run("free");
+    let expected = shapes(&journal_since(&env, start), "free");
+    assert!(expected.iter().any(|(k, _)| k == kind), "{expected:?}");
+
+    let before = std::fs::read_to_string(env.journal_path()).unwrap();
+    let start = env.journal().len();
+    let holder = hold_journal_lock(&env);
+    let out = run("held");
+    assert_eq!(
+        std::fs::read_to_string(env.journal_path()).unwrap(),
+        before,
+        "the lock was held to the command's end"
+    );
+    drop(holder);
+    assert!(out.stderr.contains("held by another writer"));
+
+    env.ok_in(&dir, &["next", "other"]);
+    let after = journal_since(&env, start);
+    assert_eq!(
+        shapes(&after, "held"),
+        expected,
+        "Skipped records aren't written later"
+    );
+    assert_eq!(after.last().unwrap()["session"], "other", "{after:#?}");
+    // Written once: a further command finds nothing left to write.
+    env.ok_in(&dir, &["next", "other"]);
+    assert_eq!(shapes(&journal_since(&env, start), "held"), expected);
+}
+
+const INIT: &[&str] = &["init", "NAME", "--template", "TEMPLATE"];
+const GO: &[&str] = &["next", "NAME", "--with-data", r#"{"go":"yes"}"#];
+
+#[test]
+fn a_session_started_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes("session_started", &[], INIT);
+}
+
+#[test]
+fn a_terminal_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes(
+        "terminal",
+        &[INIT, GO],
+        &["next", "NAME", "--with-data", r#"{"finish":"yes"}"#],
+    );
+}
+
+#[test]
+fn a_cancelled_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes("cancelled", &[INIT], &["cancel", "NAME"]);
+}
+
+#[test]
+fn a_driver_seen_that_timed_out_is_written_by_the_next_command() {
+    a_later_command_writes("driver_seen", &[INIT], GO);
+}
+
+/// The files in the directory of waiting records.
+fn waiting_files(env: &Env) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(env.koto_home().join("_run_journal.waiting"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Wait for a held process to create `marker`.
+fn wait_for(marker: &std::path::Path) {
+    let started = std::time::Instant::now();
+    while !marker.exists() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "nothing created {}",
+            marker.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// The kinds a fresh session's `koto init` writes.
+const INIT_KINDS: [&str; 2] = ["session_started", "state_entered"];
+
+fn kinds_of(env: &Env, session: &str) -> Vec<String> {
+    shapes(&env.journal(), session)
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .collect()
+}
+
+/// Commands that end together each save a file of their own, and commands
+/// that take the files in together write every record once.
+#[test]
+fn records_of_commands_ending_together_are_each_written_once() {
+    if !seams_available() {
+        return;
+    }
+    let env = Env::new();
+    let dir = env.work.join("together");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = env.template(&dir, CHAINED);
+    let t = t.to_str().unwrap();
+    let init = |name: &str| {
+        let started = std::time::Instant::now();
+        let child = bounded_cmd(&env, &dir, &["init", name, "--template", t])
+            .spawn()
+            .unwrap();
+        (child, started)
+    };
+    let all = |names: &[String]| {
+        let running: Vec<_> = names.iter().map(|n| init(n)).collect();
+        for (child, started) in running {
+            let (out, _) = finish(child, started, "koto init");
+            assert_eq!(out.code, Some(0), "{}", out.stderr);
+        }
+    };
+    env.ok_in(&dir, &["init", "other", "--template", t]);
+    let names = |of: &str| -> Vec<String> { (0..6).map(|n| format!("{of}{n}")).collect() };
+    let holder = hold_journal_lock(&env);
+    all(&names("ending"));
+    drop(holder);
+    assert_eq!(waiting_files(&env).len(), 6);
+    all(&names("taking"));
+    // Whatever timed out behind another taker goes with this one.
+    env.ok_in(&dir, &["next", "other"]);
+    for name in names("ending").iter().chain(&names("taking")) {
+        assert_eq!(kinds_of(&env, name), INIT_KINDS, "{name}");
+    }
+    assert!(waiting_files(&env).is_empty());
+}
+
+/// Start `args` with the named step of saving or taking in files held, and
+/// return once it is there.
+fn held_at(
+    env: &Env,
+    dir: &std::path::Path,
+    step: &str,
+    args: &[&str],
+) -> (std::process::Child, PathBuf) {
+    let marker = env.tmp.path().join(format!("held-{step}"));
+    let child = bounded_cmd(env, dir, args)
+        .env(
+            "KOTO_TEST_JOURNAL_WAITING_HOLD",
+            format!("{step}:{}", marker.display()),
+        )
+        .spawn()
+        .unwrap();
+    wait_for(&marker);
+    (child, marker)
+}
+
+/// A command killed halfway through saving its records leaves an unfinished
+/// file. It is never read, breaks no later command, stays while its writer
+/// lives and goes after that.
+#[test]
+fn a_command_killed_while_saving_its_records_leaves_nothing_behind() {
+    if !seams_available() {
+        return;
+    }
+    let env = Env::new();
+    let dir = env.work.join("killed-saving");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = env.template(&dir, CHAINED);
+    let t = t.to_str().unwrap();
+    env.ok_in(&dir, &["init", "other", "--template", t]);
+    let holder = hold_journal_lock(&env);
+    let (mut child, _) = held_at(&env, &dir, "saving", &["init", "lost", "--template", t]);
+    drop(holder);
+
+    let out = env.ok_in(&dir, &["next", "other"]);
+    assert_eq!(out.journal_warnings(), 0, "{}", out.stderr);
+    let names = waiting_files(&env);
+    assert_eq!(names.len(), 1, "its writer still runs: {names:?}");
+    assert!(names[0].ends_with(".tmp"), "{names:?}");
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let out = env.ok_in(&dir, &["next", "other"]);
+    assert_eq!(out.journal_warnings(), 0, "{}", out.stderr);
+    assert!(waiting_files(&env).is_empty());
+    assert!(kinds_of(&env, "lost").is_empty());
+}
+
+/// A command killed while it takes in another's records, before or after it
+/// appended them, leaves the next one to finish without repeating any.
+#[test]
+fn a_command_killed_while_taking_records_in_repeats_none() {
+    if !seams_available() {
+        return;
+    }
+    for step in ["claimed", "appended"] {
+        let env = Env::new();
+        let dir = env.work.join("killed-taking");
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = env.template(&dir, CHAINED);
+        let t = t.to_str().unwrap();
+        env.ok_in(&dir, &["init", "other", "--template", t]);
+        let holder = hold_journal_lock(&env);
+        let (out, _) = run_bounded(&env, &dir, &["init", "kept", "--template", t]);
+        assert_eq!(out.code, Some(0), "{}", out.stderr);
+        drop(holder);
+
+        let (mut child, _) = held_at(&env, &dir, step, &["next", "other"]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let there = kinds_of(&env, "kept").len();
+        assert_eq!(there, if step == "claimed" { 0 } else { 2 });
+        assert_eq!(waiting_files(&env).len(), 1);
+
+        env.ok_in(&dir, &["next", "other"]);
+        assert_eq!(kinds_of(&env, "kept"), INIT_KINDS, "{step}");
+        assert!(waiting_files(&env).is_empty());
+    }
+}
+
+/// A command that runs on after its write timed out writes the kept records
+/// itself, in front of its next ones.
+#[test]
+fn a_command_that_goes_on_writes_its_kept_records_itself() {
+    if !seams_available() {
+        return;
+    }
+    const GATED: &str = r#"---
+name: gated
+version: "1.0"
+initial_state: a
+states:
+  a:
+    transitions:
+      - target: b
+  b:
+    gates:
+      free:
+        type: command
+        command: "touch at-gate; while [ ! -e released ]; do sleep 0.02; done"
+    transitions:
+      - target: c
+  c:
+    terminal: true
+---
+
+## a
+
+A.
+
+## b
+
+B.
+
+## c
+
+C.
+"#;
+    let env = Env::new();
+    let dir = env.work.join("goes-on");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = env.template(&dir, GATED);
+    env.ok_in(&dir, &["init", "wf", "--template", t.to_str().unwrap()]);
+    let start = env.journal().len();
+    let holder = hold_journal_lock(&env);
+    let started = std::time::Instant::now();
+    let child = bounded_cmd(&env, &dir, &["next", "wf"])
+        .env(
+            "CLAUDE_CODE_SESSION_ID",
+            "1f1e1d1c-1111-4222-8333-444455556666",
+        )
+        .spawn()
+        .unwrap();
+    wait_for(&dir.join("at-gate"));
+    assert_eq!(env.journal().len(), start);
+    drop(holder);
+    std::fs::write(dir.join("released"), "").unwrap();
+    let (out, _) = finish(child, started, "koto next");
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    let after = shapes(&journal_since(&env, start), "wf");
+    let identity: Vec<&str> = after
+        .iter()
+        .map(|(kind, _)| kind.as_str())
+        .filter(|k| ["driver_seen", "state_entered", "terminal"].contains(k))
+        .collect();
+    assert_eq!(
+        identity,
+        ["driver_seen", "state_entered", "state_entered", "terminal"],
+        "{after:?}"
+    );
+    assert!(!env.koto_home().join("_run_journal.waiting").exists());
+}
+
+/// With the waiting files full, a command's records are dropped: standard
+/// error says how many, and the next command's write puts the number in the
+/// journal, in a record with only documented fields.
+#[test]
+fn records_dropped_with_the_waiting_files_full_are_counted_and_marked() {
+    if !seams_available() {
+        return;
+    }
+    let env = Env::new();
+    let dir = env.work.join("full");
+    std::fs::create_dir_all(&dir).unwrap();
+    let t = env.template(&dir, CHAINED);
+    let t = t.to_str().unwrap();
+    env.ok_in(&dir, &["init", "other", "--template", t]);
+    let waiting = env.koto_home().join("_run_journal.waiting");
+    std::fs::create_dir(&waiting).unwrap();
+    for n in 0..1024 {
+        std::fs::write(waiting.join(format!("01-2-{n}.jsonl")), "").unwrap();
+    }
+    let holder = hold_journal_lock(&env);
+    let (out, _) = run_bounded(&env, &dir, &["init", "lost", "--template", t]);
+    drop(holder);
+    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("run journal: 2 records dropped"),
+        "{}",
+        out.stderr
+    );
+    env.ok_in(&dir, &["next", "other"]);
+    env.ok_in(&dir, &["next", "other"]);
+    let marks: Vec<Value> = env
+        .journal()
+        .into_iter()
+        .filter(|r| r["session"] == "lost")
+        .collect();
+    assert_eq!(marks.len(), 1, "{marks:#?}");
+    let mark = marks[0].as_object().unwrap();
+    assert_eq!(mark["kind"], "records_dropped");
+    assert_eq!(mark["v"], 1);
+    assert_eq!(mark["koto.dropped.count"], 2);
+    let mut keys: Vec<&str> = mark.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "at",
+            "kind",
+            "koto.dropped.count",
+            "koto.run.id",
+            "koto.session.id",
+            "session",
+            "v"
+        ]
+    );
+    assert!(waiting_files(&env).is_empty());
 }
