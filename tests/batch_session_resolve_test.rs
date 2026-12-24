@@ -341,6 +341,19 @@ impl SessionBackend for RecorderBackend {
     }
 }
 
+/// The template cache of a koto root made for this process, which the calls
+/// in it then use: koto takes a child's template only from a cache.
+fn scratch_cache() -> std::path::PathBuf {
+    static ROOT: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let root = TempDir::new().unwrap();
+        std::fs::create_dir_all(root.path().join("cache")).unwrap();
+        std::env::set_var("KOTO_HOME", root.path());
+        root
+    });
+    root.path().join("cache")
+}
+
 /// Drop a minimal parent + failed child pair onto disk using the
 /// public `SessionBackend` and `engine::types` APIs so the on-disk
 /// shape matches what the production code produces. The helper
@@ -374,9 +387,8 @@ fn seed_parent_with_failed_child(base_dir: &Path, parent: &str, child_task: &str
             },
         },
     });
-    let templates_dir = base_dir.join("_templates");
-    std::fs::create_dir_all(&templates_dir).unwrap();
-    let child_template_path = templates_dir.join("child.compiled.json");
+    let templates_dir = scratch_cache();
+    let child_template_path = templates_dir.join(format!("{parent}.child.json"));
     std::fs::write(&child_template_path, child_template_json.to_string()).unwrap();
 
     // Parent state file (header only — the retry dispatcher reads

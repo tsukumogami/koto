@@ -922,7 +922,8 @@ fn finish_sealed(
 
     // Late entries: anything recorded aimed at N's ids since the cut.
     progress("carrying");
-    carry_late(local, name, target, &attempt.source_id, &sealed_at);
+    carry_late(local, name, target, &attempt.source_id, &sealed_at)
+        .map_err(|e| e.sealed().successor(target))?;
 
     progress("releasing");
     release(&log_of(&at_target, target))?;
@@ -967,15 +968,28 @@ fn sealed_source_name(base: &Path, name: &str, sid: &str) -> Option<String> {
 }
 
 /// Copy into the successor's copies area every entry another session
-/// recorded aimed at the source's id that it doesn't hold yet.
-fn carry_late(local: &LocalBackend, source: &str, target: &str, source_id: &str, sealed_at: &str) {
+/// recorded aimed at the source's id that it doesn't hold yet. A recorder
+/// whose log gives it an id that can't be a folder's name is an error, and
+/// the attempt stays for a run after that is settled.
+fn carry_late(
+    local: &LocalBackend,
+    source: &str,
+    target: &str,
+    source_id: &str,
+    sealed_at: &str,
+) -> Result<(), ReplaceError> {
     if source_id.is_empty() {
-        return;
+        return Ok(());
     }
+    let recorded = |session: &str, dir: &Path, id: &str| {
+        LocalBackend::recorded_path(session, "session id", dir, id).map_err(|e| {
+            ReplaceError::new(ReplaceErrorCode::Unreadable, e.to_string()).stage("carrying")
+        })
+    };
     let base = local.base_dir();
     let copies = base.join(target).join("ctx/koto/copies");
     for (dir, recorder_id) in other_sessions(local, &[source, target, sealed_at]) {
-        let aimed = dir.join("ctx/koto/aimed").join(source_id);
+        let aimed = recorded(source, &dir.join("ctx/koto/aimed"), source_id)?;
         let Ok(entries) = std::fs::read_dir(&aimed) else {
             continue;
         };
@@ -984,7 +998,8 @@ fn carry_late(local: &LocalBackend, source: &str, target: &str, source_id: &str,
             if file_name.ends_with(".lock") || file_name.starts_with('.') {
                 continue;
             }
-            let to = copies.join(&recorder_id).join(&file_name);
+            let recorder = dir.file_name().unwrap_or_default().to_string_lossy();
+            let to = recorded(&recorder, &copies, &recorder_id)?.join(&file_name);
             if to.exists() {
                 continue;
             }
@@ -996,6 +1011,7 @@ fn carry_late(local: &LocalBackend, source: &str, target: &str, source_id: &str,
             }
         }
     }
+    Ok(())
 }
 
 /// Every session in the store but `except`: its directory and its header's
@@ -1128,11 +1144,20 @@ pub(super) fn build(
         "sha256:{}",
         crate::session::sync_stamp::sha256_hex(&index_bytes)
     );
+    let unusable = |e: crate::session::object_names::UnusableObjectName| {
+        ReplaceError::new(ReplaceErrorCode::Unreadable, e.to_string()).stage("copying")
+    };
+    let to = contents
+        .parts
+        .iter()
+        .map(|part| crate::session::object_names::object_path(name, &succ, &part.rel))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(unusable)?;
     write(&staging.join(PACKAGE_FILE), &index_bytes, "copying")?;
 
     // The parts, each through a temp file, fsync and rename.
     let half = contents.parts.len() / 2;
-    for (i, part) in contents.parts.iter().enumerate() {
+    for (i, (part, path)) in contents.parts.iter().zip(&to).enumerate() {
         if i == half && from.copy_fault {
             fault("during-copy");
         }
@@ -1143,7 +1168,7 @@ pub(super) fn build(
             )
             .stage("copying")
         })?;
-        write(&succ.join(&part.rel), &bytes, "copying")?;
+        write(path, &bytes, "copying")?;
     }
     if contents.parts.is_empty() && from.copy_fault {
         fault("during-copy");
@@ -1339,12 +1364,15 @@ fn restart_log(
     let old_id = cut.session_id();
     let archive = format!("archive/{old_id}");
     let archived_log = format!("{archive}/{}", state_file_name(&cut.typed.workflow));
-    write(&succ.join(&archived_log), &cut.log_bytes, "copying")?;
-    write(
-        &succ.join(format!("{archive}/template.json")),
-        old_template_bytes,
-        "copying",
-    )?;
+    let archived_template = format!("{archive}/template.json");
+    let at = |rel: &str| {
+        crate::session::object_names::object_path(&cut.typed.workflow, succ, rel).map_err(|e| {
+            ReplaceError::new(ReplaceErrorCode::Unreadable, e.to_string()).stage("copying")
+        })
+    };
+    let (log_path, template_at) = (at(&archived_log)?, at(&archived_template)?);
+    write(&log_path, &cut.log_bytes, "copying")?;
+    write(&template_at, old_template_bytes, "copying")?;
     absorbed_event.archived_log = Some(archived_log);
     absorbed_event.archived_log_sha256 =
         Some(crate::session::sync_stamp::sha256_hex(&cut.log_bytes));

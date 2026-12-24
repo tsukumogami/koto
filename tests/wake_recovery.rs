@@ -148,7 +148,7 @@ fn create_sidecar(child_dir: &Path) {
     let path = sidecar_path(child_dir);
     std::fs::write(
         &path,
-        b"coord_id = \"coord-1\"\nclaimed_at = \"2026-05-24T00:00:01.000Z\"\n",
+        b"coord_id = \"coord\"\nclaimed_at = \"2026-05-24T00:00:01.000Z\"\n",
     )
     .unwrap();
 }
@@ -223,6 +223,41 @@ fn happy_path_emits_requester_woken_for_terminal_child() {
         !sidecar_path(&sessions_dir(root).join("coord.child-a")).exists(),
         "sidecar must be unlinked after successful wake"
     );
+}
+
+/// A dispatch in the coordinator's log can name a session another one has
+/// claimed. That claim stays, and so does one that can't be read.
+#[test]
+fn a_claim_of_another_coordinator_is_left() {
+    for claim in [
+        &b"coord_id = \"other\"\nclaimed_at = \"2026-05-24T00:00:01.000Z\"\n"[..],
+        &b"not a claim"[..],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        sessions_dir(root);
+        let coord_path = write_session_with_header(root, "coord", None);
+        write_session_with_header(root, "others-child", Some("coord"));
+        let at = format_rfc3339_millis(now_minus(60));
+        append_child_dispatched_event(&coord_path, "others-child", "coord", &at);
+        append_terminal_index_for(root, "others-child");
+        let sidecar = sidecar_path(&sessions_dir(root).join("others-child"));
+        std::fs::write(&sidecar, claim).unwrap();
+
+        let outcome = wake_candidates_pass(
+            root,
+            &sessions_dir(root),
+            &coord_path,
+            &RecordingWaker::default(),
+            Duration::from_secs(600),
+            SystemTime::now(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.events_emitted, 1);
+        assert_eq!(outcome.sidecars_released, 0);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), claim);
+    }
 }
 
 // ----- AC: child_session_ids carried in payload + load-bearing signature --

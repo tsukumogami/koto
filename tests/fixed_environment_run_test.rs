@@ -319,14 +319,20 @@ fn git_config_under_a_ticks_home_or_xdg_does_not_reach_a_gate() {
     let tpl = env.template("git.md", &gate_template("aliased", "git koto-probe"));
     let xdg = env.home().join("xdg");
     std::fs::create_dir_all(&xdg).unwrap();
+    // koto takes the compiled template only from the running process's cache,
+    // which is under HOME by default, so both commands name the same one.
+    let cache = env.home().join("cache");
+    let cache = ("XDG_CACHE_HOME", cache.to_str().unwrap());
     for (name, var, value) in [
         ("via-home", "HOME", crafted.clone()),
         ("via-xdg", "XDG_CONFIG_HOME", crafted.clone()),
     ] {
-        env.init(&[("XDG_CONFIG_HOME", xdg.to_str().unwrap())], name, &tpl);
-        let r = env.next(&[(var, value.to_str().unwrap())], name);
+        let config = ("XDG_CONFIG_HOME", xdg.to_str().unwrap());
+        env.init(&[config, cache], name, &tpl);
+        let r = env.next(&[(var, value.to_str().unwrap()), cache], name);
         assert!(r.success, "{}", r.stderr);
-        assert_eq!(env.current_state(name), "check", "{var}");
+        let status = env.run(&[cache], &["status", name]);
+        assert_eq!(status.json["current_state"], "check", "{var}");
     }
 }
 
@@ -616,7 +622,7 @@ fn a_missing_tool_names_the_gate_the_recorded_path_and_the_remedy() {
         let directive = r.directive();
         assert!(directive.contains("gate 'needs_tool'"), "{directive}");
         assert!(
-            directive.contains(&format!("recorded PATH={SYSTEM_PATH}")),
+            directive.contains(&format!("recorded PATH=\"{SYSTEM_PATH}\"")),
             "{directive}"
         );
         assert!(
@@ -685,12 +691,15 @@ Done.
     let quiet = env.next(&[], "quiet");
     let notice = quiet.directive();
     assert!(notice.contains("no longer exist"), "{notice}");
-    assert!(notice.contains(&format!("PATH {tools_text}")), "{notice}");
+    assert!(
+        notice.contains(&format!("PATH \"{tools_text}\"")),
+        "{notice}"
+    );
 
     let loud = env.next(&[], "loud");
     let note = loud.directive();
     assert!(note.contains("gate 'uses_tool'"), "{note}");
-    assert!(note.contains(&format!("PATH {tools_text}")), "{note}");
+    assert!(note.contains(&format!("PATH \"{tools_text}\"")), "{note}");
 }
 
 #[test]
@@ -722,10 +731,44 @@ fn a_recorded_home_removed_after_init_is_named() {
         &tpl,
     );
     std::fs::remove_dir_all(&home).unwrap();
-    let r = env.next(&[], "wf");
+    let r = env.next(&[("XDG_CACHE_HOME", cache.to_str().unwrap())], "wf");
     let note = r.directive();
     assert!(note.contains("gate 'fails'"), "{}", r.stdout);
-    assert!(note.contains(&format!("HOME {}", home.display())), "{note}");
+    assert!(
+        note.contains(&format!("HOME \"{}\"", home.display())),
+        "{note}"
+    );
+}
+
+/// The template cache is under `HOME` by default, so a session carried on
+/// under another one has its template outside this run's caches. The message
+/// names `HOME` beside the two other settings that move the cache, and under
+/// the first `HOME` the session carries on.
+#[test]
+fn a_session_under_another_home_is_told_that_home_moves_the_template_cache() {
+    let env = Env::new();
+    let first = env.home().join("first-home");
+    std::fs::create_dir_all(&first).unwrap();
+    let first = ("HOME", first.to_str().unwrap());
+    let tpl = env.template("holds.md", &gate_template("holds", "true"));
+    env.init(&[first], "wf", &tpl);
+
+    let r = env.next(&[], "wf");
+    assert!(!r.success, "{}", r.stdout);
+    assert!(
+        r.stdout.contains("neither in the template cache"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        r.stdout
+            .contains("with a different HOME, KOTO_HOME or XDG_CACHE_HOME than now"),
+        "{}",
+        r.stdout
+    );
+
+    let r = env.next(&[first], "wf");
+    assert!(r.success, "{}", r.stderr);
 }
 
 /// A `HOME` that didn't exist when the session was created is never called
@@ -744,7 +787,7 @@ fn a_home_missing_at_creation_is_not_reported_stale() {
         "wf",
         &tpl,
     );
-    let r = env.next(&[], "wf");
+    let r = env.next(&[("XDG_CACHE_HOME", cache.to_str().unwrap())], "wf");
     assert!(r.success, "{}", r.stderr);
     assert!(!r.directive().contains("[koto]"), "{}", r.directive());
 }
@@ -825,7 +868,7 @@ fn a_recorded_xdg_config_home_removed_after_init_is_named() {
     let note = r.directive();
     assert!(note.contains("gate 'fails'"), "{}", r.stdout);
     assert!(
-        note.contains(&format!("XDG_CONFIG_HOME {}", xdg.display())),
+        note.contains(&format!("XDG_CONFIG_HOME \"{}\"", xdg.display())),
         "{note}"
     );
 }

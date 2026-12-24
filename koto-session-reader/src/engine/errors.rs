@@ -79,6 +79,14 @@ pub enum EngineError {
         cap: u32,
     },
 
+    /// A session's log names another session by something that isn't a
+    /// session name. The message says which log, where in it and what.
+    #[error("{message}")]
+    UnusableRecordedName {
+        /// The whole message.
+        message: String,
+    },
+
     /// Caller-supplied session id failed the validation regex used
     /// by [`crate::engine::types::ValidatedSessionId`].
     ///

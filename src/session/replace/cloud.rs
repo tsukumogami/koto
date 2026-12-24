@@ -65,6 +65,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::session::object_names;
+
 use super::children::{refused_name, Found, Gone};
 use super::local::{
     build, busy, io_failed, list_rel, lock_name, now, sealed_refusal, staging_name, write, Attempt,
@@ -88,7 +90,7 @@ use crate::session::state_file_name;
 const RECORD_VERSION: u32 = 1;
 
 /// The `--as` claim, in the new name's prefix.
-const CLAIM_OBJECT: &str = "replace-target.json";
+pub(crate) const CLAIM_OBJECT: &str = "replace-target.json";
 
 /// A copy of the attempt record, kept in the staging directory from just
 /// before this host takes the successor until the record is deleted. After a
@@ -563,7 +565,7 @@ pub fn replace(
     let fence = superseded_by(&pulled.events);
     // The root a pending successor of this source names in its header.
     let root = root_of(pulled.bytes(), &run.src_prefix, &name);
-    let records = read_records(&run, &listing);
+    let records = read_records(&run, &listing)?;
     let mut swept = 0;
     let mut resume: Option<Record> = None;
     for rec in records {
@@ -912,8 +914,12 @@ enum Sealed {
 
 /// Every attempt record the listing of N's prefix holds, oldest first.
 /// One that can't be read or names another source is skipped: it holds
-/// nothing a run can finish.
-fn read_records(run: &Run<'_>, listing: &[crate::session::cloud::ListedObject]) -> Vec<Record> {
+/// nothing a run can finish. One of this source's whose session id or target
+/// isn't one koto makes is an error: a run names directories after both.
+fn read_records(
+    run: &Run<'_>,
+    listing: &[crate::session::cloud::ListedObject],
+) -> Result<Vec<Record>, ReplaceError> {
     let area = format!("{}{RECORD_AREA}", run.src());
     let mut out: Vec<Record> = listing
         .iter()
@@ -922,8 +928,20 @@ fn read_records(run: &Run<'_>, listing: &[crate::session::cloud::ListedObject]) 
         .filter_map(|b| serde_json::from_slice::<Record>(&b).ok())
         .filter(|r| r.source == run.name && r.source_prefix == run.src_prefix)
         .collect();
+    if let Some(bad) = out.iter().find(|r| {
+        !crate::session::continues_bucket::is_session_id(&r.sid)
+            || crate::session::validate::validate_session_id(&r.target).is_err()
+    }) {
+        return Err(unreadable(format!(
+            "'{}' has an attempt record under {area} naming successor {:?} with session id {:?}, \
+             which koto can't use as file names; remove that record from the bucket and run the \
+             command again",
+            run.name, bad.target, bad.sid
+        ))
+        .stage("sweeping"));
+    }
     out.sort_by(|a, b| a.at.cmp(&b.at));
-    out
+    Ok(out)
 }
 
 /// The import refusals: a migration marker, an import back-reference with
@@ -1733,21 +1751,39 @@ fn place_and_seal(
     // The source's parts, from the bucket, into a scratch copy of N.
     let source_dir = staging.join(".source");
     let src = run.src();
+    let unusable = |e: object_names::UnusableObjectName| unreadable(e.to_string()).stage("copying");
+    let source_ctx = source_dir.join("ctx");
+    let keys: Vec<(String, PathBuf)> = package::fold_keys(&cut.events)
+        .into_keys()
+        .filter(|key| {
+            package::carries_key(key) || *key == crate::session::import_links::IMPORTED_FROM_KEY
+        })
+        .map(|key| {
+            let path = object_names::context_path(&run.name, &source_ctx, &key)?;
+            Ok((key, path))
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|e| dead(unusable(e)))?;
+    let mut records: Vec<(&str, &str, PathBuf)> = Vec::new();
+    for area in package::DECISION_AREAS {
+        let under = format!("{src}ctx/{area}/");
+        for o in listing.iter().filter(|o| o.key.starts_with(&under)) {
+            let rel = &o.key[src.len()..];
+            let path = object_names::object_path(&run.name, &source_dir, rel)
+                .map_err(|e| dead(unusable(e)))?;
+            records.push((&o.key, rel, path));
+        }
+    }
     write(
         &source_dir.join(state_file_name(&run.name)),
         pulled.bytes(),
         "copying",
     )
     .map_err(dead)?;
-    for (key, _) in package::fold_keys(&cut.events) {
-        if !package::carries_key(&key) && key != crate::session::import_links::IMPORTED_FROM_KEY {
-            continue;
-        }
+    for (key, path) in keys {
         let object = format!("{src}ctx/{key}");
         match cloud.replace_get(&object) {
-            Ok(Some(bytes)) => {
-                write(&source_dir.join("ctx").join(&key), &bytes, "copying").map_err(dead)?
-            }
+            Ok(Some(bytes)) => write(&path, &bytes, "copying").map_err(dead)?,
             Ok(None) if !package::carries_key(&key) => {}
             Ok(None) => {
                 return Err(dead(
@@ -1770,26 +1806,22 @@ fn place_and_seal(
             }
         }
     }
-    for area in package::DECISION_AREAS {
-        let under = format!("{src}ctx/{area}/");
-        for o in listing.iter().filter(|o| o.key.starts_with(&under)) {
-            let rel = &o.key[src.len()..];
-            let bytes = cloud
-                .replace_get(&o.key)
-                .map_err(|e| {
-                    dead(
-                        unread(&e, format!("{rel} can't be read from the bucket: {e:#}"))
-                            .stage("copying"),
-                    )
-                })?
-                .ok_or_else(|| {
-                    dead(
-                        unreadable(format!("{rel} left the bucket while it was being read"))
-                            .stage("copying"),
-                    )
-                })?;
-            write(&source_dir.join(rel), &bytes, "copying").map_err(dead)?;
-        }
+    for (key, rel, path) in records {
+        let bytes = cloud
+            .replace_get(key)
+            .map_err(|e| {
+                dead(
+                    unread(&e, format!("{rel} can't be read from the bucket: {e:#}"))
+                        .stage("copying"),
+                )
+            })?
+            .ok_or_else(|| {
+                dead(
+                    unreadable(format!("{rel} left the bucket while it was being read"))
+                        .stage("copying"),
+                )
+            })?;
+        write(&path, &bytes, "copying").map_err(dead)?;
     }
     let manifest = match cloud.replace_get(&format!("{src}ctx/manifest.json")) {
         Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -1808,7 +1840,7 @@ fn place_and_seal(
         }
     };
     let template = template_for(run, cut, opts).map_err(dead)?;
-    let others = aimed_copies(run, cut, staging);
+    let others = aimed_copies(run, cut, staging).map_err(|e| dead(unusable(e)))?;
 
     let attempt = Attempt {
         source: run.name.clone(),
@@ -1923,15 +1955,39 @@ fn place_and_seal(
     // every cloud session keeps it.
     let template_key = format!("{place}{}", crate::session::cloud::TEMPLATE_OBJECT);
     if !there.contains_key(&template_key) {
-        if let Some(bytes) = std::fs::read(template_path_of(&log_bytes))
-            .ok()
-            .or_else(|| {
-                let hash = header_of(&log_bytes)?["template_hash"]
-                    .as_str()?
-                    .to_string();
-                std::fs::read(crate::cache::cache_dir().join(format!("{hash}.json"))).ok()
-            })
-        {
+        // The successor's template is placed only when its bytes hash to the
+        // log's `template_hash` and parse as a compiled template, from the
+        // recorded path or this host's cache. Both checks are needed because
+        // the log supplies the path and the hash together. A recorded file
+        // that is present but doesn't match the record is reported and
+        // skipped; one that is simply absent is not. With no usable copy
+        // nothing is placed here.
+        let usable = header_of(&log_bytes)
+            .and_then(|h| h["template_hash"].as_str().map(str::to_string))
+            .and_then(|hash| {
+                let from_path = template_path_of(&log_bytes).and_then(|path| {
+                    let bytes = std::fs::read(path).ok()?;
+                    match crate::session::cloud::template_bytes_usable(&bytes, &hash) {
+                        Ok(()) => Some(bytes),
+                        Err(why) => {
+                            eprintln!(
+                                "koto session replace: session '{}': the compiled template \
+                                 named in its log can't be placed because {why}; this host's \
+                                 cached template is used if it has one. Check who can write to \
+                                 the store",
+                                run.name
+                            );
+                            None
+                        }
+                    }
+                });
+                from_path.or_else(|| {
+                    std::fs::read(crate::cache::cache_dir().join(format!("{hash}.json")))
+                        .ok()
+                        .filter(|b| crate::session::cloud::template_bytes_usable(b, &hash).is_ok())
+                })
+            });
+        if let Some(bytes) = usable {
             cloud.replace_put(&template_key, &bytes).map_err(|e| {
                 keep(bucket_failed(
                     "copying",
@@ -2137,19 +2193,21 @@ fn floor_unmet(run: &Run<'_>, why: String) -> ReplaceError {
     .run_again()
 }
 
-/// The path the first `workflow_initialized` of a log names.
-fn template_path_of(log: &[u8]) -> PathBuf {
+/// The path the first `workflow_initialized` of a log names, when it is one
+/// koto reads a template from
+/// ([`crate::engine::persistence::usable_template_path`]).
+fn template_path_of(log: &[u8]) -> Option<PathBuf> {
     let text = String::from_utf8_lossy(log);
     for line in text.lines().skip(1) {
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             if v["type"] == "workflow_initialized" {
                 if let Some(p) = v["payload"]["template_path"].as_str() {
-                    return PathBuf::from(p);
+                    return crate::engine::persistence::usable_template_path(p).map(PathBuf::from);
                 }
             }
         }
     }
-    PathBuf::new()
+    None
 }
 
 /// The compiled template the source runs under, checked against its
@@ -2191,11 +2249,18 @@ fn template_for(
             return Ok((cached, bytes));
         }
     }
-    package::checked_template(cut).map_err(|e| {
-        let mut e = e;
-        e.message = format!(
-            "{}; or pass --trust-template to take the compiled template from the bucket",
-            e.message
+    package::checked_template(cut).map_err(|mut e| {
+        // The cache is asked first, by hash, so compiling the same template
+        // helps whatever was wrong with the recorded one.
+        if !e.message.contains("koto template compile") {
+            e.message.push_str(
+                ". If this machine never compiled the template, `koto template compile` on the \
+                 one you started the session from puts it in the cache",
+            );
+        }
+        e.message.push_str(
+            ". --trust-template takes it from the bucket, if you trust everyone who can write \
+             there",
         );
         e
     })
@@ -2205,8 +2270,13 @@ fn template_for(
 /// source's ids, found through the bucket's index of aimed records
 /// (one listing per id) and pulled into scratch directories shaped as
 /// sessions, for the build to gather. Best effort: a holder that can't be
-/// read adds nothing.
-fn aimed_copies(run: &Run<'_>, cut: &Cut, staging: &Path) -> Vec<(PathBuf, String)> {
+/// read adds nothing. A name that can't be a file name is an error, met
+/// before any of them is written.
+fn aimed_copies(
+    run: &Run<'_>,
+    cut: &Cut,
+    staging: &Path,
+) -> Result<Vec<(PathBuf, String)>, object_names::UnusableObjectName> {
     let mut ids = vec![cut.session_id().to_string()];
     if let Some(a) = cut.header["absorbed"].as_array() {
         ids.extend(
@@ -2214,23 +2284,41 @@ fn aimed_copies(run: &Run<'_>, cut: &Cut, staging: &Path) -> Vec<(PathBuf, Strin
                 .filter_map(|e| e["session_id"].as_str().map(str::to_string)),
         );
     }
-    let mut out = Vec::new();
+    for id in &ids {
+        object_names::context_path(&run.name, Path::new(""), &format!("koto/aimed/{id}"))?;
+    }
+    let mut placed = Vec::new();
     for id in &ids {
         for (recorder_id, records) in aimed_records(run, id) {
-            let dir = staging.join(".others").join(out.len().to_string());
-            let mut wrote = false;
-            for (record, bytes) in records {
-                let path = dir.join("ctx/koto/aimed").join(id).join(&record);
-                if write(&path, &bytes, "copying").is_ok() {
-                    wrote = true;
-                }
-            }
-            if wrote {
-                out.push((dir, recorder_id));
-            }
+            // Where the successor keeps them, which the build writes.
+            object_names::context_path(
+                &run.name,
+                Path::new(""),
+                &format!("koto/copies/{recorder_id}"),
+            )?;
+            let dir = staging.join(".others").join(placed.len().to_string());
+            let files = records
+                .into_iter()
+                .map(|(record, bytes)| {
+                    let key = format!("koto/aimed/{id}/{record}");
+                    let path = object_names::context_path(&run.name, &dir.join("ctx"), &key)?;
+                    Ok((path, bytes))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            placed.push((dir, recorder_id, files));
         }
     }
-    out
+    let mut out = Vec::new();
+    for (dir, recorder_id, files) in placed {
+        let mut wrote = false;
+        for (path, bytes) in files {
+            wrote |= write(&path, &bytes, "copying").is_ok();
+        }
+        if wrote {
+            out.push((dir, recorder_id));
+        }
+    }
+    Ok(out)
 }
 
 /// One decision record's id and bytes.
@@ -2356,6 +2444,10 @@ fn finish(
         if !in_area || rel == marker_rel() || there.contains(&rel) {
             continue;
         }
+        // Its name is checked before it is asked for: no request is sent for
+        // one that can't be an object's name, which would read as a failure.
+        object_names::object_path(&run.name, &succ, &rel)
+            .map_err(|e| sealed_err(unreadable(e.to_string()).stage("carrying")))?;
         // A record left behind would be lost without a word, since nothing
         // reads the source's areas for the successor. The attempt stays,
         // so the next run lists and carries again.
@@ -2378,7 +2470,13 @@ fn finish(
             }
         }
     }
-    for (rel, bytes) in &carried {
+    let mut placed = Vec::with_capacity(carried.len());
+    for (rel, bytes) in carried {
+        let path = object_names::object_path(&run.name, &succ, &rel)
+            .map_err(|e| sealed_err(unreadable(e.to_string()).stage("carrying")))?;
+        placed.push((rel, path, bytes));
+    }
+    for (rel, path, bytes) in &placed {
         cloud
             .replace_put(&format!("{place}{rel}"), bytes)
             .map_err(|e| {
@@ -2390,7 +2488,7 @@ fn finish(
                 ))
             })?;
         if succ.is_dir() {
-            let _ = write(&succ.join(rel), bytes, "carrying");
+            let _ = write(path, bytes, "carrying");
         }
     }
     fault("after-carry");
@@ -2416,7 +2514,7 @@ fn finish(
     let log_rel = state_file_name(&rec.target);
     if !succ.join(&log_rel).is_file() {
         let _ = std::fs::remove_dir_all(&succ);
-        download(cloud, &place, &succ).map_err(sealed_err)?;
+        download(cloud, &rec.target, &place, &succ).map_err(sealed_err)?;
     }
     let header = std::fs::read(succ.join(&log_rel))
         .ok()
@@ -2711,21 +2809,40 @@ fn release(cloud: &CloudBackend, key: &str) -> Result<(Vec<u8>, Option<String>),
 }
 
 /// Pull every object under `prefix` into `dir`, keyed by its path below
-/// the prefix: this host's copy of a successor an earlier run placed.
-fn download(cloud: &CloudBackend, prefix: &str, dir: &Path) -> Result<(), ReplaceError> {
+/// the prefix: this host's copy of a successor an earlier run placed. Only
+/// the names koto uploads are taken ([`object_names::fetched_object`]), and
+/// every one is checked before the first file is written.
+fn download(
+    cloud: &CloudBackend,
+    name: &str,
+    prefix: &str,
+    dir: &Path,
+) -> Result<(), ReplaceError> {
     let listed = cloud
         .replace_list(prefix)
         .map_err(|e| unread(&e, format!("the successor's place can't be listed: {e:#}")))?;
-    for o in listed {
+    let refused =
+        |e: object_names::UnusableObjectName| unreadable(e.to_string()).stage("releasing");
+    let mut wanted = Vec::new();
+    for o in &listed {
         let rel = &o.key[prefix.len()..];
-        if rel == crate::session::cloud::TEMPLATE_OBJECT || rel.ends_with(CLAIM_OBJECT) {
-            continue;
+        match object_names::fetched_object(name, dir, rel).map_err(refused)? {
+            object_names::Fetched::File(path) => wanted.push((o, rel, path)),
+            object_names::Fetched::BucketOnly => {}
         }
+    }
+    object_names::refuse_case_pairs(name, wanted.iter().map(|w| w.1)).map_err(refused)?;
+    // The manifest first, since it names keys too.
+    wanted.sort_by_key(|w| w.1 != "ctx/manifest.json");
+    for (o, rel, path) in wanted {
         let bytes = cloud
             .replace_get(&o.key)
             .map_err(|e| unread(&e, format!("{rel} can't be read: {e:#}")))?
             .ok_or_else(|| unreadable(format!("{rel} was listed and is gone")))?;
-        write(&dir.join(rel), &bytes, "releasing")?;
+        if rel == "ctx/manifest.json" {
+            object_names::refuse_host_local_entries(name, &bytes).map_err(refused)?;
+        }
+        write(&path, &bytes, "releasing")?;
     }
     Ok(())
 }
