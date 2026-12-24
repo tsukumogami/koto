@@ -1,5 +1,7 @@
-//! `koto session needed` never releases a directory because something in the
-//! store couldn't be read.
+//! `koto session needed` never releases the directory of the session that
+//! raised a question, or that holds a removed child's copy of one, because
+//! something in the store couldn't be read. The directory of the session a
+//! question is addressed to is koto#1215's, and isn't asked about here.
 //!
 //! Each store here holds a question that is still open. Every file and
 //! directory in it, and in the koto home beside it, is damaged in turn, and
@@ -47,13 +49,18 @@ fn start(env: &Env, session: &str, extra: &[&str]) {
 }
 
 fn start_under(env: &Env, session: &str, envs: &[(&str, &str)], extra: &[&str]) {
-    std::fs::create_dir_all(dir(env, session)).unwrap();
+    start_in(env, session, session, envs, extra);
+}
+
+/// Start `session` in `place`'s directory.
+fn start_in(env: &Env, place: &str, session: &str, envs: &[(&str, &str)], extra: &[&str]) {
+    std::fs::create_dir_all(dir(env, place)).unwrap();
     let template = env.root.join("work.md");
     let mut args = vec!["init", session, "--template", template.to_str().unwrap()];
     args.extend_from_slice(extra);
     let out = env
         .command(envs, &args)
-        .current_dir(dir(env, session))
+        .current_dir(dir(env, place))
         .output()
         .unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
@@ -65,10 +72,14 @@ fn go_on(env: &Env, session: &str, next: &str) {
 }
 
 fn finish(env: &Env, session: &str) {
+    finish_in(env, session, session);
+}
+
+fn finish_in(env: &Env, place: &str, session: &str) {
     let go = r#"{"go": "go"}"#;
     let out = env
         .command(&[], &["next", session, "--with-data", go, "--no-cleanup"])
-        .current_dir(dir(env, session))
+        .current_dir(dir(env, place))
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
@@ -77,7 +88,7 @@ fn finish(env: &Env, session: &str) {
 fn carry(env: &Env, q: &Q, from: &str, to: &str) {
     let to = format!("session:{to}");
     let mut args = vec!["decisions", "carry", "--in", from, "--by", "session"];
-    args.extend_from_slice(&["--to", &to, "--reason", "taken over", "--", "worker"]);
+    args.extend_from_slice(&["--to", &to, "--reason", "taken over", "--", &q.session]);
     args.push(&q.id);
     env.ok(&args);
 }
@@ -154,6 +165,49 @@ fn carried_to_a_successor() -> Env {
     env
 }
 
+/// `worker` asked twice. The first question was carried to `boss` and
+/// answered. The second was carried to the run that took over the anchor
+/// from `boss`, and the session it had left answers. What the rules read
+/// for the first question mustn't hide what the second rests on.
+fn a_second_question_carried_after_a_takeover() -> Env {
+    two_questions("worker")
+}
+
+/// As above, with the second question asked by the run that went on with
+/// `worker` in its directory.
+fn a_successors_question_carried_after_a_takeover() -> Env {
+    two_questions("worker2")
+}
+
+fn two_questions(second_from: &str) -> Env {
+    let env = Env::new();
+    let old = env.open_anchor("m-1", &[]);
+    let new = env.open_anchor("m-2", &[]);
+    start(&env, "manager", &[]);
+    start_under(&env, "boss", &[("KOTO_ANCHOR", &old)], &[]);
+    start(&env, "worker", &["--dispatched-by", &old]);
+    let first = env.raise("worker", "q1", "session:manager", &[]);
+    if second_from != "worker" {
+        finish(&env, "worker");
+        let on = [
+            &["--continues", "worker", "--supersede"][..],
+            &["--dispatched-by", &old],
+        ]
+        .concat();
+        start_in(&env, "worker", second_from, &[], &on);
+    }
+    let second = env.raise(second_from, "q2", "session:manager", &[]);
+    carry(&env, &first, "boss", "boss");
+    env.say_ok(&first, "boss", "yes");
+    let on = ["--continues", "boss", "--supersede"];
+    start_under(&env, "boss2", &[("KOTO_ANCHOR", &new)], &on);
+    answer_late(&env, &second, "manager", || {
+        carry(&env, &second, "boss2", "boss2")
+    });
+    finish_in(&env, "worker", second_from);
+    env
+}
+
 /// The question waits on an anchor. `manager2` went on with one of the runs
 /// it held and answered, but doesn't stand for it while `other` runs.
 fn answered_by_a_run_that_doesnt_stand_for_the_anchor() -> Env {
@@ -221,6 +275,28 @@ fn the_later_answer_came_back_signed_here() -> Env {
         attest::create_key(&koto_home(env)).unwrap();
     });
     env.forget_verified("bystander");
+    env
+}
+
+/// The first answer signed here and known by that signature alone, the
+/// second given here, where only this host's note, by its host id, vouches
+/// for it.
+fn the_first_answer_is_known_by_its_signature() -> Env {
+    let env = Env::new();
+    start(&env, "boss", &[]);
+    start(&env, "lead", &["--dispatched-by", "boss"]);
+    start(&env, "worker", &["--dispatched-by", "lead"]);
+    start(&env, "other", &[]);
+    start(&env, "bystander", &[]);
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    attest::create_key(&koto_home(&env)).unwrap();
+    let basis = format!("boss:{}", env.person(&first, "boss"));
+    env.settle_ok(&q, "worker", &basis);
+    trust_own_key(&env);
+    env.person_with(&first, "bystander", &["--basis", &basis]);
+    env.forget_verified("boss");
+    finish(&env, "worker");
     env
 }
 
@@ -422,10 +498,13 @@ macro_rules! sweeps {
 }
 
 sweeps! {
+    the_first_answer_is_known_by_its_signature => no_damage_to_the_host_id_hides_the_later_answer,
     passed_up_and_unanswered => no_damage_releases_a_question_passed_up,
     passed_up_and_answered_too_late => no_damage_lets_a_late_answer_count,
     passed_up_by_a_successor => no_damage_drops_a_successors_pass_up,
     carried_to_a_successor => no_damage_drops_a_carry,
+    a_second_question_carried_after_a_takeover => no_damage_hides_behind_an_earlier_question,
+    a_successors_question_carried_after_a_takeover => no_damage_hides_behind_an_earlier_members_question,
     answered_by_a_run_that_doesnt_stand_for_the_anchor => no_damage_makes_a_run_stand_for_an_anchor,
     settled_on_an_answer_since_replaced => no_damage_restores_a_replaced_answer,
     the_later_answer_came_from_a_trusted_machine => no_damage_drops_a_trusted_machines_answer,

@@ -60,8 +60,9 @@
 //! one stderr line for each of those under `KOTO_TEST_NEEDED_READ_PROBE`,
 //! which the read-once tests count. When a question is judged, the names of
 //! the directories the sessions' aimed records sit in are listed once too,
-//! and a session's links and supersede marker may be read more than once;
-//! none of these prints a line. Nothing is written. Under the cloud backend a
+//! and the check of a question that looks closed ([`left_out`]) may read a
+//! session's log, links, supersede marker and decisions again; none of these
+//! prints a line. Nothing is written. Under the cloud backend a
 //! session's reserved area is in the bucket, not here; the last look of
 //! [`super::copies`] reads it there, when nothing found here keeps the path.
 
@@ -1119,8 +1120,10 @@ pub fn judge_items(
         }
     }
     let anchors = anchors_of(concerned);
-    let runs = Runs::new(&noted);
     let open = |raiser: &str, identity: &str| -> bool {
+        // `Runs` remembers what it was told, so one serving two questions
+        // would leave `noted` without what the second rests on.
+        let runs = Runs::new(&noted);
         sessions.get(raiser).into_iter().flatten().any(|e| match e {
             Entry::Decision(b) if questions::identity(b) == identity => {
                 if index.after_fence(b) {

@@ -12,7 +12,9 @@
 //! rules and the store and notes each thing they ask. [`Noted::broken`] then
 //! reads the files behind those answers again, strictly. What it finds
 //! concerns the question just judged, and a file nothing asked for isn't
-//! looked at here:
+//! looked at here. [`Runs`](questions::Runs) remembers answers and doesn't
+//! ask twice, so each question is judged with one of its own; what [`Noted`]
+//! remembers it still notes each time:
 //!
 //! | asked | files that must read |
 //! |---|---|
@@ -22,8 +24,9 @@
 //! | whether a person's answer was verified here | the holder's note of such answers and this host's id |
 //! | whether an answer's attestation holds | the question and its packet, this machine's key and its list of trusted machines |
 //!
-//! `tests/session_needed_damage_sweep_test.rs` checks the table: it damages
-//! every file of stores whose question is open, and none may release it. A
+//! `tests/session_needed_damage_sweep_test.rs` checks the table on a set of
+//! stores with an open question: it damages every file in them, and none may
+//! release the directory of the session that asked or holds a child's copy. A
 //! file that was removed leaves nothing to find, so it isn't covered: a
 //! supersede marker removed by hand reads as a handover by a koto from
 //! before the marker.
@@ -533,8 +536,8 @@ impl<'a> Noted<'a> {
             return None;
         }
         // The strict reader, which refuses a header a newer koto wrote, as the
-        // check of a hop from one member of a run to the next does. The whole
-        // log, since damage further on may hide the event that hands the
+        // check of a hop from one member of a run to the next does. It reads
+        // the whole log, since damage further on may hide the event that hands the
         // session over.
         if local_of(self.backend).read_events_local(session).is_err() {
             return Some(Part::Log);
