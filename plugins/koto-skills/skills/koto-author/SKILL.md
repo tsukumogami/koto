@@ -44,7 +44,7 @@ If your skill is a single linear task with no decision points, koto adds unneces
 
 ## Prerequisites
 
-- koto >= 0.60.2 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.61.2 must be installed and on PATH (`koto version` to verify)
 - This skill is installed via the koto-skills plugin
 
 If koto is not installed or the version is too old, install the latest release:
@@ -215,7 +215,7 @@ Both files follow the coupling convention: the SKILL.md references the template 
 
 **A koto command exits 3 with a top-level `code`** -- under the cloud backend koto refuses rather than guess when the session's store doesn't line up or the bucket doesn't answer. It prints one JSON object on stdout; branch on its `code`:
 
-- `push_owed` -- the bucket didn't confirm a write. With `"applied": true` the write is on this host: don't resubmit the evidence. Run `koto session flush <session-name>` once the bucket answers, then `koto next <session-name>` with no evidence. With `"applied": false` the command changed nothing because an earlier write is still owed: flush, then repeat it.
+- `push_owed` -- the bucket didn't confirm a write. With `"applied": true` the write is on this host: don't resubmit the evidence. Run `koto session flush <session-name>` once the bucket answers, then `koto next <session-name>` with no evidence. With `"applied": false` the command changed nothing because an earlier write is still owed: flush, then repeat it. If `"reason"` is `"refused"`, the session's compiled template doesn't match its record: `push_command` is null and a flush won't help, so don't retry -- tell the user to leave the session and start a new one.
 - `session_conflict` -- another host wrote the session. Ask the user to run `koto session resolve <session-name> --keep local` or `--keep remote`.
 - `store_mismatch` -- this process resolved another store than the session's; nothing was written. Tell the user the session needs the backend settings it was created with.
 - `version_floor_unmet` -- the cloud bucket requires a newer koto than this one; nothing was written. Don't retry or touch the floor; tell the user koto needs upgrading (the reply's `upgrade` field). Its siblings `version_floor_unreadable` and `version_floor_denied` are the bucket operator's to fix.

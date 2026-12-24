@@ -30,6 +30,8 @@ use std::path::Path;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::session::object_names;
+
 /// File name of the owed record inside a session's local directory.
 pub const OWED_RECORD_FILE: &str = "cloud-owed.json";
 
@@ -384,7 +386,10 @@ pub fn owed(dir: &Path) -> Vec<OwedObject> {
                 all.insert(OwedObject::class(OwedClass::ContextManifest));
             }
             for key in batch.keys {
-                if dir.join("ctx").join(&key).is_file()
+                // One that can't be a key of the session's fails the push
+                // that settles the batch, which names it.
+                if object_names::context_path("", &dir.join("ctx"), &key)
+                    .is_ok_and(|path| path.is_file())
                     && !crate::session::context::is_host_local_key(&key)
                 {
                     all.insert(OwedObject::context(&key));

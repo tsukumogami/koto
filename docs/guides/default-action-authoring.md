@@ -420,7 +420,7 @@ stderr), the response's `directive` opens with a note. It names what failed, the
 or, when nothing is missing, the `PATH` the command ran under, and the remedy:
 
 ```
-[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. To record this shell's values instead, run `koto session update demo --refresh-environment`.
+[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH "/home/dev/.nvm/versions/node/v20.1.0/bin". To record this shell's values instead, run `koto session update demo --refresh-environment`.
 ```
 
 A failing action is named as `the default action of state '<state>'`. Stale values with nothing
@@ -923,7 +923,7 @@ Ticking from a different tree is refused with `execution_anchor_mismatch` and ex
 directory the session is bound to:
 
 ```json
-{"error":{"code":"execution_anchor_mismatch","message":"workflow 'demo' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update demo --execution-dir <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_mismatch","message":"workflow 'demo' is bound to \"/home/dev/repo\"; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update demo --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 An anchor that no longer resolves on this machine is a different code, `execution_anchor_unresolvable`

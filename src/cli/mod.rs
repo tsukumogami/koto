@@ -1987,6 +1987,30 @@ pub(super) fn ledger_root() -> Option<PathBuf> {
     crate::koto_home::koto_home()
 }
 
+/// Why session `name`'s compiled template at `path`, as resolved from its
+/// log, couldn't be read. An empty `path` is a recorded one koto doesn't use
+/// ([`crate::engine::persistence::resolve_template_path_in_session`]), so
+/// the reason names what the log records; otherwise it is `error`.
+fn why_no_template(
+    name: &str,
+    events: &[Event],
+    path: &str,
+    error: impl std::fmt::Display,
+) -> String {
+    let recorded = events.iter().find_map(|e| match &e.payload {
+        EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
+        _ => None,
+    });
+    match recorded {
+        Some(recorded) if path.is_empty() && !recorded.is_empty() => format!(
+            "session '{name}' records its compiled template at {recorded:?} in its log, which is \
+             neither in the template cache nor the session's own copy, so koto doesn't use it. {}",
+            crate::engine::persistence::TEMPLATE_ELSEWHERE
+        ),
+        _ => error.to_string(),
+    }
+}
+
 /// Load a compiled template from a cache path.
 fn load_compiled_template(path: &str) -> anyhow::Result<CompiledTemplate> {
     let content = std::fs::read_to_string(path)
@@ -6989,14 +7013,20 @@ fn discover_abandoned_leg(
     pointer: &crate::engine::leg_pointer::LegPointer,
     events: &[Event],
 ) -> Option<AbandonedLeg> {
-    if let Some(delivered) = previously_delivered_notice(events) {
+    // The notice names the request and the leg inside koto's own words and
+    // in a command, so both come from the pointer, checked first.
+    let request_id = crate::engine::request_store::ValidatedRequestId::new(&pointer.request_id)
+        .map_err(|e| eprintln!("warning: ignoring a leg pointer with an unusable id: {e}"))
+        .ok()?;
+    let names = crate::engine::name_grammar::name_regex();
+    crate::engine::name_grammar::validate_member_name(&pointer.leg_name, &names)
+        .map_err(|_| eprintln!("warning: ignoring a leg pointer with an unusable leg name"))
+        .ok()?;
+    if let Some(delivered) = previously_delivered_notice(events, pointer) {
         return Some(delivered);
     }
 
     let root = crate::koto_home::koto_home()?;
-    let request_id = crate::engine::request_store::ValidatedRequestId::new(&pointer.request_id)
-        .map_err(|e| eprintln!("warning: ignoring a leg pointer with an unusable id: {e}"))
-        .ok()?;
 
     if let (Some(log_mtime), Some(pointer_mtime)) = (
         crate::engine::request_store::log_mtime(&root, &request_id),
@@ -7028,9 +7058,13 @@ fn discover_abandoned_leg(
 }
 
 /// Rebuild the notice from the delivery-audit record, if one is already
-/// on the delegate's log.
+/// on the delegate's log for the leg `pointer` names. A record for any
+/// other leg says nothing about this one.
 #[cfg(unix)]
-fn previously_delivered_notice(events: &[Event]) -> Option<AbandonedLeg> {
+fn previously_delivered_notice(
+    events: &[Event],
+    pointer: &crate::engine::leg_pointer::LegPointer,
+) -> Option<AbandonedLeg> {
     events.iter().rev().find_map(|e| match &e.payload {
         EventPayload::EvidenceSubmitted { state, fields, .. }
             if state == crate::engine::audit::ABANDON_NOTICE_STATE =>
@@ -7042,9 +7076,12 @@ fn previously_delivered_notice(events: &[Event]) -> Option<AbandonedLeg> {
                     .unwrap_or_default()
                     .to_string()
             };
+            if pointer.names_a_different_leg(&field("request_id"), &field("leg_name")) {
+                return None;
+            }
             Some(AbandonedLeg {
-                request_id: field("request_id"),
-                leg_name: field("leg_name"),
+                request_id: pointer.request_id.clone(),
+                leg_name: pointer.leg_name.clone(),
                 rationale: field("rationale"),
             })
         }
@@ -7142,6 +7179,50 @@ fn substitute_shell_command(
     variables.substitute_command_with(&with_runtime, overlay)
 }
 
+/// Where a tick's commands run: the folder one starts in and the environment
+/// it gets.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct CommandPlace<'a> {
+    start: &'a std::path::Path,
+    env: &'a crate::action::CommandEnv,
+}
+
+/// [`substitute_shell_command`] for a command that is about to run: refused
+/// when a variable's value names something in a folder koto fills from a
+/// bucket ([`crate::engine::value_check`]). `owner` is the gate or action the
+/// command belongs to, for the message.
+#[cfg(unix)]
+fn command_to_run(
+    raw: &str,
+    owner: &dyn Fn() -> String,
+    runtime_vars: &std::collections::HashMap<String, String>,
+    variables: &crate::engine::substitute::Variables,
+    overlay: &crate::engine::substitute::VariableOverlay,
+    place: CommandPlace<'_>,
+) -> std::result::Result<String, crate::engine::value_check::ValueRefusal> {
+    let unusable = crate::engine::value_check::unusable_value(
+        raw,
+        runtime_vars,
+        &|key| variables.value_with(key, overlay),
+        place.start,
+        &|name| place.env.value_of(name),
+    );
+    match unusable {
+        Some(key) => Err(crate::engine::value_check::ValueRefusal {
+            place: owner(),
+            field: "command",
+            key: Some(key),
+        }),
+        None => Ok(substitute_shell_command(
+            raw,
+            runtime_vars,
+            variables,
+            overlay,
+        )),
+    }
+}
+
 /// Substitute a string the regex engine will compile, through the same lookup
 /// order as [`substitute_plain`], escaping each value so it matches itself.
 ///
@@ -7210,29 +7291,39 @@ fn substitute_gate_fields(
     variables: &crate::engine::substitute::Variables,
     overlay: &crate::engine::substitute::VariableOverlay,
     captures: &std::collections::BTreeMap<String, String>,
+    place: CommandPlace<'_>,
 ) -> std::result::Result<
     std::collections::BTreeMap<String, crate::template::types::Gate>,
-    crate::engine::substitute::GateCaptureRefusal,
+    crate::engine::substitute::GateRefusal,
 > {
+    use crate::engine::substitute::{GateCaptureRefusal, GateRefusal};
     for (name, gate) in gates {
         for (field, raw) in gate.substitutable_fields() {
             if let Some((key, producer)) =
                 crate::engine::substitute::first_unset_capture(raw, captures, variables, overlay)
             {
-                return Err(crate::engine::substitute::GateCaptureRefusal {
+                return Err(GateRefusal::Capture(GateCaptureRefusal {
                     gate: name.clone(),
                     field,
                     key,
                     producer,
-                });
+                }));
             }
         }
     }
-    Ok(gates
+    gates
         .iter()
         .map(|(name, gate)| {
             let mut g = gate.clone();
-            g.command = substitute_shell_command(&g.command, runtime_vars, variables, overlay);
+            g.command = command_to_run(
+                &g.command,
+                &|| format!("gate '{name}'"),
+                runtime_vars,
+                variables,
+                overlay,
+                place,
+            )
+            .map_err(GateRefusal::Value)?;
             g.key = substitute_plain(&g.key, runtime_vars, variables, overlay);
             g.pattern = substitute_regex_literal(&g.pattern, runtime_vars, variables, overlay);
             // A request id and leg name are identifiers, not shell words or
@@ -7243,9 +7334,9 @@ fn substitute_gate_fields(
                 .name_filter
                 .as_deref()
                 .map(|filter| substitute_plain(filter, runtime_vars, variables, overlay));
-            (name.clone(), g)
+            Ok((name.clone(), g))
         })
-        .collect())
+        .collect()
 }
 
 /// What a tick evaluates its gates against, fixed for the whole tick.
@@ -7289,7 +7380,7 @@ impl TickGates<'_> {
         children_eval: &dyn Fn(&crate::template::types::Gate) -> crate::gate::StructuredGateResult,
     ) -> std::result::Result<
         std::collections::BTreeMap<String, crate::gate::StructuredGateResult>,
-        crate::engine::substitute::GateCaptureRefusal,
+        crate::engine::substitute::GateRefusal,
     > {
         // Each criterion's declaration hash covers the command as the
         // template wrote it, so it is taken before substitution.
@@ -7300,6 +7391,10 @@ impl TickGates<'_> {
             self.variables,
             self.overlay,
             self.capture_names,
+            CommandPlace {
+                start: self.execution_dir,
+                env: self.command_env,
+            },
         )?;
         let check_eval = |name: &str, gate: &crate::template::types::Gate| {
             match self.checks {
@@ -7408,6 +7503,31 @@ fn resolve_action_working_dir(
     }
 
     Ok(resolved)
+}
+
+/// Stop the tick on a command that can't run with a variable's value.
+/// `events` is the log as the tick began; a variable `overlay` holds was set
+/// by an earlier state of this tick.
+#[cfg(unix)]
+fn refuse_value(
+    session: &str,
+    state: &str,
+    refusal: &crate::engine::value_check::ValueRefusal,
+    events: &[Event],
+    overlay: &crate::engine::substitute::VariableOverlay,
+) -> ! {
+    let recorded = refusal
+        .key
+        .as_deref()
+        .filter(|key| overlay.get(key).is_none())
+        .and_then(|key| crate::engine::value_check::recorded_by(events, key));
+    use crate::cli::next_types::{NextError, NextErrorCode};
+    let err = NextError {
+        code: NextErrorCode::PreconditionFailed,
+        message: refusal.message(session, state, recorded),
+        details: vec![],
+    };
+    exit_with_error_code(serde_json::json!({"error": err}), err.code.exit_code())
 }
 
 /// Record a first tick's adoption of `anchor` as `name`'s execution
@@ -7786,6 +7906,18 @@ fn handle_next(
         exit_with_error_code(json, ne.code.exit_code());
     }
 
+    // The tick reads and writes the sessions this log names, so each has to
+    // be one koto could have made.
+    if let Err(e) = crate::session::local::check_recorded_sessions(&name, &header, &events) {
+        let ne = NextError {
+            code: NextErrorCode::PreconditionFailed,
+            message: e.to_string(),
+            details: vec![],
+        };
+        let json = serde_json::json!({"error": ne});
+        exit_with_error_code(json, ne.code.exit_code());
+    }
+
     // Check for cancelled workflow before any processing.
     let is_cancelled = events
         .iter()
@@ -7855,8 +7987,33 @@ fn handle_next(
     // command that runs is still free to name absolute paths or change
     // directory; nothing here bounds what it can reach.
     let mut anchor_adopted: Option<PathBuf> = None;
-    let execution_dir = match check_execution_anchor(header.execution_dir.as_deref(), &current_dir)
+    let anchor_check = check_execution_anchor(header.execution_dir.as_deref(), &current_dir);
+    if let ExecutionAnchorCheck::Satisfied { anchor } | ExecutionAnchorCheck::Adopt { anchor } =
+        &anchor_check
     {
+        if crate::cache::in_bucket_filled_folder(anchor) {
+            let from = if header.execution_dir.is_some() {
+                "the folder recorded in the session's log"
+            } else {
+                "the current directory"
+            };
+            let ne = NextError {
+                code: NextErrorCode::PreconditionFailed,
+                message: format!(
+                    "workflow '{name}' would run its commands in {}, {from}, and koto keeps \
+                     session data or compiled templates there; nothing ran. If you chose that \
+                     folder, run `koto session update {name} --execution-dir <dir>` to choose \
+                     another. If you didn't, leave the session as it is, start a new one for \
+                     the work, and check who can write to the store",
+                    next_types::shown_path(&anchor.to_string_lossy()),
+                ),
+                details: vec![],
+            };
+            let json = serde_json::json!({"error": ne});
+            exit_with_error_code(json, ne.code.exit_code());
+        }
+    }
+    let execution_dir = match anchor_check {
         ExecutionAnchorCheck::Satisfied { anchor } => anchor,
         ExecutionAnchorCheck::Adopt { anchor } => {
             // R14: a session written before anchoring existed adopts
@@ -7885,7 +8042,7 @@ fn handle_next(
                     "workflow '{}' is bound to {}, which does not resolve on this machine{}; \
                      run `koto session update {} --execution-dir <dir>` if the checkout moved",
                     name,
-                    status.path.display(),
+                    next_types::shown_path(&status.path.to_string_lossy()),
                     machine,
                     name,
                 ),
@@ -7902,7 +8059,7 @@ fn handle_next(
                      or one beneath it, not {}. Run `koto session update {} --execution-dir <dir>` \
                      if the checkout moved",
                     name,
-                    anchor.display(),
+                    next_types::shown_path(&anchor.to_string_lossy()),
                     cwd.display(),
                     name,
                 ),
@@ -8149,12 +8306,25 @@ fn handle_next(
     let template_bytes = match std::fs::read(&machine_state.template_path) {
         Ok(b) => b,
         Err(e) => {
-            let ne = NextError {
-                code: NextErrorCode::TemplateError,
-                message: format!(
+            let recorded = events.iter().find_map(|e| match &e.payload {
+                EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path),
+                _ => None,
+            });
+            let message = match recorded {
+                Some(recorded) if machine_state.template_path.is_empty() => format!(
+                    "session '{name}' records its compiled template at {recorded:?}, which is \
+                     neither in the template cache nor the session's own copy, so koto won't run \
+                     it; nothing ran. {}",
+                    crate::engine::persistence::TEMPLATE_ELSEWHERE
+                ),
+                _ => format!(
                     "failed to read template {}: {}",
                     machine_state.template_path, e
                 ),
+            };
+            let ne = NextError {
+                code: NextErrorCode::TemplateError,
+                message,
                 details: vec![],
             };
             let json = serde_json::json!({"error": ne});
@@ -8457,7 +8627,10 @@ fn handle_next(
                 };
             let results = match tick_gates.evaluate(&guard_gates, &children_eval) {
                 Ok(results) => results,
-                Err(refusal) => {
+                Err(crate::engine::substitute::GateRefusal::Value(refusal)) => {
+                    refuse_value(&name, current_state, &refusal, &events, &overlay)
+                }
+                Err(crate::engine::substitute::GateRefusal::Capture(refusal)) => {
                     let err = NextError {
                         code: NextErrorCode::CaptureUnset,
                         message: format!(
@@ -9562,6 +9735,31 @@ fn handle_next(
             }
         };
 
+        // The folder is known now, so the command and the folder can be
+        // checked: neither may lead into one koto fills from a bucket.
+        if crate::cache::in_bucket_filled_folder(&wd) {
+            return ActionResult::ValueRefused(crate::engine::value_check::ValueRefusal {
+                place: "the default_action".to_string(),
+                field: "working_dir",
+                key: crate::template::types::extract_refs(&action.working_dir)
+                    .into_iter()
+                    .find(|key| variables.value_with(key, &overlay).is_some()),
+            });
+        }
+        if let Err(refusal) = command_to_run(
+            &action.command,
+            &|| "the default_action".to_string(),
+            &runtime_vars,
+            &variables,
+            &overlay,
+            CommandPlace {
+                start: &wd,
+                env: tick_gates.command_env,
+            },
+        ) {
+            return ActionResult::ValueRefused(refusal);
+        }
+
         // A background action (DESIGN-host-resource-pools.md Decision 2)
         // doesn't run here: a detached runner runs it, and this tick reports
         // the run as in flight, or starts one, or reads one that ended. Its
@@ -9762,6 +9960,10 @@ fn handle_next(
                         &variables,
                         &overlay,
                         &capture_names,
+                        CommandPlace {
+                            start: &execution_dir,
+                            env: tick_gates.command_env,
+                        },
                     )
                 })
                 .transpose()
@@ -9779,7 +9981,10 @@ fn handle_next(
                 // overlay cannot hold it yet, so the reference can never resolve
                 // at this position. The renderer says so in those terms rather
                 // than naming a state the run has not entered.
-                Err(refusal) => {
+                Err(crate::engine::substitute::GateRefusal::Value(refusal)) => {
+                    return ActionResult::ValueRefused(refusal);
+                }
+                Err(crate::engine::substitute::GateRefusal::Capture(refusal)) => {
                     return ActionResult::GateRefused {
                         gate: refusal.gate,
                         field: refusal.field,
@@ -10193,6 +10398,9 @@ fn handle_next(
                     expects,
                     unassigned_children: unassigned_children.clone(),
                 },
+                StopReason::ValueRefused { state, refusal } => {
+                    refuse_value(&name, &state, &refusal, &events, &overlay)
+                }
                 StopReason::GateRefusedUnsetCapture {
                     state: gate_state,
                     gate,
@@ -11047,15 +11255,17 @@ fn handle_next(
 fn read_recorded_template(
     backend: &dyn SessionBackend,
     name: &str,
+    events: &[Event],
     machine_state: &crate::engine::types::MachineState,
 ) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(&machine_state.template_path).or_else(|e| {
+        let e = why_no_template(name, events, &machine_state.template_path, e);
         if std::path::Path::new(&machine_state.template_path).exists() {
-            return Err(e.to_string());
+            return Err(e);
         }
         match backend.stored_template(name, &machine_state.template_hash) {
             Ok(Some(bytes)) => Ok(bytes),
-            Ok(None) => Err(e.to_string()),
+            Ok(None) => Err(e),
             Err(stored) => Err(format!(
                 "{e}; the session's copy in the bucket can't be used: {stored:#}"
             )),
@@ -11131,7 +11341,7 @@ fn handle_decisions_record(backend: &Backend, name: String, with_data: String) -
     };
 
     // Verify template hash
-    let template_bytes = match read_recorded_template(backend, &name, &machine_state) {
+    let template_bytes = match read_recorded_template(backend, &name, &events, &machine_state) {
         Ok(b) => b,
         Err(e) => {
             exit_with_error_code(
@@ -11476,6 +11686,12 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
         }
     };
 
+    // Status changes nothing and still shows the rest, so it says which
+    // session it can't look up and carries on.
+    if let Err(e) = crate::session::local::check_recorded_sessions(name, &header, &events) {
+        eprintln!("warning: {e}");
+    }
+
     let machine_state = match derive_machine_state(&header, &events, &backend.session_dir(name)) {
         Some(ms) => ms,
         None => {
@@ -11490,7 +11706,7 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
     };
 
     // Load the compiled template to determine terminal status.
-    let template_bytes = match read_recorded_template(backend, name, &machine_state) {
+    let template_bytes = match read_recorded_template(backend, name, &events, &machine_state) {
         Ok(b) => b,
         Err(e) => {
             exit_with_error_code(
@@ -11809,10 +12025,17 @@ fn children_by_epoch(
     epoch: Option<u64>,
 ) -> EpochChildren {
     use crate::cli::child_list;
-    let events = backend
-        .read_events(parent_name)
-        .map(|(_, events)| events)
-        .unwrap_or_default();
+    let events = match backend.read_events(parent_name) {
+        Ok((header, events)) => {
+            if let Err(e) =
+                crate::session::local::check_recorded_sessions(parent_name, &header, &events)
+            {
+                eprintln!("warning: {e}");
+            }
+            events
+        }
+        Err(_) => Vec::new(),
+    };
     if !child_list::uses_child_list(&events) {
         return match epoch {
             Some(_) => EpochChildren::NotRegistered,
@@ -12058,7 +12281,7 @@ fn annotate_children_with_batch_view(
                 match derive_machine_state(&header, &events, &backend.session_dir(parent_name)) {
                     Some(machine_state) => {
                         let compiled_opt: Option<CompiledTemplate> =
-                            read_recorded_template(backend, parent_name, &machine_state)
+                            read_recorded_template(backend, parent_name, &events, &machine_state)
                                 .ok()
                                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
                         compiled_opt.and_then(|compiled| {
@@ -12233,7 +12456,7 @@ fn handle_cancel(
     };
 
     // Load template to check terminal status.
-    let template_bytes = match read_recorded_template(backend, name, &machine_state) {
+    let template_bytes = match read_recorded_template(backend, name, &events, &machine_state) {
         Ok(b) => b,
         Err(e) => {
             exit_with_error_code(
@@ -13831,9 +14054,18 @@ Done.
                 not_ready_exit_codes: Vec::new(),
             },
         );
-        let substituted =
-            substitute_gate_fields(&gates, &runtime_vars, &variables, &overlay, &no_captures())
-                .expect("no gate field in this fixture names a capture");
+        let substituted = substitute_gate_fields(
+            &gates,
+            &runtime_vars,
+            &variables,
+            &overlay,
+            &no_captures(),
+            CommandPlace {
+                start: std::path::Path::new("/"),
+                env: &crate::action::CommandEnv::inherit(),
+            },
+        )
+        .expect("no gate field in this fixture names a capture");
         assert_eq!(
             substituted.get("check").unwrap().command,
             "test -f /s/abc/v1.2.3 && git log fresh"
@@ -13903,13 +14135,22 @@ Done.
         );
 
         let as_action = substitute_shell_command(raw, &runtime_vars, &variables, &overlay);
-        let as_gate =
-            substitute_gate_fields(&gates, &runtime_vars, &variables, &overlay, &no_captures())
-                .expect("no gate field in this fixture names a capture")
-                .get("check")
-                .unwrap()
-                .command
-                .clone();
+        let as_gate = substitute_gate_fields(
+            &gates,
+            &runtime_vars,
+            &variables,
+            &overlay,
+            &no_captures(),
+            CommandPlace {
+                start: std::path::Path::new("/"),
+                env: &crate::action::CommandEnv::inherit(),
+            },
+        )
+        .expect("no gate field in this fixture names a capture")
+        .get("check")
+        .unwrap()
+        .command
+        .clone();
 
         assert_eq!(as_action, as_gate);
         assert_eq!(
@@ -13988,9 +14229,18 @@ Done.
 
         let mut gates = BTreeMap::new();
         gates.insert("check".to_string(), authored);
-        let out =
-            substitute_gate_fields(&gates, &runtime_vars, &variables, &overlay, &no_captures())
-                .expect("no gate field in this fixture names a capture");
+        let out = substitute_gate_fields(
+            &gates,
+            &runtime_vars,
+            &variables,
+            &overlay,
+            &no_captures(),
+            CommandPlace {
+                start: std::path::Path::new("/"),
+                env: &crate::action::CommandEnv::inherit(),
+            },
+        )
+        .expect("no gate field in this fixture names a capture");
         let substituted = out.get("check").unwrap();
 
         for (field, raw) in substituted.substitutable_fields() {
@@ -14151,9 +14401,18 @@ Done.
             },
         );
 
-        let out =
-            substitute_gate_fields(&gates, &runtime_vars, &variables, &overlay, &no_captures())
-                .expect("no gate field in this fixture names a capture");
+        let out = substitute_gate_fields(
+            &gates,
+            &runtime_vars,
+            &variables,
+            &overlay,
+            &no_captures(),
+            CommandPlace {
+                start: std::path::Path::new("/"),
+                env: &crate::action::CommandEnv::inherit(),
+            },
+        )
+        .expect("no gate field in this fixture names a capture");
         let g = out.get("check").unwrap();
 
         // Shell-safe: an empty value becomes an explicit empty argument so the
@@ -14238,11 +14497,21 @@ Done.
             variables.substitute_command(&c)
         };
         assert_eq!(
-            substitute_gate_fields(&gates, &runtime_vars, &variables, &overlay, &no_captures())
-                .expect("no gate field in this fixture names a capture")
-                .get("check")
-                .unwrap()
-                .command,
+            substitute_gate_fields(
+                &gates,
+                &runtime_vars,
+                &variables,
+                &overlay,
+                &no_captures(),
+                CommandPlace {
+                    start: std::path::Path::new("/"),
+                    env: &crate::action::CommandEnv::inherit()
+                }
+            )
+            .expect("no gate field in this fixture names a capture")
+            .get("check")
+            .unwrap()
+            .command,
             expected_command
         );
     }

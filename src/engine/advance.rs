@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::action::FailureKind;
 use crate::engine::decider::{consult_at_stop, DeciderPort, StopContext, StopOutcome};
 use crate::engine::persistence::{delivery_window, derive_overrides};
-use crate::engine::substitute::{GateCaptureRefusal, VariableOverlay};
+use crate::engine::substitute::{GateRefusal, VariableOverlay};
 use crate::engine::types::{
     now_iso8601, CheckEventFields, Event, EventPayload, LoggedStreams, RuleCount, RuleCounts,
     LOG_RULE_COUNTS_CAP, LOG_STREAM_MAX_BYTES,
 };
+use crate::engine::value_check::ValueRefusal;
 use crate::findings::{
     build_failure, fill_effect_landed, CheckOutput, Finding, FindingLevel, GateFailure,
     LOG_FINDINGS_CAP,
@@ -129,6 +130,10 @@ pub enum ActionResult {
         key: String,
         producer: String,
     },
+    /// The action did not run, because a command of this state, its own or a
+    /// gate's, can't run with a variable's value
+    /// ([`crate::engine::value_check`]).
+    ValueRefused(ValueRefusal),
     /// The action did not succeed. `command` is the substituted string that
     /// actually ran, so the response reports what happened rather than what
     /// the template declared.
@@ -652,6 +657,14 @@ pub enum StopReason {
         key: String,
         producer: String,
     },
+    /// A gate or a `default_action` was refused before it ran, because its
+    /// command can't run with a variable's value
+    /// ([`crate::engine::value_check`]). Like the two refusals above, not a
+    /// gate result, so no `when` clause can route past it.
+    ValueRefused {
+        state: String,
+        refusal: ValueRefusal,
+    },
     /// SIGTERM or SIGINT received between iterations.
     SignalReceived,
     /// Conditional transitions exist but no evidence matches, and the state
@@ -1153,7 +1166,7 @@ where
     F: FnMut(&EventPayload) -> Result<(), String>,
     G: Fn(
         &BTreeMap<String, crate::template::types::Gate>,
-    ) -> Result<BTreeMap<String, StructuredGateResult>, GateCaptureRefusal>,
+    ) -> Result<BTreeMap<String, StructuredGateResult>, GateRefusal>,
     I: Fn(&str) -> Result<serde_json::Value, IntegrationError>,
     A: Fn(&str, &ActionDecl, bool) -> ActionResult,
 {
@@ -1200,7 +1213,7 @@ where
     F: FnMut(&EventPayload) -> Result<(), String>,
     G: Fn(
         &BTreeMap<String, crate::template::types::Gate>,
-    ) -> Result<BTreeMap<String, StructuredGateResult>, GateCaptureRefusal>,
+    ) -> Result<BTreeMap<String, StructuredGateResult>, GateRefusal>,
     I: Fn(&str) -> Result<serde_json::Value, IntegrationError>,
     A: Fn(&str, &ActionDecl, bool) -> ActionResult,
 {
@@ -1254,7 +1267,7 @@ where
     F: FnMut(&EventPayload) -> Result<(), String>,
     G: Fn(
         &BTreeMap<String, crate::template::types::Gate>,
-    ) -> Result<BTreeMap<String, StructuredGateResult>, GateCaptureRefusal>,
+    ) -> Result<BTreeMap<String, StructuredGateResult>, GateRefusal>,
     I: Fn(&str) -> Result<serde_json::Value, IntegrationError>,
     A: Fn(&str, &ActionDecl, bool) -> ActionResult,
 {
@@ -1330,7 +1343,7 @@ where
     F: FnMut(&EventPayload) -> Result<(), String>,
     G: Fn(
         &BTreeMap<String, crate::template::types::Gate>,
-    ) -> Result<BTreeMap<String, StructuredGateResult>, GateCaptureRefusal>,
+    ) -> Result<BTreeMap<String, StructuredGateResult>, GateRefusal>,
     I: Fn(&str) -> Result<serde_json::Value, IntegrationError>,
     A: Fn(&str, &ActionDecl, bool) -> ActionResult,
 {
@@ -1578,6 +1591,15 @@ where
                         },
                     });
                 }
+                ActionResult::ValueRefused(refusal) => {
+                    return Ok(AdvanceResult {
+                        attempts: None,
+                        advisories: Advisories::default(),
+                        final_state: state.clone(),
+                        advanced,
+                        stop_reason: StopReason::ValueRefused { state, refusal },
+                    });
+                }
                 ActionResult::GateRefused {
                     gate,
                     field,
@@ -1809,7 +1831,16 @@ where
                 let first_run_start = std::time::SystemTime::now();
                 let mut evaluated = match evaluate_gates(&gates_to_evaluate) {
                     Ok(results) => results,
-                    Err(refusal) => {
+                    Err(GateRefusal::Value(refusal)) => {
+                        return Ok(AdvanceResult {
+                            attempts: None,
+                            advisories: Advisories::default(),
+                            final_state: state.clone(),
+                            advanced,
+                            stop_reason: StopReason::ValueRefused { state, refusal },
+                        });
+                    }
+                    Err(GateRefusal::Capture(refusal)) => {
                         return Ok(AdvanceResult {
                             attempts: None,
                             advisories: Advisories::default(),
@@ -2936,7 +2967,7 @@ mod tests {
 
     fn noop_gates(
         _gates: &BTreeMap<String, crate::template::types::Gate>,
-    ) -> Result<BTreeMap<String, StructuredGateResult>, GateCaptureRefusal> {
+    ) -> Result<BTreeMap<String, StructuredGateResult>, GateRefusal> {
         Ok(BTreeMap::new())
     }
 

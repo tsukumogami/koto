@@ -56,8 +56,9 @@ pub fn pending_wait(events: &[Event], state: &str) -> bool {
     }
 }
 
-/// The end owed before `payload` is appended to a log reading `events`, and
-/// the harness session the ended wait was recorded in: when `payload`
+/// The end owed before `payload` is appended to a log reading `events`, with
+/// the harness session the ended wait was recorded in and the sequence number
+/// of its record: when `payload`
 /// changes the state, a wait in effect from a marked state ends
 /// `transition`, and when it reaches a terminal state of `template`, any
 /// wait in effect ends `session-ended`. `None` for every other payload.
@@ -67,7 +68,7 @@ pub fn leave_end(
     events: &[Event],
     payload: &EventPayload,
     template: Option<&CompiledTemplate>,
-) -> Option<(WaitEnded, Option<String>)> {
+) -> Option<(WaitEnded, (Option<String>, u64))> {
     let to = match payload {
         EventPayload::Transitioned {
             from: Some(_), to, ..
@@ -92,7 +93,7 @@ pub fn leave_end(
             wait_id: current.record.wait_id.clone(),
             reason,
         },
-        current.record.harness_session.clone(),
+        (current.record.harness_session.clone(), current.seq),
     ))
 }
 
@@ -105,8 +106,9 @@ pub fn end_before_leaving(
     template: Option<&CompiledTemplate>,
 ) -> anyhow::Result<()> {
     let (_, events) = backend.read_events(name)?;
-    if let Some((end, harness)) = leave_end(&events, payload, template) {
-        crate::cli::wait::end(backend, name, &end.wait_id, harness.as_deref(), end.reason)?;
+    if let Some((end, (harness, seq))) = leave_end(&events, payload, template) {
+        let recorded = (harness.as_deref(), seq);
+        crate::cli::wait::end(backend, name, &end.wait_id, recorded, end.reason)?;
     }
     Ok(())
 }
@@ -135,7 +137,7 @@ pub fn settle(
         return Ok(());
     };
     let (_, events) = backend.read_events(name)?;
-    drop_ended_flags(&events, since_seq);
+    drop_ended_flags(backend, name, &events, since_seq);
     let current = waits::current_wait(&events).filter(|c| c.in_effect());
     if template_state.terminal {
         if let Some(current) = current {
@@ -143,7 +145,7 @@ pub fn settle(
                 backend,
                 name,
                 &current.record.wait_id,
-                current.record.harness_session.as_deref(),
+                (current.record.harness_session.as_deref(), current.seq),
                 WaitEndReason::SessionEnded,
             )?;
         }
@@ -174,19 +176,21 @@ pub fn settle(
     crate::cli::wait::record(backend, name, &events, items, source, None)
 }
 
-/// Remove the flag of every wait a `wait_ended` past `since_seq` ended, for
-/// the harness session the wait was recorded in.
-fn drop_ended_flags(events: &[Event], since_seq: u64) {
+/// Remove the flag of every wait of `name` a `wait_ended` past `since_seq`
+/// ended ([`crate::cli::wait::drop_flag`]).
+fn drop_ended_flags(backend: &dyn SessionBackend, name: &str, events: &[Event], since_seq: u64) {
     for event in events.iter().filter(|e| e.seq > since_seq) {
         let EventPayload::WaitEnded(end) = &event.payload else {
             continue;
         };
-        let harness = events.iter().find_map(|e| match &e.payload {
-            EventPayload::WaitRecorded(r) if r.wait_id == end.wait_id => r.harness_session.clone(),
+        let recorded = events.iter().find_map(|e| match &e.payload {
+            EventPayload::WaitRecorded(r) if r.wait_id == end.wait_id => {
+                Some((r.harness_session.as_deref()?, e.seq))
+            }
             _ => None,
         });
-        if let Some(id) = harness {
-            crate::cli::wait::drop_flag(&id);
+        if let Some((id, seq)) = recorded {
+            crate::cli::wait::drop_flag(backend, name, id, seq);
         }
     }
 }

@@ -69,6 +69,8 @@ Koto also provides two built-in variables that don't need to be declared. Both r
 - `{{SESSION_NAME}}` -- the active session name
 - `{{SESSION_DIR}}` -- the session directory path
 
+Write a path into the session directory as `{{SESSION_DIR}}/name` in the command itself. Don't put one in a variable or a capture, and don't join a variable to it (`{{SESSION_DIR}}/{{NAME}}`): when a variable's value leads a gate's or action's command, or its `working_dir`, into a folder koto keeps session data or compiled templates in, or through a process path such as `/proc/self/cwd`, the tick stops with `precondition_failed` and nothing runs. No `when` clause sees it. Any other path is fine.
+
 A reference in a context gate's `key` is how you scope a context key to the session that owns it, so an action storing `{{SESSION_NAME}}-note` and a gate reading `key: "{{SESSION_NAME}}-note"` agree. In a `context-matches` `pattern`, the substituted value is escaped and matches itself -- the regex you wrote around it still works, but the value cannot contribute regex syntax of its own. A `children-complete` gate's `name_filter` resolves a reference too, which is how you scope a gate to your own fan-out: children spawned as `{{SESSION_NAME}}.research.1` are matched by `name_filter: "{{SESSION_NAME}}.research."`. It takes the plain form, since it is a name prefix rather than a shell word or a regex. If it resolves to an empty string the gate refuses with a reason instead of running -- an empty prefix would not narrow the gate, it would remove the filter and match every child of the parent.
 
 **A value may hold characters a context key may not, so choose key names that survive substitution.** The two grammars are different and are staying that way:

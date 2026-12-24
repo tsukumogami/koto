@@ -9,7 +9,9 @@ use crate::cache::sha256_hex;
 use crate::engine::persistence;
 use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 use crate::session::context::{ContextStore, KeyMeta, Manifest};
-use crate::session::validate::{validate_context_key, validate_session_id};
+use crate::session::validate::{
+    check_session_name, session_folder, shown_name, validate_context_key, validate_session_id,
+};
 use crate::session::{
     state_file_name, CheckedListing, SessionBackend, SessionError, SessionInfo, SessionLock,
 };
@@ -43,13 +45,102 @@ pub struct LocalBackend {
     journal_root: Option<PathBuf>,
 }
 
+/// A name `session`'s log or record holds that can't be a file or folder
+/// name ([`LocalBackend::recorded_path`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnusableRecordedName {
+    pub session: String,
+    /// Where the log or record holds it, such as `parent_workflow`.
+    pub place: &'static str,
+    pub name: String,
+}
+
+impl std::fmt::Display for UnusableRecordedName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "session '{}': the {} in its log, {}, isn't one koto gives a session, so it wasn't \
+             used in a path. Leave the session as it is, start a new one for the work, and check \
+             who can write to the store",
+            self.session,
+            self.place,
+            shown_name(&self.name)
+        )
+    }
+}
+
+impl std::error::Error for UnusableRecordedName {}
+
+/// The name of another session that `session`'s log holds at `place`, when
+/// it is one koto gives a session.
+///
+/// The store refuses any other name itself. A caller that needs the session
+/// asks this first, so its message says whose log holds the name and where.
+pub(crate) fn recorded_session_name<'a>(
+    session: &str,
+    place: &'static str,
+    name: &'a str,
+) -> Result<&'a str, UnusableRecordedName> {
+    if check_session_name(name).is_ok() {
+        return Ok(name);
+    }
+    Err(UnusableRecordedName {
+        session: session.to_string(),
+        place,
+        name: name.to_string(),
+    })
+}
+
+/// Check every session `session`'s log names that its commands go on to
+/// read or write: its parent and the children it registered. An empty
+/// parent counts as none, as it does wherever the field is read.
+pub(crate) fn check_recorded_sessions(
+    session: &str,
+    header: &StateFileHeader,
+    events: &[Event],
+) -> Result<(), UnusableRecordedName> {
+    if let Some(parent) = header.parent_workflow.as_deref().filter(|p| !p.is_empty()) {
+        recorded_session_name(session, "parent_workflow", parent)?;
+    }
+    for e in events {
+        if let EventPayload::ChildRegistered(r) = &e.payload {
+            recorded_session_name(session, "name of a registered child", &r.name)?;
+        }
+    }
+    Ok(())
+}
+
 impl LocalBackend {
+    /// `dir` joined with `name`, a session's name or id, or a file named
+    /// after one, that `session`'s log or record holds at `place`.
+    ///
+    /// A log can come from a bucket, so such a name is checked before it
+    /// becomes a path: it has to be one part, in the characters koto gives
+    /// names and ids, or the result could be a folder that isn't a
+    /// session's. A name a person or this machine's own listing gave uses
+    /// [`SessionBackend::session_dir`].
+    pub(crate) fn recorded_path(
+        session: &str,
+        place: &'static str,
+        dir: &Path,
+        name: &str,
+    ) -> Result<PathBuf, UnusableRecordedName> {
+        if !name.contains('/') && crate::session::object_names::is_plain(name) {
+            return Ok(dir.join(name));
+        }
+        Err(UnusableRecordedName {
+            session: session.to_string(),
+            place,
+            name: name.to_string(),
+        })
+    }
+
     /// Remove the session's directory and nothing else. The cloud backend's
     /// cleanup ends here: the staging a cloud replace keeps beside a name is
     /// that replace's to finish.
     pub(crate) fn remove_dir(&self, id: &str) -> anyhow::Result<()> {
         validate_session_id(id)?;
-        let dir = self.base_dir.join(id);
+        let dir = session_folder(&self.base_dir, id);
         if dir.exists() {
             crate::telemetry::before_session_removal(&dir);
             crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
@@ -112,7 +203,7 @@ impl LocalBackend {
 
     /// The path of `id`'s state log.
     pub(crate) fn state_path(&self, id: &str) -> PathBuf {
-        self.base_dir.join(id).join(state_file_name(id))
+        session_folder(&self.base_dir, id).join(state_file_name(id))
     }
 
     /// What runs after every committed append to `id`'s log, once the line
@@ -186,6 +277,7 @@ impl LocalBackend {
         timestamp: &str,
         wait: std::time::Duration,
     ) -> anyhow::Result<()> {
+        check_session_name(id)?;
         let path = self.state_path(id);
         let commit = if self.session_dir(id).is_dir() {
             let started = std::time::Instant::now();
@@ -220,7 +312,7 @@ impl LocalBackend {
 impl SessionBackend for LocalBackend {
     fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
         validate_session_id(id)?;
-        let dir = self.base_dir.join(id);
+        let dir = session_folder(&self.base_dir, id);
 
         // Ensure the koto root (~/.koto/ or KOTO_HOME) exists with
         // restricted permissions.
@@ -231,11 +323,11 @@ impl SessionBackend for LocalBackend {
     }
 
     fn session_dir(&self, id: &str) -> PathBuf {
-        self.base_dir.join(id)
+        session_folder(&self.base_dir, id)
     }
 
     fn exists(&self, id: &str) -> bool {
-        self.base_dir.join(id).join(state_file_name(id)).exists()
+        self.state_path(id).exists()
     }
 
     /// Remove the session, after the staging of every replace of it that
@@ -302,7 +394,8 @@ impl SessionBackend for LocalBackend {
     }
 
     fn append_header(&self, id: &str, header: &StateFileHeader) -> anyhow::Result<()> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        check_session_name(id)?;
+        let path = self.state_path(id);
         persistence::append_header(&path, header)
     }
 
@@ -312,7 +405,8 @@ impl SessionBackend for LocalBackend {
         payload: &EventPayload,
         timestamp: &str,
     ) -> anyhow::Result<()> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        check_session_name(id)?;
+        let path = self.state_path(id);
         let commit = persistence::append_event_tracked(&path, payload, timestamp)?;
         self.after_commit(id, payload, &commit);
         Ok(())
@@ -335,14 +429,16 @@ impl SessionBackend for LocalBackend {
     }
 
     fn read_events(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        check_session_name(id)?;
+        let path = self.state_path(id);
         let read = persistence::read_events(&path)?;
         note_id_read(&path, &read.0);
         Ok(read)
     }
 
     fn read_header(&self, id: &str) -> anyhow::Result<StateFileHeader> {
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        check_session_name(id)?;
+        let path = self.state_path(id);
         let header = persistence::read_header(&path)?;
         note_id_read(&path, &header);
         Ok(header)
@@ -363,7 +459,7 @@ impl SessionBackend for LocalBackend {
         // the same filesystem as the final target. Also ensures the .koto
         // root exists with restricted permissions.
         ensure_koto_root(&self.base_dir).map_err(SessionError::Other)?;
-        let session_dir = self.base_dir.join(id);
+        let session_dir = session_folder(&self.base_dir, id);
         fs::create_dir_all(&session_dir).map_err(|e| {
             SessionError::Io(std::io::Error::new(
                 e.kind(),
@@ -479,7 +575,7 @@ impl SessionBackend for LocalBackend {
         validate_session_id(from)?;
         validate_session_id(to)?;
 
-        let from_dir = self.base_dir.join(from);
+        let from_dir = session_folder(&self.base_dir, from);
         let from_state = from_dir.join(state_file_name(from));
 
         // Source must exist (directory + state file).
@@ -489,7 +585,7 @@ impl SessionBackend for LocalBackend {
             from
         );
 
-        let to_dir = self.base_dir.join(to);
+        let to_dir = session_folder(&self.base_dir, to);
 
         // Target must NOT exist (collision guard).
         anyhow::ensure!(!to_dir.exists(), "target session '{}' already exists", to);
@@ -537,7 +633,7 @@ impl SessionBackend for LocalBackend {
 
         validate_session_id(id).map_err(SessionError::Other)?;
 
-        let path = self.base_dir.join(id).join(state_file_name(id));
+        let path = self.state_path(id);
 
         // Open read-only so the lock can be acquired without mutating
         // the state file. The file must already exist; callers are
@@ -659,7 +755,7 @@ impl LocalBackend {
 
     /// Return the `ctx/` directory path for a session.
     fn ctx_dir(&self, session: &str) -> PathBuf {
-        self.base_dir.join(session).join(CTX_DIR)
+        session_folder(&self.base_dir, session).join(CTX_DIR)
     }
 
     /// Return the manifest path for a session's context store.
@@ -680,6 +776,7 @@ impl LocalBackend {
     /// Read the manifest, returning a default empty manifest if the file
     /// doesn't exist.
     pub(crate) fn read_manifest(&self, session: &str) -> anyhow::Result<Manifest> {
+        check_session_name(session)?;
         let path = self.manifest_path(session);
         match fs::read(&path) {
             Ok(data) => serde_json::from_slice(&data)
@@ -704,6 +801,7 @@ impl LocalBackend {
         key: &str,
         bound: usize,
     ) -> anyhow::Result<Option<crate::session::PrefixRead>> {
+        check_session_name(session)?;
         validate_context_key(key)?;
         let path = self.content_path(session, key);
 
@@ -847,6 +945,7 @@ impl LocalBackend {
         session: &str,
         f: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
+        check_session_name(session)?;
         let ctx_dir = self.ctx_dir(session);
         fs::create_dir_all(&ctx_dir)
             .with_context(|| format!("failed to create ctx directory: {}", ctx_dir.display()))?;
@@ -869,6 +968,7 @@ impl LocalBackend {
         wait: std::time::Duration,
         f: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<Option<T>> {
+        check_session_name(session)?;
         let ctx_dir = self.ctx_dir(session);
         fs::create_dir_all(&ctx_dir)
             .with_context(|| format!("failed to create ctx directory: {}", ctx_dir.display()))?;
@@ -891,6 +991,7 @@ impl LocalBackend {
         wait: std::time::Duration,
         f: impl FnOnce() -> anyhow::Result<T>,
     ) -> anyhow::Result<Result<T, LockHeld>> {
+        check_session_name(session)?;
         let ctx_dir = self.ctx_dir(session);
         fs::create_dir_all(&ctx_dir)
             .with_context(|| format!("failed to create ctx directory: {}", ctx_dir.display()))?;
@@ -1075,11 +1176,13 @@ impl LocalBackend {
         content: &[u8],
         writer: Option<&str>,
     ) -> anyhow::Result<()> {
+        check_session_name(session)?;
         if let Some(writer) = writer {
             crate::session::links::check_writer_key(key, writer)?;
         }
         crate::session::links::check_decision_key(key)?;
         validate_context_key(key)?;
+        crate::session::object_names::check_stored_key(session, key)?;
 
         let content_path = self.content_path(session, key);
         // Per-key advisory flock prevents concurrent writes to the same key.
@@ -1146,6 +1249,7 @@ impl ContextStore for LocalBackend {
     }
 
     fn get(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        check_session_name(session)?;
         validate_context_key(key)?;
 
         let content_path = self.content_path(session, key);
@@ -1167,6 +1271,7 @@ impl ContextStore for LocalBackend {
     }
 
     fn remove(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        check_session_name(session)?;
         crate::session::links::check_decision_key(key)?;
         validate_context_key(key)?;
 
@@ -1660,6 +1765,14 @@ pub(crate) fn ensure_koto_root(base_dir: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Joins in the store's files that are right as they are: a context key
+    /// and a file's name under it, and a key whose two names the function
+    /// checks just above.
+    const KNOWN_JOINS: &[&str] = &[
+        "format!(\"{key}/{name}\")",
+        "format!(\n            \"{anchor_prefix}/{anchor}/ctx/{}/{}/{workflow}\"",
+    ];
+
     use super::*;
     use tempfile::TempDir;
 
@@ -2011,6 +2124,119 @@ mod tests {
         assert!(backend.create("").is_err());
     }
 
+    /// Every function that takes a session's name, given one that isn't,
+    /// fails or finds nothing, and leaves the disk as it was.
+    #[test]
+    fn a_name_that_isnt_a_sessions_reads_and_writes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("sessions");
+        fs::create_dir_all(&base).unwrap();
+        let backend = test_backend(&base);
+        write_state_file(&base, "real", "2026-01-01T00:00:00Z");
+        let log = fs::read(base.join("real/koto-real.state.jsonl")).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(outside.join("ctx")).unwrap();
+        // A log and a manifest where each name would lead.
+        fs::write(tmp.path().join("koto-...state.jsonl"), &log).unwrap();
+        fs::write(outside.join("koto-o.state.jsonl"), &log).unwrap();
+        fs::create_dir_all(tmp.path().join("ctx")).unwrap();
+        for dir in [tmp.path(), &outside] {
+            fs::write(dir.join("ctx/manifest.json"), b"{\"keys\":{}}").unwrap();
+            fs::write(dir.join("ctx/k"), b"v").unwrap();
+        }
+        let all = || {
+            let mut out: Vec<PathBuf> = Vec::new();
+            let mut left = vec![tmp.path().to_path_buf()];
+            while let Some(d) = left.pop() {
+                for e in fs::read_dir(d).unwrap().flatten() {
+                    if e.path().is_dir() {
+                        left.push(e.path());
+                    }
+                    out.push(e.path());
+                }
+            }
+            out.sort();
+            out
+        };
+        let before = all();
+        let header = backend.read_header("real").unwrap();
+        let payload = EventPayload::WorkflowCancelled {
+            state: "s".into(),
+            reason: "r".into(),
+            replaced_by: None,
+            replaced_by_session_id: None,
+        };
+        for bad in [
+            "..",
+            ".",
+            "",
+            outside.to_str().unwrap(),
+            "../outside",
+            "a b",
+        ] {
+            assert!(!backend.exists(bad), "{bad:?}");
+            assert!(backend.create(bad).is_err(), "{bad:?}");
+            assert!(backend.cleanup(bad).is_err(), "{bad:?}");
+            assert!(backend.remove_dir(bad).is_err(), "{bad:?}");
+            assert!(backend.append_header(bad, &header).is_err(), "{bad:?}");
+            assert!(
+                backend
+                    .append_event(bad, &payload, "2026-01-01T00:00:00Z")
+                    .is_err(),
+                "{bad:?}"
+            );
+            assert!(backend.read_events(bad).is_err(), "{bad:?}");
+            assert!(backend.read_header(bad).is_err(), "{bad:?}");
+            assert!(backend.lock_state_file(bad).is_err(), "{bad:?}");
+            assert!(backend.add(bad, "k", b"x").is_err(), "{bad:?}");
+            assert!(backend.get(bad, "k").is_err(), "{bad:?}");
+            assert!(backend.remove(bad, "k").is_err(), "{bad:?}");
+            assert!(!backend.ctx_exists(bad, "k"), "{bad:?}");
+            assert!(backend.meta(bad, "k").is_none(), "{bad:?}");
+            assert!(
+                backend.list_keys(bad, None).map_or(true, |k| k.is_empty()),
+                "{bad:?}"
+            );
+            assert_eq!(all(), before, "{bad:?}");
+        }
+    }
+
+    /// The store's files make a session's path or object name only through
+    /// the functions that check the name. A line that joins one itself is
+    /// what a new function would add, so it fails here.
+    #[test]
+    fn no_store_function_joins_a_session_name_itself() {
+        let sources = [
+            ("local.rs", include_str!("local.rs")),
+            ("cloud.rs", include_str!("cloud.rs")),
+            ("sync.rs", include_str!("sync.rs")),
+        ];
+        let joined = regex::Regex::new(
+            r#"base_dir(\(\))?\s*\.join\((&?)(id|name|session|sid|child|parent)\)|format!\(\s*"\{(\w*)\}/\{(\w*)\}[/"]"#,
+        )
+        .unwrap();
+        for (file, text) in sources {
+            let code = ["\n#[cfg(test)]\nmod ", "\n#[cfg(test)]\npub(crate) mod "]
+                .iter()
+                .filter_map(|m| text.find(m))
+                .min()
+                .map_or(text, |end| &text[..end]);
+            for found in joined.find_iter(code) {
+                let from = code[..found.start()].rfind('\n').map_or(0, |i| i + 1);
+                let line = code[..from].matches('\n').count() + 1;
+                // The statement the match is in.
+                let rest = &code[found.start()..];
+                let said = &rest[..rest.find(';').unwrap_or(rest.len()).min(400)];
+                assert!(
+                    said.contains("session_part(")
+                        || KNOWN_JOINS.iter().any(|k| said.starts_with(k)),
+                    "src/session/{file}:{line} puts a name in a path or an object's name itself; \
+                     use session_folder or session_part: {said}"
+                );
+            }
+        }
+    }
+
     // -- scenario 3: validation accepts valid IDs --
 
     #[test]
@@ -2284,6 +2510,47 @@ mod tests {
     }
 
     // -- session_dir --
+
+    #[test]
+    fn a_recorded_name_is_one_part_in_the_characters_koto_uses() {
+        let dir = Path::new("/store");
+        let at = |name: &str| LocalBackend::recorded_path("s", "session_id", dir, name);
+        for good in [
+            "n",
+            "parent.child",
+            "n~2",
+            "N_r1",
+            "0a1b2c3d-0000-4000-8000-000000000000",
+            "koto-0a1b.json",
+        ] {
+            assert_eq!(at(good).unwrap(), dir.join(good));
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/etc",
+            "../up",
+            "n/ctx/evil",
+            "a/",
+            ".hidden",
+            "a\\b",
+            "a b",
+        ] {
+            let e = at(bad).unwrap_err();
+            assert_eq!(e.name, bad);
+            let said = e.to_string();
+            assert!(
+                said.contains("session 's'") && said.contains("session_id"),
+                "{said}"
+            );
+            assert!(said.contains("start a new one for the work"), "{said}");
+            assert!(
+                !said.contains("--keep") && !said.contains("replace"),
+                "{said}"
+            );
+        }
+    }
 
     #[test]
     fn session_dir_returns_correct_path() {
