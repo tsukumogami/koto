@@ -439,29 +439,24 @@ fn go_on_elsewhere(env: &Env, session: &str, next: &str) {
 fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
     // `second`'s links also show that `worker`'s run goes on, which keeps the
     // path by itself.
-    let damage: [(&str, i32, fn(&Env)); 3] = [
-        ("third's links", 2, |env| {
-            let links = env.sessions().join("third/ctx/koto/links/continues");
-            std::fs::remove_dir_all(&links).unwrap();
-            std::fs::write(&links, "").unwrap();
-        }),
-        ("second's links", 1, |env| {
-            let links = env.sessions().join("second/ctx/koto/links/continues");
-            std::fs::remove_dir_all(&links).unwrap();
-            std::fs::write(&links, "").unwrap();
-        }),
-        ("second's marker", 2, |env| {
-            cut(&env.sessions().join("second/ctx/koto/superseded-by"))
-        }),
-    ];
-    for (what, want, spoil) in damage {
+    for (what, want) in [
+        ("third/ctx/koto/links/continues", 2),
+        ("second/ctx/koto/links/continues", 1),
+        ("second/ctx/koto/superseded-by", 2),
+    ] {
         let env = chain();
         let q = env.raise("worker", "q1", "session:manager", &[]);
         go_on_elsewhere(&env, "worker", "second");
         go_on_elsewhere(&env, "second", "third");
         env.readdress(&q, "third", "person:owner");
         assert_eq!(needed(&env, "worker").0, 1, "{what}");
-        spoil(&env);
+        let path = env.sessions().join(what);
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path).unwrap();
+            std::fs::write(&path, "").unwrap();
+        } else {
+            cut(&path);
+        }
         env.say_ok(&q, "manager", "yes");
         let (code, text) = needed(&env, "worker");
         assert_eq!(code, want, "{what}: {text}");
