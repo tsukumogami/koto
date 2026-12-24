@@ -57,12 +57,14 @@ pub const SESSION_ENV_PREFIX: &str = "KOTO_SESSION_";
 /// `CARGO_INCREMENTAL`) would change every response a test compares. Every
 /// command built here has them removed; a test about them sets them on the
 /// command it gets back.
-pub const TICK_ENV_NAMES: [&str; 5] = [
+pub const TICK_ENV_NAMES: [&str; 7] = [
     "CARGO_BUILD_JOBS",
     "CARGO_INCREMENTAL",
     "RUSTUP_TOOLCHAIN",
     "GOMAXPROCS",
     "GOTOOLCHAIN",
+    "CARGO_TARGET_DIR",
+    "GOTMPDIR",
 ];
 
 /// The `KOTO_SESSION_*` names set in this process's environment, which a

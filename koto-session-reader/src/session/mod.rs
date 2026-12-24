@@ -81,6 +81,10 @@ impl SessionInfo {
 ///
 /// The naming convention (`koto-<id>.state.jsonl`) is a free function
 /// because it doesn't vary across backends.
+///
+/// An `id` that isn't a session's name gives a file name no file system
+/// takes ([`validate::session_part`]), so a log path or an object name built
+/// from one leads nowhere.
 pub fn state_file_name(id: &str) -> String {
-    format!("koto-{}.state.jsonl", id)
+    format!("koto-{}.state.jsonl", validate::session_part(id))
 }

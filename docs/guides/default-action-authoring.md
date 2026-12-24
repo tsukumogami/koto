@@ -367,7 +367,9 @@ run over record a new environment.
 
 **One tick can carry a toolchain or build setting without changing the record.** `koto next
 --tick-env NAME=VALUE` sets `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`,
-`GOMAXPROCS` (a positive whole number) or `GOTOOLCHAIN` (a toolchain name, not a path), and
+`GOMAXPROCS` (a positive whole number), `GOTOOLCHAIN` (a toolchain name, not a path),
+`CARGO_TARGET_DIR` or `GOTMPDIR` (each an absolute path to an existing directory the caller owns
+and can write to), and
 `koto next --tick-path DIR` puts a directory first on `PATH`, for the gates and actions that
 tick starts and no later tick's. No other name can be passed this way, and `DIR` must resolve
 under a root listed in the user config's `command_env.tick_path_roots` (empty by default) and
@@ -418,7 +420,7 @@ stderr), the response's `directive` opens with a note. It names what failed, the
 or, when nothing is missing, the `PATH` the command ran under, and the remedy:
 
 ```
-[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. To record this shell's values instead, run `koto session update demo --refresh-environment`.
+[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH "/home/dev/.nvm/versions/node/v20.1.0/bin". To record this shell's values instead, run `koto session update demo --refresh-environment`.
 ```
 
 A failing action is named as `the default action of state '<state>'`. Stale values with nothing
@@ -921,7 +923,7 @@ Ticking from a different tree is refused with `execution_anchor_mismatch` and ex
 directory the session is bound to:
 
 ```json
-{"error":{"code":"execution_anchor_mismatch","message":"workflow 'demo' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update demo --execution-dir <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_mismatch","message":"workflow 'demo' is bound to \"/home/dev/repo\"; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update demo --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 An anchor that no longer resolves on this machine is a different code, `execution_anchor_unresolvable`
