@@ -738,6 +738,87 @@ fn a_build_directory_that_is_not_a_usable_directory_is_refused() {
     assert!(env.of_type("wf", "command_env_override").is_empty());
 }
 
+/// A folder koto keeps session data or compiled templates in is refused as a
+/// build directory before anything runs, and so are a directory inside one and
+/// a process path, whether the value names it or reaches it through a link. A
+/// directory beside them is taken.
+#[test]
+fn a_build_directory_koto_keeps_its_own_data_in_is_refused() {
+    let env = Env::new();
+    env.init(
+        "wf",
+        &env.template("observe.md", &holding_template(OBSERVE_DIRS)),
+    );
+    let link = |at: PathBuf, to: &Path| {
+        std::os::unix::fs::symlink(to, &at).unwrap();
+        at
+    };
+    let outside = env.home().join("s3cret-outside");
+    std::fs::create_dir(&outside).unwrap();
+    let session = env.session_dir("wf");
+    let in_session = session.join("s3cret-inside");
+    std::fs::create_dir(&in_session).unwrap();
+    let koto_root = env.home().join("koto-root");
+    let sessions = koto_root.join("sessions");
+    let in_sessions = sessions.join("s3cret-later");
+    let cache = koto_root.join("cache");
+    let in_cache = cache.join("s3cret-inside");
+    for dir in [&in_sessions, &in_cache] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let kept = "koto keeps session data or compiled templates in";
+    let process = "goes through a process path";
+    let refused = [
+        (link(env.home().join("s3cret-to-session"), &session), kept),
+        (link(env.home().join("s3cret-to-inside"), &in_session), kept),
+        (link(env.home().join("s3cret-to-cache"), &in_cache), kept),
+        // Leads out of the session's folder, but the link itself is in it.
+        (link(session.join("s3cret-out"), &outside), kept),
+        (session, kept),
+        (in_session, kept),
+        (sessions, kept),
+        (in_sessions, kept),
+        (cache, kept),
+        (in_cache, kept),
+        // On Linux `/dev/fd` is itself a link, into `/proc/self`.
+        (PathBuf::from("/dev/fd"), process),
+        (
+            link(env.home().join("s3cret-to-fd"), Path::new("/dev/fd")),
+            process,
+        ),
+    ];
+    for name in ["CARGO_TARGET_DIR", "GOTMPDIR"] {
+        for (dir, why) in &refused {
+            let value = dir.to_str().unwrap();
+            let r = env.next(&[], "wf", &["--tick-env", &format!("{name}={value}")]);
+            assert_eq!(r.code, Some(2), "{name}={value}: {} {}", r.stdout, r.stderr);
+            let text = format!("{}{}", r.stdout, r.stderr);
+            assert!(
+                text.contains(name) && text.contains(why),
+                "{name}={value}: {text}"
+            );
+            assert!(!text.contains("s3cret"), "{name}={value}: {text}");
+            if *why == kept {
+                assert!(!text.contains(value), "{name}={value}: {text}");
+            }
+        }
+    }
+    assert_eq!(env.read_out("action.txt"), "");
+    assert_eq!(env.read_out("gate.txt"), "");
+    assert!(env.of_type("wf", "command_env_override").is_empty());
+
+    let arg = format!("CARGO_TARGET_DIR={}", outside.display());
+    let r = env.next(&[], "wf", &["--tick-env", &arg]);
+    assert!(r.success, "{}", r.stderr);
+    assert!(
+        env.read_out("action.txt")
+            .contains(outside.to_str().unwrap()),
+        "{}",
+        env.read_out("action.txt")
+    );
+}
+
 /// No root is configured by default, so `--tick-path` is refused, naming the
 /// config key; a directory outside every configured root is refused too.
 #[test]

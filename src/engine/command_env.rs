@@ -902,6 +902,11 @@ fn check_tick_env_value(name: &str, value: &str) -> Result<(), String> {
 /// build does. That doesn't cover a directory the user lets others write
 /// to, or a volume mounted `noowners`, where every file reads as the
 /// caller's. Links are followed, as the build would follow them.
+///
+/// A folder koto keeps session data or compiled templates in is refused, and
+/// so is anything inside one ([`crate::cache::in_bucket_filled_folder`]), and
+/// a path that goes through a process path ([`through_process_path`]). Both
+/// checks read the path as written and with its links followed.
 fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     if !dir.is_absolute() {
         return Err("the value is not an absolute path");
@@ -915,6 +920,15 @@ fn check_build_dir(dir: &Path) -> Result<(), &'static str> {
     };
     if !meta.is_dir() {
         return Err("the value names something that is not a directory");
+    }
+    if through_process_path(&dir.to_string_lossy()) {
+        return Err("the value goes through a process path, such as /proc/self or /dev/fd");
+    }
+    if crate::cache::in_bucket_filled_folder(dir) {
+        return Err(
+            "the value names a folder koto keeps session data or compiled templates in, or \
+             one inside it",
+        );
     }
     #[cfg(unix)]
     {
