@@ -219,9 +219,11 @@ pub fn successor_anchors(backend: &Backend, session: &str, also: Option<&str>) -
 /// anchor, or its anchor's record names no dispatcher.
 ///
 /// The prefix is where the lookup finds the dispatcher, since the record's
-/// may be wrong. Where a raise would leave that record as it is, the
-/// recorded place is returned instead: this one is written to another
-/// anchor, so it keeps to the same rule ([`StoreReads::kept_place`]).
+/// may be wrong. Where the lookup didn't settle that, the record is returned
+/// as written ([`StoreReads::kept_record`]), with no prefix when it has none:
+/// this one goes to another anchor, which would take the predecessor's own
+/// workspace for a given one. An anchor that isn't on this host is read the
+/// same way, though a raise here couldn't correct its record.
 pub fn predecessor_record(
     backend: &Backend,
     pred: &str,
@@ -240,8 +242,10 @@ pub fn predecessor_record(
     if seen.kind != SessionKind::Anchor {
         return Ok(None);
     }
-    let record = reads.kept_place(&at).or(seen.record);
-    Ok(record.map(|r| DispatcherRecord {
+    if let Some(kept) = reads.kept_record(&at) {
+        return Ok(Some(kept));
+    }
+    Ok(seen.record.map(|r| DispatcherRecord {
         prefix: Some(r.prefix).filter(|p| is_workspace_prefix(p)),
         name: r.name,
     }))

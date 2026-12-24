@@ -648,6 +648,10 @@ pub struct StoreReads<'a> {
     /// The anchors read so far whose dispatcher was found somewhere other
     /// than their record says.
     moved: RefCell<BTreeMap<Place, Moved>>,
+    /// The record, as written, of each anchor read so far whose dispatcher's
+    /// place no lookup settled well enough to write down
+    /// ([`StoreReads::kept_record`]).
+    kept: RefCell<BTreeMap<Place, DispatcherRecord>>,
 }
 
 /// An anchor's dispatcher, found by [`StoreReads`] in another workspace than
@@ -693,6 +697,7 @@ impl<'a> StoreReads<'a> {
             backend,
             unsettled: None,
             moved: RefCell::default(),
+            kept: RefCell::default(),
         }
     }
 
@@ -706,6 +711,7 @@ impl<'a> StoreReads<'a> {
             backend,
             unsettled: Some(RefCell::default()),
             moved: RefCell::default(),
+            kept: RefCell::default(),
         }
     }
 
@@ -828,10 +834,20 @@ impl<'a> StoreReads<'a> {
         let found = self
             .linked_id(anchor, &record.name)
             .and_then(|id| self.look_up(own, record, id));
+        let keep = || {
+            let mut kept = self.kept.borrow_mut();
+            kept.insert(anchor.clone(), record.clone());
+        };
         match found {
-            Ok(None) => recorded,
+            Ok(None) => {
+                keep();
+                recorded
+            }
             Ok(Some(found)) => {
                 if found.place != recorded {
+                    if found.keep.is_some() {
+                        keep();
+                    }
                     self.moved.borrow_mut().insert(
                         anchor.clone(),
                         Moved {
@@ -845,6 +861,7 @@ impl<'a> StoreReads<'a> {
                 found.place
             }
             Err(why) => {
+                keep();
                 if let Some(unsettled) = &self.unsettled {
                     unsettled.borrow_mut().insert(recorded.clone(), why);
                 }
@@ -864,14 +881,13 @@ impl<'a> StoreReads<'a> {
         Some(moved)
     }
 
-    /// The place `anchor`'s record names, when these reads found its
-    /// dispatcher elsewhere but the record is to be left as it is
-    /// ([`Found::keep`]).
-    pub fn kept_place(&self, anchor: &Place) -> Option<Place> {
-        let moved = self.moved.borrow();
-        let kept = moved.get(anchor).filter(|m| m.keep.is_some())?;
-        let prefix = kept.recorded.prefix_or(&anchor.prefix);
-        Some(Place::new(prefix, kept.recorded.name.clone()))
+    /// `anchor`'s record as written, when a lookup was needed and it found no
+    /// dispatcher, couldn't tell which session is meant, or found one the
+    /// record isn't corrected to ([`Found::keep`]). The place [`Seen::record`]
+    /// gives is then no better than the record, and for a record with no
+    /// prefix it is only the anchor's own, so neither is for writing down.
+    pub fn kept_record(&self, anchor: &Place) -> Option<DispatcherRecord> {
+        self.kept.borrow().get(anchor).cloned()
     }
 
     /// The prefix an open in workspace `own` records beside the dispatcher
@@ -901,6 +917,36 @@ impl<'a> StoreReads<'a> {
         };
         check_id(name, &found, id.as_deref())?;
         Ok(true)
+    }
+
+    /// `Err` when `session`'s own link leads to another session called
+    /// `found.name` than the one at `found`, and that other one exists: two
+    /// sessions of one name, reached by two ways. The text names both places.
+    /// A link with no recorded id, or one that can't be read, leads to none in
+    /// particular. Only a link whose id isn't `found`'s costs a lookup, and
+    /// one that fails is `Err` too.
+    pub fn link_agrees(&self, session: &Place, found: &Place) -> Result<(), String> {
+        let name = found.name.as_str();
+        let Some(id) = self.linked_id(session, name).ok().flatten() else {
+            return Ok(());
+        };
+        // A session that isn't there is no second one.
+        if self.read(found)?.is_none_or(|here| here.session_id == id) {
+            return Ok(());
+        }
+        let copies = self.copies(name, self.prefixes_held(name)?)?;
+        let linked = copies
+            .iter()
+            .find(|c| c.session_id == id && c.place != *found);
+        let Some(linked) = linked else {
+            return Ok(());
+        };
+        let why = format!(
+            "two sessions of that name were found, one in workspace {}, where the tree of '{}' \
+             leads, and one in workspace {}, which its own link recorded",
+            found.prefix, session.name, linked.place.prefix
+        );
+        Err(unsettled(name, why))
     }
 
     /// The session id `session`'s dispatched-by link to `peer` recorded:

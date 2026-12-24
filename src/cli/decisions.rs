@@ -453,7 +453,8 @@ fn own_dispatcher(
 /// session or anchor recipient is checked against the tree when the
 /// session's place is an anchor (the session is one, or an anchor holds
 /// it): it must reach the same root, or be the dispatcher the session's own
-/// link names ([`own_dispatcher`]), else exit 2 naming it. A person
+/// link names ([`own_dispatcher`]), else exit 2 naming it. When the two lead
+/// to different sessions of one name, it is refused as unreadable. A person
 /// recipient, and any recipient of a session no anchor holds, is taken as
 /// it is, under the rules that held before. A read that fails exits 3.
 /// Every refusal writes nothing and names `field` and the recipient.
@@ -559,18 +560,30 @@ fn route_recipient(
         };
     }
     let checked = route::check_named(&reads, &position, &name);
-    if matches!(checked, Err(RouteError::OutsideTree | RouteError::Unknown)) {
-        match own_dispatcher(backend, &reads, session, &name) {
+    match &checked {
+        // For an anchor itself the record counts: the id in its link is that
+        // of whatever session this host held under the name.
+        Ok(found) if start != position => {
+            if let Err(e) = reads.link_agrees(&start, found) {
+                unreadable(e);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => match own_dispatcher(backend, &reads, session, &name) {
+            // The link settles nothing about the anchor's record, so that
+            // stays as it is.
             Ok(true) => {
                 return Routed {
                     recipient: named.to_string(),
                     on_tree: false,
-                    moved: reads.moved(&position),
+                    moved: None,
                 }
             }
             Ok(false) => {}
+            // The tree's own failure is the first cause, and reported below.
+            Err(_) if matches!(e, RouteError::Unreadable(_)) => {}
             Err(e) => unreadable(e),
-        }
+        },
     }
     match checked {
         Ok(_) => Routed {
