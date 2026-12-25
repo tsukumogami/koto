@@ -319,7 +319,7 @@ fn judge(
     let backend = crate::session::Backend::Local(
         crate::session::local::LocalBackend::with_base_dir(base.to_path_buf()),
     );
-    let (items, responsibles) = items::judge_items(&backend, &under, &names, waits, &mut |s| {
+    let (items, responsibles) = items::judge_items(&backend, &under, waits, &mut |s| {
         items::responsible_name(&backend, s)
     });
 

@@ -584,6 +584,41 @@ fn a_link_to_nothing_under_the_path_counts() {
     assert_undecided(&env, "target", &unlisted("target"));
 }
 
+/// `ctx/koto` is a link to a folder that is there but holds no records, as
+/// an unmounted disk leaves one. Nothing else tells whether the session
+/// asked, so one that did and one that didn't count alike.
+#[test]
+fn a_link_to_an_empty_folder_counts_whoever_asked() {
+    for linked in ["asker", "other"] {
+        let env = strangers();
+        if linked == "asker" {
+            env.raise("asker", "q1", "session:target", &[]);
+        } else {
+            assert_not_needed(&env, "target");
+        }
+        let at = env.sessions().join(linked).join("ctx/koto");
+        if at.exists() {
+            std::fs::remove_dir_all(&at).unwrap();
+        }
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let empty = env.root.join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        std::os::unix::fs::symlink(&empty, &at).unwrap();
+        assert_undecided(&env, "target", &unlisted(linked));
+    }
+}
+
+/// `other` holds nothing but a stray file in `koto/packs`, which no question
+/// is ever kept in.
+#[test]
+fn a_stray_file_in_the_packs_area_hides_no_question() {
+    let env = strangers();
+    let packs = env.sessions().join("other/ctx/koto/packs");
+    std::fs::create_dir_all(&packs).unwrap();
+    std::fs::write(packs.join("stray"), b"x").unwrap();
+    assert_not_needed(&env, "target");
+}
+
 /// The line is cut at its end, so the session to look at stays whole.
 #[test]
 fn a_long_name_stays_whole_in_the_line() {

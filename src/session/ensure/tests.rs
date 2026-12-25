@@ -832,7 +832,7 @@ fn judged(t: &Tree, sessions: &[&str]) -> (Vec<String>, Option<String>) {
         .map(|n| n.to_string())
         .filter(|n| t.session_dir(n).exists())
         .collect();
-    let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
+    let (verdict, _) = items::judge_items(&t.backend, &names, &[], &mut |s| {
         items::responsible_name(&t.backend, s)
     });
     let kept = verdict.kept.into_iter().map(|k| k.session).collect();
@@ -1166,7 +1166,7 @@ fn ensure_and_needed_finish_inside_the_budget_on_fifty_sessions_and_five_hundred
     assert!(took < Duration::from_secs(10), "ensure took {took:?}");
 
     let started = Instant::now();
-    let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
+    let (verdict, _) = items::judge_items(&t.backend, &names, &[], &mut |s| {
         items::responsible_name(&t.backend, s)
     });
     let took = started.elapsed();

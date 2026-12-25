@@ -69,7 +69,9 @@
 //! listing, its unchecked mark, its reserved area, and each responsible
 //! session's entries are read at most once per call. A debug build prints
 //! one stderr line for each of those under `KOTO_TEST_NEEDED_READ_PROBE`,
-//! which the read-once tests count. When a question is judged, the names of
+//! which the read-once tests count. The decision areas of a session that
+//! succeeds one `koto session replace` sealed are listed again to compare the
+//! two. When a question is judged, the names of
 //! the directories the sessions' aimed records sit in are listed once too,
 //! and the check of a question that looks closed ([`left_out`]) may read a
 //! session's log, links, supersede marker and decisions again; none of these
@@ -162,7 +164,8 @@ pub(super) struct Refused {
     /// question.
     about: Option<Vec<Named>>,
     /// The sessions and anchors it may make a question wait on, or `None`
-    /// when that can't be told ([`asked::may_name`]).
+    /// when that can't be told ([`asked::may_name`]). Read, like
+    /// `recorders`, only for a record that isn't `copied`.
     names: Option<BTreeSet<String>>,
     /// The session ids it gives for the session that recorded it, with
     /// `None` for a file that gives none.
@@ -299,8 +302,8 @@ fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, B
             id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
             reason,
             about: file.and_then(named).map(|n| vec![n]),
-            names: file.and_then(asked::may_name),
-            recorders: file.map(asked::recorder_of).into_iter().collect(),
+            names: None,
+            recorders: BTreeSet::new(),
             newer: file.is_some_and(newer_format),
             copied: true,
         })
@@ -561,7 +564,9 @@ impl Grounds {
     }
 }
 
-/// The reads the rule makes, each at most once per call.
+/// The reads the rule makes, each at most once per call but for the
+/// successors of a replaced session, which [`Reads::heirs`] and
+/// [`Reads::read_replaced`] list again.
 pub(super) struct Reads<'a> {
     backend: &'a Backend,
     entries: BTreeMap<String, Result<Vec<Entry>, String>>,
@@ -594,7 +599,9 @@ impl<'a> Reads<'a> {
 
     /// `session`'s decision entries, read on first ask. `Err` when one of
     /// its decision areas exists and can't be listed; the line starts with
-    /// the session's name, which a cut at the end leaves whole.
+    /// the session's name, which a cut at the end leaves whole. For a session
+    /// `koto session replace` sealed it is `Err` until [`asked::look`] has
+    /// read it as one outside the path, and then what no successor holds.
     pub(super) fn entries(&mut self, session: &str) -> Result<&[Entry], String> {
         if !self.entries.contains_key(session) {
             probe("decisions", session);
@@ -606,6 +613,8 @@ impl<'a> Reads<'a> {
                      restore it: {} is a link to nothing",
                     ctx.display()
                 )),
+                // The store looks for the seal last, after listing every
+                // area, so this is all the session held.
                 Some(problem) if problem == REPLACED_PROBLEM => {
                     self.sealed.insert(session.to_string(), listing.found);
                     Err(format!(
@@ -831,8 +840,9 @@ impl<'a> Reads<'a> {
 
     /// Whether a finished replace moved `session` aside, to `<name>_r<k>`,
     /// and its successor is gone, as a finished run is removed. It is then
-    /// judged like any other session. One that a stopped replace left in its
-    /// place isn't.
+    /// judged like any other session. One still in its place isn't: `--as`
+    /// leaves it there, but so does a record left unfinished, and what is
+    /// left of the two looks the same.
     fn left_behind(&mut self, session: &str) -> bool {
         let aside = crate::session::links::supersede_fence(self.backend, session)
             .and_then(|f| Some(session.strip_prefix(&f.by)?.starts_with("_r")));
@@ -979,15 +989,13 @@ pub fn responsible_name(backend: &Backend, session: &str) -> Result<Option<Strin
 }
 
 /// Run the item rule over `under`, the sessions anchored under the path.
-/// `raisers` are other sessions that may hold a question naming one of
-/// them (every session in the graph `judge` built, by either route), and
-/// `waits` the index's rows. Neither has to be complete: every session here
-/// that holds decision areas is read too. `responsible`
-/// answers each session's responsible session, called once per session.
+/// `waits` are the index's rows, none by the full scan. They don't have to be
+/// complete: every session here that holds decision areas is read.
+/// `responsible` answers each session's responsible session, called once per
+/// session.
 pub fn judge_items(
     backend: &Backend,
     under: &[String],
-    raisers: &[String],
     waits: &[Wait],
     responsible: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
 ) -> (Verdict, BTreeMap<String, Result<Option<String>, String>>) {
@@ -1019,8 +1027,8 @@ pub fn judge_items(
     // The sessions whose own questions were read: one that can't be may be
     // open.
     let mut own_read: Vec<String> = Vec::new();
-    // The sessions under the path each of those asked for.
-    let mut asked_for: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // The sessions under the path the questions of each of those keep.
+    let mut keeps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Sessions a line has already been given for.
     let mut told: BTreeSet<String> = BTreeSet::new();
 
@@ -1035,8 +1043,7 @@ pub fn judge_items(
             match reads.entries(raiser) {
                 Ok(entries) => {
                     own_read.push(raiser.clone());
-                    let for_whom = asked_for.entry(raiser.clone()).or_default();
-                    for_whom.insert(s.clone());
+                    keeps.entry(raiser.clone()).or_default().insert(s.clone());
                     for e in entries {
                         if let Entry::Decision(b) = e {
                             if questions::is_question(b) {
@@ -1133,14 +1140,13 @@ pub fn judge_items(
             .iter()
             .filter(|w| under_set.contains(w.recipient.as_str()))
             .map(|w| w.raiser.clone())
-            .chain(raisers.iter().cloned())
             .collect();
         match asked::holding_records(local_of(backend).base_dir()) {
             Ok(held) => outside.extend(held),
             Err(e) => unread(&mut verdict, format!("the sessions can't be listed: {e}")),
         }
         outside.retain(|s| !under_set.contains(s.as_str()));
-        let found = asked::look(&mut reads, &under_set, &asked_for, &outside);
+        let found = asked::look(&mut reads, &under_set, &keeps, &outside);
         // Those that look closed are among them: the steps below judge that.
         for (to, identity, what, holder) in found.waiting {
             let waiting = candidates.entry(to).or_default();

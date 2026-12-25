@@ -50,8 +50,10 @@ pub(super) struct Asked {
 }
 
 /// The sessions in `base` that hold a decision area, or may: one whose areas
-/// can't be looked at is listed too, for its read to say why. Nothing is
-/// opened here.
+/// can't be looked at is listed too, for its read to say why. Both routes
+/// take this list, so they can't differ on whose records count. A session
+/// with `koto/packs/` alone isn't in it: no question is kept there. Nothing
+/// is opened here.
 pub(super) fn holding_records(base: &Path) -> std::io::Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(base)? {
@@ -63,12 +65,13 @@ pub(super) fn holding_records(base: &Path) -> std::io::Result<Vec<String>> {
         }
         let ctx = entry.path().join("ctx");
         // Through a link to nothing every area is "not found", so what isn't
-        // there is told from what a link hides.
-        let koto = ctx.join("koto");
-        let hidden = match std::fs::symlink_metadata(&koto) {
+        // there is told from what a link hides. koto takes no link for
+        // `koto`, and one to a folder without areas, such as the mount point
+        // of a disk that isn't mounted, hides as much.
+        let hidden = match std::fs::symlink_metadata(ctx.join("koto")) {
             Err(e) if absent(&e) => leads_nowhere(&ctx),
-            Ok(m) if m.file_type().is_symlink() => leads_nowhere(&koto),
-            _ => false,
+            Ok(m) => m.file_type().is_symlink(),
+            Err(_) => false,
         };
         let holds = hidden
             || [DECISIONS_AREA, AIMED_AREA, COPIES_AREA].iter().any(
@@ -114,9 +117,9 @@ fn waits_on(body: &DecisionBody) -> Option<(String, Key)> {
 /// The sessions and anchors the refused record in `file` may make a question
 /// wait on, or `None` when it can't be taken at its word: bytes that aren't
 /// JSON, a format version koto doesn't know, a body over the size limit, an
-/// id other than its file name, or a record that should name somebody and
-/// doesn't. A kind koto doesn't know counts for whoever it names in either
-/// field.
+/// id other than its file name, no kind, or a record that should name
+/// somebody and doesn't. A kind koto doesn't know counts for whoever it names
+/// in either field.
 pub(super) fn may_name(file: &Found) -> Option<BTreeSet<String>> {
     let bytes = file.bytes.as_ref()?.as_ref().ok()?;
     if bytes.len() > MAX_BODY_BYTES {
@@ -152,13 +155,13 @@ pub(super) fn recorder_of(file: &Found) -> Option<String> {
 
 /// Read `outside`, sessions not under the path, for the questions that wait
 /// on one of `under`. A question held by a session under the path isn't
-/// given: it keeps the path as that session's own. `own` gives, for each
-/// session whose own questions keep the path, the sessions there it asked for:
+/// given: it keeps the path as that session's own. `keeps` gives, for each
+/// session whose own questions keep the path, the sessions there they keep:
 /// itself, or later members of its run.
 pub(super) fn look(
     reads: &mut Reads,
     under: &BTreeSet<&str>,
-    own: &BTreeMap<String, BTreeSet<String>>,
+    keeps: &BTreeMap<String, BTreeSet<String>>,
     outside: &BTreeSet<String>,
 ) -> Asked {
     let mut asked = Asked::default();
@@ -166,9 +169,11 @@ pub(super) fn look(
         let doubt = match reads.entries(s).map(|_| ()) {
             Ok(()) => reads.hidden_name(s, under),
             Err(_) if reads.sealed.contains_key(s) => {
+                // A successor goes on with what the sealed session asked, so a
+                // question it lost keeps its directory as one it holds would.
                 let heirs = reads.read_replaced(s);
-                let kept: BTreeSet<&String> =
-                    heirs.iter().filter_map(|h| own.get(h)).flatten().collect();
+                let kept = heirs.iter().filter_map(|h| keeps.get(h)).flatten();
+                let kept: BTreeSet<&String> = kept.collect();
                 for to in &kept {
                     asked.waiting.extend(reads.questions_of(s, to));
                 }
