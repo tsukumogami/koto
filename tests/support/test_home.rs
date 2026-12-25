@@ -36,9 +36,10 @@
 //! Unix only: on Windows `dirs::home_dir` doesn't read `HOME`.
 //!
 //! A test that needs a `HOME` other than the process's sets it with
-//! [`HomeGuard`]. `cargo test` runs the tests of one binary on several
-//! threads of one process, and `HOME` belongs to the process, so the guard
-//! holds one lock, [`lock_home`], for as long as `HOME` is changed.
+//! [`HomeGuard`], or itself while it holds [`lock_home`]. `cargo test` runs
+//! the tests of one binary on several threads of one process, and `HOME`
+//! belongs to the process, so the guard holds that one lock for as long as
+//! `HOME` is changed.
 
 #![allow(dead_code)]
 
@@ -90,8 +91,9 @@ pub fn lock_home() -> MutexGuard<'static, ()> {
 
 /// Points `HOME` at a directory for one test, and restores it on drop, a
 /// panic's unwind included. Holds [`lock_home`] meanwhile, so tests that set
-/// `HOME` run one after another. A test that only reads `HOME` doesn't wait
-/// for it, and can see another test's.
+/// `HOME` run one after another. A test that uses `HOME` without setting it
+/// doesn't wait for the lock: it can see another test's `HOME` and write there,
+/// so point this at a directory that can be written to.
 pub struct HomeGuard {
     prev: Option<OsString>,
     // Released after `drop` below has restored `HOME`: a struct's fields are

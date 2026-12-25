@@ -2500,8 +2500,9 @@ mod tests {
     /// Without it they race each other under the parallel test runner:
     /// one test's `SetCwd` restore can land while another is mid-load.
     /// It is the lock every unit test that sets `HOME` takes, so these tests
-    /// don't race the ones in other modules either. Take it before the
-    /// guards below, so they restore what they changed while it is held.
+    /// don't race the others that set it. Take it before the guards below, so
+    /// they restore what they changed while it is held, and never beside
+    /// `HomeGuard`, which takes the same lock and would wait forever.
     fn process_env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::test_home::lock_home()
     }
