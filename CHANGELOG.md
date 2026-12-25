@@ -237,6 +237,18 @@ to `0.9.x`).
   object will notice it. Under the cloud backend the command now exits 3 when
   the bucket's list of links can't be read, and a `bucket not read` entry says
   when the bucket couldn't be asked.
+- **A program can answer a question whose options are only in its content
+  ([koto#1286](https://github.com/tsukumogami/koto/issues/1286)).**
+  `koto decisions answer --program <name> --option <label>` used to refuse a
+  question raised without recorded options. It now takes a label the
+  question's stored content offers, when that content matches the digest the
+  question was raised with. The answer carries the option and no `meaning`.
+  When the content is missing, unreadable, changed or offers no options, the
+  refusal says which. A need with recorded options is still answered by those
+  only. A prompt answer to a question without recorded options now waits its
+  turn with a program's answer to it, as one to a need with options does: if
+  another answer is still being recorded after ten seconds, it's refused with
+  `decision_write_failed`, nothing is written, and the command can be run again.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the
@@ -1047,6 +1059,10 @@ to `0.9.x`).
   another id no longer hides what the session recorded for others. All this
   holds from the path index and from a full scan, and a question the index
   never learned of is found too.
+- **On a question with no recorded options, a prompt answer replaces a
+  program's ([koto#1305](https://github.com/tsukumogami/koto/issues/1305)).**
+  On a question with no options on its record, a person's own answer at a
+  prompt replaces one given through a program.
 - **A `/clear` follows the anchor opened last
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
   linked to the one written to last, so resuming or correcting an older
