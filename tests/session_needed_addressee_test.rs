@@ -851,7 +851,8 @@ fn passed_up_from_a_replaced_session_with_a_damaged_log() {
 /// `solo` has nothing to do with the question passed on to `director`, whose
 /// raiser is gone. Decisions are numbered in each session, so `solo` holds
 /// one of the same number, and without its log koto refuses it. It says that
-/// `solo` made it, so it isn't the question, unless it can't be read.
+/// `solo` made it, so it isn't the question. One that doesn't say who made
+/// it may be.
 #[test]
 fn a_record_of_the_same_number_from_another_session_isnt_the_question() {
     let (env, q) = passed_up(None);
@@ -869,12 +870,14 @@ fn a_record_of_the_same_number_from_another_session_isnt_the_question() {
     damage(&env, "solo_r1", Log::Gone);
     assert_not_needed(&env, "director");
 
-    // A readable record of that number beside the damaged one, in a copy of
-    // another session's, doesn't speak for it.
+    // A record of that number that says who made it, copied from another
+    // session, doesn't speak for the one that doesn't.
     let copies = env.sessions().join("solo_r1/ctx/koto/copies/elsewhere");
     std::fs::create_dir_all(&copies).unwrap();
     std::fs::copy(&same, copies.join(&q.id)).unwrap();
-    std::fs::write(&same, "{").unwrap();
+    let mut b = body(&same);
+    b.as_object_mut().unwrap().remove("session");
+    put(&same, &b);
     assert_undecided(&env, "director", &astray("solo_r1", &q));
 }
 
