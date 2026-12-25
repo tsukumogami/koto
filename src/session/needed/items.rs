@@ -61,8 +61,9 @@
 //! A session outside the path whose records can't be read may have asked, or
 //! moved a question to, anybody. Then nothing can be decided either, for any
 //! path with a session under it that nothing else keeps, unless the refused
-//! record shows it names nobody under the path, or a session here holds all
-//! that a replaced one recorded ([`asked`]).
+//! record shows it names nobody under the path. A session `koto session
+//! replace` sealed is passed over only as far as a successor here holds the
+//! same records ([`asked`]).
 //!
 //! Every read here is local. In this rule each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
@@ -163,6 +164,8 @@ pub(super) struct Refused {
     /// The sessions and anchors it may make a question wait on, or `None`
     /// when that can't be told ([`asked::may_name`]).
     names: Option<BTreeSet<String>>,
+    /// The session ids it gives for the session that recorded it.
+    recorders: BTreeSet<String>,
     /// Whether its format version is one only a newer koto knows.
     newer: bool,
     /// Whether it was read from a copy: its number is then its recorder's,
@@ -273,6 +276,7 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
                         .collect::<Option<Vec<_>>>()
                         .filter(|n| !n.is_empty())
                         .map(|n| n.into_iter().flatten().collect()),
+                    recorders: files.iter().filter_map(|f| asked::recorder_of(f)).collect(),
                     newer: files.iter().any(|f| newer_format(f)),
                     copied: false,
                 })
@@ -294,6 +298,7 @@ fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, R
         reason,
         about: file.and_then(named).map(|n| vec![n]),
         names: file.and_then(asked::may_name),
+        recorders: file.and_then(asked::recorder_of).into_iter().collect(),
         newer: file.is_some_and(newer_format),
         copied: true,
     };
@@ -347,6 +352,7 @@ fn refused_copy(key: &CopyKey, bytes: &[u8]) -> Option<Refused> {
         reason,
         about: None,
         names: None,
+        recorders: BTreeSet::new(),
         newer,
         copied: true,
     })
@@ -434,6 +440,7 @@ impl CopySource for Copied<'_> {
                 reason: CopyKey::parse(key).err()?.to_string(),
                 about: None,
                 names: None,
+                recorders: BTreeSet::new(),
                 newer: false,
                 copied: true,
             })
@@ -558,11 +565,10 @@ pub(super) struct Reads<'a> {
     /// The records in `entries` koto refuses, and those in the copies a
     /// session holds, by that session.
     refused: BTreeMap<String, Vec<Refused>>,
-    /// What the sessions `koto session replace` sealed held: their entries
-    /// are read in their successors, never here.
+    /// What the sessions `koto session replace` sealed held. For one outside
+    /// the path, `entries` gets what no successor holds
+    /// ([`Reads::read_replaced`]).
     sealed: BTreeMap<String, Vec<Found>>,
-    /// Those of them read here after all ([`Reads::read_sealed`]).
-    unsealed: BTreeSet<String>,
     /// The sessions a verdict that a question is closed rests on, whose
     /// [`Reads::damage`] keeps it from being given.
     relied: BTreeSet<String>,
@@ -578,7 +584,6 @@ impl<'a> Reads<'a> {
             entries: BTreeMap::new(),
             refused: BTreeMap::new(),
             sealed: BTreeMap::new(),
-            unsealed: BTreeSet::new(),
             relied: BTreeSet::new(),
             holders: None,
         }
@@ -674,9 +679,9 @@ impl<'a> Reads<'a> {
     /// isn't all known, if it isn't.
     fn damage(&mut self, session: &str, grounds: &Grounds) -> Option<String> {
         let dir = crate::session::SessionBackend::session_dir(self.backend, session);
-        if crate::session::tombstone::is_replaced(&dir, session) && !self.unsealed.contains(session)
-        {
-            return self.lost_successor(session);
+        if crate::session::tombstone::is_replaced(&dir, session) && !self.left_behind(session) {
+            let lost = self.lost_successor(session);
+            return lost.or_else(|| self.refused_on(session, grounds));
         }
         if !is_session_entry(local_of(self.backend).base_dir(), session) {
             return Some(format!("session {session} has a directory but no log"));
@@ -819,6 +824,16 @@ impl<'a> Reads<'a> {
             }
         }
         None
+    }
+
+    /// Whether a finished replace moved `session` aside, to `<name>_r<k>`,
+    /// and its successor is gone, as a finished run is removed. It is then
+    /// judged like any other session. One that a stopped replace left in its
+    /// place isn't.
+    fn left_behind(&mut self, session: &str) -> bool {
+        let aside = crate::session::links::supersede_fence(self.backend, session)
+            .and_then(|f| Some(session.strip_prefix(&f.by)?.starts_with("_r")));
+        aside == Some(true) && self.heirs(session).is_empty()
     }
 
     /// Why the decisions of `session`, which `koto session replace` sealed,
@@ -1001,6 +1016,8 @@ pub fn judge_items(
     // The sessions whose own questions were read: one that can't be may be
     // open.
     let mut own_read: Vec<String> = Vec::new();
+    // The sessions under the path each of those asked for.
+    let mut asked_for: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // Sessions a line has already been given for.
     let mut told: BTreeSet<String> = BTreeSet::new();
 
@@ -1015,6 +1032,8 @@ pub fn judge_items(
             match reads.entries(raiser) {
                 Ok(entries) => {
                     own_read.push(raiser.clone());
+                    let for_whom = asked_for.entry(raiser.clone()).or_default();
+                    for_whom.insert(s.clone());
                     for e in entries {
                         if let Entry::Decision(b) = e {
                             if questions::is_question(b) {
@@ -1118,7 +1137,7 @@ pub fn judge_items(
             Err(e) => unread(&mut verdict, format!("the sessions can't be listed: {e}")),
         }
         outside.retain(|s| !under_set.contains(s.as_str()));
-        let found = asked::look(&mut reads, &under_set, &outside);
+        let found = asked::look(&mut reads, &under_set, &asked_for, &outside);
         // Those that look closed are among them: the steps below judge that.
         for (to, identity, what, holder) in found.waiting {
             let waiting = candidates.entry(to).or_default();
@@ -1184,6 +1203,10 @@ pub fn judge_items(
         }
         for holder in holders.by_target.get(&key.0).into_iter().flatten() {
             reads.rely(holder);
+        }
+        // The session that made this one, where its log doesn't say so.
+        for s in reads.refused_from(&key.0) {
+            reads.rely(&s);
         }
         let about: Vec<DecisionBody> = reads
             .entries

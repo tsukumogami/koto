@@ -60,10 +60,15 @@ fn start(env: &Env, session: &str, parent: Option<&str>) {
 }
 
 fn finish(env: &Env, session: &str) {
+    finish_in(env, session, session);
+}
+
+/// Finish `session`, which is anchored in the directory of `place`.
+fn finish_in(env: &Env, session: &str, place: &str) {
     let go = r#"{"go": "go"}"#;
     at(
         env,
-        session,
+        place,
         &["next", session, "--with-data", go, "--no-cleanup"],
     );
 }
@@ -369,8 +374,8 @@ fn an_unreadable_folder_may_hide_a_reversal_of_an_answer() {
 }
 
 /// A replaced session's decisions are read in its successor, so the sealed
-/// one holds nothing up while the successor can be read, and is read itself
-/// once the successor is gone.
+/// one holds nothing up while the successor holds them. What the successor
+/// lacks, or can't be read for, is read in the sealed one.
 #[test]
 fn a_replaced_raiser_is_read_in_its_successor() {
     let env = strangers();
@@ -385,19 +390,122 @@ fn a_replaced_raiser_is_read_in_its_successor() {
         let Some(_locked) = lock(own(&env, "asker")) else {
             return;
         };
-        let (code, text) = needed(&env, "target");
-        assert_eq!(code, 2, "{text}");
-        assert!(text.contains(&unlisted("asker")), "{text}");
+        assert_needed(&env, "target", &q);
     }
     // The successor lost the question, and then is gone altogether.
     std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
-    let lost = format!(
-        "session asker_r1 was replaced, and its decision {} isn't in its successor asker ",
-        q.id
-    );
-    assert_undecided(&env, "target", &lost);
+    assert_needed(&env, "target", &q);
     std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
     assert_needed(&env, "target", &q);
+}
+
+/// A successor under the path that lacks its own question, which the
+/// replaced session still holds. It asked somebody outside the path, whose
+/// answer is gone, so the question is open.
+#[test]
+fn a_successor_without_its_own_question_counts() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.say_ok(&q, "target", "yes");
+    // The successor is anchored where the replace is run.
+    std::fs::create_dir_all(dir(&env, "next")).unwrap();
+    at(&env, "next", &["session", "replace", "asker"]);
+    finish_in(&env, "asker", "next");
+    assert_not_needed(&env, "next");
+    std::fs::remove_dir_all(env.sessions().join("target")).unwrap();
+    let (code, text) = needed(&env, "next");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&q.identity()), "{text}");
+    std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
+    let (code, text) = needed(&env, "next");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&q.identity()), "{text}");
+}
+
+/// The same for a run that goes on from the successor: what an earlier member
+/// of the run asked keeps the later one's directory.
+#[test]
+fn a_run_whose_replaced_member_lacks_its_question_counts() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.say_ok(&q, "target", "yes");
+    env.ok(&["session", "replace", "asker"]);
+    std::fs::create_dir_all(dir(&env, "later")).unwrap();
+    let template = env.root.join("work.md");
+    let mut args = vec!["init", "later", "--template", template.to_str().unwrap()];
+    args.extend_from_slice(&["--continues", "asker", "--supersede"]);
+    at(&env, "later", &args);
+    finish(&env, "later");
+    assert_not_needed(&env, "later");
+    std::fs::remove_dir_all(env.sessions().join("target")).unwrap();
+    std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
+    let (code, text) = needed(&env, "later");
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&q.identity()), "{text}");
+}
+
+/// The replaced session's question is closed by what was recorded since,
+/// though its successor lacks the question: an answer in the session it
+/// asked, or a withdrawal only the successor holds.
+#[test]
+fn a_question_closed_since_the_replace_isnt_open_for_ever() {
+    for withdrawn in [false, true] {
+        let env = strangers();
+        let q = env.raise("asker", "q1", "session:target", &[]);
+        let closing = if withdrawn {
+            env.withdraw(&q, "asker", "no longer needed")
+        } else {
+            env.say_ok(&q, "target", "yes")
+        };
+        std::fs::create_dir_all(dir(&env, "next")).unwrap();
+        at(&env, "next", &["session", "replace", "asker"]);
+        finish_in(&env, "asker", "next");
+        // The file of the record that closes the question, in `holder`.
+        let file = |holder: &str| {
+            let aimed = env.aimed(holder, &q, &closing);
+            if aimed.is_file() {
+                aimed
+            } else {
+                own(&env, holder).join(&closing)
+            }
+        };
+        if withdrawn {
+            std::fs::remove_file(file("asker_r1")).unwrap();
+        }
+        std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
+        assert_not_needed(&env, "target");
+        assert_not_needed(&env, "next");
+        let holder = if withdrawn { "asker" } else { "target" };
+        std::fs::remove_file(file(holder)).unwrap();
+        assert_needed(&env, "target", &q);
+    }
+}
+
+/// Only the replaced session still holds a record that a newer koto may take
+/// for one that opens the question again: of a later kind, or with a later
+/// outcome of a kind this koto knows.
+#[test]
+fn a_successor_without_a_record_of_a_later_kind_counts() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    let answer = env.say_ok(&q, "target", "yes");
+    env.ok(&["session", "replace", "other"]);
+    assert_not_needed(&env, "target");
+    let mut b = body(&env.aimed("target", &q, &answer));
+    b["id"] = "000000000005".into();
+    b["session"]["name"] = "other".into();
+    b["session"]["id"] = session_id(&env, "other_r1").into();
+    let path = aimed_folder(&env, "other_r1", &q.session_id).join("000000000005");
+    for (kind, outcome) in [("later-kind", "reopened"), ("moot", "later-outcome")] {
+        b["kind"] = kind.into();
+        b["outcome"] = outcome.into();
+        std::fs::write(&path, serde_json::to_vec(&b).unwrap()).unwrap();
+        let line = format!(
+            "decision 000000000005 in session other_r1 on question {} ",
+            q.identity()
+        );
+        assert_undecided(&env, "target", &line);
+    }
 }
 
 /// The usual end of a replaced session: its successor finishes and is
@@ -692,8 +800,231 @@ fn passed_up_from_a_session_with_no_log_and_a_damaged_question() {
     let mut b = body(&path);
     b.as_object_mut().unwrap().remove("time");
     put(&path, &b);
-    let lost = format!("session worker has no readable log or decision {}", q.id);
-    assert_undecided(&env, "director", &lost);
+    assert_undecided(&env, "director", &astray("worker", &q));
+}
+
+/// What the line says of a session that holds `q` where koto can't take it.
+fn astray(session: &str, q: &Q) -> String {
+    format!("session {session} may hold decision {}, a question ", q.id)
+}
+
+/// Give the header of `session`'s log another session id.
+fn give_another_id(env: &Env, session: &str) {
+    let log = env
+        .sessions()
+        .join(format!("{session}/koto-{session}.state.jsonl"));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let (header, rest) = text.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    header["session_id"] = "00000000-0000-4000-8000-000000000000".into();
+    std::fs::write(&log, format!("{header}\n{rest}")).unwrap();
+}
+
+/// `worker`'s log gives another id, so koto refuses the question it holds.
+#[test]
+fn passed_up_from_a_session_whose_log_gives_another_id() {
+    let (env, q) = passed_up(None);
+    assert_needed(&env, "director", &q);
+    give_another_id(&env, "worker");
+    assert_undecided(&env, "director", &astray("worker", &q));
+    // Nothing was passed on to `lead`.
+    assert_not_needed(&env, "lead");
+}
+
+/// `worker` was replaced and its successor is gone. Its log is what lets it
+/// be read itself; without it, or with another id in it, the question is
+/// still there to be seen.
+#[test]
+fn passed_up_from_a_replaced_session_with_a_damaged_log() {
+    for gone in [true, false] {
+        let (env, q) = passed_up(None);
+        // koto replaces no session with an open question.
+        let answer = env.say_ok(&q, "director", "yes");
+        env.ok(&["session", "replace", "worker"]);
+        std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
+        assert_not_needed(&env, "director");
+        std::fs::remove_file(env.aimed("director", &q, &answer)).unwrap();
+        assert_needed(&env, "director", &q);
+        if gone {
+            let log = env.sessions().join("worker_r1/koto-worker_r1.state.jsonl");
+            std::fs::remove_file(log).unwrap();
+        } else {
+            give_another_id(&env, "worker_r1");
+        }
+        assert_undecided(&env, "director", &astray("worker_r1", &q));
+        assert_not_needed(&env, "lead");
+    }
+}
+
+// A replaced session with its successor here, in every state of three things:
+// the replaced session's log, what it recorded, and whether the successor
+// holds that too. No state may end in a wrong "not needed".
+
+/// The state of a replaced session's log.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Log {
+    There,
+    Gone,
+    AnotherId,
+}
+
+/// Every state of the log, each with the successor holding the record and
+/// without.
+const CELLS: [(Log, bool); 6] = [
+    (Log::There, true),
+    (Log::There, false),
+    (Log::Gone, true),
+    (Log::Gone, false),
+    (Log::AnotherId, true),
+    (Log::AnotherId, false),
+];
+
+fn damage(env: &Env, session: &str, log: Log) {
+    let file = env
+        .sessions()
+        .join(format!("{session}/koto-{session}.state.jsonl"));
+    match log {
+        Log::There => {}
+        Log::Gone => std::fs::remove_file(file).unwrap(),
+        Log::AnotherId => give_another_id(env, session),
+    }
+}
+
+/// Replace `session`, with the flags in `new`, by a finished `successor`
+/// anchored in `next`, a directory of its own. Its open question was answered
+/// by `answerer`, since koto replaces no session with one, and the answer is
+/// deleted again.
+fn replaced_with_an_open_question(
+    env: &Env,
+    session: &str,
+    q: &Q,
+    answerer: &str,
+    new: &[&str],
+    successor: &str,
+) {
+    let answer = env.say_ok(q, answerer, "yes");
+    std::fs::create_dir_all(dir(env, "next")).unwrap();
+    let mut args = vec!["session", "replace", session];
+    args.extend_from_slice(new);
+    at(env, "next", &args);
+    finish_in(env, successor, "next");
+    std::fs::remove_file(env.aimed(answerer, q, &answer)).unwrap();
+}
+
+/// The exit code a cell must give when the record is an open question: it is
+/// read where it can be, and otherwise nothing is decided.
+fn expected((log, held): (Log, bool)) -> i32 {
+    if held || log == Log::There {
+        1
+    } else {
+        2
+    }
+}
+
+fn assert_code(env: &Env, session: &str, cell: (Log, bool), code: i32) {
+    let (got, text) = needed(env, session);
+    assert_eq!(got, code, "{cell:?}, asked about {session}: {text}");
+}
+
+/// Its own question, asked about the session that was asked and about the
+/// successor's directory.
+#[test]
+fn every_state_of_a_replaced_sessions_own_question() {
+    for cell in CELLS {
+        let env = strangers();
+        let q = env.raise("asker", "q1", "session:target", &[]);
+        replaced_with_an_open_question(&env, "asker", &q, "target", &[], "asker");
+        if !cell.1 {
+            std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
+        }
+        damage(&env, "asker_r1", cell.0);
+        assert_code(&env, "target", cell, expected(cell));
+        assert_code(&env, "next", cell, expected(cell));
+    }
+}
+
+/// The same with a successor under another name, which only the ids tie to
+/// the replaced session. That one keeps its name, which its records give too,
+/// so with its log gone koto still takes them for its own.
+#[test]
+fn every_state_of_a_question_whose_successor_has_another_name() {
+    for cell in CELLS {
+        let env = strangers();
+        let q = env.raise("asker", "q1", "session:target", &[]);
+        let new = ["--as", "heir"];
+        replaced_with_an_open_question(&env, "asker", &q, "target", &new, "heir");
+        if !cell.1 {
+            std::fs::remove_file(own(&env, "heir").join(&q.id)).unwrap();
+        }
+        damage(&env, "asker", cell.0);
+        let code = if cell.0 == Log::Gone {
+            1
+        } else {
+            expected(cell)
+        };
+        assert_code(&env, "target", cell, code);
+        assert_code(&env, "next", cell, code);
+    }
+}
+
+/// Its question, passed on by the session it asked.
+#[test]
+fn every_state_of_a_replaced_sessions_question_that_was_passed_on() {
+    for cell in CELLS {
+        let (env, q) = passed_up(None);
+        replaced_with_an_open_question(&env, "worker", &q, "director", &[], "worker");
+        if !cell.1 {
+            std::fs::remove_file(own(&env, "worker").join(&q.id)).unwrap();
+        }
+        damage(&env, "worker_r1", cell.0);
+        assert_code(&env, "director", cell, expected(cell));
+        assert_not_needed(&env, "lead");
+    }
+}
+
+/// A record of a kind koto doesn't know about its answered question, which a
+/// newer koto may take for one that opens it again.
+#[test]
+fn every_state_of_a_replaced_sessions_record_of_unknown_kind() {
+    for cell in CELLS {
+        let env = strangers();
+        let q = env.raise("asker", "q1", "session:target", &[]);
+        let answer = env.say_ok(&q, "target", "yes");
+        std::fs::create_dir_all(dir(&env, "next")).unwrap();
+        at(&env, "next", &["session", "replace", "asker"]);
+        finish_in(&env, "asker", "next");
+        let mut b = body(&env.aimed("target", &q, &answer));
+        b["id"] = "000000000005".into();
+        b["session"]["name"] = "asker".into();
+        b["session"]["id"] = q.session_id.clone().into();
+        b["kind"] = "later-kind".into();
+        let holders: &[&str] = if cell.1 {
+            &["asker_r1", "asker"]
+        } else {
+            &["asker_r1"]
+        };
+        for holder in holders {
+            env.plant(holder, &q, "000000000005", &b);
+        }
+        damage(&env, "asker_r1", cell.0);
+        assert_code(&env, "target", cell, 2);
+        assert_code(&env, "next", cell, 2);
+    }
+}
+
+/// A known limit, not what is wanted (koto#1269): only a session's log says
+/// where it is anchored, so without it nothing ties its own open question to
+/// its own directory. The directory of the session it asked is still kept.
+#[test]
+fn a_session_without_its_log_doesnt_keep_its_own_directory() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    finish(&env, "asker");
+    let (code, text) = needed(&env, "asker");
+    assert_eq!(code, 1, "{text}");
+    damage(&env, "asker", Log::Gone);
+    assert_not_needed(&env, "asker");
+    assert_needed(&env, "target", &q);
 }
 
 // What the index route reads.

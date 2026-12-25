@@ -16,6 +16,12 @@
 //! known, so the path isn't released on them. The line for that starts with
 //! the session's name: `Answer::line` cuts a long line at its end, and the
 //! name is what somebody needs to find the damage.
+//!
+//! `koto session replace` seals a session and copies its records to a
+//! successor. A record of the sealed one is left out only when a successor
+//! here holds the same bytes; every other one is read like any session's. And
+//! a log that is gone, or gives another id, hides no record: who recorded one
+//! is taken from the record too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -25,16 +31,19 @@ use crate::decisions::body::{DecisionBody, Recipient, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::what_of;
 use crate::decisions::questions;
 use crate::decisions::read::{self, Entry};
-use crate::decisions::store::{Found, Listing};
+use crate::decisions::store::{Area, Found, Listing};
 use crate::decisions::{AIMED_AREA, COPIES_AREA, DECISIONS_AREA, FORMAT_VERSION};
+
+/// A session or anchor under the path, the identity of a question that keeps
+/// it, what the question is, and a session outside the path that holds it.
+type Waiting = (String, String, &'static str, String);
 
 /// The questions found, and what kept others from being found.
 #[derive(Default)]
 pub(super) struct Asked {
-    /// Each session or anchor under the path a question names, with the
-    /// question's identity, what it is, and a session outside the path that
-    /// holds it.
-    pub(super) waiting: BTreeSet<(String, String, &'static str, String)>,
+    /// The questions that wait on somebody under the path, and those a
+    /// session there asked that only the one it replaced still holds.
+    pub(super) waiting: BTreeSet<Waiting>,
     /// The sessions whose records may hide such a question, each with the
     /// line that says so.
     pub(super) doubts: Vec<(String, String)>,
@@ -133,25 +142,43 @@ fn names_one(names: Option<&BTreeSet<String>>, under: &BTreeSet<&str>) -> bool {
     names.is_none_or(|names| names.iter().any(|n| under.contains(n.as_str())))
 }
 
-/// Whether the record in `file` may open again a question that reads closed:
-/// a reversal, or an answer later than the one a question was settled on.
-fn may_reopen(file: &Found) -> bool {
-    let bytes = file.bytes.as_ref().and_then(|b| b.as_ref().ok());
-    bytes
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-        .is_none_or(|body| matches!(body["kind"].as_str(), Some("answer" | "reverse") | None))
+/// The session id the record in `file` gives for the session that recorded
+/// it, whether or not koto takes the record.
+pub(super) fn recorder_of(file: &Found) -> Option<String> {
+    let bytes = file.bytes.as_ref()?.as_ref().ok()?;
+    let body: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    body["session"]["id"].as_str().map(str::to_string)
 }
 
 /// Read `outside`, sessions not under the path, for the questions that wait
 /// on one of `under`. A question held by a session under the path isn't
-/// given: it keeps the path as that session's own.
-pub(super) fn look(reads: &mut Reads, under: &BTreeSet<&str>, outside: &BTreeSet<String>) -> Asked {
+/// given: it keeps the path as that session's own. `own` gives, for each
+/// session whose own questions keep the path, the sessions there it asked for:
+/// itself, or later members of its run.
+pub(super) fn look(
+    reads: &mut Reads,
+    under: &BTreeSet<&str>,
+    own: &BTreeMap<String, BTreeSet<String>>,
+    outside: &BTreeSet<String>,
+) -> Asked {
     let mut asked = Asked::default();
     for s in outside {
         let doubt = match reads.entries(s).map(|_| ()) {
             Ok(()) => reads.hidden_name(s, under),
-            Err(_) if reads.read_sealed(s) => reads.hidden_name(s, under),
-            Err(_) if reads.sealed.contains_key(s) => reads.not_carried_over(s, under),
+            Err(_) if reads.sealed.contains_key(s) => {
+                let heirs = reads.read_replaced(s);
+                let kept: BTreeSet<&String> =
+                    heirs.iter().filter_map(|h| own.get(h)).flatten().collect();
+                for to in &kept {
+                    asked.waiting.extend(reads.questions_of(s, to));
+                }
+                if kept.is_empty() {
+                    reads.hidden_name(s, under)
+                } else {
+                    // Any record the successor lacks may be its question.
+                    reads.refused_line(s, |_| true)
+                }
+            }
             Err(why) => Some(why),
         };
         asked.doubts.extend(doubt.map(|why| (s.clone(), why)));
@@ -204,10 +231,10 @@ pub(super) fn look(reads: &mut Reads, under: &BTreeSet<&str>, outside: &BTreeSet
                 key.1
             );
             asked.doubts.push((s, why));
-        } else if let Some(s) = reads.unnamed_with(&key.1) {
+        } else if let Some(s) = reads.astray(&key) {
             let why = format!(
-                "session {s} has no readable log or decision {}, which may be the \
-                 question passed on to {to}; restore both",
+                "session {s} may hold decision {}, a question passed on to {to}, but koto \
+                 can't take it as its own; restore its log and that decision",
                 key.1
             );
             asked.doubts.push((s, why));
@@ -225,37 +252,40 @@ impl Reads<'_> {
         holders.get(id).cloned().unwrap_or_default()
     }
 
-    /// A session here whose id can't be read, holding a record `id` of its
-    /// own that koto refuses.
-    fn unnamed_with(&self, id: &str) -> Option<String> {
-        let refused = |r: &Refused| !r.copied && r.id.as_deref() == Some(id);
-        let mut holders = self.refused.iter().filter(|(_, r)| r.iter().any(refused));
-        holders
-            .find(|(s, _)| read::local_session_id(self.backend, s).is_none())
-            .map(|(s, _)| s.clone())
+    /// A session here that may hold the decision `key`, though koto refuses
+    /// the record there. The record names the session id it was made under,
+    /// so a log that is gone, or a header that gives another id, hides
+    /// nothing. In a session whose own id can't be read, a refused record of
+    /// that number counts whatever id it gives.
+    fn astray(&self, key: &Key) -> Option<String> {
+        let mut holders = self.refused.iter().filter(|(s, records)| {
+            let mut own = records
+                .iter()
+                .filter(|r| !r.copied && r.id.as_ref() == Some(&key.1));
+            own.any(|r| {
+                r.recorders.contains(&key.0) || read::local_session_id(self.backend, s).is_none()
+            })
+        });
+        holders.next().map(|(s, _)| s.clone())
     }
 
-    /// Read what `session` held when `koto session replace` sealed it, once
-    /// the replace is finished and only sessions replaced themselves hold its
-    /// records: its successor was removed, as a finished run is. What it asked
-    /// is then judged like any other session's. False, with nothing read,
-    /// otherwise. A finished replace has moved it aside, to `<name>_r<k>`.
-    fn read_sealed(&mut self, session: &str) -> bool {
-        let Some(found) = self.sealed.get(session).cloned() else {
-            return false;
-        };
-        let aside = crate::session::links::supersede_fence(self.backend, session)
-            .and_then(|f| Some(session.strip_prefix(&f.by)?.starts_with("_r")));
-        let Some(id) = read::local_session_id(self.backend, session) else {
-            return false;
-        };
-        let backend = self.backend;
-        let live = |s: &String| {
-            let dir = crate::session::SessionBackend::session_dir(backend, s);
-            !crate::session::tombstone::is_replaced(&dir, s)
-        };
-        if aside != Some(true) || self.holding(&id).iter().any(live) {
-            return false;
+    /// Read those records of `session`, which `koto session replace` sealed,
+    /// that no successor here holds as they were, like the records of any
+    /// other session. Those are all of them once the successor is gone, and
+    /// when the replace was stopped before there was one. Gives the
+    /// successors.
+    fn read_replaced(&mut self, session: &str) -> Vec<String> {
+        let mut found = self.sealed.get(session).cloned().unwrap_or_default();
+        let heirs = self.heirs(session);
+        for heir in &heirs {
+            let ctx = local_of(self.backend).ctx_path(heir);
+            let there = crate::decisions::store::list_local(&ctx).found;
+            // A replace carries the files over as they are.
+            let held = |f: &Found| {
+                matches!(f.bytes, Some(Ok(_)))
+                    && there.iter().any(|g| g.name == f.name && g.bytes == f.bytes)
+            };
+            found.retain(|f| !held(f));
         }
         let listing = Listing {
             found,
@@ -263,8 +293,58 @@ impl Reads<'_> {
         };
         let entries = self.read_listed(session, listing);
         self.entries.insert(session.to_string(), Ok(entries));
-        self.unsealed.insert(session.to_string());
-        true
+        heirs
+    }
+
+    /// The sessions here that took over the records of `session`, which was
+    /// sealed: those that say they hold its id, and whose own records can be
+    /// listed. Its records give that id too, so its log isn't needed. A
+    /// session that was itself replaced since is none.
+    pub(super) fn heirs(&mut self, session: &str) -> Vec<String> {
+        let backend = self.backend;
+        let mut ids: BTreeSet<String> = read::local_session_id(backend, session)
+            .into_iter()
+            .collect();
+        let sealed = self.sealed.get(session).into_iter().flatten();
+        // One in `koto/copies/` was recorded by somebody else.
+        let recorded = sealed.filter(|f| !matches!(f.area, Area::Copies(_)));
+        ids.extend(recorded.filter_map(recorder_of));
+        let mut heirs: BTreeSet<String> = BTreeSet::new();
+        for id in &ids {
+            heirs.extend(self.holding(id));
+        }
+        heirs.retain(|s| {
+            let ctx = local_of(backend).ctx_path(s);
+            s != session && crate::decisions::store::list_local(&ctx).problem.is_none()
+        });
+        heirs.into_iter().collect()
+    }
+
+    /// The questions read in `session` as ones that keep `to`: a successor of
+    /// `session` that asked for `to` lacks them.
+    fn questions_of(&self, session: &str, to: &str) -> Vec<Waiting> {
+        let read = self.entries.get(session).into_iter().flatten().flatten();
+        read.filter_map(|e| match e {
+            Entry::Decision(b) if questions::is_question(b) => Some((
+                to.to_string(),
+                questions::identity(b),
+                what_of(b),
+                session.to_string(),
+            )),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The sessions holding a record koto refuses that the session with id
+    /// `id` made, by what the record says.
+    pub(super) fn refused_from(&self, id: &str) -> Vec<String> {
+        let holds = |records: &[Refused]| {
+            let mut own = records.iter().filter(|r| !r.copied);
+            own.any(|r| r.recorders.contains(id))
+        };
+        let holders = self.refused.iter().filter(|(_, records)| holds(records));
+        holders.map(|(s, _)| s.clone()).collect()
     }
 
     /// The line for a record of `session`'s that koto refuses and that may
@@ -273,8 +353,14 @@ impl Reads<'_> {
     /// question copied there, and the rules in [`super`] judge that. What a
     /// replace copied into `koto/copies/` is a record like any other.
     fn hidden_name(&self, session: &str, under: &BTreeSet<&str>) -> Option<String> {
-        let may = |r: &&Refused| !r.copied && names_one(r.names.as_ref(), under);
-        let r = self.refused.get(session)?.iter().find(may)?;
+        self.refused_line(session, |r| names_one(r.names.as_ref(), under))
+    }
+
+    /// The line for the first record of `session`'s own that koto refuses and
+    /// that `counts`.
+    fn refused_line(&self, session: &str, counts: impl Fn(&Refused) -> bool) -> Option<String> {
+        let mut records = self.refused.get(session)?.iter();
+        let r = records.find(|r| !r.copied && counts(r))?;
         // A file whose name isn't a decision id: the reason starts with it.
         let Some(which) = r.id.as_deref() else {
             return Some(format!(
@@ -292,48 +378,5 @@ impl Reads<'_> {
              {helps}: {}",
             r.reason
         ))
-    }
-
-    /// The line for `session`, which `koto session replace` sealed, unless a
-    /// session here that can be read holds every record of it that may make a
-    /// question wait on one of `under`, or open one again. A replace carries
-    /// the files over as they are, so they are compared byte for byte. When
-    /// one that can be read lacks some, the line names the first. With none
-    /// here, what may open a question again is [`Reads::damage`]'s to tell.
-    fn not_carried_over(&mut self, session: &str, under: &BTreeSet<&str>) -> Option<String> {
-        let backend = self.backend;
-        let others = read::local_session_id(backend, session)
-            .map(|id| self.holding(&id))
-            .unwrap_or_default();
-        let sealed = self.sealed.get(session)?;
-        let names = |f: &Found| names_one(may_name(f).as_ref(), under);
-        let mut lacking = None;
-        for s in others.iter().filter(|s| *s != session) {
-            let listing = crate::decisions::store::list_local(&local_of(backend).ctx_path(s));
-            if listing.problem.is_some() {
-                continue;
-            }
-            let held = |f: &Found| {
-                let mut there = listing.found.iter();
-                matches!(f.bytes, Some(Ok(_)))
-                    && there.any(|g| g.name == f.name && g.bytes == f.bytes)
-            };
-            let matters = |f: &&Found| !held(f) && (names(f) || may_reopen(f));
-            let lost = sealed.iter().find(matters)?;
-            lacking.get_or_insert((s, &lost.name));
-        }
-        if lacking.is_none() && !sealed.iter().any(names) {
-            return None;
-        }
-        Some(match lacking {
-            Some((s, id)) => format!(
-                "session {session} was replaced, and its decision {id} isn't in its successor \
-                 {s} as it was; restore it there"
-            ),
-            None => format!(
-                "session {session} was replaced, and no session here is known to hold its \
-                 decisions; finish the replace or restore its successor"
-            ),
-        })
     }
 }
