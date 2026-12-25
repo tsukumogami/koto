@@ -39,7 +39,8 @@ const FULL_PAGE: usize = 1000;
 
 /// An error unless `last`, the page a listing of `prefix` stopped at, is
 /// its end. A full page that says it is the last one is checked with one
-/// more request for what comes after it.
+/// more request for what comes after it: a listing cut off there would
+/// look the same as a complete one.
 fn ends_with(bucket: &GatedBucket, prefix: &str, last: &ListBucketResult) -> Result<(), String> {
     let mut ended = !last.is_truncated;
     if ended && last.contents.len() >= FULL_PAGE {
@@ -272,7 +273,9 @@ struct Confirmed {
     ctx: PathBuf,
     /// Every object the bucket holds of it, by key.
     listed: BTreeMap<String, Tagged>,
-    /// This host's decision records, by key.
+    /// This host's decision records, by key. Only their sizes were compared
+    /// with the listing: read them through [`Confirmed::bytes`], which
+    /// checks the hash.
     records: BTreeMap<String, Vec<u8>>,
 }
 

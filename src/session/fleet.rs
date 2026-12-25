@@ -382,8 +382,10 @@ pub struct Page {
 }
 
 /// The bucket operations the fleet tree makes, every key given whole.
-/// [`crate::session::cloud::CloudBackend`] implements it; tests can give
-/// a store of their own. Errors are messages already stripped of any
+/// [`crate::session::cloud::CloudBackend`] implements it, and so does the
+/// store `koto decisions open` reads, which takes a session from this
+/// host's disk once the bucket confirms the copy; tests can give a store
+/// of their own. Errors are messages already stripped of any
 /// endpoint credentials.
 pub trait FleetBucket: Sync {
     /// Every object under `prefix`.
@@ -437,27 +439,16 @@ pub trait FleetBucket: Sync {
     /// The page of the listing of `prefix` that starts at `from` (the first
     /// one for `None`), waiting as [`FleetBucket::fleet_list_within`] does.
     /// A page that ends early without saying where the next one starts is
-    /// an error.
+    /// an error. Asked only of a store that answers
+    /// [`FleetBucket::held_here`], so the others refuse.
     fn fleet_page_within(
         &self,
         prefix: &str,
         from: Option<&str>,
         wait: std::time::Duration,
     ) -> Result<Page, String> {
-        let _ = from;
-        let objects = self
-            .fleet_list_within(prefix, wait)?
-            .into_iter()
-            .map(|o| Tagged {
-                key: o.key,
-                size: o.size,
-                etag: None,
-            })
-            .collect();
-        Ok(Page {
-            objects,
-            next: None,
-        })
+        let _ = (prefix, from, wait);
+        Err("this store doesn't list by page".to_string())
     }
 
     /// This machine's name, when this host holds the session the bucket

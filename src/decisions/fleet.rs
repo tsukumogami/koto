@@ -7,10 +7,12 @@
 //! any key is built from it, and trusted only when the child's own state
 //! file, read from the bucket, carries the session id the pointer names
 //! and a current dispatcher record naming the node the pointer sits under.
-//! A pointer that fails the check is ignored; one that can't be read or
-//! doesn't validate names its part in `unread`, never an empty branch. A
-//! visited set stops a cycle, and caps on depth and fan-out name what they
-//! leave out.
+//! A session this host holds, and whose copy the bucket's listing confirms,
+//! is read from disk; its pointer isn't fetched, and its own log says where
+//! it belongs. A pointer that fails the check is ignored; one that can't be
+//! read or doesn't validate names its part in `unread`, never an empty
+//! branch. A visited set stops a cycle, and caps on depth and fan-out name
+//! what they leave out.
 //!
 //! [`open_fleet`] reads every node's decisions, resolves each question
 //! with koto's one rule ([`super::questions::resolve`]) over an index
