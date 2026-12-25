@@ -1470,10 +1470,12 @@ pub struct AnchorStarted {
     /// The workspace prefix of `dispatched_by` in the shared bucket (16
     /// lowercase hex digits), recorded beside it when the anchor is
     /// created: from `--dispatcher-prefix`, else `KOTO_DISPATCHER_PREFIX`,
-    /// else the anchor's own prefix. Absent with no `dispatched_by`, on a
-    /// continue, under a backend with no bucket, and on every event
-    /// written before koto recorded it; a reader then takes the anchor's
-    /// own prefix. Additive: an older reader skips it.
+    /// else the prefix the open found the dispatcher under. Absent when it
+    /// couldn't tell, with no `dispatched_by`, on a continue, under a
+    /// backend with no bucket, and on every event written before koto
+    /// recorded it; koto then looks the dispatcher up by name. Older
+    /// versions recorded the anchor's own prefix when given none, so that
+    /// value may be wrong. Additive: an older reader skips it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher_prefix: Option<String>,
     /// Where the anchor came from, on the event that created it (a new
@@ -1565,7 +1567,8 @@ pub struct StoreExceptionRecorded {
 
 /// The event type koto appends to an anchor when its dispatcher record
 /// changes after creation: on a recorded `continues`, a launcher's
-/// correction, or an owner's adoption.
+/// correction, an owner's adoption, or an accepted raise or pass-up that
+/// found the dispatcher in another workspace than the record named.
 pub const DISPATCHER_CORRECTED: &str = "dispatcher_corrected";
 
 /// The payload of a [`DISPATCHER_CORRECTED`] event: the anchor's
@@ -1584,7 +1587,8 @@ pub struct DispatcherCorrected {
     /// backend with no bucket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_prefix: Option<String>,
-    /// What changed the record: `continues`, `correction` or `adopted`.
+    /// What changed the record: `continues`, `correction`, `adopted` or
+    /// `raise`. A reader takes any other value as it is.
     pub cause: String,
 }
 

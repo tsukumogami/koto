@@ -971,6 +971,40 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A question to the session that dispatched the run is no longer refused as
+  outside the tree
+  ([koto#1187](https://github.com/tsukumogami/koto/issues/1187)).** Under the
+  cloud backend, `koto session anchor open` given a dispatcher and no
+  `KOTO_DISPATCHER_PREFIX` recorded the anchor's own workspace as the
+  dispatcher's. A dispatcher in another workspace then counted as a session of
+  another tree, and a raise or pass-up naming it, or its anchor, exited 2 with
+  `recipient_outside_tree`. The open now looks the dispatcher up and records
+  where it is, or no prefix when it can't tell. Routing looks it up too when
+  the record may be wrong, so anchors opened before this release work without
+  being opened again. That includes a successor in another workspace that an
+  older koto gave a wrong place. When two workspaces hold an anchor of that name, the only
+  session of that name is in another workspace and isn't an anchor, the one
+  found has another session id than the anchor's link recorded, the recorded
+  one is gone while this host holds another of that name, or the bucket
+  doesn't answer, the question exits 3 with `routing_unreadable`. A recipient
+  that the run's own dispatched-by link names is accepted as well, on both
+  backends, when exactly one session has that name and it has the session id
+  the link recorded, if it recorded one. That holds too when the anchor's
+  record can't be settled or names another dispatcher. When the tree and the
+  link lead to two sessions of one name, the question exits 3 with
+  `routing_unreadable`. A question with no recipient named goes by the
+  anchor's record alone. A wrong record is still believed in two cases: it
+  names the anchor's own workspace and this host holds an anchor of that name
+  there, or it names another workspace and a session of that name is there.
+
+  An accepted raise or pass-up also corrects the workspace in the anchor's
+  record, so the dispatcher's lists show the question on every machine. The
+  anchor's log gets a `dispatcher_corrected` event with the new cause `raise`,
+  which `koto session origin` prints as `changed_by`, and the answer gets a
+  `dispatcher_record` field with the old and the new workspace prefix. When the
+  correction can't be made, the question still stands and the command exits 0;
+  that field and a warning on stderr give the reason and the command to run.
+
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket

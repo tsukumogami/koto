@@ -3,7 +3,7 @@
 //! An anchor's dispatcher is the latest of three records in its own log:
 //! the dispatcher its creating `anchor_started` names, and each
 //! `dispatcher_corrected` event after it ([`super::current`]). koto writes
-//! that event for three causes:
+//! that event for four causes:
 //!
 //! - `continues`: a session recording `continues <predecessor>` moves the
 //!   anchors holding it under the predecessor's anchor's current
@@ -12,7 +12,10 @@
 //! - `correction`: a launcher supplies an old/new pair, applied only when
 //!   `old` is the dispatcher recorded now ([`correct`]);
 //! - `adopted`: an owner's adoption writes an `adopted-by` link on the
-//!   anchor and moves it under the adopter ([`adopt`]).
+//!   anchor and moves it under the adopter ([`adopt`]);
+//! - `raise`: an accepted raise or pass-up found the recorded dispatcher in
+//!   another workspace than the record names, and only that place changes
+//!   ([`correct_place`]).
 //!
 //! Every change goes through [`set`]: the event is appended to the anchor's
 //! log (which syncs it to the bucket under the cloud backend), then the
@@ -40,6 +43,9 @@ pub mod cause {
     pub const CORRECTION: &str = "correction";
     /// An owner's adoption (`koto session link --adopted-by`).
     pub const ADOPTED: &str = "adopted";
+    /// koto itself, on an accepted raise or pass-up: the dispatcher is the
+    /// same, and the workspace it was found in replaces the recorded one.
+    pub const RAISE: &str = "raise";
 }
 
 /// What [`set`] did.
@@ -211,6 +217,17 @@ pub fn successor_anchors(backend: &Backend, session: &str, also: Option<&str>) -
 /// `pred` itself when it is an anchor), read from this host's store or from
 /// the bucket under `pred_prefix`. `Ok(None)` when `pred` is held by no
 /// anchor, or its anchor's record names no dispatcher.
+///
+/// The prefix is where the lookup finds the dispatcher, since the record's
+/// may be wrong. One that names another workspace, with no copy of the
+/// dispatcher on this host, isn't looked up and is returned as written: a
+/// question raised from the successor checks it. Where the lookup didn't
+/// settle the place, the record is also returned as written
+/// ([`StoreReads::kept_record`]), but with no prefix when it has none or names
+/// the predecessor's own workspace, which may be a guess. This one goes to
+/// another anchor, which may be in another workspace: it would take that
+/// prefix for a given one. An anchor that isn't on this host is read the same
+/// way, though a raise here couldn't correct its record.
 pub fn predecessor_record(
     backend: &Backend,
     pred: &str,
@@ -221,13 +238,17 @@ pub fn predecessor_record(
         (Backend::Cloud(_), Some(p)) => Place::new(p, pred),
         _ => reads.local_place(pred),
     };
-    let (_, seen) = match route::position_of(&reads, &place) {
+    let (at, seen) = match route::position_of(&reads, &place) {
         Ok(found) => found,
         Err(route::RouteError::Unreadable(e)) => return Err(e),
         Err(_) => return Ok(None),
     };
     if seen.kind != SessionKind::Anchor {
         return Ok(None);
+    }
+    if let Some(mut kept) = reads.kept_record(&at) {
+        kept.prefix = kept.prefix.filter(|p| *p != at.prefix);
+        return Ok(Some(kept));
     }
     Ok(seen.record.map(|r| DispatcherRecord {
         prefix: Some(r.prefix).filter(|p| is_workspace_prefix(p)),
@@ -427,6 +448,48 @@ pub fn correct(
     }
     check_exists(backend, anchor, new, new_prefix, "--new")?;
     set_locked(backend, anchor, &target, cause::CORRECTION)
+        .map_err(|e| RecordError::Infrastructure(format!("{e:#}")))
+}
+
+/// Move `anchor`'s record to `prefix`, the workspace a raise or pass-up
+/// found its dispatcher in, with cause `raise`. `seen` is the record that
+/// raise read; the dispatcher's name stays the one it holds.
+///
+/// Under the anchor's lock, a record that already names that place writes
+/// nothing, so of two raises at once only the first writes. Any other record
+/// than `seen` is refused as a mismatch: something else changed it since.
+///
+/// Whether the session there is the dispatcher is the caller's to have
+/// settled, in the same raise ([`StoreReads::moved`]).
+pub fn correct_place(
+    backend: &Backend,
+    anchor: &str,
+    seen: &DispatcherRecord,
+    prefix: &str,
+) -> Result<Change, RecordError> {
+    check_anchor(backend, anchor)?;
+    check_shape(
+        LinkKind::DispatchedBy,
+        anchor,
+        &seen.name,
+        Some(prefix),
+        "the dispatcher",
+    )?;
+    let _lock = lock(backend, anchor)?;
+    let current = read_current(backend, anchor)?;
+    let target = DispatcherRecord {
+        name: seen.name.clone(),
+        prefix: Some(prefix.to_string()),
+    };
+    let own = own_prefix(backend, anchor);
+    let is = |other: &DispatcherRecord| current.as_ref().is_some_and(|c| same(c, other, &own));
+    if !is(&target) && !is(seen) {
+        return Err(RecordError::Mismatch {
+            recorded: current.map(|c| c.name),
+            message: format!("the dispatcher recorded for '{anchor}' changed in the meantime"),
+        });
+    }
+    set_locked(backend, anchor, &target, cause::RAISE)
         .map_err(|e| RecordError::Infrastructure(format!("{e:#}")))
 }
 
@@ -737,6 +800,22 @@ mod tests {
         drop(held);
         assert!(adopted.recv().unwrap().is_ok());
         assert!(plain.recv().unwrap().is_ok());
+    }
+
+    /// A raise's correction applies to the record it read and to no other.
+    #[test]
+    fn a_raise_leaves_a_record_changed_since_alone() {
+        let (_tmp, base, [w1, m, _, w2]) = store();
+        let b = local(&base);
+        let seen = read_current(&b, &w2).unwrap().unwrap();
+        assert_eq!(seen.name, w1);
+        assert!(correct(&b, &w2, &w1, &m, None).unwrap().changed());
+        let before = b.read_events_local(&w2).unwrap().1.len();
+        match correct_place(&b, &w2, &seen, P1) {
+            Err(RecordError::Mismatch { recorded, .. }) => assert_eq!(recorded, Some(m)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(b.read_events_local(&w2).unwrap().1.len(), before);
     }
 
     /// Two corrections naming the same old dispatcher, released together:
