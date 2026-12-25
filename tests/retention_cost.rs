@@ -105,7 +105,11 @@ fn build() -> Fixture {
     let tmp = tempfile::TempDir::new().unwrap();
     let base = tmp.path().join("sessions");
     std::fs::create_dir_all(&base).unwrap();
-    let tdir = tmp.path().join("templates");
+    // koto takes a recorded template only from a cache, so it goes in the
+    // one of the scratch home's koto root.
+    // The calls this process makes find it there too; the file has one test.
+    std::env::set_var("KOTO_HOME", tmp.path().join(".koto"));
+    let tdir = tmp.path().join(".koto").join("cache");
     std::fs::create_dir_all(&tdir).unwrap();
     std::fs::write(tdir.join("scope.md"), TEMPLATE).unwrap();
     let (template, _) =

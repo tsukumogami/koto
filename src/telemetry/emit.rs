@@ -89,11 +89,11 @@ pub(crate) fn run_template(
 
 /// Queue a stamped copy of each of `records` for the event sink, then write
 /// them to the journal unchanged, waiting at most `lock_wait` for its lock.
-pub(crate) fn emit(ctx: &EmitCtx<'_>, records: &[Record], lock_wait: Duration) {
+/// `false` when a journal is to be written and the write failed.
+pub(crate) fn emit(ctx: &EmitCtx<'_>, records: &[Record], lock_wait: Duration) -> bool {
     enqueue(ctx, records);
-    if let Some(root) = ctx.journal_root {
-        super::write_within(root, records, lock_wait);
-    }
+    ctx.journal_root
+        .is_none_or(|root| super::write_within(root, records, lock_wait))
 }
 
 /// The queue half of [`emit`].

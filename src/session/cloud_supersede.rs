@@ -497,7 +497,9 @@ impl CloudBackend {
             if !prefixes.iter().any(|p| key.starts_with(p.as_str())) || is_reserved_key(&key) {
                 continue;
             }
-            validate_context_key(&key).map_err(|_| CarrySourceError::BadKey)?;
+            validate_context_key(&key)
+                .and_then(|()| crate::session::object_names::check_stored_key(pred, &key))
+                .map_err(|_| CarrySourceError::BadKey)?;
             if !is_sha256_hex(&meta.hash) {
                 return Err(CarrySourceError::BadHash.into());
             }

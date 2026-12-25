@@ -83,7 +83,7 @@ impl fmt::Display for Sanitized {
 }
 
 /// Whether `c` must leave the sanitizer as a visible escape.
-fn needs_escape(c: char) -> bool {
+pub(crate) fn needs_escape(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
         c if (c as u32) < 0x20 => true,    // C0 (less \n \t)

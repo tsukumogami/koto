@@ -245,7 +245,8 @@ pub fn handle_answer(backend: &crate::session::Backend, args: AnswerArgs) -> Res
             EXIT_INFRASTRUCTURE,
             format!(
                 "failed to read template {}: {}",
-                machine_state.template_path, e
+                machine_state.template_path,
+                super::why_no_template(&name, &events, &machine_state.template_path, e)
             ),
         )
     });

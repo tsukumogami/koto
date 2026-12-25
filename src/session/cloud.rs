@@ -34,12 +34,14 @@ use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
 use crate::session::local::{repo_id, LocalBackend};
 use crate::session::name_index;
+use crate::session::object_names;
 use crate::session::owed::{self, OwedClass};
 use crate::session::state_log;
 use crate::session::sync::{self, ManifestCache};
 use crate::session::sync_stamp::{
     self, clear_summary_owed, mark_summary_owed, summary_owed, Stamp,
 };
+use crate::session::validate::{check_session_name, session_part, shown_name};
 use crate::session::{
     state_file_name, CheckedListing, Fallback, Home, HomeSource, LookupFailed, LookupFailedReason,
     LookupIndex, ObjectsNotMoved, RemovalReason, RemovalUnconfirmed, SessionBackend, SessionError,
@@ -56,6 +58,21 @@ pub(crate) const MIGRATED_MARKER: &str = "migrated.json";
 /// File name of the compiled template a cloud session's init pushes beside
 /// its state file, for `koto session import --trust-template`.
 pub(crate) const TEMPLATE_OBJECT: &str = "template.json";
+
+/// Whether `bytes` may be uploaded as the compiled template the session's
+/// log records with `template_hash`: they hash to it and parse as a compiled
+/// template. Both checks are needed because the log supplies the path to read
+/// and the hash together. The reason names neither the bytes nor the parser's
+/// own message, which can quote the file's content.
+pub(crate) fn template_bytes_usable(bytes: &[u8], template_hash: &str) -> Result<(), String> {
+    if crate::cache::sha256_hex(bytes) != template_hash {
+        return Err("it doesn't match the session's template_hash".to_string());
+    }
+    if serde_json::from_slice::<crate::template::types::CompiledTemplate>(bytes).is_err() {
+        return Err("it does not parse as a compiled template".to_string());
+    }
+    Ok(())
+}
 
 /// File name of the object that says a session's host holds writes the
 /// bucket lacks: a batch of deferred writes is open
@@ -391,6 +408,12 @@ const PROBE_LIVE_REQUESTS: usize = 16;
 /// The process-wide count of live probe request threads, capped at
 /// [`PROBE_LIVE_REQUESTS`].
 static PROBE_SLOTS: RequestSlots = RequestSlots::new(PROBE_LIVE_REQUESTS);
+
+/// The folder beside a workspace's sessions that holds the object
+/// [`CloudBackend::probe_conditional_puts`] writes. The object can outlive
+/// the probe, so a listing can hold this name, and [`left_out`] doesn't warn
+/// about it.
+const PROBE_FOLDER: &str = ".koto-probe";
 
 /// Where a source holds its replace attempts' records, under its own prefix.
 pub(crate) const REPLACE_RECORD_AREA: &str = "replace/";
@@ -733,7 +756,11 @@ impl CloudBackend {
         Option<crate::session::context::Manifest>,
     ) {
         let local = self.local.read_manifest(session).unwrap_or_default();
-        let manifest_key = format!("{}/{}/ctx/manifest.json", self.home(session), session);
+        let manifest_key = format!(
+            "{}/{}/ctx/manifest.json",
+            self.home(session),
+            session_part(session)
+        );
         let remote =
             sync::fetch_remote_manifest(&self.bucket, &manifest_key, session, &self.manifest_cache);
         (local, remote)
@@ -823,6 +850,7 @@ impl CloudBackend {
     /// answer per session with whether a listing of its own confirmed it; a
     /// write asks again when the answer it finds was borrowed.
     fn check_migration(&self, id: &str, write: bool) -> anyhow::Result<()> {
+        check_session_name(id)?;
         // A reader serving a migrated source reads the copy the source left
         // behind: its reads pass, and its writes refuse, as every write of
         // a read-only backend does, before or after this check.
@@ -947,6 +975,7 @@ impl CloudBackend {
     ///
     /// The second answer is cached per process, like the marker's.
     pub fn local_guard(&self, id: &str) -> anyhow::Result<()> {
+        check_session_name(id)?;
         let pending = takeover_dir(self.local.base_dir(), id);
         if std::fs::symlink_metadata(&pending).is_ok() {
             anyhow::bail!(
@@ -1821,7 +1850,7 @@ impl CloudBackend {
         // One deadline for every candidate: a later one gets the time left.
         let run = LookupRun::new(self.probes.limits);
         for candidate in &candidates {
-            let session = format!("{candidate}/{id}/");
+            let session = format!("{candidate}/{}/", session_part(id));
             let state = format!("{session}{}", state_file_name(id));
             let bucket = self.probe_bucket();
             match probe_ask(run, move || bucket.list(session, Some("/".to_string()))) {
@@ -1954,7 +1983,12 @@ impl CloudBackend {
         {
             return Ok(None);
         }
-        let state = format!("{}/{id}/{}", pointer.home, state_file_name(id));
+        let state = format!(
+            "{}/{}/{}",
+            pointer.home,
+            session_part(id),
+            state_file_name(id)
+        );
         let found = lookup_get(run, bucket, &state, Some(DELETE_HEADER_BYTES))?
             .and_then(|header| header_session_id(&header))
             .filter(|found| !found.is_empty());
@@ -2076,9 +2110,17 @@ impl CloudBackend {
     /// refuse one with no home before they get here
     /// ([`CloudBackend::check_located`]).
     pub(crate) fn home(&self, id: &str) -> String {
-        self.home_prefix(id)
-            .map(|home| home.prefix)
-            .unwrap_or_else(|_| self.prefix.clone())
+        self.home_and_own(id).0
+    }
+
+    /// [`CloudBackend::home`] of `id`, and whether it is this directory's
+    /// own prefix, from one lookup. A session whose home isn't found counts
+    /// as this directory's.
+    pub(crate) fn home_and_own(&self, id: &str) -> (String, bool) {
+        match self.home_prefix(id) {
+            Ok(home) => (home.prefix, home.own_workspace),
+            Err(_) => (self.prefix.clone(), true),
+        }
     }
 
     /// PUT the holds pointer `body` naming `workflow` under anchor
@@ -2118,10 +2160,10 @@ impl CloudBackend {
         Ok(())
     }
 
-    /// Whether `id`'s home is this directory's own prefix. A session with
-    /// no home counts as this directory's, as it did before.
+    /// Whether `id`'s home is this directory's own prefix
+    /// ([`CloudBackend::home_and_own`]).
     fn home_is_own(&self, id: &str) -> bool {
-        self.home_prefix(id).map_or(true, |home| home.own_workspace)
+        self.home_and_own(id).1
     }
 
     /// S3 key of a session's migration marker under this backend's prefix.
@@ -2162,6 +2204,7 @@ impl CloudBackend {
     /// accepts the request and never answers fails the probe in about 10 s
     /// rather than holding the command for a minute (koto#605).
     fn probe_for(&self, id: &str, allow_shared: bool) -> anyhow::Result<ProbeAnswer> {
+        check_session_name(id)?;
         self.probe_with(id, allow_shared, |prefix| {
             let run = LookupRun::new(self.probes.limits);
             let bucket = self.probe_bucket();
@@ -2687,7 +2730,7 @@ impl CloudBackend {
             clear_summary_owed(&dir);
             return;
         };
-        let key = format!("{}/{}/{}", home, id, SUMMARY_FILE);
+        let key = format!("{}/{}/{}", home, session_part(id), SUMMARY_FILE);
         match self.bucket.put_object(&key, &summary.to_bytes()) {
             Ok(_) => clear_summary_owed(&dir),
             Err(e) => {
@@ -3003,12 +3046,17 @@ impl CloudBackend {
 
     /// S3 key for a session's state file.
     fn state_key(&self, id: &str) -> String {
-        format!("{}/{}/{}", self.home(id), id, state_file_name(id))
+        format!(
+            "{}/{}/{}",
+            self.home(id),
+            session_part(id),
+            state_file_name(id)
+        )
     }
 
     /// S3 key prefix for a session (all artifacts).
     fn session_prefix(&self, id: &str) -> String {
-        format!("{}/{}/", self.home(id), id)
+        format!("{}/{}/", self.home(id), session_part(id))
     }
 
     /// The S3 key prefix `id` has under this directory's own prefix,
@@ -3016,7 +3064,7 @@ impl CloudBackend {
     /// creates, which on the same host may share its name with the source
     /// whose local copy records the source's prefix.
     pub(super) fn own_session_prefix(&self, id: &str) -> String {
-        format!("{}/{}/", self.prefix, id)
+        format!("{}/{}/", self.prefix, session_part(id))
     }
 
     /// The state file's key under [`CloudBackend::own_session_prefix`].
@@ -3140,7 +3188,7 @@ impl CloudBackend {
         }
         let withheld = self.withheld_keys(id);
         let home = self.home(id);
-        let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+        let manifest_key = format!("{}/{}/ctx/manifest.json", home, session_part(id));
         let dir = self.local.session_dir(id);
         match sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, false) {
             Ok(false) => {}
@@ -3174,9 +3222,11 @@ impl CloudBackend {
     ///
     /// The template is recorded owed until the bucket confirms it
     /// ([`crate::session::owed`]). A failure is still only a warning to
-    /// the caller, which discards the typed failure this returns; a
-    /// template read that fails here, before any request, reads as
-    /// [`PushReason::Unreachable`], since the bucket lacks it all the same.
+    /// the caller, which discards the typed failure this returns. A template
+    /// read that fails here, before any request, reads as
+    /// [`PushReason::Unreachable`], since the bucket lacks it all the same; a
+    /// template that doesn't match the session's record reads as
+    /// [`PushReason::Refused`], which a later flush can't change.
     fn push_template(&self, id: &str, template_path: &str) -> Result<(), PushFailure> {
         let session_dir = self.local.session_dir(id);
         let path = crate::engine::persistence::resolve_template_path_in_session(
@@ -3189,19 +3239,65 @@ impl CloudBackend {
             return Ok(());
         }
         let seen = owed::pending(&session_dir, OwedClass::Template);
-        let result = std::fs::read(&path)
-            .with_context(|| format!("reading compiled template {}", path))
-            .and_then(|bytes| self.put_object(&self.template_key(id), &bytes));
+        // A template is uploaded only when its bytes hash to the session's own
+        // `template_hash` and parse as a compiled template. Both checks are
+        // needed because the log supplies the path to read and the hash
+        // together. A read that doesn't match the record is refused, not
+        // retried; the message names the session and where the template was
+        // named, never its content.
+        let want_hash = self.local.read_header(id).ok().map(|h| h.template_hash);
+        let result = (|| -> Result<(), (anyhow::Error, PushReason)> {
+            if path.is_empty() {
+                return Err((
+                    anyhow::anyhow!(
+                        "session '{id}': its log names {template_path:?} as its compiled template, \
+                         which is neither in the template cache nor the session's own copy, so \
+                         koto doesn't upload it; nothing was sent. {}",
+                        crate::engine::persistence::TEMPLATE_ELSEWHERE
+                    ),
+                    PushReason::Refused,
+                ));
+            }
+            let bytes = std::fs::read(&path)
+                .with_context(|| format!("reading compiled template {}", path))
+                .map_err(|e| (e, PushReason::Unreachable))?;
+            let hash = want_hash.as_deref().ok_or_else(|| {
+                (
+                    anyhow::anyhow!(
+                        "session '{id}': its template_hash can't be read, so the compiled \
+                         template named in its log can't be checked before upload; nothing was \
+                         sent. Leave this session as it is and start a new one for the work, and \
+                         check who can write to the store"
+                    ),
+                    PushReason::Refused,
+                )
+            })?;
+            template_bytes_usable(&bytes, hash).map_err(|why| {
+                (
+                    anyhow::anyhow!(
+                        "session '{id}': the compiled template named in its log can't be \
+                         uploaded because {why}; nothing was sent. Leave this session as it is \
+                         and start a new one for the work, and check who can write to the store"
+                    ),
+                    PushReason::Refused,
+                )
+            })?;
+            self.put_object(&self.template_key(id), &bytes)
+                .map_err(|e| {
+                    let reason = PushReason::in_chain(&e).unwrap_or(PushReason::Unreachable);
+                    (e, reason)
+                })
+        })();
         match result {
             Ok(()) => {
                 owed::confirm(&session_dir, OwedClass::Template, seen);
                 Ok(())
             }
-            Err(e) => {
+            Err((e, reason)) => {
                 eprintln!("warning: cloud sync failed for template upload: {:#}", e);
                 owed::mark_failed(&session_dir, OwedClass::Template);
                 let failure = PushFailure::Owed {
-                    reason: PushReason::in_chain(&e).unwrap_or(PushReason::Unreachable),
+                    reason,
                     owed: owed::owed(&session_dir),
                 };
                 crate::session::store_context::note_push_failure(id, &failure);
@@ -3324,6 +3420,8 @@ impl CloudBackend {
         id: &str,
         held: Option<&crate::engine::persistence::HeldLogLock>,
     ) -> anyhow::Result<()> {
+        // Before anything else: a pull writes what it fetches.
+        check_session_name(id)?;
         // This host's copy is the one written, with no request.
         if offline(id) {
             return Ok(());
@@ -3668,7 +3766,7 @@ impl CloudBackend {
         let successor = format!(
             "{}/{}/{}",
             place.prefix,
-            place.name,
+            session_part(&place.name),
             state_file_name(&place.name)
         );
         Ok(self
@@ -3738,6 +3836,7 @@ impl CloudBackend {
     /// listing the delete makes anyway shows one, so a session never
     /// replaced makes the same requests as before.
     fn delete_remote_session(&self, id: &str, rule: AttemptRule) -> anyhow::Result<()> {
+        check_session_name(id)?;
         let unconfirmed = |reason: RemovalReason, remaining: Vec<String>| {
             anyhow::Error::new(RemovalUnconfirmed {
                 session: id.to_string(),
@@ -3811,6 +3910,9 @@ impl CloudBackend {
         self.drop_own_backref(id);
         let mut remaining = self.delete_local_header_pointers(id);
         for key in deletable {
+            if left_in_the_bucket(id, key) {
+                continue;
+            }
             if let Err(e) = self.delete_object(key) {
                 eprintln!(
                     "koto: deleting {} failed: {}",
@@ -3923,7 +4025,15 @@ impl CloudBackend {
         &self,
         id: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, crate::decisions::AREAS.map(str::to_string))
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), false)
+    }
+
+    /// [`Self::decision_objects`], an error when a listing isn't complete.
+    pub(crate) fn decision_objects_whole(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), true)
     }
 
     /// The bucket's objects of session `id` in one decision `area` (one of
@@ -3938,13 +4048,14 @@ impl CloudBackend {
         id: &str,
         area: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, [area.to_string()])
+        self.objects_under(id, [area.to_string()], false)
     }
 
     fn objects_under(
         &self,
         id: &str,
         areas: impl IntoIterator<Item = String>,
+        whole: bool,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
         use crate::decisions::{fan_out, OBJECT_WORKERS};
@@ -3961,6 +4072,10 @@ impl CloudBackend {
         let mut wanted = Vec::new();
         for (area, pages) in areas.iter().zip(listings) {
             let pages = pages?;
+            if whole {
+                let under = format!("{ctx}{area}/");
+                fleet::check_whole(&self.bucket, &under, &pages).map_err(anyhow::Error::msg)?;
+            }
             let mut count = 0usize;
             for obj in pages.iter().flat_map(|p| p.contents.iter()) {
                 let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -4079,11 +4194,30 @@ impl CloudBackend {
         &self,
         target: &str,
     ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, false)
+    }
+
+    /// [`Self::aimed_holders`], an error when the listing isn't complete.
+    pub(crate) fn aimed_holders_whole(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, true)
+    }
+
+    fn holders_of(
+        &self,
+        target: &str,
+        whole: bool,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
         let root = format!("{AIMED_INDEX_ROOT}{target}/");
         let pages = self
             .bucket
             .list(root.clone(), None)
             .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        if whole {
+            fleet::check_whole(&self.bucket, &root, &pages).map_err(anyhow::Error::msg)?;
+        }
         let mut out = std::collections::BTreeSet::new();
         let mut count = 0usize;
         for obj in pages.iter().flat_map(|p| p.contents.iter()) {
@@ -4111,7 +4245,7 @@ impl CloudBackend {
     /// session of the same name in another workspace is a different
     /// session, whose area the sweep never lists either.
     pub(crate) fn holds_at(&self, prefix: &str, name: &str) -> bool {
-        self.session_prefix(name) == format!("{prefix}/{name}/")
+        self.session_prefix(name) == format!("{prefix}/{}/", session_part(name))
     }
 
     /// Write the index pointer of every aimed record in the bucket, every
@@ -4161,7 +4295,7 @@ impl CloudBackend {
             sessions.extend(names?.into_iter().map(|s| (workspace.clone(), s)));
         }
         let areas = fan_out(&sessions, BACKFILL_WORKERS, |(workspace, session)| {
-            let aimed = format!("{workspace}/{session}/ctx/koto/aimed/");
+            let aimed = format!("{workspace}/{}/ctx/koto/aimed/", session_part(session));
             Ok::<_, anyhow::Error>(
                 list(aimed.clone(), None)?
                     .iter()
@@ -4216,7 +4350,7 @@ impl CloudBackend {
         let nonce = crate::cache::sha256_hex(
             format!("{}{:?}", std::process::id(), std::time::SystemTime::now()).as_bytes(),
         );
-        let object = format!("{}/.koto-probe/decisions-{}", self.prefix, &nonce[..16]);
+        let object = format!("{}/{PROBE_FOLDER}/decisions-{}", self.prefix, &nonce[..16]);
         let first = self.put_state_if(&object, b"probe", None);
         if !first
             .as_ref()
@@ -4302,8 +4436,8 @@ impl CloudBackend {
                 let tail = format!("/{tail}");
                 (tail == pin || tail.starts_with(&format!("{pin}/"))).then(|| name.to_string())
             })
-            .filter(|name| crate::session::validate::validate_session_id(name).is_ok())
             .collect();
+        names = only_session_names(names);
         names.sort();
         names.dedup();
         Ok(names)
@@ -4536,8 +4670,13 @@ impl CloudBackend {
         name: &str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
         crate::session::validate::validate_session_id(name)?;
-        self.fetch_object(&format!("{}/{}/{}", source_prefix, name, MIGRATED_MARKER))
-            .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&format!("{e:#}"))))
+        self.fetch_object(&format!(
+            "{}/{}/{}",
+            source_prefix,
+            session_part(name),
+            MIGRATED_MARKER
+        ))
+        .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&format!("{e:#}"))))
     }
 
     /// What the bucket holds of the migrated source copy `<source_prefix>/<name>/`:
@@ -4554,7 +4693,7 @@ impl CloudBackend {
         name: &str,
     ) -> Result<SourceCopy, String> {
         crate::session::validate::validate_session_id(name).map_err(|e| format!("{e:#}"))?;
-        let session = format!("{}/{}/", source_prefix, name);
+        let session = format!("{}/{}/", source_prefix, session_part(name));
         let listing = self.bucket.list(session.clone(), None).map_err(|e| {
             format!(
                 "listing {} failed: {}",
@@ -4619,7 +4758,7 @@ impl CloudBackend {
                 "the marker's target isn't a workspace prefix and a session name".to_string(),
             );
         }
-        let session = format!("{}/{}/", target_prefix, target_session);
+        let session = format!("{}/{}/", target_prefix, session_part(target_session));
         let listing = match self.bucket.list(session.clone(), None) {
             Ok(listing) => listing,
             Err(e) => {
@@ -4705,7 +4844,7 @@ impl CloudBackend {
         name: &str,
     ) -> anyhow::Result<()> {
         crate::session::validate::validate_session_id(name)?;
-        let session = format!("{}/{}/", source_prefix, name);
+        let session = format!("{}/{}/", source_prefix, session_part(name));
         let marker = format!("{}{}", session, MIGRATED_MARKER);
         let results = self.bucket.list(session.clone(), None).map_err(|e| {
             anyhow::anyhow!(
@@ -4733,6 +4872,7 @@ impl CloudBackend {
                 if obj.key == marker
                     || !obj.key.starts_with(&session)
                     || crate::session::continues_bucket::in_backref_area(&session, &obj.key)
+                    || left_in_the_bucket(name, &obj.key)
                 {
                     continue;
                 }
@@ -4755,6 +4895,9 @@ impl CloudBackend {
     /// `<prefix>/<session-id>/` the bucket lists. `Err` when the listing
     /// failed, which a caller that must tell an empty workspace from an
     /// unreadable bucket keeps apart from an empty `Ok`.
+    ///
+    /// Only names koto gives a session are returned, since callers turn them
+    /// into folders and object names ([`only_session_names`]).
     pub(crate) fn try_list_sessions(&self) -> anyhow::Result<Vec<String>> {
         let prefix = format!("{}/", self.prefix);
         let results = self
@@ -4777,14 +4920,12 @@ impl CloudBackend {
                         .strip_prefix(&prefix)
                         .and_then(|s| s.strip_suffix('/'))
                     {
-                        if !name.is_empty() {
-                            ids.push(name.to_string());
-                        }
+                        ids.push(name.to_string());
                     }
                 }
             }
         }
-        Ok(ids)
+        Ok(only_session_names(ids))
     }
 
     /// Check if a session exists in S3 by looking for its state file.
@@ -4805,6 +4946,10 @@ impl CloudBackend {
     ///
     /// `koto --offline init` asks nothing: the name is taken as free.
     fn s3_head_state(&self, id: &str) -> Result<bool, LookupFailed> {
+        // No session can be held under a name koto doesn't give one.
+        if check_session_name(id).is_err() {
+            return Ok(false);
+        }
         if offline(id) {
             return Ok(false);
         }
@@ -4890,7 +5035,7 @@ impl CloudBackend {
 
     /// S3 key for a session's version.json file.
     fn version_key(&self, id: &str) -> String {
-        format!("{}/{}/version.json", self.home(id), id)
+        format!("{}/{}/version.json", self.home(id), session_part(id))
     }
 
     /// Path to the local version.json for a session.
@@ -5605,18 +5750,16 @@ impl CloudBackend {
         // stands for, so each push below can confirm its class; with the
         // context keys' record unreadable, every key this host holds is
         // listed, since which ones are owed is unknown.
-        let held: Vec<(String, String)> = self
-            .local
-            .read_manifest(id)
-            .unwrap_or_default()
-            .keys
-            .keys()
-            .filter(|k| !is_host_local_key(k) && !is_pin_record_key(k))
-            .filter_map(|k| {
-                let data = std::fs::read(dir.join("ctx").join(k)).ok()?;
-                Some((k.clone(), sync_stamp::sha256_hex(&data)))
-            })
-            .collect();
+        let mut held: Vec<(String, String)> = Vec::new();
+        for k in self.local.read_manifest(id).unwrap_or_default().keys.keys() {
+            if is_host_local_key(k) || is_pin_record_key(k) {
+                continue;
+            }
+            let path = object_names::listed_path(id, &dir.join("ctx"), k)?;
+            if let Ok(data) = std::fs::read(path) {
+                held.push((k.clone(), sync_stamp::sha256_hex(&data)));
+            }
+        }
         owed::rewrite_damaged(&dir, &held)?;
         if still(OwedClass::Context) {
             let missed = sync::push_owed_typed(&self.local, &self.bucket, &home, id, &withheld);
@@ -5640,7 +5783,7 @@ impl CloudBackend {
         }
         if still(OwedClass::ContextManifest) {
             self.refuse_if_read_only(&format!("settling the manifest of '{}'", id))?;
-            let manifest_key = format!("{}/{}/ctx/manifest.json", home, id);
+            let manifest_key = format!("{}/{}/ctx/manifest.json", home, session_part(id));
             let settled =
                 sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, true);
             self.manifest_cache.invalidate();
@@ -5817,11 +5960,11 @@ impl CloudBackend {
             .filter(|key| !is_host_local_key(key) && !withheld.contains(key))
             .partition(|key| manifest.keys.contains_key(key.as_str()));
         let ctx_dir = session_dir.join("ctx");
-        let ctx_key = |key: &str| format!("{}/{}/ctx/{}", self.home(id), id, key);
+        let ctx_key = |key: &str| format!("{}/{}/ctx/{}", self.home(id), session_part(id), key);
         // A window key a plain write left owed before is owed no more once
         // its object went up here.
         in_parallel(&present, |key| {
-            let path = ctx_dir.join(key.as_str());
+            let path = object_names::listed_path(id, &ctx_dir, key)?;
             let data =
                 std::fs::read(&path).with_context(|| format!("reading context key '{}'", key))?;
             self.put_object(&ctx_key(key), &data)?;
@@ -6310,6 +6453,8 @@ impl CloudBackend {
         let withheld = self.withheld_keys(id);
         let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
         for (key, meta) in &manifest.keys {
+            // Every key, one that isn't sent too: the list goes up whole.
+            let path = object_names::listed_path(id, &ctx_dir, key)?;
             let held = listed.contains(&format!("{}ctx/{}", prefix, key))
                 && remote.keys.get(key).is_some_and(|r| r.hash == meta.hash);
             // A pin record this copy indexes goes up as its own object,
@@ -6323,8 +6468,8 @@ impl CloudBackend {
                 sync_stamp::clear_owed(&session_dir, key, &meta.hash)?;
                 continue;
             }
-            let data = std::fs::read(ctx_dir.join(key))
-                .with_context(|| format!("reading context key '{}'", key))?;
+            let data =
+                std::fs::read(path).with_context(|| format!("reading context key '{}'", key))?;
             uploads.push((key.clone(), data));
         }
         // The uploads take the bucket directly, past `put_object`'s check.
@@ -6333,7 +6478,7 @@ impl CloudBackend {
         }
         let failed: Mutex<Vec<(String, String)>> = Mutex::default();
         let _ = in_parallel(&uploads, |(name, data)| {
-            let s3_key = format!("{}/{}/ctx/{}", self.home(id), id, name);
+            let s3_key = format!("{}/{}/ctx/{}", self.home(id), session_part(id), name);
             let hash = sync_stamp::sha256_hex(data);
             let sent = match sync::put_confirmed(&self.bucket, &s3_key, data) {
                 Ok(()) => sync_stamp::clear_owed(&session_dir, name, &hash),
@@ -6358,7 +6503,7 @@ impl CloudBackend {
         let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
         self.carry_pin_records(id);
         if let Some(data) = sync::bucket_manifest_of(&session_dir, &withheld)? {
-            let s3_key = format!("{}/{}/ctx/manifest.json", self.home(id), id);
+            let s3_key = format!("{}/{}/ctx/manifest.json", self.home(id), session_part(id));
             if let Err(e) = self.put_object(&s3_key, &data) {
                 eprintln!(
                     "warning: cloud sync: failed to upload ctx/manifest.json: {}",
@@ -6428,7 +6573,7 @@ impl CloudBackend {
         // Every context object, by listing the ctx/ prefix. Host-local keys
         // aren't the bucket's to replace: this host keeps its own, and keeps
         // them in the manifest it takes from the bucket.
-        let ctx_prefix = format!("{}/{}/ctx/", self.home(id), id);
+        let ctx_prefix = format!("{}/{}/ctx/", self.home(id), session_part(id));
         let mut objects: Vec<(String, Vec<u8>)> = Vec::new();
         match self.bucket.list(ctx_prefix.clone(), None) {
             Ok(results) => {
@@ -6439,6 +6584,10 @@ impl CloudBackend {
                     if file_name.is_empty() || is_host_local_key(file_name) {
                         continue;
                     }
+                    // Before it is asked for: the store sends no request for
+                    // a key with such a part, which would read here as a
+                    // bucket that didn't answer.
+                    object_names::context_path(id, &session_dir.join("ctx"), file_name)?;
                     match self.bucket.get_object(&obj.key) {
                         Ok(response) if response.status_code() == 200 => {
                             objects.push((file_name.to_string(), response.bytes().to_vec()));
@@ -6454,6 +6603,18 @@ impl CloudBackend {
                 session: id.to_string(),
                 objects: failed,
             }));
+        }
+        // Every name is checked before the first write, so a refused pull
+        // leaves this host's copy as it was.
+        let ctx_dir = session_dir.join("ctx");
+        let mut placed: Vec<(PathBuf, String, Vec<u8>)> = Vec::with_capacity(objects.len());
+        let rows = lineage_rows_of_pull(id, &objects);
+        for (key, data) in objects {
+            let path = object_names::context_path(id, &ctx_dir, &key)?;
+            if key == "manifest.json" {
+                object_names::check_list(id, &data)?;
+            }
+            placed.push((path, key, data));
         }
 
         std::fs::create_dir_all(&session_dir)?;
@@ -6481,16 +6642,11 @@ impl CloudBackend {
                     .collect()
             })
             .unwrap_or_default();
-        let ctx_dir = session_dir.join("ctx");
         std::fs::create_dir_all(&ctx_dir)?;
         // The path index learns of each lineage key the pull brings before
         // it is written, under the shared index lock held across the loop.
-        let _index = crate::session::path_index::record_lineage(
-            self.local.base_dir(),
-            &lineage_rows_of_pull(id, &objects),
-        );
-        for (file_name, mut data) in objects {
-            let local_path = ctx_dir.join(&file_name);
+        let _index = crate::session::path_index::record_lineage(self.local.base_dir(), &rows);
+        for (local_path, file_name, mut data) in placed {
             if let Some(parent) = local_path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -6631,6 +6787,66 @@ fn staged_decision_records(ctx_dir: &Path) -> Vec<String> {
     out
 }
 
+/// The names in `listed`, folder names from a bucket listing, that koto
+/// gives a session. The others are left out, so one of them doesn't keep the
+/// sessions beside it from being listed, and named in one warning per
+/// process, all but koto's own [`PROBE_FOLDER`].
+fn only_session_names(listed: Vec<String>) -> Vec<String> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let (names, others): (Vec<String>, Vec<String>) = listed
+        .into_iter()
+        .partition(|name| check_session_name(name).is_ok());
+    if let Some(text) = left_out(&others) {
+        WARNED.call_once(|| eprintln!("warning: cloud sync: {text}"));
+    }
+    names
+}
+
+/// Whether a removal of `session` leaves the listed object `key` where it
+/// is, with a warning, because no request can name it: the client would take
+/// its `.` or `..` part out of the address and delete another object. The
+/// session's own objects and its copy here still go.
+fn left_in_the_bucket(session: &str, key: &str) -> bool {
+    if crate::session::gated::can_name_object(key) {
+        return false;
+    }
+    eprintln!(
+        "warning: cloud sync: the object {} in the bucket under session '{session}' was left \
+         there: koto gives no object that name; check who can write to the store",
+        crate::session::validate::shown_name(key)
+    );
+    true
+}
+
+/// What [`only_session_names`] says of the names it left out: the first few,
+/// and how many more there are. koto's own [`PROBE_FOLDER`] is no sign of
+/// another writer, so it isn't among them.
+fn left_out(others: &[String]) -> Option<String> {
+    const NAMED: usize = 5;
+    let mut shown: Vec<String> = others
+        .iter()
+        .filter(|name| *name != PROBE_FOLDER)
+        .map(|name| shown_name(name))
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    shown.sort();
+    shown.dedup();
+    let more = shown.len().saturating_sub(NAMED);
+    shown.truncate(NAMED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "the bucket lists {}{more} beside this workspace's sessions, which koto doesn't give a \
+         session as a name, so they were left out; check who can write to the store",
+        shown.join(", ")
+    ))
+}
+
 /// A manifest pulled from the bucket, as this host keeps it: whatever
 /// host-local keys it lists dropped, and this host's own (`kept`) put back.
 /// Bytes that don't parse as a manifest are kept as they are.
@@ -6706,6 +6922,8 @@ impl SessionBackend for CloudBackend {
     }
 
     fn cleanup(&self, id: &str) -> anyhow::Result<()> {
+        // First, since the bucket's objects go before the local copy.
+        check_session_name(id)?;
         self.refuse_if_read_only(&format!("removing '{}'", id))?;
         // A workspace whose copy was imported on this host must not delete
         // the imported session that now holds the name.
@@ -6836,11 +7054,11 @@ impl SessionBackend for CloudBackend {
         // passes over `sync` writes (`crate::engine::clear_on_entry`).
         //
         // For reads this is the backstop for a caller that doesn't route
-        // them. `koto context get` and `exists` do: they spool a read made
-        // outside `id`'s own tick themselves, send a read made in it through
-        // `append_own_read`, which skips this, and write a read from another
-        // agent session into the reader's anchor, carrying the session it
-        // read in `session`.
+        // them. `koto context get` and `exists` do: they spool a read
+        // themselves, most reads made in `id`'s own tick included, send the
+        // few of those that belong in the log through `append_own_read`,
+        // which skips this, and write a read from another agent session into
+        // the reader's anchor, carrying the session it read in `session`.
         // That one is the anchor's own write and goes into its log like any
         // other; `read_spool::spooled` is false for it.
         if crate::session::read_spool::spooled(payload) && !self.is_own_tick(id) {
@@ -7196,7 +7414,7 @@ impl SessionBackend for CloudBackend {
         let old_prefix = self.session_prefix(from);
         // The copy keeps its home under the new name: the moved header
         // records the same prefix.
-        let new_prefix = format!("{}/{}/", self.home(from), to);
+        let new_prefix = format!("{}/{}/", self.home(from), session_part(to));
         // List before renaming, so a failed listing changes nothing.
         let results = self.bucket.list(old_prefix.clone(), None).map_err(|e| {
             anyhow::anyhow!(
@@ -7467,6 +7685,7 @@ impl CloudBackend {
         // Refused here as the write would refuse it, so no key that isn't
         // one is ever recorded, nor read back by a later push.
         crate::session::validate::validate_context_key(key)?;
+        object_names::check_stored_key(session, key)?;
         let dir = self.local.session_dir(session);
         let hash = match content {
             // The write that follows makes the session's directory when it
@@ -7702,8 +7921,14 @@ impl CloudBackend {
             if is_host_local_key(key) {
                 return Ok(());
             }
-            if let Ok(bytes) = std::fs::read(ctx_dir.join(key)) {
-                sync_stamp::mark_owed(&dir, key, &sync_stamp::sha256_hex(&bytes))?;
+            match object_names::listed_path(to, &ctx_dir, key) {
+                Ok(path) => {
+                    if let Ok(bytes) = std::fs::read(path) {
+                        sync_stamp::mark_owed(&dir, key, &sync_stamp::sha256_hex(&bytes))?;
+                    }
+                }
+                // The rename is done; the other objects are still owed.
+                Err(e) => eprintln!("warning: cloud sync: {e}"),
             }
             owed::mark(&dir, OwedClass::ContextManifest)
         };
@@ -7769,6 +7994,40 @@ impl CloudBackend {
     /// read does.
     pub fn get_without_push(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
         self.get_keyed(session, key, false)
+    }
+
+    /// Whether the bucket answered for `session`'s context keys, so a read can
+    /// tell a key that isn't there from one it couldn't ask about: `false`
+    /// when this host's copy may stand in, because no request is sent for the
+    /// session, it has no home, or its listing failed. A listing that shows a
+    /// manifest which can't be read is an error. For a session of another
+    /// workspace the read of its log before this has already failed when the
+    /// bucket can't be asked.
+    ///
+    /// It asks what [`ContextStore::list_keys`] asks. When the bucket answered,
+    /// the answers are kept and a `list_keys` right after it sends nothing
+    /// more; after a failed listing it still asks for the manifest.
+    pub(crate) fn keys_answered(&self, session: &str) -> anyhow::Result<bool> {
+        self.check_not_migrated(session)?;
+        if offline(session) || self.home_prefix(session).is_err() {
+            return Ok(false);
+        }
+        self.prime_manifest(session);
+        // An empty manifest is kept when the listing shows none.
+        if self.manifest_cache.get(session).is_some() {
+            return Ok(true);
+        }
+        if self.probe(session).is_err() {
+            return Ok(false);
+        }
+        let key = self.manifest_key(session);
+        anyhow::ensure!(
+            sync::fetch_remote_manifest(&self.bucket, &key, session, &self.manifest_cache)
+                .is_some(),
+            "cloud sync: the bucket lists a context manifest for session '{session}' but reading \
+             it failed, so links it holds may be missing here; run the command again"
+        );
+        Ok(true)
     }
 
     /// The body of [`ContextStore::get`]; `push_kept` says whether a key
@@ -8653,6 +8912,7 @@ mod continues;
 
 #[path = "cloud_fleet.rs"]
 mod fleet;
+pub(crate) use fleet::LocalFirst;
 
 #[path = "cloud_chain.rs"]
 mod chain;
@@ -9043,7 +9303,7 @@ impl CloudBackend {
             .unwrap_or_else(|_| req.from.to_path_buf())
             .to_string_lossy()
             .into_owned();
-        let session = format!("{}/{}/", source_prefix, name);
+        let session = format!("{}/{}/", source_prefix, session_part(name));
 
         // A source already marked was imported before. A marker naming this
         // workspace's prefix and this import's target may be this import's
@@ -9415,6 +9675,7 @@ impl CloudBackend {
         crate::session::import_links::drop_from_manifest(&mut manifest);
         for key in manifest.keys.keys() {
             validate_context_key(key)
+                .and_then(|()| object_names::check_stored_key(&source.name, key))
                 .map_err(|e| source.unreadable(&format!("context key {:?}", key), &e))?;
         }
         Ok(manifest)
@@ -9759,11 +10020,11 @@ impl CloudBackend {
             let Some(key) = obj.key.strip_prefix(&ctx) else {
                 continue;
             };
-            if !is_pin_record_key(key)
-                || crate::session::validate::validate_context_key(key).is_err()
-            {
+            if !is_pin_record_key(key) {
                 continue;
             }
+            object_names::context_path(&source.name, Path::new(""), key)
+                .map_err(|e| source.unreadable("a pin record", &e))?;
             let what = format!("context key {:?}", key);
             // One gone between the listing and the read was unpinned there.
             if let Some(bytes) = self
@@ -9813,10 +10074,9 @@ impl CloudBackend {
                     continue;
                 };
                 let name = key.rsplit('/').next().unwrap_or("");
-                if !is_decision_id(name)
-                    || obj.size > MAX_BODY_BYTES as u64
-                    || crate::session::validate::validate_context_key(key).is_err()
-                {
+                object_names::context_path(&source.name, Path::new(""), key)
+                    .map_err(|e| source.unreadable("a decision record", &e))?;
+                if !is_decision_id(name) || obj.size > MAX_BODY_BYTES as u64 {
                     continue;
                 }
                 let what = format!("context key {:?}", key);
@@ -10717,7 +10977,7 @@ fn any_holds(
     prefixes: &[String],
 ) -> anyhow::Result<bool> {
     holds_among(run, id, prefixes, |prefix, run| {
-        let session = format!("{prefix}/{id}/");
+        let session = format!("{prefix}/{}/", session_part(id));
         let state = format!("{session}{}", state_file_name(id));
         let pages =
             lookup_list(run, bucket, &session, Some("/")).map_err(|e| e.map(|e| e.to_string()))?;
@@ -11003,6 +11263,10 @@ pub enum PushReason {
     Unreachable,
     /// A 401 or 403: the credentials were refused.
     CredentialsRejected,
+    /// The object to push was read and can't stand as what it claims to be,
+    /// so no request was made and a later flush can't change it: a compiled
+    /// template that doesn't match the session's record.
+    Refused,
 }
 
 impl PushReason {
@@ -11292,7 +11556,7 @@ pub(crate) const HOME_POINTER: &str = "koto/home";
 
 /// The bucket key of session `id`'s home pointer under `prefix`.
 fn home_pointer_key(prefix: &str, id: &str) -> String {
-    format!("{prefix}/{id}/{HOME_POINTER}")
+    format!("{prefix}/{}/{HOME_POINTER}", session_part(id))
 }
 
 /// What a home pointer holds: the prefix of the session's own copy and the
@@ -11748,6 +12012,31 @@ mod tests {
     use crate::session::SessionBackend;
     use std::fs;
     use tempfile::TempDir;
+
+    /// The warning about names left out of a listing passes over koto's own
+    /// probe folder by its exact name, and over nothing else.
+    #[test]
+    fn the_left_out_warning_passes_over_only_the_probe_folder() {
+        let said = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            left_out(&names)
+        };
+        assert_eq!(said(&[]), None);
+        assert_eq!(said(&[PROBE_FOLDER]), None);
+        for other in [
+            "a b",
+            ".koto-probe2",
+            ".koto-prob",
+            "x.koto-probe",
+            ".koto-probe ",
+            ".Koto-probe",
+            "..",
+        ] {
+            let alone = said(&[other]).expect("another name is warned about");
+            assert!(alone.contains(&shown_name(other)), "{alone}");
+            assert_eq!(said(&[PROBE_FOLDER, other]), Some(alone));
+        }
+    }
 
     /// An import refuses a source whose log has a background run no tick
     /// settled, and takes one whose every run was settled (PRD R24).

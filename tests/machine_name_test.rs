@@ -181,6 +181,12 @@ impl Machine {
             env_name: None,
         };
         m.write_user_config("");
+        // Machines stand for ones with the same home path, so a template
+        // cached on one is at the same place on the others.
+        let shared = mkdir(root.join("cache-of-all"));
+        if !m.koto_home().join("cache").exists() {
+            std::os::unix::fs::symlink(shared, m.koto_home().join("cache")).unwrap();
+        }
         m
     }
 

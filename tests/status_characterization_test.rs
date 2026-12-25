@@ -515,7 +515,14 @@ fn status_and_snapshot_render_the_same_directive() {
     assert!(ok);
     let status_directive = json["directive"].as_str().unwrap();
 
-    let backend = Backend::Local(LocalBackend::with_base_dir(sessions_base(tmp.path())));
+    // This process has another koto root than the command had, so it reads
+    // the template from the session's own copy.
+    let base = sessions_base(tmp.path());
+    let log = std::fs::read_to_string(base.join("wf/koto-wf.state.jsonl")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    let cached = Path::new(first["payload"]["template_path"].as_str().unwrap());
+    std::fs::copy(cached, base.join("wf").join(cached.file_name().unwrap())).unwrap();
+    let backend = Backend::Local(LocalBackend::with_base_dir(base));
     let snap = koto::session_view::snapshot(&backend, "wf").unwrap();
     assert_eq!(
         snap.facts.directive.as_ref().map(|d| d.as_str()),

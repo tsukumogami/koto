@@ -35,6 +35,7 @@ pub mod template_source_status;
 pub mod terminal_index;
 pub mod terminal_result;
 pub use koto_session_reader::engine::types;
+pub mod value_check;
 pub mod variables;
 #[cfg(unix)]
 pub mod wake;

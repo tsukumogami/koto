@@ -756,6 +756,61 @@ mod tests {
 
     const HASH_NAME: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json";
 
+    /// A template is one only where the file really is in a cache.
+    #[test]
+    fn only_a_file_in_a_cache_is_a_template() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let caches = [root.join("cache"), root.join("x/koto")];
+        let elsewhere = tmp.path().join("elsewhere");
+        for dir in [&caches[0], &caches[1], &elsewhere] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let taken = |p: &Path| in_one_of(p, &caches);
+        assert!(taken(&root.join("cache/t.json")));
+        assert!(taken(&root.join("x/koto/t.json")));
+        assert!(!taken(&root.join("koto-...state.jsonl")));
+        assert!(!taken(&root.join("cache/../t.json")));
+        assert!(!taken(&elsewhere.join("t.json")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Out of the cache through a link, and into it by another name.
+            std::fs::write(elsewhere.join("t.json"), b"x").unwrap();
+            symlink(elsewhere.join("t.json"), root.join("cache/in.json")).unwrap();
+            assert!(!taken(&root.join("cache/in.json")));
+            symlink(&root, tmp.path().join("linked")).unwrap();
+            assert!(taken(&tmp.path().join("linked/cache/t.json")));
+        }
+    }
+
+    /// Links that don't end lead nowhere: such a path is in no cache, and
+    /// counts as inside any folder koto refuses.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_whose_links_dont_end_is_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        for i in 0..41 {
+            symlink(format!("l{}", i + 1), dir.join(format!("l{i}"))).unwrap();
+        }
+        std::fs::write(dir.join("l41"), b"x").unwrap();
+        let folder = dir.join("folder");
+        // 40 links, as many as the system follows, then one more.
+        assert!(links_end(&dir.join("l1")));
+        assert!(!is_inside(&dir.join("l1"), &folder));
+        assert!(!in_session_folder(&dir.join("l1")));
+        assert!(in_one_of(&dir.join("l1"), std::slice::from_ref(&dir)));
+        for lost in ["l0", "l0/x"] {
+            let lost = dir.join(lost);
+            assert!(!links_end(&lost));
+            assert!(is_inside(&lost, &folder));
+            assert!(in_session_folder(&lost));
+            assert!(!in_one_of(&lost, std::slice::from_ref(&dir)));
+        }
+    }
+
     #[test]
     fn missing_absolute_hash_path_falls_back_to_the_session_dir_copy() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -810,8 +865,19 @@ mod tests {
         let recorded = cache.join(HASH_NAME).to_string_lossy().into_owned();
 
         assert_eq!(
-            resolve_template_path_in_session(&recorded, &session_dir),
+            resolve_template_path_with_caches(&recorded, &session_dir, &[cache]),
             recorded
+        );
+        // One that isn't in a cache isn't preferred, or used at all.
+        let own = session_dir.join(HASH_NAME);
+        assert_eq!(
+            resolve_template_path_with_caches(&recorded, &session_dir, &[]),
+            own.to_string_lossy()
+        );
+        std::fs::remove_file(own).unwrap();
+        assert_eq!(
+            resolve_template_path_with_caches(&recorded, &session_dir, &[]),
+            ""
         );
     }
 
@@ -1342,5 +1408,209 @@ mod tests {
             .unwrap(),
             FenceOutcome::Fenced { .. }
         ));
+    }
+
+    #[test]
+    fn a_recorded_template_path_names_the_cache_or_the_sessions_own_copy() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (one, two) = (root.join("sessions/one"), root.join("sessions/two"));
+        for dir in [
+            &one,
+            &two,
+            &root.join("sessions/.import-x"),
+            &root.join("cache"),
+        ] {
+            std::fs::create_dir_all(dir.join("ctx")).unwrap();
+        }
+        for (dir, name) in [(&one, "one"), (&two, "two")] {
+            std::fs::write(dir.join(crate::session::state_file_name(name)), "").unwrap();
+        }
+        let hash = format!("{}.json", "0123456789abcdef".repeat(4));
+        let own = one.join(&hash);
+        std::fs::write(&own, "{}").unwrap();
+        std::fs::write(two.join(&hash), "{}").unwrap();
+        std::fs::write(root.join("cache/t.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(two.join("ctx"), root.join("link")).unwrap();
+        let caches = [root.join("cache")];
+        let resolve = |recorded: &Path| {
+            resolve_template_path_with_caches(recorded.to_str().unwrap(), &one, &caches)
+        };
+
+        let own = own.to_str().unwrap();
+        assert_eq!(resolve(Path::new(&hash)), own);
+        assert_eq!(resolve(Path::new(own)), own);
+        assert_eq!(resolve(&Path::new("/gone/cache").join(&hash)), own);
+        let cached = root.join("cache/t.json");
+        assert_eq!(resolve(&cached), cached.to_str().unwrap());
+
+        for refused in [
+            Path::new("ctx/note.json").to_path_buf(),
+            Path::new("..").join("two").join(&hash),
+            Path::new(".").join(&hash),
+            one.join("ctx/note.json"),
+            two.join(&hash),
+            two.join("ctx/note.json"),
+            root.join("cache/../sessions/two/ctx/note.json"),
+            root.join("sessions/.import-x/note.json"),
+            root.join("link/note.json"),
+        ] {
+            std::fs::write(one.join(&refused), "{}").unwrap();
+            assert_eq!(resolve(&refused), "", "{}", refused.display());
+            let recorded = refused.to_str().unwrap();
+            assert_eq!(usable_template_path(recorded), None, "{recorded}");
+        }
+    }
+
+    /// A sessions folder `real/sessions` with session `one`, a cache beside
+    /// it, and `alias`, a link to `real`.
+    struct Linked {
+        _tmp: tempfile::TempDir,
+        real: std::path::PathBuf,
+        alias: std::path::PathBuf,
+        hash: String,
+    }
+
+    fn linked() -> Linked {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let real = root.join("real");
+        let one = real.join("sessions/one");
+        for dir in [&one.join("ctx"), &real.join("cache"), &root.join("away")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(one.join(crate::session::state_file_name("one")), "").unwrap();
+        std::fs::write(real.join("cache/t.json"), "{}").unwrap();
+        std::fs::write(root.join("away/t.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("away"), one.join("out")).unwrap();
+        Linked {
+            _tmp: tmp,
+            real,
+            alias: root.join("alias"),
+            hash: format!("{}.json", "0123456789abcdef".repeat(4)),
+        }
+    }
+
+    #[test]
+    fn a_path_is_inside_a_folder_by_either_spelling() {
+        let l = linked();
+        for folder in [l.real.join("sessions"), l.alias.join("sessions")] {
+            for root in [&l.real, &l.alias] {
+                for inside in [
+                    "sessions",
+                    "sessions/one/ctx",
+                    "sessions/one/not/there/yet",
+                    "sessions/not-there-yet",
+                    "cache/../sessions/one/ctx/note",
+                    "sessions/one/out",
+                    "sessions/one/out/t.json",
+                    "sessions/one/out/not-there-yet",
+                ] {
+                    let path = root.join(inside);
+                    assert!(is_inside(&path, &folder), "{path:?} in {folder:?}");
+                }
+                for outside in ["cache/t.json", "cache/not-there-yet", "sessions-2/x", ""] {
+                    let path = root.join(outside);
+                    assert!(!is_inside(&path, &folder), "{path:?} in {folder:?}");
+                }
+            }
+        }
+        // A folder that isn't there yet, and a link to a file that isn't.
+        let later = l.real.join("later");
+        assert!(is_inside(&l.alias.join("later/x"), &later));
+        assert!(is_inside(&later.join("x"), &l.alias.join("later")));
+        std::os::unix::fs::symlink(l.alias.join("later/bin"), l.real.join("bin")).unwrap();
+        assert!(is_inside(&l.real.join("bin"), &later));
+        // Links that lead to each other could lead anywhere.
+        std::os::unix::fs::symlink(l.real.join("q"), l.real.join("p")).unwrap();
+        std::os::unix::fs::symlink(l.real.join("p"), l.real.join("q")).unwrap();
+        assert!(is_inside(&l.real.join("p/x"), &later));
+    }
+
+    #[test]
+    fn a_template_is_found_and_refused_by_either_spelling() {
+        let l = linked();
+        let own = l.real.join("sessions/one").join(&l.hash);
+        std::fs::write(&own, "{}").unwrap();
+        for session_root in [&l.real, &l.alias] {
+            let session_dir = session_root.join("sessions/one");
+            for root in [&l.real, &l.alias] {
+                let resolve = |rel: &str| {
+                    let path = root.join(rel);
+                    let caches = [l.real.join("cache")];
+                    let path = path.to_str().unwrap();
+                    resolve_template_path_with_caches(path, &session_dir, &caches)
+                };
+                let found = resolve(&format!("sessions/one/{}", l.hash));
+                assert_eq!(Path::new(&found), session_dir.join(&l.hash));
+                let cached = root.join("cache/t.json");
+                assert_eq!(Path::new(&resolve("cache/t.json")), cached);
+                assert_eq!(resolve("sessions/one/out/t.json"), "");
+                assert_eq!(resolve("sessions/one/not-there-yet"), "");
+            }
+        }
+        // The session's own copy may be a link someone made here.
+        std::fs::remove_file(&own).unwrap();
+        std::os::unix::fs::symlink(l.real.join("cache/t.json"), &own).unwrap();
+        let session_dir = l.alias.join("sessions/one");
+        for recorded in [Path::new(&l.hash), &own] {
+            let found = resolve_template_path_in_session(recorded.to_str().unwrap(), &session_dir);
+            assert_eq!(Path::new(&found), session_dir.join(&l.hash));
+        }
+    }
+
+    #[test]
+    fn a_folder_koto_keeps_a_copy_in_counts_as_a_sessions() {
+        let l = linked();
+        let sessions = l.real.join("sessions");
+        for kept in [
+            ".import-x",
+            ".replace-x",
+            ".follow-x",
+            ".kept-follow",
+            ".takeover-one",
+            ".kept-takeover-one-1",
+            ".migration-conflicts",
+        ] {
+            std::fs::create_dir_all(sessions.join(kept)).unwrap();
+            assert!(
+                in_session_folder(&sessions.join(kept).join("t.json")),
+                "{kept}"
+            );
+        }
+        std::fs::create_dir_all(sessions.join("other")).unwrap();
+        assert!(!in_session_folder(&sessions.join("other/t.json")));
+    }
+
+    /// Holds on any disk, and says something new only on one that ignores
+    /// letter case, as a Mac's usually does.
+    #[test]
+    fn a_path_in_another_letter_case_is_the_file_the_disk_says_it_is() {
+        let l = linked();
+        let own = l.real.join("sessions/one").join(&l.hash);
+        std::fs::write(&own, "{}").unwrap();
+        std::fs::create_dir_all(l.real.join("sessions/.import-x")).unwrap();
+        let ignores_case = l.real.join("SESSIONS").exists();
+        eprintln!("this disk ignores letter case: {ignores_case}");
+        let sessions = l.real.join("sessions");
+        for other in [
+            "SESSIONS/one/ctx/note.json",
+            "Sessions/One/not-there-yet",
+            "SESSIONS/.IMPORT-x/note.json",
+        ] {
+            let path = l.real.join(other);
+            assert_eq!(is_inside(&path, &sessions), ignores_case, "{other}");
+            assert_eq!(in_session_folder(&path), ignores_case, "{other}");
+        }
+        let respelled = l.real.join("SESSIONS/one").join(&l.hash);
+        let session_dir = sessions.join("one");
+        let found = resolve_template_path_in_session(respelled.to_str().unwrap(), &session_dir);
+        assert_eq!(Path::new(&found), own);
+        // Two names koto takes for two keys are one file there.
+        std::fs::write(session_dir.join("ctx/Notes.md"), "first").unwrap();
+        std::fs::write(session_dir.join("ctx/notes.md"), "second").unwrap();
+        let first = std::fs::read(session_dir.join("ctx/Notes.md")).unwrap();
+        assert_eq!(first == b"second", ignores_case);
     }
 }

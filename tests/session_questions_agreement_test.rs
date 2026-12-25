@@ -22,6 +22,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/prompt_fixture.rs"]
 mod prompt_fixture;
 
@@ -33,6 +35,7 @@ use assert_fs::TempDir;
 use koto_session_reader::session_questions::{
     self as sq, DeciderKind, Outcome, QuestionsRead, Reading, Reason, Recipient, Relation, Status,
 };
+use mode_guard::ModeGuard;
 use serde_json::{json, Value};
 
 const TEMPLATE: &str = r#"---
@@ -958,7 +961,6 @@ fn reasons_are_fixed_words() {
 
 #[test]
 fn a_session_dir_that_cannot_be_stated_makes_the_read_missing() {
-    use std::os::unix::fs::PermissionsExt;
     // Root stats through any mode, so the case can't be set up as root.
     // SAFETY: geteuid takes no arguments and can't fail.
     if unsafe { libc::geteuid() } == 0 {
@@ -968,9 +970,9 @@ fn a_session_dir_that_cannot_be_stated_makes_the_read_missing() {
     chain(&env);
     env.raise("worker", "q1", "session:manager");
     let other = env.sessions().join("other-lead");
-    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&other, 0o000);
     let read = sq::read(&env.sessions(), "worker");
-    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if let QuestionsRead::Missing { reason } = &read {
         fixed_word(&env, *reason, &format!("{read:?}"), b"");
     }

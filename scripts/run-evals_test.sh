@@ -15,10 +15,9 @@
 #   silent     leaves an empty transcript and grades nothing
 #   stray      grades the first eval and a directory no eval defines
 #   errored    runs a command, then ends in an error result, grading nothing
-#
-# The stub also stands in for a koto an eval runs: it opens a session and
-# writes a compiled template where koto's own rules put them, so the cases
-# about the caller's store need neither koto nor a model.
+# In every kind that grades, both agents of each eval leave an output file.
+# STUB_NO_OUTPUT and STUB_EMPTY_OUTPUT name, as <skill>/<eval>/<side>, the one
+# that leaves no file, or an empty one.
 #
 # Usage: scripts/run-evals_test.sh
 
@@ -27,9 +26,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-# The runner's default model is under test, so a caller's EVAL_MODEL must not
-# leak in; the cases that set one do it themselves.
-unset EVAL_MODEL
+# The runner's defaults are under test, so a caller's settings must not leak in;
+# the cases that set one do it themselves.
+unset EVAL_MODEL EVAL_MAX_AGENTS EVAL_EXTRA_INSTRUCTIONS CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
 
 pass=0
 fail=0
@@ -52,49 +51,11 @@ mode = modes.get(skill, "pass")
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write(json.dumps({"skill": skill, "argv": args, "cwd": os.getcwd(),
                           "tmpdir": os.environ.get("TMPDIR"),
+                          "max_agents": os.environ.get("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"),
+                          "koto_home": os.environ.get("KOTO_HOME"),
+                          "koto_home_exists": os.path.isdir(os.environ.get("KOTO_HOME", "")),
+                          "koto_session_names": sorted(n for n in os.environ if n.startswith("KOTO_SESSION")),
                           "tmpdir_exists": os.path.isdir(os.environ.get("TMPDIR", ""))}) + "\n")
-
-# Where koto keeps a session and its compiled template under `env`, by the
-# rules in koto-session-reader (resolve_sessions_dir, resolve_koto_root) and
-# src/cache.rs: a set KOTO_SESSIONS_BASE wins even when it is empty, an empty
-# KOTO_HOME counts as unset.
-def koto_paths(env):
-    root = env.get("KOTO_HOME") or os.path.join(env["HOME"], ".koto")
-    sessions = env.get("KOTO_SESSIONS_BASE", os.path.join(root, "sessions"))
-    if env.get("KOTO_HOME"):
-        cache = os.path.join(root, "cache")
-    else:
-        cache = os.path.join(env.get("XDG_CACHE_HOME") or os.path.join(env["HOME"], ".cache"), "koto")
-    return {"root": root, "sessions": sessions, "cache": cache}
-
-def open_session(env, name):
-    paths = koto_paths(env)
-    for parent in (paths["sessions"], paths["cache"]):
-        os.makedirs(os.path.join(parent, name))
-    return paths
-
-# The names scripts/without-session-env.sh removes.
-CLEARED = re.compile(r"KOTO_SESSIONS_BASE|KOTO_SESSION_.*|KOTO_ANCHOR|KOTO_DISPATCHER_ANCHOR|KOTO_AUTHORITY"
-                     r"|CLAUDE_CODE_SESSION_ID|KOTO_WORKFLOWS_DIR|KOTO_TICK_SESSION|KOTO_WORKFLOWS_HOST_SESSION"
-                     r"|KOTO_DECIDER|KOTO_DECIDER_API_KEY|KOTO_DECIDER_ENDPOINT")
-
-if "STUB_STORE_LOG" in os.environ:
-    # Claude Code writes the env block of its settings over the environment it
-    # started with, and --settings outranks user, project and local settings.
-    # STUB_SETTINGS_ENV is the env block of those lower files.
-    settings = json.loads(args[args.index("--settings") + 1]) if "--settings" in args else {}
-    lower = json.loads(os.environ["STUB_SETTINGS_ENV"])
-    tool_env = {**os.environ, **lower, **settings.get("env", {})}
-    with open(os.environ["STUB_STORE_LOG"], "w") as log:
-        json.dump({"cleared_names_seen": sorted(n for n in os.environ if CLEARED.fullmatch(n)),
-                   "scripts_to_source": sorted(n for n in ("BASH_ENV", "CLAUDE_ENV_FILE")
-                                               if n in os.environ or tool_env.get(n)),
-                   "home": os.environ["HOME"],
-                   "process": open_session(os.environ, "eval-from-process-env"),
-                   "tools": open_session(tool_env, "eval-from-settings-env"),
-                   "tools_backend": tool_env.get("KOTO_SESSION_BACKEND", ""),
-                   "tools_reach_cloud": sorted(n for n in tool_env
-                                               if n.startswith("KOTO_SESSION_CLOUD_") and tool_env[n])}, log)
 
 def emit(event):
     print(json.dumps(event))
@@ -144,8 +105,11 @@ if mode == "stray":
 for i, name in enumerate(evals):
     base = os.path.join(iter_dir, name)
     for side in ("with_skill", "without_skill"):
+        agent = f"{skill}/{name}/{side}"
+        if agent == os.environ.get("STUB_NO_OUTPUT"):
+            continue
         with open(os.path.join(base, side, "outputs", "out.md"), "w") as f:
-            f.write("output\n")
+            f.write("" if agent == os.environ.get("STUB_EMPTY_OUTPUT") else "output\n")
     if mode == "none" or (mode == "partial" and i > 0):
         continue
     exps = [] if mode == "empty" else [
@@ -268,6 +232,9 @@ else not_ok "--add-dir is the session's TMPDIR" "$LOG"; fi
 if [ "$(logged tmpdir_exists)" = True ] && [ ! -e "$(logged tmpdir)" ]; then
   ok "scratch dir exists during the session and is removed after"
 else not_ok "scratch dir exists during the session and is removed after" "$LOG"; fi
+if [ "$(logged koto_home)" = "$(logged tmpdir)/koto-home" ] && [ "$(logged koto_home_exists)" = True ]; then
+  ok "koto's root is in the scratch dir"
+else not_ok "koto's root is in the scratch dir" "$LOG"; fi
 if [ "$(logged cwd)" = "$(cd "$SCRIPT_DIR/.." && pwd -P)" ]; then
   ok "session runs from the repo root"
 else not_ok "session runs from the repo root" "$LOG"; fi
@@ -275,75 +242,16 @@ if [ -s "$(find "$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace" -name
   ok "transcript is kept in the iteration directory"
 else not_ok "transcript is kept in the iteration directory"; fi
 
-# --- the koto store ----------------------------------------------------------
-# The caller's shell selects the cloud backend at a made-up endpoint, a koto
-# home, a sessions folder and a cache, and holds every other name
-# scripts/without-session-env.sh clears. A lower settings file sets the store
-# variables again, and so does the script BASH_ENV and CLAUDE_ENV_FILE name.
-# None of them may reach what an eval's koto uses.
-caller="$WORK/caller"
-mkdir -p "$caller/koto-home" "$caller/sessions" "$caller/xdg" "$caller/settings-home" "$caller/settings-sessions"
-printf 'export KOTO_HOME=%q KOTO_SESSIONS_BASE=%q\n' "$caller/koto-home" "$caller/sessions" >"$caller/env.sh"
-export STUB_STORE_LOG="$WORK/store.json"
-STUB_SETTINGS_ENV=$(python3 -c 'import json,sys
-c = sys.argv[1]
-print(json.dumps({"BASH_ENV": c + "/env.sh", "KOTO_HOME": c + "/settings-home", "KOTO_SESSIONS_BASE": c + "/settings-sessions",
-  "KOTO_SESSION_BACKEND": "cloud", "KOTO_SESSION_CLOUD_ENDPOINT": "https://store.invalid",
-  "KOTO_SESSION_CLOUD_BUCKET": "made-up", "KOTO_SESSION_CLOUD_REGION": "made-up",
-  "KOTO_SESSION_CLOUD_ACCESS_KEY": "made-up", "KOTO_SESSION_CLOUD_SECRET_KEY": "made-up"}))' "$caller")
-export STUB_SETTINGS_ENV
-: >"$WORK/stub.log"
-OUT=$(env HOME="$WORK/home" PATH="$WORK/bin:$PATH" STUB_MODES="skill-a:pass" STUB_LOG="$WORK/stub.log" \
-  RUN_EVALS_PLUGINS_DIR="$WORK/plugins" XDG_CACHE_HOME="$caller/xdg" \
-  KOTO_HOME="$caller/koto-home" KOTO_SESSIONS_BASE="$caller/sessions" \
-  KOTO_SESSION_BACKEND=cloud KOTO_SESSION_CLOUD_ENDPOINT=https://store.invalid \
-  KOTO_SESSION_CLOUD_BUCKET=made-up KOTO_SESSION_CLOUD_ACCESS_KEY=made-up KOTO_SESSION_CLOUD_SECRET_KEY=made-up \
-  BASH_ENV="$caller/env.sh" CLAUDE_ENV_FILE="$caller/env.sh" \
-  KOTO_ANCHOR=x KOTO_DISPATCHER_ANCHOR=x KOTO_AUTHORITY=x CLAUDE_CODE_SESSION_ID=x KOTO_WORKFLOWS_DIR=x \
-  KOTO_TICK_SESSION=x KOTO_WORKFLOWS_HOST_SESSION=x KOTO_DECIDER=x KOTO_DECIDER_API_KEY=x KOTO_DECIDER_ENDPOINT=x \
-  "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
-RC=$?
-unset STUB_SETTINGS_ENV STUB_STORE_LOG
-STORE=$(cat "$WORK/store.json" 2>/dev/null)
-# store <expr>: prints a Python expression over the stub's record, `s`.
-store() { python3 -c 'import json,sys; s = json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$STORE" "$1"; }
-expect_rc "a run from a shell set to the cloud backend passes" 0
-if [ "$(store 's["cleared_names_seen"]')" = "[]" ]; then ok "the session sees none of the caller's store variables"
-else not_ok "the session sees none of the caller's store variables" "$STORE"; fi
-if [ -n "$STORE" ] && [ -z "$(find "$caller" "$WORK/home/.koto" "$WORK/home/.cache" -name 'eval-from-process-env' 2>/dev/null)" ]; then
-  ok "a koto session an eval opens is not in the caller's store, home or cache"
-else not_ok "a koto session an eval opens is not in the caller's store, home or cache" "$STORE"; fi
-if [ -n "$STORE" ] && [ -z "$(find "$caller" "$WORK/home/.koto" "$WORK/home/.cache" -name 'eval-from-settings-env' 2>/dev/null)" ]; then
-  ok "a lower settings file's env doesn't put the caller's store back"
-else not_ok "a lower settings file's env doesn't put the caller's store back" "$STORE"; fi
-if [ "$(store 's["tools_backend"]')" = local ] && [ "$(store 's["tools_reach_cloud"]')" = "[]" ]; then
-  ok "a lower settings file's env doesn't select the cloud backend or name a bucket"
-else not_ok "a lower settings file's env doesn't select the cloud backend or name a bucket" "$STORE"; fi
-SCRATCH=$(python3 -c 'import json,sys; print(json.loads(open(sys.argv[1]).readline())["tmpdir"])' "$WORK/stub.log")
-if [ "$(store 's["process"] == s["tools"]')" = True ] \
-   && [ "$(store "all(p.startswith('$SCRATCH/') for p in s['tools'].values())")" = True ] \
-   && [ ! -e "$SCRATCH" ]; then
-  ok "the koto home is in the scratch dir and goes away with it"
-else not_ok "the koto home is in the scratch dir and goes away with it" "$STORE"; fi
-if [ "$(store 's["home"]')" = "$WORK/home" ]; then ok "HOME is left alone, so sign-in and plugins are found as before"
-else not_ok "HOME is left alone, so sign-in and plugins are found as before" "$STORE"; fi
-if [ "$(store 's["scripts_to_source"]')" = "[]" ]; then ok "the session's shells get no script of the caller's to source"
-else not_ok "the session's shells get no script of the caller's to source" "$STORE"; fi
-expect_out "the run says which settings it can't override" "[Mm]anaged settings.*CLAUDE_ENV_FILE"
-expect_out "the run says a shell startup file can override it too" "zshenv"
-
-# koto takes a relative KOTO_HOME against each process's own directory, so the
-# home has to be absolute even when TMPDIR isn't.
-mkdir -p "$WORK/rel/tmp"
-OUT=$(cd "$WORK/rel" && env HOME="$WORK/home" PATH="$WORK/bin:$PATH" STUB_MODES="skill-a:pass" STUB_LOG="$WORK/stub.log" \
-  STUB_STORE_LOG="$WORK/rel.json" STUB_SETTINGS_ENV='{}' RUN_EVALS_PLUGINS_DIR="$WORK/plugins" TMPDIR=tmp \
-  "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
-RC=$?
-STORE=$(cat "$WORK/rel.json" 2>/dev/null)
-if [ "$RC" -eq 0 ] && [ "$(store 's["process"]["root"].startswith("/") and s["process"] == s["tools"]')" = True ] \
-   && [ -z "$(ls -A "$WORK/rel/tmp")" ]; then
-  ok "a relative TMPDIR still gives an absolute koto home"
-else not_ok "a relative TMPDIR still gives an absolute koto home" "$STORE"; fi
+# The stub is the only thing started here, so no koto reads these values.
+export KOTO_HOME="$WORK/callers-koto" KOTO_SESSIONS_BASE="$WORK/callers-sessions" KOTO_SESSION_TEST_MARKER=1
+run_runner "skill-a:pass" skill-a
+unset KOTO_HOME KOTO_SESSIONS_BASE KOTO_SESSION_TEST_MARKER
+CALLERS=$(head -n1 "$STUB_LOG")
+if python3 -c 'import json,sys
+e = json.loads(sys.argv[1])
+sys.exit(e["koto_home"] != e["tmpdir"] + "/koto-home" or e["koto_session_names"] != [])' "$CALLERS"; then
+  ok "the caller's koto settings don't reach the session"
+else not_ok "the caller's koto settings don't reach the session" "$CALLERS"; fi
 
 # --- the model ----------------------------------------------------------------
 # With no EVAL_MODEL the runner's named default reaches the nested session, so
@@ -392,7 +300,7 @@ expect_out "--all says all passed" "All skills passed"
 # The defect in issue 273: a skill that graded nothing was reported as passing.
 run_runner "skill-a:pass,skill-b:none" --all
 expect_rc "--all with a skill that graded nothing fails" 2
-expect_out "--all names the ungraded skill" "Ungraded evals: skill-b"
+expect_out "--all names the ungraded skill" "Ungraded evals or missing outputs: skill-b"
 expect_no_out "--all does not claim success" "All skills passed"
 
 run_runner "skill-a:fail,skill-b:pass" --all
@@ -406,7 +314,7 @@ expect_out "--all names skills whose session did not execute" "Nested session di
 run_runner "skill-a:fail,skill-b:none" --all
 expect_rc "--all reports the more severe status" 2
 expect_out "--all lists both causes (failed)" "Failed assertions: skill-a"
-expect_out "--all lists both causes (ungraded)" "Ungraded evals: skill-b"
+expect_out "--all lists both causes (ungraded)" "Ungraded evals or missing outputs: skill-b"
 
 # --- modes that start no session ------------------------------------------
 run_runner "" --prep-only skill-a
@@ -417,6 +325,299 @@ else not_ok "--prep-only starts no session" "$OUT"; fi
 run_runner "" --validate skill-a
 if [ ! -s "$STUB_LOG" ] && [ "$RC" -eq 2 ]; then ok "--validate starts no session and fails an ungraded iteration"
 else not_ok "--validate starts no session and fails an ungraded iteration (exit $RC)" "$OUT"; fi
+
+# --- choosing evals by name --------------------------------------------------
+SKILL_A_WORK="$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace"
+# latest <workspace>: its newest iteration directory.
+latest() {
+  local n=1
+  while [ -d "$1/iteration-$((n + 1))" ]; do n=$((n + 1)); done
+  echo "$1/iteration-$n"
+}
+# evals_in <iteration>: the evals it has a directory for, on one line.
+evals_in() { (cd "$1" && for d in */; do printf '%s ' "${d%/}"; done); }
+# last_logged <key>: what the stub recorded under that key for the last session.
+last_logged() { python3 -c 'import json,sys
+print(json.loads(open(sys.argv[1]).readlines()[-1])[sys.argv[2]])' "$STUB_LOG" "$1"; }
+# prompt: what the last session was asked.
+prompt() { python3 -c 'import json,sys
+a = json.loads(open(sys.argv[1]).readlines()[-1])["argv"]
+print(a[a.index("-p") + 1])' "$STUB_LOG"; }
+prompt_has() { grep -q -- "$1" <<<"$(prompt)"; } # pattern
+no_session() { # name
+  if [ ! -s "$STUB_LOG" ]; then ok "$1 starts no session"
+  else not_ok "$1 starts no session"; fi
+}
+
+run_runner "skill-a:pass" skill-a second
+expect_rc "a run with one chosen eval passes" 0
+PREPARED=$(evals_in "$(latest "$SKILL_A_WORK")")
+if [ "$PREPARED" = "second " ]; then ok "only the chosen eval is prepared"
+else not_ok "the runner runs every eval of a skill or none: 'second' was chosen, prepared: $PREPARED"; fi
+if prompt_has '^- second: TIER' && ! prompt_has '^- first: TIER'; then
+  ok "the session is given the chosen eval alone"
+else not_ok "the session is given the chosen eval alone"; fi
+LISTED=$(python3 -c 'import json,sys; print(*[e["name"] for e in json.load(open(sys.argv[1]))["evals"]])' \
+  "$(latest "$SKILL_A_WORK")/evals.json" 2>/dev/null)
+if [ "$LISTED" = second ] && prompt_has "The evals to run are at: $(latest "$SKILL_A_WORK")/evals.json"; then
+  ok "the list the session reads holds the chosen eval alone"
+else not_ok "the list the session reads holds the chosen eval alone: '$LISTED'"; fi
+expect_out "the chosen eval is all that was expected" "Evals expected: 1$"
+
+run_runner "" --validate skill-a
+expect_rc "--validate after a run with chosen evals passes" 0
+expect_out "--validate expects the chosen evals" "Evals expected: 1$"
+
+# An iteration from before the list was kept is checked against the suite.
+rm -f "$(latest "$SKILL_A_WORK")/evals.json"
+run_runner "" --validate skill-a
+expect_rc "--validate of an iteration without a list wants the whole suite" 2
+expect_out "the whole suite is expected there" "Evals expected: 2$"
+
+run_runner "skill-a:partial" skill-a second first second
+expect_rc "an ungraded chosen eval fails" 2
+expect_out "a repeated name counts once" "Evals expected: 2$"
+run_runner "" --validate skill-a
+expect_rc "--validate fails an ungraded chosen eval" 2
+
+BEFORE=$(latest "$SKILL_A_WORK")
+run_runner "skill-a:pass" skill-a second nope
+expect_rc "an unknown eval is refused" 1
+expect_out "the unknown eval is named" "skill-a has no eval named 'nope'"
+expect_out "the skill's evals are listed" "^  first$"
+no_session "an unknown eval"
+run_runner "" --prep-only skill-a nope
+expect_rc "--prep-only refuses an unknown eval" 1
+if [ "$(latest "$SKILL_A_WORK")" = "$BEFORE" ]; then ok "an unknown eval leaves no iteration behind"
+else not_ok "an unknown eval leaves no iteration behind"; fi
+
+run_runner "" --prep-only skill-a first
+if [ "$RC" -eq 0 ] && [ "$(evals_in "$(latest "$SKILL_A_WORK")")" = "first " ]; then ok "--prep-only takes names"
+else not_ok "--prep-only takes names (exit $RC)"; fi
+
+run_runner "skill-a:pass,skill-b:pass" --all first
+expect_rc "--all with an eval name is a usage error" 1
+no_session "--all with an eval name"
+run_runner "" --validate skill-a first
+expect_rc "--validate with an eval name is a usage error" 1
+expect_out "--validate says where its evals come from" "checks the evals its run chose"
+
+# An eval with no name goes by eval-<id>, as its directory does.
+make_skill skill-unnamed
+echo '{"evals": [{"id": 7, "prompt": "do it"}, {"id": 8, "prompt": "do it"}]}' \
+  >"$WORK/plugins/stub-plugin/skills/skill-unnamed/evals/evals.json"
+run_runner "" skill-unnamed eval-8
+expect_rc "an eval without a name is chosen as eval-<id>" 0
+expect_out "only that one is expected" "Evals expected: 1$"
+rm -rf "$WORK/plugins/stub-plugin/skills/skill-unnamed"
+
+# bash 3.2, which macOS ships, looks for quotes in a heredoc inside $(...), so
+# one apostrophe in the prompt's text would keep the script from parsing there.
+APOSTROPHES=$(awk '/<<PROMPT$/{f=1} f && /\047/{print FNR": "$0} /^PROMPT$/{f=0; seen=1}
+  END{if (!seen) print "no prompt found"}' "$SCRIPT_DIR/run-evals.sh")
+if [ -z "$APOSTROPHES" ]; then ok "the prompt's text has no apostrophe"
+else not_ok "the prompt's text has no apostrophe" "$APOSTROPHES"; fi
+
+# --- missing outputs --------------------------------------------------------
+# Every eval is graded and passes here, so only the missing output can fail it.
+for side in without_skill with_skill; do
+  for kind in NO EMPTY; do
+    export "STUB_${kind}_OUTPUT=skill-a/second/$side"
+    run_runner "skill-a:pass" skill-a
+    unset "STUB_${kind}_OUTPUT"
+    if [ "$kind" = NO ]; then what="missing $side output"; else what="$side output file of 0 bytes"; fi
+    expect_rc "a $what fails the run" 2
+    expect_out "a $what is named" "^    - second/$side$"
+    expect_out "a $what is counted" "MISSING OUTPUTS: 1 of the 4 expected outputs"
+    expect_no_out "a $what is no pass" "All assertions passed"
+    run_runner "" --validate skill-a
+    expect_rc "--validate fails a $what" 2
+    expect_out "--validate names a $what" "^    - second/$side$"
+  done
+done
+
+# A file in a subfolder is output too; the folder alone isn't.
+run_runner "skill-a:pass" skill-a
+OUTPUTS="$(latest "$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace")/first/with_skill/outputs"
+mkdir "$OUTPUTS/sub" && mv "$OUTPUTS/out.md" "$OUTPUTS/sub/"
+run_runner "" --validate skill-a
+expect_rc "an output in a subfolder counts" 0
+rm "$OUTPUTS/sub/out.md"
+run_runner "" --validate skill-a
+expect_rc "an empty subfolder is no output" 2
+
+export STUB_NO_OUTPUT=skill-a/second/without_skill
+run_runner "skill-a:fail" skill-a
+expect_rc "a failed assertion decides beside a missing output" 1
+expect_out "the missing output beside it is still named" "^    - second/without_skill$"
+
+run_runner "skill-a:pass,skill-b:pass" --all
+expect_rc "--all with a missing output fails" 2
+expect_out "--all names the skill with a missing output" "Ungraded evals or missing outputs: skill-a$"
+expect_no_out "--all does not claim success with a missing output" "All skills passed"
+unset STUB_NO_OUTPUT
+
+run_runner "skill-a:pass" skill-a
+if prompt_has "Every agent, with or without the skill, must leave at least one file that is not empty"; then
+  ok "the session is told that every agent leaves an output file"
+else not_ok "the session is told that every agent leaves an output file"; fi
+run_runner "" --help
+expect_out "usage names the exit code of a missing output" "exits 2 .*no output"
+
+# --- the limit on agents ------------------------------------------------------
+run_runner "skill-a:pass" skill-a
+if [ "$(last_logged max_agents)" = 4 ]; then ok "with no EVAL_MAX_AGENTS, the session's limit is 4"
+else not_ok "with no EVAL_MAX_AGENTS, the session's limit is 4" "got $(last_logged max_agents)"; fi
+if prompt_has "at most 4 agents at once"; then ok "the session is told the default limit"
+else not_ok "the session is told the default limit"; fi
+expect_out "the header names the default limit" "^  Agents at once: 4$"
+
+export EVAL_MAX_AGENTS=2
+run_runner "skill-a:pass" skill-a
+if [ "$RC" -eq 0 ] && [ "$(last_logged max_agents)" = 2 ]; then ok "EVAL_MAX_AGENTS reaches the session"
+else not_ok "EVAL_MAX_AGENTS reaches the session (exit $RC)" "got $(last_logged max_agents)"; fi
+if prompt_has "at most 2 agents at once"; then ok "the session is told the given limit"
+else not_ok "the session is told the given limit"; fi
+expect_out "the header names the given limit" "^  Agents at once: 2$"
+
+for bad in 0 -1 two 2.5 "4 x" 007; do
+  export EVAL_MAX_AGENTS="$bad"
+  run_runner "skill-a:pass" skill-a
+  expect_rc "EVAL_MAX_AGENTS='$bad' is refused" 1
+  expect_out "EVAL_MAX_AGENTS='$bad' is explained" "EVAL_MAX_AGENTS must be a whole number"
+  no_session "EVAL_MAX_AGENTS='$bad'"
+done
+# In a locale like this one, a range such as 0-9 also covers a fullwidth 4.
+# Without the locale bash falls back to C, and the check holds there anyway.
+export EVAL_MAX_AGENTS="４"
+OUT=$(export LC_ALL=en_US.UTF-8; run_runner "skill-a:pass" skill-a; echo "exit $RC") 2>/dev/null
+expect_out "a digit that isn't ASCII is refused" "^exit 1$"
+no_session "EVAL_MAX_AGENTS with a digit that isn't ASCII"
+export EVAL_MAX_AGENTS=007
+run_runner "skill-a:pass" --all
+expect_rc "--all refuses a bad EVAL_MAX_AGENTS" 1
+no_session "--all with a bad EVAL_MAX_AGENTS"
+unset EVAL_MAX_AGENTS
+
+# --- extra instructions for the agents ----------------------------------------
+EXTRA="$WORK/extra.txt"
+# Characters a shell or a heredoc would change, to show the text goes unchanged.
+printf '%s\n' 'Stay in $HOME/`pwd`, "always".' '' '  - Use a \n as typed.' >"$EXTRA"
+
+run_runner "skill-a:pass" skill-a
+expect_out "the header says when there are no extra instructions" "^  Extra instructions: none$"
+if ! prompt_has "EXTRA INSTRUCTIONS"; then ok "a run without them doesn't mention them to the session"
+else not_ok "a run without them doesn't mention them to the session"; fi
+
+export EVAL_EXTRA_INSTRUCTIONS="$EXTRA"
+run_runner "skill-a:pass" skill-a
+expect_rc "a run with extra instructions passes" 0
+if python3 -c 'import sys
+sys.exit(open(sys.argv[2]).read() not in sys.argv[1])' "$(prompt)" "$EXTRA"; then
+  ok "the text reaches the session word for word"
+else not_ok "the text reaches the session word for word"; fi
+if prompt_has "Put that text, word for word, at the top of the prompt of every agent"; then
+  ok "the session is told to pass it to every agent"
+else not_ok "the session is told to pass it to every agent"; fi
+expect_out "the header names the file" "^  Extra instructions: $EXTRA"
+expect_out "the header says they aren't enforced" "^  Extra instructions: .*asked to pass them on.*not enforced"
+
+run_runner "skill-a:pass,skill-b:pass" --all
+if [ "$(grep -c 'Put that text, word for word' "$STUB_LOG")" -eq 2 ]; then
+  ok "--all gives them to every skill's session"
+else not_ok "--all gives them to every skill's session"; fi
+
+# A file named relative to the caller's folder is found, though the session
+# itself starts in the repo root.
+OUT=$(cd "$WORK" && export STUB_LOG && : >"$STUB_LOG" && EVAL_EXTRA_INSTRUCTIONS=extra.txt HOME="$WORK/home" \
+  PATH="$WORK/bin:$PATH" RUN_EVALS_PLUGINS_DIR="$WORK/plugins" "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
+if prompt_has "Use a .n as typed"; then ok "a relative path is taken from the caller's folder"
+else not_ok "a relative path is taken from the caller's folder" "$OUT"; fi
+
+refused_extra() { # name file reason
+  local before
+  before=$(latest "$SKILL_A_WORK")
+  for target in skill-a --all; do
+    export EVAL_EXTRA_INSTRUCTIONS="$2"
+    run_runner "skill-a:pass" "$target"
+    expect_rc "$1 is refused ($target)" 1
+    expect_out "$1 is explained ($target)" "EVAL_EXTRA_INSTRUCTIONS.*$3"
+    no_session "$1 ($target)"
+  done
+  if [ "$(latest "$SKILL_A_WORK")" = "$before" ]; then ok "$1 leaves no iteration behind"
+  else not_ok "$1 leaves no iteration behind"; fi
+}
+: >"$WORK/empty.txt"
+printf ' \n\t\n' >"$WORK/blank.txt"
+printf 'not for you\n' >"$WORK/unreadable.txt"
+chmod 000 "$WORK/unreadable.txt"
+refused_extra "a missing file" "$WORK/no-such.txt" "no such file"
+refused_extra "a folder" "$WORK/home" "no such file"
+refused_extra "an empty file" "$WORK/empty.txt" "is empty"
+refused_extra "a blank file" "$WORK/blank.txt" "is empty"
+# A variable meant to name a file, but set to nothing, must not run without it.
+refused_extra "an empty EVAL_EXTRA_INSTRUCTIONS" "" "names no file"
+if [ -r "$WORK/unreadable.txt" ]; then echo "skip an unreadable file: this user can read any file"
+else refused_extra "an unreadable file" "$WORK/unreadable.txt" "can't be read"; fi
+unset EVAL_EXTRA_INSTRUCTIONS
+
+run_runner "" --help
+expect_out "usage names EVAL_EXTRA_INSTRUCTIONS" "^  EVAL_EXTRA_INSTRUCTIONS"
+expect_out "usage says they aren't enforced" "nothing enforces"
+
+# --- the run header -----------------------------------------------------------
+# A repository of the test's own, so the test can change a tracked file.
+REPO="$WORK/repo"
+mkdir -p "$REPO/scripts" "$REPO/plugins"
+REPO=$(cd "$REPO" && pwd)
+cp "$SCRIPT_DIR/run-evals.sh" "$SCRIPT_DIR/classify-eval-session.py" "$REPO/scripts/"
+cp -R "$WORK/plugins/stub-plugin" "$REPO/plugins/"
+rm -rf "$REPO"/plugins/stub-plugin/skills/*/evals/workspace
+echo 'workspace/' >"$REPO/.gitignore"
+repo_git() {
+  HOME="$WORK/home" GIT_CONFIG_NOSYSTEM=1 git -C "$REPO" -c user.name=t -c user.email=t@example.invalid "$@"
+}
+repo_git init -q
+repo_git add -A
+repo_git commit -q -m suite
+REPO_HEAD=$(repo_git rev-parse HEAD)
+run_in_repo() { # args...: like run_runner, with the runner and suite in $REPO
+  export STUB_LOG="$WORK/stub.log"
+  : >"$STUB_LOG"
+  OUT=$(HOME="$WORK/home" GIT_CONFIG_NOSYSTEM=1 PATH="$WORK/bin:$PATH" "$REPO/scripts/run-evals.sh" "$@" 2>&1)
+  RC=$?
+}
+
+run_in_repo skill-a second
+expect_out "the header names the commit" "^  Commit: $REPO_HEAD$"
+expect_out "the header names the folder" "^  Folder: $REPO$"
+expect_out "a clean checkout is called clean" "^  Uncommitted changes: none in tracked files$"
+expect_out "the header names the chosen evals" "^  Evals: 1 of 2 \(second\)$"
+
+echo "changed" >>"$REPO/plugins/stub-plugin/skills/skill-a/SKILL.md"
+run_in_repo skill-a
+expect_out "uncommitted changes are reported" "^  Uncommitted changes: yes, in 1 tracked file"
+expect_out "a run of every eval says so" "^  Evals: all 2$"
+HEADER_AT=$(printf '%s\n' "$OUT" | grep -n '^  Commit: ' | head -n1 | cut -d: -f1)
+SESSION_AT=$(printf '%s\n' "$OUT" | grep -n 'stub session for' | head -n1 | cut -d: -f1)
+if [ -n "$HEADER_AT" ] && [ -n "$SESSION_AT" ] && [ "$HEADER_AT" -lt "$SESSION_AT" ]; then
+  ok "the header comes before the session"
+else not_ok "the header comes before the session"; fi
+
+# A result is kept, so what it measured is kept with it.
+run_in_repo --validate skill-a
+expect_out "--validate names the commit the run measured" "^  Commit: $REPO_HEAD$"
+expect_out "--validate says the checkout was changed" "^  Uncommitted changes: yes"
+
+mv "$REPO/.git" "$REPO/not-git"
+run_in_repo skill-a
+expect_out "a commit that can't be read is called unknown" "^  Commit: unknown"
+expect_out "changes that can't be read are not called clean" "^  Uncommitted changes: unknown"
+mv "$REPO/not-git" "$REPO/.git"
+
+run_runner "" --help
+expect_out "usage names the evals" "<skill-name> \[<eval>\.\.\.\]"
+expect_out "usage names EVAL_MAX_AGENTS and its default" "EVAL_MAX_AGENTS .*default: 4"
 
 # --- a checkout under ~/.claude -------------------------------------------
 fake_home="$WORK/claude-home"

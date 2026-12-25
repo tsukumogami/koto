@@ -7,14 +7,24 @@
 //! out of the log bytes the commit already read under its lock and writes
 //! one record per distinct (key, reader, access) tuple, in first-read
 //! order. Nothing is kept between processes, because the session's log
-//! already holds the event that opened the visit and every read its own
-//! tick made, and the read spool beside it (`crate::session::read_spool`)
-//! holds the reads this host made outside the tick with no other agent
-//! session's anchor (none, or the session's own), under either backend.
+//! already holds the event that opened the visit and every read koto made
+//! itself (a gate's, a result map's), and the read spool beside it
+//! (`crate::session::read_spool`) holds the `koto context get` and `exists`
+//! reads made on this host by the session's own scripts or with no other
+//! agent session's anchor, under either backend. The log holds a few of its
+//! scripts' reads too (all of them, when a koto before koto#1240 wrote it);
+//! each read is in one of the two places, so folding both counts it once.
 //!
-//! The fold holds at most [`MAX_TUPLES`] tuples and one overflow counter,
-//! however long the visit is, and parses only the lines whose type word is
-//! `context_read`.
+//! The commit that ends a visit also takes the spool's lines out, once their
+//! records are written ([`take_visit`]). A line older than the visit is a
+//! read no visit's end here journaled: another host ended its visit, or the
+//! journal couldn't be written then. It goes into records of its own, marked
+//! late. A crash between the two steps leaves journaled lines behind, so a
+//! late count can hold reads that were already counted.
+//!
+//! A visit writes at most [`MAX_TUPLES`] records and one for the overflow,
+//! however long it is, and its end at most as many again for late reads. Of
+//! the log only the lines whose type word is `context_read` are parsed.
 //!
 //! A read from another agent session is logged in the reader's anchor, not
 //! in the session it read, with a `session` field naming that session
@@ -32,15 +42,13 @@ use serde::Deserialize;
 use super::{name_or_digest, Record, Relay};
 use crate::engine::persistence::opens_visit;
 use crate::engine::types::{Event, EventPayload};
+use crate::session::read_spool::{Read, ReadSum, Taken, Timed, DEFAULT_ACCESS};
 use crate::session::SessionBackend;
 
 /// The most tuples one visit writes a record of their own for. Reads of
 /// any further tuple are summed into one overflow record, so a visit writes
 /// at most `MAX_TUPLES + 1` lines.
 pub(super) const MAX_TUPLES: usize = 50;
-
-/// `access` of a read logged without one: such a read saw the content.
-const DEFAULT_ACCESS: &str = "content";
 
 /// The event types whose line the fold reads by name.
 const CONTEXT_READ: &str = "context_read";
@@ -76,53 +84,102 @@ pub(super) fn closes_visit(payload: &EventPayload) -> bool {
 #[cfg(test)]
 pub(super) fn fold(log: &str, visit_seq: u64) -> Option<Fold> {
     let window = window(log, visit_seq)?;
-    fold_reads(
-        window
-            .lines()
-            .filter(|line| head(line).is_some_and(|(_, kind)| kind == CONTEXT_READ)),
-    )
+    fold_sums(window.lines().filter_map(logged_read).collect(), false)
 }
 
-/// [`fold`], with the visit's reads this host spooled beside the session
-/// (`crate::session::read_spool`, read through its one reader) folded in
-/// too: the reads made with no reader's anchor, which both backends keep
-/// out of the log (and, under the cloud backend, any other read made outside
-/// the session's own tick by a caller that doesn't route its reads). A
-/// spooled read belongs to the visit
-/// when it was made at or after the event the window starts from. Log and
-/// spool reads are folded in time order, so first-read order holds across
-/// both.
-pub(super) fn fold_with_spool(log: &str, visit_seq: u64, session_dir: &Path) -> Option<Fold> {
-    let (opening, window) = window_from(log, visit_seq)?;
-    let since = line_timestamp(opening).unwrap_or_default();
-    let spooled = crate::session::read_spool::read(session_dir, since);
-    let mut lines: Vec<(&str, &str)> = window
-        .lines()
-        .filter(|line| head(line).is_some_and(|(_, kind)| kind == CONTEXT_READ))
-        .map(|line| (line_timestamp(line).unwrap_or_default(), line))
-        .collect();
-    lines.extend(
-        spooled
-            .iter()
-            .map(|line| (line_timestamp(line).unwrap_or_default(), line.as_str())),
-    );
-    // Stable, so reads at the same instant keep log-then-spool order.
-    lines.sort_by(|a, b| a.0.cmp(b.0));
-    fold_reads(lines.into_iter().map(|(_, line)| line))
+/// The reads the commit that ends a visit has to journal, and the spool they
+/// were taken from.
+pub(super) struct VisitReads {
+    /// The visit's own; `None` when it has none, or when they were already
+    /// written.
+    pub own: Option<Fold>,
+    /// Those older than the visit.
+    pub late: Option<Fold>,
+    /// Takes the reads out of the spool, once their records are written.
+    /// `None` when there is nothing to take out.
+    pub taken: Option<Taken>,
 }
 
-/// Fold `context_read` lines, in the order given, into one visit's
-/// [`Fold`]; `None` when none counted. A read an anchor recorded for another
-/// session (one carrying `session`) is skipped: it was journaled against
-/// that session when the anchor committed it (see [`anchor_read`]).
-fn fold_reads<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Fold> {
-    let mut fold = Fold::default();
-    for line in lines {
-        if let Ok(read) = serde_json::from_str::<ReadLine<'_>>(line) {
-            if read.payload.session.is_none() {
-                fold.add(&read.payload);
-            }
+/// The reads to write when the visit that opened at `visit_seq` ends: the
+/// ones `log` holds, as [`fold`] reads them, and every one this host spooled
+/// beside the session (`crate::session::read_spool`): most reads its own
+/// tick's scripts made and those made with no reader's anchor, which both
+/// backends keep out of the log (and, under the cloud backend, any other read
+/// made outside the session's own tick by a caller that doesn't route its
+/// reads).
+///
+/// A spooled read belongs to the visit when it was made at or after the event
+/// the window starts from and before `until`, the time of the event that ends
+/// the visit. It is late when it is older, and stays in the spool when it is
+/// newer: the next visit starts at `until`. Log and spool reads
+/// are folded in time order, so first-read order holds across both. When the
+/// visit's reads were already written, those made since the event that closed
+/// it belong to no visit and get no record.
+///
+/// Where the spool can't be locked its lines never go, so none of them is
+/// late: it would be written again at every visit's end.
+pub(super) fn take_visit(log: &str, visit_seq: u64, until: &str, session_dir: &Path) -> VisitReads {
+    let window = window_from(log, visit_seq);
+    let mut taken = crate::session::read_spool::take(session_dir, until);
+    let since = match &window {
+        Some(Window::Open(line, _) | Window::Closed(line)) => {
+            line_timestamp(line).unwrap_or_default()
         }
+        None => "",
+    };
+    let spooled = taken
+        .as_mut()
+        .map_or_else(Vec::new, |t| std::mem::take(&mut t.reads));
+    let (own, late): (Vec<Timed>, Vec<Timed>) = spooled
+        .into_iter()
+        .partition(|(at, _)| at.as_str() >= since);
+    let own = match window {
+        Some(Window::Open(_, window)) => {
+            let mut reads: Vec<Timed> = window.lines().filter_map(logged_read).collect();
+            reads.extend(own);
+            fold_sums(reads, false)
+        }
+        _ => None,
+    };
+    let can_clear = taken.as_ref().is_some_and(Taken::can_clear);
+    VisitReads {
+        own,
+        late: fold_sums(late, true).filter(|_| can_clear),
+        taken,
+    }
+}
+
+/// The visit's own reads of [`take_visit`], leaving the spool as it is.
+#[cfg(test)]
+fn fold_with_spool(log: &str, visit_seq: u64, until: &str, session_dir: &Path) -> Option<Fold> {
+    take_visit(log, visit_seq, until, session_dir).own
+}
+
+/// The read a log line holds, with its time. `None` for any other event, and
+/// for a read an anchor recorded for another session (one carrying
+/// `session`): it was journaled against that session when the anchor
+/// committed it (see [`anchor_read`]).
+fn logged_read(line: &str) -> Option<Timed> {
+    if head(line)?.1 != CONTEXT_READ {
+        return None;
+    }
+    let read = serde_json::from_str::<ReadLine<'_>>(line).ok()?.payload;
+    let at = line_timestamp(line).unwrap_or_default();
+    read.session
+        .is_none()
+        .then(|| (at.to_string(), read.sum(at)))
+}
+
+/// Fold reads in time order, and in the order given where they were made at
+/// the same instant; `None` when there are none.
+fn fold_sums(mut reads: Vec<Timed>, late: bool) -> Option<Fold> {
+    reads.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut fold = Fold {
+        late,
+        ..Fold::default()
+    };
+    for (_, read) in &reads {
+        fold.add_sum(read);
     }
     (!fold.is_empty()).then_some(fold)
 }
@@ -212,47 +269,81 @@ pub(super) fn records(log: &str, visit_seq: u64, relay: &Relay<'_>) -> Vec<Recor
     fold(log, visit_seq).map_or_else(Vec::new, |f| f.into_records(relay))
 }
 
+/// The log of an open [`window_from`]; `None` for a closed one.
+#[cfg(test)]
+fn window(log: &str, visit_seq: u64) -> Option<&str> {
+    match window_from(log, visit_seq)? {
+        Window::Open(_, window) => Some(window),
+        Window::Closed(_) => None,
+    }
+}
+
+/// The visit a log is in.
+enum Window<'a> {
+    /// Its reads haven't been written: the line they start after, and the log
+    /// from there on.
+    Open(&'a str, &'a str),
+    /// They have: the line that closed it first.
+    Closed(&'a str),
+}
+
 /// The part of `log` whose reads belong to the visit that opened at
 /// `visit_seq` and haven't been written yet: the lines after the opening
 /// event, or after the last `session_imported` among them, since the reads
-/// before an import belong to the session it was imported from.
+/// before an import belong to the session it was imported from. `None` for a
+/// log with no line that opens or closes the visit.
 ///
-/// `None` when a `request_store.result` or `workflow_cancelled` comes
-/// later in the visit than any import. Those already closed the visit and
-/// wrote its reads, and a read logged after them (a `koto context get` on a
-/// kept terminal session, say) belongs to no open visit. This is what keeps
-/// a second cancel, or a rewind out of a kept terminal, from writing a
-/// visit's reads twice.
+/// It is [`Window::Closed`] when a `request_store.result` or
+/// `workflow_cancelled` comes later in the visit than any import. Those
+/// already closed the visit and wrote its reads, and a read logged after them
+/// (a `koto context get` on a kept terminal session, say) belongs to no open
+/// visit. This is what keeps a second cancel, or a rewind out of a kept
+/// terminal, from writing a visit's reads twice.
 ///
 /// Scans backwards from the end, reading only each line's leading `seq`
 /// and type word, so the work is bounded by the visit's length. It stops
 /// at `visit_seq`, or earlier at the last line that opens a visit by
 /// itself (a state entry other than a self-transition), so the window
 /// never reaches back past an arrival whatever `visit_seq` says.
-#[cfg(test)]
-fn window(log: &str, visit_seq: u64) -> Option<&str> {
-    window_from(log, visit_seq).map(|(_, window)| window)
-}
-
-/// [`window`], with the line it starts after.
-fn window_from(log: &str, visit_seq: u64) -> Option<(&str, &str)> {
+///
+/// [`last_boundary`] looks for the same events: one that opens or closes a
+/// visit belongs in both.
+fn window_from(log: &str, visit_seq: u64) -> Option<Window<'_>> {
+    let mut closed = None;
     for line in log.lines().rev() {
         let Some((seq, kind)) = head(line) else {
             continue;
         };
-        if seq <= visit_seq {
-            return Some((line, after(log, line)));
+        if seq <= visit_seq
+            || kind == SESSION_IMPORTED
+            || (ENTRY_TYPES.contains(&kind.as_ref()) && opens_a_visit(line))
+        {
+            return Some(match closed {
+                Some(closing) => Window::Closed(closing),
+                None => Window::Open(line, after(log, line)),
+            });
         }
-        match kind.as_ref() {
-            SESSION_IMPORTED => return Some((line, after(log, line))),
-            REQUEST_STORE_RESULT | WORKFLOW_CANCELLED => return None,
-            k if ENTRY_TYPES.contains(&k) && opens_a_visit(line) => {
-                return Some((line, after(log, line)))
-            }
-            _ => {}
+        if kind == REQUEST_STORE_RESULT || kind == WORKFLOW_CANCELLED {
+            closed = Some(line);
         }
     }
-    None
+    closed.map(Window::Closed)
+}
+
+/// The time of `log`'s last event that opened or closed a visit, or brought
+/// the session here from another host: reads from before it and reads since
+/// never belong to the same visit. The events are those [`window_from`] stops
+/// at or takes for a close.
+pub(crate) fn last_boundary(log: &str) -> Option<&str> {
+    log.lines()
+        .rev()
+        .find(|line| {
+            head(line).is_some_and(|(_, kind)| match kind.as_ref() {
+                SESSION_IMPORTED | REQUEST_STORE_RESULT | WORKFLOW_CANCELLED => true,
+                k => ENTRY_TYPES.contains(&k) && opens_a_visit(line),
+            })
+        })
+        .and_then(line_timestamp)
 }
 
 /// Whether a state-entry line opens a visit. Only entry lines get here,
@@ -305,31 +396,11 @@ fn head(line: &str) -> Option<(u64, Cow<'_, str>)> {
     Some((parsed.seq, parsed.kind))
 }
 
-/// The parts of a `context_read` line the fold reads. Strings borrow from
-/// the line unless they hold an escape.
+/// The part of a `context_read` line the fold reads.
 #[derive(Deserialize)]
 struct ReadLine<'a> {
     #[serde(borrow)]
     payload: Read<'a>,
-}
-
-#[derive(Deserialize)]
-struct Read<'a> {
-    #[serde(borrow)]
-    key: Cow<'a, str>,
-    #[serde(borrow)]
-    reader: Cow<'a, str>,
-    #[serde(borrow)]
-    state: Cow<'a, str>,
-    present: bool,
-    #[serde(default, borrow)]
-    hash: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    access: Option<Cow<'a, str>>,
-    /// The session read, on a read an anchor recorded for another session.
-    /// Any value, a malformed one included, keeps the read out of the fold.
-    #[serde(default)]
-    session: Option<serde::de::IgnoredAny>,
 }
 
 /// Reads and present reads.
@@ -340,15 +411,18 @@ struct Counts {
 }
 
 impl Counts {
-    fn add(&mut self, present: bool) {
-        self.reads += 1;
-        self.present += u64::from(present);
+    fn add(&mut self, read: &ReadSum) {
+        self.reads += read.reads;
+        self.present += read.present;
     }
 }
 
 /// One (key, reader, access) tuple's reads in a visit.
 #[derive(Debug)]
 struct Tuple {
+    /// The state its first read names. Late reads of two states are two
+    /// tuples.
+    state: String,
     key: String,
     reader: String,
     access: String,
@@ -357,12 +431,20 @@ struct Tuple {
     first_hash: Option<String>,
     /// The hash of its last present read.
     last_hash: Option<String>,
+    /// When those two reads were made. A sum's reads and the log's can
+    /// overlap in time, so the order they are added in doesn't say which came
+    /// first.
+    first_at: String,
+    last_at: String,
 }
 
 /// A visit's reads so far: the state they name, up to [`MAX_TUPLES`] tuples
 /// in first-read order, and the summed reads of every tuple past those.
 #[derive(Debug, Default)]
 pub(super) struct Fold {
+    /// Whether these are reads older than the visit, which can be of several
+    /// states: each tuple then keeps its own.
+    late: bool,
     state: Option<String>,
     tuples: Vec<Tuple>,
     overflow: Counts,
@@ -373,40 +455,53 @@ impl Fold {
         self.tuples.is_empty() && self.overflow.reads == 0
     }
 
+    #[cfg(test)]
     fn add(&mut self, read: &Read<'_>) {
+        self.add_sum(&read.sum(""));
+    }
+
+    fn add_sum(&mut self, read: &ReadSum) {
         if self.state.is_none() {
-            self.state = Some(read.state.to_string());
+            self.state = Some(read.state.clone());
         }
-        let access = read.access.as_deref().unwrap_or(DEFAULT_ACCESS);
-        let found = self
-            .tuples
-            .iter()
-            .position(|t| t.key == read.key && t.reader == read.reader && t.access == access);
+        let found = self.tuples.iter().position(|t| {
+            t.key == read.key
+                && t.reader == read.reader
+                && t.access == read.access
+                && (!self.late || t.state == read.state)
+        });
         let tuple = match found {
             Some(i) => &mut self.tuples[i],
             None if self.tuples.len() < MAX_TUPLES => {
                 self.tuples.push(Tuple {
-                    key: read.key.to_string(),
-                    reader: read.reader.to_string(),
-                    access: access.to_string(),
+                    state: read.state.clone(),
+                    key: read.key.clone(),
+                    reader: read.reader.clone(),
+                    access: read.access.clone(),
                     counts: Counts::default(),
                     first_hash: None,
                     last_hash: None,
+                    first_at: String::new(),
+                    last_at: String::new(),
                 });
                 self.tuples.last_mut().expect("just pushed")
             }
             None => {
-                self.overflow.add(read.present);
+                self.overflow.add(read);
                 return;
             }
         };
-        tuple.counts.add(read.present);
-        if let Some(hash) = read.hash.as_deref().filter(|_| read.present) {
-            if tuple.first_hash.is_none() {
-                tuple.first_hash = Some(hash.to_string());
+        tuple.counts.add(read);
+        if let Some(seen) = &read.first {
+            if tuple.first_hash.is_none() || seen.at < tuple.first_at {
+                tuple.first_hash = Some(seen.hash.clone());
+                tuple.first_at = seen.at.clone();
             }
-            if tuple.last_hash.as_deref() != Some(hash) {
-                tuple.last_hash = Some(hash.to_string());
+        }
+        if let Some(seen) = &read.last {
+            if tuple.last_hash.is_none() || seen.at >= tuple.last_at {
+                tuple.last_hash = Some(seen.hash.clone());
+                tuple.last_at = seen.at.clone();
             }
         }
     }
@@ -415,13 +510,30 @@ impl Fold {
     /// record when any read went past [`MAX_TUPLES`] tuples. The key, reader
     /// and access are written as themselves when they have the name shape,
     /// and as their digests otherwise, so two odd values stay distinct.
+    ///
+    /// Late reads' records are marked `koto.context.late` and carry no
+    /// `koto.seq` or `koto.visit.seq`, since the visit that ends isn't theirs.
+    /// Their overflow names no state: it can hold reads of several.
     pub(super) fn into_records(self, relay: &Relay<'_>) -> Vec<Record> {
-        let state = self.state.as_deref();
+        let late = self.late;
+        let start = || {
+            if late {
+                Record::new(
+                    "context_reads",
+                    relay.session,
+                    relay.session_id,
+                    relay.run_id,
+                )
+                .flag("koto.context.late", true)
+            } else {
+                relay.record("context_reads")
+            }
+        };
+        let visit_state = self.state.as_deref().filter(|_| !late);
         let mut out = Vec::with_capacity(self.tuples.len() + 1);
         for t in &self.tuples {
-            let mut record = relay
-                .record("context_reads")
-                .name("koto.state", state)
+            let mut record = start()
+                .name("koto.state", visit_state.or(Some(&t.state)))
                 .name("koto.context.key", Some(name_or_digest(&t.key).as_str()))
                 .name(
                     "koto.context.reader",
@@ -442,9 +554,8 @@ impl Fold {
         }
         if self.overflow.reads > 0 {
             out.push(
-                relay
-                    .record("context_reads")
-                    .name("koto.state", state)
+                start()
+                    .name("koto.state", visit_state)
                     .flag("koto.context.overflow", true)
                     .int("koto.context.read_count", Some(self.overflow.reads))
                     .int("koto.context.present_count", Some(self.overflow.present)),
@@ -543,7 +654,8 @@ mod tests {
     }
 
     /// A visit's reads this host spooled count with its logged ones, in time
-    /// order; a read spooled before the visit opened belongs to no part of it.
+    /// order; a read spooled before the visit opened or from its end on belongs
+    /// to no part of it, and the next visit counts the latter.
     #[test]
     fn the_fold_counts_the_visits_spooled_reads_in_time_order() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -562,9 +674,11 @@ mod tests {
         };
         spool("2026-10-10T23:59:59.000Z", "before-the-visit");
         spool("2026-10-11T00:00:01.000Z", "spooled");
+        let end = "2026-10-11T00:00:02.000Z";
+        spool(end, "at-the-end");
         let log = [entry(1, moved("x", "a")), read(2, "logged", true)].join("\n") + "\n";
 
-        let fold = fold_with_spool(&log, 1, dir.path()).expect("the visit has reads");
+        let fold = fold_with_spool(&log, 1, end, dir.path()).expect("the visit has reads");
         let keys: Vec<&str> = fold.tuples.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["logged", "spooled"]);
         assert!(fold.tuples.iter().all(|t| t.counts
@@ -575,9 +689,24 @@ mod tests {
 
         // With nothing logged, the spooled read alone makes the visit's fold.
         let log = entry(1, moved("x", "a")) + "\n";
-        let fold = fold_with_spool(&log, 1, dir.path()).expect("the spooled read counts");
+        let fold = fold_with_spool(&log, 1, end, dir.path()).expect("the spooled read counts");
         assert_eq!(fold.tuples.len(), 1);
         assert_eq!(fold.tuples[0].key, "spooled");
+
+        // The next visit, whether or not the first one's reads were taken out.
+        let next = entry(1, moved("a", "b")).replace("2026-10-11T00:00:00.000Z", end) + "\n";
+        let later = "2026-10-11T00:00:03.000Z";
+        let fold = fold_with_spool(&next, 1, later, dir.path()).expect("the later read counts");
+        assert_eq!(fold.tuples.len(), 1);
+        assert_eq!(fold.tuples[0].key, "at-the-end");
+        take_visit(&log, 1, end, dir.path())
+            .taken
+            .unwrap()
+            .clear()
+            .unwrap();
+        let reads = take_visit(&next, 1, later, dir.path());
+        assert!(reads.late.is_none());
+        assert_eq!(reads.own.unwrap().tuples[0].key, "at-the-end");
     }
 
     fn moved(from: &str, to: &str) -> EventPayload {
@@ -683,6 +812,9 @@ mod tests {
         };
         for key in [&at_limit, &too_long] {
             fold.tuples.push(Tuple {
+                state: "t".repeat(128),
+                first_at: String::new(),
+                last_at: String::new(),
                 key: key.clone(),
                 reader: "r".repeat(128),
                 access: "a".repeat(128),

@@ -16,12 +16,14 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 
 const CLEARED_ENV: [&str; 9] = [
@@ -596,9 +598,9 @@ fn init_supersede_writes_the_owed_mark_before_listing() {
     let env = Env::new();
     a_coordinator(&env, 1);
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["start_copy"], "owed");
     assert!(out.stderr.contains("start-copy"), "{}", out.stderr);
@@ -745,9 +747,9 @@ fn start_copy_tick_that_fails_warns_and_keeps_the_mark() {
     let env = Env::new();
     a_half_done_start_copy(&env);
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.run(&["next", "coord-s2"]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("start-copy"), "{}", out.stderr);
     assert!(env.owed_mark("coord-s2").is_file());
@@ -954,6 +956,36 @@ fn session_needed_clears_an_older_kotos_fence_whose_successor_exists() {
     assert!(!said.contains("supersede"), "{said}");
 }
 
+/// A fence whose successor's name isn't one koto gives a session is
+/// undecided, and nothing is looked up under that name: the answer is the
+/// same whether or not a folder is there, and suggests no command.
+#[test]
+fn session_needed_looks_nothing_up_under_a_fence_name_that_isnt_a_sessions() {
+    let env = Env::new();
+    a_settled_handover(&env);
+    std::fs::remove_file(env.record("coord")).unwrap();
+    std::fs::remove_file(env.sessions().join("coord/ctx/koto/superseded-by")).unwrap();
+    let path = env.sessions().join("coord/koto-coord.state.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let named = log.replace(r#""by":"coord-s2""#, r#""by":"../../outside""#);
+    assert_ne!(named, log, "the fence names coord-s2");
+    std::fs::write(&path, named).unwrap();
+
+    let absent = env.needed();
+    std::fs::create_dir_all(env.sessions().join("../../outside")).unwrap();
+    let present = env.needed();
+    for out in [&absent, &present] {
+        assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("isn't a name koto gives a session"),
+            "{}",
+            out.stderr
+        );
+        assert!(!out.stderr.contains("koto init"), "{}", out.stderr);
+    }
+    assert_eq!(absent.stderr, present.stderr);
+}
+
 /// The `copies` ties `koto session replace coord-s2` refuses with, by area.
 fn copies_ties(out: &Out) -> Vec<String> {
     let refusal: Value = serde_json::from_str(out.stdout.trim())
@@ -1071,9 +1103,9 @@ fn session_needed_keeps_a_predecessor_whose_successor_isnt_created_yet() {
     let env = Env::new();
     let csid = a_settled_coordinator(&env);
     let sessions = env.sessions();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = ModeGuard::set(&sessions, 0o555);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(read_only);
     assert_ne!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(env.record("coord").is_file(), "no owed record");
     assert!(env
@@ -1129,9 +1161,9 @@ fn init_supersede_rerun_writes_a_missing_owed_record() {
     assert!(!before.stdout.contains(KEPT), "{}", before.stdout);
 
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["start_copy"], "owed");
     let record: Value =
@@ -1219,9 +1251,9 @@ fn init_supersede_refuses_an_owed_record_it_cant_write() {
     );
 
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     let body = out.json();
     assert_eq!(body["outcome"], "unchanged", "{body}");
@@ -1250,9 +1282,9 @@ fn start_copy_waits_for_an_owed_predecessor_copy_and_ensure_finishes_the_line() 
     let env = Env::new();
     let (wsid, ids) = a_coordinator(&env, 1);
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["start_copy"], "owed");
     let s2sid = env.session_id("coord-s2");

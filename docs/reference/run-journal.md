@@ -108,7 +108,7 @@ their digest (see
 | `code_review_round` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.code_review.round`, `koto.code_review.seat_count`, `koto.code_review.head` | `koto review record ... code-round` records a code review round (a pull request review panel). |
 | `code_review_verdict` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.code_review.round`, `koto.code_review.seat`, `koto.code_review.model`, `koto.code_review.verdict` | Once for each seat of a `koto review record ... code-round` call, after its `code_review_round`; one call's records share its `koto.seq`. |
 | `response` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.response.source`, `koto.response.directive_bytes`, `koto.response.details_bytes` | `koto next` or `koto status` has printed a non-terminal state's directive. |
-| `context_reads` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.context.key`, `koto.context.reader`, `koto.context.access`, `koto.context.overflow`, `koto.context.read_count`, `koto.context.present_count`, `koto.context.first_hash`, `koto.context.last_hash`, `koto.context.read_by` | A state visit that read context keys ends, or a reader's anchor records a read of another session. |
+| `context_reads` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.context.key`, `koto.context.reader`, `koto.context.access`, `koto.context.overflow`, `koto.context.late`, `koto.context.read_count`, `koto.context.present_count`, `koto.context.first_hash`, `koto.context.last_hash`, `koto.context.read_by` | A state visit that read context keys ends, or a reader's anchor records a read of another session. |
 
 The first five are the identity kinds. The next five are the check kinds,
 described in [Check records](#check-records), the nine after them are the
@@ -889,21 +889,23 @@ that to answer a command, so this is rare.
 
 ## Context reads
 
-koto logs every read of a context key it makes on a session's behalf (a
-context gate's check, `koto context get` and `koto context exists`, a
-terminal's result map, a decider's context input) as an event in the
-session's log. The journal never gets a line per read. When a state visit
+koto records every read of a context key made on a session's behalf. The
+reads it makes itself (a context gate's check, a terminal's result map, a
+decider's context input) are events in the session's log; those of `koto
+context get` and `koto context exists` go to the read spool or a reader's
+anchor, with a few of a script's own in the log, as [below](#reads-from-another-agent-session). The journal never gets a line per read. When a state visit
 ends, koto sums the visit's reads into `context_reads` records: one per
 distinct key, reader and access, in the order each was first read. A visit's
 first 50 distinct tuples get records of their own. The reads of any further
 tuples are summed into one more record, marked `koto.context.overflow`, that
 names no key, reader or access. So a visit writes at most 51 context lines.
+Its end can write as many again for [late reads](#late-reads).
 
 A context-read record carries `koto.seq` and `koto.visit.seq` like a check
 record, with two differences: `koto.seq` is the sequence number of the
 session-log event that ended the visit (the highest in the log when the
 record is written), and `koto.visit.seq` is the visit that ended, not the
-one that event begins.
+one that event begins. A record of late reads carries neither.
 
 No record holds a context value as such, but the records do say what a
 session read:
@@ -923,14 +925,51 @@ journal lines off the host; a tool that does must leave out every
 
 ### Reads from another agent session
 
-A `koto context get` or `koto context exists` outside the session read's own
-tick with no reader's anchor (`KOTO_ANCHOR` unset, or naming no anchor here),
-or with an anchor that is the session read or holds it, goes to this host's
-read spool beside the session read, not to its log. A visit's sum reads the
+A `koto context get` or `koto context exists` that the session's own tick
+runs (in a gate script, say), one with no reader's anchor (`KOTO_ANCHOR`
+unset, or naming no anchor here), and one with an anchor that is the session
+read or holds it all go to this host's read spool beside the session read,
+not to its log, except that one the session's own tick runs is logged there
+when the log's last entry is more than two minutes old, or when the session is
+kept in a bucket and the command's settings name no bucket or another one. A
+visit's sum reads the
 session's log and its spool together, merged by timestamp: a spooled read
-made at or after the event the visit's window starts from counts in that
-visit, in first-read order with the log's reads. The spool is never sent
-anywhere and holds only reads made on this host.
+made at or after the event the visit's window starts from, and before the one
+that ends the visit, counts in that visit, in first-read order with the log's
+reads. The spool is never sent
+anywhere and holds only reads made on this host, so when a visit's ticks run
+on two hosts, the host that closes the visit doesn't count the reads the
+other host spooled. That host writes them as [late reads](#late-reads). A
+successor that koto builds from a session's log
+gets the log and not the spool, so a visit open at that moment loses the
+spooled reads made before it.
+
+A log holds some of its scripts' reads itself, and one koto 0.61 or earlier
+wrote all of them; each read is in one place only, and the sum takes it from
+there. Because a spooled read is
+placed by its time, two cases aren't exact. A clock set back during a visit
+can make its reads late or leave them for the next visit. And a read made
+just before a visit ended can reach the spool after koto took that visit's
+reads out; it is then written as late.
+
+Once a visit's records are written, koto takes its reads out of the spool.
+With the run journal turned off (`run_journal.enabled = false`) it takes them
+out too, and they are recorded nowhere. Within one visit the file is held down
+as well: each time it passes a multiple of 8 MB, koto sums its lines in place,
+into one line per state, key, reader and access. So it grows with the number
+of different keys read, and not with the number of reads. The records come out
+the same, with three exceptions. An older koto on the same host passes over the
+summed lines, so a visit it ends counts fewer reads. When another host
+ended a visit and this host's copy of the log doesn't show that yet, a sum can
+hold reads from both sides of that end. All of them are then late, and the
+later visit's own count is too low. And a sum made at the moment a visit ends,
+before the event that ends it is in the log, can hold a read made just after
+that event's time. The read is then counted once, in the visit that ended and
+not in the next one.
+
+Where the session's directory can't be locked, as on some network file systems,
+koto neither sums lines nor takes them out. Each visit still counts its own
+reads, but the file keeps growing and late reads aren't written.
 
 A `koto context get` or `koto context exists` run from another agent
 session (one whose `KOTO_ANCHOR` names an anchor that doesn't hold the
@@ -964,7 +1003,7 @@ visit, right before it:
   [rotation](#rotation) can fall between them.
 
 A transition from a state to itself stays in the visit and writes none.
-A visit's reads are written once.
+A visit's reads are written once as its own.
 
 The one exception to the rule below that reads after a `terminal` aren't
 journaled: if the terminal tick couldn't append its result event to the
@@ -973,18 +1012,50 @@ after the `terminal` record (a `koto context get` on the kept session, say),
 are written at the visit's next end, such as a rewind out of the terminal,
 before that rewind's `state_entered`.
 
+### Late reads
+
+When a visit ends, the spool can hold reads older than the visit. No visit's
+end on this host took them out: another host ended their visit, the journal
+couldn't be written then, another process held the spool for more than a
+second, an older koto ended it and left them there, or the read reached the
+spool only after koto had taken the others out. koto writes them with
+the visit's records, right before the visit's own, and takes them out.
+
+A record of late reads has `koto.context.late` set to `true`, and no
+`koto.seq` or `koto.visit.seq`, since the visit that ends isn't the one they
+were made in. There is one per distinct state, key, reader and access, up to
+50, and the overflow record after them names no state.
+
+A late count is an upper limit. It can include reads that a visit's own record
+already counted, so never add it to a visit's numbers. That happens when:
+
+- an older koto ended visits on this host, since it wrote their reads and
+  left them in the spool;
+- koto was stopped after writing the records and before taking the reads out,
+  or couldn't take them out;
+- the journal took only part of a visit's records, on a full disk say, or
+  couldn't be flushed to disk after them. koto then treats the records as not
+  written, and the next visit's end writes the reads again.
+
+When koto of this version ends every visit, on hosts whose clocks agree and
+aren't set back, no read is in two visits' own counts. Otherwise a read made
+right at a visit's end can be in both: an older koto counts it in the visit
+that ended and leaves it for the next one, and so can a host whose clock is
+ahead when it couldn't take the reads out.
+
 ### `context_reads`
 
 | Field | Type | Present | Description |
 |-------|------|---------|-------------|
-| `koto.state` | string | always | The state of the visit, as its reads name it. |
+| `koto.state` | string | except on the overflow record of late reads | The state of the visit, as its first read names it. A read that began just before the visit did can name the state before. On a record of late reads, the state they were made in. |
 | `koto.context.key` | string | except on the overflow record | The key's name, verbatim, when it has the name shape; otherwise (any key outside the name shape, such as one longer than 128 bytes or one with a space or a non-ASCII character) its digest, computed as for [Rule ids](#rule-ids). |
 | `koto.context.reader` | string | except on the overflow record | Who read it: `gate`, `cli`, `result` or `decider`. A value outside the name shape is written as its digest. |
 | `koto.context.access` | string | except on the overflow record | `content` for a read that fetched the content, `presence` for one that asked only whether the key exists. A value outside the name shape is written as its digest. |
 | `koto.context.overflow` | boolean | on the overflow record only | `true`: the record sums the reads of every tuple past the visit's first 50. |
+| `koto.context.late` | boolean | on records of late reads only | `true`: the reads are older than the visit that ended, and the counts are an upper limit that can include reads already counted (see [Late reads](#late-reads)). Such a record has no `koto.seq` or `koto.visit.seq`. |
 | `koto.context.read_count` | integer | always | Reads of the tuple in the visit, at least 1. |
 | `koto.context.present_count` | integer | always | Those of them that found the key. |
-| `koto.context.first_hash` | string | when `koto.context.present_count` is at least 1, except on the overflow record | The unsalted SHA-256 of the content the first read that found the key saw, in lowercase hex, as the session log records it. |
+| `koto.context.first_hash` | string | when `koto.context.present_count` is at least 1, except on the overflow record | The unsalted SHA-256 of the content the first read that found the key saw, in lowercase hex, as the read's record holds it. |
 | `koto.context.last_hash` | string | as `koto.context.first_hash` | The same for the last such read. Equal to the first when the content didn't change. |
 | `koto.context.read_by` | string | on a read a reader's anchor recorded only | The anchor that recorded the read of this session (see [Reads from another agent session](#reads-from-another-agent-session)). Such a record has no `koto.seq` or `koto.visit.seq`. |
 
@@ -997,6 +1068,11 @@ before that rewind's `state_entered`.
   (see above).
 - The reads in a log carried in by `koto session import`. An imported
   session's open visit counts only the reads made after the import.
+- Reads still in the spool when the session's local directory is removed.
+- A read added to the spool just after koto replaced the file, by a command
+  that had opened the old one without a lock: an older koto's always does, and
+  a current one's when the lock didn't come within a second or can't be had.
+  That read is lost.
 - A visit still open when the session is removed without a `terminal` or
   `cancelled` record.
 - Reads logged by a koto that predates context-read records, in a visit
@@ -1051,7 +1127,8 @@ An imported session is a new run: its own id is its run id.
 - A visit's `context_reads` come after any `driver_seen` of the same
   command. A visit that ends in another state, a rewind or a cancel has
   them right before the `state_entered` or `cancelled` that ends it, in
-  the same write, sharing that event's `koto.seq`. A terminal visit's are
+  the same write, sharing that event's `koto.seq`; records of late reads come
+  before them, without one. A terminal visit's are
   written with the commit of the result event the terminal tick appends
   to the session's log (see [When a visit's reads are
   written](#when-a-visits-reads-are-written)), and carry that event's
@@ -1140,7 +1217,8 @@ Writing the journal is best-effort. When a record can't be written (a koto
 home that can't be created, a read-only or full disk, a symlink at the
 journal's path, a record over 4096 bytes), koto prints one warning line
 naming the run journal on standard error, the first time in that process,
-and carries on. The command's standard output, exit code, session state and
+and carries on. The same one warning says when a visit's reads couldn't be
+taken out of the spool. The command's standard output, exit code, session state and
 gate decisions don't change. A record over the cap is dropped, and the
 command's other records are still written.
 

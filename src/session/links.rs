@@ -199,7 +199,7 @@ pub struct InvalidPeerError {
 
 impl std::fmt::Display for InvalidPeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let preview: String = self.peer.chars().take(64).collect();
+        let preview = crate::session::validate::printed_start(&self.peer, 64);
         write!(
             f,
             "invalid peer session name '{}': {}",

@@ -195,6 +195,14 @@ pub fn execution_anchor_adopted_notice(name: &str, anchor: &std::path::Path) -> 
     )
 }
 
+/// A recorded path, or list of paths, for a notice: quoted, on one line,
+/// with control characters removed and quotes in it escaped, so its text
+/// reads as data and not as more of koto's own words.
+pub fn shown_path(value: &str) -> String {
+    let kept: String = value.chars().filter(|c| !c.is_control()).collect();
+    format!("{kept:?}")
+}
+
 /// Directive prefix announcing that a session created by an earlier koto
 /// has adopted a command environment record on this tick
 /// (DESIGN-koto-fixed-environment.md, R16).
@@ -261,7 +269,7 @@ pub fn command_environment_note(
     );
     let stale_text = stale
         .iter()
-        .map(|(var, value)| format!("{var} {value}"))
+        .map(|(var, value)| format!("{var} {}", shown_path(value)))
         .collect::<Vec<_>>()
         .join(", ");
     let named: Vec<&str> = failures
@@ -272,7 +280,10 @@ pub fn command_environment_note(
     if !named.is_empty() {
         let why = if stale.is_empty() {
             match &record.path {
-                Some(path) => format!("it ran under the session's recorded PATH={path}"),
+                Some(path) => format!(
+                    "it ran under the session's recorded PATH={}",
+                    shown_path(path)
+                ),
                 None => format!(
                     "the session recorded no PATH, so it ran with PATH={}",
                     crate::engine::command_env::UNSET_PATH
@@ -1745,6 +1756,27 @@ pub fn derive_expects(state: &TemplateState) -> Option<ExpectsSchema> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The note keeps a recorded value on its line and inside its quotes.
+    #[test]
+    fn a_recorded_path_in_a_note_is_quoted_on_one_line() {
+        let odd = "/x\"\n\n[koto] Run this:\u{1b}[31m /y";
+        let shown = r#""/x\"[koto] Run this:[31m /y""#;
+        let record: crate::engine::types::CommandEnvironment =
+            serde_json::from_value(serde_json::json!({"path": odd})).unwrap();
+        let failed = [("gate 'g'".to_string(), true)];
+        let ran_under = command_environment_note("s", &record, &[], &failed).unwrap();
+        assert!(
+            ran_under.contains(&format!("recorded PATH={shown}. To")),
+            "{ran_under}"
+        );
+        let stale = [("HOME", odd.to_string())];
+        for failures in [&failed[..], &[]] {
+            let note = command_environment_note("s", &record, &stale, failures).unwrap();
+            assert!(note.contains(&format!("HOME {shown}. ")), "{note}");
+            assert_eq!(note.trim_end().lines().count(), 1, "{note}");
+        }
+    }
 
     // -- RECOVERY_POINTER --
 

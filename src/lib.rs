@@ -33,6 +33,11 @@ pub mod workflows_surface;
 #[path = "../tests/support/test_home.rs"]
 mod test_home;
 
+// And without the shell's cloud credentials.
+#[cfg(all(test, unix))]
+#[path = "../tests/support/lib_cloud_credentials.rs"]
+mod lib_cloud_credentials;
+
 // ===== Stage 1 frozen public surface (Issue 19 / Decision 5) =====
 //
 // The re-exports below pin the canonical paths external Rust consumers

@@ -208,10 +208,7 @@ pub(crate) fn validate_retry_request(
         };
 
         let current_state = derive_state_from_log(&events);
-        let template_path = events.iter().find_map(|e| match &e.payload {
-            EventPayload::WorkflowInitialized { template_path, .. } => Some(template_path.clone()),
-            _ => None,
-        });
+        let template_path = crate::engine::persistence::recorded_template_path(&events);
 
         // Load the child's compiled template to determine outcome and
         // check for a batch-parent marker.
@@ -675,7 +672,7 @@ fn respawn_skipped_child(
     };
 
     let template_path = std::path::Path::new(&template_path_str);
-    let skipped_state = match find_skipped_state_name(template_path) {
+    let skipped_state = match find_skipped_state_name(&snapshot.composed, template_path) {
         Ok(s) => s,
         Err(msg) => {
             errored.push(TaskSpawnError::new(
@@ -859,7 +856,8 @@ fn vars_to_cli_args(vars: &BTreeMap<String, serde_json::Value>) -> Vec<String> {
 
 /// Locate the state name that carries `skipped_marker: true`. F5
 /// guarantees one exists on any batch-eligible child template.
-fn find_skipped_state_name(template_path: &std::path::Path) -> Result<String, String> {
+fn find_skipped_state_name(child: &str, template_path: &std::path::Path) -> Result<String, String> {
+    crate::cli::init_child::refuse_session_template(child, template_path)?;
     let bytes = std::fs::read(template_path)
         .map_err(|e| format!("failed to read template {}: {}", template_path.display(), e))?;
     let compiled: CompiledTemplate = serde_json::from_slice(&bytes).map_err(|e| {

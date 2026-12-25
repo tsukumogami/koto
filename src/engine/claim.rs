@@ -748,8 +748,12 @@ pub fn format_rfc3339_millis(t: SystemTime) -> String {
 /// Parse a sidecar's RFC 3339 timestamp back into a `SystemTime`.
 fn parse_rfc3339_to_system(s: &str) -> std::result::Result<SystemTime, String> {
     // Minimal RFC 3339 parser: `YYYY-MM-DDTHH:MM:SS[.fff]Z`.
+    // The pieces are cut by byte, so text of any other form is refused here.
     if s.len() < 20 {
         return Err(format!("timestamp too short: {}", s));
+    }
+    if !s.is_ascii() {
+        return Err("timestamp isn't ASCII".to_string());
     }
     let year: i64 = s[0..4].parse().map_err(|_| "bad year".to_string())?;
     let month: u32 = s[5..7].parse().map_err(|_| "bad month".to_string())?;
@@ -757,10 +761,15 @@ fn parse_rfc3339_to_system(s: &str) -> std::result::Result<SystemTime, String> {
     let hour: u32 = s[11..13].parse().map_err(|_| "bad hour".to_string())?;
     let minute: u32 = s[14..16].parse().map_err(|_| "bad minute".to_string())?;
     let second: u32 = s[17..19].parse().map_err(|_| "bad second".to_string())?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err("bad date".to_string());
+    }
     // Optional millis between `.` and `Z`.
     let millis: u32 = if s.len() > 20 && s.as_bytes()[19] == b'.' {
         let end = s.find('Z').unwrap_or(s.len());
-        s[20..end].parse().map_err(|_| "bad millis".to_string())?
+        s.get(20..end)
+            .and_then(|m| m.parse().ok())
+            .ok_or_else(|| "bad millis".to_string())?
     } else {
         0
     };
@@ -812,6 +821,22 @@ fn unix_seconds_from_civil(y: i64, m: u32, d: u32, hh: u32, mm: u32, ss: u32) ->
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A sidecar's timestamp can be any text; every one is read or refused.
+    #[test]
+    fn a_timestamp_of_another_form_is_refused_without_a_panic() {
+        for odd in [
+            "202\u{e9}-12-23T10:00:00Z",
+            "2026-12-23T10:00:0\u{e9}Z.",
+            "2026-12-Z3T10:00:00.1",
+            "2026-1Z-23T10:00:00.123",
+            "2026-03-00T10:00:00Z",
+            "2026-00-10T10:00:00Z",
+            "",
+        ] {
+            assert!(parse_rfc3339_to_system(odd).is_err(), "{odd:?}");
+        }
+    }
 
     #[test]
     fn rfc3339_round_trip_millis() {

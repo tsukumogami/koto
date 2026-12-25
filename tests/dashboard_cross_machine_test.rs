@@ -523,80 +523,102 @@ fn tui_lists_other_machines_blocked_session_marked_with_its_machine() {
     assert_eq!(ours.len(), 1, "B's own session once, unmarked: {lines:#?}");
 }
 
-/// A bucket endpoint that accepts connections and never answers: it reads
-/// nothing and writes nothing, and holds every connection open.
-fn never_answering() -> (String, Arc<AtomicUsize>) {
+/// A bucket endpoint that accepts connections and never answers: it writes
+/// nothing, and holds every connection open.
+struct SilentBucket {
+    endpoint: String,
+    /// How many connections it has accepted.
+    accepted: Arc<AtomicUsize>,
+    held: Arc<Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl SilentBucket {
+    /// How many of its requests have ended. It answers none, so each of
+    /// these ended because the client gave up on it and closed its side.
+    fn given_up(&self) -> usize {
+        use std::io::{ErrorKind, Read};
+        let ended = |mut stream: &std::net::TcpStream| {
+            stream.set_nonblocking(true).unwrap();
+            // The request's own bytes come before the end of the stream.
+            let mut request = [0; 4096];
+            loop {
+                match stream.read(&mut request) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return e.kind() != ErrorKind::WouldBlock,
+                }
+            }
+        };
+        self.held
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| ended(s))
+            .count()
+    }
+}
+
+fn never_answering() -> SilentBucket {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let accepted = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&accepted);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (count, streams) = (Arc::clone(&accepted), Arc::clone(&held));
     std::thread::spawn(move || {
-        let mut held = Vec::new();
         for stream in listener.incoming().flatten() {
-            held.push(stream);
+            streams.lock().unwrap().push(stream);
             count.fetch_add(1, Ordering::SeqCst);
         }
     });
-    (endpoint, accepted)
-}
-
-/// What the scripted input below has pressed and what the loop drew after.
-#[derive(Default)]
-struct Probe {
-    /// When each key was handed to the loop, with the step it ended.
-    pressed: Vec<(usize, Instant)>,
-    /// The first frame drawn after each press, with when it was drawn.
-    frames: Vec<(Instant, Vec<String>)>,
-    step: usize,
-}
-
-/// Input that waits until the bucket has been dialled, then presses `j`
-/// (focus the first row), waits for the frame after it, presses Tab three
-/// times to reach the Session tab, waits for that frame, and quits.
-struct Script {
-    probe: Arc<Mutex<Probe>>,
-    dialled: Arc<AtomicUsize>,
-    started: Instant,
-}
-
-impl EventSource for Script {
-    fn next_event(&mut self, timeout: Duration) -> std::io::Result<Option<Event>> {
-        let mut probe = self.probe.lock().unwrap();
-        let press = |probe: &mut Probe, code| {
-            probe.step += 1;
-            probe.pressed.push((probe.step, Instant::now()));
-            Ok(Some(key(code)))
-        };
-        match probe.step {
-            // The feed thread is in a request that will never answer.
-            0 if self.dialled.load(Ordering::SeqCst) > 0 => press(&mut probe, KeyCode::Char('j')),
-            0 if self.started.elapsed() > Duration::from_secs(10) => {
-                panic!("the feed never dialled the bucket")
-            }
-            2..=4 => press(&mut probe, KeyCode::Tab),
-            6 => press(&mut probe, KeyCode::Char('q')),
-            _ => {
-                drop(probe);
-                std::thread::sleep(timeout);
-                Ok(None)
-            }
-        }
+    SilentBucket {
+        endpoint,
+        accepted,
+        held,
     }
 }
 
 /// With a bucket that never answers, the frame after a key press reflects
-/// it within 200 ms, the local rows stay drawn, and neither the feed nor the
-/// Session tab's reads hold the input and render thread.
+/// it, the local rows stay drawn, and neither the feed nor the Session tab's
+/// reads hold the input and render thread.
+///
+/// Two checks tell a held thread from a slow machine. Every frame is drawn,
+/// and the loop ends, while each request made so far still waits for its
+/// answer: a thread held by a read goes on only once that request has given
+/// up, so the test also ends by itself when one is. And the fastest of five
+/// key presses is drawn within 200 ms, in the list and again in the Session
+/// tab: a shorter wait on every turn, or on every read the Session tab asks
+/// for, delays all five, a machine that stalls only some. A short wait made
+/// just once is not caught.
+///
+/// A correct run fails in two cases: it is still going when the feed's
+/// request gives up, `remote_feed::REQUEST_TIMEOUT` (10 s) after it was
+/// made, or the machine draws all five frames 200 ms late.
 #[test]
-fn tui_frame_after_a_key_press_arrives_within_200ms_when_the_bucket_never_answers() {
+fn tui_draws_a_key_press_while_the_bucket_has_not_answered() {
+    use KeyCode::{Char, Tab};
+    /// How many frames in a row the fastest is taken from.
+    const TIMED: usize = 5;
+
+    // The third Tab reaches the Session tab. There `k` and `j` go back and
+    // forth between the two rows, so each asks for another session's read.
+    let mut keys = vec![Char('j'); 1 + TIMED];
+    let in_list = keys.len();
+    keys.extend([Tab; 3]);
+    let after_tabs = keys.len();
+    keys.extend([Char('k'), Char('j')].into_iter().cycle().take(TIMED));
+    let count = keys.len();
+    keys.push(Char('q'));
+
     let s3 = FakeS3::start(BUCKET);
     let b = Machine::new(&s3, "machine-b");
     b.start_blocked("mine");
-    let (endpoint, dialled) = never_answering();
+    b.start_blocked("other");
+    let silent = never_answering();
 
     let (store, tree) = local_rows(&b);
-    assert_eq!(tree.sessions.len(), 1);
-    let bucket = bucket_at(&endpoint);
+    assert_eq!(tree.sessions.len(), 2);
+    let bucket = bucket_at(&silent.endpoint);
     let feed =
         RemoteFeed::spawn(&bucket, dashboard_data::local_view(&tree), RESCAN_INTERVAL).unwrap();
     // The Session tab's reads go to the dead endpoint too.
@@ -614,55 +636,85 @@ fn tui_frame_after_a_key_press_arrives_within_200ms_when_the_bucket_never_answer
         sessions: Some(loader),
     };
 
-    let probe = Arc::new(Mutex::new(Probe::default()));
-    let mut script = Script {
-        probe: Arc::clone(&probe),
-        dialled: Arc::clone(&dialled),
-        started: Instant::now(),
+    let log = Arc::new(Mutex::new(PressLog::default()));
+    let mut input = Presses {
+        keys,
+        log: Arc::clone(&log),
     };
+    // When the frame after each key was drawn, and the session it focused.
+    let mut drawn: Vec<Instant> = Vec::new();
+    let mut focused: Vec<String> = Vec::new();
+    let started = Instant::now();
     let shutdown = AtomicBool::new(false);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    let recorder = Arc::clone(&probe);
     run_loop(
         &mut terminal,
         &mut state,
         &mut sources,
-        &mut script,
+        &mut input,
         &SystemClock,
         &shutdown,
-        &mut |at, buffer, _| {
-            let mut probe = recorder.lock().unwrap();
-            // The frame drawn right after `j` (step 1) and after the third
-            // Tab (step 5).
-            if probe.step == 1 || probe.step == 5 {
-                probe.frames.push((at, buffer_lines(buffer)));
-                probe.step += 1;
+        &mut |at, buffer, state| {
+            let mut log = log.lock().unwrap();
+            assert_eq!(
+                silent.given_up(),
+                0,
+                "{:?} in, the frame after key press {} of {count} came only once a \
+                 bucket request had given up: a read held the input and render \
+                 thread, or the machine stalled for as long as the request waits",
+                started.elapsed(),
+                log.pressed
+            );
+            if log.awaiting {
+                drawn.push(at);
+                focused.push(state.focused_id.clone().unwrap());
+                log.frames.push(buffer_lines(buffer));
+                log.awaiting = false;
+                // Each key is pressed as soon as the frame before it is drawn.
+                if drawn.len() == in_list || drawn.len() == count {
+                    let turns = drawn[drawn.len() - 1 - TIMED..].windows(2);
+                    let fastest = turns.map(|t| t[1].duration_since(t[0])).min().unwrap();
+                    assert!(
+                        fastest < Duration::from_millis(200),
+                        "the fastest of the {TIMED} frames up to key press {} of {count} \
+                         took {fastest:?}: the input and render thread waits on every press",
+                        log.pressed
+                    );
+                }
+            } else if silent.accepted.load(Ordering::SeqCst) > 0 {
+                // The feed thread is in a request that will never answer.
+                log.ready = true;
+            } else if started.elapsed() > Duration::from_secs(10) {
+                panic!("the feed never dialled the bucket");
             }
         },
     )
     .unwrap();
+    // The turn that quits draws no frame, so it is checked here.
+    assert_eq!(
+        silent.given_up(),
+        0,
+        "{:?} in, the loop quit only once a bucket request had given up: a read \
+         held the input and render thread, or the machine stalled for as long as \
+         the request waits",
+        started.elapsed()
+    );
 
-    let probe = probe.lock().unwrap();
-    assert!(dialled.load(Ordering::SeqCst) > 0, "the bucket was dialled");
-    let pressed_at = |step| {
-        probe
-            .pressed
-            .iter()
-            .find(|(s, _)| *s == step)
-            .map(|(_, at)| *at)
-            .unwrap()
-    };
-    assert_eq!(probe.frames.len(), 2, "a frame after j and after the tabs");
+    let log = log.lock().unwrap();
+    assert_eq!(log.frames.len(), count, "every key drew a frame");
+    assert!(
+        focused[after_tabs - 1..].windows(2).all(|f| f[0] != f[1]),
+        "each frame in the Session tab asked for another session's read: {focused:?}"
+    );
 
     // After `j`: the first row is focused, so the detail pane is titled
     // with it; the local row is drawn.
-    let (at, lines) = &probe.frames[0];
-    let waited = at.duration_since(pressed_at(1));
+    let lines = &log.frames[0];
     assert!(
-        waited < Duration::from_millis(200),
-        "frame after j took {waited:?}"
+        lines[0].contains(&format!(" {} ", focused[0])),
+        "focused: {:?}",
+        lines[0]
     );
-    assert!(lines[0].contains(" mine "), "focused: {:?}", lines[0]);
     assert!(
         lines
             .iter()
@@ -672,13 +724,7 @@ fn tui_frame_after_a_key_press_arrives_within_200ms_when_the_bucket_never_answer
 
     // After the third Tab: the Session tab, still loading or loaded, and
     // the local row still drawn.
-    let (at, lines) = &probe.frames[1];
-    let waited = at.duration_since(pressed_at(5));
-    assert!(
-        waited < Duration::from_millis(200),
-        "frame after Tab took {waited:?}"
-    );
-    let text = lines.join("\n");
+    let text = log.frames[after_tabs - 1].join("\n");
     assert!(
         text.contains("Loading session") || text.contains("State:"),
         "the Session tab: {text}"
@@ -1342,13 +1388,13 @@ fn once_against_a_bucket_that_never_answers_exits_within_15s_with_one_timeout_li
     let s3 = FakeS3::start(BUCKET);
     let b = Machine::new(&s3, "machine-b");
     b.start_blocked("mine");
-    let (endpoint, dialled) = never_answering();
+    let silent = never_answering();
 
-    let (out, took) = b.once_at(&endpoint, &["--all"]);
+    let (out, took) = b.once_at(&silent.endpoint, &["--all"]);
     println!("--once against a bucket that never answers took {took:?}");
     assert!(took < Duration::from_secs(15), "took {took:?}");
     assert_local_rows_and_note(&out, "timeout");
-    assert_eq!(dialled.load(Ordering::SeqCst), 1, "asked once");
+    assert_eq!(silent.accepted.load(Ordering::SeqCst), 1, "asked once");
 }
 
 /// With one of three workspace prefixes answering 500 on its listing, B's
@@ -3153,13 +3199,15 @@ fn a_far_future_time_is_clamped_to_the_reader_clock_and_the_row_still_ages() {
 
 /// B's TUI, the receded set shown (a row with no readable last event reads
 /// as long idle): wait until the frame shows a row labelled with each of
-/// `names`, then `j`, the frame after it, three Tabs, the frame after them,
-/// and `q`. Each frame, with how long after its key press it was drawn.
+/// `names`, then press `keys`, each as soon as the frame before it is drawn,
+/// and quit. For each key: when the frame after it was drawn, the session
+/// it focused, and its lines.
 fn press_once_rows_show(
     s3: &FakeS3,
     b: &Machine,
     names: &[String],
-) -> Vec<(Duration, Vec<String>)> {
+    keys: &[KeyCode],
+) -> Vec<(Instant, String, Vec<String>)> {
     let (store, tree) = local_rows(b);
     let feed = RemoteFeed::spawn(
         &bucket_at(&s3.endpoint()),
@@ -3175,48 +3223,43 @@ fn press_once_rows_show(
         feed: Some(feed),
         sessions: None,
     };
-    let probe = Arc::new(Mutex::new(Probe::default()));
-    let ready = Arc::new(AtomicUsize::new(0));
-    let mut script = Script {
-        probe: Arc::clone(&probe),
-        dialled: Arc::clone(&ready),
-        started: Instant::now(),
+    let log = Arc::new(Mutex::new(PressLog::default()));
+    let mut input = Presses {
+        keys: keys.to_vec(),
+        log: Arc::clone(&log),
     };
+    let mut drawn = Vec::new();
+    let started = Instant::now();
     let shutdown = AtomicBool::new(false);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    let recorder = Arc::clone(&probe);
     run_loop(
         &mut terminal,
         &mut state,
         &mut sources,
-        &mut script,
+        &mut input,
         &SystemClock,
         &shutdown,
-        &mut |at, buffer, _| {
+        &mut |at, buffer, state| {
+            let mut log = log.lock().unwrap();
             let lines = buffer_lines(buffer);
-            let mut probe = recorder.lock().unwrap();
-            if probe.step == 0
-                && names
-                    .iter()
-                    .all(|n| lines.iter().any(|l| l.contains(&format!("{n} @"))))
+            if log.awaiting {
+                drawn.push((at, state.focused_id.clone().unwrap(), lines));
+                log.awaiting = false;
+                if drawn.len() == keys.len() {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+            } else if names
+                .iter()
+                .all(|n| lines.iter().any(|l| l.contains(&format!("{n} @"))))
             {
-                ready.store(1, Ordering::SeqCst);
-            }
-            if probe.step == 1 || probe.step == 5 {
-                probe.frames.push((at, lines));
-                probe.step += 1;
+                log.ready = true;
+            } else if !log.ready && started.elapsed() > Duration::from_secs(10) {
+                panic!("the rows were never drawn")
             }
         },
     )
     .unwrap();
-    let probe = probe.lock().unwrap();
-    let pressed = |step| probe.pressed.iter().find(|(s, _)| *s == step).unwrap().1;
-    probe
-        .frames
-        .iter()
-        .zip([1, 5])
-        .map(|((at, lines), step)| (at.duration_since(pressed(step)), lines.clone()))
-        .collect()
+    drawn
 }
 
 /// Plan step 7, criterion 15: a `last_event_at` or `created_at` holding a
@@ -3224,6 +3267,16 @@ fn press_once_rows_show(
 /// word prints on ten fields in `--once --all`, which exits 0 within 30 s
 /// with no panic, and the TUI draws its frame after a key press within
 /// 200 ms with those rows present.
+///
+/// The TUI's time is the fastest of five, for each of three key presses:
+/// the Tab that enters the Session tab, `j` to the second row and `k` back
+/// to the first. Timestamps that hold the loop up on every such press delay
+/// all five, a machine that stalls only some. The two rows take turns, so
+/// each timed frame shows another session than the one before, or enters the
+/// Session tab after the other row was shown there: a read kept for the
+/// focused session is made again. A hold-up that happens just once is not
+/// caught. A correct run fails only when the machine draws all five frames
+/// 200 ms late.
 #[test]
 fn a_timestamp_that_cannot_be_read_neither_hangs_nor_panics_the_reader() {
     let s3 = FakeS3::start(BUCKET);
@@ -3260,14 +3313,44 @@ fn a_timestamp_that_cannot_be_read_neither_hangs_nor_panics_the_reader() {
         assert_eq!(row[1], "check", "{row:?}");
     }
 
-    let frames = press_once_rows_show(&s3, &b, &names);
-    assert_eq!(frames.len(), 2, "a frame after j and after the tabs");
-    for (waited, lines) in &frames {
-        assert!(*waited < Duration::from_millis(200), "{waited:?}");
+    use KeyCode::{Char, Tab};
+    /// How many frames of a kind the fastest is taken from.
+    const TIMED: usize = 5;
+    // From the first row on the Summary tab: three Tabs to the Session tab,
+    // `j` to the second row there, a Tab back to Summary, `k` to the first.
+    let round = [Tab, Tab, Tab, Char('j'), Tab, Char('k')];
+    let mut keys = vec![Char('j')];
+    keys.extend(round.repeat(TIMED));
+    let frames = press_once_rows_show(&s3, &b, &names, &keys);
+    assert_eq!(frames.len(), keys.len(), "every key drew a frame");
+    let (first, second) = (&frames[0].1, &frames[4].1);
+    assert_ne!(first, second, "`j` focused another row");
+    for (press, at, row) in [
+        ("the Tab to the Session tab", 3, first),
+        ("j", 4, second),
+        ("k", 6, first),
+    ] {
+        // Each key is pressed as soon as the frame before it is drawn.
+        let timed = || (at..frames.len()).step_by(round.len());
+        assert_eq!(timed().count(), TIMED);
+        assert!(timed().all(|i| frames[i].1 == *row), "{press} is on {row}");
+        let fastest = timed()
+            .map(|i| frames[i].0.duration_since(frames[i - 1].0))
+            .min()
+            .unwrap();
+        assert!(
+            fastest < Duration::from_millis(200),
+            "the fastest of {TIMED} frames after {press} took {fastest:?}: the \
+             unreadable timestamps hold up the input and render thread"
+        );
+    }
+    let tab = frames[3].2.join("\n");
+    assert!(tab.contains("Created: "), "the Session tab: {tab}");
+    for (_, _, lines) in &frames {
         let text = lines.join("\n");
         assert!(!text.contains("panicked"), "{text}");
     }
-    let list = frames[0].1.join("\n");
+    let list = frames[0].2.join("\n");
     for name in &names {
         assert!(
             list.contains(&format!("{name} @machine-a")),

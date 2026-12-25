@@ -796,6 +796,9 @@ Run them:
 # One skill
 scripts/run-evals.sh your-new-skill
 
+# Only the evals you name
+scripts/run-evals.sh your-new-skill init-with-the-right-template
+
 # Every skill that has evals
 scripts/run-evals.sh --all
 
@@ -813,13 +816,6 @@ The nested session and every agent it spawns run on `EVAL_MODEL`, sonnet when
 it isn't set. The script always passes the model as `--model` and prints it in
 the run header, so a run never picks up whatever default the host's Claude Code
 settings name.
-
-koto sessions the evals open go to a throwaway koto home that the script removes
-when the run ends, so they never land in your own store, even from a shell set to
-the cloud backend. Three things can override that by setting `KOTO_HOME` or
-`KOTO_SESSIONS_BASE`, and the script says so before it starts: managed Claude Code
-settings, a hook that writes `CLAUDE_ENV_FILE`, and a file your shell always reads,
-such as `~/.zshenv`.
 
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every

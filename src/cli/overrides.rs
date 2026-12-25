@@ -204,7 +204,11 @@ pub fn handle_overrides_record(
         Err(e) => {
             exit_with_error_code(
                 serde_json::json!({
-                    "error": format!("failed to read template {}: {}", machine_state.template_path, e),
+                    "error": format!(
+                        "failed to read template {}: {}",
+                        machine_state.template_path,
+                        super::why_no_template(&name, &events, &machine_state.template_path, e)
+                    ),
                     "command": "overrides record"
                 }),
                 EXIT_INFRASTRUCTURE,

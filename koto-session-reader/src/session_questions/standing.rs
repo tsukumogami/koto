@@ -103,7 +103,9 @@ impl QuestionIndex for Index {
     }
 
     fn need_target(&self, target: &str) {
-        if !self.loaded.targets.contains(target) {
+        // An entry's own record names it, and no area is kept for an id
+        // koto doesn't give a session, so there is nothing to look up.
+        if crate::decisions::entry::is_target_id(target) && !self.loaded.targets.contains(target) {
             self.asked.borrow_mut().targets.insert(target.to_string());
         }
     }
@@ -328,5 +330,23 @@ impl QuestionHost for Ctx {
 
     fn verified_in(&self, holder: &str, body: &DecisionBody) -> bool {
         verified_in(self, holder, body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An answer's question names its session by id. One koto doesn't give a
+    /// session has no area to look for, in this store or outside it.
+    #[test]
+    fn a_target_that_isnt_an_id_is_never_looked_up() {
+        let index = Index::from_sessions_cut(BTreeMap::new(), BTreeMap::new(), Loaded::default());
+        for bad in ["..", "../../x", "/etc", "a/b", ""] {
+            index.need_target(bad);
+        }
+        assert!(index.asked().targets.is_empty());
+        index.need_target("1a304ea0-f1ad-4779-acef-105b4dface95");
+        assert_eq!(index.asked().targets.len(), 1);
     }
 }

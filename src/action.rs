@@ -160,6 +160,16 @@ impl CommandEnv {
         &self.vars
     }
 
+    /// The value a command run under this environment sees for `name`.
+    pub fn value_of(&self, name: &str) -> Option<String> {
+        let set = self.vars.iter().rev().find(|(n, _)| n == name);
+        match set {
+            Some((_, value)) => Some(value.clone()),
+            None if self.inherit => std::env::var(name).ok(),
+            None => None,
+        }
+    }
+
     /// This environment with `extra` set on top, replacing any value it
     /// already sets for those names, and the same redaction: for one
     /// command that needs a variable the tick's others don't, such as a
@@ -984,14 +994,26 @@ mod tests {
     #[test]
     fn timeout_leaves_nothing_from_the_group_running() {
         let dir = tmp_dir();
+        // The command runs in a process group of its own, so a test killed
+        // from outside can't stop it. Every loop in it checks this id and
+        // ends once the test is gone. The background loops hold no output
+        // pipe, so if the timeout ever leaves one running, the runner still
+        // returns and the checks below fail.
+        let env = CommandEnv::inherited(
+            vec![("TEST_PID".to_string(), std::process::id().to_string())],
+            Redactor::empty(),
+        );
         let out = run_shell_command(
             "echo $$ > pgid; \
-             ( while :; do echo a >> appends; sleep 0.002; done ) & \
-             sh -c '( while :; do echo b >> appends; sleep 0.002; done ) & wait' & \
-             sleep 60",
+             ( while kill -0 \"$TEST_PID\"; do echo a >> appends; sleep 0.002; done ) \
+               >/dev/null 2>&1 & \
+             sh -c '( while kill -0 \"$TEST_PID\"; do echo b >> appends; sleep 0.002; done ) \
+               & wait' >/dev/null 2>&1 & \
+             n=0; while [ $n -lt 60 ] && kill -0 \"$TEST_PID\" 2>/dev/null; do \
+               sleep 1; n=$((n+1)); done",
             dir.path(),
             1,
-            &CommandEnv::inherit(),
+            &env,
         );
         assert_eq!(out.failure_kind, Some(FailureKind::TimedOut));
         assert!(

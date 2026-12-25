@@ -18,12 +18,21 @@
 # no koto binary to run them with.
 set -euo pipefail
 
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 release="${CARGO_TARGET_DIR:-target}/release"
 if [ ! -x "$release/koto" ]; then
   echo "::error::no koto binary at $release/koto; run cargo build --release first"
   exit 1
 fi
 release="$(cd "$release" && pwd)"
+
+# The Stop reminder checks run the hook, and so koto, with this script's HOME.
+# The caller's own would bring in its ~/.koto/config.toml.
+HOME="$(mktemp -d)"
+export HOME
 
 echo "--- Stop reminder with an active workflow"
 (

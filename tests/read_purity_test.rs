@@ -7,8 +7,8 @@
 //! objects byte-identical, whatever `KOTO_ANCHOR` the reader runs with: unset,
 //! the anchor that holds the session, or the session's own name. A reader
 //! whose `KOTO_ANCHOR` names another existing anchor has its reads logged in
-//! that anchor. Only a read inside the session's own tick (a gate script)
-//! logs in the session.
+//! that anchor. A read inside the session's own tick (a gate script) isn't
+//! logged in the session either: it goes to the host's read spool.
 //!
 //! Every test drives the koto binary in a host of its own (`HOME`, cache and
 //! workspace under a temporary directory, the environment cleared); the cloud
@@ -230,13 +230,22 @@ impl Host {
 
     /// The `context_read` events in `name`'s log, as (key, access, session).
     fn logged_reads(&self, name: &str) -> Vec<(String, String, Option<String>)> {
-        let log = self
-            .session_dir(name)
-            .join(format!("koto-{name}.state.jsonl"));
-        std::fs::read_to_string(log)
+        // The log's first line is its header.
+        self.reads_in(name, &format!("koto-{name}.state.jsonl"), 1)
+    }
+
+    /// The `context_read` lines of `file` in `name`'s directory, after its
+    /// first `skip` lines, as (key, access, session).
+    fn reads_in(
+        &self,
+        name: &str,
+        file: &str,
+        skip: usize,
+    ) -> Vec<(String, String, Option<String>)> {
+        std::fs::read_to_string(self.session_dir(name).join(file))
             .unwrap()
             .lines()
-            .skip(1)
+            .skip(skip)
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|e| e["type"] == "context_read")
             .map(|e| {
@@ -321,9 +330,11 @@ fn reads_outside_the_tick_leave_a_cloud_session_and_its_bucket_objects_byte_iden
 }
 
 /// A gate script in the session's own tick that runs `koto context get` on
-/// its session logs the read in the session, with no reader's anchor.
+/// its session records the read in the host's read spool, and not in the
+/// session's log. The tick ends the visit, so the read is in the run journal
+/// afterwards, once, and no longer in the spool.
 #[test]
-fn a_gate_script_in_the_sessions_own_tick_logs_its_read_in_the_session() {
+fn a_gate_script_in_the_sessions_own_tick_spools_its_read() {
     let h = Host::new(None);
     std::fs::write(
         h.ws.join("gate.md"),
@@ -366,8 +377,17 @@ Done.
     let resp: Value =
         serde_json::from_slice(&h.ok(&["next", "g", "--no-cleanup"], None).stdout).unwrap();
     assert_eq!(resp["action"], "done", "{resp}");
-    assert_eq!(
-        h.logged_reads("g"),
-        vec![("k".to_string(), "content".to_string(), None)]
-    );
+    assert!(!h.session_dir("g").join("context-reads.jsonl").exists());
+    let journal = h.home.join(".koto").join("_run_journal.jsonl");
+    let reads: Vec<Value> = std::fs::read_to_string(journal)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["kind"] == "context_reads" && r["koto.context.reader"] == "cli")
+        .collect();
+    assert_eq!(reads.len(), 1, "{reads:#?}");
+    assert_eq!(reads[0]["koto.context.key"], "k");
+    assert_eq!(reads[0]["koto.context.access"], "content");
+    assert_eq!(reads[0]["koto.context.read_count"], 1);
+    assert_eq!(h.logged_reads("g"), vec![]);
 }

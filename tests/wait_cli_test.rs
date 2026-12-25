@@ -699,6 +699,50 @@ fn touch_leaves_a_wait_from_another_harness_session_standing() {
     assert!(!waits_dir(dir.path()).join("h1").exists());
 }
 
+/// A log can name a harness session that waits on another session. Ending or
+/// replacing the wait it records leaves that one's flag.
+#[test]
+fn ending_a_wait_leaves_the_flag_of_another_sessions_wait() {
+    for replaced in [false, true] {
+        let dir = session();
+        init(dir.path(), "other");
+        open_anchor(dir.path(), "h1");
+        open_anchor(dir.path(), "h9");
+        // `wf`'s wait, recorded in h9, then named h1's in its log.
+        set_under(dir.path(), "anchor-h9", "b7");
+        koto(dir.path())
+            .env("KOTO_ANCHOR", "anchor-h1")
+            .args(["wait", "set", "other", "--items", &items("b8")])
+            .assert()
+            .success();
+        let log = std::fs::read_to_string(state_file(dir.path())).unwrap();
+        let named = log.replace(r#""harness_session":"h9""#, r#""harness_session":"h1""#);
+        assert_ne!(named, log);
+        std::fs::write(state_file(dir.path()), named).unwrap();
+        let flag = waits_dir(dir.path()).join("h1");
+        assert!(flag.exists());
+
+        if replaced {
+            set_under(dir.path(), "anchor-h9", "b9");
+        } else {
+            koto(dir.path())
+                .args(["wait", "clear", "wf"])
+                .assert()
+                .success();
+        }
+        let ended = of_type(&lines(dir.path()), "wait_ended").len();
+        assert_eq!(ended, 1, "replaced: {replaced}");
+        assert!(flag.exists(), "replaced: {replaced}");
+
+        // The session whose wait it is still ends it and takes the flag.
+        koto(dir.path())
+            .args(["wait", "clear", "other"])
+            .assert()
+            .success();
+        assert!(!flag.exists(), "replaced: {replaced}");
+    }
+}
+
 #[test]
 fn touch_removes_the_flag_when_the_session_cannot_be_read() {
     let dir = session();

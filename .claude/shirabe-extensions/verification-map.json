@@ -1,22 +1,69 @@
 {
   "schema": "shirabe-verification-map/v1",
   "commands": {
-    "cargo-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests.sh", "-p", "koto", "-p", "koto-session-reader", "-p", "koto-session-list"], "timeout_secs": 3600, "max_procs": 2048},
-    "doctests": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--doc", "-p", "koto", "-p", "koto-session-reader"], "timeout_secs": 3600, "max_procs": 2048},
-    "stability-tests": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests.sh", "-p", "koto-stability-tests"], "timeout_secs": 3600, "max_procs": 2048},
-    "fmt": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "fmt", "--check"]},
-    "clippy": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "clippy", "-p", "koto", "-p", "koto-session-reader", "-p", "koto-session-list", "--all-targets", "--", "-D", "warnings"], "timeout_secs": 3600, "max_procs": 2048},
-    "decider-purity": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-decider-purity.sh"]},
-    "doc-names": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--test", "doc_names"], "timeout_secs": 3600, "max_procs": 2048},
-    "plugin-hooks-shape": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--test", "plugin_hooks_shape"], "timeout_secs": 3600, "max_procs": 2048},
-    "shipped-spec": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--lib", "shipped_spec"], "timeout_secs": 3600, "max_procs": 2048},
+    "cargo-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests.sh", "-p", "koto", "-p", "koto-session-reader", "-p", "koto-session-list"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+      ]},
+    "doctests": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--doc", "-p", "koto", "-p", "koto-session-reader"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo test --locked --all-features --doc -p koto -p koto-session-reader"}
+      ]},
+    "stability-tests": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests.sh", "-p", "koto-stability-tests"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "debug-suites", "runs": "cargo nextest run --locked -p koto-stability-tests --profile ci"}
+      ]},
+    "fmt": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "fmt", "--check"],
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "cargo fmt --check"}
+      ]},
+    "clippy": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "clippy", "-p", "koto", "-p", "koto-session-reader", "-p", "koto-session-list", "--all-targets", "--", "-D", "warnings"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "cargo clippy -p koto -p koto-session-reader -p koto-session-list --all-targets -- -D warnings"},
+        {"workflow": ".github/workflows/validate.yml", "job": "macOS build and clippy", "runs": "cargo clippy -p koto -p koto-session-reader -p koto-session-list --all-targets -- -D warnings"}
+      ]},
+    "decider-purity": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-decider-purity.sh"],
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/ci/decider-dependency-tree.sh && bash scripts/check-decider-purity.sh"}
+      ]},
+    "doc-names": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--test", "doc_names"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+      ]},
+    "plugin-hooks-shape": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--test", "plugin_hooks_shape"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+      ]},
+    "shipped-spec": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--lib", "shipped_spec"], "timeout_secs": 3600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+      ]},
     "evals-exist": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-evals-exist.sh"]},
-    "inline-evidence": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-inline-evidence_test.sh"]},
+    "inline-evidence": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-inline-evidence_test.sh"],
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/check-inline-evidence_test.sh"}
+      ]},
     "session-start-workflows-hook": {"run": ["bash", "scripts/without-session-env.sh", "bash", "plugins/koto-skills/hooks/test/session-start-workflows.test.sh"]},
-    "run-evals-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/run-evals_test.sh"]},
-    "run-suites-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/ci/run-suites_test.sh"]},
-    "workflow-reservations-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-workflow-reservations_test.sh"]},
-    "run-tests-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests_test.sh"], "timeout_secs": 600, "max_procs": 2048}
+    "run-evals-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/run-evals_test.sh"],
+      "hosted": [
+        {"workflow": ".github/workflows/run-evals.yml", "job": "Eval Runner Tests", "runs": "scripts/run-evals_test.sh"}
+      ]},
+    "run-suites-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/ci/run-suites_test.sh"],
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/ci/run-suites_test.sh"}
+      ]},
+    "workflow-reservations-test": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-workflow-reservations_test.sh"],
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/check-workflow-reservations_test.sh"}
+      ]},
+    "run-tests-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests_test.sh"], "timeout_secs": 600, "max_procs": 2048,
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/run-tests_test.sh"}
+      ]}
   },
   "entries": [
     {

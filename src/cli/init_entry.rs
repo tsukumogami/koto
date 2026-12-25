@@ -339,8 +339,10 @@ fn read_existing(backend: &Backend, name: &str) -> std::result::Result<Existing,
     let session_dir = backend.session_dir(name);
     let machine = crate::engine::persistence::derive_machine_state(&header, &events, &session_dir)
         .ok_or_else(|| format!("session '{name}' has no readable state or template"))?;
-    let compiled = super::load_compiled_template(&machine.template_path)
-        .map_err(|e| format!("session '{name}': {e}"))?;
+    let compiled = super::load_compiled_template(&machine.template_path).map_err(|e| {
+        let error = format!("session '{name}': {e}");
+        super::why_no_template(name, &events, &machine.template_path, error)
+    })?;
     let cancelled = events
         .iter()
         .any(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. }));

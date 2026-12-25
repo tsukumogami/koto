@@ -153,6 +153,12 @@ impl Fixture {
             cache: make(root.join(format!("cache-{name}"))),
             ws: make(root.join("ws")),
         };
+        // Hosts stand for machines with the same home path, so a template
+        // cached on one is at the same place on the others.
+        let shared = make(root.join("cache-of-all"));
+        if !host.cache.join("koto").exists() {
+            std::os::unix::fs::symlink(shared, host.cache.join("koto")).unwrap();
+        }
         std::fs::write(host.ws.join("demo.md"), TEMPLATE).unwrap();
         std::fs::write(host.ws.join("note.txt"), "note").unwrap();
         host

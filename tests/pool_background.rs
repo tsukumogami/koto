@@ -4,16 +4,20 @@
 //! command through a detached `koto __run-action` runner. The tick that
 //! starts it returns at once with a temporal `__action__` condition, the
 //! run keeps its pool slot for the command's real length, and the first
-//! tick after the command ends delivers the result as the action's outcome.
+//! tick after the runner exits delivers the result as the action's outcome.
 
 #![cfg(unix)]
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/run_locks.rs"]
+mod run_locks;
 
 use assert_cmd::Command;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use run_locks::{wait_for_runner_exit, wait_until_free, HANG};
 
 // ---------------------------------------------------------------------------
 // harness
@@ -220,7 +224,8 @@ fn a_ninety_second_run_holds_the_slot_and_queues_a_second_session() {
         started.elapsed()
     );
     let run_id = running(&first, 200)["run_id"].as_str().unwrap().to_string();
-    let result = host.runs(&ws_a, "a")[0].join("result.json");
+    let run_dir = host.runs(&ws_a, "a")[0].clone();
+    let result = run_dir.join("result.json");
 
     // Until the command exits, every tick reports the same run, older each
     // time, and the second session is queued.
@@ -252,7 +257,8 @@ fn a_ninety_second_run_holds_the_slot_and_queues_a_second_session() {
     );
     assert_eq!(host.runs(&ws_a, "a").len(), 1, "a second copy started");
 
-    // The first tick after the command exits delivers it and advances.
+    // The first tick after the runner exits delivers it and advances.
+    wait_for_runner_exit(&run_dir);
     let done = host.next(&ws_a, "a");
     assert_eq!(done["state"], "done", "got {done}");
     let taken = host.next(&ws_b, "b");
@@ -293,10 +299,9 @@ fn a_finished_run_delivers_its_capture_evaluates_gates_and_advances() {
         ),
     );
     running(&host.next(&ws, "c"), 30);
-    wait_for(
-        &host.runs(&ws, "c")[0].join("result.json"),
-        Duration::from_secs(20),
-    );
+    let run_dir = host.runs(&ws, "c")[0].clone();
+    wait_for(&run_dir.join("result.json"), HANG);
+    wait_for_runner_exit(&run_dir);
 
     let resp = host.next(&ws, "c");
     assert_eq!(resp["state"], "done", "got {resp}");
@@ -324,10 +329,9 @@ fn a_nonzero_exit_fails_the_action_and_the_next_tick_starts_a_new_run() {
     );
     let first = host.next(&ws, "d");
     let run_id = running(&first, 30)["run_id"].as_str().unwrap().to_string();
-    wait_for(
-        &host.runs(&ws, "d")[0].join("result.json"),
-        Duration::from_secs(20),
-    );
+    let run_dir = host.runs(&ws, "d")[0].clone();
+    wait_for(&run_dir.join("result.json"), HANG);
+    wait_for_runner_exit(&run_dir);
 
     let failed = host.next(&ws, "d");
     let c = action_condition(&failed);
@@ -350,34 +354,31 @@ fn a_nonzero_exit_fails_the_action_and_the_next_tick_starts_a_new_run() {
 fn a_command_outliving_its_timeout_is_killed_and_reported_timed_out() {
     let host = Host::new(Some(SIZE_ONE));
     let ws = host.workspace("ws-e");
-    let pid = ws.join("pid");
+    // The command never ends by itself, however slow the machine is, so only
+    // the timeout can end it. Should the kill fail, it ends once the test's
+    // directory is gone.
     host.init(
         &ws,
         "e",
         &template(
-            &format!("echo $$ > {}; exec sleep 60", pid.display()),
+            &format!("while [ -d '{}' ]; do sleep 1; done", ws.display()),
             "      pool: test-suite\n      timeout_secs: 5\n",
             "",
         ),
     );
-    let started = Instant::now();
     running(&host.next(&ws, "e"), 5);
-    wait_for(&pid, Duration::from_secs(5));
-    let pid: i32 = std::fs::read_to_string(&pid)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let result = host.runs(&ws, "e")[0].join("result.json");
-    wait_for(&result, Duration::from_secs(7));
-    // SAFETY: signal 0 only asks whether the process exists.
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    assert!(!alive, "the command outlived its timeout");
-    assert!(
-        started.elapsed() < Duration::from_secs(7),
-        "{:?}",
-        started.elapsed()
-    );
+    let run_dir = host.runs(&ws, "e")[0].clone();
+    let result = run_dir.join("result.json");
+    wait_for(&result, HANG);
+    // Every process of the run inherits `run.lock`, so it is free only once
+    // the command and all it started are gone. Still held means the command,
+    // something it started or the runner itself is still alive.
+    wait_until_free(&run_dir.join("run.lock"));
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
+    let ran_ms = result["duration_ms"].as_u64().unwrap();
+    assert!(ran_ms >= 5000, "killed before its timeout: {result}");
+    wait_for_runner_exit(&run_dir);
 
     let resp = host.next(&ws, "e");
     let c = action_condition(&resp);
@@ -400,10 +401,9 @@ fn a_background_action_without_a_pool_runs_without_a_slot() {
     let first = host.next(&ws, "f");
     let out = running(&first, 30);
     assert!(out.get("pool").is_none(), "got {out}");
-    wait_for(
-        &host.runs(&ws, "f")[0].join("result.json"),
-        Duration::from_secs(20),
-    );
+    let run_dir = host.runs(&ws, "f")[0].clone();
+    wait_for(&run_dir.join("result.json"), HANG);
+    wait_for_runner_exit(&run_dir);
     let resp = host.next(&ws, "f");
     assert_eq!(resp["state"], "done", "got {resp}");
     let events = host.events(&ws, "f");
@@ -411,6 +411,38 @@ fn a_background_action_without_a_pool_runs_without_a_slot() {
     assert!(of_type(&events, "pool_released").is_empty());
     assert_eq!(of_type(&events, "background_started").len(), 1);
     assert!(!host.root.join("pools").exists());
+}
+
+// ---------------------------------------------------------------------------
+// the start time a runner is known by
+// ---------------------------------------------------------------------------
+
+/// koto signals a runner only while its pid still has the start time read at
+/// the spawn, so the reading must hold still for a live process and must not
+/// match once that process is gone. Linux and macOS each have their own
+/// reading; other platforms have none.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_start_token_is_stable_while_the_process_lives_and_gone_after_it() {
+    use koto::engine::background::process_start_token;
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let first = process_start_token(pid);
+    std::thread::sleep(Duration::from_millis(50));
+    let second = process_start_token(pid);
+    // Reaped before any assert, so a failure leaves no process behind.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let after = process_start_token(pid);
+
+    assert!(first.is_some(), "no start token for the live pid {pid}");
+    assert_eq!(first, second, "the token of the live pid {pid} changed");
+    // `None`, or another start time should the pid be in use again already.
+    assert_ne!(after, first, "pid {pid} kept its token after it was reaped");
 }
 
 // ---------------------------------------------------------------------------

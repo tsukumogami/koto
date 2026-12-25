@@ -614,12 +614,10 @@ fn render_history_tab(f: &mut Frame<'_>, detail: Option<&DetailData>, area: rata
         Some(data) => {
             let mut lines = Vec::new();
             for entry in &data.history {
-                let ts_end = entry.timestamp.len().min(19);
-                lines.push(Line::from(format!(
-                    "[{}] {}",
-                    &entry.timestamp[..ts_end],
-                    entry.summary
-                )));
+                // To the second. A log can hold any text here, so it is cut
+                // between characters.
+                let time: String = entry.timestamp.chars().take(19).collect();
+                lines.push(Line::from(format!("[{}] {}", time, entry.summary)));
                 if let Some(ref cond) = entry.gate_condition {
                     lines.push(Line::from(format!("  {}", cond)));
                 }
@@ -1727,6 +1725,39 @@ mod tests {
             ));
         }
         assert_eq!(state.active_tab, DashboardTab::Summary);
+    }
+
+    /// A timestamp of a log another tool wrote can be any text.
+    #[test]
+    fn render_history_tab_shows_a_timestamp_with_a_wide_character_where_it_is_cut() {
+        let detail = DetailData {
+            session_id: "sess".to_string(),
+            gate_name: None,
+            command: None,
+            result: None,
+            elapsed: Duration::ZERO,
+            evidence: vec![],
+            current_state: None,
+            directive: None,
+            intent: None,
+            template_name: None,
+            remaining: vec![],
+            history: vec![crate::cli::dashboard_data::HistoryEntry {
+                event_type: "transitioned".to_string(),
+                timestamp: "2026-12-23T10:00:0\u{e9}\u{e9}Z".to_string(),
+                summary: "moved on".to_string(),
+                gate_condition: None,
+            }],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(60, 3)).unwrap();
+        terminal
+            .draw(|f| render_history_tab(f, Some(&detail), f.area()))
+            .unwrap();
+        let text = region_to_string(terminal.backend().buffer(), 0..1, 0..60);
+        assert!(
+            text.starts_with("[2026-12-23T10:00:0\u{e9}] moved on"),
+            "{text}"
+        );
     }
 
     #[test]

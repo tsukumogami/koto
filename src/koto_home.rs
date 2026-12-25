@@ -67,3 +67,67 @@ pub fn ensure_private_root(root: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the `HOME` lock in `tests/support/test_home.rs`. They're here
+    //! because every integration test crate that includes that file would run
+    //! them again. Each `HOME` they set is a real directory, since a test that
+    //! doesn't take the lock may write below it meanwhile.
+
+    use crate::test_home::{lock_home, HomeGuard};
+    use tempfile::TempDir;
+
+    fn home() -> Option<std::ffi::OsString> {
+        std::env::var_os("HOME")
+    }
+
+    /// Threads that set `HOME` at once, as `cargo test` runs tests, each keep
+    /// their own until they are done, and whoever takes the lock next finds
+    /// the process's `HOME` back in place.
+    #[test]
+    fn tests_that_set_home_at_once_each_see_their_own() {
+        let process_home = {
+            let _lock = lock_home();
+            home()
+        };
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| {
+                    let own = TempDir::new().unwrap();
+                    for _ in 0..200 {
+                        {
+                            let _home = HomeGuard::set(own.path());
+                            std::thread::yield_now();
+                            assert_eq!(home().as_deref(), Some(own.path().as_os_str()));
+                        }
+                        let _lock = lock_home();
+                        assert_eq!(home(), process_home, "released before it was restored");
+                    }
+                });
+            }
+        });
+    }
+
+    /// A test that panics with `HOME` changed restores it and leaves the lock
+    /// usable, so it doesn't fail the tests that take it next.
+    #[test]
+    fn a_panic_while_home_is_set_leaves_the_lock_usable() {
+        let process_home = {
+            let _lock = lock_home();
+            home()
+        };
+        let own = TempDir::new().unwrap();
+        let own_path = own.path().to_path_buf();
+        let panicked = std::thread::spawn(move || {
+            let _home = HomeGuard::set(&own_path);
+            // Unwinds as a failed assertion does, without printing one.
+            std::panic::resume_unwind(Box::new("a failed test"));
+        })
+        .join();
+        assert!(panicked.is_err());
+
+        let _lock = lock_home();
+        assert_eq!(home(), process_home);
+    }
+}

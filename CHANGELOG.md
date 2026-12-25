@@ -164,6 +164,59 @@ to `0.9.x`).
   session's own log should read the run journal's `context_reads` records,
   which fold in spooled reads, or the spool through
   `koto::session::read_spool::read`.
+- **Most reads a session's own scripts make are no longer written to its log
+  or the session feed.** This changes a documented interface: up to 0.61, every
+  `koto context get` or `koto context exists` that a gate script or default
+  action ran on its own session during a tick left a `context_read` event with
+  `reader: "cli"` in the session's log. Now such a read is logged only when the
+  log's last entry is more than two minutes old (or lies in the future), so a
+  long script that only reads still counts as activity, or when the session is
+  kept in a bucket and the script's settings name no bucket or another one, so
+  the log still grows with such a script's reads. Every other one is
+  recorded in the host-local read spool, `context-reads.jsonl` beside the
+  session, as an anchorless read already was. The spool stays on the host that
+  wrote it and is never uploaded, so other machines don't see those reads. A
+  tool that joined such a read to a write by `seq` can join the spooled one by
+  timestamp and hash until the visit ends or the file is summed (see the entry
+  on `context-reads.jsonl` below). That order isn't certain within one
+  millisecond or after a clock change. The run journal's `context_reads` still
+  count all these reads, with these differences: when a visit's ticks run on two hosts, the
+  host that closes it doesn't count the reads the other host spooled; a
+  successor built from a session's log doesn't get its spool, so a visit open
+  at that moment loses the earlier ones; and since a spooled read is placed by
+  its time, a clock set back can count one as late or in the next visit. While
+  a script only reads, the log can go without an entry for two minutes plus the time to its
+  next read. A requester can be woken again while such a script runs when
+  `request_store.stale_dispatch_timeout_seconds` (600 by default) is shorter
+  than that. And while the bucket can't be read, `koto session hierarchy` can
+  show an import's source as migrated for that long.
+  `koto session import` on another host, or under another name (`--as`) on the
+  same host, can now accept a session while a tick that submitted no evidence
+  is running a script that has only read context: a read kept in the spool
+  isn't a write waiting to be pushed. That tick then ends in
+  `session_migrated`, and the imported copy's next `koto next` evaluates the
+  gate again, so the script can run twice. The import was already accepted
+  when the script read nothing.
+  Reads koto makes
+  itself (gates, result maps, deciders) stay in the log, logs already written
+  read as before, and the feed's `schema_version` stays 1, since no field or
+  event type changed. A run whose scripts poll no longer outgrows what koto
+  reads of another session through its own reads, which made gates that look at
+  it refuse (koto#1240).
+- **A visit's end takes its context reads out of `context-reads.jsonl`
+  ([koto#1240](https://github.com/tsukumogami/koto/issues/1240)).** The file
+  beside a session on this host had no limit and was read whole at every
+  visit's end. Now the reads leave it once they are in the run journal (or
+  unrecorded, when the journal is turned off), and past 8 MB within one visit
+  its lines are summed in place, one per state, key, reader and access. Reads
+  older than
+  the visit that ends (another host ended theirs, or the journal couldn't be
+  written) are written once as `context_reads` records with the new field
+  `koto.context.late`, without `koto.seq` or `koto.visit.seq`. Their count is
+  an upper limit that can include reads already counted, so don't add it to a
+  visit's numbers. The first visit that ends after the upgrade writes what
+  older releases left in the file that way. An older koto on the same host
+  passes over the summed lines, so a visit it ends counts fewer reads.
 - **The koto-skills plugin now registers a SessionStart hook.**
   `hooks/session-start.sh` runs at every agent session start, resume,
   compaction and `/clear`. With a koto older than the anchor verbs it opens
@@ -175,6 +228,15 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto session origin` lists a session's ties
+  ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
+  `ties` field says for each session above, now or earlier, whether it is the
+  dispatcher, an earlier anchor of the same agent session, or a later change,
+  since when, and what it replaced. What koto doesn't know reads as
+  `unknown`. The field is always printed, so a reader that compares the whole
+  object will notice it. Under the cloud backend the command now exits 3 when
+  the bucket's list of links can't be read, and a `bucket not read` entry says
+  when the bucket couldn't be asked.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the
@@ -932,6 +994,104 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto decisions open` reads this machine's own sessions from disk
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
+  cloud backend, the read with `--person` and `--at` lists what the bucket
+  holds of each session below the position that this machine also holds. When
+  the listing shows that the copy here is current, koto reads the session from
+  disk instead of fetching it. A session whose copy can't be checked, say
+  because the listing doesn't answer or isn't complete, is named in `unread`
+  under this machine's name, and `--gate` doesn't pass. `unread` has one new
+  reason, `this machine's copy couldn't be checked against the bucket`.
+- **`koto session needed` keeps the directory of a session an open question
+  waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
+  It answered `not needed` for a session that a question had been passed up
+  or carried to, unless that session or one below it had dispatched the
+  session that raised it. It now answers `needed` whoever dispatched it. It
+  also answered `not needed` when the session that raised a question
+  couldn't be read. It now exits 2 and names that session, since a session
+  whose decisions can't be read may have asked anybody. One such session holds
+  up every directory with a session under it that nothing else keeps, until
+  its records can be read again. That includes a session whose `ctx/koto` is a
+  link, or whose `ctx` is a link to nothing. A pass-up koto refuses counts for
+  the session it names, also when the session that recorded it is under the
+  same path. A record of a session `koto session replace` sealed is left out
+  only when a successor here holds the same one. A log that is gone or gives
+  another id no longer hides what the session recorded for others. All this
+  holds from the path index and from a full scan, and a question the index
+  never learned of is found too.
+- **A `/clear` follows the anchor opened last
+  ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
+  linked to the one written to last, so resuming or correcting an older
+  anchor made the next `/clear` skip a newer one. `ties` shows anchors skipped
+  that way in existing stores.
+- **A session outside the tree costs `koto decisions open` no request to the
+  bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
+  Under the cloud backend, a read with `--person` and `--at` listed the bucket
+  once for each session in this machine's store that is outside the tree,
+  records no store prefix and names another folder. On a large store it could
+  end with `read_deadline` and list nothing. When these listings used up the
+  read's 20 seconds, it also named the records aimed at a listed question in
+  `unread`, though nothing kept it from reading them. It now looks up where a session
+  is stored only when it has something of that session to name. A
+  `read_deadline` error that has no count of sessions to give says only that
+  the read was still waiting on the bucket.
+- **`koto session needed` says when it can't read a record it needs
+  ([koto#1233](https://github.com/tsukumogami/koto/issues/1233)).** It skipped
+  a damaged decision record and could answer "not needed" for the directory of
+  the session that asked, while the question in it was open. For that directory
+  it now answers "can't decide" (exit 2) unless something else keeps it, so a
+  removal that went through before can be refused. The line names the record,
+  and the CLI guide says what to do. An answer recorded after its session was
+  superseded no longer closes a question. When a question looks closed but a
+  signed answer was passed over because the question it answers isn't on this
+  machine, the answer is "can't decide" too, as a rule unless the question was
+  dismissed or inherited. Where the path index led to "needed" (exit 1) for
+  such a question before, a script now sees exit 2, unless something else there
+  is open; the directory stays either way. In a few of these cases koto can
+  release the directory only with `koto session cleanup --force`, which also
+  discards every answer from a person that the session holds. An answer
+  recorded further up, after the question was passed up, now closes
+  it from the path index too
+  ([koto#1185](https://github.com/tsukumogami/koto/issues/1185)).
+- **An answer from the bucket that breaks off is now a failed read
+  ([koto#1246](https://github.com/tsukumogami/koto/issues/1246)).** koto
+  compares what arrived with the length the bucket announced, and a shorter
+  body fails the read with the message and exit code of any other failed read.
+  koto now also refuses an answer without a length when nothing shows that it's
+  whole: neither its `Content-Range` nor an `ETag` that is its MD5. That can
+  affect a store that sends objects without a length and whose ETags aren't
+  plain MD5s.
+- **`koto decisions open` names the records it can't read
+  ([koto#1231](https://github.com/tsukumogami/koto/issues/1231)).** A record
+  of a session in the tree that is damaged, over the size limit or can't be
+  opened went unreported, and `--gate` could pass without it. Each is now
+  named in `unread` with its machine, session and reason, `--gate` refuses
+  while there is one, and the session's readable records still count. This
+  doesn't change whether an imported session's earlier questions are listed;
+  that is separate work.
+- **koto doesn't warn about its own `.koto-probe` folder in the bucket
+  ([koto#1232](https://github.com/tsukumogami/koto/issues/1232)).** Under the
+  cloud backend, koto checks once that the bucket refuses a second create-only
+  write, with an object of its own that can stay behind. Listing the sessions
+  then warned about that folder and said to check who can write to the store.
+  The folder is now left out without a warning. Any other name koto doesn't
+  give a session is still named in one.
+- **Recorded paths and bucket object names are checked before use.** koto
+  reads a session's compiled template only from the template cache or the
+  session's own copy, compiles no child template from inside a session's
+  folder, and stops a tick when the session's recorded execution directory,
+  `PATH`, `HOME` or `XDG_CONFIG_HOME` points inside a folder koto keeps
+  session data or compiled templates in. `koto session resolve`, `import` and
+  `replace` check every object name before they write a file for it, and
+  refuse one that can't be a file name in the session's folder, naming the
+  session and the object. Sessions made by earlier releases carry on when
+  they're continued on the same machine with the same `HOME`, `KOTO_HOME` and
+  `XDG_CACHE_HOME`, unless one records a path, or gives a command a value,
+  that leads into a session's folder, a template cache or a process path such
+  as `/proc/self/cwd`. koto refuses those, and a session whose template is
+  neither in this machine's template caches nor the session's own copy, and
+  the message says what to do.
 - **`koto status` works on a machine that didn't create the session
   ([koto#1170](https://github.com/tsukumogami/koto/issues/1170)).** Under the
   cloud backend it exited 3 with `failed to read template: No such file or
