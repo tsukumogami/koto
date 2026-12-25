@@ -971,6 +971,14 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto decisions open` reads this machine's own sessions from disk
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
+  cloud backend, the read with `--person` and `--at` lists each session this
+  machine holds once in the bucket. When the listing shows that the copy here
+  is current, the session is read from disk; otherwise it is read from the
+  bucket. A session whose listing doesn't answer or isn't complete is named in
+  `unread` under this machine's name, and `--gate` doesn't pass. `unread` has
+  one new reason, `this machine's copy couldn't be checked against the bucket`.
 - **An answer from the bucket that breaks off is now a failed read
   ([koto#1246](https://github.com/tsukumogami/koto/issues/1246)).** koto
   compares what arrived with the length the bucket announced, and a shorter
