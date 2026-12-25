@@ -929,7 +929,8 @@ runs (in a gate script, say), one with no reader's anchor (`KOTO_ANCHOR`
 unset, or naming no anchor here), and one with an anchor that is the session
 read or holds it all go to this host's read spool beside the session read,
 not to its log, except that one the session's own tick runs is logged there
-when the log's last entry is more than two minutes old. A visit's sum reads the
+when the log's last entry is more than two minutes old, or when the command
+runs under other store settings than the session's. A visit's sum reads the
 session's log and its spool together, merged by timestamp: a spooled read
 made at or after the event the visit's window starts from counts in that
 visit, in first-read order with the log's reads. The spool is never sent

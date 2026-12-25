@@ -110,23 +110,30 @@ struct SpoolHead {
     event_type: String,
 }
 
+/// Whether [`append`] writes what this process reads of the session whose
+/// local directory is `session_dir`. A read from a process whose store isn't
+/// the session's is of a copy only this host holds: it is served, but leaves
+/// the directory as it was, so nothing here makes the copy look current.
+pub fn takes_from_this_process(session_dir: &Path) -> bool {
+    let session = session_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    crate::session::store_context::check_session_dir(session_dir, &session).is_ok()
+}
+
 /// Append `payload`, made at `timestamp`, to the spool of the session whose
 /// local directory is `session_dir`. A payload [`spooled`] doesn't accept is
 /// refused: an anchor's record of another session's read never goes here.
+/// One from a process whose store isn't the session's is dropped without an
+/// error ([`takes_from_this_process`]).
 pub fn append(session_dir: &Path, timestamp: &str, payload: &EventPayload) -> anyhow::Result<()> {
     if !spooled(payload) {
         anyhow::bail!(
             "only a context_read that names no session or a sync context_added is spooled"
         );
     }
-    // A read from a process whose store isn't the session's is of a copy
-    // only this host holds: it is served, but leaves the directory as it
-    // was, so nothing here makes the copy look current.
-    let session = session_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if crate::session::store_context::check_session_dir(session_dir, &session).is_err() {
+    if !takes_from_this_process(session_dir) {
         return Ok(());
     }
     let line = serde_json::to_string(&SpooledRead {
@@ -216,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_anchorless_read_or_a_sync_pull_is_spooled() {
+    fn a_read_that_names_a_session_or_an_agents_add_is_not_spooled() {
         let dir = tempfile::TempDir::new().unwrap();
         let other = EventPayload::WorkflowCancelled {
             state: "work".to_string(),

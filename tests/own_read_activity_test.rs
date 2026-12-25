@@ -106,6 +106,12 @@ impl World {
     /// A host with the session `src`, whose script reads `note`; on the
     /// cloud backend over the stand-in bucket when `cloud`.
     fn new(cloud: bool) -> World {
+        World::reading(cloud, "")
+    }
+
+    /// As [`World::new`], with `before` put in front of the script's read,
+    /// `DIR` in it standing for the scripts' directory.
+    fn reading(cloud: bool, before: &str) -> World {
         let s3 = FakeS3::start(BUCKET);
         let root = tempfile::TempDir::new().unwrap();
         let host = Host::new(
@@ -151,9 +157,10 @@ impl World {
                 w.ok(&w.host.ws, &["config", "set", "--user", &name, value]);
             }
         }
+        let read = format!("{before}{}", koto_command::koto_bin().to_str().unwrap());
         let reader = READER
-            .replace("DIR", w.steps.to_str().unwrap())
-            .replace("KOTO", koto_command::koto_bin().to_str().unwrap());
+            .replace("KOTO", &read)
+            .replace("DIR", w.steps.to_str().unwrap());
         w.init("src", &reader);
         let note = w.host.ws.join("note.txt");
         std::fs::write(&note, "a value").unwrap();
@@ -501,4 +508,43 @@ fn a_scripts_logged_read_reaches_the_bucket_until_the_session_is_imported() {
     tick.read();
     drop(tick);
     assert_eq!(bucket(&w), before);
+}
+
+/// The spool drops a read made under other store settings than its session's,
+/// and the log takes one, so a script run with such settings logs every read
+/// and none is lost.
+#[test]
+fn a_script_under_other_store_settings_logs_its_reads() {
+    let other = FakeS3::start("koto-own-read-other");
+    let another_bucket = format!(
+        "env KOTO_SESSION_CLOUD_BUCKET=koto-own-read-other KOTO_SESSION_CLOUD_ENDPOINT={} ",
+        other.endpoint()
+    );
+    for (settings, before, logged, spooled) in [
+        ("the session's", "", 0, 2),
+        // A directory with no project configuration: the local store.
+        ("none", "cd DIR && ", 2, 0),
+        ("another bucket's", another_bucket.as_str(), 2, 0),
+    ] {
+        let w = World::reading(true, before);
+        let mut tick = w.tick();
+        tick.read();
+        tick.read();
+        drop(tick);
+        assert_eq!(
+            (w.logged_reads(), w.spooled_reads()),
+            (logged, spooled),
+            "{settings}"
+        );
+        // The tick's push takes them to the session's bucket.
+        let key = format!("{}/src/koto-src.state.jsonl", prefix_of(&w.host.ws));
+        let bucket = String::from_utf8(w.s3.object(&key).unwrap()).unwrap();
+        assert_eq!(
+            bucket.lines().collect::<Vec<_>>(),
+            w.host.state_lines("src"),
+            "{settings}"
+        );
+        let err = std::fs::read_to_string(w.steps.join("err")).unwrap();
+        assert_eq!(err, "", "{settings}");
+    }
 }

@@ -970,11 +970,14 @@ also uses), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
 cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
 own tick's scripts make go to the spool as well, so its log doesn't grow with
-them, except that one is logged when the log's last entry is more than two
+them. A script run under other store settings than its session's is an
+exception: the spool drops such a read and the log takes it, so it is logged.
+And one read is logged when the log's last entry is more than two
 minutes old: a requester's second wake, an import's source and a session's
 shown liveness are judged by the log's last entry, and a script that only reads
 would look idle to them. The spool's own last write can't stand in for that,
-since a look from a shell writes there too. The alternative, one counted line per key, value and visit in the log,
+since a look from a shell writes there too. The alternative, one counted
+line per key, value and visit in the log,
 would have kept them in the feed and in sight of other hosts, but it needs a
 count kept between processes and an event shape every log reader has to learn.
 
@@ -1471,9 +1474,11 @@ timeout = "10s"
    dispatched-by links in the dispatched session; nothing is written
    elsewhere.
 3. **Read.** `context get/exists` log in the read session only for a script
-   its own tick runs, and only when the log has been quiet for two minutes;
-   another agent session's reads go into its own anchor, and every other
-   read into this host's read spool.
+   its own tick runs, and only when the log's last entry is more than two
+   minutes old or in the future, or the script runs under other store
+   settings; a read from an agent session that doesn't hold the read session
+   goes into the reader's anchor, and every other read into this host's read
+   spool.
 4. **Terminal.** The tick keeps a session that raised an open question
    (`open_question`), one holding a person's verified answer
    (`person_answer`) and any session with an edge (`hierarchy`), an aimed

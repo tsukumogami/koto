@@ -606,7 +606,7 @@ fn a_submission_during_the_call_wins_and_the_answer_is_not_applied() {
 
 /// The read a decider's consultation makes of its context input is koto's
 /// own, so it stays in the session's log with the hash of what was read.
-/// Only the reads a session's scripts make go to the read spool.
+/// A read the session's own script makes goes to the read spool instead.
 #[test]
 fn a_deciders_read_stays_in_the_log_with_its_hash() {
     let h = ready(&standard("auto", "auto"), vec![go()]);

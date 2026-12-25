@@ -119,7 +119,8 @@ fn assigned_value(events: Option<&[Event]>, key: &str) -> Option<String> {
 pub enum ReadLogTarget {
     /// The session read: the read runs inside the session's own tick (a
     /// gate script or default action reading its own session). Its log gets
-    /// it only when the log has been quiet ([`log_is_quiet`]), and the read
+    /// it only when the log has been quiet ([`log_is_quiet`]) or the command
+    /// runs under other store settings than the session's, and the read
     /// spool otherwise.
     Session,
     /// The reader's anchor, naming the session read in the event's
@@ -239,8 +240,15 @@ fn log_cli_read(
             // Into one place or the other, never both, so a visit's fold
             // counts it once. A log that refuses it (an import took the
             // session over, say) warns, and the read is recorded nowhere: an
-            // append can also fail after its line is in.
-            if log_is_quiet(events, std::time::SystemTime::now()) {
+            // append can also fail after its line is in. The spool drops a
+            // read made under other store settings than the session's, which
+            // the log takes, so a script run with such settings logs its
+            // reads.
+            if log_is_quiet(events, std::time::SystemTime::now())
+                || !crate::session::read_spool::takes_from_this_process(
+                    &backend.session_dir(session),
+                )
+            {
                 context_log::append_best_effort(&payload, |p| {
                     backend.append_own_read(session, p, &now_iso8601())
                 });
@@ -274,7 +282,9 @@ fn log_cli_read(
 /// spool never leaves the host, counts as no session's activity, and is read
 /// back only through `read_spool::read`, which the run journal's visit fold
 /// uses. Best-effort: a spool that can't be appended to warns on stderr and
-/// the read goes on.
+/// the read goes on. A read of a session kept in another store than the one
+/// this process resolved is dropped without a warning; `log_cli_read` sends a
+/// tick's own to the log instead.
 fn spool_read(backend: &dyn SessionBackend, session: &str, payload: &EventPayload) {
     let dir = backend.session_dir(session);
     context_log::append_best_effort(payload, |p| {
