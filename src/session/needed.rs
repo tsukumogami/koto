@@ -448,8 +448,9 @@ fn judge(
         })
     };
     if let Some(line) = undecided_here {
-        // An open copy in the bucket keeps the path whatever can't be told
-        // here. Nothing else the bucket says, or fails to, changes the line.
+        // An open or uncarried copy in the bucket keeps the path whatever
+        // can't be told here. Nothing else the bucket says, or fails to,
+        // changes the line.
         return match copies::look(base, &under, &no_copies, bucket) {
             Some(answer @ Answer::Needed(_)) => answer,
             _ => Answer::Undecided(line),

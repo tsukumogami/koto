@@ -2060,6 +2060,12 @@ fn a_long_session_name_never_hides_what_helps() {
 /// this host's key, and nothing but the signature vouching for it. Gives the
 /// question the person answered twice, and `worker`'s.
 fn reopened_by_a_signed_answer(env: &Env) -> (Q, Q) {
+    reopened_beside(env, |_| {})
+}
+
+/// [`reopened_by_a_signed_answer`], with `beside` run before `worker`
+/// finishes.
+fn reopened_beside(env: &Env, beside: impl FnOnce(&Env)) -> (Q, Q) {
     for (session, parent) in [
         ("boss", None),
         ("lead", Some("boss")),
@@ -2076,6 +2082,7 @@ fn reopened_by_a_signed_answer(env: &Env) -> (Q, Q) {
     koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
     env.person_with(&first, "bystander", &["--basis", &basis]);
     env.forget_verified("bystander");
+    beside(env);
     finish(env, "worker");
     (first, q)
 }
@@ -2196,6 +2203,59 @@ fn a_signed_answer_to_a_question_not_here_leaves_the_question_undecided() {
         first.identity()
     );
     assert_eq!(needed(&env, "worker"), (2, want));
+}
+
+/// What is really open under the path is named, with exit 1, before an answer
+/// that can't be checked. Once it's settled, that answer is what is left.
+#[test]
+fn an_open_item_beside_an_unchecked_answer_keeps_the_path() {
+    let kept = |q: &Q| {
+        let id = q.identity();
+        (
+            1,
+            format!("needed: session worker has undecided question {id} for lead"),
+        )
+    };
+
+    // A question of `worker`'s own.
+    let env = Env::new();
+    let mut open = None;
+    let (first, _) = reopened_beside(&env, |env| {
+        open = Some(env.raise("worker", "q3", "person:owner", &[]));
+    });
+    gone(&env, "other");
+    let open = open.unwrap();
+    assert_eq!(needed(&env, "worker"), kept(&open));
+    env.person(&open, "lead");
+    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+
+    // The copy `worker` holds of a removed child's question.
+    let env = Env::new();
+    let mut open = None;
+    let (first, _) = reopened_beside(&env, |env| {
+        start(env, "kid", Some("worker"));
+        open = Some(env.raise("kid", "q3", "person:owner", &[]));
+        finish(env, "kid");
+        env.ok(&["session", "cleanup", "kid", "--force"]);
+    });
+    gone(&env, "other");
+    let open = open.unwrap();
+    assert_eq!(needed(&env, "worker"), kept(&open));
+    env.person(&open, "worker");
+    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+
+    // A run in `worker`'s directory that nobody finished.
+    let env = Env::new();
+    let (first, _) = reopened_beside(&env, |env| {
+        let template = env.root.join("work.md");
+        let init = ["init", "runner", "--template", template.to_str().unwrap()];
+        at(env, "worker", &init);
+    });
+    gone(&env, "other");
+    let line = "needed: session runner has an unfinished run; release it with koto cancel runner";
+    assert_eq!(needed(&env, "worker"), (1, line.to_string()));
+    at(&env, "worker", &["cancel", "runner"]);
+    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
 }
 
 /// `other` is nowhere here, and no other answer to its question is.
