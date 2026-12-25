@@ -115,9 +115,10 @@ fn held_question<'h>(
 
 /// Whether the bucket may hold records aimed at `q`, a question this host
 /// holds a copy of, judged from this host's files with no request: its
-/// raiser isn't held here, or its copy holds a sync stamp, one that can't
-/// be read included, or a version record. A session the bucket doesn't know
-/// may hold a version record too; the bucket then has nothing to say.
+/// raiser, told by its id, isn't held here, or its copy holds a sync stamp,
+/// one that can't be read included, or a version record. A session the
+/// bucket doesn't know may hold a version record too; the bucket then has
+/// nothing to say.
 ///
 /// A session that took over another's id always asks: others may still use
 /// the old id.
@@ -128,7 +129,12 @@ fn bucket_may_hold(
 ) -> bool {
     let name = super::read::holder_now(backend, &q.session.name, &q.session.id);
     let dir = backend.session_dir(&name);
-    if !held.contains_key(&name) || synced(&dir) {
+    // A session is told by its id, not by its name.
+    let raiser = super::read::local_session_id(backend, &name).as_ref() == Some(&q.session.id)
+        || super::read::absorbed_pairs(backend, &name)
+            .iter()
+            .any(|(_, id)| *id == q.session.id);
+    if !held.contains_key(&name) || !raiser || synced(&dir) {
         return true;
     }
     let log = dir.join(crate::session::state_file_name(&name));

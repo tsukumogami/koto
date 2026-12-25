@@ -551,6 +551,38 @@ fn a_session_held_alike_on_both_sides_is_compared_record_by_record() {
     assert!(asked.iter().any(|a| a.contains(&key)), "{asked:?}");
 }
 
+/// Two sessions with the same name and different ids are told apart: the
+/// session held here under the raiser's name isn't the raiser, so the bucket
+/// is asked, and named when it can't be read.
+#[test]
+fn two_sessions_with_the_same_name_and_different_ids_are_told_apart() {
+    let s = Shared::holding(&["worker"]);
+    s.answer_there();
+    // The raiser's copy is held here under another name, and `worker` is a
+    // session of its own.
+    let sessions = s.here.home.join(".koto/sessions");
+    let kept = sessions.join("kept");
+    std::fs::rename(sessions.join("worker"), &kept).unwrap();
+    let log = kept.join("koto-kept.state.jsonl");
+    std::fs::rename(kept.join("koto-worker.state.jsonl"), &log).unwrap();
+    let template = s.here.ws.join("work.md");
+    let init = ["init", "worker", "--template", template.to_str().unwrap()];
+    let out = s.here.run_env(&[LOCAL], &init);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let id = |log: &std::path::Path| -> Value {
+        let whole = std::fs::read_to_string(log).unwrap();
+        let header: Value = serde_json::from_str(whole.lines().next().unwrap()).unwrap();
+        header["session_id"].clone()
+    };
+    assert_eq!(id(&log), s.sid());
+    assert_ne!(
+        id(&sessions.join("worker/koto-worker.state.jsonl")),
+        s.sid()
+    );
+
+    asks_the_bucket(&s);
+}
+
 /// A sync stamp that is there and can't be read: the bucket is asked, and
 /// named when it can't be read either.
 #[test]
