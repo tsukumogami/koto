@@ -936,9 +936,13 @@ fn a_position_names_what_its_listing_couldnt_take() {
         problem: None,
     };
     let named = |l: &store::Listing| -> Vec<(String, String)> {
-        read_session(l.clone(), &[], "here", "p/top", |l| {
-            read_listed_owned("top", l, OwnIds::default)
-        })
+        read_session(
+            l.clone(),
+            &[],
+            "here",
+            || "p/top".to_string(),
+            |l| read_listed_owned("top", l, OwnIds::default),
+        )
         .unread
         .into_iter()
         .map(|u| (u.part, u.reason))
