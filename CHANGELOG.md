@@ -1009,6 +1009,10 @@ to `0.9.x`).
   another id no longer hides what the session recorded for others. All this
   holds from the path index and from a full scan, and a question the index
   never learned of is found too.
+- **On a question with no recorded options, a prompt answer replaces a
+  program's ([koto#1305](https://github.com/tsukumogami/koto/issues/1305)).**
+  On a question with no options on its record, a person's own answer at a
+  prompt replaces one given through a program.
 - **A `/clear` follows the anchor opened last
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
   linked to the one written to last, so resuming or correcting an older
