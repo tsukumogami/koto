@@ -1058,7 +1058,7 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   doesn't count is listed and marked, never left out, and an unreadable entry never counts and is
   never the answer in effect. Entries aimed at another question that reuses the decision id under
   a new session of the same name are never listed. `unread` is always printed, as
-  `[{"machine", "part", "reason"}]` in the form of `koto decisions open`: every part koto looked
+  `[{"machine", "part", "reason"}]` in the form of `koto decisions open`: the parts koto looked
   for among the records aimed at the question and couldn't read, and `[]` when there is none. It
   names the bucket's index or its completion mark when it can't be read or time runs out; once,
   with the fixed part `completion mark of the index of aimed records`, an index that isn't marked
@@ -1067,7 +1067,7 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   the index that koto can't read; a session in the bucket that is another one of the same name, or
   a record whose session's id can't be told; a directory on this machine that holds records aimed
   at the raiser and no session log koto can read; a session on this machine whose records can't be
-  listed; each damaged, oversized or unknown record in the raiser's area; a damaged copy of an
+  listed; a damaged, oversized or unknown record in the raiser's area; a damaged copy of an
   answer that this machine holds; for an inherited question, a signed answer to the original, when
   the original isn't held on this machine; a record that differs between this machine and the
   bucket; and, under the local store, the bucket that wasn't asked, though not just because an
@@ -1744,8 +1744,8 @@ an `escalate` A records with `recipient=session:B`, so B's answer counts (R72).
   stored at the answer's time from a session whose name sorts first lists after the answer; a
   stored answer from a session that isn't the addressee lists with `counted` false and
   `not_addressee` while `open` reads true; a file that doesn't parse in `manager`'s aimed area for
-  q1 lists last as `unreadable` in `manager` with `counted` false and leaves every other entry and
-  the answer in effect unchanged (R96, R97).
+  q1 lists last as `unreadable` in `manager` with `counted` false, is named in `unread`, and leaves
+  every other entry and the answer in effect unchanged (R96, R97).
 - [ ] An attempt the escalate names lists before the raise; an attempt in another session citing
   the question lists after it and before the pass-up recorded later, whose `attempts` names both;
   an attempt naming neither isn't listed, nor is another session's attempt the escalate names (R96,

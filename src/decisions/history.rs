@@ -185,7 +185,8 @@ fn rests_on(
 }
 
 /// The signed answers [`rests_on`] reads for `q` whose question isn't held
-/// here.
+/// here. Only signed ones are named: a signature can be judged only beside
+/// the question it answers.
 fn unjudged(index: &Index, q: &DecisionBody) -> Vec<Unread> {
     let Some((sid, id)) = questions::adopted_from(q) else {
         return Vec::new();

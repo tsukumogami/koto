@@ -2434,7 +2434,7 @@ Refusals exit 2 and write nothing: `invalid_decision` on `identity` when the arg
 - a name in the index that koto can't read, without printing the name;
 - a session in the bucket that is another one of the same name, or a record whose session's id can't be told;
 - a directory on this machine that holds records aimed at this raiser and no session log koto can read;
-- a record aimed at one of this raiser's questions that is damaged, over the size limit or of a kind this koto doesn't know. One on this machine keeps its `unreadable` entry in `entries` and is in `unread` too; one in the bucket, or aimed at the original of an inherited question, is in `unread` only;
+- a record aimed at one of this raiser's questions that is damaged, over the size limit or of a kind this koto doesn't know. One on this machine keeps its `unreadable` entry in `entries` and is in `unread` too, and so is one here whose id sits in another area of the same session; one in the bucket, or aimed at the original of an inherited question, is in `unread` only;
 - a damaged copy of an answer that this machine holds;
 - for an inherited question, a signed answer to the original, when the original isn't held on this machine;
 - a session on this machine whose records aimed at this raiser can't be listed;

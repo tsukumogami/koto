@@ -1,5 +1,5 @@
 //! What `decisions history` says of the records aimed at a question that it
-//! can't read (koto#1245): each is named in `unread`, the list is always
+//! can't read (koto#1245): it names them in `unread`, the list is always
 //! there, and it's empty when there is nothing to name.
 //!
 //! The scratch homes share one in-process bucket from `support/fake_s3.rs`;
@@ -858,6 +858,31 @@ fn a_damaged_record_on_this_machine_is_in_both_lists() {
     let parts = [["machine-here", part.as_str(), "doesn't parse"]];
     let read = names(&home, &[LOCAL], &question, &parts);
     assert_eq!(count(&read, "unreadable"), 1, "{read}");
+}
+
+/// A record here whose id another area of its session holds too is refused,
+/// so the question reads as open. It is in both lists, and named once.
+#[test]
+fn a_record_here_with_an_id_in_two_areas_is_in_both_lists() {
+    let (_s3, home, question) = local_pair();
+    let id = answer_here(&home, &question);
+    let sid = question.split_once('/').unwrap().0;
+    let record = aimed_dir(&home, "director", sid).join(&id);
+    let second = home
+        .home
+        .join(".koto/sessions/director/ctx/koto/decisions")
+        .join(&id);
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::copy(&record, &second).unwrap();
+    let part = format!("record {id} of director aimed at a question of {sid}");
+    let parts = [["machine-here", part.as_str(), "in more than one area"]];
+    // The second time the record doesn't parse either.
+    for _ in 0..2 {
+        let read = names(&home, &[LOCAL], &question, &parts);
+        assert_eq!(count(&read, "unreadable"), 1, "{read}");
+        assert_eq!(read["open"], true, "{read}");
+        std::fs::write(&record, b"{").unwrap();
+    }
 }
 
 #[test]

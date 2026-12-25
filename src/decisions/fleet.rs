@@ -3181,7 +3181,7 @@ fn ask_holder<B: FleetBucket>(
                         .is_some_and(|k| **k == b)
                 }),
                 // A record is written after its pointer, so one that isn't
-                // there was never finished.
+                // there was removed or never finished: koto can't tell which.
                 Ok(None) => true,
                 Err(_) => false,
             }
@@ -3372,11 +3372,30 @@ pub fn aimed_here(backend: &Backend, questions: &[(String, String)]) -> Vec<Unre
                 let u = Unread::new(&machine, part_here(backend, &holder), reason);
                 note(&mut out, u);
             }
-            for u in read.unread {
+            // Named for that alone, whatever else is wrong with one.
+            let mut twice = BTreeSet::new();
+            if session {
+                twice = filed_twice(backend, &holder, target);
+            }
+            let area = store::Area::Aimed(target.to_string());
+            let here = part_here(backend, &holder);
+            let parts: Vec<String> = twice
+                .iter()
+                .map(|id| record_part(Some(&area), id, &here))
+                .collect();
+            for part in &parts {
+                let u = Unread::new(&machine, part.as_str(), reasons::TWO_AREAS);
                 note(&mut out, u);
             }
+            for u in read.unread {
+                if !parts.contains(&u.part) {
+                    note(&mut out, u);
+                }
+            }
             for o in read.odd {
-                note(&mut out, odd_unread(o, &machine, &holder, questions));
+                if !twice.contains(&o.id) {
+                    note(&mut out, odd_unread(o, &machine, &holder, questions));
+                }
             }
         }
         for holder in read::local_copy_holders(backend, local.base_dir(), target) {
@@ -3388,8 +3407,31 @@ pub fn aimed_here(backend: &Backend, questions: &[(String, String)]) -> Vec<Unre
     out
 }
 
+/// The ids of this host's records of `holder` aimed at `target` that sit in
+/// another of its areas too. A read of the whole session refuses them, so
+/// the history lists them as unreadable; [`local_aimed`] looks at one area
+/// and can't tell. Copied records keep their recorder's ids and don't count.
+fn filed_twice(backend: &Backend, holder: &str, target: &str) -> BTreeSet<String> {
+    let listing = store::list_local(&local_store(backend).ctx_path(holder));
+    if listing.problem.is_some() {
+        return BTreeSet::new();
+    }
+    let mut aimed = BTreeSet::new();
+    let mut elsewhere = BTreeSet::new();
+    for f in listing.found {
+        match &f.area {
+            store::Area::Copies(_) => continue,
+            store::Area::Aimed(t) if t == target => aimed.insert(f.name),
+            _ => elsewhere.insert(f.name),
+        };
+    }
+    aimed.retain(|id| super::is_decision_id(id) && elsewhere.contains(id));
+    aimed
+}
+
 /// What koto can't read of the copied records this host's session `holder`
-/// holds, named as [`read_session`] names them. Which question a damaged one
+/// holds, named as [`read_session`] names them. The history takes answers
+/// from these copies, so a damaged one can hide an answer. Which question it
 /// is about can't be told.
 fn local_copies(backend: &Backend, holder: &str, machine: &str) -> Vec<Unread> {
     let mut listing = store::list_local(&local_store(backend).ctx_path(holder));
