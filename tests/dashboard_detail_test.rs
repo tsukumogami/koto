@@ -13,6 +13,8 @@ mod host_session;
 mod koto_command;
 #[path = "support/migration_carrier.rs"]
 mod migration_carrier;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
@@ -20,6 +22,7 @@ use koto::session::context::ContextStore;
 use koto::session::local::LocalBackend;
 use koto::session::SessionBackend;
 use migration_carrier::{Cloud, Host};
+use mode_guard::ModeGuard;
 use std::path::Path;
 
 const BUCKET: &str = "koto-dashboard-detail";
@@ -372,17 +375,15 @@ fn detail_preview_ceiling_marks_omissions_and_output_is_deterministic() {
 /// a sanitized reason while every other key still renders.
 #[test]
 fn detail_unreadable_key_marks_itself_and_spares_the_rest() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::TempDir::new().unwrap();
     let local = local_fixture(dir.path());
     local.add("wf", "locked.md", b"cannot be read").unwrap();
     let content = dir.path().join("sessions/wf/ctx/locked.md");
-    std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _locked = ModeGuard::set(&content, 0o000);
     if std::fs::read(&content).is_ok() {
         // Running as root: permission bits don't stop the read, so this
         // fixture can't make the key unreadable. The symlink and FIFO test
         // covers the unreadable marker without relying on them.
-        std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o644)).unwrap();
         return;
     }
 
@@ -393,8 +394,6 @@ fn detail_unreadable_key_marks_itself_and_spares_the_rest() {
     assert!(locked["content"]["reason"].is_string());
     let readable = keys.iter().find(|k| k["key"] == "notes.md").unwrap();
     assert_eq!(readable["content"]["type"], "text");
-
-    std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 /// PRD AC10: a value holding ESC and C1 characters reaches the JSON stream

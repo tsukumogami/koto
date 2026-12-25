@@ -10,6 +10,8 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/project_trust.rs"]
 mod project_trust;
 
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1987,16 +1990,15 @@ fn something_unreadable_keeps_its_whole_hierarchy_and_names_it() {
 
 #[test]
 fn a_sessions_directory_that_cant_be_read_removes_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new();
     env.done("one");
     settle();
     let sessions = env.sessions();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&sessions, 0o000);
     let listable = std::fs::read_dir(&sessions).is_ok();
     let preview = env.prune(&[]);
     let apply = env.prune(&["--apply", "--all"]);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(hidden);
     if listable {
         return; // root: permissions don't bind
     }
@@ -2275,13 +2277,12 @@ fn the_terminal_tick_never_removes_a_session_its_observed_anchor_released() {
 /// may be related to any of them.
 #[test]
 fn a_session_whose_directory_cannot_be_read_is_never_removed() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new();
     env.done("hidden");
     env.done("fine");
     settle();
     let dir = env.sessions().join("hidden");
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&dir, 0o000);
     let readable = std::fs::read_dir(&dir).is_ok();
     let apply = env.prune(&["--apply", "--all"]);
     // One that names the hidden session, and one that names a finished
@@ -2290,7 +2291,7 @@ fn a_session_whose_directory_cannot_be_read_is_never_removed() {
         .map(|root| env.run_in(&env.work, &["workspace", "prune", "--root", root, "--yes"]));
     let cleanup = env.run_in(&env.work, &["session", "cleanup", "hidden"]);
     let there = dir.is_dir();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if readable {
         return; // root: permissions don't bind
     }

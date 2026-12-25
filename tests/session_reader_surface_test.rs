@@ -24,6 +24,8 @@ mod golden_store;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,7 @@ use koto_session_reader::source::{
     LocalDirSource, SessionReadCategory, SessionReadError, CONTEXT_VALUE_READ_CAP, KOTO_VERSION,
     LAYOUT_MARKER_READ_CAP, STORE_LAYOUT_MARKER, STORE_LAYOUT_VERSION,
 };
+use mode_guard::ModeGuard;
 use tempfile::TempDir;
 
 /// How long one marker check may take before the test calls it blocked.
@@ -465,7 +468,6 @@ fn read_session_events_refuses_what_is_not_a_regular_log_inside_the_store() {
 /// which must read as permission denied, never as a path outside the store.
 #[test]
 fn an_unreadable_mode_reads_as_permission_denied_not_outside_the_store() {
-    use std::os::unix::fs::PermissionsExt;
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("skipping: root reads a file whatever its mode");
@@ -473,14 +475,11 @@ fn an_unreadable_mode_reads_as_permission_denied_not_outside_the_store() {
     }
     let store = KotoStore::build();
     let events = store.events();
-    let chmod = |path: &Path, mode: u32| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
-    };
 
     let value = store.ctx().join(PLAIN_KEY);
-    chmod(&value, 0o000);
+    let locked = ModeGuard::set(&value, 0o000);
     let read = store.read(PLAIN_KEY, Some(&events));
-    chmod(&value, 0o600);
+    drop(locked);
     assert_unreadable(
         &read,
         "context value is not readable: permission denied",
@@ -488,9 +487,9 @@ fn an_unreadable_mode_reads_as_permission_denied_not_outside_the_store() {
     );
 
     let log = store.log();
-    chmod(&log, 0o000);
+    let locked = ModeGuard::set(&log, 0o000);
     let err = read_session_events(&store.source(), SESSION).unwrap_err();
-    chmod(&log, 0o600);
+    drop(locked);
     assert_eq!(err.category, SessionReadCategory::PermissionDenied);
     assert_eq!(
         err.to_string(),

@@ -12,6 +12,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/prompt_fixture.rs"]
 mod prompt_fixture;
 
@@ -20,6 +22,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 
 const CLEARED_ENV: [&str; 12] = [
@@ -737,23 +740,21 @@ fn needed_items_an_unreadable_area_is_undecided_unless_something_keeps() {
     env.finish("cpw");
     let area = env.sessions().join("cpw/ctx/koto/decisions");
     std::fs::create_dir_all(&area).unwrap();
-    let lock = |mode| std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode));
-    lock(0o000).unwrap();
+    let locked = ModeGuard::set(&area, 0o000);
     if std::fs::read_dir(&area).is_ok() {
         // A user the mode doesn't stop (root): nothing to test.
-        lock(0o700).unwrap();
         return;
     }
     let (code, line) = env.answer(&[]);
-    lock(0o700).unwrap();
+    drop(locked);
     assert_eq!(code, 2, "{line}");
     assert!(line.contains("can't be read"), "{line}");
 
     env.child("cp", "cpx");
     env.raise("cpx", "q1", "session:cp");
-    lock(0o000).unwrap();
+    let locked = ModeGuard::set(&area, 0o000);
     let (code, line) = env.answer(&[]);
-    lock(0o700).unwrap();
+    drop(locked);
     assert_eq!(code, 1, "{line}");
     assert!(
         line.contains("session cpx has undecided question"),
@@ -1548,14 +1549,10 @@ fn ensure_exits_non_zero_when_the_receiving_store_refuses_the_write() {
     if nix_is_root() {
         return;
     }
-    for d in &all {
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
+    let read_only: Vec<ModeGuard> = all.iter().map(|d| ModeGuard::set(d, 0o500)).collect();
 
     let out = env.ensure(&[]);
-    for d in all.iter().rev() {
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    drop(read_only);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("still owed"), "{}", out.stderr);
     assert_eq!(env.spooled("cpw").len(), 1);
@@ -1598,12 +1595,9 @@ fn ensure_that_cannot_list_keeps_the_path_for_a_settled_decision() {
     }
     assert_eq!(copies.len(), 1, "{copies:?}");
     std::fs::remove_file(&copies[0]).unwrap();
-    let chmod = |mode| {
-        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    chmod(0o000);
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.ensure(&["--owner-ended"]);
-    chmod(0o700);
+    drop(hidden);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
     assert!(env.spooled("cpw").is_empty());
     for flags in [&[][..], &["--owner-ended"]] {

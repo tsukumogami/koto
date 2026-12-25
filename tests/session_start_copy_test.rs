@@ -16,12 +16,14 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 
 const CLEARED_ENV: [&str; 9] = [
@@ -596,9 +598,9 @@ fn init_supersede_writes_the_owed_mark_before_listing() {
     let env = Env::new();
     a_coordinator(&env, 1);
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["start_copy"], "owed");
     assert!(out.stderr.contains("start-copy"), "{}", out.stderr);
@@ -745,9 +747,9 @@ fn start_copy_tick_that_fails_warns_and_keeps_the_mark() {
     let env = Env::new();
     a_half_done_start_copy(&env);
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.run(&["next", "coord-s2"]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("start-copy"), "{}", out.stderr);
     assert!(env.owed_mark("coord-s2").is_file());
@@ -1101,9 +1103,9 @@ fn session_needed_keeps_a_predecessor_whose_successor_isnt_created_yet() {
     let env = Env::new();
     let csid = a_settled_coordinator(&env);
     let sessions = env.sessions();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = ModeGuard::set(&sessions, 0o555);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(read_only);
     assert_ne!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(env.record("coord").is_file(), "no owed record");
     assert!(env
@@ -1159,9 +1161,9 @@ fn init_supersede_rerun_writes_a_missing_owed_record() {
     assert!(!before.stdout.contains(KEPT), "{}", before.stdout);
 
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["start_copy"], "owed");
     let record: Value =
@@ -1249,9 +1251,9 @@ fn init_supersede_refuses_an_owed_record_it_cant_write() {
     );
 
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     let body = out.json();
     assert_eq!(body["outcome"], "unchanged", "{body}");
@@ -1280,9 +1282,9 @@ fn start_copy_waits_for_an_owed_predecessor_copy_and_ensure_finishes_the_line() 
     let env = Env::new();
     let (wsid, ids) = a_coordinator(&env, 1);
     let area = env.sessions().join("coord").join(AREA);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.supersede_env("coord-s2", "coord", &[]);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["start_copy"], "owed");
     let s2sid = env.session_id("coord-s2");

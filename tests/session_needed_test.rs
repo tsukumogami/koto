@@ -15,12 +15,15 @@
 mod continues_fixture;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
+use mode_guard::ModeGuard;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -452,13 +455,10 @@ fn permissions_bind() -> bool {
     unsafe { libc::geteuid() != 0 }
 }
 
-/// Run `f` with `path` at `mode`, then put its mode back.
+/// Run `f` with `path` at `mode`, then put its mode back, even if `f` panics.
 fn with_mode<T>(path: &Path, mode: u32, f: impl FnOnce() -> T) -> T {
-    let before = std::fs::metadata(path).unwrap().permissions();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    let out = f();
-    std::fs::set_permissions(path, before).unwrap();
-    out
+    let _changed = ModeGuard::set(path, mode);
+    f()
 }
 
 /// The store has no path index, so every answer here is the full scan's.
@@ -529,11 +529,11 @@ fn a_store_that_cannot_be_listed_is_undecided() {
     let repo = env.dir("repo");
     env.init("v1", &repo, &[]);
     let sessions = env.sessions();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&sessions, 0o000);
     // A process that can still list it (root) can't exercise this.
     let listable = std::fs::read_dir(&sessions).is_ok();
     let got = env.needed(&repo);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(hidden);
     if listable {
         return;
     }
@@ -655,12 +655,12 @@ fn every_unreadable_case_answers_the_same_under_owner_ended() {
     let repo = env.dir("repo");
     env.init("v1", &repo, &[]);
     let sessions = env.sessions();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&sessions, 0o000);
     // A process that can still list it (root) can't exercise this.
     let listable = std::fs::read_dir(&sessions).is_ok();
     let plain = env.needed(&repo);
     let flagged = env.needed_owner_ended(&repo);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(hidden);
     if !listable {
         assert_eq!(plain.0, 2, "{}", plain.1);
         assert_eq!(flagged, plain);

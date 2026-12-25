@@ -15,11 +15,14 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
+use mode_guard::ModeGuard;
 use tempfile::TempDir;
 
 const TEMPLATE: &str = r#"---
@@ -761,7 +764,6 @@ fn an_unreadable_header_and_an_unfinished_session_keep_the_path_with_equal_lines
 /// index, not dropped from it.
 #[test]
 fn a_session_that_permissions_hide_leaves_the_answer_undecided_through_the_index() {
-    use std::os::unix::fs::PermissionsExt;
     // SAFETY: geteuid takes no arguments and can't fail.
     if unsafe { libc::geteuid() } == 0 {
         // Root reads everything, so there is nothing to check.
@@ -784,8 +786,7 @@ fn a_session_that_permissions_hide_leaves_the_answer_undecided_through_the_index
     let dir = log.parent().unwrap().to_path_buf();
     for rebuild_while_hidden in [false, true] {
         for (hidden, unread) in [(&dir, "directory"), (&log, "header")] {
-            let before = std::fs::metadata(hidden).unwrap().permissions();
-            std::fs::set_permissions(hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let guard = ModeGuard::set(hidden, 0o000);
             if rebuild_while_hidden {
                 env.rebuild();
             }
@@ -806,7 +807,7 @@ fn a_session_that_permissions_hide_leaves_the_answer_undecided_through_the_index
                     (with_index, flagged)
                 })
                 .collect();
-            std::fs::set_permissions(hidden, before).unwrap();
+            drop(guard);
             for (run, flagged) in runs {
                 assert_eq!(run.code, 2, "{}: {}", hidden.display(), run.line());
                 let line = format!("can't decide: session held's {unread} can't be read");

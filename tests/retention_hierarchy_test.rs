@@ -12,6 +12,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/project_trust.rs"]
 mod project_trust;
 
@@ -20,6 +22,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use assert_fs::TempDir;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -358,13 +361,12 @@ fn an_unknown_or_malformed_name_exits_2() {
 
 #[test]
 fn an_unreadable_sessions_directory_exits_non_zero() {
-    use std::os::unix::fs::PermissionsExt;
     let ws = Ws::new();
     ws.init("a", &[], &[]);
-    std::fs::set_permissions(ws.sessions(), std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(ws.sessions(), 0o000);
     let listable = std::fs::read_dir(ws.sessions()).is_ok();
     let out = ws.run(&["session", "hierarchy", "a"], &[]);
-    std::fs::set_permissions(ws.sessions(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if listable {
         return; // root: permissions don't bind
     }
@@ -508,18 +510,17 @@ fn the_terminal_tick_never_reads_the_settings() {
 /// reason it is kept.
 #[test]
 fn a_session_whose_directory_cannot_be_read_is_named_in_the_hierarchy() {
-    use std::os::unix::fs::PermissionsExt;
     let ws = Ws::new();
     ws.init("fine", &[], &[]);
     ws.init("hidden", &[], &[]);
     ws.finish("fine");
     let dir = ws.sessions().join("hidden");
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = ModeGuard::set(&dir, 0o000);
     let readable = std::fs::read_dir(&dir).is_ok();
     let fine = ws.run(&["session", "hierarchy", "fine"], &[]);
     let hidden = ws.run(&["session", "hierarchy", "hidden"], &[]);
     let pinned = ws.run(&["session", "list", "--pinned"], &[]);
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(locked);
     if readable {
         return; // root: permissions don't bind
     }

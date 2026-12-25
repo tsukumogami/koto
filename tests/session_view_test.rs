@@ -13,6 +13,8 @@
 mod fake_s3;
 #[path = "support/host_session.rs"]
 mod host_session;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use fake_s3::FakeS3;
 use koto::session::cloud::CloudBackend;
@@ -22,6 +24,7 @@ use koto::session::{Backend, SessionBackend};
 use koto::session_view::{
     read_key_preview, snapshot, KeyPreview, Locality, EXCERPT_BOUND, METADATA_CEILING,
 };
+use mode_guard::ModeGuard;
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
 
@@ -225,10 +228,7 @@ fn previews_classify_text_binary_and_unreadable_legibly() {
 
     // An unreadable key reports itself; every other key still renders.
     let blob_path = tmp.path().join("wf/ctx/data/blob.bin");
-    let mut perms = std::fs::metadata(&blob_path).unwrap().permissions();
-    use std::os::unix::fs::PermissionsExt;
-    perms.set_mode(0o000);
-    std::fs::set_permissions(&blob_path, perms).unwrap();
+    let _locked = ModeGuard::set(&blob_path, 0o000);
     match read_key_preview(&backend, "wf", "data/blob.bin", EXCERPT_BOUND) {
         KeyPreview::Unreadable { reason } => assert!(!reason.as_str().is_empty()),
         other => panic!("chmod 000 should read as unreadable, got {other:?}"),
