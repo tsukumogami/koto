@@ -39,7 +39,8 @@
 #               names no file, or the file is missing, unreadable or empty.
 #   EVAL_KEEP_SCRATCH
 #               1 keeps the run's temporary folder, with the evals' koto home in
-#               it, and prints its path. Anything else removes the folder.
+#               it, and prints its path. Anything else removes the folder when
+#               the session ends; a run that is killed leaves it behind.
 # --prep-only starts no session, so it looks at none of these.
 #
 # Skills are discovered from plugins/*/skills/*/.
@@ -50,13 +51,15 @@
 # the skill's whole suite), and run_header.txt holds what the run printed before
 # its session: the model, commit, folder, uncommitted changes to tracked files,
 # evals, limit and extra instructions. Untracked files aren't looked at.
-# koto_calls.log has one line per koto call of the run: "right", or "wrong:" and
-# the names of the variables that didn't have the run's values.
+# koto_calls.log has one line per koto call of the run: "right"; "hook" for a
+# right call of the kind the koto-skills plugin's hooks make; "no koto" for a
+# right call when none is installed; or "wrong:" and the names of the variables
+# that didn't have the run's values.
 #
 # An eval that can't be done without running koto says "calls_koto": true in
-# evals.json; an eval without the field isn't expected to. The log belongs to
-# the whole session, not to one agent or eval, so with several evals it only
-# shows that some call came through.
+# evals.json; an eval without the field isn't expected to. Only a "right" line
+# counts as such a call. The log belongs to the whole session, not to one agent
+# or eval, so with several evals it only shows that some call came through.
 #
 # Exit codes:
 #   0  Every eval was graded, both its agents left output, every assertion
@@ -68,8 +71,8 @@
 #      an unusable EVAL_EXTRA_INSTRUCTIONS file and an unknown eval name
 #   2  An eval produced no graded result (zero graded is never a pass), an agent
 #      with or without the skill left no file with content in its outputs/,
-#      a koto call was refused, no koto call was logged although a chosen eval
-#      has "calls_koto": true, --validate found no iteration or no evals to
+#      a koto call was refused, no "right" koto call was logged although a chosen
+#      eval has "calls_koto": true, --validate found no iteration or no evals to
 #      check, or --all found no skill with evals or got a status it doesn't know
 #   3  Missing prerequisites, including a suite that defines no evals
 #   4  The nested claude session did not execute (plan mode, every command
@@ -99,8 +102,11 @@
 # a koto called by its full path, or one found after PATH was changed or set
 # anew, by an agent or a shell's start file, so "all right" in its log says
 # nothing about such a call. The prompt asks agents to do neither, which is a
-# request. An agent still runs as the caller and can reach their other logins,
-# such as gh's.
+# request. If a settings file won over --settings after all, the small koto would
+# refuse, unless that file sets PATH too: then it may not be found at all. koto
+# still reads the caller's AWS key variables, which a local store doesn't use.
+# An agent still runs as the caller and can reach their other logins, such as
+# gh's.
 #
 # Prerequisites: claude CLI, python3, skill-creator plugin installed
 
@@ -522,7 +528,17 @@ run_evals_others=$(PATH=/usr/bin:/bin LC_ALL=C awk 'BEGIN {
 }' </dev/null) || wrong "environment not readable"
 [ -z "$run_evals_others" ] || wrong "$run_evals_others"
 
+# The plugin's hooks call koto on their own, whatever the agents do, so their
+# calls get a word of their own. The two commands are those that the hooks listed
+# in plugins/koto-skills/hooks/hooks.json run; add one here when a hook gains it.
+# An agent that runs one of the two itself isn't told apart from a hook, so its
+# call isn't counted either, which can only make the check stricter. A hook that
+# somebody registered in their own settings isn't known here: stop-workflows.sh,
+# which the plugin ships but doesn't list there, runs koto workflows, and that
+# still counts as an agent's call.
 run_evals_line=right
+case "${1-}|${2-}" in 'session|anchor' | 'wait|touch') run_evals_line=hook ;; esac
+[ -n "$run_evals_koto" ] || run_evals_line="no koto"
 [ -z "$run_evals_wrong" ] || run_evals_line="wrong: $run_evals_wrong"
 if ! { printf '%s\n' "$run_evals_line" >>"$run_evals_log"; } 2>/dev/null; then
   echo "run-evals: koto wasn't started, because the call can't be logged" >&2
@@ -549,7 +565,9 @@ GUARD
 # and the caller's koto names emptied. An env block can't remove a name, but
 # koto reads an empty one as unset. A KOTO_SESSION_* name that koto gains later
 # has to be added to the empty ones; until then the guard refuses to start koto
-# where a settings file sets it.
+# where a settings file sets it. Any other name that chooses koto's store, decider
+# or authority has to be added in three places: here, in the guard's pattern in
+# write_guard, and in without-session-env.sh.
 session_env() {
   SESSION_ENV=(
     "PATH=$1/bin:$PATH"
@@ -570,6 +588,8 @@ session_env() {
     KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS= KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS=
     KOTO_DECIDER= KOTO_DECIDER_API_KEY= KOTO_DECIDER_ENDPOINT=
     KOTO_ANCHOR= KOTO_DISPATCHER_ANCHOR= KOTO_DISPATCHER_PREFIX= KOTO_AUTHORITY=
+    # Not a store, so the guard doesn't check it: where koto draws its pages.
+    KOTO_WORKFLOWS_DIR=
   )
   SESSION_SETTINGS=$(python3 -c 'import json, sys
 print(json.dumps({"env": dict(pair.split("=", 1) for pair in sys.argv[1:])}))' \
@@ -795,8 +815,10 @@ has_output() {
 }
 
 # Count the koto calls in log $1 into KOTO_RIGHT and KOTO_REFUSED, and print
-# them. An iteration made before the log was kept, or with --prep-only, has none.
+# them beside those that count as neither. An iteration made before the log was
+# kept, or with --prep-only, has none.
 count_koto_calls() {
+  local hook absent
   KOTO_RIGHT=0
   KOTO_REFUSED=0
   if [ ! -f "$1" ]; then
@@ -805,10 +827,12 @@ count_koto_calls() {
   fi
   KOTO_RIGHT=$(grep -c '^right$' "$1")
   KOTO_REFUSED=$(grep -c '^wrong: ' "$1")
-  if [ $((KOTO_RIGHT + KOTO_REFUSED)) -eq 0 ]; then
+  hook=$(grep -c '^hook$' "$1")
+  absent=$(grep -c '^no koto$' "$1")
+  if [ $((KOTO_RIGHT + KOTO_REFUSED + hook + absent)) -eq 0 ]; then
     echo "  koto calls:     no koto call was logged"
   else
-    echo "  koto calls:     $KOTO_RIGHT right, $KOTO_REFUSED wrong and refused"
+    echo "  koto calls:     $KOTO_RIGHT right, $KOTO_REFUSED wrong and refused, $hook like the plugin's hooks make, $absent with no koto installed"
   fi
 }
 
@@ -963,6 +987,7 @@ for e in exps:
   if [ -f "$koto_log" ] && [ "$KOTO_RIGHT" -eq 0 ] && [ "$calling" -gt 0 ]; then
     echo ""
     echo "  NO KOTO CALL LOGGED: no koto call was logged although one was expected, so this isn't a pass."
+    echo "  Calls like the plugin's hooks make, and calls with no koto installed, don't count."
     return 2
   fi
 

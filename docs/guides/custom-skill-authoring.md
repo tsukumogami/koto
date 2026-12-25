@@ -792,6 +792,8 @@ the prompt stands alone.
 
 Add `"calls_koto": true` to a case that can't be done without running koto. A
 run then exits 2 when no koto call was logged, even if every assertion passed.
+The calls that the plugin's hooks make don't count. The log belongs to the whole
+session, so with several cases it only shows that some call came through.
 
 Run them:
 
@@ -821,10 +823,13 @@ the run header, so a run never picks up whatever default the host's Claude Code
 settings name.
 
 A koto that an eval runs uses a local throwaway store and none of your koto
-credentials, as long as the agent runs plain `koto`. The store is deleted when
-the run ends; `EVAL_KEEP_SCRATCH=1` keeps it and prints its path. An agent still
-runs as you and can reach your other logins, such as `gh`'s. `CLAUDE.md` says
-what isn't covered.
+credentials, as long as the agent runs plain `koto`. That the script's settings
+win over a checkout's settings file is taken as known. If they didn't, koto would
+be refused, unless that file also sets `PATH`: then the check may not be found at
+all. The store is deleted when the run ends; `EVAL_KEEP_SCRATCH=1` keeps it and
+prints its path, and a run that is killed leaves it behind. An agent still runs
+as you and can reach your other logins, such as `gh`'s. `CLAUDE.md` says what
+else isn't covered.
 
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every

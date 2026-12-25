@@ -32,6 +32,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+# The runner makes its temporary folders in here, so a kept one goes away too.
+mkdir "$WORK/tmp"
+export TMPDIR="$WORK/tmp"
 # The runner's defaults are under test, so a caller's settings must not leak in;
 # the cases that set one do it themselves.
 unset EVAL_MODEL EVAL_MAX_AGENTS EVAL_EXTRA_INSTRUCTIONS EVAL_KEEP_SCRATCH CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
@@ -701,7 +704,8 @@ write_settings() {
 json.dump({"env": dict(p.split("=", 1) for p in sys.argv[2:])}, open(sys.argv[1], "w"))' \
     "$REPO/.claude/settings.json" "$@"
 }
-SETTINGS=("PATH=$WORK/bin:$PATH" BASH_ENV="$WORK/callers-value.sh" CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=99 FLEET_EVENT_SINK=on)
+SETTINGS=("PATH=$WORK/bin:$PATH" BASH_ENV="$WORK/callers-value.sh" CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=99 FLEET_EVENT_SINK=on
+  KOTO_WORKFLOWS_DIR=settings-value)
 for name in $CALLERS_NAMES; do SETTINGS+=("$name=settings-value"); done
 write_settings "${SETTINGS[@]}"
 export STUB_SETTINGS=1
@@ -715,6 +719,7 @@ is "the agent limit wins over the settings file" "$(seen CLAUDE_CODE_MAX_CONCURR
 is "the event sink stays off" "$(seen FLEET_EVENT_SINK)" "off"
 is "PATH wins over the settings file" "$(seen PATH | cut -d: -f1)" "$SCRATCH/bin"
 is "BASH_ENV of the settings file is emptied" "$(seen BASH_ENV)" ""
+is "KOTO_WORKFLOWS_DIR of the settings file is emptied" "$(seen KOTO_WORKFLOWS_DIR)" ""
 for name in $CALLERS_NAMES; do
   case "$name" in KOTO_HOME | KOTO_SESSIONS_BASE | KOTO_SESSION_BACKEND) continue ;; esac
   is "$name of the settings file is emptied" "$(seen "$name")" ""
@@ -750,6 +755,24 @@ JSON
 run_in_repo skill-a first
 expect_rc "an expected koto call that came passes" 0
 expect_out "the right calls are counted" "1 right, 0 wrong and refused"
+
+# The plugin's hooks call koto whether or not an agent does.
+cat >"$WORK/hooks.sh" <<'HOOKS'
+koto session anchor open --harness-session=a-session </dev/null
+koto wait touch --harness-session a-session </dev/null
+HOOKS
+cp "$WORK/hooks.sh" "$WORK/hooks-and-agent.sh"
+echo 'koto probe </dev/null' >>"$WORK/hooks-and-agent.sh"
+export STUB_RUN="$WORK/hooks.sh"
+run_in_repo skill-a first
+expect_rc "the hooks' calls alone aren't the expected call" 2
+expect_out "the hooks' calls are counted apart" "0 right, 0 wrong and refused, 2 like the plugin's hooks make"
+is "the hooks' calls have a word of their own" "$(calls "$REPO_WORK")" "hook
+hook"
+export STUB_RUN="$WORK/hooks-and-agent.sh"
+run_in_repo skill-a first
+expect_rc "a call beside the hooks' is the expected call" 0
+expect_out "it is counted apart from the hooks'" "1 right, 0 wrong and refused, 2 like the plugin's hooks make"
 unset STUB_RUN
 run_in_repo skill-a first
 expect_rc "an expected koto call that is missing fails the run" 2
@@ -794,7 +817,7 @@ done
 export EVAL_KEEP_SCRATCH=0
 run_runner "skill-a:pass" skill-a
 unset EVAL_KEEP_SCRATCH
-if [ ! -e "$(last_logged tmpdir)" ]; then ok "any other EVAL_KEEP_SCRATCH removes the folder"
+if [ -n "$(last_logged tmpdir)" ] && [ ! -e "$(last_logged tmpdir)" ]; then ok "any other EVAL_KEEP_SCRATCH removes the folder"
 else not_ok "any other EVAL_KEEP_SCRATCH removes the folder"; fi
 
 # A relative TMPDIR, and one with characters a shell reads.
@@ -813,6 +836,17 @@ for tmp in relative "$WORK/it's a \$folder"; do
   esac
   is "a koto call is right with TMPDIR=$(basename "$tmp")" "$(calls "$REPO_WORK")" "right"
 done
+
+# A koto that the caller's PATH names by a relative folder. The session starts
+# in another folder, where that name leads nowhere.
+mkdir "$WORK/near"
+printf '#!/bin/sh\necho started >>"%s"\n' "$WORK/near.starts" >"$WORK/near/koto"
+chmod +x "$WORK/near/koto"
+cd "$WORK" || exit 1
+: >"$STUB_LOG"
+HOME="$WORK/home" PATH="near:$WORK/bin:$PATH" "$REPO/scripts/run-evals.sh" skill-a >/dev/null 2>&1
+cd - >/dev/null || exit 1
+is "a koto found through a relative PATH entry is started" "$(cat "$WORK/near.starts" 2>/dev/null)" started
 
 # --- the guard -----------------------------------------------------------------
 # One run leaves its folder, and plain koto is then called on that session's
@@ -834,7 +868,8 @@ else not_ok "the session is told to use plain koto"; fi
 if grep -qE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' <<<"$SESSION_ID"; then ok "the session gets an id"
 else not_ok "the session gets an id" "$SESSION_ID"; fi
 run_in_repo skill-a
-if [ "$(LOG=$(head -n1 "$STUB_LOG"); flag --session-id)" != "$SESSION_ID" ]; then ok "every session gets its own id"
+NEXT_ID=$(LOG=$(head -n1 "$STUB_LOG"); flag --session-id)
+if [ -n "$NEXT_ID" ] && [ "$NEXT_ID" != "$SESSION_ID" ]; then ok "every session gets its own id"
 else not_ok "every session gets its own id"; fi
 
 # koto_with <env argument>...: call koto with the right values, changed by those
@@ -957,6 +992,30 @@ is "koto gets its input unchanged" "$(cat "$REC.stdin" 2>/dev/null)" "typed in
 and more"
 is "the call is logged without its arguments" "$(cat "$CALLS")" right
 
+# logged_as <name> <line> <koto argument>...: a call that must start koto with
+# those arguments and be logged as that line.
+logged_as() {
+  local name="$1" line="$2" args
+  shift 2
+  : >"$CALLS"
+  rm -f "$REC".*
+  env -i "${RIGHT[@]}" koto "$@" >/dev/null 2>&1 </dev/null
+  args=$(printf '[%s]' "$@")
+  is "$name" "$(cat "$CALLS") $(cat "$REC.args" 2>/dev/null)" "$line $args"
+}
+logged_as "the start hook's call gets its own word" hook session anchor open --harness-session=a
+logged_as "the wait hook's call gets its own word" hook wait touch --harness-session a
+logged_as "another session command is no hook's" right session list
+logged_as "another wait command is no hook's" right wait set
+logged_as "session alone is no hook's" right session
+logged_as "a longer word is no hook's" right session anchors
+logged_as "the two words as one argument are no hook's" right 'session anchor'
+logged_as "the two words later on are no hook's" right next session anchor
+: >"$CALLS"
+rm -f "$REC".*
+env -i "${RIGHT[@]}" KOTO_DECIDER=callers-value koto session anchor open >/dev/null 2>&1 </dev/null
+is "a hook's call with a wrong value is refused" "$? $(cat "$CALLS")" "126 wrong: KOTO_DECIDER"
+
 : >"$CALLS"
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
   env -i "${RIGHT[@]}" koto probe >/dev/null 2>&1 </dev/null &
@@ -965,18 +1024,24 @@ wait
 is "40 calls at once leave 40 whole lines" "$(sort "$CALLS" | uniq -c | tr -s ' ' | sed 's/^ //')" "40 right"
 rm -rf "$SCRATCH"
 
-# Without a koto on the caller's PATH the session has none either.
+# Without a koto on the caller's PATH the session has none either. The folder has
+# every system command except a koto that may be among them.
 mkdir "$WORK/no-koto"
 cp "$WORK/bin/claude" "$WORK/no-koto/claude"
 ln -s "$(command -v python3)" "$WORK/no-koto/python3"
+ln -s /usr/bin/* /bin/* "$WORK/no-koto/" 2>/dev/null # a name in both is linked once
+rm -f "$WORK/no-koto/koto"
 cat >"$WORK/none.sh" <<NONE
 koto probe >"$WORK/none.out" 2>&1 </dev/null
 echo "exit \$?" >>"$WORK/none.out"
 NONE
 : >"$STUB_LOG"
-STUB_RUN="$WORK/none.sh" HOME="$WORK/home" PATH="$WORK/no-koto:/usr/bin:/bin" "$REPO/scripts/run-evals.sh" skill-a >/dev/null 2>&1
+OUT=$(STUB_RUN="$WORK/none.sh" HOME="$WORK/home" PATH="$WORK/no-koto" "$REPO/scripts/run-evals.sh" skill-a first 2>&1)
+RC=$?
 if grep -q "not found" "$WORK/none.out" && grep -q "^exit 127$" "$WORK/none.out"; then ok "without a koto installed, koto isn't found"
 else not_ok "without a koto installed, koto isn't found" "$(cat "$WORK/none.out")"; fi
+is "without a koto installed, no call is logged as right" "$(calls "$REPO_WORK")" "no koto"
+expect_rc "a call with no koto installed isn't the expected call" 2
 
 # --- a checkout under ~/.claude -------------------------------------------
 fake_home="$WORK/claude-home"
