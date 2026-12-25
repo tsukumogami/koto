@@ -356,7 +356,9 @@ fn a_visit_past_8_mb_is_summed_and_its_record_is_the_same() {
     let hashes = ["3".repeat(64), "4".repeat(64), "5".repeat(64)];
     let mut text = line(EARLIER, "b", "k0", Some(&hashes[2]));
     let mut made = 0u64;
-    while (text.len() as u64) < SUM_AT {
+    // Up to less than one line below the size, so the next read passes it.
+    let longest = line(&opened, "a", "k0", Some(&hashes[0])).len() as u64;
+    while text.len() as u64 + longest < SUM_AT {
         let hash = match made {
             0..=1 => None,
             2..=9999 => Some(hashes[0].as_str()),
@@ -472,6 +474,8 @@ fn a_visits_end_that_cant_take_the_file_leaves_its_reads() {
 #[test]
 fn a_read_after_a_cancel_is_taken_out_and_not_journaled() {
     let env = Env::new();
+    // A rewind needs a state to go back to.
+    env.go();
     env.read_note();
     env.ok(&["cancel", "s"]);
     env.read_note();
@@ -480,7 +484,7 @@ fn a_read_after_a_cancel_is_taken_out_and_not_journaled() {
         1,
         "the visit's own read is gone already"
     );
-    env.ok(&["rewind", "s", "--to", "a"]);
+    env.ok(&["rewind", "s"]);
     assert_eq!(held(&env.spool()), 0);
     let shown: Vec<_> = env
         .journaled()
