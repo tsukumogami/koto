@@ -170,6 +170,23 @@ fn history_env(home: &Home, env: &[(&str, &str)], identity: &str) -> Value {
     out.json()
 }
 
+/// The help says what the command reads under each backend.
+#[test]
+fn the_help_says_what_history_reads_under_each_backend() {
+    use clap::CommandFactory;
+    let mut root = koto::cli::App::command();
+    let decisions = root.find_subcommand_mut("decisions").unwrap();
+    let history = decisions.find_subcommand_mut("history").unwrap();
+    let help = history.render_long_help().to_string();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for says in [
+        "Under the local backend it reads the local store only",
+        "under the cloud backend it may also ask the bucket",
+    ] {
+        assert!(help.contains(says), "the help doesn't say {says:?}: {help}");
+    }
+}
+
 fn names(home: &Home, env: &[(&str, &str)], identity: &str, parts: &[[&str; 3]]) -> Value {
     let read = history_env(home, env, identity);
     assert_eq!(unread(&read).len(), parts.len(), "{read}");
