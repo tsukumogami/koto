@@ -14,6 +14,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/held_marker.rs"]
+mod held_marker;
 #[path = "support/host_session.rs"]
 mod host_session;
 #[path = "support/koto_command.rs"]
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
 use prompt_fixture as fx;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const CLEARED_ENV: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
@@ -363,6 +365,168 @@ fn a_matching_call_is_accepted_and_the_entry_shows_the_pointer() {
     let entry = &listed["decisions"][0];
     assert_eq!(entry["reading"], "verified");
     assert_eq!(entry["decision"]["prompt"]["mark"]["value"], "verified");
+}
+
+/// A question with no options in its record keeps the replacement rule
+/// after a program answered it by a label of its content: the person's
+/// later prompt answer is taken, cites the program's and is the one in
+/// effect.
+#[test]
+fn a_prompt_answer_replaces_a_programs_answer_by_the_contents_option() {
+    let env = Env::new();
+    let lines = fx::lines("accepted");
+    let q = env.raise_shown(&lines, 1);
+    let (_, labels) = fx::shown(&lines, 1);
+    let program = env
+        .ok(&[
+            "decisions",
+            "answer",
+            RAISER,
+            &q.id,
+            "--by",
+            "person:owner",
+            "--program",
+            "owner-app",
+            "--option",
+            &labels[0],
+        ])
+        .json();
+    assert_eq!(program["settled_by"], "person-program", "{program}");
+
+    let out = answer_with(&env, &q, &lines);
+    assert_eq!(out.code, 0, "{}", out.all());
+    let later = out.json();
+    assert_eq!(
+        later["decision"]["basis"],
+        json!([{"session": RAISER, "id": program["id"]}]),
+        "{later}"
+    );
+    let question = program["question"].as_str().unwrap();
+    let history = env.ok(&["decisions", "history", question]).json();
+    assert_eq!(history["open"], false, "{history}");
+    assert_eq!(history["answer"]["id"], later["id"], "{history}");
+    assert_eq!(history["answer"]["settled_by"], "person", "{history}");
+}
+
+/// Send `signal` to `child`, and for `SIGSTOP` wait until it has stopped.
+fn signal(child: &std::process::Child, signal: libc::c_int) {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: `pid` is a child this test started and hasn't reaped.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    if signal == libc::SIGSTOP {
+        let mut status = 0;
+        // SAFETY: as above; WUNTRACED reports the stop without reaping.
+        let stopped = unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        assert_eq!(stopped, pid);
+        assert!(libc::WIFSTOPPED(status), "the writer exited: {status}");
+    }
+}
+
+/// A prompt answer and a program's answer to one question with no recorded
+/// options, both past every check made before the question's marker, then
+/// written in a forced order: the test holds the marker until both have
+/// reached it, stops the one to come second, frees the marker, lets the first
+/// finish and resumes the second. Returns the prompt's outcome, the program's
+/// and the question's history. A prompt answer that doesn't wait for the
+/// marker never reaches it, and fails here.
+fn prompt_and_program_in_order(prompt_first: bool) -> (Out, Out, Value) {
+    let env = Env::new();
+    let lines = fx::lines("accepted");
+    let q = env.raise_shown(&lines, 1);
+    let (_, labels) = fx::shown(&lines, 1);
+    let harness = fx::harness();
+    fx::install(&harness, &fx::render(&lines, &harness, &[&q.header]));
+    let raised = env.ok(&["decisions", "show", RAISER, &q.id]).json();
+    let raiser_id = raised["decision"]["session"]["id"].as_str().unwrap();
+    let identity = format!("{raiser_id}/{}", q.id);
+
+    let arrived = held_marker::arrival_dir(&env.root, &identity);
+    let held = held_marker::hold(&env.home(), &identity);
+    let spawn = |harness: Option<&str>, args: &[&str]| {
+        env.command(harness, args)
+            .env(held_marker::ARRIVED_ENV, &arrived)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let answer = ["decisions", "answer", RAISER, &q.id, "--by", "person:owner"];
+    let at = pointer(&harness, fx::CALL, 1);
+    let by_prompt = [&answer[..], &["--in", ANSWERER, "--prompt", &at]].concat();
+    let by_program = [
+        &answer[..],
+        &["--program", "owner-app", "--option", &labels[0]],
+    ]
+    .concat();
+    let mut prompt = spawn(Some(harness.as_str()), &by_prompt);
+    let mut program = spawn(None, &by_program);
+    let reached = held_marker::await_both(&arrived, &mut prompt, &mut program);
+    let finish = |child: std::process::Child| {
+        let o = child.wait_with_output().unwrap();
+        Out {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    };
+    if reached != 2 {
+        drop(held);
+        let (prompt, program) = (finish(prompt), finish(program));
+        panic!(
+            "{reached} of the two writers waited for the marker\n{}\n{}",
+            prompt.all(),
+            program.all()
+        );
+    }
+    let (first, second) = if prompt_first {
+        (prompt, program)
+    } else {
+        (program, prompt)
+    };
+    signal(&second, libc::SIGSTOP);
+    drop(held);
+    let first = finish(first);
+    signal(&second, libc::SIGCONT);
+    let second = finish(second);
+    let history = env.ok(&["decisions", "history", &identity]).json();
+    let (prompt, program) = if prompt_first {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    (prompt, program, history)
+}
+
+/// A prompt answer recorded while a program's answer waits to be written
+/// closes the question first: the program is refused, and the person's own
+/// answer is the one in effect.
+#[test]
+fn a_program_is_refused_when_a_prompt_answer_lands_before_its_write() {
+    let (prompt, program, history) = prompt_and_program_in_order(true);
+    assert_eq!(prompt.code, 0, "{}", prompt.all());
+    assert_eq!(program.code, 2, "{}", program.all());
+    let refusal = program.json();
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("already closed"),
+        "{refusal}"
+    );
+    assert_eq!(history["answer"]["id"], prompt.json()["id"], "{history}");
+    assert_eq!(history["answer"]["settled_by"], "person", "{history}");
+}
+
+/// A program's answer recorded while a prompt answer waits to be written is
+/// the earlier of the two: the prompt answer is taken, not refused as closed,
+/// and is the one in effect.
+#[test]
+fn a_prompt_answer_stands_when_a_programs_lands_before_its_write() {
+    let (prompt, program, history) = prompt_and_program_in_order(false);
+    assert_eq!(program.code, 0, "{}", program.all());
+    assert_eq!(prompt.code, 0, "{}", prompt.all());
+    assert_eq!(history["answer"]["id"], prompt.json()["id"], "{history}");
+    assert_eq!(history["answer"]["settled_by"], "person", "{history}");
 }
 
 #[test]

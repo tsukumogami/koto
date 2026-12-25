@@ -607,10 +607,12 @@ pub fn take_marker(
 /// from 5 to 50 ms) and try again, until `wait` has passed. `Ok(None)` once
 /// it has. Nothing is cited here, so a stale marker is taken over at once.
 ///
-/// The program route and the raiser's settle take the `typed-question`
-/// marker this way: the loser of a race then waits, re-checks the need
-/// under the holder's lock, and is refused as closed, rather than told
-/// that another answer is being recorded.
+/// The program route, a typed answer, a prompt answer and the raiser's
+/// settle or withdrawal take the `typed-question` marker this way: the
+/// loser of a race then waits, re-checks the need under the holder's lock,
+/// and is refused as closed, rather than told that another answer is being
+/// recorded. A prompt answer to a need with no recorded options waits too,
+/// but isn't refused: it replaces the earlier answer.
 pub fn wait_marker(
     koto_home: &Path,
     key: &str,
