@@ -16,6 +16,8 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/prompt_fixture.rs"]
 mod prompt_fixture;
 
@@ -27,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use assert_fs::TempDir;
+use mode_guard::ModeGuard;
 use serde_json::{json, Value};
 
 /// Variables koto reads an identity, a run mode, an authority or a
@@ -563,28 +566,18 @@ impl Env {
             .collect()
     }
 
-    /// Make session `name`'s `ctx/koto/decisions` unreadable; `false`, with
-    /// the mode put back, when it can still be listed (the tests run as
-    /// root), so the caller skips.
-    fn lock_decisions(&self, name: &str) -> bool {
-        use std::os::unix::fs::PermissionsExt;
+    /// Make session `name`'s `ctx/koto/decisions` unreadable until the guard
+    /// drops; `None`, with the mode put back, when it can still be listed
+    /// (the tests run as root), so the caller skips.
+    fn lock_decisions(&self, name: &str) -> Option<ModeGuard> {
         let dir = self.decisions_dir(name);
         assert!(dir.is_dir(), "{} has no decisions", name);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let locked = ModeGuard::set(&dir, 0o000);
         if std::fs::read_dir(&dir).is_ok() {
-            self.unlock_decisions(name);
             eprintln!("skipped: a mode-000 directory is still readable here (root?)");
-            return false;
+            return None;
         }
-        true
-    }
-
-    fn unlock_decisions(&self, name: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            self.decisions_dir(name),
-            std::fs::Permissions::from_mode(0o755),
-        );
+        Some(locked)
     }
 
     fn decisions_dir(&self, name: &str) -> PathBuf {
@@ -2246,34 +2239,34 @@ fn unreadable_decisions_refuse_cleanup_cancel_and_replace_and_remove_nothing() {
     env.answer(&cq, "d", "yes");
 
     let before = env.snapshot_all();
-    if !env.lock_decisions("a") {
+    let Some(locked) = env.lock_decisions("a") else {
         return;
-    }
+    };
     let out = env.cleanup("a", &[]);
-    env.unlock_decisions("a");
+    drop(locked);
     assert_unreadable_refusal(&out, "a", "a");
     assert_eq!(out.json()["error"]["questions"], json!([]));
     assert_eq!(env.snapshot_all(), before);
 
-    assert!(env.lock_decisions("a"));
+    let locked = env.lock_decisions("a").unwrap();
     let out = env.run(&["cancel", "a", "--cleanup"]);
-    env.unlock_decisions("a");
+    drop(locked);
     assert_unreadable_refusal(&out, "a", "a");
     assert_eq!(env.snapshot_all(), before);
 
     // The answerer of a question whose session can't be read.
-    assert!(env.lock_decisions("c"));
+    let locked = env.lock_decisions("c").unwrap();
     let out = env.cleanup("d", &[]);
-    env.unlock_decisions("c");
+    drop(locked);
     assert_unreadable_refusal(&out, "d", "c");
     assert_eq!(env.snapshot_all(), before);
 
     // The replace of a finished session whose decisions can't be read.
     assert_eq!(env.finish("a")["retention"]["reason"], "open_question");
     let before = env.snapshot_all();
-    assert!(env.lock_decisions("a"));
+    let locked = env.lock_decisions("a").unwrap();
     let out = env.replace("a");
-    env.unlock_decisions("a");
+    drop(locked);
     assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
     let v = out.json();
     assert_eq!(v["code"], "holds_question", "{v}");
@@ -2307,12 +2300,12 @@ fn a_refusal_for_holds_and_unreadable_decisions_keeps_the_hold_wording() {
     env.answer(&cq, "d", "yes");
 
     let before = env.snapshot_all();
-    if !env.lock_decisions("c") {
+    let Some(locked) = env.lock_decisions("c") else {
         return;
-    }
+    };
     let out = env.cleanup("d", &[]);
     let cancel = env.run(&["cancel", "d", "--cleanup"]);
-    env.unlock_decisions("c");
+    drop(locked);
     for out in [&out, &cancel] {
         assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
         let err = &out.json()["error"];
@@ -2347,11 +2340,11 @@ fn a_forced_cleanup_of_unreadable_decisions_warns_what_went_unchecked() {
     let env = Env::new();
     env.init("a", &[]);
     env.escalate("a", "q1", "person:owner");
-    if !env.lock_decisions("a") {
+    let Some(locked) = env.lock_decisions("a") else {
         return;
-    }
+    };
     let out = env.cleanup("a", &["--force"]);
-    env.unlock_decisions("a");
+    drop(locked);
     // What follows is what koto did before questions were kept; only the
     // warning, said before anything goes, is new.
     assert!(

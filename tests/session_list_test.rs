@@ -9,6 +9,8 @@
 mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/project_trust.rs"]
 mod project_trust;
 
@@ -16,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -958,20 +961,19 @@ fn ten_runs_of_five_hundred_events_list_with_steps_in_under_a_second() {
 /// naming it, and every other session is still listed.
 #[test]
 fn a_session_whose_directory_cannot_be_read_is_warned_of_and_the_rest_listed() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new();
     let work = env.dir("work");
     env.init(&work, "fine");
     env.init(&work, "hidden");
     let dir = env.state_path("hidden").parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&dir, 0o000);
     let readable = std::fs::read_dir(&dir).is_ok();
     let listings = [
         env.koto(&work, &["session", "list"]),
         env.koto(&work, &["session", "list", "--state"]),
         env.koto(&work, &["workflows"]),
     ];
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if readable {
         return; // root: permissions don't bind
     }
