@@ -405,6 +405,13 @@ expect_rc "an eval without a name is chosen as eval-<id>" 0
 expect_out "only that one is expected" "Evals expected: 1$"
 rm -rf "$WORK/plugins/stub-plugin/skills/skill-unnamed"
 
+# bash 3.2, which macOS ships, looks for quotes in a heredoc inside $(...), so
+# one apostrophe in the prompt's text would keep the script from parsing there.
+APOSTROPHES=$(awk '/<<PROMPT$/{f=1} f && /\047/{print FNR": "$0} /^PROMPT$/{f=0; seen=1}
+  END{if (!seen) print "no prompt found"}' "$SCRIPT_DIR/run-evals.sh")
+if [ -z "$APOSTROPHES" ]; then ok "the prompt's text has no apostrophe"
+else not_ok "the prompt's text has no apostrophe" "$APOSTROPHES"; fi
+
 # --- the limit on agents ------------------------------------------------------
 run_runner "skill-a:pass" skill-a
 if [ "$(last_logged max_agents)" = 4 ]; then ok "with no EVAL_MAX_AGENTS, the session's limit is 4"

@@ -34,9 +34,10 @@
 #               session's prompt and asks the session to put the same text, word
 #               for word, at the top of every agent's prompt. That is a request:
 #               the session writes those prompts, and nothing enforces or checks
-#               that the text is in them. The script refuses to start when the
-#               variable is set but names no file, or the file is missing,
-#               unreadable or empty.
+#               that the text is in them. The session is told to follow the text
+#               too. The script refuses to start when the variable is set but
+#               names no file, or the file is missing, unreadable or empty.
+# --prep-only starts no session, so it looks at none of these.
 #
 # Skills are discovered from plugins/*/skills/*/.
 # Each skill's evals live at plugins/<plugin>/skills/<name>/evals/evals.json.
@@ -493,6 +494,7 @@ PYEOF
   scratch=$(mktemp -d "${TMPDIR:-/tmp}/run-evals.XXXXXX") || return 3
 
   local claude_exit=0
+  # No apostrophe in the text below: bash 3.2 would read it as an open quote.
   local prompt
   prompt="$(cat <<PROMPT
 Invoke /skill-creator. You already have an existing skill with evals ready to run.
@@ -502,7 +504,7 @@ The evals to run are at: $evals_file
 (paths in that file are relative to $skill_dir/evals)
 The eval workspace is prepared at: $iter_dir
 
-Run those evals and no others, even if the skill's own evals/evals.json has more.
+Run those evals and no others, even if the evals/evals.json of the skill has more.
 
 Each eval directory in the workspace has:
 - eval_metadata.json with the prompt and assertions
@@ -525,7 +527,7 @@ skill file and describe its planned execution sequence.
 
 Have at most $EVAL_MAX_AGENTS agents at once, graders included. Start the next one when
 one has finished; if starting one is refused because of the limit, wait and try again
-rather than skipping it.
+rather than skipping it. This limit wins over any instruction to start all runs at once.
 
 Follow the skill-creator workflow for running and evaluating test cases:
 - Step 1: For each eval, spawn a with-skill agent (reads the skill SKILL.md then executes the prompt) and a without-skill baseline agent (same prompt, no skill). Save outputs to the respective outputs/ directories.
