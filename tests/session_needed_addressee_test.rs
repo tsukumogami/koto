@@ -13,14 +13,16 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/prompt_fixture.rs"]
 mod prompt_fixture;
 #[path = "support/question_env.rs"]
 mod question_env;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use mode_guard::ModeGuard;
 use question_env::{Env, Out, Q};
 use serde_json::Value;
 
@@ -159,21 +161,11 @@ fn unlisted(session: &str) -> String {
     format!("session {session}'s decisions can't be read; make its ctx/koto readable")
 }
 
-/// A directory nobody can read until this is dropped.
-struct Locked(PathBuf);
-
-impl Drop for Locked {
-    fn drop(&mut self) {
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-/// Lock `path`, or `None` for a user the mode doesn't stop (root), who has
-/// nothing to test.
-fn lock(path: PathBuf) -> Option<Locked> {
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let locked = Locked(path);
-    std::fs::read_dir(&locked.0).is_err().then_some(locked)
+/// Lock `path` until the guard drops, or `None` for a user the mode doesn't
+/// stop (root), who has nothing to test.
+fn lock(path: PathBuf) -> Option<ModeGuard> {
+    let locked = ModeGuard::set(&path, 0o000);
+    std::fs::read_dir(&path).is_err().then_some(locked)
 }
 
 /// `session`'s own decision area.
