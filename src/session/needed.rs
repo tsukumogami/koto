@@ -46,6 +46,10 @@
 //! trusted, sends the call to the exact scan of every session, with one
 //! notice on stderr; the answer is the same either way.
 //!
+//! By either route, the decision records of every session in the store that
+//! holds any are read: a question waiting on a session under the path can
+//! sit in a session anywhere, and so can the record that passed it on.
+//!
 //! Under the cloud backend a child's question or need is copied to the
 //! session responsible for it in the bucket alone, so the local item rule
 //! ([`items`]) can't see it. When nothing else keeps the path, the copies
@@ -315,7 +319,7 @@ fn judge(
     let backend = crate::session::Backend::Local(
         crate::session::local::LocalBackend::with_base_dir(base.to_path_buf()),
     );
-    let (items, responsibles) = items::judge_items(&backend, &under, &names, waits, &mut |s| {
+    let (items, responsibles) = items::judge_items(&backend, &under, waits, &mut |s| {
         items::responsible_name(&backend, s)
     });
 
