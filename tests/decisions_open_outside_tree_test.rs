@@ -259,8 +259,8 @@ fn an_unreadable_record_outside_the_tree_is_named_with_its_sessions_place() {
 /// The koto binary the figures are for.
 const BIN_VAR: &str = "KOTO_TREE_FIGURES_BIN";
 
-/// Run `bin` as [`Home::run_env`] runs the koto under test; its exit code
-/// and standard output.
+/// Run `bin` as [`Home::run_env`] runs the koto under test; its standard
+/// output.
 fn run_bin(bin: Option<&Path>, home: &Home, env: &[(&str, &str)], args: &[&str]) -> String {
     let mut cmd = home.command_env(env, args);
     if let Some(bin) = bin {

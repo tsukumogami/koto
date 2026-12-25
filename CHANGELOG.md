@@ -976,7 +976,9 @@ to `0.9.x`).
   Under the cloud backend, a read with `--person` and `--at` listed the bucket
   once for each session in this machine's store that is outside the tree,
   records no store prefix and names another folder. On a large store it could
-  end with `read_deadline` and list nothing. It now looks up where a session
+  end with `read_deadline` and list nothing. When these listings used up the
+  read's 20 seconds, it also named the records aimed at a listed question in
+  `unread`, though nothing kept it from reading them. It now looks up where a session
   is stored only when it has something of that session to name. A
   `read_deadline` error that has no count of sessions to give says only that
   the read was still waiting on the bucket.
