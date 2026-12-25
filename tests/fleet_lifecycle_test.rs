@@ -1147,3 +1147,297 @@ fn the_gate_refuses_records_an_older_koto_wrote_naming_the_version() {
     );
     assert!(stderr.contains("0.48.0"), "{stderr}");
 }
+
+#[test]
+fn a_raiser_whose_lookup_fails_is_named_and_never_passes_the_gate() {
+    // The worker asks top, outside the manager's tree, then carries the
+    // question to its manager. Read at the manager, the carry counts only
+    // once the worker's place is found; until then the question reads as
+    // waiting on top, which the manager's gate doesn't count.
+    let f = fleet();
+    let to_top = format!("session:{}", f.top);
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", Some(&to_top), &[]));
+    let to_mgr = format!("session:{}", f.mgr);
+    written(&lifecycle(
+        &f.b,
+        "carry",
+        &f.worker,
+        &id,
+        &f.worker,
+        &["--to", &to_mgr, "--reason", "top is busy"],
+    ));
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+
+    // The bucket answers for the worker in 4 s: soon enough for a walk
+    // given 300 s, too late for the 3 s a lookup's request gets.
+    let wp = prefix_of(&f.s3, &f.b, &f.worker);
+    let state = format!("{wp}/{0}/koto-{0}.state.jsonl", f.worker);
+    f.s3.stall("GET", &state, std::time::Duration::from_secs(4));
+    let place = format!("place of {wp}/{}", f.worker);
+    let named = |parts: &Value| {
+        parts
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["part"] == place.as_str() && u["machine"] == "machine-b")
+    };
+    let long = |extra: &[&str]| {
+        let mut args = vec!["decisions", "open", "--person", "owner", "--at", &f.mgr];
+        args.extend(["--deadline-secs", "300"]);
+        args.extend(extra);
+        f.a.run(&args)
+    };
+    let gated = long(&["--gate"]);
+    let v = gated.json();
+    assert_eq!(gated.code, Some(1), "the gate passed: {v}");
+    assert_eq!(v["pass"], false, "{v}");
+    assert!(named(&v["unknown"]), "{v}");
+    let read = long(&["--format", "v1"]).json();
+    assert!(named(&read["unread"]), "{read}");
+}
+
+#[test]
+fn a_question_whose_record_the_bucket_wont_give_never_passes_the_gate() {
+    // Everything else in the tree answers, so no deadline cuts the read:
+    // only the one record that holds the question fails.
+    let f = fleet();
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", Some("person:owner"), &[]));
+    let (code, v, _) = gate(&f.a, &f.top);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+
+    f.s3.fail("GET", &decision_key(&f.s3, &f.worker, id_of(&id)), 503);
+    let (code, v, _) = gate(&f.a, &f.top);
+    assert_eq!(code, Some(1), "the gate passed: {v}");
+    let wp = prefix_of(&f.s3, &f.b, &f.worker);
+    let part = format!("decision {} of {wp}/{}", id_of(&id), f.worker);
+    let unknown = v["unknown"].as_array().unwrap();
+    assert!(
+        unknown
+            .iter()
+            .any(|u| u["part"] == part.as_str() && u["machine"] == "machine-b"),
+        "{v}"
+    );
+    assert_eq!(v["pass"], false, "{v}");
+}
+
+#[test]
+fn a_position_whose_own_decisions_cant_be_listed_never_passes_the_gate() {
+    let f = fleet();
+    let id = identity_of(&raise_with(&f.a, &f.mgr, "q", Some("person:owner"), &[]));
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+
+    let mp = prefix_of(&f.s3, &f.a, &f.mgr);
+    let area = format!("{mp}/{}/ctx/koto/decisions/", f.mgr);
+    f.s3.fail("LIST", &area, 503);
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(1), "the gate passed: {v}");
+    let part = format!("{mp}/{}", f.mgr);
+    let unknown = v["unknown"].as_array().unwrap();
+    assert!(unknown.iter().any(|u| u["part"] == part.as_str()), "{v}");
+    assert_eq!(v["pass"], false, "{v}");
+}
+
+#[test]
+fn a_carry_by_a_replaced_workflow_still_counts_on_the_other_machine() {
+    // A replace under the same name moves the workflow's live session to a
+    // prefix of its own, where no anchor is: only the place its anchor's
+    // pointer names leads up to the manager.
+    let f = fleet();
+    f.b.held("wf", &f.worker);
+    // A replace needs a version floor in effect; a day old is.
+    let floor = "koto-floor.v1.0.1.0";
+    f.s3.put(floor, b"");
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    f.s3.set_last_modified(floor, std::time::SystemTime::now() - day);
+    let out = f.b.run_env(
+        &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+        &["session", "replace", "wf"],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let to_top = format!("session:{}", f.top);
+    let id = identity_of(&raise_with(&f.b, "wf", "q", Some(&to_top), &[]));
+    let to_mgr = format!("session:{}", f.mgr);
+    written(&lifecycle(
+        &f.b,
+        "carry",
+        "wf",
+        &id,
+        "wf",
+        &["--to", &to_mgr, "--reason", "top is busy"],
+    ));
+    for extra in [&[][..], &["--deadline-secs", "300"]] {
+        let mut args = vec!["decisions", "open", "--person", "owner", "--at", &f.mgr];
+        args.push("--gate");
+        args.extend(extra);
+        let v = f.a.run(&args).json();
+        assert_eq!(v["open"][0]["identity"], id.as_str(), "{extra:?}: {v}");
+        assert_eq!(v["unknown"], serde_json::json!([]), "{extra:?}: {v}");
+    }
+}
+
+#[test]
+fn a_carry_counts_though_a_dead_pointer_has_its_recipients_name() {
+    // The worker once dispatched a session of the recipient's name, which is
+    // gone while its pointer stays. The live one sits under the manager's
+    // prefix, so the search must look there before it follows a pointer.
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let c = Home::new(&s3, "machine-c");
+    let top = root(&a, "top");
+    let mgr = child(&b, "mgr", &top, &a, &s3);
+    let worker = child(&c, "worker", &mgr, &b, &s3);
+    let live = child(&b, "live", &mgr, &b, &s3);
+    let other = Some("person:someone-else");
+    let id = identity_of(&raise_with(&c, &worker, "q", other, &[]));
+    let to_live = format!("session:{live}");
+    let args = ["--to", &to_live, "--reason", "not mine"];
+    written(&lifecycle(&c, "carry", &worker, &id, &worker, &args));
+
+    let mp = prefix_of(&s3, &b, &mgr);
+    let wp = prefix_of(&s3, &c, &worker);
+    let pointer = s3.object(&pointer_key(&mp, &mgr, &mp, &live)).unwrap();
+    let gone = "0123456789abcdef";
+    s3.put(&pointer_key(&wp, &worker, gone, &live), &pointer);
+
+    let mut args = vec!["decisions", "open", "--person", "owner", "--at", &top];
+    args.extend(["--gate", "--deadline-secs", "300"]);
+    let out = a.run(&args);
+    let v = out.json();
+    assert_eq!(v["unknown"], json!([]), "{v}");
+    assert_eq!(out.code, Some(1), "the gate passed: {v}");
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+}
+
+/// Move question `id` to `to` with `verb`, recorded by the worker, and give
+/// the record's key in the bucket.
+fn moved(f: &Fleet, verb: &str, id: &str, to: &str) -> String {
+    let args = ["--to", to, "--reason", "not mine"];
+    let v = written(&lifecycle(&f.b, verb, &f.worker, id, &f.worker, &args));
+    let end = format!("/{}", v["id"].as_str().unwrap());
+    f.s3.keys()
+        .into_iter()
+        .find(|k| k.contains("/koto/aimed/") && k.ends_with(&end))
+        .expect("the record in the bucket")
+}
+
+/// While the bucket won't give the record at `key`, the manager's gate fails
+/// with and without a deadline, and both it and the list name the record
+/// with its reason.
+fn fails_naming(f: &Fleet, key: &str) {
+    let record = format!("record {} of", key.rsplit('/').next().unwrap());
+    let at = ["decisions", "open", "--person", "owner", "--at", &f.mgr];
+    let named = |parts: &Value| {
+        let parts = parts.as_array().unwrap();
+        assert!(
+            parts.iter().any(|u| {
+                u["part"].as_str().unwrap().starts_with(&record)
+                    && u["reason"].as_str().unwrap().contains("503")
+            }),
+            "{record} isn't named: {parts:?}"
+        );
+    };
+    f.s3.fail("GET", key, 503);
+    for flags in [&["--gate"][..], &["--gate", "--deadline-secs", "300"]] {
+        let gate = f.a.run(&[&at[..], flags].concat());
+        let v = gate.json();
+        assert_eq!(gate.code, Some(1), "the gate passed: {v}");
+        assert_eq!(v["pass"], false, "{v}");
+        named(&v["unknown"]);
+    }
+    named(&f.a.fleet_read(&f.mgr)["unread"]);
+    f.s3.clear_faults();
+}
+
+#[test]
+fn a_carry_the_bucket_wont_give_fails_the_gate_until_it_reads() {
+    // Without the first carry the question reads as waiting on top, outside
+    // the manager's tree, which the manager's gate doesn't count. The second
+    // carry takes it back there, so once both read the gate passes.
+    let f = fleet();
+    let to_top = format!("session:{}", f.top);
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", Some(&to_top), &[]));
+    let key = moved(&f, "carry", &id, &format!("session:{}", f.mgr));
+    moved(&f, "carry", &id, &to_top);
+    fails_naming(&f, &key);
+    let (code, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["pass"], true, "{v}");
+    assert_eq!(v["unknown"], json!([]), "{v}");
+}
+
+#[test]
+fn a_pass_up_the_bucket_wont_give_never_passes_the_gate() {
+    // Without the pass-up the question waits on another person, so the read
+    // for the owner doesn't list it at all.
+    let f = fleet();
+    let id = identity_of(&raise_with(
+        &f.b,
+        &f.worker,
+        "q",
+        Some("person:someone-else"),
+        &[],
+    ));
+    let key = moved(&f, "readdress", &id, &format!("session:{}", f.mgr));
+    fails_naming(&f, &key);
+    let (_, v, _) = gate(&f.a, &f.mgr);
+    assert_eq!(v["open"][0]["identity"], id.as_str(), "{v}");
+    assert_eq!(v["unknown"], json!([]), "{v}");
+}
+
+#[test]
+fn a_position_replaced_under_another_name_still_passes_its_gate() {
+    let f = fleet();
+    f.a.held("wf", &f.mgr);
+    let floor = "koto-floor.v1.0.1.0";
+    f.s3.put(floor, b"");
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    f.s3.set_last_modified(floor, std::time::SystemTime::now() - day);
+    let out = f.a.run_env(
+        &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+        &["session", "replace", "wf", "--as", "wf-next"],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let (code, v, _) = gate(&f.a, "wf");
+    assert_eq!(v["unknown"], serde_json::json!([]), "{v}");
+    assert_eq!(code, Some(0), "{v}");
+}
+
+#[test]
+fn an_entry_held_outside_the_tree_that_the_bucket_wont_give_fails_the_gate() {
+    // The worker asks its manager, which carries the question up to top. At
+    // the worker both are outside the tree, so the manager's carry is found
+    // through the bucket's index alone, for a question the gate leaves out.
+    let f = fleet();
+    let id = identity_of(&raise_with(&f.b, &f.worker, "q", None, &[]));
+    let to_top = format!("session:{}", f.top);
+    let args = ["--to", &to_top, "--reason", "over my head"];
+    let carried = written(&lifecycle(&f.a, "carry", &f.worker, &id, &f.mgr, &args));
+    let (code, v, _) = gate(&f.b, &f.worker);
+    assert_eq!(code, Some(0), "{v}");
+
+    let raiser = id.split('/').next().unwrap();
+    let record = carried["id"].as_str().unwrap();
+    let mp = prefix_of(&f.s3, &f.a, &f.mgr);
+    let key = format!("{mp}/{}/ctx/koto/aimed/{raiser}/{record}", f.mgr);
+    assert!(f.s3.object(&key).is_some(), "{key}");
+    let of_record = format!("record {record} of {mp}/{} aimed at", f.mgr);
+    let of_index = format!("records aimed at questions of {raiser}");
+    for (method, key, part) in [
+        ("GET", key, of_record),
+        ("LIST", format!("koto-aimed/{raiser}/"), of_index),
+    ] {
+        f.s3.fail(method, &key, 503);
+        let (code, v, _) = gate(&f.b, &f.worker);
+        assert_eq!(code, Some(1), "the gate passed without {part}: {v}");
+        let unknown = v["unknown"].as_array().unwrap();
+        let named = |u: &Value| u["part"].as_str().unwrap().starts_with(&part);
+        assert!(unknown.iter().any(named), "{v}");
+        f.s3.clear_faults();
+    }
+}

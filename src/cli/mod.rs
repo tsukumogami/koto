@@ -373,7 +373,9 @@ pub enum Command {
         /// Set NAME=VALUE for the gates and actions this tick starts, and no
         /// later tick's (repeatable). NAME is one of CARGO_BUILD_JOBS,
         /// CARGO_INCREMENTAL, RUSTUP_TOOLCHAIN, GOMAXPROCS (a positive whole
-        /// number), GOTOOLCHAIN (a toolchain name, not a path).
+        /// number), GOTOOLCHAIN (a toolchain name, not a path),
+        /// CARGO_TARGET_DIR or GOTMPDIR (each an absolute path to an existing
+        /// directory you own and can write to).
         #[arg(long = "tick-env", value_name = "NAME=VALUE")]
         tick_env: Vec<String>,
 
@@ -3095,18 +3097,12 @@ fn read_deadline_of(command: &Command) -> Option<(&'static str, u64)> {
         return None;
     };
     match subcommand {
-        DecisionsSubcommand::List { deadline, .. } => {
-            Some(("decisions list", deadline.deadline_secs))
-        }
-        DecisionsSubcommand::Show { deadline, .. } => {
-            Some(("decisions show", deadline.deadline_secs))
-        }
-        DecisionsSubcommand::Open { deadline, .. } => {
-            Some(("decisions open", deadline.deadline_secs))
-        }
+        DecisionsSubcommand::List { deadline, .. } => Some(("decisions list", deadline.secs())),
+        DecisionsSubcommand::Show { deadline, .. } => Some(("decisions show", deadline.secs())),
+        DecisionsSubcommand::Open { deadline, .. } => Some(("decisions open", deadline.secs())),
         DecisionsSubcommand::Content {
             action: decisions::ContentAction::Read { deadline, .. },
-        } => Some(("decisions content read", deadline.deadline_secs)),
+        } => Some(("decisions content read", deadline.secs())),
         _ => None,
     }
 }
@@ -4670,18 +4666,19 @@ fn run_command(app: App) -> Result<()> {
                     at,
                     format,
                     gate,
-                    ..
+                    deadline,
                 } => {
                     decisions::check_open_format(format.as_deref());
                     match (person, at) {
                         (Some(person), Some(at)) if gate => {
-                            decisions::handle_owner_gate(&backend, &person, &at)
+                            decisions::handle_owner_gate(&backend, &person, &at, &deadline)
                         }
                         (Some(person), Some(at)) => decisions::handle_open_fleet(
                             &backend,
                             &person,
                             &at,
                             format.as_deref() == Some("v1"),
+                            &deadline,
                         ),
                         (Some(person), None) => decisions::handle_open(&backend, &person),
                         (None, Some(at)) => decisions::handle_open_at(&backend, &at),

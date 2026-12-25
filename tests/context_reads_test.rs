@@ -6,7 +6,9 @@
 //! it was, the SHA-256 of its content. Every write records its writer, in the
 //! log and in the store's manifest. These tests drive the real binary and
 //! check both halves, plus the join a log reader performs to name the write a
-//! read saw: the latest write of the key below the read whose hash matches.
+//! read saw: the latest write of the key before the read whose hash matches.
+//! koto's own reads (gates, result maps) are in the session's log; those of
+//! `koto context get` and `exists` are in the read spool beside it.
 
 #![cfg(unix)]
 
@@ -54,11 +56,10 @@ fn koto_cmd(dir: &Path) -> Command {
         cmd.env_remove(var);
     }
     // By default a command runs as the agent session that owns the sessions
-    // `init` starts. Its `koto context get` outside the session's own tick
-    // writes nothing into the session read: it goes to the read spool. A test
-    // that wants the read in the session's log runs it as a command the
-    // session's own tick runs ([`run_in_tick`]); one that wants another
-    // reader names it per command.
+    // `init` starts. Its `koto context get` writes nothing into the session
+    // read: it goes to the read spool, as one the session's own tick runs
+    // does ([`run_in_tick`]). A test that wants another reader names it per
+    // command.
     cmd.env("KOTO_ANCHOR", OWN_ANCHOR);
     // A gate script shells out to this build's `koto`.
     cmd.env(
@@ -89,7 +90,7 @@ fn run_ok(dir: &Path, args: &[&str]) -> std::process::Output {
 
 /// Run `args` as a command `session`'s own tick runs (a gate script or a
 /// default action): with the tick's marker, `KOTO_TICK_SESSION`, naming
-/// `session`, so a read of `session` logs in its log.
+/// `session`.
 fn run_in_tick(dir: &Path, session: &str, args: &[&str]) -> std::process::Output {
     koto_cmd(dir)
         .env("KOTO_TICK_SESSION", session)
@@ -193,6 +194,17 @@ fn reads(dir: &Path, name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// The reads in `name`'s read spool, parsed, in the order they were made.
+fn spooled_reads(dir: &Path, name: &str) -> Vec<Value> {
+    let spool = sessions_base(dir).join(name).join("context-reads.jsonl");
+    std::fs::read_to_string(spool)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &Value| e["type"] == "context_read")
+        .collect()
+}
+
 fn manifest_writer(dir: &Path, name: &str, key: &str) -> Option<String> {
     let path = sessions_base(dir)
         .join(name)
@@ -219,9 +231,13 @@ fn sha256(s: &str) -> String {
 fn join(events: &[Value], read: &Value) -> (String, Option<u64>) {
     let key = read["payload"]["key"].as_str().unwrap();
     let hash = read["payload"]["hash"].as_str().expect("a present read");
-    let seq = read["seq"].as_u64().unwrap();
+    // A logged read has a `seq`; a spooled one has only its time.
+    let before_read = |e: &Value| match read["seq"].as_u64() {
+        Some(seq) => e["seq"].as_u64().unwrap() < seq,
+        None => e["timestamp"].as_str().unwrap() <= read["timestamp"].as_str().unwrap(),
+    };
     for e in events.iter().rev() {
-        if e["seq"].as_u64().unwrap() >= seq {
+        if !before_read(e) {
             continue;
         }
         let p = &e["payload"];
@@ -408,9 +424,9 @@ fn cli_reads_log_reader_access_state_and_hash_but_never_content() {
     init(dir, "s", READS_TEMPLATE);
     add(dir, "s", "note", NOTE);
     assert_eq!(next(dir, "s", None)["state"], "work");
-    let before = reads(dir, "s").len();
+    let log_before = raw_log(dir, "s");
 
-    // Read as a command in s's own tick, so the reads log in s.
+    // Read as a command in s's own tick: spooled, like any other CLI read.
     let out = run_in_tick_ok(dir, "s", &["context", "get", "s", "note"]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), NOTE);
     let out = run_in_tick(dir, "s", &["context", "exists", "s", "note"]);
@@ -433,9 +449,9 @@ fn cli_reads_log_reader_access_state_and_hash_but_never_content() {
         Some(2)
     );
 
-    let all = reads(dir, "s");
-    let new = &all[before..];
-    assert_eq!(new.len(), 4, "{}", raw_log(dir, "s"));
+    assert_eq!(raw_log(dir, "s"), log_before);
+    let new = spooled_reads(dir, "s");
+    assert_eq!(new.len(), 4, "{new:?}");
     let summary: Vec<(String, String, bool, Option<String>)> = new
         .iter()
         .map(|r| {
@@ -460,9 +476,13 @@ fn cli_reads_log_reader_access_state_and_hash_but_never_content() {
             ("missing".into(), "presence".into(), false, None),
         ]
     );
-    // No event anywhere carries the content, and no read carries a size.
+    // No read or event anywhere carries the content, and no read a size.
     assert!(!raw_log(dir, "s").contains(NOTE));
-    assert!(all.iter().all(|r| r["payload"].get("size").is_none()));
+    assert!(!format!("{new:?}").contains(NOTE));
+    assert!(reads(dir, "s")
+        .iter()
+        .chain(&new)
+        .all(|r| r["payload"].get("size").is_none()));
 }
 
 #[test]
@@ -637,13 +657,8 @@ fn writers_are_recorded_in_the_log_and_the_manifest() {
     );
     // A read of the repaired key joins to the assignment.
     run_in_tick_ok(dir, "w", &["context", "get", "w", "spare"]);
-    let evs = events(dir, "w");
-    let read = evs
-        .iter()
-        .rev()
-        .find(|e| e["type"] == "context_read")
-        .unwrap();
-    assert_eq!(join(&evs, read).0, "transition");
+    let read = spooled_reads(dir, "w").pop().unwrap();
+    assert_eq!(join(&events(dir, "w"), &read).0, "transition");
 
     // The published /workflows location: koto, logged.
     let wf = dir.join("workflows-dir");
@@ -680,18 +695,15 @@ fn a_read_after_an_add_over_a_transition_value_joins_to_the_add() {
     assert_eq!(next(dir, "w", Some(r#"{"step": "go"}"#))["state"], "middle");
 
     // Read the transition's value, overwrite it, read again, each read as a
-    // command in w's own tick so it logs in w.
+    // command in w's own tick.
     run_in_tick_ok(dir, "w", &["context", "get", "w", "slot"]);
     add(dir, "w", "slot", "from the agent");
     run_in_tick_ok(dir, "w", &["context", "get", "w", "slot"]);
 
     let evs = events(dir, "w");
-    let slot_reads: Vec<&Value> = evs
-        .iter()
-        .filter(|e| e["type"] == "context_read" && e["payload"]["key"] == "slot")
-        .collect();
+    let slot_reads = spooled_reads(dir, "w");
     assert_eq!(slot_reads.len(), 2);
-    let (first_writer, first_seq) = join(&evs, slot_reads[0]);
+    let (first_writer, first_seq) = join(&evs, &slot_reads[0]);
     assert_eq!(first_writer, "transition");
     let transition_seq = evs
         .iter()
@@ -699,7 +711,7 @@ fn a_read_after_an_add_over_a_transition_value_joins_to_the_add() {
         .and_then(|e| e["seq"].as_u64());
     assert_eq!(first_seq, transition_seq);
 
-    let (second_writer, second_seq) = join(&evs, slot_reads[1]);
+    let (second_writer, second_seq) = join(&evs, &slot_reads[1]);
     assert_eq!(second_writer, "agent");
     let add_seq = evs
         .iter()
@@ -752,25 +764,103 @@ fn a_key_from_an_older_koto_reads_as_writer_unknown() {
     assert_eq!(manifest_writer(dir, "w", "legacy"), None);
 
     let evs = events(dir, "w");
-    let read = evs.iter().find(|e| e["type"] == "context_read").unwrap();
+    let new = spooled_reads(dir, "w");
     assert_eq!(
-        join(&evs, read),
+        join(&evs, &new[0]),
         ("unknown".to_string(), Some(last_seq + 1))
     );
     // The presence read took its hash from the writer-less manifest entry.
-    let presence = evs
+    let presence = new
         .iter()
-        .find(|e| e["type"] == "context_read" && e["payload"]["access"] == "presence")
+        .find(|e| e["payload"]["access"] == "presence")
         .unwrap();
     assert_eq!(presence["payload"]["hash"], sha256(content));
+}
+
+// ===== The log and a tick's own reads =====
+
+/// `poll` runs a script that reads `note` as many times as the file `count`
+/// says, once with `context get` and once with `context exists` per round,
+/// then waits for evidence.
+const POLL_TEMPLATE: &str = r#"---
+name: ctx-poll
+version: "1.0"
+initial_state: poll
+states:
+  poll:
+    accepts:
+      go:
+        type: enum
+        required: true
+        values: [yes]
+    gates:
+      script:
+        type: command
+        timeout: 60
+        command: "i=0; while [ $i -lt $(cat count) ]; do koto context get s note >/dev/null && koto context exists s note || exit 1; i=$((i+1)); done"
+      has_note:
+        type: context-exists
+        key: note
+    transitions:
+      - target: done
+        when:
+          go: yes
+  done:
+    terminal: true
+---
+
+## poll
+
+Poll.
+
+## done
+
+Done.
+"#;
+
+/// The types of the events in `s`'s log after two ticks whose script reads
+/// `rounds` times each.
+fn event_types_after_polling(dir: &Path, rounds: usize) -> Vec<String> {
+    init(dir, "s", POLL_TEMPLATE);
+    add(dir, "s", "note", NOTE);
+    std::fs::write(dir.join("count"), rounds.to_string()).unwrap();
+    for _ in 0..2 {
+        next(dir, "s", None);
+    }
+    let evs = events(dir, "s");
+    let passed = evs
+        .iter()
+        .filter(|e| e["type"] == "gate_evaluated" && e["payload"]["gate"] == "script")
+        .filter(|e| e["payload"]["outcome"] == "passed")
+        .count();
+    assert_eq!(passed, 2, "{}", raw_log(dir, "s"));
+    evs.iter()
+        .map(|e| e["type"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A script koto runs during a tick may read the session's keys as often as
+/// it likes: the log holds the same events however many reads it made
+/// (koto#1240).
+#[test]
+fn a_ticks_own_script_reads_do_not_grow_the_log() {
+    let (few, many) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let few = event_types_after_polling(few.path(), 1);
+    let many = event_types_after_polling(many.path(), 15);
+    assert_eq!(
+        few.len(),
+        many.len(),
+        "expected that the log doesn't grow with the number of reads"
+    );
+    assert_eq!(few, many);
 }
 
 // ===== A gate script reading context during a batch tick =====
 
 /// A batch parent's tick holds the state-file lock for the whole tick. A gate
-/// script on that state calling `koto context get` appends its read under the
-/// separate append lock, so it completes rather than waiting on the tick that
-/// is running it.
+/// script on that state calling `koto context get` spools its read, which
+/// takes no lock, so it completes rather than waiting on the tick that is
+/// running it.
 #[test]
 fn a_gate_script_reading_context_during_a_batch_tick_does_not_block() {
     let tmp = TempDir::new().unwrap();
@@ -844,37 +934,39 @@ Closed.
         "{}",
         raw_log(dir, "parent")
     );
-    // The script's own read appears as the CLI's, before the gate's record.
-    let cli_read = evs
-        .iter()
-        .find(|e| e["type"] == "context_read" && e["payload"]["reader"] == "cli")
-        .expect("the gate script's read was logged");
-    assert!(cli_read["seq"].as_u64() < peek["seq"].as_u64());
-    assert_eq!(cli_read["payload"]["hash"], sha256(NOTE));
+    // The script's own read is spooled as the CLI's, before the gate's record.
+    let new = spooled_reads(dir, "parent");
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert_eq!(new[0]["payload"]["reader"], "cli");
+    assert!(new[0]["timestamp"].as_str() <= peek["timestamp"].as_str());
+    assert_eq!(new[0]["payload"]["hash"], sha256(NOTE));
 }
 
 // ===== A read that can't be logged =====
 
-/// A log the process can read but not append to: `koto context get` and
-/// `koto context exists` answer exactly as before and warn on stderr that the
-/// read went unrecorded.
+/// A read spool that can't be appended to: `koto context get` and `koto
+/// context exists` answer exactly as before and warn on stderr that the read
+/// went unrecorded, and a tick whose script reads goes on.
 #[test]
-fn an_unwritable_log_warns_and_reads_answer_as_before() {
+fn an_unwritable_spool_warns_and_reads_answer_as_before() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    init(dir, "s", READS_TEMPLATE);
+    init(dir, "s", POLL_TEMPLATE);
     add(dir, "s", "note", NOTE);
-    let log = log_path(dir, "s");
-    let before = raw_log(dir, "s");
-    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
-    if std::fs::OpenOptions::new().append(true).open(&log).is_ok() {
+    let spool = sessions_base(dir).join("s").join("context-reads.jsonl");
+    std::fs::write(&spool, "").unwrap();
+    std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if std::fs::OpenOptions::new()
+        .append(true)
+        .open(&spool)
+        .is_ok()
+    {
         // Running as a user permissions don't bind (root): nothing to show.
         return;
     }
 
-    // Read as a command in s's own tick, whose reads go to s's log.
     let out = run_in_tick(dir, "s", &["context", "get", "s", "note"]);
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), NOTE);
@@ -887,8 +979,14 @@ fn an_unwritable_log_warns_and_reads_answer_as_before() {
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("warning: failed to record"));
 
-    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(raw_log(dir, "s"), before);
+    // The script's reads answer too, so its gate passes and the run moves on.
+    std::fs::write(dir.join("count"), "2").unwrap();
+    let resp = next(dir, "s", Some(r#"{"go": "yes"}"#));
+    assert_eq!(resp["action"], "done", "{resp}");
+    assert_eq!(std::fs::read_to_string(&spool).unwrap(), "");
+    assert!(reads(dir, "s")
+        .iter()
+        .all(|r| r["payload"]["reader"] != "cli"));
 }
 
 /// `context remove` on a store it can't read fails and names the cause: it
@@ -1041,6 +1139,31 @@ fn two_agent_sessions(dir: &Path) {
         .join("s/ctx/koto/links/held-by/anchor-H")
         .is_file());
     add(dir, "s", "note", NOTE);
+}
+
+/// The tick's marker decides before the reader's anchor does: a script `s`'s
+/// own tick runs reads for `s`, even when another agent session drives the
+/// tick, so its read goes to the spool and neither log changes.
+#[test]
+fn a_read_in_the_sessions_own_tick_is_spooled_whatever_the_readers_anchor() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    two_agent_sessions(dir);
+    let (s, r) = (raw_log(dir, "s"), raw_log(dir, "anchor-R"));
+
+    let out = run_env_ok(
+        dir,
+        &["context", "get", "s", "note"],
+        &[("KOTO_ANCHOR", "anchor-R"), ("KOTO_TICK_SESSION", "s")],
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), NOTE);
+
+    assert_eq!(raw_log(dir, "s"), s);
+    assert_eq!(raw_log(dir, "anchor-R"), r);
+    let spooled = spooled_reads(dir, "s");
+    assert_eq!(spooled.len(), 1, "{spooled:?}");
+    assert_eq!(spooled[0]["payload"]["hash"], sha256(NOTE));
+    assert!(spooled[0]["payload"].get("session").is_none());
 }
 
 #[test]

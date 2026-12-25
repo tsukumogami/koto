@@ -10,6 +10,8 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/project_trust.rs"]
 mod project_trust;
 
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use fake_s3::FakeS3;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1987,16 +1990,15 @@ fn something_unreadable_keeps_its_whole_hierarchy_and_names_it() {
 
 #[test]
 fn a_sessions_directory_that_cant_be_read_removes_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new();
     env.done("one");
     settle();
     let sessions = env.sessions();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&sessions, 0o000);
     let listable = std::fs::read_dir(&sessions).is_ok();
     let preview = env.prune(&[]);
     let apply = env.prune(&["--apply", "--all"]);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(hidden);
     if listable {
         return; // root: permissions don't bind
     }
@@ -2173,9 +2175,18 @@ fn a_removed_session_names_the_idle_close_that_released_it() {
     env.init_with("b", &[], &[("KOTO_ANCHOR", anchor.as_str())]);
     env.finish("b", "yes");
     // Past the idle period that stops the anchor and the retention after it.
-    std::thread::sleep(std::time::Duration::from_millis(2300));
+    // The times are set rather than waited for: with a short idle period, a
+    // slow machine could finish b after the anchor's idle close, and b's own
+    // finish would then be what released it.
+    let settings = [
+        ("KOTO_RETENTION_IDLE_PERIOD", "1h"),
+        ("KOTO_RETENTION_KEEP", "1h"),
+    ];
+    let quiet_since = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+    env.set_all_event_times(&anchor, quiet_since);
+    env.set_all_event_times("b", quiet_since);
 
-    let preview = env.ok_env(&["session", "prune"], &IDLE);
+    let preview = env.ok_env(&["session", "prune"], &settings);
     assert_names_release(
         listed_entry(&preview, "remove", "b"),
         "remove",
@@ -2183,7 +2194,7 @@ fn a_removed_session_names_the_idle_close_that_released_it() {
         "idle",
         "b's entry names the idle close that released it",
     );
-    let out = env.ok_env(&["session", "prune", "--apply", "--all"], &IDLE);
+    let out = env.ok_env(&["session", "prune", "--apply", "--all"], &settings);
     assert_names_release(
         listed_entry(&out, "removed", "b"),
         "removed",
@@ -2266,13 +2277,12 @@ fn the_terminal_tick_never_removes_a_session_its_observed_anchor_released() {
 /// may be related to any of them.
 #[test]
 fn a_session_whose_directory_cannot_be_read_is_never_removed() {
-    use std::os::unix::fs::PermissionsExt;
     let env = Env::new();
     env.done("hidden");
     env.done("fine");
     settle();
     let dir = env.sessions().join("hidden");
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&dir, 0o000);
     let readable = std::fs::read_dir(&dir).is_ok();
     let apply = env.prune(&["--apply", "--all"]);
     // One that names the hidden session, and one that names a finished
@@ -2281,7 +2291,7 @@ fn a_session_whose_directory_cannot_be_read_is_never_removed() {
         .map(|root| env.run_in(&env.work, &["workspace", "prune", "--root", root, "--yes"]));
     let cleanup = env.run_in(&env.work, &["session", "cleanup", "hidden"]);
     let there = dir.is_dir();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if readable {
         return; // root: permissions don't bind
     }

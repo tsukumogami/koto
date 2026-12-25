@@ -368,14 +368,13 @@ fn fan_out<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 enum Fetched {
     /// The whole body, no longer than the cap.
     Body(Vec<u8>),
-    /// The body ran past the cap and was read no further.
+    /// The body ran past the cap and was dropped.
     Oversized,
     /// The GET failed, or answered neither 200 nor 206.
     Failed,
 }
 
-/// A writer that keeps at most `limit` bytes and refuses any past them, so
-/// a body streamed into it is read no further than that.
+/// A writer that keeps at most `limit` bytes and refuses any past them.
 pub(crate) struct BoundedSink {
     pub(crate) bytes: Vec<u8>,
     pub(crate) limit: usize,
@@ -1206,11 +1205,11 @@ impl RemoteReader {
         Ok((sessions, truncated))
     }
 
-    /// GET `<workspace>/<name>/<file>`, reading no more than `cap` bytes
+    /// GET `<workspace>/<name>/<file>`, keeping no more than `cap` bytes
     /// and one past them. The request asks for that range
-    /// (`bytes=0-<cap>`), and a body that runs past `cap` anyway (the
-    /// endpoint ignored the range) stops being read there, so an object
-    /// replaced by a huge one after it was listed costs no more than that.
+    /// (`bytes=0-<cap>`), so an object replaced by a huge one after it was
+    /// listed costs no more than that. An endpoint that ignores the range
+    /// sends the whole object, which is read to its end and then dropped.
     fn get(&self, workspace: &str, name: &str, file: &str, cap: usize) -> Fetched {
         let mut sink = BoundedSink {
             bytes: Vec::new(),

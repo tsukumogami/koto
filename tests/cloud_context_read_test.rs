@@ -170,6 +170,106 @@ fn a_read_still_pulls_a_key_the_bucket_holds_a_newer_copy_of() {
     assert_eq!(sync_writes(&host, name, key).len(), 1);
 }
 
+/// `poll`'s gate script reads `note` as often as the file `count` says, next
+/// to a context gate koto reads itself; then it waits for evidence.
+const POLL_TEMPLATE: &str = r#"---
+name: poll
+version: "1.0"
+initial_state: poll
+states:
+  poll:
+    accepts:
+      go: {type: enum, required: true, values: [move]}
+    gates:
+      script:
+        type: command
+        timeout: 60
+        command: "i=0; while [ $i -lt $(cat count) ]; do KOTO context get wf note >/dev/null || exit 1; i=$((i+1)); done"
+      has_note:
+        type: context-exists
+        key: note
+    transitions:
+      - target: done
+        when: {go: move}
+  done:
+    terminal: true
+---
+
+## poll
+
+Poll.
+
+## done
+
+Done.
+"#;
+
+/// The reads a tick's own script makes add nothing to the session's log or
+/// to its copy in the bucket, however many there are (koto#1240): they are in
+/// this host's read spool. The gate's own read stays in both.
+#[test]
+fn a_ticks_own_script_reads_stay_out_of_the_log_and_the_bucket() {
+    let types_after = |rounds: usize| -> Vec<String> {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, _) = host_and_sibling(&s3, root.path());
+        let ws = host.ws.clone();
+        // A gate's command isn't given the credentials in koto's environment,
+        // so the reads its script makes take them from the user's config.
+        for (name, value) in [
+            ("access_key", "test-access-key"),
+            ("secret_key", "test-secret-key"),
+        ] {
+            let name = format!("session.cloud.{name}");
+            let run = koto_in(&host, &ws, &["config", "set", "--user", &name, value]);
+            assert!(run.ok(), "config set: {}", run.describe());
+        }
+        let template = root.path().join("poll.md");
+        let koto = koto_command::koto_bin();
+        std::fs::write(
+            &template,
+            POLL_TEMPLATE.replace("KOTO", koto.to_str().unwrap()),
+        )
+        .unwrap();
+        let run = koto_in(
+            &host,
+            &ws,
+            &["init", "wf", "--template", template.to_str().unwrap()],
+        );
+        assert!(run.ok(), "init: {}", run.describe());
+        let run = add_in(&host, &ws, "wf", "note", "a value");
+        assert!(run.ok(), "add: {}", run.describe());
+        std::fs::write(ws.join("count"), rounds.to_string()).unwrap();
+        for _ in 0..2 {
+            koto_in(&host, &ws, &["next", "wf", "--no-cleanup"]);
+        }
+
+        let log = host.state_lines("wf");
+        let key = format!("{}/wf/koto-wf.state.jsonl", prefix_of(&ws));
+        let bucket = String::from_utf8(s3.object(&key).expect("the log is pushed")).unwrap();
+        assert_eq!(bucket.lines().collect::<Vec<_>>(), log);
+        let events: Vec<serde_json::Value> = log[1..]
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let readers: Vec<&str> = events
+            .iter()
+            .filter(|e| e["type"] == "context_read")
+            .map(|e| e["payload"]["reader"].as_str().unwrap())
+            .collect();
+        assert_eq!(readers, ["gate", "gate"], "{log:?}");
+        let spool =
+            std::fs::read_to_string(host.session_dir("wf").join("context-reads.jsonl")).unwrap();
+        assert_eq!(spool.lines().count(), 2 * rounds);
+        assert!(s3.keys().iter().all(|k| !k.contains("context-reads")));
+        events
+            .iter()
+            .map(|e| e["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(types_after(1), types_after(8));
+}
+
 /// koto#524: which of two differing copies of a key a read keeps, and what
 /// a read pushes to the home.
 mod context_carry {

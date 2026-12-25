@@ -107,6 +107,22 @@ fn every_test_crate_gets_the_test_home_module() {
     );
 }
 
+/// The module that clears the cloud credentials holds the test for it too, so
+/// taking the module out would take the test along. This one stays.
+#[test]
+fn the_library_gets_the_cloud_credentials_module() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
+    let block = "#[cfg(all(test, unix))]\n\
+                 #[path = \"../tests/support/lib_cloud_credentials.rs\"]\n\
+                 mod lib_cloud_credentials;\n";
+    assert!(
+        text.contains(&format!("\n{block}")),
+        "the unit tests start with the shell's cloud credentials; put this in \
+         src/lib.rs:\n\n{block}"
+    );
+}
+
 /// The probe the tests below run in a child of this binary. Elsewhere it
 /// does nothing.
 #[test]

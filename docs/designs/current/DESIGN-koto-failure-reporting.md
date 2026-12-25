@@ -359,7 +359,11 @@ Key assumptions:
 A new `context_read` event carries `key`, `reader` (`gate`, `cli`, `result`,
 `decider`), `state`, `present`, and, when present, `hash`; plus `access`
 (`content` or `presence`) and, for gate reads, `gate`. It never carries content
-or size. The process that performs the read appends it, through the same path
+or size. (Since koto#1240 nearly all the reads `koto context get` and `exists` make are
+kept out of the read session's log, in its host's read spool or the reader's
+anchor; what this document says of their appends to that log is how it was
+first built. The event feed reference has the current rule.) The process that
+performs the read appends it, through the same path
 `koto context add` uses today, so a gate script calling `koto context get`
 inside a tick doesn't collide with the tick's lock. Gate reads are held on the
 evaluation result, outside `output`, and appended just before that
