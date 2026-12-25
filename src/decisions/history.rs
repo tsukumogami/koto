@@ -100,8 +100,7 @@ struct Item {
     json: Value,
 }
 
-/// The name of the session that raised question `id` in session `sid`, as a
-/// copy of the question in `held` records it, and the copy.
+/// The first copy in `held` of question `id`, raised in session `sid`.
 fn held_question<'h>(
     held: &'h BTreeMap<String, Vec<Entry>>,
     sid: &str,

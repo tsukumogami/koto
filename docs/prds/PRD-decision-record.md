@@ -1081,8 +1081,8 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   name, then identifier, except that a pass-up in the addressee history never comes before the
   pass-up it follows there or a tied attempt it names, and a citing decision never comes before
   the entry it cites, whatever their stored times. Unreadable entries carry no time and come last.
-  Parts in `unread` aren't entries and have no place in the order; a damaged record on this machine
-  is both an `unreadable` entry and a part of `unread`, and one in the bucket is in `unread` only.
+  Parts in `unread` aren't entries and have no place in the order; a damaged record in a session on
+  this machine is both an `unreadable` entry and a part of `unread`, and one in the bucket is in `unread` only.
 - **R98.** `koto decisions precedent` exits 2, writing nothing, when `--chain` names no session or
   anchor in the store, when `--person` or `--chain` is missing, when the handle isn't one R8
   accepts, or when `--label` is empty or longer than 128 bytes. `koto decisions history` exits 2
@@ -1090,8 +1090,9 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   holds that session id with that decision id, with `invalid_decision` when the decision isn't an
   `escalate` or has an untyped recipient, and when the argument isn't `<session id>/<decision id>`;
   a session's name in place of its id names no question.
-- **R99.** Both reads use only this machine's store: no lock, no pull, no bucket request, and no
-  write, so every session directory is byte-identical before and after either. On a store of 1,000
+- **R99.** Both reads take no lock, pull nothing and write nothing, so every session directory is
+  byte-identical before and after either. `precedent` uses only this machine's store and makes no
+  bucket request; `history` makes none under the local backend. On a store of 1,000
   sessions in dispatcher chains at least three deep, holding 200 open questions, at least 50
   questions closed by a person's verified answer over several labels and questions closed by a
   session's answer, each completes in under five seconds on a release build, under the local

@@ -956,10 +956,10 @@ Prints one question by its identity (`identity` in `koto decisions open`): the q
 - a name in the index that koto can't read, without printing the name;
 - a session in the bucket that is another one of the same name, or a record whose session's id can't be told;
 - a directory on this machine that holds records aimed at this raiser and no session log koto can read;
-- a record aimed at one of this raiser's questions that is damaged, too large or of an unknown kind. One on this machine is also an `unreadable` entry in `entries`; one in the bucket, or aimed at the original of an inherited question, isn't;
+- a record aimed at one of this raiser's questions that is damaged, too large or of an unknown kind. One in a session on this machine is also an `unreadable` entry in `entries`; one in the bucket, or aimed at the original of an inherited question, isn't;
 - a damaged copy of an answer that this machine holds;
 - for an inherited question, a signed answer to the original, when the original isn't held on this machine;
-- a session on this machine whose records aimed at this raiser can't be listed;
+- a session on this machine whose records aimed at this raiser can't be listed. A listing on this machine that breaks off partway isn't always named;
 - a record that differs between this machine and the bucket;
 - under the local backend, the bucket, which isn't asked, when the raiser was synced with one or this machine holds only a copy of the question. For an inherited question, koto doesn't name it just because the original isn't held here.
 
