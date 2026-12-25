@@ -423,13 +423,29 @@ fn signal(child: &std::process::Child, signal: libc::c_int) {
 }
 
 /// A prompt answer and a program's answer to one question with no recorded
-/// options, both past every check made before the question's marker, then
-/// written in a forced order: the test holds the marker until both have
-/// reached it, stops the one to come second, frees the marker, lets the first
-/// finish and resumes the second. Returns the prompt's outcome, the program's
-/// and the question's history. A prompt answer that doesn't wait for the
-/// marker never reaches it, and fails here.
+/// options, written in a forced order ([`prompt_and_rival_in_order`]).
 fn prompt_and_program_in_order(prompt_first: bool) -> (Out, Out, Value) {
+    prompt_and_rival_in_order(prompt_first, |labels| {
+        let args = ["--by", "person:owner", "--program", "owner-app", "--option"];
+        args.into_iter()
+            .chain([labels[0].as_str()])
+            .map(String::from)
+            .collect()
+    })
+}
+
+/// A prompt answer and a `rival` entry (its `decisions answer` arguments,
+/// from the option labels) to one question with no recorded options, both
+/// past every check made before the question's marker, then written in a
+/// forced order: the test holds the marker until both have reached it, stops
+/// the one to come second, frees the marker, lets the first finish and
+/// resumes the second. Returns the prompt's outcome, the rival's and the
+/// question's history. A prompt answer that doesn't wait for the marker never
+/// reaches it, and fails here.
+fn prompt_and_rival_in_order(
+    prompt_first: bool,
+    rival: impl Fn(&[String]) -> Vec<String>,
+) -> (Out, Out, Value) {
     let env = Env::new();
     let lines = fx::lines("accepted");
     let q = env.raise_shown(&lines, 1);
@@ -450,17 +466,16 @@ fn prompt_and_program_in_order(prompt_first: bool) -> (Out, Out, Value) {
             .spawn()
             .unwrap()
     };
-    let answer = ["decisions", "answer", RAISER, &q.id, "--by", "person:owner"];
+    let answer = ["decisions", "answer", RAISER, &q.id];
     let at = pointer(&harness, fx::CALL, 1);
-    let by_prompt = [&answer[..], &["--in", ANSWERER, "--prompt", &at]].concat();
-    let by_program = [
-        &answer[..],
-        &["--program", "owner-app", "--option", &labels[0]],
-    ]
-    .concat();
+    let prompted = ["--by", "person:owner", "--in", ANSWERER, "--prompt", &at];
+    let by_prompt = [&answer[..], &prompted].concat();
+    let rival = rival(&labels);
+    let rival: Vec<&str> = rival.iter().map(String::as_str).collect();
+    let by_rival = [&answer[..], &rival].concat();
     let mut prompt = spawn(Some(harness.as_str()), &by_prompt);
-    let mut program = spawn(None, &by_program);
-    let reached = held_marker::await_both(&arrived, &mut prompt, &mut program);
+    let mut rival = spawn(None, &by_rival);
+    let reached = held_marker::await_both(&arrived, &mut prompt, &mut rival);
     let finish = |child: std::process::Child| {
         let o = child.wait_with_output().unwrap();
         Out {
@@ -471,17 +486,17 @@ fn prompt_and_program_in_order(prompt_first: bool) -> (Out, Out, Value) {
     };
     if reached != 2 {
         drop(held);
-        let (prompt, program) = (finish(prompt), finish(program));
+        let (prompt, rival) = (finish(prompt), finish(rival));
         panic!(
             "{reached} of the two writers waited for the marker\n{}\n{}",
             prompt.all(),
-            program.all()
+            rival.all()
         );
     }
     let (first, second) = if prompt_first {
-        (prompt, program)
+        (prompt, rival)
     } else {
-        (program, prompt)
+        (rival, prompt)
     };
     signal(&second, libc::SIGSTOP);
     drop(held);
@@ -489,12 +504,12 @@ fn prompt_and_program_in_order(prompt_first: bool) -> (Out, Out, Value) {
     signal(&second, libc::SIGCONT);
     let second = finish(second);
     let history = env.ok(&["decisions", "history", &identity]).json();
-    let (prompt, program) = if prompt_first {
+    let (prompt, rival) = if prompt_first {
         (first, second)
     } else {
         (second, first)
     };
-    (prompt, program, history)
+    (prompt, rival, history)
 }
 
 /// A prompt answer recorded while a program's answer waits to be written
@@ -1715,4 +1730,57 @@ fn a_prompt_answer_replaces_one_given_through_a_program() {
         "{prompt}"
     );
     assert_eq!(history["answer"]["id"], prompt["id"], "{history}");
+}
+
+/// The arguments of the raiser's withdrawal, after `decisions answer <raiser>
+/// <id>`.
+const WITHDRAWAL: [&str; 8] = [
+    "--in",
+    RAISER,
+    "--by",
+    "session",
+    "--outcome",
+    "withdrawn",
+    "--reason",
+    "not needed",
+];
+
+/// Assert `out` refused an answer because `withdrawal` closed the question.
+fn refused_as_withdrawn(out: &Out, withdrawal: &Value) {
+    assert_eq!(out.code, 2, "{}", out.all());
+    let refusal = out.json();
+    assert_eq!(refusal["code"], "invalid_decision", "{refusal}");
+    assert_eq!(refusal["field"], "id", "{refusal}");
+    let entry = format!("{RAISER}:{}", withdrawal["id"].as_str().unwrap());
+    let message = refusal["error"].as_str().unwrap();
+    assert!(
+        message.contains("already closed (withdrawn)") && message.contains(&entry),
+        "{refusal}"
+    );
+}
+
+/// A pick on a withdrawn question with no options on its record is refused,
+/// and writes nothing.
+#[test]
+fn a_prompt_answer_to_a_withdrawn_question_is_refused() {
+    let env = Env::new();
+    let lines = fx::lines("accepted");
+    let q = env.raise_shown(&lines, 1);
+    let withdraw = [&["decisions", "answer", RAISER, &q.id][..], &WITHDRAWAL].concat();
+    let withdrawal = env.ok(&withdraw).json();
+    let before = env.entries();
+    let out = answer_with(&env, &q, &lines);
+    refused_as_withdrawn(&out, &withdrawal);
+    assert_eq!(env.entries(), before, "a refusal wrote an entry");
+}
+
+/// A withdrawal recorded while a prompt answer waits to be written closes
+/// the question first: the prompt answer is refused.
+#[test]
+fn a_prompt_answer_is_refused_when_a_withdrawal_lands_before_its_write() {
+    let withdrawal = |_: &[String]| WITHDRAWAL.map(String::from).to_vec();
+    let (prompt, withdrawal, history) = prompt_and_rival_in_order(false, withdrawal);
+    assert_eq!(withdrawal.code, 0, "{}", withdrawal.all());
+    refused_as_withdrawn(&prompt, &withdrawal.json());
+    assert_eq!(history["answer"]["outcome"], "withdrawn", "{history}");
 }

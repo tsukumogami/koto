@@ -2340,14 +2340,13 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let typed_marker = typed
         .as_ref()
         .map(|_| wait_question_marker(COMMAND, &question));
-    // A settle, a withdrawal, and a prompt answer to a need with options,
-    // take the same marker the same way, so each re-checks the need under
-    // the marker and this session's lock, and the loser of a race with the
-    // route (or with a typed answer) reads it closed. A typed answer already
-    // holds the marker.
+    // A settle, a withdrawal and a prompt answer take the same marker the
+    // same way, so each re-checks the need under the marker and this
+    // session's lock, and the loser of a race with the route (or with a
+    // typed answer) reads it closed. A typed answer already holds the marker.
     //
-    // A prompt answer to a need with no recorded options takes the marker
-    // too, with no re-check: it replaces a program's answer rather than being
+    // A prompt answer to a need with no recorded options is refused only once
+    // the need is withdrawn: it replaces a program's answer rather than being
     // refused as closed. Without the marker it could be published between the
     // program route's last open check and its write, and the program's answer,
     // stamped later, would then stand over the person's own. Under it, a
@@ -2356,14 +2355,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let recheck = match outcome.as_str() {
         "settled" => Some("a settle"),
         "withdrawn" => Some("a withdrawal"),
-        "answered" if pointer.is_some() && need_options.is_some() => {
-            Some("a person's later answer")
-        }
+        "answered" if pointer.is_some() => Some(LATER_ANSWER),
         _ => None,
     };
     let replaces = outcome == "answered" && pointer.is_some() && need_options.is_none();
-    let need_marker =
-        (recheck.is_some() || replaces).then(|| wait_question_marker(COMMAND, &question));
+    let need_marker = recheck.map(|_| wait_question_marker(COMMAND, &question));
     // This host checked the prompt: note it outside the synced files,
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
@@ -3216,13 +3212,8 @@ fn check_closing(
     let (name, id) = (&question.session.name, &question.id);
     let closing_own = outcome != "answered";
     if !closing_own && person {
-        // One settlement per need with options: once one counts here, a
-        // person's later prompt or typed answer is refused as closed. A
-        // plain question keeps the replacement rule (`person_in_effect`).
-        if questions::options_of(question).is_some() {
-            if let Some(e) = closed_now(backend, index, question, "a person's later answer") {
-                refuse(COMMAND, &e);
-            }
+        if let Some(e) = closed_now(backend, index, question, LATER_ANSWER) {
+            refuse(COMMAND, &e);
         }
         return;
     }
@@ -3361,6 +3352,9 @@ fn cite_replaced(
     Ok(())
 }
 
+/// What [`closed_now`] calls a person's answer read from a question prompt.
+const LATER_ANSWER: &str = "a person's later answer";
+
 /// The closed-need refusal, on field `id`, when `question` has an entry in
 /// effect as `index` reads it: `what` (for the message) can't answer it.
 /// Its one owner: [`check_person_open`], the re-checks made under a need's
@@ -3378,8 +3372,15 @@ fn closed_now(
     // session's moot (an inherit, a dismissal or a plain moot) doesn't keep
     // the person's prompt or typed answer out, and reads as overtaken by
     // it. A program's answer isn't a verified one, and gets no such pass.
-    let by_person = matches!(what, "a typed reply" | "a person's later answer");
+    let by_person = matches!(what, "a typed reply" | LATER_ANSWER);
     if by_person && c.kind == "moot" {
+        return None;
+    }
+    // One settlement per need with options: once one counts here, a person's
+    // later prompt answer is refused as closed. A plain question keeps the
+    // replacement rule (`person_in_effect`), so only a withdrawal closes it.
+    if what == LATER_ANSWER && questions::options_of(question).is_none() && c.outcome != "withdrawn"
+    {
         return None;
     }
     Some(DecisionError::invalid(

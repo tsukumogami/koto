@@ -789,7 +789,9 @@ to an id-shaped value, and both say so.
   a session that isn't the question's addressee and doesn't continue it; and a session's
   `answered`, `settled` or `withdrawn` entry aimed at a closed question, with a message naming the
   entry in effect. A person's `answered` answer is taken while the question is in effect, closed
-  or not, since it outranks what closed it. Each refusal exits 2.
+  or not, since it outranks what closed it. A withdrawal is the exception. An answer to a
+  withdrawn question is refused, whether or not the question has options on its record. Each
+  refusal exits 2.
 - **R77.** A question's raiser closes it itself with `koto decisions answer --outcome withdrawn`
   or `--outcome settled`, recorded `--in` the raising session, matched by session id, or a session
   continuing it, with a session decider. A withdrawal needs a reason and takes no evidence. A
