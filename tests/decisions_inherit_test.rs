@@ -2252,3 +2252,27 @@ fn a_pick_on_a_question_waits_for_one_being_written_on_its_replacement() {
     assert_eq!(on_old.code, 2, "{}\n{}", on_old.stdout, on_old.stderr);
     assert_eq!(on_old.json()["reason"], "replacement_answered");
 }
+
+/// A pick on the replacement of a question that was answered first cites that
+/// answer and is the one in effect on the replacement. The original keeps
+/// showing the answer it got.
+#[test]
+fn a_pick_on_a_replacement_cites_the_answer_its_original_got_first() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    env.finish("cpw");
+    let item = ok_json(env.inherit(&old.identity, "cp", &[]));
+    let new = item["item_identity"].as_str().unwrap();
+    let first = ok_json(pick(&env, "cpw", &old.identity, "first"));
+    let second = ok_json(pick(&env, "cp", new, "second"));
+    assert_eq!(
+        second["decision"]["basis"],
+        serde_json::json!([{"session": "desk", "id": first["id"]}]),
+        "{second}"
+    );
+    let on_new = env.history(new);
+    assert_eq!(on_new["answer"]["id"], second["id"], "{on_new}");
+    assert_eq!(on_new["through_original"], Value::Null, "{on_new}");
+    let on_old = env.history(&old.identity);
+    assert_eq!(on_old["answer"]["id"], first["id"], "{on_old}");
+}

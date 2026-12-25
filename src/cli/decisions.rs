@@ -3369,20 +3369,19 @@ fn check_closing(
 }
 
 /// Add to `basis` the person answer in effect on `question` as `index` reads
-/// it, which the answer being written replaces. Nothing to add when there is
-/// none or `basis` already names it; refused when `basis` has no room for it.
+/// it, which the answer being written replaces: its own, or else the one that
+/// closes it through a question it was adopted from. Nothing to add when there
+/// is none or `basis` already names it; refused when `basis` has no room for
+/// it.
 fn cite_replaced(
     backend: &Backend,
     index: &Index,
     question: &DecisionBody,
     basis: &mut Vec<BasisRef>,
 ) -> Result<(), DecisionError> {
-    let Some(prev) = crate::decisions::questions::person_in_effect(
-        index,
-        backend,
-        &question.session.id,
-        &question.id,
-    ) else {
+    use crate::decisions::questions;
+    let own = questions::person_in_effect(index, backend, &question.session.id, &question.id);
+    let Some(prev) = own.or_else(|| questions::adopted_closed(index, backend, question)) else {
         return Ok(());
     };
     if basis
