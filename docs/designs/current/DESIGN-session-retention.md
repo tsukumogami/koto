@@ -970,8 +970,9 @@ also uses), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
 cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
 own tick's scripts make go to the spool as well, so its log doesn't grow with
-them. A script run under other store settings than its session's is an
-exception: the spool drops such a read and the log takes it, so it is logged.
+them. A script whose settings name no bucket, or another one, while its session
+is kept in a bucket is an exception: the spool drops such a read and the log
+takes it, as before koto#1240, so it is logged.
 And one read is logged when the log's last entry is more than two
 minutes old: a requester's second wake, an import's source and a session's
 shown liveness are judged by the log's last entry, and a script that only reads
@@ -1475,8 +1476,8 @@ timeout = "10s"
    elsewhere.
 3. **Read.** `context get/exists` log in the read session only for a script
    its own tick runs, and only when the log's last entry is more than two
-   minutes old or in the future, or the script runs under other store
-   settings; a read from an agent session that doesn't hold the read session
+   minutes old or in the future, or the session is kept in a bucket and the
+   script's settings name no bucket or another one; a read from an agent session that doesn't hold the read session
    goes into the reader's anchor, and every other read into this host's read
    spool.
 4. **Terminal.** The tick keeps a session that raised an open question

@@ -862,7 +862,8 @@ anchor when `KOTO_ANCHOR` names another agent session's anchor, and in this
 host's read spool otherwise, including when the anchor is the session's own.
 A read a gate script makes of its own session goes to the spool too, unless the
 session's log has been quiet for two minutes: then it is logged there, so the
-session stays active. When a
+session stays active. It is logged there too when the session is kept in a
+bucket and the script's settings name no bucket or another one. When a
 transition's assigned value never reached the store, a read answers it from
 the session's log without storing it; the session's own next `koto next`
 stores it.

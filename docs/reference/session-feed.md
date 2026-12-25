@@ -1744,7 +1744,9 @@ host-local read spool beside the session (see the table below), which the run
 journal's `context_reads` records fold in and
 `koto::session::read_spool::read` reads back. The exception is a read the
 session's own tick makes when the log's last entry is more than two minutes
-old, or under other store settings than the session's: it is logged in the session, as a `reader: "cli"` event, and not spooled.
+old, or when the session is kept in a bucket and the script's settings name no
+bucket or another one: it is logged in the session, as a `reader: "cli"` event,
+and not spooled.
 So these events say that a script was still reading, not how often. koto 0.61
 and earlier logged every read a gate script made of its session; the event
 means what it always did. No field or event type changed, so `schema_version` stays 1 under
@@ -1806,7 +1808,7 @@ environment:
 
 | Reader's anchor | Where the `context_read` goes |
 |---|---|
-| Any, when the command runs inside the read session's own tick (a gate script or default action reading its own session) | No log: the reading host's read spool, as the last row. A script may read every key many times over, and the session's log doesn't grow with it. When the log's last entry is more than two minutes old (or lies in the future), the read goes into the log instead, so a script that only reads keeps its session active. So does every read of a script run under other store settings than its session's, which the spool doesn't take. |
+| Any, when the command runs inside the read session's own tick (a gate script or default action reading its own session) | No log: the reading host's read spool, as the last row. A script may read every key many times over, and the session's log doesn't grow with it. When the log's last entry is more than two minutes old (or lies in the future), the read goes into the log instead, so a script that only reads keeps its session active. So does every read of a script whose settings name no bucket, or another one, while its session is kept in a bucket; the spool doesn't take those. |
 | Names an existing anchor that is the session read, or that holds the session read (the session read carries `koto/links/held-by/<anchor>`) | No log: the reading host's read spool, as the last row. The read is the session's own agent session's, but it runs outside the session's tick, so the session read stays byte-identical. |
 | Names an existing anchor otherwise | The reader's anchor, with `session` naming the session read. The session read stays byte-identical. |
 | Unset, or names no anchor in the local store | No log: the reading host's read spool, `context-reads.jsonl` beside the read session's local copy. The session read stays byte-identical. |
@@ -3692,8 +3694,8 @@ Default thresholds: active window 5m, stalled 2h, abandoned 7d.
 
 Activity is an event in the session's log. A read in the read spool isn't one,
 but koto logs a read by the session's own script whenever the log has been
-quiet for more than two minutes, so a long tick whose script keeps reading
-context stays active. A read made just before the two minutes are up goes to the
+quiet for more than two minutes, so a long tick whose script reads context at
+least every two minutes stays active. A read made just before the two minutes are up goes to the
 spool, so the log can go without an entry for two minutes plus the time to the
 script's next read. A requester's second wake is judged by the log too, after
 `request_store.stale_dispatch_timeout_seconds` (600 by default): when that time

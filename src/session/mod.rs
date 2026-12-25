@@ -909,7 +909,8 @@ pub trait SessionBackend: Send + Sync {
     /// Append a `context_read` that its reader already judged to be `id`'s
     /// own (the CLI's `read_log_target` answered `Session`: the read ran in
     /// `id`'s own tick) to `id`'s log. The CLI logs such a read only when
-    /// the log has been quiet for a while, and spools the others.
+    /// the log has been quiet for a while or the spool wouldn't take it, and
+    /// spools the others.
     ///
     /// [`SessionBackend::append_event`] on the cloud backend keeps a read
     /// made outside `id`'s own tick out of the log, in the read spool, since

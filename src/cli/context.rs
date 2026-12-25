@@ -119,8 +119,9 @@ fn assigned_value(events: Option<&[Event]>, key: &str) -> Option<String> {
 pub enum ReadLogTarget {
     /// The session read: the read runs inside the session's own tick (a
     /// gate script or default action reading its own session). Its log gets
-    /// it only when the log has been quiet ([`log_is_quiet`]) or the command
-    /// runs under other store settings than the session's, and the read
+    /// it only when the log has been quiet ([`log_is_quiet`]) or the spool
+    /// doesn't take this process's reads
+    /// ([`crate::session::read_spool::takes_from_this_process`]), and the read
     /// spool otherwise.
     Session,
     /// The reader's anchor, naming the session read in the event's
@@ -240,10 +241,9 @@ fn log_cli_read(
             // Into one place or the other, never both, so a visit's fold
             // counts it once. A log that refuses it (an import took the
             // session over, say) warns, and the read is recorded nowhere: an
-            // append can also fail after its line is in. The spool drops a
-            // read made under other store settings than the session's, which
-            // the log takes, so a script run with such settings logs its
-            // reads.
+            // append can also fail after its line is in. The spool drops the
+            // reads of a script that resolved another store than its
+            // session's bucket; the log takes them.
             if log_is_quiet(events, std::time::SystemTime::now())
                 || !crate::session::read_spool::takes_from_this_process(
                     &backend.session_dir(session),

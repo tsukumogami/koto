@@ -18,7 +18,9 @@
 //! log per read a long run's log outgrew what koto reads of another
 //! session. The log keeps the reads koto makes itself (a gate's, a result
 //! map's, a decider's) and, so that a script that only reads doesn't make
-//! its session look idle, the few of its reads that find the log quiet.
+//! its session look idle, the few of its reads that find the log quiet. It
+//! also takes a script's reads that this spool drops
+//! ([`takes_from_this_process`]).
 //!
 //! There are two writers: `koto context get` and `exists` spool these reads
 //! themselves (`src/cli/context.rs`), on both backends, and the cloud
@@ -111,9 +113,12 @@ struct SpoolHead {
 }
 
 /// Whether [`append`] writes what this process reads of the session whose
-/// local directory is `session_dir`. A read from a process whose store isn't
-/// the session's is of a copy only this host holds: it is served, but leaves
-/// the directory as it was, so nothing here makes the copy look current.
+/// local directory is `session_dir`, by the rule of
+/// [`crate::session::store_context::check_session_dir`]: not for a session
+/// kept in a bucket when this process resolved the local store or another
+/// bucket. Such a read is of a copy only this host holds: it is served, and
+/// spooling it would make the copy look current. A read by the session's own
+/// tick goes to the log instead, which takes it (`src/cli/context.rs`).
 pub fn takes_from_this_process(session_dir: &Path) -> bool {
     let session = session_dir
         .file_name()
