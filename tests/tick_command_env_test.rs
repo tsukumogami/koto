@@ -19,6 +19,8 @@ mod host_session;
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/run_locks.rs"]
+mod run_locks;
 
 use assert_cmd::Command;
 use assert_fs::TempDir;
@@ -492,10 +494,9 @@ fn a_relaunch_on_an_unflagged_tick_gets_the_recorded_environment() {
         ],
     );
     assert!(first.success, "{}", first.stderr);
-    wait_for(
-        &env.runs("wf")[0].join("result.json"),
-        Duration::from_secs(20),
-    );
+    let run_dir = env.runs("wf")[0].clone();
+    wait_for(&run_dir.join("result.json"), Duration::from_secs(20));
+    run_locks::wait_for_runner_exit(&run_dir);
 
     // The failure is read, then the next tick starts a new run.
     let failed = env.next(&[], "wf", &[]);
