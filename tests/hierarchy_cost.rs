@@ -9,9 +9,11 @@
 //! nothing in it.
 //!
 //! A release build adds 10,000 unrelated sessions and holds the query to
-//! its stated bound (DESIGN-session-retention.md, Decision 3); a debug build
-//! adds 300 and checks only the answer and the bodies opened, so the
-//! default suite stays fast, as `tests/retention_cost.rs` does.
+//! its stated bound (DESIGN-session-retention.md, Decision 3): a multiple of
+//! what a plain read of the same store takes in the same run, so a slow
+//! machine slows both. A debug build adds 300 and checks only the answer and
+//! the bodies opened, so the default suite stays fast, as
+//! `tests/retention_cost.rs` does.
 
 #![cfg(unix)]
 
@@ -22,6 +24,7 @@ mod koto_command;
 #[path = "support/prompt_fixture.rs"]
 mod prompt_fixture;
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
@@ -66,9 +69,20 @@ const UNRELATED: usize = if RELEASE { 10_000 } else { 300 };
 #[cfg(target_os = "linux")]
 const WATCHED: usize = 200;
 
-/// The stated bound on the query at 10,000 unrelated sessions, about
-/// three times what a quiet machine takes for it.
-const QUERY_BOUND: Duration = Duration::from_millis(2_500);
+/// How many times the query and the calibration read are each timed, in
+/// turn. The fastest of each is compared, so one run the machine slowed
+/// decides nothing (koto#1179).
+const ROUNDS: usize = 3;
+
+/// The most the query may take at 10,000 unrelated sessions, as a multiple
+/// of [`calibrate`] on the same store. It takes 2.6 to 2.8 times that on
+/// four quiet cores and up to 3.0 with twelve busy loops on them, where its
+/// own time triples. One more scan of the whole store takes it to 4.3, a
+/// second one to 6.1.
+///
+/// The first query reads a store nothing has read yet and is the slowest, so
+/// a slowdown of that run alone doesn't fail the test.
+const MOST_TIMES_CALIBRATION: f64 = 4.5;
 
 /// Each unrelated session's decision bodies carry this much rationale,
 /// just under the 4,096 bytes a recorded reason may hold.
@@ -445,6 +459,39 @@ fn ask(store: &Store) -> Answer {
     }
 }
 
+/// The calibration read: the least a light scan of the store under `base`
+/// can do, written with the standard library alone, so a change to koto
+/// can't change its cost. For each session it reads and parses the log's
+/// first line and lists everything under `ctx/koto/`, opening no file there.
+/// Returns how long it took and how many sessions it read.
+fn calibrate(base: &Path) -> (Duration, usize) {
+    fn list(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                list(&entry.path());
+            }
+        }
+    }
+    let started = Instant::now();
+    let mut sessions = 0;
+    for entry in std::fs::read_dir(base).unwrap() {
+        let dir = entry.unwrap().path();
+        let name = dir.file_name().unwrap().to_str().unwrap();
+        let log = std::fs::File::open(dir.join(format!("koto-{name}.state.jsonl"))).unwrap();
+        let mut header = String::new();
+        BufReader::new(log).read_line(&mut header).unwrap();
+        let header: Value = serde_json::from_str(&header).unwrap();
+        assert_eq!(header["workflow"], *name);
+        list(&dir.join("ctx/koto"));
+        sessions += 1;
+    }
+    (started.elapsed(), sessions)
+}
+
 #[test]
 fn the_hierarchy_read_does_not_grow_with_unrelated_sessions() {
     let store = Store::new();
@@ -465,7 +512,18 @@ fn the_hierarchy_read_does_not_grow_with_unrelated_sessions() {
             .collect();
         (Opens::watch(&dirs), dirs.len())
     };
-    let beside = ask(&store);
+    let mut beside = Vec::new();
+    let mut calibration = Vec::new();
+    for _ in 0..ROUNDS {
+        beside.push(ask(&store));
+        let (took, sessions) = calibrate(&store.base);
+        assert_eq!(
+            sessions,
+            5 + UNRELATED,
+            "the calibration read every session"
+        );
+        calibration.push(took);
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -483,21 +541,29 @@ fn the_hierarchy_read_does_not_grow_with_unrelated_sessions() {
         v.as_object_mut().unwrap().remove("now");
         v
     };
-    assert_eq!(
-        answer(&beside),
-        answer(&alone),
-        "unrelated sessions changed the hierarchy's answer"
-    );
+    for m in &beside {
+        assert_eq!(
+            answer(m),
+            answer(&alone),
+            "unrelated sessions changed the hierarchy's answer"
+        );
+    }
 
+    let took: Vec<Duration> = beside.iter().map(|m| m.took).collect();
+    let query = *took.iter().min().unwrap();
+    let least = *calibration.iter().min().unwrap();
+    let times = query.as_secs_f64() / least.as_secs_f64();
     eprintln!(
-        "hierarchy cost: {UNRELATED} unrelated sessions; alone {:?}; beside them {:?}",
-        alone.took, beside.took
+        "hierarchy cost: {UNRELATED} unrelated sessions; alone {:?}; beside them {took:?}; \
+         calibration {calibration:?}; fastest over fastest {times:.2}",
+        alone.took
     );
     if RELEASE {
         assert!(
-            beside.took < QUERY_BOUND,
-            "the query took {:?} beside {UNRELATED} unrelated sessions, over its {QUERY_BOUND:?} bound",
-            beside.took
+            times < MOST_TIMES_CALIBRATION,
+            "the query's fastest run took {query:?} beside {UNRELATED} unrelated sessions, \
+             {times:.2} times the {least:?} of the fastest calibration read of the same store, \
+             over its bound of {MOST_TIMES_CALIBRATION} (queries {took:?}; calibration {calibration:?})"
         );
     }
 }
