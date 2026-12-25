@@ -584,10 +584,10 @@ GUARD
 # A KOTO_SESSION_* name that koto gains later has to be added to the empty ones
 # and to CALLERS_NAMES in run-evals_test.sh; until then the guard refuses to
 # start koto where a settings file sets it. Any other name that chooses koto's
-# store, decider or authority has to be added in three scripts and three lists:
+# store, decider or authority has to be added in three places in two scripts:
 # here, in the guard's pattern in write_guard and in without-session-env.sh; and
-# in CALLERS_NAMES, in the names tests/verification_map_env.rs tests
-# (ANCHOR_NAMES has the anchors and the authority) and in the names that
+# in three lists: CALLERS_NAMES, the names tests/verification_map_env.rs tests
+# (ANCHOR_NAMES has the anchors and the authority) and the names that
 # .claude/shirabe-extensions/work-on.md says the script removes.
 session_env() {
   SESSION_ENV=(

@@ -15,10 +15,10 @@
 #   silent     leaves an empty transcript and grades nothing
 #   stray      grades the first eval and a directory no eval defines
 #   errored    runs a command, then ends in an error result, grading nothing
-# Every kind that runs commands and ends without an error leaves an output file
-# for both agents of each eval, graded or not; only stray leaves none for the
-# second. STUB_NO_OUTPUT and STUB_EMPTY_OUTPUT name, as <skill>/<eval>/<side>,
-# the one that leaves no file, or an empty one.
+# Every kind that runs commands and ends without an error, except plan, leaves
+# an output file for both agents of each eval, graded or not; only stray leaves
+# none for the second. STUB_NO_OUTPUT and STUB_EMPTY_OUTPUT name, as
+# <skill>/<eval>/<side>, the one that leaves no file, or an empty one.
 # STUB_RUN names a script the stub runs the way a session runs a command: with
 # the environment it was started in, then, with STUB_SETTINGS=1, the env block of
 # the checkout's settings file, then the one of --settings on top. That order is
@@ -845,12 +845,12 @@ else not_ok "any other EVAL_KEEP_SCRATCH removes the folder"; fi
 export STUB_RUN="$WORK/look.sh"
 mkdir "$WORK/relative" "$WORK/it's a \$folder"
 for tmp in relative "$WORK/it's a \$folder"; do
-  OLD_TMPDIR=${TMPDIR-}
+  OLD_TMPDIR=$TMPDIR
   export TMPDIR="$tmp"
   cd "$WORK" || exit 1
   run_in_repo skill-a
   cd - >/dev/null || exit 1
-  if [ -n "$OLD_TMPDIR" ]; then TMPDIR="$OLD_TMPDIR"; else unset TMPDIR; fi
+  TMPDIR="$OLD_TMPDIR"
   case "$(last_logged koto_home)" in
     /*) ok "koto's home is an absolute path with TMPDIR=$(basename "$tmp")" ;;
     *) not_ok "koto's home is an absolute path with TMPDIR=$(basename "$tmp")" "$(last_logged koto_home)" ;;
