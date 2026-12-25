@@ -160,6 +160,44 @@ impl Here {
         found[0].clone()
     }
 
+    /// Take the child's pointers out of the bucket, so that only the links
+    /// on this machine lead to it.
+    fn unlink(&self) {
+        let (prefix, top, child) = (&self.prefix, &self.top, &self.child);
+        let holds = format!("{prefix}/{top}/ctx/koto/holds/{prefix}/{child}");
+        self.s3.remove(&pointer_key(prefix, top, prefix, child));
+        self.s3.remove(&holds);
+    }
+
+    /// The child is named unread until a command brings the copy here up to
+    /// date, and is read after that. Returns that read.
+    fn assert_unread_until_status(&self) -> Value {
+        self.unlink();
+        self.assert_unread();
+        let out = self.a.run(&["status", &self.child]);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        self.unlink();
+        let read = self.a.fleet_read(&self.top);
+        assert_eq!(read["unread"], json!([]), "{read}");
+        read
+    }
+
+    /// Replace the child on another machine, and return that machine.
+    fn replaced_elsewhere(&self) -> Home {
+        let b = self.other_machine();
+        // The version floor a replace needs, in effect for an hour.
+        let floor = "koto-floor.v1.0.1.0";
+        self.s3.put(floor, b"{}");
+        let since = SystemTime::now() - Duration::from_secs(3600);
+        self.s3.set_last_modified(floor, since);
+        let out = b.run_env(
+            &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+            &["session", "replace", &self.child],
+        );
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        b
+    }
+
     /// Another machine working in the same workspace directory.
     fn other_machine(&self) -> Home {
         let mut b = Home::new(&self.s3, "machine-b");
@@ -462,16 +500,7 @@ fn a_held_workflow_is_read_from_disk_until_another_machine_goes_on() {
 #[test]
 fn a_session_another_machine_replaced_is_followed_to_its_successor() {
     let h = here_held();
-    let b = h.other_machine();
-    // The version floor a replace needs, in effect for an hour.
-    let floor = "koto-floor.v1.0.1.0";
-    h.s3.put(floor, b"{}");
-    h.s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
-    let out = b.run_env(
-        &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
-        &["session", "replace", &h.child],
-    );
-    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let b = h.replaced_elsewhere();
     let asked = b.ask(&h.child, "after the replace", "person:owner");
 
     let read = h.a.fleet_read(&h.top);
@@ -531,6 +560,47 @@ fn a_session_reached_by_local_links_is_checked_against_the_bucket() {
         "{read}"
     );
     assert_eq!(h.gate().0, Some(1));
+}
+
+// A copy here that can't say which records are the session's is named in
+// `unread`: the next three tests.
+
+#[test]
+fn a_copy_of_another_session_is_named_unread() {
+    let h = here_held();
+    // Another machine removed the session and started one of the same name.
+    let asked = h.elsewhere(|h| {
+        h.a.ok(&["session", "cleanup", &h.child]);
+        h.a.held(&h.child, &h.top);
+        h.a.ask(&h.child, "in the new one", "person:owner")
+    });
+    let read = h.assert_unread_until_status();
+    assert_eq!(identities(&read), [asked], "{read}");
+}
+
+#[test]
+fn a_copy_from_before_a_takeover_is_named_unread() {
+    let h = here_held();
+    let log = String::from_utf8(h.s3.object(&h.state_key()).unwrap()).unwrap();
+    let (header, events) = log.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    header["absorbed"] = json!([{
+        "session_id": "11111111-1111-4111-8111-111111111111",
+        "name": "earlier",
+        "kind": "replaced",
+    }]);
+    let log = format!("{header}\n{events}");
+    h.s3.put(&h.state_key(), log.as_bytes());
+    h.assert_unread_until_status();
+    assert_eq!(h.gate().0, Some(0));
+}
+
+#[test]
+fn a_copy_of_a_replaced_session_is_named_unread() {
+    let h = here_held();
+    h.replaced_elsewhere();
+    h.unlink();
+    h.assert_unread();
 }
 
 #[test]
