@@ -313,6 +313,15 @@ rather than merely stale. Point `~/.koto/` at local storage.
 
 Both are documented limitations rather than silent gaps.
 
+## Derived state: `~/.koto/sessions/.changes`
+
+One file for the whole host, mode 0600, that gains a JSON line each time koto
+writes a decision record, a wait, a mode, a link between sessions or a run's
+log, so a program showing koto's answers can ask again when one changed. A
+line is never an answer and one can be lost. koto cuts the file back to nothing
+at 256 KiB, and it's safe to delete: the next write makes it again. The format
+is in `src/engine/change_signal.rs`.
+
 ## Derived state: `~/.koto/wakes/`
 
 One file per session name, rung whenever a leg that session may be

@@ -929,6 +929,20 @@ fn publish(
     if let Ok(d) = std::fs::File::open(&parent) {
         let _ = d.sync_all();
     }
+    // Copies and markers change no read of what's open, so only the two
+    // areas that hold decision records are noted.
+    let noted = match Area::of_key(key) {
+        Some((Area::Decisions, _)) => Some(None),
+        Some((Area::Aimed(target), _)) => Some(Some(target)),
+        _ => None,
+    };
+    if let Some(target) = noted {
+        crate::engine::change_signal::note(
+            session_dir,
+            crate::engine::change_signal::Kind::Need,
+            target.as_deref(),
+        );
+    }
     Ok(())
 }
 

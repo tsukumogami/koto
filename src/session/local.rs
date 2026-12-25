@@ -145,6 +145,7 @@ impl LocalBackend {
             crate::telemetry::before_session_removal(&dir);
             crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
             fs::remove_dir_all(&dir)?;
+            crate::engine::change_signal::note_removed(&dir);
         }
         Ok(())
     }
@@ -530,6 +531,11 @@ impl SessionBackend for LocalBackend {
                 // under this name is the new one, whatever an earlier
                 // session of the name it read and removed carried.
                 crate::session::id_check::created_id(&target, &header.session_id);
+                crate::engine::change_signal::note(
+                    &session_dir,
+                    crate::engine::change_signal::Kind::Run,
+                    None,
+                );
                 // The lock every tick of the session holds shared, created
                 // empty now so a tick never has to add it to the session's
                 // directory. Only after the state file landed: an init that

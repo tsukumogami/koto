@@ -786,7 +786,13 @@ fn store_file<S: ContextStore + SessionBackend + ?Sized>(
         ModeError::StoreUnreadable(format!(
             "the mode file of anchor '{anchor}' can't be written: {e:#}"
         ))
-    })
+    })?;
+    crate::engine::change_signal::note(
+        &store.session_dir(anchor),
+        crate::engine::change_signal::Kind::Mode,
+        None,
+    );
+    Ok(())
 }
 
 /// Take `anchor`'s family lock, waiting at most [`LOCK_WAIT`].

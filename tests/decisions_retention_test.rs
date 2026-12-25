@@ -554,15 +554,16 @@ impl Env {
         snapshot_dir(&self.root)
     }
 
-    /// [`Env::snapshot_all`] less session `removed`'s directory and the
-    /// wakes directory: what a forced removal of `removed` must leave
-    /// byte-identical.
+    /// [`Env::snapshot_all`] less session `removed`'s directory, the
+    /// wakes directory and the signal file, which gains a line: what a
+    /// forced removal of `removed` must leave byte-identical.
     fn snapshot_except(&self, removed: &str) -> BTreeMap<PathBuf, Vec<u8>> {
         let gone = Path::new("sessions").join(removed);
         let wakes = Path::new("home").join("wakes");
+        let signals = Path::new("sessions").join(".changes");
         self.snapshot_all()
             .into_iter()
-            .filter(|(p, _)| !p.starts_with(&gone) && !p.starts_with(&wakes))
+            .filter(|(p, _)| !p.starts_with(&gone) && !p.starts_with(&wakes) && *p != signals)
             .collect()
     }
 

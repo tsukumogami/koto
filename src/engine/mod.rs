@@ -7,6 +7,7 @@ pub mod audit;
 pub mod background;
 pub mod batch_validation;
 pub mod caps;
+pub mod change_signal;
 #[cfg(unix)]
 pub mod claim;
 pub mod clear_on_entry;

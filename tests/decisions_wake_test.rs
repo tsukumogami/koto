@@ -520,7 +520,7 @@ fn an_answer_writes_nothing_in_the_asker_and_its_wake_carries_nothing() {
         "session:zed-answerer",
     );
     // The answering session's own directory may change; nothing else but
-    // the asker's wake file may.
+    // the asker's wake file and the signal file may.
     let skip = [env.sessions.join("zed-answerer")];
     let before_all = snapshot_tree(&env.root, &skip);
     let before = env.snapshot("asker");
@@ -537,7 +537,10 @@ fn an_answer_writes_nothing_in_the_asker_and_its_wake_carries_nothing() {
         .collect();
     assert_eq!(
         changed,
-        BTreeSet::from([PathBuf::from("home/wakes/asker")]),
+        BTreeSet::from([
+            PathBuf::from("home/wakes/asker"),
+            PathBuf::from("sessions/.changes"),
+        ]),
         "paths outside the answering session that changed"
     );
 

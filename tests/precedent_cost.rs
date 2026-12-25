@@ -274,7 +274,11 @@ fn reads(store: &Store, backend: &str, command: &dyn Fn(&[&str]) -> std::process
 fn the_question_reads_answer_within_their_bound_and_ask_nothing_of_the_bucket() {
     let env = Env::cloud_copy();
     let store = build(&env);
-    let sessions = std::fs::read_dir(env.sessions()).unwrap().count();
+    // The folders alone: the signal file sits beside them.
+    let sessions = std::fs::read_dir(env.sessions())
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().is_dir())
+        .count();
     assert_eq!(sessions, 1 + store.chains * 10);
     assert_eq!(store.person, store.chains / 2);
 

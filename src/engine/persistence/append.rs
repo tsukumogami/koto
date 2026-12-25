@@ -249,6 +249,7 @@ fn write_event_line(path: &Path, event: &Event, unterminated: bool) -> anyhow::R
         .map_err(|e| anyhow::anyhow!("failed to write event to {}: {:#}", path.display(), e))?;
     file.sync_data()
         .map_err(|e| anyhow::anyhow!("failed to sync state file {}: {}", path.display(), e))?;
+    crate::engine::change_signal::note_event(path, &event.payload);
     Ok(())
 }
 
