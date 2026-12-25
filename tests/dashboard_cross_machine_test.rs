@@ -523,21 +523,59 @@ fn tui_lists_other_machines_blocked_session_marked_with_its_machine() {
     assert_eq!(ours.len(), 1, "B's own session once, unmarked: {lines:#?}");
 }
 
-/// A bucket endpoint that accepts connections and never answers: it reads
-/// nothing and writes nothing, and holds every connection open.
-fn never_answering() -> (String, Arc<AtomicUsize>) {
+/// A bucket endpoint that accepts connections and never answers: it writes
+/// nothing, and holds every connection open.
+struct SilentBucket {
+    endpoint: String,
+    /// How many connections it has accepted.
+    accepted: Arc<AtomicUsize>,
+    held: Arc<Mutex<Vec<std::net::TcpStream>>>,
+}
+
+impl SilentBucket {
+    /// How many of its requests have ended. It answers none, so each of
+    /// these ended because the client gave up on it and closed its side.
+    fn given_up(&self) -> usize {
+        use std::io::{ErrorKind, Read};
+        let ended = |mut stream: &std::net::TcpStream| {
+            stream.set_nonblocking(true).unwrap();
+            // The request's own bytes come before the end of the stream.
+            let mut request = [0; 4096];
+            loop {
+                match stream.read(&mut request) {
+                    Ok(0) => return true,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return e.kind() != ErrorKind::WouldBlock,
+                }
+            }
+        };
+        self.held
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| ended(s))
+            .count()
+    }
+}
+
+fn never_answering() -> SilentBucket {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let accepted = Arc::new(AtomicUsize::new(0));
-    let count = Arc::clone(&accepted);
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let (count, streams) = (Arc::clone(&accepted), Arc::clone(&held));
     std::thread::spawn(move || {
-        let mut held = Vec::new();
         for stream in listener.incoming().flatten() {
-            held.push(stream);
+            streams.lock().unwrap().push(stream);
             count.fetch_add(1, Ordering::SeqCst);
         }
     });
-    (endpoint, accepted)
+    SilentBucket {
+        endpoint,
+        accepted,
+        held,
+    }
 }
 
 /// What the scripted input below has pressed and what the loop drew after.
@@ -585,18 +623,31 @@ impl EventSource for Script {
 }
 
 /// With a bucket that never answers, the frame after a key press reflects
-/// it within 200 ms, the local rows stay drawn, and neither the feed nor the
-/// Session tab's reads hold the input and render thread.
+/// it, the local rows stay drawn, and neither the feed nor the Session tab's
+/// reads hold the input and render thread.
+///
+/// Two checks tell a held thread from a slow machine. Every frame is drawn,
+/// and the loop ends, while each request made so far still waits for its
+/// answer: a thread held by a read goes on only once that request has given
+/// up, so the test also ends by itself when one is. And the fastest of five
+/// key presses is drawn within 200 ms, in the list and again in the Session
+/// tab: a shorter wait on the bucket delays every one of them, a machine that
+/// stalls only some.
+///
+/// The feed's request gives up after `remote_feed::REQUEST_TIMEOUT` (10 s),
+/// so a correct run that takes that long from its first request fails too.
 #[test]
-fn tui_frame_after_a_key_press_arrives_within_200ms_when_the_bucket_never_answers() {
+fn tui_draws_a_key_press_while_the_bucket_has_not_answered() {
+    use KeyCode::{Char, Tab};
+
     let s3 = FakeS3::start(BUCKET);
     let b = Machine::new(&s3, "machine-b");
     b.start_blocked("mine");
-    let (endpoint, dialled) = never_answering();
+    let silent = never_answering();
 
     let (store, tree) = local_rows(&b);
     assert_eq!(tree.sessions.len(), 1);
-    let bucket = bucket_at(&endpoint);
+    let bucket = bucket_at(&silent.endpoint);
     let feed =
         RemoteFeed::spawn(&bucket, dashboard_data::local_view(&tree), RESCAN_INTERVAL).unwrap();
     // The Session tab's reads go to the dead endpoint too.
@@ -614,54 +665,78 @@ fn tui_frame_after_a_key_press_arrives_within_200ms_when_the_bucket_never_answer
         sessions: Some(loader),
     };
 
-    let probe = Arc::new(Mutex::new(Probe::default()));
-    let mut script = Script {
-        probe: Arc::clone(&probe),
-        dialled: Arc::clone(&dialled),
-        started: Instant::now(),
+    // `j` focuses the first row, and five more follow it. The third Tab
+    // reaches the Session tab, whose read is asked for just before that frame
+    // is drawn, so the five after it are the ones a wait for it delays.
+    let mut keys = vec![Char('j'); 6];
+    keys.extend([Tab; 3]);
+    keys.extend([Char('j'); 5]);
+    let (in_list, after_tabs, count) = (6, 9, keys.len());
+    keys.push(Char('q'));
+    let log = Arc::new(Mutex::new(PressLog::default()));
+    let mut input = Presses {
+        keys,
+        log: Arc::clone(&log),
     };
+    // When the frame after each key was drawn.
+    let mut drawn: Vec<Instant> = Vec::new();
+    let started = Instant::now();
     let shutdown = AtomicBool::new(false);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    let recorder = Arc::clone(&probe);
     run_loop(
         &mut terminal,
         &mut state,
         &mut sources,
-        &mut script,
+        &mut input,
         &SystemClock,
         &shutdown,
         &mut |at, buffer, _| {
-            let mut probe = recorder.lock().unwrap();
-            // The frame drawn right after `j` (step 1) and after the third
-            // Tab (step 5).
-            if probe.step == 1 || probe.step == 5 {
-                probe.frames.push((at, buffer_lines(buffer)));
-                probe.step += 1;
+            let mut log = log.lock().unwrap();
+            assert_eq!(
+                silent.given_up(),
+                0,
+                "the frame after key press {} of {count} came only once a bucket \
+                 request had given up: a read held the input and render thread",
+                log.pressed
+            );
+            if log.awaiting {
+                drawn.push(at);
+                log.frames.push(buffer_lines(buffer));
+                log.awaiting = false;
+                // Each key is pressed as soon as the frame before it is drawn.
+                if drawn.len() == in_list || drawn.len() == count {
+                    let turns = drawn[drawn.len() - 6..].windows(2);
+                    let fastest = turns.map(|t| t[1].duration_since(t[0])).min().unwrap();
+                    assert!(
+                        fastest < Duration::from_millis(200),
+                        "the fastest of the five frames up to key press {} of {count} \
+                         took {fastest:?}: the input and render thread waits on every turn",
+                        log.pressed
+                    );
+                }
+            } else if silent.accepted.load(Ordering::SeqCst) > 0 {
+                // The feed thread is in a request that will never answer.
+                log.ready = true;
+            } else if started.elapsed() > Duration::from_secs(10) {
+                panic!("the feed never dialled the bucket");
             }
         },
     )
     .unwrap();
+    // The turn that quits draws no frame, so it is checked here.
+    assert_eq!(
+        silent.given_up(),
+        0,
+        "the loop quit only once a bucket request had given up: \
+         a read held the input and render thread"
+    );
 
-    let probe = probe.lock().unwrap();
-    assert!(dialled.load(Ordering::SeqCst) > 0, "the bucket was dialled");
-    let pressed_at = |step| {
-        probe
-            .pressed
-            .iter()
-            .find(|(s, _)| *s == step)
-            .map(|(_, at)| *at)
-            .unwrap()
-    };
-    assert_eq!(probe.frames.len(), 2, "a frame after j and after the tabs");
+    let log = log.lock().unwrap();
+    assert_eq!(log.frames.len(), count, "every key drew a frame");
 
     // After `j`: the first row is focused, so the detail pane is titled
     // with it; the local row is drawn.
-    let (at, lines) = &probe.frames[0];
-    let waited = at.duration_since(pressed_at(1));
-    assert!(
-        waited < Duration::from_millis(200),
-        "frame after j took {waited:?}"
-    );
+    let lines = &log.frames[0];
     assert!(lines[0].contains(" mine "), "focused: {:?}", lines[0]);
     assert!(
         lines
@@ -672,13 +747,7 @@ fn tui_frame_after_a_key_press_arrives_within_200ms_when_the_bucket_never_answer
 
     // After the third Tab: the Session tab, still loading or loaded, and
     // the local row still drawn.
-    let (at, lines) = &probe.frames[1];
-    let waited = at.duration_since(pressed_at(5));
-    assert!(
-        waited < Duration::from_millis(200),
-        "frame after Tab took {waited:?}"
-    );
-    let text = lines.join("\n");
+    let text = log.frames[after_tabs - 1].join("\n");
     assert!(
         text.contains("Loading session") || text.contains("State:"),
         "the Session tab: {text}"
@@ -1342,13 +1411,13 @@ fn once_against_a_bucket_that_never_answers_exits_within_15s_with_one_timeout_li
     let s3 = FakeS3::start(BUCKET);
     let b = Machine::new(&s3, "machine-b");
     b.start_blocked("mine");
-    let (endpoint, dialled) = never_answering();
+    let silent = never_answering();
 
-    let (out, took) = b.once_at(&endpoint, &["--all"]);
+    let (out, took) = b.once_at(&silent.endpoint, &["--all"]);
     println!("--once against a bucket that never answers took {took:?}");
     assert!(took < Duration::from_secs(15), "took {took:?}");
     assert_local_rows_and_note(&out, "timeout");
-    assert_eq!(dialled.load(Ordering::SeqCst), 1, "asked once");
+    assert_eq!(silent.accepted.load(Ordering::SeqCst), 1, "asked once");
 }
 
 /// With one of three workspace prefixes answering 500 on its listing, B's
