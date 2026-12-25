@@ -242,8 +242,10 @@ static PENDING: Mutex<Pending> = Mutex::new(Pending(BTreeMap::new()));
 /// this runs on every append, where a warning would bury the command's own
 /// output.
 pub fn note(session_dir: &Path, kind: Kind, raiser: Option<&str>) {
-    // A folder with no session in it is a test's or a staging one.
-    if !holds_session(session_dir) {
+    // A folder with no session in it is a test's or a staging one. A session
+    // inside a staging folder is noted when it's put in place: a file written
+    // beside it would keep the staging folder from being removed.
+    if !holds_session(session_dir) || staged(session_dir) {
         return;
     }
     hold(session_dir, |mark| {
@@ -277,6 +279,18 @@ pub fn note_log(path: &Path, kind: Kind) {
     if own.is_some() && own.as_deref() == path.file_name().and_then(|n| n.to_str()) {
         note(dir, kind, None);
     }
+}
+
+fn staged(session_dir: &Path) -> bool {
+    [Some(session_dir), session_dir.parent()]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.file_name()?.to_str())
+        .any(|name| {
+            [".koto-", ".replace-", ".follow-"]
+                .iter()
+                .any(|p| name.starts_with(p))
+        })
 }
 
 fn holds_session(session_dir: &Path) -> bool {
@@ -588,5 +602,21 @@ mod tests {
         std::fs::create_dir(&at).unwrap();
         note(&dir, Kind::Question, None);
         assert!(at.is_dir());
+    }
+
+    #[test]
+    fn a_session_in_a_staging_folder_leaves_no_file_beside_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        for place in [".koto-staging-x/s1", ".replace-s1-1/s1", ".follow-s1-1/s1"] {
+            let dir = tmp.path().join(place);
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            std::fs::write(dir.join(crate::session::state_file_name(name)), "{}\n").unwrap();
+            note(&dir, Kind::Step, None);
+            assert!(
+                !dir.parent().unwrap().join(CHANGES_FILE).exists(),
+                "{place}"
+            );
+        }
     }
 }
