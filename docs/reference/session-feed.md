@@ -3693,10 +3693,13 @@ Default thresholds: active window 5m, stalled 2h, abandoned 7d.
 Activity is an event in the session's log. A read in the read spool isn't one,
 but koto logs a read by the session's own script whenever the log has been
 quiet for more than two minutes, so a long tick whose script keeps reading
-context stays active. A log that quiet is also what a requester's second wake is
-judged by, after `request_store.stale_dispatch_timeout_seconds` (600 by
-default). Set to about two minutes or less, it can wake a requester again while
-its script reads.
+context stays active. A read made just before the two minutes are up goes to the
+spool, so the log can go without an entry for two minutes plus the time to the
+script's next read. A requester's second wake is judged by the log too, after
+`request_store.stale_dispatch_timeout_seconds` (600 by default): when that time
+is shorter than this gap, the requester can be woken again while its script
+runs. At the default, that takes a script that goes about eight minutes or more
+without reading or logging anything.
 
 ### Filtering and the Receded Set
 

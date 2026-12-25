@@ -182,9 +182,12 @@ to `0.9.x`).
   successor built from a session's log doesn't get its spool, so a visit open
   at that moment loses the earlier ones; and since a spooled read is placed by
   its time, a clock set back can leave one out, and one in the same millisecond
-  as the next visit's start can count twice. With
-  `request_store.stale_dispatch_timeout_seconds` set to about two minutes or
-  less, a requester whose script only reads can be woken again while it runs.
+  as the next visit's start can count twice. While a script only
+  reads, the log can go without an entry for two minutes plus the time to its
+  next read. A requester can be woken again while such a script runs when
+  `request_store.stale_dispatch_timeout_seconds` (600 by default) is shorter
+  than that, and for that long `koto session hierarchy` can show an import's
+  source as migrated, when the bucket can't be read.
   The spool isn't pruned and is read whole when a visit ends. Reads koto makes
   itself (gates, result maps, deciders) stay in the log, logs already written
   read as before, and the feed's `schema_version` stays 1, since no field or

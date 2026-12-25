@@ -1470,9 +1470,10 @@ timeout = "10s"
    `anchor_activity` events in the agent's own anchor; dispatches add
    dispatched-by links in the dispatched session; nothing is written
    elsewhere.
-3. **Read.** `context get/exists` log in the read session only for the
-   session's own agent session; other readers' records go into their own
-   anchors.
+3. **Read.** `context get/exists` log in the read session only for a script
+   its own tick runs, and only when the log has been quiet for two minutes;
+   another agent session's reads go into its own anchor, and every other
+   read into this host's read spool.
 4. **Terminal.** The tick keeps a session that raised an open question
    (`open_question`), one holding a person's verified answer
    (`person_answer`) and any session with an edge (`hierarchy`), an aimed

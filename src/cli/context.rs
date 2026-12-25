@@ -134,8 +134,11 @@ pub enum ReadLogTarget {
 /// How long a session's log goes without an entry before a read by its own
 /// tick's script is logged there. Shorter than every fixed time koto waits
 /// before it takes a session as idle, the shortest being the dashboard's
-/// five minutes, and long enough that reading adds about thirty lines an
-/// hour at most.
+/// five minutes, and long enough that one script's reading adds about thirty
+/// lines an hour at most. A read made just before the two minutes are up is
+/// spooled, so the log can go without an entry for two minutes plus the time
+/// to the script's next read: under four minutes for a script that reads at
+/// least every two.
 const QUIET_LOG: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Whether the last of `events` is more than [`QUIET_LOG`] away from `now`,
