@@ -322,6 +322,30 @@ fn an_index_that_doesnt_answer_in_time_is_named() {
     assert!(begun.elapsed().as_secs() < 25, "{:?}", begun.elapsed());
 }
 
+/// A listing that stops at its first page leaves out what comes after it,
+/// whether that page says there is more or says it is the last one.
+#[test]
+fn an_index_whose_listing_ends_early_is_named() {
+    let s = Shared::holding(&["worker"]);
+    s.answer_there();
+    // A full page of pointers that sort before the answer's. The session
+    // they name holds nothing, so they add nothing to the history.
+    for n in 1..=1000 {
+        let pointer = format!("koto-aimed/{}/{}/{n:012}", s.sid(), s.at("aaa"));
+        s.s3.put(&pointer, b"");
+    }
+    let whole = s.names(&[]);
+    assert_eq!(whole["answer"]["text"], "go left", "{whole}");
+    for truncated in [true, false] {
+        s.s3.clear_faults();
+        let root = format!("koto-aimed/{}/", s.sid());
+        s.s3.end_listing(&root, truncated);
+        let why = "couldn't be read from the bucket: the listing ended before its last page";
+        let cut = s.names(&[[ELSEWHERE, &s.all(), why]]);
+        assert_eq!(cut["open"], true, "truncated={truncated}: {cut}");
+    }
+}
+
 #[test]
 fn an_index_not_marked_complete_is_named_and_what_it_names_still_read() {
     let s = Shared::holding(&["worker"]);

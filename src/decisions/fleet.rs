@@ -3104,8 +3104,8 @@ pub struct Beyond {
 /// as one listing of the bucket's index names them, and whether it names
 /// anything in a form koto can't read.
 #[allow(clippy::type_complexity)]
-fn aimed_pointers(
-    cloud: &crate::session::cloud::CloudBackend,
+fn aimed_pointers<B: FleetBucket>(
+    cloud: &B,
     clock: &Clock,
     target: &str,
 ) -> Result<(BTreeMap<(String, String), BTreeSet<String>>, bool), Miss> {
@@ -3160,8 +3160,8 @@ enum Asked {
 /// this host has a copy of (`here`) is first compared record by record with
 /// `known`, every intact aimed record of this host's by its session id and
 /// own id, and read whole only when that finds a difference.
-fn ask_holder(
-    cloud: &crate::session::cloud::CloudBackend,
+fn ask_holder<B: FleetBucket>(
+    cloud: &B,
     clock: &Clock,
     target: &str,
     ((prefix, holder), ids): (&(String, String), &BTreeSet<String>),
@@ -3226,6 +3226,9 @@ pub fn aimed_beyond(
         return out;
     }
     let clock = Clock::start(DEADLINES);
+    // The store whose listings count only when they are complete. No session
+    // is confirmed in it, so every object is read from the bucket.
+    let cloud = &crate::session::cloud::LocalFirst::new(cloud, MACHINE_NOT_KNOWN);
     let marker = crate::session::cloud::AIMED_INDEX_COMPLETE;
     let mark_unread = match list(cloud, &clock, marker) {
         Ok(listed) => {
