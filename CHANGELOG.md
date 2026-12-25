@@ -164,6 +164,45 @@ to `0.9.x`).
   session's own log should read the run journal's `context_reads` records,
   which fold in spooled reads, or the spool through
   `koto::session::read_spool::read`.
+- **Most reads a session's own scripts make are no longer written to its log
+  or the session feed.** This changes a documented interface: up to 0.61, every
+  `koto context get` or `koto context exists` that a gate script or default
+  action ran on its own session during a tick left a `context_read` event with
+  `reader: "cli"` in the session's log. Now such a read is logged only when the
+  log's last entry is more than two minutes old (or lies in the future), so a
+  long script that only reads still counts as activity, or when the session is
+  kept in a bucket and the script's settings name no bucket or another one, so
+  the log still grows with such a script's reads. Every other one is
+  recorded in the host-local read spool, `context-reads.jsonl` beside the
+  session, as an anchorless read already was. The spool stays on the host that
+  wrote it and is never uploaded, so other machines don't see those reads. A
+  tool that joined such a read to a write by `seq` can join the spooled one by
+  timestamp and hash, whose order isn't certain within one millisecond or after
+  a clock change. The run journal's `context_reads` still count all these
+  reads, with these differences: when a visit's ticks run on two hosts, the
+  host that closes it doesn't count the reads the other host spooled; a
+  successor built from a session's log doesn't get its spool, so a visit open
+  at that moment loses the earlier ones; and since a spooled read is placed by
+  its time, a clock set back can leave one out, and one in the same millisecond
+  as the next visit's start can count twice. While a script only
+  reads, the log can go without an entry for two minutes plus the time to its
+  next read. A requester can be woken again while such a script runs when
+  `request_store.stale_dispatch_timeout_seconds` (600 by default) is shorter
+  than that. And while the bucket can't be read, `koto session hierarchy` can
+  show an import's source as migrated for that long.
+  `koto session import` on another host, or under another name (`--as`) on the
+  same host, can now accept a session while a tick that submitted no evidence
+  is running a script that has only read context: a read kept in the spool
+  isn't a write waiting to be pushed. That tick then ends in
+  `session_migrated`, and the imported copy's next `koto next` evaluates the
+  gate again, so the script can run twice. The import was already accepted
+  when the script read nothing.
+  The spool isn't pruned and is read whole when a visit ends. Reads koto makes
+  itself (gates, result maps, deciders) stay in the log, logs already written
+  read as before, and the feed's `schema_version` stays 1, since no field or
+  event type changed. A run whose scripts poll no longer outgrows what koto
+  reads of another session through its own reads, which made gates that look at
+  it refuse (koto#1240).
 - **The koto-skills plugin now registers a SessionStart hook.**
   `hooks/session-start.sh` runs at every agent session start, resume,
   compaction and `/clear`. With a koto older than the anchor verbs it opens

@@ -12,7 +12,8 @@
 //! with hash H is the write of K with the highest `seq` below the read's whose
 //! hash equals H -- a `context_added` event's `hash`, or the SHA-256 of a
 //! `transitioned` event's assigned string. No match means the writer is
-//! unknown.
+//! unknown. A read in the read spool ([`super::read_spool`]) has no `seq`, so
+//! its join goes by `timestamp` instead.
 //!
 //! Reads and the writes koto logs on its own behalf are best-effort: they go
 //! through [`append_best_effort`], which warns on stderr and never fails the
