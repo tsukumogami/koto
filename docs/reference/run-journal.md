@@ -1012,10 +1012,17 @@ were made in. There is one per distinct state, key, reader and access, up to
 50, and the overflow record after them names no state.
 
 A late count is an upper limit. It can include reads that a visit's own record
-already counted, so never add it to a visit's numbers. That happens where an
-older koto ended visits on this host, since it wrote their reads and left them
-in the spool, and where koto was stopped after writing the records and before
-taking the reads out. No read is in two visits' own counts.
+already counted, so never add it to a visit's numbers. That happens when:
+
+- an older koto ended visits on this host, since it wrote their reads and
+  left them in the spool;
+- koto was stopped after writing the records and before taking the reads out,
+  or couldn't take them out;
+- the journal took only part of a visit's records, on a full disk say, or
+  couldn't be flushed to disk after them. koto then treats the records as not
+  written, and the next visit's end writes the reads again.
+
+No read is in two visits' own counts.
 
 ### `context_reads`
 
@@ -1043,6 +1050,8 @@ taking the reads out. No read is in two visits' own counts.
 - The reads in a log carried in by `koto session import`. An imported
   session's open visit counts only the reads made after the import.
 - Reads still in the spool when the session's local directory is removed.
+- A read an older koto on this host adds to the spool just after a newer one
+  has replaced the file, when it had opened the file before. That read is lost.
 - A visit still open when the session is removed without a `terminal` or
   `cancelled` record.
 - Reads logged by a koto that predates context-read records, in a visit

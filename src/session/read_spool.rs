@@ -85,14 +85,19 @@
 //! - The file's own `flock`: shared for an append, exclusive for the moment
 //!   in which the file is replaced. After getting it an append checks that
 //!   the file is still the one at the path. A read waits at most a second for
-//!   it, and then appends without it.
+//!   it, and then appends without it, as it does where the lock fails.
 //!
 //! Lines go out by a rename over the file, or its removal when nothing is
-//! left, so a crash leaves the old file or the new one. A crash after the
-//! journal write and before the rename leaves lines that are journaled, and
-//! the next visit's end writes them again, as late. That is why a late count
-//! is an upper limit and a visit's own never is. An older koto appends
-//! without a lock; what it wrote to the replaced file is carried over.
+//! left, so a crash leaves the old file or the new one. Lines can stay here
+//! though their records are in the journal: after a crash between the journal
+//! write and the rename, when the rename fails, and when the journal took
+//! only part of the batch or its flush to disk failed, which counts as not
+//! written. The next visit's end then writes them again, as late. That is why
+//! a late count is an upper limit and a visit's own never is.
+//!
+//! An older koto appends without a lock. What it wrote to the replaced file
+//! by the time of the swap is carried over; a line it writes to that file
+//! later, having opened it before, is lost.
 //!
 //! Without `flock` (not unix) lines are neither summed nor taken out.
 
@@ -117,7 +122,8 @@ const CONTEXT_READ: &str = "context_read";
 const READS_SUM: &str = "context_reads_sum";
 
 /// The file the lines that stay are written to before it replaces the spool.
-/// One left by a crash is overwritten by the next.
+/// It is gone when the command returns: renamed, or removed when that fails.
+/// One left by a crash is overwritten or removed the next time lines go out.
 #[cfg(unix)]
 const REPLACEMENT_FILE: &str = "context-reads.jsonl.tmp";
 
@@ -340,34 +346,44 @@ pub fn append(session_dir: &Path, timestamp: &str, payload: &EventPayload) -> an
 
 /// The spool at `path`, created when missing, open for one append and locked
 /// against its replacement until it is dropped. Unlocked when the lock
-/// didn't come within [`LOCK_WAIT`].
+/// didn't come within [`LOCK_WAIT`] or can't be had at all.
 fn open_to_append(path: &Path) -> std::io::Result<File> {
-    let open = || {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    };
     #[cfg(unix)]
-    {
-        let started = std::time::Instant::now();
-        while started.elapsed() < LOCK_WAIT {
-            let file = open()?;
-            if !flock(
-                &file,
-                libc::LOCK_SH,
-                LOCK_WAIT.saturating_sub(started.elapsed()),
-            )? {
-                break;
-            }
-            // Replaced or removed while this waited: the line belongs in the
-            // file that is there now.
-            if crate::session::tick_lock::still_current(&file, path) {
-                return Ok(file);
-            }
+    if let Some(file) = open_locked(path, |file, wait| flock(file, libc::LOCK_SH, wait))? {
+        return Ok(file);
+    }
+    open_spool(path)
+}
+
+fn open_spool(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
+/// The spool at `path` with the lock that `lock` takes, waiting no longer
+/// than it is told. `None` when the append has to do without.
+#[cfg(unix)]
+fn open_locked(
+    path: &Path,
+    lock: impl Fn(&File, std::time::Duration) -> std::io::Result<bool>,
+) -> std::io::Result<Option<File>> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < LOCK_WAIT {
+        let file = open_spool(path)?;
+        // An error (a file system without `flock`, say) is no reason to lose
+        // the read.
+        if !lock(&file, LOCK_WAIT.saturating_sub(started.elapsed())).unwrap_or(false) {
+            break;
+        }
+        // Replaced or removed while this waited: the line belongs in the
+        // file that is there now.
+        if crate::session::tick_lock::still_current(&file, path) {
+            return Ok(Some(file));
         }
     }
-    open()
+    Ok(None)
 }
 
 /// Ask for `file`'s `flock` `op` every millisecond until `wait` has passed.
@@ -505,14 +521,18 @@ impl Held {
         let mut kept = lines.to_vec();
         self.file.seek(SeekFrom::Start(self.end))?;
         self.file.read_to_end(&mut kept)?;
+        let replacement = self.path.with_file_name(REPLACEMENT_FILE);
         if kept.is_empty() {
-            std::fs::remove_file(&self.path)?;
-        } else {
-            let replacement = self.path.with_file_name(REPLACEMENT_FILE);
-            std::fs::write(&replacement, &kept)?;
-            std::fs::rename(&replacement, &self.path)?;
+            // One left by a crash goes first: once the spool is gone, nothing
+            // would come back for it.
+            let _ = std::fs::remove_file(&replacement);
+            return std::fs::remove_file(&self.path);
         }
-        Ok(())
+        std::fs::write(&replacement, &kept)
+            .and_then(|()| std::fs::rename(&replacement, &self.path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&replacement);
+            })
     }
 
     /// Append what reached the replaced file after its last look: an older
@@ -656,6 +676,37 @@ mod tests {
         assert!(left[0].contains("\"key\":\"b\""));
     }
 
+    /// When the new file can't be written, the old one stays whole and nothing
+    /// is left beside it.
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_that_fails_leaves_only_the_old_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
+        let taken = take(dir.path()).unwrap();
+        append(dir.path(), "2026-10-23T10:00:01.000Z", &read_payload("b")).unwrap();
+        // Writing through this link fails: its target's directory is missing.
+        let replacement = dir.path().join(REPLACEMENT_FILE);
+        std::os::unix::fs::symlink(dir.path().join("missing/file"), &replacement).unwrap();
+        taken.clear().unwrap_err();
+        assert!(std::fs::symlink_metadata(&replacement).is_err(), "left");
+        assert_eq!(read(dir.path(), "").len(), 2);
+    }
+
+    /// A replacement left by a koto that was killed goes when the spool is
+    /// emptied.
+    #[cfg(unix)]
+    #[test]
+    fn emptying_the_file_removes_a_leftover_replacement() {
+        let dir = tempfile::TempDir::new().unwrap();
+        append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
+        let replacement = dir.path().join(REPLACEMENT_FILE);
+        std::fs::write(&replacement, "half a li").unwrap();
+        take(dir.path()).unwrap().clear().unwrap();
+        assert!(!replacement.exists(), "left");
+        assert!(!dir.path().join(SPOOL_FILE).exists());
+    }
+
     /// Lines appended after the reads were taken stay in the file, and so
     /// does everything when the taken reads are dropped.
     #[cfg(unix)]
@@ -697,6 +748,17 @@ mod tests {
             drop(file);
         });
         assert_eq!(read(dir.path(), "").len(), 1);
+    }
+
+    /// Where the file system has no `flock`, an append does without the lock
+    /// instead of failing, so the read is still recorded.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_that_fails_leaves_the_append_unlocked() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let no_flock = |_: &File, _| Err(std::io::Error::from_raw_os_error(libc::ENOLCK));
+        let opened = open_locked(&dir.path().join(SPOOL_FILE), no_flock);
+        assert!(opened.expect("no error").is_none());
     }
 
     /// Four processes append while one sums the file over and over and one

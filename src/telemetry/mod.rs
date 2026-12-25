@@ -270,7 +270,8 @@
 //! The end of a visit also writes the reads the session's read spool holds
 //! from before the visit, as `context_reads` marked late and without `koto.seq`
 //! or `koto.visit.seq`, and then takes every read out of the spool (see
-//! `context_reads::take_visit`). A batch that couldn't be written leaves them.
+//! `context_reads::take_visit`). A batch that couldn't be written, whole or in
+//! part, leaves them, and the next visit's end writes them all as late.
 //!
 //! ## Failure
 //!
