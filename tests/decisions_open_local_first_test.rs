@@ -401,7 +401,7 @@ fn a_session_that_fills_its_last_page_exactly_is_confirmed() {
 }
 
 #[test]
-fn an_entry_not_yet_pushed_counts_though_the_log_is_the_buckets() {
+fn a_record_the_bucket_lacks_leaves_the_copy_unconfirmed() {
     let h = here();
     let asked = h.a.ask(&h.child, "closed here", "person:owner");
     let before = h.s3.keys_under(&h.root());
@@ -420,7 +420,7 @@ fn an_entry_not_yet_pushed_counts_though_the_log_is_the_buckets() {
         "--by",
         "session",
     ]);
-    // The bucket never took the entry; the logs are the same on both sides.
+    // The bucket lacks the entry; the logs are the same on both sides.
     let added: Vec<String> =
         h.s3.keys_under(&format!("{}ctx/", h.root()))
             .into_iter()
@@ -433,8 +433,9 @@ fn an_entry_not_yet_pushed_counts_though_the_log_is_the_buckets() {
     let log = std::fs::read(h.dir().join(format!("koto-{}.state.jsonl", h.child))).unwrap();
     assert_eq!(h.s3.object(&h.state_key()).unwrap(), log);
 
+    // The session is read from the bucket, where the question is open.
     let read = h.a.fleet_read(&h.top);
-    assert_eq!(identities(&read), Vec::<String>::new(), "{read}");
+    assert_eq!(identities(&read), [asked], "{read}");
     h.assert_read_from_the_bucket();
 }
 
