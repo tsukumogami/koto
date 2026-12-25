@@ -17,6 +17,10 @@
 //! drops first. Bind it to a name: `let _ = ModeGuard::set(..)` restores at
 //! once.
 //!
+//! Restore several paths in the reverse of the order they were changed in: a
+//! path can't be restored while the directory that holds it is still hidden.
+//! Separate bindings drop that way, but a `Vec` drops its first guard first.
+//!
 //! Include it from a test file with
 //!
 //! ```ignore

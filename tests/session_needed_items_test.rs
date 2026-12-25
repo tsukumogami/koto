@@ -1116,12 +1116,11 @@ impl Env {
         ]);
     }
 
-    /// Make `name` refuse any copy (`open` false), or take them again.
-    fn takes_copies(&self, name: &str, open: bool) {
+    /// Make `name` refuse any copy until the guard drops.
+    fn refuse_copies(&self, name: &str) -> ModeGuard {
         let area = self.sessions().join(name).join("ctx/koto/children");
         std::fs::create_dir_all(&area).unwrap();
-        let mode = if open { 0o700 } else { 0o500 };
-        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
+        ModeGuard::set(&area, 0o500)
     }
 
     /// The command a session under the workspace is told to deliver with.
@@ -1131,18 +1130,18 @@ impl Env {
 }
 
 /// `cpw`, finished, owing `cp` the copy of a question `cp` has dismissed,
-/// so nothing but the owed copy can keep it; `cp` refuses copies. The
-/// copy's identity and the terminal tick's answer.
-fn finished_owing(env: &Env) -> (String, Value) {
+/// so nothing but the owed copy can keep it; `cp` refuses copies until the
+/// guard drops. The copy's identity, the terminal tick's answer and the guard.
+fn finished_owing(env: &Env) -> (String, Value, ModeGuard) {
     env.init("cp");
     env.child("cp", "cpw");
     let identity = env.raise_owed("cpw");
     env.dismiss_running(&identity, "cp");
-    env.takes_copies("cp", false);
+    let refused = env.refuse_copies("cp");
     let tick = env
         .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
         .json();
-    (identity, tick)
+    (identity, tick, refused)
 }
 
 /// Which of the places that keep a session keep `cpw` for what it owes:
@@ -1206,7 +1205,7 @@ fn an_owed_copy_keeps_its_session_at_every_site_until_ensure_delivers_it() {
         return;
     }
     let env = Env::new();
-    let (identity, tick) = finished_owing(&env);
+    let (identity, tick, refused) = finished_owing(&env);
     let id = identity.as_str();
     let command = env.ensure_command();
     assert_eq!(
@@ -1242,7 +1241,7 @@ fn an_owed_copy_keeps_its_session_at_every_site_until_ensure_delivers_it() {
     assert_eq!(out.json()["owed_copies"], serde_json::json!([id]));
     assert!(env.sessions().join("cpw").exists());
 
-    env.takes_copies("cp", true);
+    drop(refused);
     assert_eq!(env.ensure(&[]).code, 0);
     assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
     env.ok(&["session", "cleanup", "cpw"]);
@@ -1369,7 +1368,7 @@ fn an_owed_copy_goes_with_force() {
         return;
     }
     let env = Env::new();
-    let (identity, _) = finished_owing(&env);
+    let (identity, _, _refused) = finished_owing(&env);
     let out = env.ok(&["session", "cleanup", "cpw", "--force"]);
     assert!(
         out.stderr.contains(&identity) && out.stderr.contains("nothing was delivered"),
@@ -1552,7 +1551,8 @@ fn ensure_exits_non_zero_when_the_receiving_store_refuses_the_write() {
     let read_only: Vec<ModeGuard> = all.iter().map(|d| ModeGuard::set(d, 0o500)).collect();
 
     let out = env.ensure(&[]);
-    drop(read_only);
+    // In reverse, which a Vec's own drop isn't.
+    read_only.into_iter().rev().for_each(drop);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("still owed"), "{}", out.stderr);
     assert_eq!(env.spooled("cpw").len(), 1);
