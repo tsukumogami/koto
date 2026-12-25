@@ -197,12 +197,24 @@ to `0.9.x`).
   `session_migrated`, and the imported copy's next `koto next` evaluates the
   gate again, so the script can run twice. The import was already accepted
   when the script read nothing.
-  The spool isn't pruned and is read whole when a visit ends. Reads koto makes
+  Reads koto makes
   itself (gates, result maps, deciders) stay in the log, logs already written
   read as before, and the feed's `schema_version` stays 1, since no field or
   event type changed. A run whose scripts poll no longer outgrows what koto
   reads of another session through its own reads, which made gates that look at
   it refuse (koto#1240).
+- **A visit's end takes its context reads out of `context-reads.jsonl`
+  ([koto#1240](https://github.com/tsukumogami/koto/issues/1240)).** The file
+  beside a session on this host had no limit and was read whole at every
+  visit's end. Now the reads leave it once they are in the run journal, and
+  past 8 MB within one visit its lines are summed in place. Reads older than
+  the visit that ends (another host ended theirs, or the journal couldn't be
+  written) are written once as `context_reads` records with the new field
+  `koto.context.late`, without `koto.seq` or `koto.visit.seq`. Their count is
+  an upper limit that can include reads already counted, so don't add it to a
+  visit's numbers. The first visit that ends after the upgrade writes what
+  older releases left in the file that way. An older koto on the same host
+  passes over the summed lines, so a visit it ends counts fewer reads.
 - **The koto-skills plugin now registers a SessionStart hook.**
   `hooks/session-start.sh` runs at every agent session start, resume,
   compaction and `/clear`. With a koto older than the anchor verbs it opens

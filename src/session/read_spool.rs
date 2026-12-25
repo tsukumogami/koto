@@ -74,7 +74,7 @@
 //! fold needs to write the record it would have written from the single
 //! lines ([`ReadSum`]). Reads from before the last event that opened or
 //! closed a visit are summed apart from the later ones, so a sum never holds
-//! reads of both. koto 0.62.1 and earlier pass over a sum line.
+//! reads of both. An older koto passes over a sum line.
 //!
 //! # What guards it
 //!
@@ -415,7 +415,7 @@ struct Held {
 }
 
 /// Every read the spool of the session at `session_dir` holds, of whatever
-/// visit. `None` when there is no spool, or when another process that takes
+/// visit. `None` when it holds no line, or when another process that takes
 /// lines out of it held on for a second.
 pub(crate) fn take(session_dir: &Path) -> Option<Taken> {
     #[cfg(unix)]
@@ -447,7 +447,7 @@ impl Taken {
 }
 
 /// Lock the session directory within `wait` and read the spool's whole
-/// lines. `None` when there is no spool or the lock didn't come.
+/// lines. `None` when there are none or the lock didn't come.
 #[cfg(unix)]
 fn hold(session_dir: &Path, wait: std::time::Duration) -> std::io::Result<Option<(Held, String)>> {
     use std::io::Read as _;
@@ -468,6 +468,9 @@ fn hold(session_dir: &Path, wait: std::time::Duration) -> std::io::Result<Option
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+    if bytes.is_empty() {
+        return Ok(None);
+    }
     let held = Held {
         path,
         file,
@@ -482,6 +485,14 @@ impl Held {
     /// Put `lines` where the lines that were read are, keeping what was
     /// appended since. An error leaves the file as it was.
     fn replace(mut self, lines: &[u8]) -> std::io::Result<()> {
+        self.swap(lines)?;
+        self.carry_over()
+    }
+
+    /// The one step of [`replace`](Held::replace) that changes the file. What
+    /// was appended until then is in the new file from the start, so a crash
+    /// right after it loses none of it.
+    fn swap(&mut self, lines: &[u8]) -> std::io::Result<()> {
         use std::io::{Read as _, Seek, SeekFrom};
         if !flock(&self.file, libc::LOCK_EX, LOCK_WAIT)? {
             return Err(std::io::ErrorKind::WouldBlock.into());
@@ -501,11 +512,11 @@ impl Held {
             std::fs::write(&replacement, &kept)?;
             std::fs::rename(&replacement, &self.path)?;
         }
-        self.carry_over()
+        Ok(())
     }
 
-    /// Append what reached the replaced file after its last look: a koto up
-    /// to 0.62.1 that had opened it writes without asking for the lock.
+    /// Append what reached the replaced file after its last look: an older
+    /// koto that had opened it writes without asking for the lock.
     fn carry_over(&mut self) -> std::io::Result<()> {
         use std::io::Read as _;
         let mut more = Vec::new();
@@ -610,7 +621,7 @@ pub fn read(session_dir: &Path, since: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
-    /// A process of koto 0.62.1 or earlier that had the file open when it was
+    /// A process of an older koto that had the file open when it was
     /// replaced writes to the old file, without a lock. Its line is in the new
     /// one afterwards.
     #[cfg(unix)]
@@ -628,6 +639,21 @@ mod tests {
         older.write_all(b"written late\n").unwrap();
         held.carry_over().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "written late\n");
+    }
+
+    /// A crash right after the file was replaced: what was appended since the
+    /// reads were taken is in the new file already.
+    #[cfg(unix)]
+    #[test]
+    fn the_new_file_holds_the_later_lines_from_the_start() {
+        let dir = tempfile::TempDir::new().unwrap();
+        append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
+        let (mut held, _) = hold(dir.path(), LOCK_WAIT).unwrap().unwrap();
+        append(dir.path(), "2026-10-23T10:00:01.000Z", &read_payload("b")).unwrap();
+        held.swap(b"").unwrap();
+        let left = read(dir.path(), "");
+        assert_eq!(left.len(), 1);
+        assert!(left[0].contains("\"key\":\"b\""));
     }
 
     /// Lines appended after the reads were taken stay in the file, and so
@@ -671,6 +697,61 @@ mod tests {
             drop(file);
         });
         assert_eq!(read(dir.path(), "").len(), 1);
+    }
+
+    /// Four processes append while one sums the file over and over and one
+    /// takes its lines out: every read is taken once or still there. Each
+    /// opens the file and the directory for itself, so threads stand for
+    /// processes here.
+    #[cfg(unix)]
+    #[test]
+    fn appends_beside_sums_and_takes_lose_and_repeat_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const WRITERS: u64 = 4;
+        const EACH: u64 = 1_000;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (dir, done, sums) = (dir.path(), AtomicBool::new(false), AtomicU64::new(0));
+        let count = |taken: &Taken| taken.reads.iter().map(|(_, r)| r.reads).sum::<u64>();
+        let mut taken = 0;
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..WRITERS)
+                .map(|w| {
+                    s.spawn(move || {
+                        for _ in 0..EACH {
+                            let key = format!("k{w}");
+                            append(dir, "2026-10-23T10:00:00.000Z", &read_payload(&key)).unwrap();
+                        }
+                    })
+                })
+                .collect();
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    sum_lines(dir).unwrap();
+                    let text = std::fs::read_to_string(dir.join(SPOOL_FILE)).unwrap_or_default();
+                    sums.fetch_add(u64::from(text.contains(READS_SUM)), Ordering::Relaxed);
+                }
+            });
+            let taker = s.spawn(|| {
+                let mut n = 0;
+                while !done.load(Ordering::Relaxed) {
+                    if let Some(t) = take(dir) {
+                        let reads = count(&t);
+                        t.clear().unwrap();
+                        n += reads;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                n
+            });
+            for w in writers {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            taken = taker.join().unwrap();
+        });
+        assert!(sums.into_inner() > 0, "the file was summed on the way");
+        let left = take(dir).map_or(0, |t| count(&t));
+        assert_eq!(taken + left, WRITERS * EACH, "{taken} taken, {left} left");
     }
 
     /// Summing twice, with single reads added in between, gives the counts,

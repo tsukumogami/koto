@@ -267,6 +267,11 @@
 //!   session's `session_started` and a `state_entered` for the state it is
 //!   in, once per imported session.
 //!
+//! The end of a visit also writes the reads the session's read spool holds
+//! from before the visit, as `context_reads` marked late and without `koto.seq`
+//! or `koto.visit.seq`, and then takes every read out of the spool (see
+//! `context_reads::take_visit`). A batch that couldn't be written leaves them.
+//!
 //! ## Failure
 //!
 //! Writing is best-effort. When a record can't be written (a koto home that
@@ -753,7 +758,7 @@ fn journal_lock_wait() -> std::time::Duration {
 /// a batch directly.
 #[cfg(test)]
 fn write(root: &Path, records: &[Record]) {
-    write_within(root, records, journal_lock_wait())
+    write_within(root, records, journal_lock_wait());
 }
 
 /// Append `records` in order to the journal under `root`, as one batch: one
@@ -865,11 +870,9 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
 /// fails, the next visit's end writes them again, as late.
 fn clear_spool(taken: Option<crate::session::read_spool::Taken>, session: &str) {
     if let Some(Err(e)) = taken.map(|t| t.clear()) {
+        let file = crate::session::read_spool::SPOOL_FILE;
         warn_once(&format!(
-            "the context reads of session {session} that were just journaled \
-             couldn't be taken out of {}, so the next visit's end journals them \
-             again, as late: {e}",
-            crate::session::read_spool::SPOOL_FILE
+            "session {session}: journaled context reads are still in {file}: {e}"
         ));
     }
 }

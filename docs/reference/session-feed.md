@@ -1740,9 +1740,10 @@ produced it.
 The log holds the reads koto makes itself: a gate's, a result map's and a
 decider's. A `koto context get` or `exists` made by another agent session is in
 that session's anchor. Every other one, a gate script's included, is in the
-host-local read spool beside the session (see the table below), which the run
-journal's `context_reads` records fold in and
-`koto::session::read_spool::read` reads back. The exception is a read the
+host-local read spool beside the session (see the table below). When a visit
+ends, the run journal's `context_reads` records fold them in and koto takes
+them out of the spool, so `koto::session::read_spool::read` returns only the
+reads since then. The exception is a read the
 session's own tick makes when the log's last entry is more than two minutes
 old, or when the session is kept in a bucket and the script's settings name no
 bucket or another one: it is logged in the session, as a `reader: "cli"` event,
@@ -1818,8 +1819,8 @@ into the session read. The last row closes the cross-session writer koto#412 tra
 read from a shell with no anchor appended to the session it read. A spooled
 read is the same `context_read` payload, with no `session` field and no
 `seq`, on a line of its own with its `timestamp`; the spool isn't part of the
-feed, and koto reads it back only through its one reader, for the run
-journal. The spool holds only the reads made on its own host. Under the cloud backend, a `context_read` some other
+feed, and koto reads it back only for the run journal, taking the lines out
+when a visit ends and summing them in place past 8 MB. The spool holds only the reads made on its own host. Under the cloud backend, a `context_read` some other
 caller appends outside the session's own tick is spooled the same way;
 `koto context get` and `exists` route their reads as the table says on
 both backends. A gate, result-map or decider read always logs in the session it
