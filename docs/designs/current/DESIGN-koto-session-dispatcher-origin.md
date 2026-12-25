@@ -453,7 +453,7 @@ other states, and with `ties` beside it, below. In the dispatched state `dispatc
 `workflow` when it came from a link on the workflow session itself, as the
 older manual step wrote. The verb's reference documents the `origin` field (AC6).
 
-`ties` is always there, and an empty list means the session has none above it.
+`ties` is always there, and an empty list means koto knows of none above it.
 A koto from before the field prints no `ties`, which is how a reader tells the
 two apart.
 
@@ -644,11 +644,13 @@ environment trust the hook already extends.
 - Two machines with the same name, or one machine reading another sessions
   folder, count as the machine that created the anchor, so an earlier anchor
   the other one holds is missed.
-- A workflow session's dispatched-by link that couldn't be written leaves the
-  ties empty and `origin` at `none`, since the session's log isn't consulted.
-  When `koto init` can't write the link on its own machine it says so on stderr
-  and goes on; `koto session link <name> --dispatched-by <dispatcher>` writes
-  it, and the tie then reads `link of unknown kind`. When only the upload to the
+- A workflow session's dispatched-by link that couldn't be written isn't
+  mentioned: the ties are empty and `origin` is `none`, or, for a session an
+  anchor holds, both are that anchor's. Nothing in the answer shows it, since
+  the session's log isn't consulted. When `koto init` can't write the link on
+  its own machine it says so on stderr; `koto session link <name>
+  --dispatched-by <dispatcher>` writes it, and the tie then reads
+  `link of unknown kind`. When only the upload to the
   bucket fails, `koto init` exits 3 with `push_owed`, and other machines miss the
   link until this one next writes to the session, as `koto next` does.
 - Under the cloud backend, on a machine that didn't create the anchor, a copy

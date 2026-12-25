@@ -185,7 +185,7 @@ pub struct OriginReport {
     pub origin: Origin,
     /// Every tie from `via` (from the session itself when `via` is `null`)
     /// to a session above it, now or earlier, oldest first. Always printed:
-    /// empty means there are none, and a koto too old to know prints no
+    /// empty means koto knows of none, and a koto too old to know prints no
     /// field. See [`Tie`].
     pub ties: Vec<Tie>,
 }
