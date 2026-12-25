@@ -470,7 +470,17 @@ pub fn widen(p: &Pair, n: usize) {
 /// [`widen`], with each copy under a workspace prefix of its own, as
 /// children dispatched into a clone each have.
 pub fn widen_apart(p: &Pair, n: usize) {
-    copies(p, n, |own, i| format!("{}{i:04x}", &own[..own.len() - 4]));
+    copies(p, n, nth_after);
+}
+
+/// `own`, which ends in four hex digits, with `i` added to the number they
+/// make, starting over at 0000 after ffff. No `i` from 1 to ffff gives `own`
+/// back, and no two of them give the same, whatever `own` ends in.
+pub fn nth_after(own: &str, i: usize) -> String {
+    let (head, last) = own.split_at(own.len() - 4);
+    let last = u16::from_str_radix(last, 16).expect("four hex digits at the end");
+    let i = u16::try_from(i).expect("more copies than four hex digits count");
+    format!("{head}{:04x}", last.wrapping_add(i))
 }
 
 /// `n` - 1 copies of the one child, the `i`th under `prefix_for(own, i)`
@@ -492,7 +502,7 @@ fn copies(p: &Pair, n: usize, prefix_for: impl Fn(&str, usize) -> String) {
             .collect();
     for i in 1..n {
         let name = format!("{}-{i:03}", p.child);
-        let copy_id = format!("{}{i:04}", &id[..id.len() - 4]);
+        let copy_id = nth_after(id, i);
         let prefix = prefix_for(&bp, i);
         let rename = |s: &str| {
             s.replace(&p.child, &name)

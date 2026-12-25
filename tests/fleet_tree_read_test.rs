@@ -973,7 +973,7 @@ fn a_child_that_never_answers_doesnt_hold_a_long_read() {
     let unread = unread(&read);
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert_eq!(unread[0]["part"], format!("{bp}/{hung}"));
-    assert_eq!(identities(&read).len(), 149);
+    assert_eq!(identities(&read).len(), 149, "{read}");
     // The listing would end at 51 s; the hung request ends at 7.7.
     assert!(took.as_secs() < 40, "took {took:?}");
 }
@@ -1029,6 +1029,56 @@ fn a_small_deadline_still_ends_a_tree_read_on_time() {
     assert!(took.as_secs() < 10, "took {took:?}");
 }
 
+/// The session id of the child and of each of its copies, as the bucket
+/// holds them.
+fn session_ids(p: &Pair) -> Vec<String> {
+    p.s3.keys()
+        .into_iter()
+        .filter(|k| k.contains(&p.child) && k.ends_with(".state.jsonl"))
+        .map(|k| {
+            let log = String::from_utf8(p.s3.object(&k).unwrap()).unwrap();
+            let header: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+            header["session_id"].as_str().unwrap().to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn a_widened_tree_gives_every_child_a_session_id_of_its_own() {
+    // The read lists a session id and decision id once, so two children
+    // with one id would leave a question out of its count.
+    let widened: [fn(&Pair, usize); 2] = [widen, widen_apart];
+    for widened in widened {
+        for end in ["0001", "ffff"] {
+            let p = pair();
+            let id = session_ids(&p).remove(0);
+            let ending = format!("{}{end}", &id[..id.len() - 4]);
+            for key in p.s3.keys() {
+                let body = String::from_utf8(p.s3.object(&key).unwrap()).unwrap();
+                if body.contains(&id) {
+                    p.s3.put(&key, body.replace(&id, &ending).as_bytes());
+                }
+            }
+            widened(&p, 4);
+            let ids = session_ids(&p);
+            assert_eq!(ids.len(), 4, "{ids:?}");
+            assert!(ids.contains(&ending), "{ids:?}");
+            let different: std::collections::BTreeSet<&String> = ids.iter().collect();
+            assert_eq!(different.len(), 4, "{ids:?}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_never_takes_the_ending_it_was_made_from() {
+    for own in ["ab0000", "ab0001", "ab0027", "abffff"] {
+        let mut all: std::collections::BTreeSet<String> =
+            (1..150).map(|i| nth_after(own, i)).collect();
+        assert_eq!(all.len(), 149, "{own}: two copies share an ending");
+        assert!(all.insert(own.to_string()), "{own}: a copy has it too");
+    }
+}
+
 #[test]
 fn raisers_looked_up_past_a_passed_deadline_are_named_not_waited_for() {
     // An entry about a question sends the read looking for where its
@@ -1061,7 +1111,7 @@ fn raisers_looked_up_past_a_passed_deadline_are_named_not_waited_for() {
         &p.top,
         &["--format", "v1", "--deadline-secs", "40"],
     ));
-    assert_eq!(identities(&read).len(), 40);
+    assert_eq!(identities(&read).len(), 40, "{read}");
     let late: Vec<&Value> = unread(&read)
         .iter()
         .filter(|u| u["part"].as_str().unwrap().starts_with("place of "))
@@ -1109,7 +1159,7 @@ fn a_raiser_is_looked_up_where_the_walk_found_it_however_many_prefixes_there_are
         &["--format", "v1", "--deadline-secs", "60"],
     ));
     assert_eq!(unread(&read), &Vec::<Value>::new());
-    assert_eq!(identities(&read).len(), 60);
+    assert_eq!(identities(&read).len(), 60, "{read}");
     let items = read["items"].as_array().unwrap();
     let item = items.iter().find(|i| i["raised_by"] == settled.as_str());
     assert_eq!(item.unwrap()["kind"], "settled-on-intent", "{item:?}");
