@@ -4017,7 +4017,15 @@ impl CloudBackend {
         &self,
         id: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, crate::decisions::AREAS.map(str::to_string))
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), false)
+    }
+
+    /// [`Self::decision_objects`], an error when a listing isn't complete.
+    pub(crate) fn decision_objects_whole(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), true)
     }
 
     /// The bucket's objects of session `id` in one decision `area` (one of
@@ -4032,13 +4040,14 @@ impl CloudBackend {
         id: &str,
         area: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, [area.to_string()])
+        self.objects_under(id, [area.to_string()], false)
     }
 
     fn objects_under(
         &self,
         id: &str,
         areas: impl IntoIterator<Item = String>,
+        whole: bool,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
         use crate::decisions::{fan_out, OBJECT_WORKERS};
@@ -4055,6 +4064,10 @@ impl CloudBackend {
         let mut wanted = Vec::new();
         for (area, pages) in areas.iter().zip(listings) {
             let pages = pages?;
+            if whole {
+                let under = format!("{ctx}{area}/");
+                fleet::check_whole(&self.bucket, &under, &pages).map_err(anyhow::Error::msg)?;
+            }
             let mut count = 0usize;
             for obj in pages.iter().flat_map(|p| p.contents.iter()) {
                 let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -4173,11 +4186,30 @@ impl CloudBackend {
         &self,
         target: &str,
     ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, false)
+    }
+
+    /// [`Self::aimed_holders`], an error when the listing isn't complete.
+    pub(crate) fn aimed_holders_whole(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, true)
+    }
+
+    fn holders_of(
+        &self,
+        target: &str,
+        whole: bool,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
         let root = format!("{AIMED_INDEX_ROOT}{target}/");
         let pages = self
             .bucket
             .list(root.clone(), None)
             .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        if whole {
+            fleet::check_whole(&self.bucket, &root, &pages).map_err(anyhow::Error::msg)?;
+        }
         let mut out = std::collections::BTreeSet::new();
         let mut count = 0usize;
         for obj in pages.iter().flat_map(|p| p.contents.iter()) {
@@ -8838,6 +8870,7 @@ mod continues;
 
 #[path = "cloud_fleet.rs"]
 mod fleet;
+pub(crate) use fleet::LocalFirst;
 
 #[path = "cloud_chain.rs"]
 mod chain;

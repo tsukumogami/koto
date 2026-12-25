@@ -245,6 +245,7 @@ pub mod reasons {
     pub const BODY_MISSING: &str = "the pointer was listed and then couldn't be found";
     pub const POINTER_READ: &str = "the pointer couldn't be read from the bucket";
     pub const CHILDREN_READ: &str = "the dispatched pointers couldn't be listed";
+    pub const HERE_READ: &str = "this machine's copy couldn't be checked against the bucket";
     pub const CHILD_READ: &str = "the child's state file couldn't be read from the bucket";
     pub const CHILD_PARSE: &str = "the child's state file couldn't be parsed";
     pub const REPLACED_UNREACHED: &str =
@@ -364,6 +365,22 @@ pub struct Listed {
     pub size: u64,
 }
 
+/// One object of a [`Page`]: its key, its size and its ETag without quotes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tagged {
+    pub key: String,
+    pub size: u64,
+    pub etag: Option<String>,
+}
+
+/// One page of a listing, and where the next one starts; `next` is `None`
+/// on the last page only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Page {
+    pub objects: Vec<Tagged>,
+    pub next: Option<String>,
+}
+
 /// The bucket operations the fleet tree makes, every key given whole.
 /// [`crate::session::cloud::CloudBackend`] implements it; tests can give
 /// a store of their own. Errors are messages already stripped of any
@@ -415,6 +432,48 @@ pub trait FleetBucket: Sync {
     ) -> Result<Option<Vec<u8>>, String> {
         let _ = wait;
         self.fleet_get(key, max)
+    }
+
+    /// The page of the listing of `prefix` that starts at `from` (the first
+    /// one for `None`), waiting as [`FleetBucket::fleet_list_within`] does.
+    /// A page that ends early without saying where the next one starts is
+    /// an error.
+    fn fleet_page_within(
+        &self,
+        prefix: &str,
+        from: Option<&str>,
+        wait: std::time::Duration,
+    ) -> Result<Page, String> {
+        let _ = from;
+        let objects = self
+            .fleet_list_within(prefix, wait)?
+            .into_iter()
+            .map(|o| Tagged {
+                key: o.key,
+                size: o.size,
+                etag: None,
+            })
+            .collect();
+        Ok(Page {
+            objects,
+            next: None,
+        })
+    }
+
+    /// This machine's name, when this host holds the session the bucket
+    /// keeps at `<prefix>/<name>` and reads may use that copy.
+    fn held_here(&self, prefix: &str, name: &str) -> Option<&str> {
+        let _ = (prefix, name);
+        None
+    }
+
+    /// This host's state file of `<prefix>/<name>`, when `listed`, the whole
+    /// listing of the session, shows that this host's copy is current; reads
+    /// of the session may then be answered from disk. `None` when it
+    /// doesn't: the session is read from the bucket.
+    fn confirm_here(&self, prefix: &str, name: &str, listed: Vec<Tagged>) -> Option<Vec<u8>> {
+        let _ = (prefix, name, listed);
+        None
     }
 }
 

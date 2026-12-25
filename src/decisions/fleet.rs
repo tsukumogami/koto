@@ -36,6 +36,7 @@ use super::standing::{Index, QuestionIndex};
 use super::store::{self, RemoteObject};
 use super::{marker, AREAS, FORMAT_VERSION};
 use crate::engine::types::{Event, EventPayload, SessionKind};
+use crate::session::cloud::LocalFirst;
 use crate::session::fleet::{
     self, dispatched_root, holds_root, parse_holds_body, parse_pointer_body, parse_pointer_key,
     reasons, shown, FleetBucket, Listed, MACHINE_NOT_KNOWN, MAX_POINTER_BYTES,
@@ -419,6 +420,58 @@ fn get<B: FleetBucket>(
     ask(clock, |wait| bucket.fleet_get_within(key, max, wait))
 }
 
+/// Every object of the session at `<prefix>/<name>`, each page a request
+/// of its own.
+fn objects_listed<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    prefix: &str,
+    name: &str,
+) -> Result<Vec<fleet::Tagged>, Miss> {
+    let root = format!("{prefix}/{name}/");
+    let mut objects = Vec::new();
+    let mut from: Option<String> = None;
+    loop {
+        let page = ask(clock, |wait| {
+            bucket.fleet_page_within(&root, from.as_deref(), wait)
+        })?;
+        objects.extend(page.objects);
+        if page.next.is_none() {
+            return Ok(objects);
+        }
+        from = page.next;
+    }
+}
+
+/// A session read from this host's disk: this machine, and the log.
+type Here = (String, Read);
+
+/// The session at `<prefix>/<name>` from this host's disk, when one listing
+/// of it confirms the copy here. `Ok(None)` when this host holds no such
+/// session or its copy isn't confirmed: the bucket is read instead. `Err`
+/// is the unread part, on this machine, when the listing didn't answer.
+fn read_here<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    prefix: &str,
+    name: &str,
+) -> Result<Option<Here>, Unread> {
+    let Some(machine) = bucket.held_here(prefix, name) else {
+        return Ok(None);
+    };
+    let unread = |reason: String| Unread::new(machine, format!("{prefix}/{name}"), reason);
+    let listed = objects_listed(bucket, clock, prefix, name)
+        .map_err(|miss| unread(miss.reason(reasons::HERE_READ)))?;
+    let Some(log) = bucket.confirm_here(prefix, name, listed) else {
+        return Ok(None);
+    };
+    if log.len() > MAX_STATE_BYTES {
+        return Err(unread(reasons::CHILD_SIZE.to_string()));
+    }
+    let read = parsed(log).map_err(unread)?;
+    Ok(Some((machine.to_string(), read)))
+}
+
 // ---------------------------------------------------------------------
 // The walk
 // ---------------------------------------------------------------------
@@ -452,14 +505,16 @@ enum Task {
 }
 
 impl Task {
-    /// The task named unread for `reason`.
-    fn unread(&self, reason: String) -> Unread {
+    /// The task named unread for `reason`: a pointer's under this machine
+    /// when this host holds the session it names.
+    fn unread<B: FleetBucket>(&self, bucket: &B, reason: String) -> Unread {
         match self {
             Task::Children { node, .. } => Unread::new(&node.machine, children_part(node), reason),
             Task::Holds { node, .. } => Unread::new(&node.machine, holds_part(node), reason),
             Task::Decisions { node, .. } => Unread::new(&node.machine, node.part(), reason),
             Task::Pointer { prefix, name, .. } | Task::Held { prefix, name, .. } => {
-                Unread::new(MACHINE_NOT_KNOWN, format!("{prefix}/{name}"), reason)
+                let machine = bucket.held_here(prefix, name).unwrap_or(MACHINE_NOT_KNOWN);
+                Unread::new(machine, format!("{prefix}/{name}"), reason)
             }
         }
     }
@@ -574,6 +629,11 @@ pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
 /// ends. With `opts.areas` set, each member below the position has those
 /// decision areas read too.
 ///
+/// A session `bucket` holds on this host ([`FleetBucket::held_here`]) is
+/// listed once; when that listing confirms the copy here, the session is
+/// read from disk, its pointer isn't fetched, and its own log says whether
+/// it is a member.
+///
 /// Each request waits at most `opts.deadlines.request`; the reads below
 /// one child of the position stop once they have been under way for
 /// `opts.deadlines.subtree`, and the whole walk, reads still queued
@@ -645,7 +705,7 @@ fn walk_from<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk, clock: Clock) 
     let left: Vec<Task> = shared.queue.drain(..).collect();
     for task in left {
         let reason = task.clock().reason(Cut::Listing);
-        shared.tree.unread.push(task.unread(reason));
+        shared.tree.unread.push(task.unread(bucket, reason));
     }
     let mut tree = shared.tree;
     // The position first, then shallower before deeper, each level in the
@@ -660,7 +720,7 @@ fn walk_from<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk, clock: Clock) 
 fn run<B: FleetBucket>(bucket: &B, opts: &Walk, task: Task) -> Vec<Found> {
     if let Some(cut) = task.clock().cut() {
         let reason = task.clock().reason(cut);
-        return vec![Found::Unread(task.unread(reason))];
+        return vec![Found::Unread(task.unread(bucket, reason))];
     }
     match task {
         Task::Children { node, clock } => children(bucket, &node, clock),
@@ -911,25 +971,32 @@ fn child<B: FleetBucket>(
     if size > MAX_POINTER_BYTES as u64 {
         return unread(MACHINE_NOT_KNOWN, reasons::BODY_SIZE.to_string());
     }
-    let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return unread(MACHINE_NOT_KNOWN, reasons::BODY_MISSING.to_string()),
-        Err(miss) => return unread(MACHINE_NOT_KNOWN, miss.reason(reasons::POINTER_READ)),
+    let (machine, read) = match read_here(bucket, &clock, &prefix, &name) {
+        Ok(Some(here)) => here,
+        Err(part) => return Found::Unread(part),
+        Ok(None) => {
+            let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return unread(MACHINE_NOT_KNOWN, reasons::BODY_MISSING.to_string()),
+                Err(miss) => return unread(MACHINE_NOT_KNOWN, miss.reason(reasons::POINTER_READ)),
+            };
+            let body = match parse_pointer_body(&bytes) {
+                Ok(body) => body,
+                Err(reason) => return unread(MACHINE_NOT_KNOWN, reason.to_string()),
+            };
+            let machine = shown(&body.machine);
+            let read = match state_of(bucket, &clock, &prefix, &name) {
+                // The child is gone: the pointer outlived it.
+                Ok(None) => return Found::Ignored,
+                Ok(Some(read)) => read,
+                Err(reason) => return unread(&machine, reason),
+            };
+            if read.0.session_id != body.holder_session_id {
+                return Found::Ignored;
+            }
+            (machine, read)
+        }
     };
-    let body = match parse_pointer_body(&bytes) {
-        Ok(body) => body,
-        Err(reason) => return unread(MACHINE_NOT_KNOWN, reason.to_string()),
-    };
-    let machine = shown(&body.machine);
-    let read = match state_of(bucket, &clock, &prefix, &name) {
-        // The child is gone: the pointer outlived it.
-        Ok(None) => return Found::Ignored,
-        Ok(Some(read)) => read,
-        Err(reason) => return unread(&machine, reason),
-    };
-    if read.0.session_id != body.holder_session_id {
-        return Found::Ignored;
-    }
     let Some(record) = fleet::current(&read.1) else {
         return Found::Ignored;
     };
@@ -975,23 +1042,30 @@ fn held<B: FleetBucket>(
     if size > MAX_POINTER_BYTES as u64 {
         return unread(reasons::BODY_SIZE.to_string());
     }
-    let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return unread(reasons::BODY_MISSING.to_string()),
-        Err(miss) => return unread(miss.reason(reasons::POINTER_READ)),
+    let read = match read_here(bucket, &clock, &prefix, &name) {
+        Ok(Some((_, read))) => read,
+        Err(part) => return Found::Unread(part),
+        Ok(None) => {
+            let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return unread(reasons::BODY_MISSING.to_string()),
+                Err(miss) => return unread(miss.reason(reasons::POINTER_READ)),
+            };
+            let body = match parse_holds_body(&bytes) {
+                Ok(body) => body,
+                Err(reason) => return unread(reason.to_string()),
+            };
+            let read = match state_of(bucket, &clock, &prefix, &name) {
+                Ok(None) => return Found::Ignored,
+                Ok(Some(read)) => read,
+                Err(reason) => return unread(reason),
+            };
+            if read.0.session_id != body.holder_session_id {
+                return Found::Ignored;
+            }
+            read
+        }
     };
-    let body = match parse_holds_body(&bytes) {
-        Ok(body) => body,
-        Err(reason) => return unread(reason.to_string()),
-    };
-    let read = match state_of(bucket, &clock, &prefix, &name) {
-        Ok(None) => return Found::Ignored,
-        Ok(Some(read)) => read,
-        Err(reason) => return unread(reason),
-    };
-    if read.0.session_id != body.holder_session_id {
-        return Found::Ignored;
-    }
     // The workflow's own record of being held: its held-by link to this
     // anchor. A holds pointer the workflow doesn't back is ignored.
     let link = format!(
@@ -1316,6 +1390,66 @@ pub fn open_fleet(
 /// A position's name and what its own areas gave.
 type PositionRead = (String, SessionRead);
 
+/// The records of `name` in this host's store with the bucket's `objects`
+/// merged in, under `part` on `machine`.
+fn read_merged(
+    backend: &Backend,
+    name: &str,
+    mut objects: store::Chunk,
+    machine: &str,
+    part: &str,
+) -> SessionRead {
+    let strays = objects.as_mut().map(take_strays).unwrap_or_default();
+    let mut listing = store::list_merged(backend, name, &[&objects]);
+    read::leave_out(backend, name, &mut listing);
+    read_session(listing, &strays, machine, part, |l| {
+        read::read_listed(backend, name, l, true)
+    })
+}
+
+/// What the bucket holds of a member beside this host's copy: its objects,
+/// and its state file when there is one.
+type Beside = (Vec<RemoteObject>, Option<Read>);
+
+/// What the bucket adds to a member this host's own links name and no
+/// pointer led to: `Ok(None)` when this host's copy is confirmed or the
+/// bucket holds nothing of the session, so disk is enough. `Err` says why
+/// the session couldn't be checked: a read that failed or passed the
+/// deadline, or a state file there that is another session's, was replaced,
+/// or took over sessions this host's `own` header doesn't name, so this
+/// host's copy can't say which records are the session's.
+fn beside_local<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    prefix: &str,
+    name: &str,
+    own: Option<&crate::engine::types::StateFileHeader>,
+) -> Result<Option<Beside>, String> {
+    let clock = clock.clone().in_subtree();
+    let missed = |miss: Miss| miss.reason(reasons::HERE_READ);
+    let listed = objects_listed(bucket, &clock, prefix, name).map_err(missed)?;
+    if listed.is_empty() || bucket.confirm_here(prefix, name, listed).is_some() {
+        return Ok(None);
+    }
+    let read = match state_of(bucket, &clock, prefix, name)? {
+        Some(read) => {
+            let (at, read) = followed(bucket, &clock, prefix.to_string(), name, read)?;
+            let same = own.is_some_and(|own| {
+                own.session_id == read.0.session_id
+                    && absorbed_pairs(own) == absorbed_pairs(&read.0)
+            });
+            if at != prefix || !same {
+                return Err(reasons::HERE_READ.to_string());
+            }
+            Some(read)
+        }
+        None => None,
+    };
+    let areas = AREAS.map(str::to_string);
+    let objects = objects_within(bucket, &clock, prefix, name, &areas).map_err(missed)?;
+    Ok(Some((objects, read)))
+}
+
 /// [`open_fleet`] over several positions at once: one tree holding
 /// each position and everything below it, and one read of the store, so a
 /// question reached from two positions is listed once and the store is
@@ -1359,6 +1493,7 @@ fn open_positions_with(
             // on (koto#954).
             let names = &local_names;
             let this = &this_machine;
+            let bucket = &LocalFirst::new(cloud, this);
             let opts = &opts;
             let clock = &clock;
             let (trees, reads) = std::thread::scope(|scope| {
@@ -1368,15 +1503,10 @@ fn open_positions_with(
                         scope.spawn(move || {
                             names.contains(p).then(|| {
                                 let part = format!("{}/{p}", cloud.home(p));
-                                let mut objects =
-                                    cloud.decision_objects(p).map_err(|e| format!("{e:#}"));
-                                let strays = objects.as_mut().map(take_strays).unwrap_or_default();
-                                let mut listing = store::list_merged(backend, p, &[&objects]);
-                                read::leave_out(backend, p, &mut listing);
-                                let read = read_session(listing, &strays, this, &part, |l| {
-                                    read::read_listed(backend, p, l, true)
-                                });
-                                (p.clone(), read)
+                                let objects = cloud
+                                    .decision_objects_whole(p)
+                                    .map_err(|e| format!("{e:#}"));
+                                (p.clone(), read_merged(backend, p, objects, this, &part))
                             })
                         })
                     })
@@ -1386,7 +1516,7 @@ fn open_positions_with(
                     .map(|p| {
                         scope.spawn(move || {
                             let root = position_node(backend, p, &cloud.home(p), this);
-                            walk_from(cloud, root, opts, clock.clone())
+                            walk_from(bucket, root, opts, clock.clone())
                         })
                     })
                     .collect();
@@ -1447,13 +1577,48 @@ fn open_positions_with(
             // runs its anchors hold, the sessions initialized with a
             // dispatcher) are members on this machine, as they are under
             // the local backend.
+            let mut linked: Vec<(String, String)> = Vec::new();
             for p in positions {
                 for name in local_below_in(backend, &children, &taken, p) {
                     if walked.insert(name.clone()) {
-                        let prefix = cloud.home(&name);
-                        nodes.push(position_node(backend, &name, &prefix, &this_machine));
+                        linked.push((cloud.home(&name), name));
                     }
                 }
+            }
+            // Each is checked against the bucket, inside the listing's
+            // deadline, its header included: none is pulled. One that isn't
+            // is named unread, and what this host holds of it is still read.
+            // One the walk already named unread isn't asked for again.
+            let named: BTreeSet<String> = unread
+                .iter()
+                .filter(|u| u.machine == this_machine)
+                .map(|u| u.part.clone())
+                .collect();
+            let checks = super::fan_out(&linked, LEVEL_WORKERS, |(prefix, name)| {
+                if named.contains(&format!("{prefix}/{name}")) {
+                    return Ok(None);
+                }
+                let own = local_store(backend).read_header(name).ok();
+                beside_local(bucket, clock, prefix, name, own.as_ref())
+            });
+            for ((prefix, name), check) in linked.into_iter().zip(checks) {
+                let part = format!("{prefix}/{name}");
+                let mut node = local_node(backend, &name, &prefix, this);
+                match check {
+                    Ok(None) => {}
+                    Ok(Some((objects, there))) => {
+                        if let Some((header, events, _)) = there {
+                            node.kind = header.session_kind();
+                            node.cancelled |= cancelled(&events);
+                        }
+                        let read = read_merged(backend, &name, Ok(objects), this, &part);
+                        unread.extend(read.unread);
+                        odd.extend(read.odd.into_iter().map(|o| o.at(this, &name, Some(&part))));
+                        position_entries.insert(name, read.entries);
+                    }
+                    Err(reason) => unread.push(Unread::new(this, part, reason)),
+                }
+                nodes.push(node);
             }
             (
                 Tree {
@@ -1622,12 +1787,14 @@ fn open_positions_with(
     if let Backend::Cloud(cloud) = backend {
         let found = candidates(&index, &runs, &members, &want);
         let targets: BTreeSet<String> = found.iter().map(|c| c.body.session.id.clone()).collect();
+        let whole = LocalFirst::new(cloud, &this_machine);
         let mut added = false;
         // Each target's records are read at once (koto#954); what they
         // find is taken in the targets' order.
         let targets: Vec<String> = targets.into_iter().collect();
         let reads = super::fan_out(&targets, LEVEL_WORKERS, |target| {
-            aimed_elsewhere(cloud, target, &sessions, &clock)
+            let holders = || cloud.aimed_holders_whole(target);
+            aimed_elsewhere(&whole, holders, target, &sessions, &clock)
         });
         for (target, read) in targets.into_iter().zip(reads) {
             match read {
@@ -2560,9 +2727,25 @@ fn local_below_in(
 }
 
 /// The node for `name` on this host: its header's id and kind, read from
-/// the local copy.
+/// the local copy once the backend has brought it up to date.
 fn position_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> Node {
     let header = backend.read_header(name).ok();
+    node_here(backend, header, name, prefix, machine)
+}
+
+/// [`position_node`] from the local copy as it is, with no request.
+fn local_node(backend: &Backend, name: &str, prefix: &str, machine: &str) -> Node {
+    let header = local_store(backend).read_header(name).ok();
+    node_here(backend, header, name, prefix, machine)
+}
+
+fn node_here(
+    backend: &Backend,
+    header: Option<crate::engine::types::StateFileHeader>,
+    name: &str,
+    prefix: &str,
+    machine: &str,
+) -> Node {
     let cancelled = backend
         .read_events_local(name)
         .map(|(_, events)| {
@@ -2646,12 +2829,13 @@ fn candidates<'i>(
 }
 
 /// The aimed records at `target` (a raiser's session id) the bucket's
-/// index names holders for, read from each holder that `held` doesn't
+/// index names `holders` for, read from each holder that `held` doesn't
 /// already hold, by holder name, with the records among them this koto
 /// doesn't understand and those that couldn't be read.
 #[allow(clippy::type_complexity)]
-fn aimed_elsewhere(
-    cloud: &crate::session::cloud::CloudBackend,
+fn aimed_elsewhere<B: FleetBucket>(
+    cloud: &B,
+    holders: impl FnOnce() -> anyhow::Result<BTreeSet<(String, String)>>,
     target: &str,
     held: &BTreeMap<String, Vec<Entry>>,
     clock: &Clock,
@@ -2659,9 +2843,7 @@ fn aimed_elsewhere(
     if let Some(cut) = clock.cut() {
         return Err(Miss::Cut(clock.reason(cut)));
     }
-    let holders = cloud
-        .aimed_holders(target)
-        .map_err(|e| Miss::Failed(format!("{e:#}")))?;
+    let holders = holders().map_err(|e| Miss::Failed(format!("{e:#}")))?;
     let mut out = Vec::new();
     let mut odd = Vec::new();
     let mut missed = Vec::new();
@@ -2720,7 +2902,7 @@ pub fn aimed_in_bucket(
     held: &BTreeMap<String, Vec<Entry>>,
 ) -> Vec<(String, Vec<Entry>)> {
     let clock = Clock::start(DEADLINES);
-    aimed_elsewhere(cloud, target, held, &clock)
+    aimed_elsewhere(cloud, || cloud.aimed_holders(target), target, held, &clock)
         .map(|(found, ..)| found)
         .unwrap_or_default()
 }
