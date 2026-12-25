@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::children::Gone;
-use super::copies::{self, Filed, Missed, Recorder};
+use super::copies::{self, Filed, Note, Recorder};
 use super::package::{self, Contents, Cut};
 use super::{
     fault, mint_session_id, pause, progress, ReplaceError, ReplaceErrorCode, ReplaceOutcome,
@@ -443,7 +443,7 @@ pub fn replace(
         // finish_sealed writes the packs marker first, so a kill between
         // the fence and the marker is repaired by the re-run.
         fault("after-fence");
-        Ok(finish_sealed(local, &staging, &attempt))
+        Ok(finish_sealed(local, &staging, &attempt, &built.notes))
     });
     drop(locks);
     let outcome = match done {
@@ -759,7 +759,7 @@ fn finish_attempt(
         "koto session replace: finishing the replace of '{}' an earlier run sealed",
         attempt.source
     );
-    let outcome = finish_sealed(local, staging, attempt)?;
+    let outcome = finish_sealed(local, staging, attempt, &[])?;
     Ok(Some(ReplaceOutcome {
         resumed: true,
         restart: attempt.restart,
@@ -771,11 +771,13 @@ fn finish_attempt(
 /// Everything after the seal: swap the successor in (or move it to the
 /// `--as` name), move the sealed source aside, carry late entries, release
 /// the successor and remove the staging directory. Each step checks what is
-/// already done, so a re-run after a kill at any point finishes the rest.
+/// already done, so a re-run after a kill at any point finishes the rest. `notes`
+/// is what the build has to say once the successor is at its name.
 fn finish_sealed(
     local: &LocalBackend,
     staging: &Path,
     attempt: &Attempt,
+    notes: &[Note],
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let base = local.base_dir().to_path_buf();
     let name = attempt.source.as_str();
@@ -921,6 +923,10 @@ fn finish_sealed(
         ));
     }
 
+    for note in notes {
+        note.say(&at_target.display().to_string(), |_| false);
+    }
+
     // Late entries: anything recorded aimed at N's ids since the cut.
     progress("carrying");
     carry_late(local, name, target, &attempt.source_id, &sealed_at)
@@ -998,76 +1004,66 @@ fn carry_late(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let mut missed = Vec::new();
+    let mut notes = Vec::new();
     for recorder in recorders(local, &[source, target, sealed_at]) {
         let aimed = recorded(source, &recorder.dir.join("ctx/koto/aimed"), source_id)?;
-        let not_listed = |e: std::io::Error| {
-            let at = aimed.display().to_string();
-            copies::say_not_listed(&recorder.name, &at, &shown, &e.to_string());
-        };
+        let folder = format!("ctx/koto/aimed/{source_id}");
         let entries = match std::fs::read_dir(&aimed) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                not_listed(e);
+            Err(_) => {
+                notes.push(Note::unchecked(&recorder.name, &folder));
                 continue;
             }
         };
         let mut own = None;
         for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    not_listed(e);
-                    break;
-                }
+            let Ok(entry) = entry else {
+                notes.push(Note::unchecked(&recorder.name, &folder));
+                break;
             };
             let file_name = entry.file_name().to_string_lossy().into_owned();
             if file_name.ends_with(".lock") || file_name.starts_with('.') {
-                continue;
-            }
-            // The build carried what a folder holds.
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             recorded(&recorder.name, &copies, &recorder.id)?;
             // Best effort: the source is already sealed and the run can't
             // turn back, and an entry that fails to copy stays in the
             // session that recorded it, so the output names it.
-            let mut carry = || -> Result<(), String> {
-                let kind = entry.file_type().map_err(|e| e.to_string())?;
-                if !kind.is_file() {
-                    return Err(copies::not_a_file(kind).to_string());
+            let at = format!("{folder}/{file_name}");
+            let mut carry = || -> Option<(String, Filed, Option<Note>)> {
+                if !entry.file_type().ok()?.is_file() {
+                    return None;
                 }
-                let bytes = std::fs::read(entry.path()).map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(entry.path()).ok()?;
                 let own = own.get_or_insert_with(|| recorder.own_ids());
                 let place = copies::place(&recorder.id, own, source_id, &file_name, &bytes, &held);
-                let unread = |e: std::io::Error| format!("{} can't be read: {e}", place.rel());
-                let put = |rel: &str, bytes: &[u8]| {
-                    write(&succ.join(rel), bytes, "carrying").map_err(|e| e.to_string())
-                };
-                match copies::file(&recorder.name, &place, &bytes, &held, &shown, there)
-                    .map_err(unread)?
-                {
-                    Filed::Held => Ok(()),
-                    Filed::At(rel) => put(&rel, &bytes),
-                    Filed::Swap(moved) => {
-                        if let Some(old) = there(&place.rel()).map_err(unread)? {
-                            put(&moved, &old)?;
+                let put = |rel: &str, bytes: &[u8]| write(&succ.join(rel), bytes, "carrying").ok();
+                let (filed, note) =
+                    copies::file(&recorder.name, &at, &place, &bytes, &held, there).ok()?;
+                match &filed {
+                    Filed::Held => {}
+                    Filed::At(rel) => put(rel, &bytes)?,
+                    Filed::Swap(to) => {
+                        if let Some(old) = there(&place.rel()).ok()? {
+                            put(to, &old)?;
                         }
-                        put(&place.rel(), &bytes)
+                        put(&place.rel(), &bytes)?;
                     }
                 }
+                Some((place.rel(), filed, note))
             };
-            if let Err(why) = carry() {
-                let own = own.get_or_insert_with(|| recorder.own_ids());
-                let folders = copies::folders(&recorder.id, own);
-                missed.push(Missed::file(&recorder.name, folders, &entry.path(), why));
+            match carry() {
+                Some((rel, filed, note)) => {
+                    copies::moved(&mut notes, &rel, &filed);
+                    notes.extend(note);
+                }
+                None => notes.push(Note::unchecked(&recorder.name, &at)),
             }
         }
     }
-    for m in missed {
-        m.say(&shown, |rel| succ.join(rel).is_file());
+    for note in notes {
+        note.say(&shown, |_| false);
     }
     Ok(())
 }
@@ -1137,6 +1133,9 @@ pub(super) struct Built {
     pub(super) template: String,
     /// The successor's log as written, pending.
     pub(super) log_bytes: Vec<u8>,
+    /// What to say of the records it filed, once they are at the
+    /// successor's place.
+    pub(super) notes: Vec<Note>,
 }
 
 /// Where [`build`] reads the source from and what it records about the
@@ -1147,9 +1146,6 @@ pub(super) struct BuildFrom {
     pub(super) source_dir: PathBuf,
     /// Every other session, for the copies of entries aimed at the source.
     pub(super) others: Vec<Recorder>,
-    /// Where the successor will live, as messages name it: its directory,
-    /// or its place in the bucket.
-    pub(super) shown_at: String,
     /// The compiled template, already checked against the header's
     /// `template_hash`; `None` reads it from the path the log names.
     pub(super) template: Option<(PathBuf, Vec<u8>)>,
@@ -1176,7 +1172,6 @@ fn local_from(local: &LocalBackend, name: &str, target: &str) -> BuildFrom {
     BuildFrom {
         source_dir: local.base_dir().join(name),
         others: recorders(local, &[name]),
-        shown_at: local.base_dir().join(target).display().to_string(),
         template: None,
         manifest: local.read_manifest(name).unwrap_or_default(),
         source_store: local.store_identity(),
@@ -1216,7 +1211,7 @@ pub(super) fn build(
         Some(t) => t.clone(),
         None => package::checked_template(cut)?,
     };
-    let contents = package::gather(source_dir, cut, &own_ids, &from.others, &from.shown_at)?;
+    let contents = package::gather(source_dir, cut, &own_ids, &from.others)?;
 
     let index = package::index(name, cut, &contents, req.restart);
     let index_bytes = serde_json::to_vec_pretty(&index).unwrap();
@@ -1384,6 +1379,7 @@ pub(super) fn build(
         fence,
         template,
         log_bytes,
+        notes: contents.notes,
     })
 }
 

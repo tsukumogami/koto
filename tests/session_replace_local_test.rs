@@ -1634,6 +1634,16 @@ fn copies(session_dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     out.into_iter().collect()
 }
 
+/// Of those, the copies of `record`, under whatever name: the worker's own
+/// sealed predecessor leaves copies too.
+fn copies_of(session_dir: &Path, record: &str) -> Vec<Vec<u8>> {
+    copies(session_dir)
+        .into_iter()
+        .filter(|(rel, _)| rel.split('/').nth(1).unwrap().starts_with(record))
+        .map(|(_, bytes)| bytes)
+        .collect()
+}
+
 fn unreadable(env: &Env, name: &str) -> Vec<Value> {
     let mut found = env.listed(name);
     found.retain(|d| d["status"] == "unreadable");
@@ -1657,6 +1667,27 @@ fn file_name(path: &Path) -> String {
 fn beside(record: &str, bytes: &[u8]) -> String {
     let hex = koto::session::sync_stamp::sha256_hex(bytes);
     format!("{record}.{}", &hex[..12])
+}
+
+/// The line for a record or folder of `manager`, at `rel` under its
+/// directory, that a replace couldn't check.
+fn unchecked(rel: &str) -> String {
+    format!(
+        "koto session replace: {rel} in session 'manager' couldn't be checked by this replace. \
+         Look at it there before you remove anything.\n"
+    )
+}
+
+/// `said` gives `line` once and claims nothing else about a record.
+fn says_only(said: &str, line: &str, case: &str) {
+    assert_eq!(said.matches(line).count(), 1, "{case}: {said}");
+    for claim in ["couldn't be checked", "carried over", "are kept"] {
+        assert_eq!(
+            said.matches(claim).count(),
+            line.matches(claim).count(),
+            "{case}: {said}"
+        );
+    }
 }
 
 /// `worker` holds an entry koto can't read, so the next replace refuses it
@@ -1873,23 +1904,37 @@ fn a_sound_record_that_arrives_after_a_damaged_copy_takes_its_place() {
 }
 
 /// After the seal, a record that can't be compared with what the successor
-/// holds isn't carried. The replace finishes, and its output names it.
+/// holds, or can't be written there, holds up nothing. The output says it
+/// wasn't checked, and not that anything was carried or kept.
 #[test]
 fn a_record_that_cant_be_carried_after_the_seal_is_named() {
-    let env = Env::new();
-    let (worker, old) = passed_up(&env, Closed::ByRaiser);
-    let record = file_name(&aimed_file(&env, "manager", &worker));
-    let out = late(&env, |succ| {
-        let place = succ.join("ctx/koto/copies").join(&old).join(&record);
-        std::fs::remove_file(&place).unwrap();
-        std::fs::create_dir(&place).unwrap();
-    });
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
-    let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    let named = format!("record {record} of session 'manager' couldn't be carried into");
-    assert_eq!(said.matches(&named).count(), 1, "{said}");
-    assert!(said.contains("it stays in 'manager'"), "{said}");
-    assert!(said.contains("the replace goes on"), "{said}");
+    for fails in ["comparing", "writing"] {
+        let env = Env::new();
+        let (worker, old) = passed_up(&env, Closed::ByRaiser);
+        let record = file_name(&aimed_file(&env, "manager", &worker));
+        let out = late(&env, |succ| {
+            let folder = succ.join("ctx/koto/copies").join(&old);
+            let place = folder.join(&record);
+            if fails == "comparing" {
+                std::fs::remove_file(&place).unwrap();
+                std::fs::create_dir(&place).unwrap();
+            } else {
+                // The damaged copy can't move to where a folder is.
+                std::fs::write(&place, "damaged").unwrap();
+                std::fs::create_dir(folder.join(beside(&record, b"damaged"))).unwrap();
+            }
+        });
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let line = unchecked(&format!("ctx/koto/aimed/{worker}/{record}"));
+        says_only(&said, &line, fails);
+        let held: Vec<Vec<u8>> = copies(&env.dir("worker")).into_values().collect();
+        let left: &[&[u8]] = if fails == "comparing" {
+            &[]
+        } else {
+            &[b"damaged"]
+        };
+        assert_eq!(held, left, "{fails}");
+    }
 }
 
 /// A record filed under one of the worker's ids and aimed at another is
@@ -1922,7 +1967,7 @@ fn a_record_filed_under_an_id_it_isnt_aimed_at_stays_unreadable() {
         let counts = |name: &str| (pass_ups(&env, name), unreadable(&env, name).len());
         assert_eq!(counts("manager"), (0, 1), "{replaced}");
         assert_eq!(counts("worker"), counts("manager"), "{replaced}");
-        let held: Vec<Vec<u8>> = copies(&env.dir("worker")).into_values().collect();
+        let held = copies_of(&env.dir("worker"), &record);
         assert_eq!(held, [bytes], "{replaced}");
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
         let named = format!("record {record} of session 'manager' can't be read");
@@ -1930,12 +1975,11 @@ fn a_record_filed_under_an_id_it_isnt_aimed_at_stays_unreadable() {
     }
 }
 
-/// When the successor holds a copy from an earlier replace, a record that
-/// can't be opened now isn't called missing: the output says the two weren't
-/// compared.
+/// When the successor holds a copy from before, a record that can't be
+/// opened now is named the same way: the two weren't compared.
 #[cfg(unix)]
 #[test]
-fn a_record_that_cant_be_opened_but_was_copied_before_isnt_called_missing() {
+fn a_record_that_cant_be_opened_but_was_copied_before_is_named() {
     for earlier in [false, true] {
         let env = Env::new();
         let (worker, _) = passed_up(&env, Closed::ByRaiser);
@@ -1955,20 +1999,17 @@ fn a_record_that_cant_be_opened_but_was_copied_before_isnt_called_missing() {
         };
         assert_eq!(out.status.code(), Some(0), "{earlier}: {}", text(&out));
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        let named = format!("holds a copy of record {record} of session 'manager'");
-        assert_eq!(said.matches(&named).count(), 1, "{earlier}: {said}");
-        assert!(
-            !said.contains("couldn't be carried into"),
-            "{earlier}: {said}"
-        );
+        let line = unchecked(&format!("ctx/koto/aimed/{worker}/{record}"));
+        says_only(&said, &line, &format!("earlier id: {earlier}"));
         assert_eq!(pass_ups(&env, "worker"), 1, "{earlier}");
-        assert_eq!(copies(&env.dir("worker")).len(), 1, "{earlier}");
+        assert_eq!(copies_of(&env.dir("worker"), &record).len(), 1, "{earlier}");
     }
 }
 
-/// A symbolic link in a record's place isn't followed, and a record with no
-/// read permission or a folder that can't be listed holds up nothing. Each is named once with where it is,
-/// whichever of the worker's ids it is filed under.
+/// A symbolic link or a folder in a record's place, a record with no read
+/// permission and a folder of records that can't be listed hold up nothing.
+/// Each is named once with where it is, whichever of the worker's ids it is
+/// filed under.
 #[cfg(unix)]
 #[test]
 fn a_record_or_folder_that_cant_be_opened_is_named_and_the_replace_goes_on() {
@@ -1981,8 +2022,10 @@ fn a_record_or_folder_that_cant_be_opened_is_named_and_the_replace_goes_on() {
         ("link", true),
         ("no permission", false),
         ("no permission", true),
-        ("folder", false),
-        ("folder", true),
+        ("a folder in its place", false),
+        ("a folder in its place", true),
+        ("the folder of records", false),
+        ("the folder of records", true),
     ] {
         let case = format!("{what}, earlier id: {earlier}");
         let env = Env::new();
@@ -1992,45 +2035,41 @@ fn a_record_or_folder_that_cant_be_opened_is_named_and_the_replace_goes_on() {
             std::fs::remove_dir_all(env.dir("worker").join("ctx/koto/copies")).unwrap();
         }
         let file = aimed_file(&env, "manager", &worker);
+        let record = file_name(&file);
         let folder = file.parent().unwrap().to_path_buf();
         let away = env.root.join("away");
-        let (at, named) = if what != "folder" {
-            if what == "link" {
+        let mut at = format!("ctx/koto/aimed/{worker}/{record}");
+        match what {
+            "link" => {
                 std::fs::rename(&file, &away).unwrap();
                 symlink(&away, &file).unwrap();
-            } else {
+            }
+            "no permission" => {
                 allow(&file, 0o000);
                 if std::fs::read(&file).is_ok() {
                     eprintln!("skipped ({case}): this user, root say, reads the file anyway");
                     continue;
                 }
             }
-            let record = file_name(&file);
-            (
-                file.clone(),
-                format!("record {record} of session 'manager' couldn't be carried into"),
-            )
-        } else {
-            // A file where the folder was, so it can't be listed.
-            std::fs::rename(&folder, &away).unwrap();
-            std::fs::write(&folder, "").unwrap();
-            (
-                folder.clone(),
-                "a folder of records of session 'manager' couldn't be listed".to_string(),
-            )
-        };
+            "a folder in its place" => {
+                std::fs::rename(&file, &away).unwrap();
+                std::fs::create_dir(&file).unwrap();
+            }
+            _ => {
+                // A file where the folder was, so it can't be listed.
+                std::fs::rename(&folder, &away).unwrap();
+                std::fs::write(&folder, "").unwrap();
+                at = format!("ctx/koto/aimed/{worker}");
+            }
+        }
         let out = env.replace(&["worker"]);
         if what == "no permission" {
             allow(&file, 0o600);
         }
         assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert_eq!(said.matches(&named).count(), 1, "{case}: {said}");
-        assert!(
-            said.contains(&format!("({}), and the replace goes on", at.display())),
-            "{case}: {said}"
-        );
-        assert!(copies(&env.dir("worker")).is_empty(), "{case}");
+        says_only(&said, &unchecked(&at), &case);
+        assert!(copies_of(&env.dir("worker"), &record).is_empty(), "{case}");
     }
 }
 

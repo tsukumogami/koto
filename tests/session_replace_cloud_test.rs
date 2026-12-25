@@ -3632,6 +3632,27 @@ fn beside(record: &str, bytes: &[u8]) -> String {
     format!("{record}.{}", &hex::encode(Sha256::digest(bytes))[..12])
 }
 
+/// The line for a record or folder of `manager`, at `rel` under its
+/// directory, that a replace couldn't check.
+fn unchecked(rel: &str) -> String {
+    format!(
+        "koto session replace: {rel} in session 'manager' couldn't be checked by this replace. \
+         Look at it there before you remove anything.\n"
+    )
+}
+
+/// `said` gives `line` once and claims nothing else about a record.
+fn says_only(said: &str, line: &str, case: &str) {
+    assert_eq!(said.matches(line).count(), 1, "{case}: {said}");
+    for claim in ["couldn't be checked", "carried over", "are kept"] {
+        assert_eq!(
+            said.matches(claim).count(),
+            line.matches(claim).count(),
+            "{case}: {said}"
+        );
+    }
+}
+
 /// Two sessions that share a question can both be replaced, in either
 /// order: the pass-up is listed once and nothing is unreadable, on the host
 /// that replaced them and on another (koto#1234).
@@ -3776,8 +3797,8 @@ fn a_sound_record_that_arrives_after_a_damaged_copy_takes_its_place() {
 }
 
 /// A record of the manager's that can't be read is named once, and the
-/// replace goes on, whichever of the worker's ids it is filed under. The line
-/// says whether the successor holds a copy of it, from before.
+/// replace goes on, whichever of the worker's ids it is filed under and
+/// whether or not the successor holds a copy of it from before.
 #[test]
 fn a_record_that_cant_be_opened_is_named_and_the_replace_goes_on() {
     for (earlier, held, status) in [
@@ -3803,38 +3824,28 @@ fn a_record_that_cant_be_opened_is_named_and_the_replace_goes_on() {
         let out = h.replace(&["worker"]);
         assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
         let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        let missing = format!("record {record} of session 'manager' couldn't be carried into");
-        let unchecked = format!("holds a copy of record {record} of session 'manager'");
-        let count = |line: &str| said.matches(line).count();
-        assert_eq!(
-            (count(&missing), count(&unchecked)),
-            (usize::from(!held), usize::from(held)),
-            "{case}: {said}"
-        );
-        assert!(said.contains(&format!("({key})")), "{case}: {said}");
-        assert!(said.contains("the replace goes on"), "{case}: {said}");
-        assert_eq!(
-            said.contains("it stays in 'manager'"),
-            !held && status == 500,
-            "{case}: {said}"
-        );
-        let copies = copies(&h, &sid_of(&parse(&out)));
-        assert_eq!(copies.len(), usize::from(held), "{case}");
+        let line = unchecked(&format!("ctx/koto/aimed/{worker}/{record}"));
+        says_only(&said, &line, &case);
+        // The worker's own sealed predecessor leaves copies too.
+        let copied = copies(&h, &sid_of(&parse(&out)))
+            .keys()
+            .filter(|k| k.ends_with(&format!("/{record}")))
+            .count();
+        assert_eq!(copied, usize::from(held), "{case}");
     }
 }
 
 /// A record read before the seal and not after it was carried: the output
-/// says only that the two weren't compared.
+/// says only that it wasn't checked.
 #[test]
-fn a_record_carried_before_the_seal_isnt_called_missing_after_it() {
+fn a_record_read_only_before_the_seal_is_named() {
     let h = Hosts::new();
     let (worker, _) = passed_up(&h, Closed::ByRaiser);
     let key = aimed_key(&h, &h.p(), &worker);
     let record = key.rsplit('/').next().unwrap().to_string();
     let (sid, said) = late(&h, |_| h.s3.fail("GET", &key, 500));
-    let named = format!("holds a copy of record {record} of session 'manager'");
-    assert_eq!(said.matches(&named).count(), 1, "{said}");
-    assert!(!said.contains("couldn't be carried into"), "{said}");
+    let line = unchecked(&format!("ctx/koto/aimed/{worker}/{record}"));
+    says_only(&said, &line, "after the seal");
     assert_eq!(copies(&h, &sid).len(), 1);
 }
 
@@ -3861,7 +3872,7 @@ fn a_record_read_only_after_the_seal_is_carried_and_not_named() {
     assert_eq!(done.status.code(), Some(0), "{}", text(&done));
     for said in [&out, &done] {
         assert!(
-            !text(said).contains("couldn't be carried"),
+            !text(said).contains("couldn't be checked"),
             "{}",
             text(said)
         );

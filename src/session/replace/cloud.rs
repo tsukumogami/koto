@@ -59,7 +59,7 @@
 //! before the mirror is swapped ([`refuse_taken_here`]), and a run that stopped
 //! inside that swap is settled by the next one ([`settle_swaps`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -70,7 +70,7 @@ use koto_session_reader::decisions::entry::OwnIds;
 use crate::session::object_names;
 
 use super::children::{refused_name, Found, Gone};
-use super::copies::{self, Filed, Missed, Recorder};
+use super::copies::{self, Filed, Note, Recorder};
 use super::local::{
     build, busy, io_failed, list_rel, lock_name, now, sealed_refusal, staging_name, write, Attempt,
     BuildFrom, Context,
@@ -1843,7 +1843,6 @@ fn place_and_seal(
         }
     };
     let template = template_for(run, cut, opts).map_err(dead)?;
-    let shown_at = rec.place_prefix().trim_end_matches('/').to_string();
     let others = aimed_copies(run, cut, staging).map_err(|e| dead(unusable(e)))?;
 
     let attempt = Attempt {
@@ -1856,7 +1855,6 @@ fn place_and_seal(
     let from = BuildFrom {
         source_dir: source_dir.clone(),
         others,
-        shown_at,
         template: Some(template),
         manifest,
         source_store: cloud.replace_store_at(&run.src_prefix),
@@ -1926,6 +1924,8 @@ fn place_and_seal(
     rels.retain(|r| r != &log_rel);
     rels.sort();
     let half = rels.len() / 2;
+    // Parts this run didn't write: a line about one claims nothing.
+    let mut unwritten = BTreeSet::new();
     for (i, rel) in rels.iter().enumerate() {
         if i == half {
             fault("during-copy");
@@ -1934,6 +1934,7 @@ fn place_and_seal(
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let key = format!("{place}{rel}");
         if there.get(&key) == Some(&size) {
+            unwritten.insert(rel.as_str());
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|e| {
@@ -2082,8 +2083,14 @@ fn place_and_seal(
     })?;
     sealed.extend_from_slice(line.as_bytes());
     sealed.push(b'\n');
+    let say_notes = || {
+        for note in &built.notes {
+            note.say(place.trim_end_matches('/'), |rel| unwritten.contains(rel));
+        }
+    };
     let failed = match cloud.replace_put_if(&run.src_log_key(), &sealed, Some(pulled.etag())) {
         PutIf::Done(etag) => {
+            say_notes();
             cloud.replace_adopt_sealed(&run.name, &run.src_prefix, &sealed, etag.as_deref());
             return Ok(Sealed::Ours {
                 etag,
@@ -2111,6 +2118,7 @@ fn place_and_seal(
     let fence = now.as_ref().and_then(|p| superseded_by(&p.events));
     match (fence, failed) {
         (Some(f), _) if f.attempt.as_deref() == Some(rec.sid.as_str()) => {
+            say_notes();
             let now = now.expect("a fence was read from it");
             cloud.replace_adopt_sealed(&run.name, &run.src_prefix, now.bytes(), Some(now.etag()));
             Ok(Sealed::Ours {
@@ -2316,8 +2324,8 @@ fn aimed_copies(
                 name: holder.name,
                 id: holder.id,
                 own: Some(holder.own),
-                // Records aimed at the source's present id are read again
-                // after the seal, and what can't be is named then.
+                // Records aimed at the source's present id are gone through
+                // again after the seal, and named then.
                 missed: if *id == ids[0] {
                     Vec::new()
                 } else {
@@ -2351,7 +2359,8 @@ struct Holder {
     id: String,
     own: OwnIds,
     records: Vec<AimedRecord>,
-    missed: Vec<Missed>,
+    /// The ones that couldn't be read, by path under its directory.
+    missed: Vec<String>,
 }
 
 /// Each session the index names as holding records aimed at `id`, other
@@ -2391,22 +2400,10 @@ fn aimed_records(run: &Run<'_>, id: &str) -> Vec<Holder> {
             if record.is_empty() || record.contains('/') {
                 continue;
             }
-            let (why, gone) = match run.cloud.replace_get(&o.key) {
-                Ok(Some(bytes)) => {
-                    records.push((record.to_string(), bytes));
-                    continue;
-                }
-                Ok(None) => (String::new(), true),
-                Err(e) => (format!("{e:#}"), false),
-            };
-            missed.push(Missed {
-                recorder: holder.clone(),
-                record: record.to_string(),
-                at: o.key.clone(),
-                why,
-                gone,
-                folders: copies::folders(&recorder_id, &own),
-            });
+            match run.cloud.replace_get(&o.key) {
+                Ok(Some(bytes)) => records.push((record.to_string(), bytes)),
+                Ok(None) | Err(_) => missed.push(format!("ctx/koto/aimed/{id}/{record}")),
+            }
         }
         out.push(Holder {
             name: holder,
@@ -2524,9 +2521,14 @@ fn finish(
         });
         copies::held_ids(&log.unwrap_or_default())
     };
-    let mut missed = Vec::new();
+    let mut notes = Vec::new();
     for holder in aimed {
-        missed.extend(holder.missed);
+        notes.extend(
+            holder
+                .missed
+                .iter()
+                .map(|at| Note::unchecked(&holder.name, at)),
+        );
         for (record, bytes) in holder.records {
             let at = copies::place(
                 &holder.id,
@@ -2550,23 +2552,19 @@ fn finish(
                     .replace_get(&format!("{place}{rel}"))
                     .map_err(|e| unread(&e, format!("the successor's {rel} can't be read: {e:#}")))
             };
-            let filed = copies::file(
-                &holder.name,
-                &at,
-                &bytes,
-                &held,
-                place.trim_end_matches('/'),
-                held_at,
-            )
-            .map_err(|e| sealed_err(e.stage("carrying")))?;
+            let from = format!("ctx/koto/aimed/{}/{record}", rec.source_id);
+            let (filed, note) = copies::file(&holder.name, &from, &at, &bytes, &held, held_at)
+                .map_err(|e| sealed_err(e.stage("carrying")))?;
+            copies::moved(&mut notes, &at.rel(), &filed);
+            notes.extend(note);
             match filed {
                 Filed::Held => {}
                 Filed::At(rel) => carried.push((rel, bytes)),
-                Filed::Swap(moved) => {
+                Filed::Swap(to) => {
                     if let Some(old) =
                         held_at(&at.rel()).map_err(|e| sealed_err(e.stage("carrying")))?
                     {
-                        carried.push((moved, old));
+                        carried.push((to, old));
                     }
                     carried.push((at.rel(), bytes));
                 }
@@ -2594,10 +2592,8 @@ fn finish(
             let _ = write(path, bytes, "carrying");
         }
     }
-    for m in missed {
-        m.say(place.trim_end_matches('/'), |rel| {
-            there.contains(rel) || placed.iter().any(|(r, _, _)| r == rel)
-        });
+    for note in notes {
+        note.say(place.trim_end_matches('/'), |_| false);
     }
     fault("after-carry");
 

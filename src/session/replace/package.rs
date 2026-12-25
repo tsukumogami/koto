@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::copies::{self, Filed, Missed, Recorder};
+use super::copies::{self, Filed, Note, Recorder};
 use super::{ReplaceError, ReplaceErrorCode};
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
 use crate::session::cloud::CloudBackend;
@@ -307,6 +307,8 @@ pub struct Contents {
     /// Keys the source held through the import it was built by
     /// (`koto/imported-from`), as `(from_session, from_session_id)`.
     pub imported_from: Option<(String, String)>,
+    /// What to say of the other sessions' entries.
+    pub(super) notes: Vec<Note>,
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<(String, u64, Vec<u8>)> {
@@ -322,14 +324,12 @@ fn sha256_file(path: &Path) -> std::io::Result<(String, u64, Vec<u8>)> {
 /// each key's file against its last add in `cut`, and the entries the
 /// sessions in `others` recorded aimed at any of `own_ids`.
 ///
-/// `others` is each other session, and `succ` where the successor will live,
-/// for the messages that name a copy in it.
+/// `others` is each other session.
 pub fn gather(
     session_dir: &Path,
     cut: &Cut,
     own_ids: &[String],
     others: &[Recorder],
-    succ: &str,
 ) -> Result<Contents, ReplaceError> {
     let ctx = session_dir.join("ctx");
     let mut contents = Contents::default();
@@ -435,12 +435,21 @@ pub fn gather(
         .cloned()
         .chain(contents.imported_from.iter().map(|(_, id)| id.clone()))
         .collect();
-    let mut missed = Vec::new();
+    let mut notes = Vec::new();
     for recorder in others {
         if recorder.id.is_empty() {
             continue;
         }
-        missed.extend(recorder.missed.iter().cloned());
+        notes.extend(
+            recorder
+                .missed
+                .iter()
+                .map(|at| Note::unchecked(&recorder.name, at)),
+        );
+        let at_of = |path: &Path| {
+            let rel = path.strip_prefix(&recorder.dir).unwrap_or(path);
+            rel.display().to_string()
+        };
         let mut own = None;
         for id in own_ids.iter().filter(|id| !id.is_empty()) {
             let aimed = crate::session::local::LocalBackend::recorded_path(
@@ -452,21 +461,14 @@ pub fn gather(
             .map_err(|e| {
                 ReplaceError::new(ReplaceErrorCode::Unreadable, e.to_string()).stage("copying")
             })?;
-            // Records aimed at the source's present id are carried again
-            // after the seal, and what can't be is named then.
+            // Records aimed at the source's present id are gone through
+            // again after the seal, and named then.
             let again = own_ids.first() == Some(id);
             let mut files = Vec::new();
             let mut odd = Vec::new();
-            if let Err(e) = walk_files(&aimed, &mut files, &mut odd) {
-                if !again {
-                    let at = aimed.display().to_string();
-                    copies::say_not_listed(&recorder.name, &at, succ, &e.to_string());
-                }
+            if walk_files(&aimed, &mut files, &mut odd).is_err() {
+                odd.push(aimed);
             }
-            let mut unopened: Vec<(PathBuf, String)> = odd
-                .into_iter()
-                .map(|(file, kind)| (file, copies::not_a_file(kind).to_string()))
-                .collect();
             for file in files {
                 let Some(record) = file.file_name().map(|n| n.to_string_lossy().into_owned())
                 else {
@@ -474,8 +476,8 @@ pub fn gather(
                 };
                 let (sha256, size, bytes) = match sha256_file(&file) {
                     Ok(read) => read,
-                    Err(e) => {
-                        unopened.push((file, e.to_string()));
+                    Err(_) => {
+                        odd.push(file);
                         continue;
                     }
                 };
@@ -487,7 +489,8 @@ pub fn gather(
                         .map(|part| std::fs::read(&part.from))
                         .transpose()
                 };
-                let filed = copies::file(&recorder.name, &place, &bytes, &held, succ, there)
+                let at = at_of(&file);
+                let (filed, note) = copies::file(&recorder.name, &at, &place, &bytes, &held, there)
                     .map_err(|e| {
                         ReplaceError::new(
                             ReplaceErrorCode::Unreadable,
@@ -495,6 +498,8 @@ pub fn gather(
                         )
                         .stage("copying")
                     })?;
+                copies::moved(&mut notes, &place.rel(), &filed);
+                notes.extend(note.filter(|_| !again));
                 let rel = match filed {
                     Filed::Held => continue,
                     Filed::At(rel) => rel,
@@ -517,29 +522,22 @@ pub fn gather(
                 );
             }
             if !again {
-                for (file, why) in unopened {
-                    let own = own.get_or_insert_with(|| recorder.own_ids());
-                    let folders = copies::folders(&recorder.id, own);
-                    missed.push(Missed::file(&recorder.name, folders, &file, why));
-                }
+                notes.extend(
+                    odd.iter()
+                        .map(|path| Note::unchecked(&recorder.name, &at_of(path))),
+                );
             }
         }
     }
-    for m in missed {
-        m.say(succ, |rel| parts.contains_key(rel));
-    }
+    contents.notes = notes;
     contents.parts = parts.into_values().collect();
     Ok(contents)
 }
 
 /// Every regular file under `dir`, depth first; nothing when `dir` is
 /// missing. Lock files and temporary files are skipped: they hold no
-/// record. What is neither a file nor a directory goes to `odd`.
-fn walk_files(
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    odd: &mut Vec<(PathBuf, std::fs::FileType)>,
-) -> std::io::Result<()> {
+/// record. What isn't a regular file goes to `odd`, a directory too.
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>, odd: &mut Vec<PathBuf>) -> std::io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -551,13 +549,14 @@ fn walk_files(
         let name = entry.file_name().to_string_lossy().into_owned();
         let kind = entry.file_type()?;
         if kind.is_dir() {
+            odd.push(entry.path());
             walk_files(&entry.path(), out, odd)?;
         } else if name.ends_with(".lock") || name.starts_with('.') {
             continue;
         } else if kind.is_file() {
             out.push(entry.path());
         } else {
-            odd.push((entry.path(), kind));
+            odd.push(entry.path());
         }
     }
     Ok(())

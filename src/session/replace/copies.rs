@@ -14,7 +14,7 @@
 //! read takes for a record's.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use koto_session_reader::decisions::entry::{
@@ -42,97 +42,110 @@ pub struct Recorder {
     /// The ids it holds as its own; `None` reads them from the log in
     /// `dir` when a record needs them.
     pub own: Option<OwnIds>,
-    /// Records of it that `dir` lacks because they couldn't be read.
-    pub missed: Vec<Missed>,
+    /// Records of it that `dir` lacks because they couldn't be read, each
+    /// by its path under the session directory.
+    pub missed: Vec<String>,
 }
 
-/// A record found in another session that couldn't be carried.
-#[derive(Debug, Clone)]
-pub struct Missed {
-    pub(super) recorder: String,
-    pub(super) record: String,
-    /// Where it was found.
-    pub(super) at: String,
-    pub(super) why: String,
-    /// Whether it was there when the folder was listed and isn't now.
-    pub(super) gone: bool,
-    /// The folders under `koto/copies/` a copy of it can have.
-    pub(super) folders: Vec<String>,
+/// What a replace has to say about a record of another session. It is
+/// collected while the records are filed and said once they are written, so
+/// a line claims only what this run knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Note {
+    recorder: String,
+    /// The record's or folder's path under the recorder's directory.
+    at: String,
+    said: Said,
 }
 
-impl Missed {
-    /// The file at `path`, a record of the session `recorder`.
-    pub(super) fn file(recorder: &str, folders: Vec<String>, path: &Path, why: String) -> Self {
-        let gone = std::fs::symlink_metadata(path)
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        Missed {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Said {
+    /// It couldn't be read, opened, compared or written.
+    Unchecked,
+    /// A read wouldn't take it, and the successor holds it at `rel`.
+    Unreadable { record: String, rel: String },
+    /// The successor holds two copies that differ. `first_used` is whether
+    /// koto can read the first.
+    Two {
+        record: String,
+        folder: String,
+        first: String,
+        second: String,
+        first_used: bool,
+    },
+}
+
+impl Note {
+    pub(super) fn unchecked(recorder: &str, at: &str) -> Self {
+        Note {
             recorder: recorder.to_string(),
-            record: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            at: path.display().to_string(),
-            why,
-            gone,
-            folders,
+            at: at.to_string(),
+            said: Said::Unchecked,
         }
     }
 
-    /// Name it on stderr, once the successor at `succ` has everything else,
-    /// so the line can say whether it holds a copy: `has` answers for a
-    /// path under the session directory.
-    pub(super) fn say(&self, succ: &str, has: impl Fn(&str) -> bool) {
-        let Missed {
-            recorder,
-            record,
-            at,
-            ..
-        } = self;
-        let why = if self.gone {
-            "it was listed and is gone"
-        } else {
-            self.why.as_str()
-        };
-        let held = self
-            .folders
-            .iter()
-            .map(|folder| format!("ctx/koto/copies/{folder}/{record}"))
-            .find(|rel| has(rel));
-        say(match held {
-            Some(rel) => format!(
-                "koto session replace: the successor holds a copy of record {record} of session \
-                 '{recorder}' ({succ}/{rel}), but the one in '{recorder}' ({at}) couldn't be \
-                 carried or compared with it: {why}. The two can differ, and the replace goes on"
+    /// Say it on stderr. `succ` is where the successor lives, and `unsure`
+    /// answers whether this run doesn't know what is at a path there.
+    ///
+    /// No command settles two copies that differ: a record in
+    /// `koto/copies/` is write-once.
+    pub(super) fn say(&self, succ: &str, unsure: impl Fn(&str) -> bool) {
+        let Note { recorder, at, .. } = self;
+        say(match &self.said {
+            Said::Unreadable { record, rel } if !unsure(rel) => format!(
+                "koto session replace: record {record} of session '{recorder}' can't be read; it \
+                 is carried over unchanged and stays listed as unreadable ({succ}/{rel})"
             ),
-            None => {
-                let stays = if self.gone {
-                    String::new()
+            Said::Two {
+                record,
+                folder,
+                first,
+                second,
+                first_used,
+            } if !unsure(first) && !unsure(second) => {
+                let (used, listed) = if *first_used {
+                    (
+                        "koto uses the first",
+                        "The second is listed as unreadable, and",
+                    )
                 } else {
-                    format!("; it stays in '{recorder}'")
+                    (
+                        "koto can read neither",
+                        "Both are listed as unreadable, and",
+                    )
                 };
                 format!(
-                    "koto session replace: record {record} of session '{recorder}' couldn't be \
-                     carried into {succ}: {why}{stays} ({at}), and the replace goes on"
+                    "koto session replace: two copies of record {record} of session id {folder} \
+                     differ, and both are kept: {succ}/{first} and {succ}/{second}; {used}. \
+                     {listed} checks that read this session, such as `koto session needed`, may \
+                     say they can't decide. koto can refuse to replace the session again while \
+                     both are there, and koto has no command that settles it: a person has to \
+                     compare the two copies"
                 )
             }
+            _ => format!(
+                "koto session replace: {at} in session '{recorder}' couldn't be checked by this \
+                 replace. Look at it there before you remove anything."
+            ),
         });
     }
 }
 
-/// The folders under `koto/copies/` a record of the session whose present id
-/// is `id` can have: `id`, and every other id it holds as its `own`.
-pub(super) fn folders(id: &str, own: &OwnIds) -> Vec<String> {
-    let ids: BTreeSet<&String> = own
-        .header
-        .iter()
-        .chain(own.imported.iter())
-        .chain(own.absorbed.iter().map(|(_, id)| id))
-        .collect();
-    std::iter::once(id)
-        .chain(ids.into_iter().map(String::as_str).filter(|i| *i != id))
-        .map(str::to_string)
-        .collect()
+/// Bring `notes` up to date with a record filed at `rel`: what was there
+/// may have moved.
+pub(super) fn moved(notes: &mut [Note], rel: &str, filed: &Filed) {
+    let Filed::Swap(to) = filed else {
+        return;
+    };
+    for note in notes {
+        match &mut note.said {
+            Said::Unreadable { rel: at, .. } if at == rel => *at = to.clone(),
+            Said::Two {
+                first, first_used, ..
+            } if first == rel => *first_used = true,
+            _ => {}
+        }
+    }
 }
 
 impl Recorder {
@@ -210,6 +223,8 @@ pub(super) struct Place {
     pub(super) name: String,
     /// Whether the successor's reads take it there.
     pub(super) sound: bool,
+    /// Whether the ids both sessions hold were known when this was decided.
+    pub(super) known: bool,
 }
 
 impl Place {
@@ -252,6 +267,7 @@ pub(super) fn place(
     };
     Place {
         sound: named.is_some(),
+        known: !held.is_empty() && own.header.is_some(),
         folder: named.unwrap_or_else(|| id.to_string()),
         record: record.to_string(),
         name,
@@ -270,46 +286,59 @@ pub(super) enum Filed {
     Swap(String),
 }
 
-/// Decide where `bytes`, a record of the session `recorder`, goes when the
-/// successor holds what `there` answers for a path, and name on stderr a
-/// record it can't read and two that differ. `succ` is where the successor
-/// lives, for the paths those lines give.
+/// Decide where `bytes` goes, the record at `at` in the session `recorder`,
+/// when the successor holds what `there` answers for a path, and what to say
+/// once it is there: a record koto can't read and two that differ are named.
 pub(super) fn file<E>(
     recorder: &str,
+    at: &str,
     place: &Place,
     bytes: &[u8],
     held: &[String],
-    succ: &str,
     there: impl Fn(&str) -> Result<Option<Vec<u8>>, E>,
-) -> Result<Filed, E> {
+) -> Result<(Filed, Option<Note>), E> {
+    let note = |said: Said| {
+        Some(Note {
+            recorder: recorder.to_string(),
+            at: at.to_string(),
+            said: if place.known { said } else { Said::Unchecked },
+        })
+    };
     let rel = place.rel();
     let other = match there(&rel)? {
         Some(other) if other != bytes => other,
         same => {
-            if !place.sound {
-                say(format!(
-                    "koto session replace: record {} of session '{recorder}' can't be read; it \
-                     is carried over unchanged and stays listed as unreadable ({succ}/{rel})",
-                    place.record
-                ));
-            }
+            let said = Said::Unreadable {
+                record: place.record.clone(),
+                rel: rel.clone(),
+            };
+            let note = if place.sound { None } else { note(said) };
             return Ok(match same {
-                Some(_) => Filed::Held,
-                None => Filed::At(rel),
+                Some(_) => (Filed::Held, note),
+                None => (Filed::At(rel), note),
             });
         }
     };
+    let two = |second: &str, first_used: bool| {
+        note(Said::Two {
+            record: place.record.clone(),
+            folder: place.folder.clone(),
+            first: rel.clone(),
+            second: second.to_string(),
+            first_used,
+        })
+    };
     let other_is_sound = is_sound(&place.folder, &place.name, &other, held);
     if place.sound && !other_is_sound {
-        let moved = beside(&rel, &other);
-        say_two(place, succ, &moved, true);
-        return Ok(Filed::Swap(moved));
+        let to = beside(&rel, &other);
+        let note = two(&to, true);
+        return Ok((Filed::Swap(to), note));
     }
-    let at = beside(&rel, bytes);
-    say_two(place, succ, &at, other_is_sound);
-    Ok(match there(&at)? {
-        Some(_) => Filed::Held,
-        None => Filed::At(at),
+    let to = beside(&rel, bytes);
+    let note = two(&to, other_is_sound);
+    Ok(match there(&to)? {
+        Some(_) => (Filed::Held, note),
+        None => (Filed::At(to), note),
     })
 }
 
@@ -317,52 +346,6 @@ pub(super) fn file<E>(
 /// on nothing else, so a later run finds the copy an earlier one left.
 fn beside(rel: &str, bytes: &[u8]) -> String {
     format!("{rel}.{}", &sha256_hex(bytes)[..BESIDE_HEX])
-}
-
-/// Say that two copies of one record differ and are both kept, the second
-/// at `second`, and what that does until a person settles it. `first_used`
-/// is whether koto can read the first. No command settles it: a record in
-/// `koto/copies/` is write-once.
-fn say_two(place: &Place, succ: &str, second: &str, first_used: bool) {
-    let first = place.rel();
-    let (used, listed) = if first_used {
-        (
-            "koto uses the first",
-            "The second is listed as unreadable, and",
-        )
-    } else {
-        (
-            "koto can read neither",
-            "Both are listed as unreadable, and",
-        )
-    };
-    say(format!(
-        "koto session replace: two copies of record {} of session id {} differ, and both are \
-         kept: {succ}/{first} and {succ}/{second}; {used}. {listed} checks that read this \
-         session, such as `koto session needed`, may say they can't decide. koto can refuse to \
-         replace the session again while both are there, and koto has no command that settles \
-         it: a person has to compare the two copies",
-        place.record, place.folder
-    ));
-}
-
-/// Say that the folder `at`, where the session `recorder` keeps records
-/// aimed at the source, couldn't be listed for the successor at `succ`.
-pub(super) fn say_not_listed(recorder: &str, at: &str, succ: &str, why: &str) {
-    say(format!(
-        "koto session replace: a folder of records of session '{recorder}' couldn't be listed: \
-         {why}. koto can't tell which of its records are missing from {succ}; they stay in \
-         '{recorder}' ({at}), and the replace goes on"
-    ));
-}
-
-/// Why a file that isn't a regular one isn't carried.
-pub(super) fn not_a_file(kind: std::fs::FileType) -> &'static str {
-    if kind.is_symlink() {
-        "it is a symbolic link, which koto doesn't follow"
-    } else {
-        "it isn't a regular file"
-    }
 }
 
 /// Print `line` once: the build and the late carry meet the same records.
@@ -380,13 +363,18 @@ mod tests {
     use super::*;
 
     fn filed(bytes: &[u8], there: &[(&str, &[u8])]) -> Filed {
+        noted(bytes, there, true).0
+    }
+
+    fn noted(bytes: &[u8], there: &[(&str, &[u8])], known: bool) -> (Filed, Option<Note>) {
         let place = Place {
             folder: "id".to_string(),
             record: "000000000001".to_string(),
             name: "000000000001".to_string(),
             sound: false,
+            known,
         };
-        file("m", &place, bytes, &[], "n", |rel| {
+        file("m", "at", &place, bytes, &[], |rel| {
             Ok::<_, std::io::Error>(
                 there
                     .iter()
@@ -395,6 +383,47 @@ mod tests {
             )
         })
         .unwrap()
+    }
+
+    /// With the ids a session holds unknown, no record is called unreadable
+    /// and no two are called different.
+    #[test]
+    fn a_record_filed_without_the_ids_is_only_unchecked() {
+        let rel = "ctx/koto/copies/id/000000000001";
+        let unchecked = Some(Note::unchecked("m", "at"));
+        assert_eq!(noted(b"one", &[], false).1, unchecked);
+        assert_eq!(noted(b"two", &[(rel, b"one")], false).1, unchecked);
+        assert_ne!(noted(b"one", &[], true).1, unchecked);
+
+        let own = OwnIds {
+            header: Some("now".to_string()),
+            ..OwnIds::default()
+        };
+        let known = |own: &OwnIds, held: &[String]| {
+            place("now", own, "target", "000000000001", b"damaged", held).known
+        };
+        assert!(known(&own, &["held".to_string()]));
+        assert!(!known(&own, &[]));
+        assert!(!known(&OwnIds::default(), &["held".to_string()]));
+    }
+
+    /// A line about a copy that a later record moved gives its new path.
+    #[test]
+    fn a_note_follows_the_copy_it_names() {
+        let rel = "ctx/koto/copies/id/000000000001";
+        let mut notes = vec![
+            noted(b"one", &[], true).1.unwrap(),
+            noted(b"two", &[(rel, b"one")], true).1.unwrap(),
+        ];
+        moved(&mut notes, rel, &Filed::Swap("beside".to_string()));
+        assert!(matches!(&notes[0].said, Said::Unreadable { rel, .. } if rel == "beside"));
+        assert!(matches!(
+            &notes[1].said,
+            Said::Two {
+                first_used: true,
+                ..
+            }
+        ));
     }
 
     /// Of two damaged copies the first keeps its place and the second goes
