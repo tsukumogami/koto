@@ -18,6 +18,10 @@
 # Needs KOTO_DECIDER_API_KEY. Without it the script fails and sends nothing.
 set -euo pipefail
 
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 KOTO="${1:-koto}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIR="$ROOT/test/decider-live"

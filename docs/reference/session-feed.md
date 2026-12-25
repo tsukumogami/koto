@@ -1737,11 +1737,20 @@ Records one read of a context key. It never carries the key's content or
 size; a present key's `hash` is what joins the read to the write that
 produced it.
 
-Anchorless context reads are no longer written to the read session's log:
-a `koto context get` or `exists` with no reader anchor goes to the
-host-local read spool beside the session (see the table below), which the
-run journal's `context_reads` records fold in and
-`koto::session::read_spool::read` reads back.
+The log holds the reads koto makes itself: a gate's, a result map's and a
+decider's. A `koto context get` or `exists` made by another agent session is in
+that session's anchor. Every other one, a gate script's included, is in the
+host-local read spool beside the session (see the table below), which the run
+journal's `context_reads` records fold in and
+`koto::session::read_spool::read` reads back. The exception is a read the
+session's own tick makes when the log's last entry is more than two minutes
+old, or when the session is kept in a bucket and the script's settings name no
+bucket or another one: it is logged in the session, as a `reader: "cli"` event,
+and not spooled.
+So these events say that a script was still reading, not how often. koto 0.61
+and earlier logged every read a gate script made of its session; the event
+means what it always did. No field or event type changed, so `schema_version` stays 1 under
+the [rules below](#forward-compatibility-rules).
 
 This is the highest-volume event this feature adds, one per logged read. A consumer
 that doesn't need context lineage can skip it like any Tier 2 event, and
@@ -1776,7 +1785,7 @@ nothing else in the feed depends on it.
 | `reader` | Reads it covers |
 |----------|-----------------|
 | `gate` | A context-exists gate (`access: "presence"`) or a context-matches gate (`access: "content"`), on an evaluation that `gate_evaluated` records. |
-| `cli` | `koto context get` (`content`) and `koto context exists` (`presence`). A gate script that calls `koto context get` itself shows up here, not as `gate`. |
+| `cli` | `koto context get` (`content`) and `koto context exists` (`presence`). A gate script that calls `koto context get` itself is a `cli` read, not a `gate` one. koto writes these to the read spool or to the reader's anchor, and to the log of the session read only as the table below says. |
 | `result` | A terminal state's result map reading `${context.<key>}`, including the `failure_reason` read. |
 | `decider` | A decider's context input. |
 
@@ -1799,18 +1808,18 @@ environment:
 
 | Reader's anchor | Where the `context_read` goes |
 |---|---|
-| Any, when the command runs inside the read session's own tick (a gate script or default action reading its own session) | The session read, as above. |
+| Any, when the command runs inside the read session's own tick (a gate script or default action reading its own session) | No log: the reading host's read spool, as the last row. A script may read every key many times over, and the session's log doesn't grow with it. When the log's last entry is more than two minutes old (or lies in the future), the read goes into the log instead, so a script that only reads keeps its session active. So does every read of a script whose settings name no bucket, or another one, while its session is kept in a bucket; the spool doesn't take those. |
 | Names an existing anchor that is the session read, or that holds the session read (the session read carries `koto/links/held-by/<anchor>`) | No log: the reading host's read spool, as the last row. The read is the session's own agent session's, but it runs outside the session's tick, so the session read stays byte-identical. |
 | Names an existing anchor otherwise | The reader's anchor, with `session` naming the session read. The session read stays byte-identical. |
 | Unset, or names no anchor in the local store | No log: the reading host's read spool, `context-reads.jsonl` beside the read session's local copy. The session read stays byte-identical. |
 
-The table holds under both backends. Only the first row writes into the
-session read, so a read outside the session's own tick never does. The last
-row closes the cross-session writer koto#412 tracked, where a read from a
-shell with no anchor appended to the session it read. A spooled read is the same `context_read` payload,
-with no `session` field, on a line of its own with its `timestamp`; the spool
-isn't part of the feed, and koto reads it back only through its one reader,
-for the run journal. Under the cloud backend, a `context_read` some other
+The table holds under both backends, and only the session's own tick writes
+into the session read. The last row closes the cross-session writer koto#412 tracked, where a
+read from a shell with no anchor appended to the session it read. A spooled
+read is the same `context_read` payload, with no `session` field and no
+`seq`, on a line of its own with its `timestamp`; the spool isn't part of the
+feed, and koto reads it back only through its one reader, for the run
+journal. The spool holds only the reads made on its own host. Under the cloud backend, a `context_read` some other
 caller appends outside the session's own tick is spooled the same way;
 `koto context get` and `exists` route their reads as the table says on
 both backends. A gate, result-map or decider read always logs in the session it
@@ -3412,6 +3421,16 @@ log doesn't hold, such as one whose event failed to append.
 
 A read with `present: false` has no write to join to.
 
+This joins the reads the log holds. Most reads a session's own script makes with
+`koto context get` or `exists` aren't among them: they are in the reading host's
+[read spool](#reads-from-another-agent-session), with a `timestamp` and no
+`seq`, so whoever joins reads to writes by their place in the log doesn't find
+them. Join a spooled read by time and hash instead: the latest write of
+K at or before the read's `timestamp` whose hash equals H. That is weaker
+than an order by `seq`: when a write and a read carry the same millisecond,
+or the host's clock was set back between them, the order isn't certain and
+the join can name the wrong write or none.
+
 ### Worst-case sizes
 
 With the bounds above, the fields in this section add at most about 120 KiB to
@@ -3672,6 +3691,17 @@ blocked / terminal / never-started resolved before any idle threshold:
 | `done` | Terminal, not failed. |
 
 Default thresholds: active window 5m, stalled 2h, abandoned 7d.
+
+Activity is an event in the session's log. A read in the read spool isn't one,
+but koto logs a read by the session's own script whenever the log has been
+quiet for more than two minutes, so a long tick whose script reads context at
+least every two minutes stays active. A read made just before the two minutes are up goes to the
+spool, so the log can go without an entry for two minutes plus the time to the
+script's next read. A requester's second wake is judged by the log too, after
+`request_store.stale_dispatch_timeout_seconds` (600 by default): when that time
+is shorter than this gap, the requester can be woken again while its script
+runs. At the default, that takes a script that goes about eight minutes or more
+without reading or logging anything.
 
 ### Filtering and the Receded Set
 

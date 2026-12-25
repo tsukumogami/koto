@@ -414,6 +414,38 @@ fn a_background_action_without_a_pool_runs_without_a_slot() {
 }
 
 // ---------------------------------------------------------------------------
+// the start time a runner is known by
+// ---------------------------------------------------------------------------
+
+/// koto signals a runner only while its pid still has the start time read at
+/// the spawn, so the reading must hold still for a live process and must not
+/// match once that process is gone. Linux and macOS each have their own
+/// reading; other platforms have none.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_start_token_is_stable_while_the_process_lives_and_gone_after_it() {
+    use koto::engine::background::process_start_token;
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let first = process_start_token(pid);
+    std::thread::sleep(Duration::from_millis(50));
+    let second = process_start_token(pid);
+    // Reaped before any assert, so a failure leaves no process behind.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let after = process_start_token(pid);
+
+    assert!(first.is_some(), "no start token for the live pid {pid}");
+    assert_eq!(first, second, "the token of the live pid {pid} changed");
+    // `None`, or another start time should the pid be in use again already.
+    assert_ne!(after, first, "pid {pid} kept its token after it was reaped");
+}
+
+// ---------------------------------------------------------------------------
 // compile
 // ---------------------------------------------------------------------------
 

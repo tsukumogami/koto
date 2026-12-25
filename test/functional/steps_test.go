@@ -23,6 +23,8 @@ type scenarioContext struct {
 	// interactive prompt (e.g. workspace prune --force --yes asking for
 	// the "force-prune" confirmation phrase).
 	stdin string
+	// koto holds what theCallersShellSetsKotoVariables replaced.
+	koto *savedEnv
 }
 
 var sc *scenarioContext
@@ -42,6 +44,9 @@ func InitializeScenario(ctx *godog.ScenarioContext) {
 		if sc != nil && sc.tempDir != "" {
 			os.RemoveAll(sc.tempDir)
 		}
+		if sc != nil && sc.koto != nil {
+			sc.koto.restore()
+		}
 		return ctx, nil
 	})
 
@@ -51,6 +56,7 @@ func InitializeScenario(ctx *godog.ScenarioContext) {
 	ctx.Step(`^I am on branch "([^"]*)"$`, iAmOnBranch)
 	ctx.Step(`^the file "([^"]*)" contains "([^"]*)"$`, theFileContains)
 	ctx.Step(`^the file "([^"]*)" contains:$`, theFileContainsDocString)
+	ctx.Step(`^the caller's shell sets koto variables$`, theCallersShellSetsKotoVariables)
 	ctx.Step(`^the command stdin is "([^"]*)"$`, theCommandStdinIs)
 
 	// When / And steps (also used as Given for chaining)
@@ -194,10 +200,11 @@ func iRun(command string) error {
 
 	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Dir = sc.tempDir
-	// Set HOME to temp dir so .koto cache is local.
+	// Set HOME to temp dir so .koto cache is local. The caller's KOTO_HOME
+	// and KOTO_SESSION_* would win over it, so they are dropped.
 	// KOTO_DECIDER=off comes after os.Environ() so it overrides a value the
 	// developer exported: the suite must never consult a real decider.
-	cmd.Env = append(os.Environ(),
+	cmd.Env = append(withoutKotoSettings(os.Environ()),
 		"HOME="+sc.tempDir,
 		"XDG_CACHE_HOME="+filepath.Join(sc.tempDir, ".cache"),
 		"KOTO_DECIDER=off",
@@ -223,6 +230,61 @@ func iRun(command string) error {
 		}
 	}
 	return nil
+}
+
+// withoutKotoSettings returns env without the variables that choose koto's
+// root and session store. They come before any config file, so a scratch HOME
+// doesn't keep koto away from a store the caller's shell names, or the one a
+// koto gate names in KOTO_SESSIONS_BASE on what it runs.
+func withoutKotoSettings(env []string) []string {
+	kept := make([]string, 0, len(env))
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "KOTO_HOME=") || strings.HasPrefix(kv, "KOTO_SESSIONS_BASE=") ||
+			strings.HasPrefix(kv, "KOTO_SESSION_") {
+			continue
+		}
+		kept = append(kept, kv)
+	}
+	return kept
+}
+
+// savedEnv is what a scenario replaced in this process's environment.
+type savedEnv map[string]*string
+
+// set sets name in this process and remembers what it had.
+func (s savedEnv) set(name, value string) error {
+	if old, ok := os.LookupEnv(name); ok {
+		s[name] = &old
+	} else {
+		s[name] = nil
+	}
+	return os.Setenv(name, value)
+}
+
+func (s savedEnv) restore() {
+	for name, old := range s {
+		if old == nil {
+			os.Unsetenv(name)
+		} else {
+			os.Setenv(name, *old)
+		}
+	}
+}
+
+// theCallersShellSetsKotoVariables puts KOTO_HOME, KOTO_SESSIONS_BASE and a
+// KOTO_SESSION_* variable koto doesn't read into this process, as a caller's
+// shell would. The first two name scratch directories. Never use the name of
+// a real KOTO_SESSION_* setting: a broken filter would hand it to koto.
+func theCallersShellSetsKotoVariables() error {
+	saved := savedEnv{}
+	sc.koto = &saved
+	if err := saved.set("KOTO_HOME", filepath.Join(sc.tempDir, "caller-koto-home")); err != nil {
+		return err
+	}
+	if err := saved.set("KOTO_SESSIONS_BASE", filepath.Join(sc.tempDir, "caller-sessions")); err != nil {
+		return err
+	}
+	return saved.set("KOTO_SESSION_TEST_MARKER", "1")
 }
 
 // iRunDocString executes a multiline command.
