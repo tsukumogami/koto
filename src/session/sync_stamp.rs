@@ -292,6 +292,14 @@ impl Stamp {
         serde_json::from_slice(&bytes).ok()
     }
 
+    /// Whether `dir` holds a stamp file, one that can't be read included.
+    pub fn is_there(dir: &Path) -> bool {
+        match std::fs::symlink_metadata(dir.join(STAMP_FILE)) {
+            Ok(_) => true,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+    }
+
     /// Write the stamp into `dir`, replacing it whole. Best-effort: a stamp
     /// that can't be written only costs the next read a transfer.
     pub fn save(&self, dir: &Path) {

@@ -459,6 +459,34 @@ pub fn local_aimed_holders(base: &std::path::Path, target: &str) -> Vec<String> 
     out
 }
 
+/// The sessions [`local_aimed_holders`] names, each with whether its
+/// directory for `target` can be opened, and those where koto isn't let look
+/// for one.
+pub(crate) fn local_aimed_dirs(base: &std::path::Path, target: &str) -> Vec<(String, bool)> {
+    use std::io::ErrorKind;
+    if !koto_session_reader::decisions::entry::is_target_id(target) {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, bool)> = std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let at = e.path().join("ctx").join(super::AIMED_AREA).join(target);
+            let opened = match std::fs::read_dir(at) {
+                Ok(_) => true,
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                    return None;
+                }
+                Err(_) => false,
+            };
+            Some((e.file_name().to_string_lossy().into_owned(), opened))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// Every session in the local store, sorted by name.
 pub fn local_sessions(backend: &Backend) -> Vec<String> {
     if std::env::var_os(STORE_SCAN_PROBE_ENV).is_some() {

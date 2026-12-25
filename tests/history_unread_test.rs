@@ -156,6 +156,8 @@ impl Shared {
 
 const LOCAL: (&str, &str) = ("KOTO_SESSION_BACKEND", "local");
 const ELSEWHERE: &str = "not known";
+/// The part that says the index isn't marked complete, as koto prints it.
+const MARK: &str = "completion mark of the index of aimed records";
 /// The files a synced session's directory holds: its sync stamp, and its
 /// version record.
 const STAMP: &str = "cloud-sync.json";
@@ -325,8 +327,41 @@ fn an_index_not_marked_complete_is_named_and_what_it_names_still_read() {
     let s = Shared::holding(&["worker"]);
     s.answer_there();
     s.s3.remove("koto-aimed/_complete");
-    let read = s.names(&[[ELSEWHERE, &s.all(), "koto decisions backfill-aimed-index"]]);
+    let read = s.names(&[[ELSEWHERE, MARK, "koto decisions backfill-aimed-index"]]);
     assert_eq!(read["answer"]["text"], "go left", "{read}");
+}
+
+/// A mark or an index that can't be read is a failed read, and doesn't have
+/// the part of an index that isn't marked complete.
+#[test]
+fn a_failed_read_of_the_mark_or_the_index_has_another_part() {
+    for (failing, why) in [("_complete", "is complete"), ("", "aimed at a question")] {
+        let s = Shared::holding(&["worker"]);
+        s.answer_there();
+        let key = match failing {
+            "" => format!("koto-aimed/{}/", s.sid()),
+            mark => format!("koto-aimed/{mark}"),
+        };
+        s.s3.fail("LIST", &key, 500);
+        let read = s.names(&[[ELSEWHERE, &s.all(), why]]);
+        assert!(!read["unread"].to_string().contains(MARK), "{read}");
+    }
+}
+
+/// An inherited question's history reads two raisers' records, and says
+/// once that the index isn't marked complete.
+#[test]
+fn an_index_not_marked_complete_is_named_once_for_an_inherited_question() {
+    let s = Shared::new();
+    s.there.ok(&["next", "worker", "--no-cleanup"]);
+    let to = ["--in", "director", "--by", "session"];
+    let made = (s.there).ok(&[&["decisions", "inherit", &s.question][..], &to].concat());
+    let item = &made["item"];
+    let sid = item["session"]["id"].as_str().unwrap();
+    let inherited = format!("{sid}/{}", item["id"].as_str().unwrap());
+    s.s3.remove("koto-aimed/_complete");
+    let mark = [ELSEWHERE, MARK, "koto decisions backfill-aimed-index"];
+    names(&s.there, &[], &inherited, &[mark]);
 }
 
 /// A name in the index that isn't a session's is counted as a part not

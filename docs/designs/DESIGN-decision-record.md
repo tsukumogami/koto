@@ -418,7 +418,7 @@ output when given none of the new flags. New forms:
 | `koto decisions open --person <handle>` | the questions in this host's store open for a person (R52, R53, R78) |
 | `koto decisions answer <raiser-session> <id> --in <session> [--outcome answered\|settled\|withdrawn] [--text <text>] [decider flags]` | answer a question, recorded in the answering session, or close it from its raiser (R50, R51, R76, R77) |
 | `koto decisions precedent --person <handle> --chain <session-or-anchor> [--label <text>]` | the verified person answers in effect in a chain, narrowed to a question label (R94) |
-| `koto decisions history <session id>/<decision id>` | one question as raised, where it stands, and every entry this host's store holds about it, in causal order (R96, R97) |
+| `koto decisions history <session id>/<decision id>` | one question as raised, where it stands, and every entry koto finds about it, in causal order, with the parts it couldn't read in `unread` (R96, R97) |
 
 Shared decider flags: `--by session|person:<handle>|check:<name>`, `--surface`, `--link`,
 `--agent`, `--run-mode`, `--basis` (repeatable), `--evidence` (repeatable), `--reason`. Output is
@@ -1238,7 +1238,7 @@ store no longer holds.
 preferring the copy in the raiser's own directory, and prints `{"v", "identity", "question":
 {"id", "question", "text", "label", "need", "state", "packet", "content_stored", "recipient",
 "time"}, "raiser": {"name", "id"}, "run_mode", "successor", "status", "open", "addressee",
-"addressees", "answer", "entries"}`. `answer` is the entry in effect with its session, identifier,
+"addressees", "answer", "entries", "unread"}`. `answer` is the entry in effect with its session, identifier,
 outcome, text, decider, run mode, time and, for a person's answer, `reading`; null while open.
 `entries` holds the raise (`entry: "raise"`); every `answer` and `readdress` aimed at the question
 across the store, fenced ones included (`"answer"`, `"pass-up"`), each with `counted`, `reason` and,
@@ -1252,6 +1252,8 @@ doesn't read and is named as a decision id (`"unreadable"`, `counted` false, wit
 check in `detail`); a file named otherwise has no identifier to list it under and is left out.
 `successor` is the session the raiser's supersede marker names, while that hop is confirmed
 (`chain::run_successors`), or null.
+`unread` holds the parts the read looked for and couldn't get, as `{machine, part, reason}` in the
+open read's form, and is empty when there are none; R96 lists them.
 
 *The history's order.* An attempt the escalate names was made before the question and comes first;
 then the raise. The rest are sorted by (time, session name, identifier) and then emitted in that

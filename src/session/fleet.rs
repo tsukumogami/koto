@@ -261,6 +261,28 @@ pub mod reasons {
     pub const RECORD_NAME: &str = "the record's name isn't a decision id";
     pub const HEADER_READ: &str = "the session's header couldn't be read";
     pub const IMPORT_READ: &str = "the session it was imported from couldn't be read";
+    pub const INDEX_PARTIAL: &str =
+        "the bucket's index of aimed records isn't marked complete, so an older record may \
+         exist that it doesn't name (see `koto decisions backfill-aimed-index`)";
+    pub const INDEX_STATE: &str =
+        "whether the bucket's index of aimed records is complete couldn't be read";
+    pub const INDEX_NAME: &str =
+        "the bucket's index names a session or record in a form koto can't read";
+    pub const NO_LOG: &str =
+        "the bucket holds records aimed at a question under it and no session log";
+    pub const NO_LOG_HERE: &str =
+        "this machine holds records aimed at a question under it and no session log it can read";
+    pub const COPIES_DIFFER: &str =
+        "the copy of it held on this machine and the bucket's copy aren't the same";
+    pub const OTHER_SESSION: &str =
+        "it is another session of that name: sessions are told apart by their id";
+    pub const SESSION_ID: &str =
+        "the id of the session that holds it couldn't be told: sessions are told apart by \
+         their id";
+    pub const AIMED_LIST: &str = "its records aimed at a question couldn't be listed";
+    pub const NOT_ASKED: &str =
+        "the store is local here, so the bucket, which may hold more of them, wasn't asked";
+    pub const ORIGINAL_QUESTION: &str = "the question it answers isn't held on this machine";
     pub const CLOSED_READ: &str = "whether the anchor closed couldn't be read from the bucket";
     pub const HOLDS_READ: &str = "the workflows the anchor holds couldn't be listed";
     pub const HOLDS_BODY: &str = "the holds pointer body isn't a holds pointer's JSON";

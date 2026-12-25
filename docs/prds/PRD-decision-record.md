@@ -1041,7 +1041,8 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   successor its supersede marker names, while that hop is confirmed; the question's status and whether it is open; `addressee` and `addressees` as the open
   reads print them; the answer in effect with its session, identifier, outcome, text, decider, run
   mode, time and, for a person's answer, its reading, or null while the question is open; and
-  `entries`, every entry this machine's store holds about the question. The entries are the raise;
+  `entries`, every entry koto finds about the question: in this machine's store and, under the
+  cloud backend, the records aimed at it that the bucket holds. The entries are the raise;
   every attempt (R80) tied to the question as R82 ties it, with its session, `what`, `state`,
   `result`, decider and status; every pass-up, with the session that recorded it, the recipient it
   names and the tied attempts recorded no later than it; every `answer`
@@ -1056,12 +1057,25 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   carries `governs`, with the values `koto decisions show` gives the same entry. An entry that
   doesn't count is listed and marked, never left out, and an unreadable entry never counts and is
   never the answer in effect. Entries aimed at another question that reuses the decision id under
-  a new session of the same name are never listed.
+  a new session of the same name are never listed. `unread` is always printed, as
+  `[{"machine", "part", "reason"}]` in the form of `koto decisions open`: every part koto looked
+  for among the records aimed at the question and couldn't read, and `[]` when there is none. It
+  names the bucket's index or its completion mark when it can't be read or time runs out; once,
+  with the fixed part `completion mark of the index of aimed records`, an index that isn't marked
+  complete, so an older record may exist that it doesn't name (see
+  `koto decisions backfill-aimed-index`); a session the index names that can't be read; a session
+  on this machine whose records can't be listed; each damaged, oversized or unknown record in the
+  raiser's area; a record that differs between this machine and the bucket; and, under the local
+  store, the bucket that wasn't asked. Sessions are told apart by their id. No reason quotes a
+  record, and the exit code stays 0. Attempts and citing decisions come from this machine's store alone and aren't covered. For an
+  inherited question, the original's records are read too.
 - **R97.** The history's entries are in causal order. An attempt the question's `escalate` names
   comes before the raise; then the raise. The rest are ordered by time, then recording session
   name, then identifier, except that a pass-up in the addressee history never comes before the
   pass-up it follows there or a tied attempt it names, and a citing decision never comes before
   the entry it cites, whatever their stored times. Unreadable entries carry no time and come last.
+  Parts in `unread` aren't entries and have no place in the order; a damaged record on this machine
+  is both an `unreadable` entry and a part of `unread`, and one in the bucket is in `unread` only.
 - **R98.** `koto decisions precedent` exits 2, writing nothing, when `--chain` names no session or
   anchor in the store, when `--person` or `--chain` is missing, when the handle isn't one R8
   accepts, or when `--label` is empty or longer than 128 bytes. `koto decisions history` exits 2
