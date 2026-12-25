@@ -4,7 +4,7 @@
 //! command through a detached `koto __run-action` runner. The tick that
 //! starts it returns at once with a temporal `__action__` condition, the
 //! run keeps its pool slot for the command's real length, and the first
-//! tick after the command ends delivers the result as the action's outcome.
+//! tick after the runner exits delivers the result as the action's outcome.
 
 #![cfg(unix)]
 
@@ -404,8 +404,8 @@ fn a_command_outliving_its_timeout_is_killed_and_reported_timed_out() {
     let result = run_dir.join("result.json");
     wait_for(&result, HANG);
     // Every process of the run inherits `run.lock`, so it is free only once
-    // the command and all it started are gone. Still held means the command
-    // outlived its timeout.
+    // the command and all it started are gone. Still held means the command,
+    // something it started or the runner itself is still alive.
     wait_until_free(&run_dir.join("run.lock"));
     let result: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
