@@ -658,16 +658,28 @@ expect_out "usage names the evals" "<skill-name> \[<eval>\.\.\.\]"
 expect_out "usage names EVAL_MAX_AGENTS and its default" "EVAL_MAX_AGENTS .*default: 4"
 
 # --- the koto an eval runs -----------------------------------------------------
-# What a session's command sees is written to $SEEN, one NAME=value per entry.
+# The caller's names, where every one of them would do harm.
+CALLERS_NAMES="KOTO_HOME KOTO_SESSIONS_BASE KOTO_SESSION_BACKEND KOTO_SESSION_CLOUD_ENDPOINT
+  KOTO_SESSION_CLOUD_BUCKET KOTO_SESSION_CLOUD_REGION KOTO_SESSION_CLOUD_PATH_STYLE
+  KOTO_SESSION_CLOUD_ACCESS_KEY KOTO_SESSION_CLOUD_SECRET_KEY KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS
+  KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS KOTO_DECIDER KOTO_DECIDER_API_KEY KOTO_DECIDER_ENDPOINT
+  KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX KOTO_AUTHORITY"
+# What a session's command sees of the names the tests read is written to $SEEN,
+# one NAME=value per entry. The rest of the environment isn't written anywhere.
 SEEN="$WORK/seen.env"
 cat >"$WORK/look.sh" <<LOOK
-env -0 >"$SEEN"
+: >"$SEEN"
+for name in $(echo $CALLERS_NAMES) KOTO_WORKFLOWS_DIR PATH BASH_ENV FLEET_EVENT_SINK CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS; do
+  if [ -n "\${!name+set}" ]; then printf '%s=%s\0' "\$name" "\${!name}" >>"$SEEN"; fi
+done
 koto probe </dev/null
 LOOK
-# seen <name>: its value in the session's command, or "unset".
+# seen <name>: its value in the session's command, or "not seen" when it isn't
+# set there, isn't one of the names above, or nothing was written. That differs
+# from an empty value, so a check for one can't pass on a name nobody looked at.
 seen() { python3 -c 'import sys
 env = dict(e.split("=", 1) for e in open(sys.argv[1]).read().split("\0") if "=" in e)
-print(env.get(sys.argv[2], "unset"))' "$SEEN" "$1" 2>/dev/null; }
+print(env.get(sys.argv[2], "not seen"))' "$SEEN" "$1" 2>/dev/null || echo "not seen"; }
 calls() { cat "$(latest "$1")/koto_calls.log" 2>/dev/null; } # workspace
 REPO_WORK="$REPO/plugins/stub-plugin/skills/skill-a/evals/workspace"
 
@@ -676,12 +688,6 @@ is() { # name got want
 got:  $2"; fi
 }
 
-# The caller's values, where every one of them would do harm.
-CALLERS_NAMES="KOTO_HOME KOTO_SESSIONS_BASE KOTO_SESSION_BACKEND KOTO_SESSION_CLOUD_ENDPOINT
-  KOTO_SESSION_CLOUD_BUCKET KOTO_SESSION_CLOUD_REGION KOTO_SESSION_CLOUD_PATH_STYLE
-  KOTO_SESSION_CLOUD_ACCESS_KEY KOTO_SESSION_CLOUD_SECRET_KEY KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS
-  KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS KOTO_DECIDER KOTO_DECIDER_API_KEY KOTO_DECIDER_ENDPOINT
-  KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX KOTO_AUTHORITY"
 echo 'export KOTO_DECIDER=callers-value-again' >"$WORK/callers-value.sh"
 export STUB_RUN="$WORK/look.sh"
 (
@@ -783,14 +789,29 @@ export STUB_MODES="skill-a:fail"
 run_in_repo skill-a first
 expect_rc "a failed assertion decides beside a missing call" 1
 unset STUB_MODES
+# A session that deletes its log doesn't get out of the check.
+cat >"$WORK/delete-log.sh" <<DELETE
+koto probe </dev/null
+rm "$REPO_WORK"/iteration-*/koto_calls.log
+DELETE
+export STUB_RUN="$WORK/delete-log.sh"
+run_in_repo skill-a first
+unset STUB_RUN
+expect_rc "a deleted log counts as no koto call" 2
+expect_out "the call missing from a deleted log is explained" "no koto call was logged although one was expected"
 run_in_repo skill-a second
 expect_rc "no call passes where none is expected" 0
 expect_out "the run still says that none was logged" "no koto call was logged$"
+rm -f "$(latest "$REPO_WORK")/koto_calls.log"
+run_in_repo --validate skill-a
+expect_out "--validate says that an iteration has no log" "not logged in this iteration$"
 run_in_repo skill-a first
 rm -f "$(latest "$REPO_WORK")/koto_calls.log"
 run_in_repo --validate skill-a
 expect_rc "--validate passes an iteration from before the log was kept" 0
-expect_out "and says that it has no log" "not logged in this iteration"
+expect_out "and says that an expected call wasn't checked" "not logged in this iteration, so nobody checked whether koto was called"
+run_in_repo --prep-only skill-a first
+expect_out "--prep-only says which store its evals use" "uses your own store"
 
 # The names of sessions and anchors, and the temporary folder.
 cat >"$WORK/leave.sh" <<'LEAVE'
@@ -836,6 +857,25 @@ for tmp in relative "$WORK/it's a \$folder"; do
   esac
   is "a koto call is right with TMPDIR=$(basename "$tmp")" "$(calls "$REPO_WORK")" "right"
 done
+
+# A colon in the folder's real path would split the session's PATH. It can come
+# from TMPDIR itself, from the folder a relative one is in, or through a link.
+mkdir -p "$WORK/with:colon/below"
+ln -s "$WORK/with:colon" "$WORK/link-colon"
+BEFORE=$(latest "$REPO_WORK")
+for tmp in "$WORK/with:colon" below "$WORK/link-colon"; do
+  OLD_TMPDIR=$TMPDIR
+  export TMPDIR="$tmp"
+  cd "$WORK/with:colon" || exit 1
+  run_in_repo skill-a
+  cd - >/dev/null || exit 1
+  TMPDIR="$OLD_TMPDIR"
+  what="a colon in the real path with TMPDIR=$(basename "$tmp")"
+  expect_rc "$what is refused" 3
+  expect_out "$what is explained" "the temporary folder's real path has a colon"
+  no_session "$what"
+done
+is "a refused folder leaves no iteration behind" "$(latest "$REPO_WORK")" "$BEFORE"
 
 # A koto that the caller's PATH names by a relative folder. The session starts
 # in another folder, where that name leads nowhere.

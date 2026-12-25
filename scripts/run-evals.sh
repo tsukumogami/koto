@@ -13,10 +13,10 @@
 # name. A name the skill doesn't have is refused before anything is created.
 #
 # Environment:
-#   EVAL_MODEL  The model the nested session and every agent it spawns run on,
-#               as `claude --model` takes it (an alias or a full model ID).
-#               Default: sonnet. The host's Claude Code default model is never
-#               used, so a run's model is the same on every machine.
+#   EVAL_MODEL  The model the nested session runs on, as `claude --model` takes
+#               it (an alias or a full model ID), and with it the agents it
+#               starts without naming another. Default: sonnet. It's always
+#               passed, so the session doesn't take the host's default model.
 #   EVAL_MAX_AGENTS
 #               How many agents the nested session may have working at once, a
 #               whole number of 1 or more. Default: 4. It is set as
@@ -41,7 +41,7 @@
 #               1 keeps the run's temporary folder, with the evals' koto home in
 #               it, and prints its path. Anything else removes the folder when
 #               the session ends; a run that is killed leaves it behind.
-# --prep-only starts no session, so it looks at none of these.
+# --prep-only, --validate and --list start no session, so they use none of these.
 #
 # Skills are discovered from plugins/*/skills/*/.
 # Each skill's evals live at plugins/<plugin>/skills/<name>/evals/evals.json.
@@ -51,10 +51,11 @@
 # the skill's whole suite), and run_header.txt holds what the run printed before
 # its session: the model, commit, folder, uncommitted changes to tracked files,
 # evals, limit and extra instructions. Untracked files aren't looked at.
-# koto_calls.log has one line per koto call of the run: "right"; "hook" for a
-# right call of the kind the koto-skills plugin's hooks make; "no koto" for a
-# right call when none is installed; or "wrong:" and the names of the variables
-# that didn't have the run's values.
+# koto_calls.log has one line per call that reached the run's small koto (below):
+# "right"; "hook" for a right call of the kind the koto-skills plugin's hooks
+# make; "no koto" for a right call when none is installed; or "wrong:" and the
+# names of the variables that didn't have the run's values. An iteration that
+# --prep-only made has neither run_header.txt nor this log.
 #
 # An eval that can't be done without running koto says "calls_koto": true in
 # evals.json; an eval without the field isn't expected to. Only a "right" line
@@ -62,8 +63,10 @@
 # or eval, so with several evals it only shows that some call came through.
 #
 # Exit codes:
-#   0  Every eval was graded, both its agents left output, every assertion
-#      passed, and no koto call was refused or missing
+#   0  Every chosen eval was graded, both its agents left output, every assertion
+#      passed, and the log shows no refused koto call and lacks no expected one.
+#      Without a log --validate can't check the calls: it says so and still
+#      exits 0. Also a --prep-only or --list that worked
 #   1  One or more assertions failed, whatever else is wrong (any ungraded eval
 #      beside them is still listed, as "Also ungraded", any missing output under
 #      "Missing outputs", and the koto calls are counted); also a usage error,
@@ -74,7 +77,9 @@
 #      a koto call was refused, no "right" koto call was logged although a chosen
 #      eval has "calls_koto": true, --validate found no iteration or no evals to
 #      check, or --all found no skill with evals or got a status it doesn't know
-#   3  Missing prerequisites, including a suite that defines no evals
+#   3  Missing prerequisites, including an unknown skill, a suite that defines no
+#      evals, a run's files or folders that can't be made, and a TMPDIR whose
+#      real path has a colon, which would split the session's PATH
 #   4  The nested claude session did not execute (plan mode, every command
 #      and write it tried was denied, or it ended in an error before running
 #      anything), so the skill was never exercised
@@ -94,19 +99,26 @@
 # can write anywhere the user can. The session's stream-json transcript is kept
 # as runner_session.jsonl in the iteration directory.
 #
-# A koto that an eval runs uses a local throwaway store and none of the caller's
-# koto credentials. Its settings go into the session's environment and into
-# --settings, whose values win over those of the checkout's and the user's
-# settings files. First on PATH is a small koto made for the run (write_guard),
-# which starts the real one only when the settings are the run's. It doesn't see
-# a koto called by its full path, or one found after PATH was changed or set
-# anew, by an agent or a shell's start file, so "all right" in its log says
-# nothing about such a call. The prompt asks agents to do neither, which is a
-# request. If a settings file won over --settings after all, the small koto would
-# refuse, unless that file sets PATH too: then it may not be found at all. koto
-# still reads the caller's AWS key variables, which a local store doesn't use.
-# An agent still runs as the caller and can reach their other logins, such as
-# gh's.
+# When a session of this script runs plain koto, that koto uses a local throwaway
+# store and none of the caller's koto credentials. Its settings go into the
+# session's environment and into --settings, whose values win over those of the
+# checkout's and the user's settings files. First on PATH is a small koto made
+# for the run (write_guard), which starts the real one only when the names that
+# choose a store have the run's values and no decider or authority is set. It
+# doesn't see a koto called by its full path, or one found after PATH was changed
+# or set anew, by an agent or a shell's start file, so "all right" in its log
+# says nothing about such a call. The prompt asks agents to do neither, which is
+# a request. If a settings file won over --settings after all, the small koto
+# would refuse, unless that file sets PATH too: then it may not be found at all.
+# koto still reads the caller's AWS key variables, which a local store doesn't
+# use, and other koto names such as KOTO_RETENTION_* still reach it (session_env
+# says which don't). An agent still runs as the caller and can reach their other
+# logins, such as gh's.
+#
+# None of that holds for evals prepared with --prep-only. They run in your own
+# Claude Code session, with no small koto and no throwaway store, so their koto
+# uses your own store. --validate can't check their koto calls and says so when
+# one was expected.
 #
 # Prerequisites: claude CLI, python3, skill-creator plugin installed
 
@@ -562,12 +574,21 @@ GUARD
 
 # session_env <scratch>: set SESSION_ENV to the NAME=value pairs the session
 # starts with, and SESSION_SETTINGS to the text for --settings: the same pairs,
-# and the caller's koto names emptied. An env block can't remove a name, but
-# koto reads an empty one as unset. A KOTO_SESSION_* name that koto gains later
-# has to be added to the empty ones; until then the guard refuses to start koto
-# where a settings file sets it. Any other name that chooses koto's store, decider
-# or authority has to be added in three places: here, in the guard's pattern in
-# write_guard, and in without-session-env.sh.
+# and emptied the other koto names that choose a store, a decider or an
+# authority, and KOTO_WORKFLOWS_DIR. An env block can't remove a name, but koto
+# reads an empty one as unset. Other koto names still reach the session, among
+# them KOTO_RETENTION_*, KOTO_REQUEST_STORE_*, KOTO_MACHINE_NAME, KOTO_RUN_MODE,
+# KOTO_AGENT_ID and KOTO_WRITE_WINDOW: they choose no store and carry no
+# credential.
+#
+# A KOTO_SESSION_* name that koto gains later has to be added to the empty ones
+# and to CALLERS_NAMES in run-evals_test.sh; until then the guard refuses to
+# start koto where a settings file sets it. Any other name that chooses koto's
+# store, decider or authority has to be added in three scripts and three lists:
+# here, in the guard's pattern in write_guard and in without-session-env.sh; and
+# in CALLERS_NAMES, in the names tests/verification_map_env.rs tests
+# (ANCHOR_NAMES has the anchors and the authority) and in the names that
+# .claude/shirabe-extensions/work-on.md says the script removes.
 session_env() {
   SESSION_ENV=(
     "PATH=$1/bin:$PATH"
@@ -630,6 +651,20 @@ run_skill_evals() {
   local skill_dir
   skill_dir=$(resolve_skill_dir "$skill_name") || return $?
 
+  # Resolved here, since the session starts in another folder, where a relative
+  # TMPDIR means something else, and the guard compares resolved paths. Checked
+  # before anything is prepared, so a refusal leaves no iteration behind.
+  local tmp
+  tmp=$(CDPATH='' cd -- "${TMPDIR:-/tmp}" && pwd -P) || return 3
+  case "$tmp" in
+    *:*)
+      echo "Error: the temporary folder's real path has a colon: $tmp"
+      echo "  The run's own koto goes on PATH from there, and a colon would split it."
+      echo "  Set TMPDIR to a folder without one."
+      return 3
+      ;;
+  esac
+
   # Step 1: Prepare
   prep_skill_evals "$@" || return $?
 
@@ -674,12 +709,9 @@ PYEOF
   # The session's only writable places are the repo and this scratch dir (see
   # the header); it is its TMPDIR too, and goes away when the run ends
   # unless EVAL_KEEP_SCRATCH is 1.
-  local scratch made transcript="$iter_dir/runner_session.jsonl"
+  local scratch transcript="$iter_dir/runner_session.jsonl"
   local viewer="$iter_dir/review.html"
-  made=$(mktemp -d "${TMPDIR:-/tmp}/run-evals.XXXXXX") || return 3
-  # Resolved here, since the session starts in another folder, where a relative
-  # TMPDIR means something else, and the guard compares resolved paths.
-  scratch=$(CDPATH='' cd -- "$made" && pwd -P) || return 3
+  scratch=$(mktemp -d "$tmp/run-evals.XXXXXX") || return 3
 
   local session_id koto_log
   koto_log="$(CDPATH='' cd -- "$iter_dir" && pwd)/koto_calls.log"
@@ -816,13 +848,18 @@ has_output() {
 
 # Count the koto calls in log $1 into KOTO_RIGHT and KOTO_REFUSED, and print
 # them beside those that count as neither. An iteration made before the log was
-# kept, or with --prep-only, has none.
+# kept, or with --prep-only, has none: then print whether $2, the number of evals
+# that need a koto call, leaves something unchecked.
 count_koto_calls() {
   local hook absent
   KOTO_RIGHT=0
   KOTO_REFUSED=0
   if [ ! -f "$1" ]; then
-    echo "  koto calls:     not logged in this iteration"
+    if [ "$2" -gt 0 ]; then
+      echo "  koto calls:     not logged in this iteration, so nobody checked whether koto was called, although an eval expects it"
+    else
+      echo "  koto calls:     not logged in this iteration"
+    fi
     return 0
   fi
   KOTO_RIGHT=$(grep -c '^right$' "$1")
@@ -908,8 +945,9 @@ print(f'{len(exps)} {p}')
   echo "  Evals expected: $expected_count"
   echo "  Evals graded:   $graded"
   echo "  Assertions:     $passed_assertions/$total_assertions passed"
-  local koto_log="$iter_dir/koto_calls.log"
-  count_koto_calls "$koto_log"
+  local koto_log="$iter_dir/koto_calls.log" calling
+  calling=$(evals_calling_koto "$evals_file") || return 2
+  count_koto_calls "$koto_log" "$calling"
 
   if [ ${#missing_outputs[@]} -gt 0 ]; then
     echo ""
@@ -982,8 +1020,6 @@ for e in exps:
     echo "  What was wrong with each is in $koto_log"
     return 2
   fi
-  local calling
-  calling=$(evals_calling_koto "$evals_file") || return 2
   if [ -f "$koto_log" ] && [ "$KOTO_RIGHT" -eq 0 ] && [ "$calling" -gt 0 ]; then
     echo ""
     echo "  NO KOTO CALL LOGGED: no koto call was logged although one was expected, so this isn't a pass."
@@ -1069,6 +1105,7 @@ case "$1" in
     echo "Workspace ready. To run evals interactively:"
     echo "  Use /skill-creator in Claude Code with this workspace: $iter_dir"
     echo "  Skill path: $skill_dir/SKILL.md"
+    echo "  A koto that those evals run uses your own store: only a run of this script gives it a throwaway one."
     echo ""
     echo "To validate results after running:"
     echo "  $0 --validate $2"

@@ -54,7 +54,7 @@ commands below are listed without either prefix.
   - `cargo test --locked --test doc_names` and `cargo test --locked --lib shipped_spec` (the only tests that read `docs/`)
   - `B=$(git merge-base origin/main HEAD) && git diff --name-only --diff-filter=ACMR "$B" -- :/docs/ | grep -vE "(^|/)(evals|tests)/fixtures/" | xargs -r shirabe validate --visibility=public` (errors out when `origin/main` is missing: that is cannot-verify, not a failed change)
   - `shirabe validate --visibility=public --lifecycle . --mode=draft` (not `ready`: an in-flight `/execute` chain keeps its PLAN, which the ready posture rejects)
-- `scripts/run-evals.sh`, `scripts/run-evals_test.sh`, `scripts/classify-eval-session.py` ->
+- `scripts/run-evals.sh`, `scripts/run-evals_test.sh`, `scripts/classify-eval-session.py`, `scripts/without-session-env.sh` ->
   `scripts/run-evals_test.sh` (the `run-evals` workflow's step)
 - `scripts/run-tests.sh`, `scripts/run-tests_test.sh` -> `bash scripts/run-tests_test.sh`
   (the `run-tests-test` entry of `scripts/ci/static-checks.list`; builds a throwaway crate offline, so it needs cargo)
