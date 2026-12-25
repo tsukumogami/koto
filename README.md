@@ -12,6 +12,10 @@ curl -fsSL https://raw.githubusercontent.com/tsukumogami/koto/main/install.sh | 
 
 The script detects your platform, downloads the latest release, verifies the checksum, and adds koto to your PATH. Set `KOTO_INSTALL_DIR` to change the install location (defaults to `~/.koto`).
 
+Or via [tsuku](https://tsuku.dev): `tsuku install tsukumogami/koto`
+
+The recipe lives in this repo at `.tsuku-recipes/koto.toml` and checks the download against the release's `checksums.txt`. The first install asks you to approve `tsukumogami/koto` as a recipe source.
+
 Or download a binary directly from the [GitHub Releases page](https://github.com/tsukumogami/koto/releases).
 
 Or build from source with Rust 1.88 or newer (the `rust-version` in `Cargo.toml`):
