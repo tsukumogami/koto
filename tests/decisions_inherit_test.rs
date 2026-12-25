@@ -10,6 +10,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/held_marker.rs"]
+mod held_marker;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 #[path = "support/prompt_fixture.rs"]
@@ -74,6 +76,16 @@ struct Out {
     stderr: String,
 }
 
+impl From<std::process::Output> for Out {
+    fn from(output: std::process::Output) -> Self {
+        Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
 impl Out {
     fn json(&self) -> Value {
         serde_json::from_str(self.stdout.trim())
@@ -100,7 +112,7 @@ impl Env {
         self.run_env(&[], args)
     }
 
-    fn run_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Out {
+    fn command(&self, envs: &[(&str, &str)], args: &[&str]) -> std::process::Command {
         let mut cmd = koto_command::koto_std();
         for name in CLEARED_ENV {
             cmd.env_remove(name);
@@ -113,12 +125,12 @@ impl Env {
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let output = cmd.args(args).output().unwrap();
-        Out {
-            code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        cmd.args(args);
+        cmd
+    }
+
+    fn run_env(&self, envs: &[(&str, &str)], args: &[&str]) -> Out {
+        Out::from(self.command(envs, args).output().unwrap())
     }
 
     fn ok(&self, args: &[&str]) -> Out {
@@ -155,13 +167,18 @@ impl Env {
     /// A child of `parent`: an anchor dispatched by it, holding `session`;
     /// the anchor's name.
     fn child(&self, parent: &str, session: &str) -> String {
+        self.child_under(HARNESS_A, parent, session)
+    }
+
+    /// [`Env::child`], its anchor opened by the harness session `harness`.
+    fn child_under(&self, harness: &str, parent: &str, session: &str) -> String {
         let by = format!("--dispatched-by={parent}");
         let opened = self.ok(&[
             "session",
             "anchor",
             "open",
             "--harness-session",
-            HARNESS_A,
+            harness,
             "--source",
             "startup",
             &by,
@@ -1653,4 +1670,585 @@ fn decisions_dismiss_leaves_the_childs_directory_unchanged() {
         child_before,
         "the child's directory changed"
     );
+}
+
+/// A question raised in `cpw` that the prompt fixture's first position can
+/// show.
+struct Asked {
+    identity: String,
+    id: String,
+}
+
+impl Asked {
+    fn from(raised: &Value) -> Self {
+        let id = raised["id"].as_str().unwrap().to_string();
+        let sid = raised["decision"]["session"]["id"].as_str().unwrap();
+        Asked {
+            identity: format!("{sid}/{id}"),
+            id,
+        }
+    }
+}
+
+/// The content the fixture's first position shows, with its options only
+/// there and not on the question's record.
+fn fixture_content() -> Value {
+    let (question, labels) = prompt_fixture::shown(&prompt_fixture::lines("accepted"), 1);
+    serde_json::from_slice(&prompt_fixture::content(&question, &labels)).unwrap()
+}
+
+/// The need the fixture's first position shows, whose options go on its
+/// record.
+fn fixture_need() -> Value {
+    let (_, labels) = prompt_fixture::shown(&prompt_fixture::lines("accepted"), 1);
+    let options: Vec<Value> = labels
+        .iter()
+        .map(|l| serde_json::json!({"label": l, "meaning": "done", "description": "d", "reason": "r"}))
+        .collect();
+    serde_json::json!({"need_kind": "action", "context": "c", "problem": "p", "options": options})
+}
+
+/// Raise a question in `cpw`: with `ask` as its content, or as a need file
+/// when it has a `need_kind`. `from` is the question it is linked to as
+/// adopted from.
+fn ask_in_child(env: &Env, ask: &Value, text: &str, from: Option<&str>) -> Asked {
+    let file = env.root.join("ask.json");
+    let bytes = serde_json::to_vec(ask).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    let file = file.to_str().unwrap();
+    let need = ask.get("need_kind").is_some();
+    let (shown, _) = prompt_fixture::shown(&prompt_fixture::lines("accepted"), 1);
+    let question = format!(
+        "question={}",
+        if need { shown.as_str() } else { "which-way" }
+    );
+    let text = format!("text={text}");
+    let packet = format!("packet={}", prompt_fixture::packet(&bytes));
+    let link = from.map(|f| format!("adopted_from={f}"));
+    let mut args = vec!["decisions", "record", "cpw", "--by", "session"];
+    args.extend(["--kind", "escalate", "--outcome", "escalated"]);
+    args.extend(["--subject", &question, "--subject", &text]);
+    if need {
+        args.extend(["--subject", "recipient=person:owner", "--need-file", file]);
+        // A settle of it by its raiser cites an answer under this label.
+        args.extend(["--subject", "label=which-way"]);
+    } else {
+        args.extend(["--subject", "recipient=session:cp", "--subject", &packet]);
+    }
+    if let Some(link) = &link {
+        args.extend(["--subject", link]);
+    }
+    let asked = Asked::from(&env.ok(&args).json());
+    if !need {
+        env.ok(&[
+            "decisions",
+            "content",
+            "write",
+            "cpw",
+            &asked.id,
+            "--file",
+            file,
+        ]);
+    }
+    asked
+}
+
+/// Close `old` in `cpw` with a moot naming `new` as what replaced it.
+fn replace(env: &Env, old: &Asked, new: &str) {
+    env.ok(&[
+        "decisions",
+        "moot",
+        "--in",
+        "cpw",
+        "--by",
+        "session",
+        "--reason",
+        "asked again",
+        "--superseded-by",
+        new,
+        "--",
+        "cpw",
+        &old.id,
+    ]);
+}
+
+/// The command recording the person's pick, at a prompt of its own whose
+/// call id ends in `call`, on the question `identity` raised in `raiser`, in
+/// the session `answerer`.
+fn pick_command(
+    env: &Env,
+    answerer: &str,
+    raiser: &str,
+    identity: &str,
+    call: &str,
+) -> std::process::Command {
+    let call = format!("toolu_ZQXMARKER{call}");
+    let lines = prompt_fixture::with_call(&prompt_fixture::lines("accepted"), &call);
+    let harness = prompt_fixture::harness();
+    let header = koto::decisions::prompt::tag(identity);
+    prompt_fixture::install(
+        &harness,
+        &prompt_fixture::render(&lines, &harness, &[&header]),
+    );
+    let account = koto_command::test_account_home();
+    let prompt = format!("{harness}/{call}/1");
+    let id = identity.split_once('/').unwrap().1;
+    env.command(
+        &[
+            ("CLAUDE_CODE_SESSION_ID", harness.as_str()),
+            ("KOTO_TEST_ACCOUNT_HOME", account.to_str().unwrap()),
+        ],
+        &[
+            "decisions",
+            "answer",
+            raiser,
+            id,
+            "--in",
+            answerer,
+            "--by",
+            "person:owner",
+            "--prompt",
+            &prompt,
+        ],
+    )
+}
+
+/// [`pick_command`] in `desk`, a session that raised none of the questions.
+fn pick(env: &Env, raiser: &str, identity: &str, call: &str) -> Out {
+    Out::from(
+        pick_command(env, "desk", raiser, identity, call)
+            .output()
+            .unwrap(),
+    )
+}
+
+/// Assert that a pick on `old` is refused with exit `exit` and `code`,
+/// carrying `reason` (or none), naming `replacement` in its message and
+/// leaving the answering session's decisions as they were; the refusal.
+fn pick_refused(
+    env: &Env,
+    old: &Asked,
+    call: &str,
+    (exit, code): (i32, &str),
+    reason: Option<&str>,
+    replacement: &str,
+) -> Value {
+    let before = decision_files(env, "desk");
+    let out = pick(env, "cpw", &old.identity, call);
+    assert_eq!(out.code, exit, "{}\n{}", out.stdout, out.stderr);
+    let refusal = out.json();
+    assert_eq!(refusal["code"], code, "{refusal}");
+    assert_eq!(
+        refusal.get("reason").and_then(Value::as_str),
+        reason,
+        "{refusal}"
+    );
+    assert!(
+        refusal["error"].as_str().unwrap().contains(replacement),
+        "{refusal}"
+    );
+    assert_eq!(
+        decision_files(env, "desk"),
+        before,
+        "a refusal wrote an entry"
+    );
+    refusal
+}
+
+const INVALID: (i32, &str) = (2, "invalid_decision");
+const UNREADABLE: (i32, &str) = (3, "replacement_unreadable");
+
+fn family() -> Env {
+    let env = Env::new();
+    env.init("cp");
+    env.init("desk");
+    env.child("cp", "cpw");
+    env
+}
+
+/// A pick on a question that was handed on is refused once the replacement
+/// is answered: the refusal names both questions and the answer, without its
+/// text.
+#[test]
+fn a_pick_on_a_question_handed_on_is_refused_once_the_replacement_is_answered() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    env.finish("cpw");
+    let item = ok_json(env.inherit(&old.identity, "cp", &[]));
+    let new = item["item_identity"].as_str().unwrap();
+    let answer = ok_json(pick(&env, "cp", new, "new"));
+
+    let refusal = pick_refused(
+        &env,
+        &old,
+        "old",
+        INVALID,
+        Some("replacement_answered"),
+        new,
+    );
+    assert_eq!(refusal["field"], "id", "{refusal}");
+    assert_eq!(refusal["question"], old.identity, "{refusal}");
+    assert_eq!(refusal["replacement"], new, "{refusal}");
+    assert_eq!(
+        refusal["answer"],
+        serde_json::json!({"session": "desk", "id": answer["id"]}),
+        "{refusal}"
+    );
+    assert!(
+        !refusal.to_string().contains(prompt_fixture::MARKER),
+        "the refusal holds text of the question or its answer: {refusal}"
+    );
+}
+
+/// A pick on a question taken over unchanged counts for its replacement,
+/// with the options only in the stored content and with them on the record.
+#[test]
+fn a_pick_on_a_question_inherited_unchanged_counts_for_its_replacement() {
+    for (n, ask) in [fixture_content(), fixture_need()].iter().enumerate() {
+        let env = family();
+        let old = ask_in_child(&env, ask, "which way?", None);
+        env.finish("cpw");
+        let item = ok_json(env.inherit(&old.identity, "cp", &[]));
+        let answer = ok_json(pick(&env, "cpw", &old.identity, &format!("same{n}")));
+        let h = env.history(item["item_identity"].as_str().unwrap());
+        assert_eq!(h["open"], false, "{h}");
+        assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+    }
+}
+
+/// With one thing the person sees changed in the replacement, a pick on the
+/// original is refused and names the replacement. The same replacement with
+/// nothing changed takes it.
+#[test]
+fn a_pick_on_a_question_is_refused_when_its_replacement_asks_something_else() {
+    let (content, need) = (fixture_content(), fixture_need());
+    let with = |ask: &Value, at: &str, to: Value| {
+        let mut ask = ask.clone();
+        *ask.pointer_mut(at).unwrap() = to;
+        ask
+    };
+    let reordered = |ask: &Value| {
+        let mut ask = ask.clone();
+        ask["options"].as_array_mut().unwrap().reverse();
+        ask
+    };
+    let text = "which way?";
+    let cases = [
+        ("nothing", &content, content.clone(), text, true),
+        ("nothing", &need, need.clone(), text, true),
+        (
+            "the text",
+            &content,
+            content.clone(),
+            "which other way?",
+            false,
+        ),
+        (
+            "the question",
+            &content,
+            with(&content, "/question", "Another question?".into()),
+            text,
+            false,
+        ),
+        (
+            "a description",
+            &content,
+            with(&content, "/options/1/description", "other".into()),
+            text,
+            false,
+        ),
+        (
+            "a description",
+            &need,
+            with(&need, "/options/1/description", "other".into()),
+            text,
+            false,
+        ),
+        // The recommended option comes first.
+        (
+            "the recommendation",
+            &content,
+            reordered(&content),
+            text,
+            false,
+        ),
+        ("the recommendation", &need, reordered(&need), text, false),
+        (
+            "the problem",
+            &need,
+            with(&need, "/problem", "other".into()),
+            text,
+            false,
+        ),
+    ];
+    for (n, (changed, ask, again, new_text, counts)) in cases.iter().enumerate() {
+        let env = family();
+        let old = ask_in_child(&env, ask, text, None);
+        let new = ask_in_child(&env, again, new_text, Some(&old.identity));
+        replace(&env, &old, &new.identity);
+        let call = format!("changed{n}");
+        if *counts {
+            ok_json(pick(&env, "cpw", &old.identity, &call));
+        } else {
+            let refusal = pick_refused(
+                &env,
+                &old,
+                &call,
+                INVALID,
+                Some("question_replaced"),
+                &new.identity,
+            );
+            assert_eq!(refusal["replacement"], new.identity, "{changed}: {refusal}");
+        }
+        let h = env.history(&new.identity);
+        assert_eq!(h["open"], !counts, "case {n}, {changed} changed: {h}");
+    }
+}
+
+/// A replacement that doesn't name the question it replaced takes no answer
+/// through it, even when both ask the same. Once the replacement is
+/// answered, the refusal says that instead.
+#[test]
+fn a_pick_on_a_mooted_question_is_refused_when_the_moot_names_a_replacement() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let new = ask_in_child(&env, &fixture_content(), "which way?", None);
+    replace(&env, &old, &new.identity);
+    let word = Some("question_replaced");
+    pick_refused(&env, &old, "before", INVALID, word, &new.identity);
+    ok_json(pick(&env, "cpw", &new.identity, "new"));
+    let word = Some("replacement_answered");
+    pick_refused(&env, &old, "after", INVALID, word, &new.identity);
+}
+
+/// A question replaced twice: a pick on the oldest counts for the newest.
+#[test]
+fn a_pick_on_the_oldest_of_three_questions_counts_for_the_newest() {
+    let env = family();
+    let [old, middle, new] = replaced_twice(&env);
+    assert_eq!(open_to_owner(&env), [new.identity.as_str()]);
+    let answer = ok_json(pick(&env, "cpw", &old.identity, "old"));
+    assert!(open_to_owner(&env).is_empty());
+    for q in [&middle, &new] {
+        let h = env.history(&q.identity);
+        assert_eq!(h["open"], false, "{h}");
+        assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+        assert_eq!(h["through_original"]["original"], old.identity, "{h}");
+    }
+}
+
+/// A question replaced twice: once the newest is answered, a pick on either
+/// of the others is refused.
+#[test]
+fn a_pick_on_either_older_question_is_refused_once_the_newest_is_answered() {
+    let env = family();
+    let [old, middle, new] = replaced_twice(&env);
+    ok_json(pick(&env, "cpw", &new.identity, "new"));
+    let word = Some("replacement_answered");
+    pick_refused(&env, &old, "old", INVALID, word, &new.identity);
+    pick_refused(&env, &middle, "middle", INVALID, word, &new.identity);
+}
+
+/// The same with each replacement raised by an inherit in a session of its
+/// own: once the oldest is answered, nobody asks the owner again.
+#[test]
+fn a_pick_on_the_oldest_question_closes_one_inherited_twice() {
+    let env = Env::new();
+    env.init("top");
+    env.child("top", "cp");
+    env.child_under("5d1c0a3e-7f1b-4a52-9c64-1f0e2b7a9d10", "cp", "cpw");
+    env.init("desk");
+    let old = ask_in_child(&env, &fixture_need(), "which way?", None);
+    env.finish("cpw");
+    let middle = ok_json(env.inherit(&old.identity, "cp", &[]));
+    env.finish("cp");
+    let middle = middle["item_identity"].as_str().unwrap();
+    let new = ok_json(env.inherit(middle, "top", &[]));
+    let new = new["item_identity"].as_str().unwrap();
+    assert_eq!(open_to_owner(&env), [new]);
+    let answer = ok_json(pick(&env, "cpw", &old.identity, "twice"));
+    let h = env.history(new);
+    assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+    assert!(open_to_owner(&env).is_empty());
+}
+
+/// An answer counts for a question two steps on only while all three ask the
+/// same: with the newest changed, it is still open once the oldest is
+/// answered.
+#[test]
+fn an_answer_two_steps_back_doesnt_count_for_a_question_that_asks_something_else() {
+    let env = family();
+    let ask = fixture_need();
+    let old = ask_in_child(&env, &ask, "which way?", None);
+    let middle = ask_in_child(&env, &ask, "which way?", Some(&old.identity));
+    ok_json(pick(&env, "cpw", &old.identity, "old"));
+    let changed = ask_in_child(&env, &ask, "which other way?", Some(&middle.identity));
+    let same = ask_in_child(&env, &ask, "which way?", Some(&middle.identity));
+    assert_eq!(env.history(&middle.identity)["open"], false);
+    assert_eq!(env.history(&same.identity)["open"], false);
+    assert_eq!(env.history(&changed.identity)["open"], true);
+    assert_eq!(open_to_owner(&env), [changed.identity]);
+}
+
+/// The identities of the questions waiting on the owner.
+fn open_to_owner(env: &Env) -> Vec<String> {
+    let open = env.ok(&["decisions", "open", "--person", "owner"]).json();
+    let questions = open["questions"].as_array().unwrap();
+    let identity = |q: &Value| q["identity"].as_str().unwrap().to_string();
+    questions.iter().map(identity).collect()
+}
+
+fn replaced_twice(env: &Env) -> [Asked; 3] {
+    let ask = |from: Option<&str>| ask_in_child(env, &fixture_need(), "which way?", from);
+    let old = ask(None);
+    let middle = ask(Some(&old.identity));
+    replace(env, &old, &middle.identity);
+    let new = ask(Some(&middle.identity));
+    replace(env, &middle, &new.identity);
+    [old, middle, new]
+}
+
+/// A withdrawn or reversed replacement keeps an answer to the original out
+/// too. The refusal carries no `reason`: there is no question to answer
+/// instead.
+#[test]
+fn a_pick_on_a_question_is_refused_when_its_replacement_was_withdrawn_or_reversed() {
+    for how in ["withdrawn", "reversed"] {
+        let env = family();
+        let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+        let link = Some(old.identity.as_str());
+        let new = ask_in_child(&env, &fixture_content(), "which way?", link);
+        replace(&env, &old, &new.identity);
+        let by = ["--in", "cpw", "--by", "session", "--reason", "not needed"];
+        let verb: &[&str] = if how == "withdrawn" {
+            &["decisions", "answer", "cpw", &new.id, "--outcome", how]
+        } else {
+            &["decisions", "reverse", "cpw", &new.id]
+        };
+        env.ok(&[verb, &by[..]].concat());
+        let refusal = pick_refused(&env, &old, how, INVALID, None, &new.identity);
+        assert_eq!(refusal["field"], "id", "{refusal}");
+        assert!(
+            refusal["error"].as_str().unwrap().contains(how),
+            "{refusal}"
+        );
+    }
+}
+
+/// A replacement with options on its record that its raiser settled takes no
+/// pick, and neither does the original. One without still takes both.
+#[test]
+fn a_pick_on_a_question_is_refused_when_its_replacement_with_options_was_settled() {
+    for (ask, taken) in [(fixture_need(), false), (fixture_content(), true)] {
+        let env = family();
+        let old = ask_in_child(&env, &ask, "which way?", None);
+        let new = ask_in_child(&env, &ask, "which way?", Some(&old.identity));
+        replace(&env, &old, &new.identity);
+        let mut settle = vec!["decisions", "answer", "cpw", &new.id, "--in", "cpw"];
+        settle.extend(["--by", "session", "--outcome", "settled"]);
+        if taken {
+            settle.extend(["--text", "the first", "--evidence", "event:cpw:1"]);
+            env.ok(&settle);
+            let answer = ok_json(pick(&env, "cpw", &old.identity, "plain"));
+            let h = env.history(&new.identity);
+            assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+            continue;
+        }
+        let earlier = ask_in_child(&env, &ask, "which way?", None);
+        let earlier = ok_json(pick(&env, "cpw", &earlier.identity, "earlier"));
+        let basis = format!("desk:{}", earlier["id"].as_str().unwrap());
+        let (_, labels) = prompt_fixture::shown(&prompt_fixture::lines("accepted"), 1);
+        settle.extend(["--option", &labels[0], "--basis", &basis]);
+        let entry = env.ok(&settle).json()["id"].as_str().unwrap().to_string();
+        let entry = format!("(settled): entry in effect cpw:{entry}");
+        pick_refused(&env, &new, "direct", INVALID, None, &entry);
+        let refusal = pick_refused(&env, &old, "old", INVALID, None, &entry);
+        let message = refusal["error"].as_str().unwrap();
+        assert!(message.contains(&new.identity), "{refusal}");
+    }
+}
+
+/// A replacement settled on the owner's relayed words still takes the
+/// owner's own pick on the original.
+#[test]
+fn a_pick_on_a_question_counts_when_its_replacement_was_settled_on_intent() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let link = Some(old.identity.as_str());
+    let new = ask_in_child(&env, &fixture_content(), "which way?", link);
+    replace(&env, &old, &new.identity);
+    env.ok(&[
+        "decisions",
+        "settle-on-intent",
+        "cpw",
+        &new.id,
+        "--in",
+        "cp",
+        "--words",
+        "take the first",
+        "--source-link",
+        "https://example.com/thread/1",
+        "--by",
+        "session",
+    ]);
+    assert_eq!(env.history(&new.identity)["open"], false);
+    let answer = ok_json(pick(&env, "cpw", &old.identity, "old"));
+    let h = env.history(&new.identity);
+    assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+}
+
+/// When a replacement isn't here to read, or the replacements lead back to
+/// the question itself, nothing says whether an answer still counts: the
+/// pick is refused with a code of its own.
+#[test]
+fn a_pick_on_a_question_is_refused_when_its_replacement_cant_be_read() {
+    let env = family();
+    let absent = "0e0fd616-b639-42bb-8bba-2dc0379dffbe/000000000001";
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    replace(&env, &old, absent);
+    pick_refused(&env, &old, "absent", UNREADABLE, None, absent);
+
+    let one = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let two = ask_in_child(&env, &fixture_content(), "which way?", None);
+    replace(&env, &one, &two.identity);
+    replace(&env, &two, &one.identity);
+    pick_refused(&env, &one, "circle", UNREADABLE, None, &one.identity);
+}
+
+/// A pick on a question and one on its replacement wait for each other: the
+/// second, on the original, reads the replacement answered and is refused.
+#[test]
+fn a_pick_on_a_question_waits_for_one_being_written_on_its_replacement() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let link = Some(old.identity.as_str());
+    let new = ask_in_child(&env, &fixture_content(), "which way?", link);
+    replace(&env, &old, &new.identity);
+
+    let arrived = held_marker::arrival_dir(&env.root, &new.identity);
+    let held = held_marker::hold(&env.root.join("home"), &new.identity);
+    let spawn = |q: &Asked, answerer: &str, call: &str| {
+        pick_command(&env, answerer, "cpw", &q.identity, call)
+            .env(held_marker::ARRIVED_ENV, &arrived)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut on_old = spawn(&old, "cp", "old");
+    let mut on_new = spawn(&new, "desk", "new");
+    let reached = held_marker::await_both(&arrived, &mut on_old, &mut on_new);
+    let signal = |s: i32| {
+        // SAFETY: the process is this test's own child, not yet waited for.
+        assert_eq!(unsafe { libc::kill(on_old.id() as i32, s) }, 0);
+    };
+    signal(libc::SIGSTOP);
+    drop(held);
+    let on_new = Out::from(on_new.wait_with_output().unwrap());
+    signal(libc::SIGCONT);
+    let on_old = Out::from(on_old.wait_with_output().unwrap());
+    assert_eq!(reached, 2, "{}\n{}", on_old.stdout, on_new.stdout);
+    ok_json(on_new);
+    assert_eq!(on_old.code, 2, "{}\n{}", on_old.stdout, on_old.stderr);
+    assert_eq!(on_old.json()["reason"], "replacement_answered");
 }

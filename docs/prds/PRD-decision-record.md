@@ -790,8 +790,12 @@ to an id-shaped value, and both say so.
   `answered`, `settled` or `withdrawn` entry aimed at a closed question, with a message naming the
   entry in effect. A person's `answered` answer is taken while the question is in effect, closed
   or not, since it outranks what closed it. A withdrawal is the exception. An answer to a
-  withdrawn question is refused, whether or not the question has options on its record. Each
-  refusal exits 2.
+  withdrawn question is refused, whether or not the question has options on its record. A person's
+  prompt or typed answer to a question that was replaced (`koto decisions inherit`, or a `moot` with
+  `--superseded-by`) is refused once a replacement has a person's answer, and when the replacement
+  was withdrawn or reversed, was answered or settled by a session and would refuse the answer
+  itself, asks something else or doesn't name the question it replaced. Each refusal exits 2,
+  except that a replacement koto can't read exits 3 with `replacement_unreadable`.
 - **R77.** A question's raiser closes it itself with `koto decisions answer --outcome withdrawn`
   or `--outcome settled`, recorded `--in` the raising session, matched by session id, or a session
   continuing it, with a session decider. A withdrawal needs a reason and takes no evidence. A

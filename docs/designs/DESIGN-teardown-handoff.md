@@ -323,12 +323,16 @@ holder; once that session is gone the copy reads as open again.
 first-written order decides; each command re-judges after writing, a losing dismiss leaves an inert
 moot, and a losing inherit withdraws its own new item.
 
-*Late answers.* A verified person answer to the original always counts, wherever it falls in order.
+*Late answers.* A verified person answer to the original that is on record always counts, wherever it
+falls in order. koto refuses to record one once a person has answered the item that replaced it, or
+when that item was withdrawn or reversed, was answered or settled by a session and would refuse the
+answer itself, doesn't ask the same thing, or can't be read.
 When an inherit, a dismissal or a plain moot closed the original first, `resolve` puts the person's
 answer in effect, and history shows the session's close as `overtaken` by it. A late session-made
 close never beats a verified answer. An adopted item reads closed through its `adopted_from` link
-once its original holds such an answer, and history shows that as `through_original`. The read
-lives in the reader library, so the removal check's keep rule and every other reader get it.
+once its original, or one further back along those links that asks the same thing, holds such an
+answer, and history shows that as `through_original`. The read lives in the reader library, so the
+removal check's keep rule and every other reader get it.
 Against everything else a session writes, an inherit or dismissal in effect is final: `resolve`
 stops counting a session-made closing entry ordered after it, and history shows that entry with
 `late: true` and the successor or disposition. The answer is never moved into the new item. The

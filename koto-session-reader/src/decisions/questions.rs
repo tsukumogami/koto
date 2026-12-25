@@ -991,7 +991,9 @@ pub fn adopted_from(item: &DecisionBody) -> Option<(&str, &str)> {
 
 /// The verified person's answer that closes an adopted item through its
 /// original: the person answer in effect on the `adopted_from` question,
-/// wherever this store holds it. An owner who answers the child's question
+/// wherever this store holds it, else on the question that one was adopted
+/// from, and so on back while each asks the same as the item ([`same_ask`]).
+/// An owner who answers the child's question
 /// from the prompt they already had has answered the item the parent
 /// inherited, so every reader treats the adopted item as answered and
 /// nobody asks the owner again. `None` for an item not adopted, or whose
@@ -1001,8 +1003,51 @@ pub fn adopted_closed<'i>(
     backend: &dyn QuestionHost,
     item: &DecisionBody,
 ) -> Option<&'i DecisionBody> {
-    let (sid, id) = adopted_from(item)?;
-    person_in_effect(index, backend, sid, id)
+    let mut from = adopted_from(item)?;
+    if let Some(answer) = person_in_effect(index, backend, from.0, from.1) {
+        return Some(answer);
+    }
+    let mut seen = BTreeSet::new();
+    while seen.insert(from) {
+        let older = held_question(index, from.0, from.1).filter(|q| same_ask(item, q))?;
+        if let Some(answer) = person_in_effect(index, backend, from.0, from.1) {
+            return Some(answer);
+        }
+        from = adopted_from(older)?;
+    }
+    None
+}
+
+/// The fields a need file holds, each stored in the escalate's subject.
+/// `context` and `problem` are the paragraphs a person reads before the
+/// question; with each option's `reason` they are the parts the person
+/// boundary asks of an ask, and koto writes them into the content it builds
+/// from the need.
+pub const NEED_FIELDS: [&str; 4] = ["need_kind", "options", "context", "problem"];
+
+/// Whether `a` and `b` put the same thing to the person: the question, its
+/// text, a need's fields (its options with their descriptions among them)
+/// and the stored content, by its digest. Who it waits on, when it was
+/// raised and what it links to may differ.
+pub fn same_ask(a: &DecisionBody, b: &DecisionBody) -> bool {
+    ["question", "text", "packet"]
+        .iter()
+        .chain(NEED_FIELDS.iter())
+        .all(|f| a.subject.get(*f) == b.subject.get(*f))
+}
+
+/// The question `id` of session id `sid` among the sessions `index` has
+/// read, without asking a lazy index for the rest; `None` when two claims to
+/// the session id can't be told apart.
+fn held_question<'i>(index: &'i Index, sid: &str, id: &str) -> Option<&'i DecisionBody> {
+    if let Some(super::claims::IdClaim::Ambiguous(_)) = index.maps().claims.get(sid) {
+        return None;
+    }
+    let mut entries = index.maps().sessions.values().flatten();
+    entries.find_map(|e| match e {
+        Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&**b),
+        _ => None,
+    })
 }
 
 /// Whether `by` names `p` in its `basis`.

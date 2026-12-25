@@ -60,8 +60,8 @@ pub use koto_session_reader::decisions::questions::{
     destination_kept, destination_ok, gone_question_answer, history_labels, identity, is_lifecycle,
     is_program_answer, is_question, label, label_of, lifecycle_rule, may_pass, meaning_of,
     need_kind_anomaly, need_kind_of, need_of, options_of, person_handle, person_in_effect,
-    question_of, raised_by, reasons, recipient_of, resolve, sequence_of, settle_basis, settled,
-    settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
+    question_of, raised_by, reasons, recipient_of, resolve, same_ask, sequence_of, settle_basis,
+    settled, settled_by, standing_kind, unsettleable, waits_on_session, writer_of, Anomaly, Judged,
     NeedOption, QuestionHost, RaiserTree, Resolution, Runs, SettledBy, Takeovers, ROUTED_ON_TREE,
     STOOD_FOR,
 };

@@ -867,7 +867,7 @@ impl<'a> Reads<'a> {
 /// sessions it replaced, and the one it was imported from. A session whose
 /// header can't be read is left out. This rests on what a session says of
 /// itself, never on the folder a record is filed in.
-fn by_id(backend: &Backend) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn by_id(backend: &Backend) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let listed = std::fs::read_dir(local_of(backend).base_dir());
     for entry in listed.into_iter().flatten().flatten() {

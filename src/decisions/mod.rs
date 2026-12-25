@@ -28,6 +28,8 @@
 //! - [`gate_pass`]: the decisions koto's own commands record with the
 //!   events they append, and the gate-pass decider rules.
 //! - [`read`]: the pure read path behind `list` and `show`.
+//! - [`replaced`]: the questions that replaced one handed on, and whether a
+//!   person's answer to it still counts.
 //! - [`standing`]: who may reverse what, where a reversal is recorded,
 //!   racing reversals and each decision's status.
 
@@ -48,6 +50,7 @@ pub mod precedent;
 pub mod prompt;
 pub mod questions;
 pub mod read;
+pub mod replaced;
 pub mod route;
 pub mod standing;
 pub mod store;
@@ -178,6 +181,10 @@ pub mod codes {
     /// that is empty or more than one paragraph ([`super::ask::check_shape`]).
     /// The field names the part. Nothing was written.
     pub const ASK_INCOMPLETE: &str = "ask_incomplete";
+    /// A person's answer to a question that was handed on: a question that
+    /// replaced it can't be read here, so nothing says whether the answer
+    /// still counts ([`super::replaced`]). Nothing was written.
+    pub const REPLACEMENT_UNREADABLE: &str = "replacement_unreadable";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names
@@ -191,6 +198,9 @@ pub struct DecisionError {
     /// without the message's advice, so a command that appended its own
     /// event before the decision can say what was and wasn't written.
     pub lock_held: Option<String>,
+    /// What the printed refusal carries beside its code, field and message,
+    /// by key.
+    pub details: Vec<(&'static str, serde_json::Value)>,
 }
 
 impl DecisionError {
@@ -200,6 +210,7 @@ impl DecisionError {
             field: Some(field.to_string()),
             message: message.into(),
             lock_held: None,
+            details: Vec::new(),
         }
     }
 
@@ -209,6 +220,7 @@ impl DecisionError {
             field: None,
             message: message.into(),
             lock_held: None,
+            details: Vec::new(),
         }
     }
 
