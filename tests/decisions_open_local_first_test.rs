@@ -628,6 +628,18 @@ fn a_linked_session_that_went_on_on_both_machines_is_named_unread() {
 }
 
 #[test]
+fn a_linked_session_whose_listed_state_file_is_gone_is_named_unread() {
+    let h = here();
+    h.elsewhere(|h| h.a.ask(&h.child, "continued", "person:owner"));
+    h.unlink();
+    assert_eq!(h.a.fleet_read(&h.top)["unread"], json!([]));
+    assert!(h.fetched(&h.state_key()));
+
+    h.s3.fail("GET", &h.state_key(), 404);
+    h.assert_unread();
+}
+
+#[test]
 fn a_linked_session_of_another_workspace_with_no_state_file_there_is_named_unread() {
     let mut h = here();
     let ws = h.a.ws.clone();

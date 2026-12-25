@@ -1424,15 +1424,17 @@ struct Linked {
 }
 
 /// What the bucket adds to a linked member: `Ok(None)` when the bucket holds
-/// nothing of the session, so disk is enough. When this host's copy is
-/// confirmed, its state file isn't read, and its records are still compared
-/// with the listing: an equal one comes from disk. `Err` says why the
-/// session couldn't be checked, so that it is named unread:
+/// nothing of a session of this workspace, so disk is enough. When this
+/// host's copy is confirmed, its state file isn't read, and its records are
+/// still compared with the listing: an equal one comes from disk. `Err` says
+/// why the session couldn't be checked, so that it is named unread:
 ///
 /// - a read that failed or passed the deadline;
 /// - a session whose state moved elsewhere;
 /// - no state file, for a session of another workspace: this host's copy
 ///   may be older than what became of it;
+/// - a state file the listing shows and the bucket then doesn't have: the
+///   copy here may be older than that file was;
 /// - a state file that is another session's, was replaced, or took over
 ///   sessions this host's copy doesn't name, so that copy can't say which
 ///   records are the session's;
@@ -1455,13 +1457,19 @@ fn beside_local<B: FleetBucket>(
     let missed = |miss: Miss| miss.reason(reasons::HERE_READ);
     let unchecked = || Err(reasons::HERE_READ.to_string());
     let listed = objects_listed(bucket, &clock, prefix, name).map_err(missed)?;
-    if listed.is_empty() && *own_workspace {
-        return Ok(None);
+    if listed.is_empty() {
+        return if *own_workspace {
+            Ok(None)
+        } else {
+            unchecked()
+        };
     }
     let marker = format!("{prefix}/{name}/{MIGRATED_MARKER}");
     if listed.iter().any(|o| o.key == marker) {
         return unchecked();
     }
+    let state = format!("{prefix}/{name}/{}", state_file_name(name));
+    let state_listed = listed.iter().any(|o| o.key == state);
     let read = if bucket.confirm_here(prefix, name, listed).is_some() {
         None
     } else {
@@ -1482,7 +1490,7 @@ fn beside_local<B: FleetBucket>(
                 }
                 Some(read)
             }
-            None if *own_workspace => None,
+            None if *own_workspace && !state_listed => None,
             None => return unchecked(),
         }
     };
@@ -1645,7 +1653,9 @@ fn open_positions_with(
                 if named.contains(&format!("{}/{name}", member.prefix)) {
                     return Ok(None);
                 }
-                // A command naming the session would refuse the copy here.
+                // The listing can't show this one: a command naming the
+                // session would refuse the copy here, so it can't stand in
+                // for the session either.
                 if cloud.local_guard(name).is_err() {
                     return Err(reasons::HERE_READ.to_string());
                 }
