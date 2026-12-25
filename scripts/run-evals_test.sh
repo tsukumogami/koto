@@ -15,6 +15,9 @@
 #   silent     leaves an empty transcript and grades nothing
 #   stray      grades the first eval and a directory no eval defines
 #   errored    runs a command, then ends in an error result, grading nothing
+# In every kind that grades, both agents of each eval leave an output file.
+# STUB_NO_OUTPUT and STUB_EMPTY_OUTPUT name, as <skill>/<eval>/<side>, the one
+# that leaves no file, or an empty one.
 #
 # Usage: scripts/run-evals_test.sh
 
@@ -102,8 +105,11 @@ if mode == "stray":
 for i, name in enumerate(evals):
     base = os.path.join(iter_dir, name)
     for side in ("with_skill", "without_skill"):
+        agent = f"{skill}/{name}/{side}"
+        if agent == os.environ.get("STUB_NO_OUTPUT"):
+            continue
         with open(os.path.join(base, side, "outputs", "out.md"), "w") as f:
-            f.write("output\n")
+            f.write("" if agent == os.environ.get("STUB_EMPTY_OUTPUT") else "output\n")
     if mode == "none" or (mode == "partial" and i > 0):
         continue
     exps = [] if mode == "empty" else [
@@ -294,7 +300,7 @@ expect_out "--all says all passed" "All skills passed"
 # The defect in issue 273: a skill that graded nothing was reported as passing.
 run_runner "skill-a:pass,skill-b:none" --all
 expect_rc "--all with a skill that graded nothing fails" 2
-expect_out "--all names the ungraded skill" "Ungraded evals: skill-b"
+expect_out "--all names the ungraded skill" "Ungraded evals or missing outputs: skill-b"
 expect_no_out "--all does not claim success" "All skills passed"
 
 run_runner "skill-a:fail,skill-b:pass" --all
@@ -308,7 +314,7 @@ expect_out "--all names skills whose session did not execute" "Nested session di
 run_runner "skill-a:fail,skill-b:none" --all
 expect_rc "--all reports the more severe status" 2
 expect_out "--all lists both causes (failed)" "Failed assertions: skill-a"
-expect_out "--all lists both causes (ungraded)" "Ungraded evals: skill-b"
+expect_out "--all lists both causes (ungraded)" "Ungraded evals or missing outputs: skill-b"
 
 # --- modes that start no session ------------------------------------------
 run_runner "" --prep-only skill-a
@@ -411,6 +417,52 @@ APOSTROPHES=$(awk '/<<PROMPT$/{f=1} f && /\047/{print FNR": "$0} /^PROMPT$/{f=0;
   END{if (!seen) print "no prompt found"}' "$SCRIPT_DIR/run-evals.sh")
 if [ -z "$APOSTROPHES" ]; then ok "the prompt's text has no apostrophe"
 else not_ok "the prompt's text has no apostrophe" "$APOSTROPHES"; fi
+
+# --- missing outputs --------------------------------------------------------
+# Every eval is graded and passes here, so only the missing output can fail it.
+for side in without_skill with_skill; do
+  for kind in NO EMPTY; do
+    export "STUB_${kind}_OUTPUT=skill-a/second/$side"
+    run_runner "skill-a:pass" skill-a
+    unset "STUB_${kind}_OUTPUT"
+    if [ "$kind" = NO ]; then what="missing $side output"; else what="$side output file of 0 bytes"; fi
+    expect_rc "a $what fails the run" 2
+    expect_out "a $what is named" "^    - second/$side$"
+    expect_out "a $what is counted" "MISSING OUTPUTS: 1 of the 4 expected outputs"
+    expect_no_out "a $what is no pass" "All assertions passed"
+    run_runner "" --validate skill-a
+    expect_rc "--validate fails a $what" 2
+    expect_out "--validate names a $what" "^    - second/$side$"
+  done
+done
+
+# A file in a subfolder is output too; the folder alone isn't.
+run_runner "skill-a:pass" skill-a
+OUTPUTS="$(latest "$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace")/first/with_skill/outputs"
+mkdir "$OUTPUTS/sub" && mv "$OUTPUTS/out.md" "$OUTPUTS/sub/"
+run_runner "" --validate skill-a
+expect_rc "an output in a subfolder counts" 0
+rm "$OUTPUTS/sub/out.md"
+run_runner "" --validate skill-a
+expect_rc "an empty subfolder is no output" 2
+
+export STUB_NO_OUTPUT=skill-a/second/without_skill
+run_runner "skill-a:fail" skill-a
+expect_rc "a failed assertion decides beside a missing output" 1
+expect_out "the missing output beside it is still named" "^    - second/without_skill$"
+
+run_runner "skill-a:pass,skill-b:pass" --all
+expect_rc "--all with a missing output fails" 2
+expect_out "--all names the skill with a missing output" "Ungraded evals or missing outputs: skill-a$"
+expect_no_out "--all does not claim success with a missing output" "All skills passed"
+unset STUB_NO_OUTPUT
+
+run_runner "skill-a:pass" skill-a
+if prompt_has "Every agent, with or without the skill, must leave at least one file that is not empty"; then
+  ok "the session is told that every agent leaves an output file"
+else not_ok "the session is told that every agent leaves an output file"; fi
+run_runner "" --help
+expect_out "usage names the exit code of a missing output" "exits 2 .*no output"
 
 # --- the limit on agents ------------------------------------------------------
 run_runner "skill-a:pass" skill-a
