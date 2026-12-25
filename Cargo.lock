@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "koto"
-version = "0.61.2-dev"
+version = "0.62.1-dev"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1177,6 +1177,7 @@ dependencies = [
  "http",
  "koto-session-reader",
  "libc",
+ "md5",
  "opener",
  "predicates",
  "ratatui",
@@ -1203,7 +1204,7 @@ dependencies = [
 
 [[package]]
 name = "koto-session-reader"
-version = "0.61.2-dev"
+version = "0.62.1-dev"
 dependencies = [
  "aho-corasick",
  "anyhow",

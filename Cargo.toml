@@ -14,7 +14,7 @@ members = ["koto-stability-tests", "koto-session-reader", "koto-session-list"]
 # koto and koto-session-reader release together under one version. The
 # release hook stamps this line; koto-stability-tests keeps its own version.
 [workspace.package]
-version = "0.61.2-dev"
+version = "0.62.1-dev"
 
 [package]
 name = "koto"
@@ -61,6 +61,9 @@ toml = "0.8"
 url = "2.5"
 anyhow = "1"
 tempfile = "3"
+# The hash an ETag usually is. Declared at the 0.8 line already in the
+# lockfile through rust-s3, so no crate is added.
+md5 = "0.8"
 rust-s3 = { version = "0.37", default-features = false, features = ["sync-rustls-tls", "fail-on-err"] }
 # The header map rust-s3 takes for a conditional PUT. Declared at the 1.x line
 # already in the lockfile through rust-s3, so no crate is added.

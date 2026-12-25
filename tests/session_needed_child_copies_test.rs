@@ -8,6 +8,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/copied_records.rs"]
+mod copied_records;
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
 #[path = "support/fleet_home.rs"]
@@ -92,12 +94,18 @@ impl<'s> Host<'s> {
     /// Open the anchor `<harness>` dispatched by `parent`, a session of
     /// `of`'s workspace, or by nobody; its name.
     fn anchor(&self, harness: &str, parent: Option<(&str, &Host)>) -> String {
-        let harness = format!("--harness-session={harness}");
         let prefix = parent.map(|(_, of)| of.prefix()).unwrap_or_default();
+        self.anchor_under(harness, parent.map(|(p, _)| (p, prefix.as_str())))
+    }
+
+    /// Open the anchor `<harness>` dispatched by `parent`, a session's name
+    /// and workspace prefix, or by nobody; its name.
+    fn anchor_under(&self, harness: &str, parent: Option<(&str, &str)>) -> String {
+        let harness = format!("--harness-session={harness}");
         let mut env = Vec::new();
-        if let Some((parent, _)) = parent {
+        if let Some((parent, prefix)) = parent {
             env.push(("KOTO_DISPATCHER_ANCHOR", parent));
-            env.push(("KOTO_DISPATCHER_PREFIX", prefix.as_str()));
+            env.push(("KOTO_DISPATCHER_PREFIX", prefix));
         }
         let opened = self.ok_env(
             &env,
@@ -246,6 +254,37 @@ impl<'s> Host<'s> {
         assert_eq!(keys.len(), 1, "{keys:?}");
         keys[0].clone()
     }
+}
+
+/// Take koto's `stood_for` stamp off each answer `holder` recorded about
+/// another session's question, here and in the bucket; how many had one.
+fn unstamp_answers(host: &Host, holder: &str) -> usize {
+    let unstamped = |bytes: &[u8]| {
+        let mut body: Value = serde_json::from_slice(bytes).ok()?;
+        body["subject"].as_object_mut()?.remove("stood_for")?;
+        Some(body.to_string().into_bytes())
+    };
+    let aimed = format!("/{holder}/ctx/koto/aimed/");
+    let mut count = 0;
+    for key in host.s3.keys_under(&host.prefix()) {
+        if !key.contains(&aimed) {
+            continue;
+        }
+        if let Some(new) = unstamped(&host.s3.object(&key).unwrap()) {
+            host.s3.put(&key, &new);
+            count += 1;
+        }
+    }
+    for (path, bytes) in files(&host.home.home) {
+        if !path.to_string_lossy().contains(&aimed) {
+            continue;
+        }
+        if let Some(new) = unstamped(&bytes) {
+            std::fs::write(&path, new).unwrap();
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Every file under `root`, with its bytes.
@@ -491,6 +530,62 @@ fn an_open_copy_is_named_before_what_couldnt_be_read() {
     assert_eq!(host.needed(&[]), kept_for("cp", "question", &question));
 }
 
+/// An open copy in the bucket keeps the path by name though something here
+/// can't be read: a session's links, which leave its items unknown, or its
+/// header, which leaves unknown where it is anchored. A bucket that can't
+/// say changes nothing about the line for what is here.
+#[test]
+fn an_open_copy_is_named_before_what_cant_be_read_here() {
+    for damaged in ["links", "header"] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", true);
+        host.init(&[], "a-other");
+        host.finish("a-other");
+        let question = finished_parent_of_a_removed_child(&host);
+        // Nothing listens on this port. While all here can be read, the line
+        // says the bucket wasn't checked, so the setting itself is accepted.
+        let unreachable = [("KOTO_SESSION_CLOUD_ENDPOINT", "http://127.0.0.1:1")];
+        let (code, line) = host.needed_env(&unreachable, &[]);
+        assert_eq!(code, Some(2), "{line}");
+        let unchecked = "sessions' bucket copies weren't checked";
+        assert!(line.contains(unchecked), "{line}");
+        let log = files(&host.home.home)
+            .into_keys()
+            .find(|p| p.ends_with("a-other/koto-a-other.state.jsonl"))
+            .expect("a-other's state file");
+        if damaged == "links" {
+            let links = log.with_file_name("ctx/koto/links");
+            std::fs::create_dir_all(&links).unwrap();
+            std::fs::remove_dir_all(links.join("continues")).ok();
+            std::fs::write(links.join("continues"), "").unwrap();
+        } else {
+            std::fs::write(&log, "{").unwrap();
+        }
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(1), "{damaged}: {line}");
+        let kept = format!("needed: session cp has undecided question {question} for ");
+        assert!(line.starts_with(&kept), "{damaged}: {line}");
+
+        s3.fail("LIST", &host.area("cp"), 500);
+        let here = host.needed(&[]);
+        s3.clear_faults();
+        assert_eq!(here.0, Some(2), "{damaged}: {}", here.1);
+        assert!(here.1.starts_with("can't decide"), "{damaged}: {}", here.1);
+        assert!(here.1.contains("session a-other's"), "{}", here.1);
+        assert_eq!(host.needed_env(&unreachable, &[]), here, "{damaged}");
+        if damaged == "links" {
+            // With the copy dismissed the bucket has nothing to add.
+            host.dismiss(&question, "cp");
+            assert_eq!(host.needed(&[]), here, "dismissed");
+        }
+        s3.set_latency(NEVER);
+        let started = Instant::now();
+        assert_eq!(host.needed(&[]), here, "{damaged}, no answer in time");
+        let judged = started.elapsed();
+        assert!(judged < Duration::from_secs(6), "{damaged}: {judged:?}");
+    }
+}
+
 /// Several copies, some with no pointer or link to vouch for them: the
 /// absent objects are asked for once each, not again a second later, and
 /// the vouched-for copies are all counted.
@@ -615,4 +710,212 @@ fn a_bucket_that_cant_be_addressed_leaves_the_path_undecided() {
     assert_eq!(code, Some(2), "{line}");
     assert!(line.starts_with("can't decide: "), "{line}");
     assert!(line.contains("no bucket is set"), "{line}");
+}
+
+/// A record koto refuses counts for the question it names when its session
+/// holds that question only as a removed child's copy, on either backend.
+/// A refused record about anything else doesn't.
+#[test]
+fn a_refused_record_about_a_copied_question_leaves_the_path_undecided() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        host.init(&[], "cp");
+        host.child("cpw", "cp");
+        let question = host.escalate("cpw", "q1", &["--subject", "recipient=session:cp"]);
+        let (sid, id) = question.split_once('/').unwrap();
+        host.ok(&[
+            "decisions",
+            "answer",
+            "cpw",
+            id,
+            "--in",
+            "cp",
+            "--text",
+            "yes",
+            "--by",
+            "session",
+        ]);
+        host.remove("cpw");
+        host.finish("cp");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+
+        let aimed = format!("/cp/ctx/koto/aimed/{sid}/");
+        let (path, bytes) = files(&host.home.home)
+            .into_iter()
+            .find(|(path, _)| path.to_string_lossy().contains(&aimed))
+            .expect("the answer");
+        let mut body: Value = serde_json::from_slice(&bytes).unwrap();
+        body["id"] = "000000000090".into();
+        body["kind"] = "future-kind".into();
+        let mut plant = |decision: &str| {
+            body["target"]["decision"] = decision.into();
+            let at = path.with_file_name("000000000090");
+            std::fs::write(at, serde_json::to_vec(&body).unwrap()).unwrap();
+        };
+        plant("000000000091");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+        plant(id);
+        let want = format!(
+            "can't decide: decision 000000000090 in session cp on question {question} has a kind \
+             this koto doesn't know; a newer koto may"
+        );
+        assert_eq!(host.needed(&[]), (Some(2), want), "cloud={cloud}");
+    }
+}
+
+/// `cp`, which took over a run an anchor held, answered a removed child's
+/// question for that anchor. The child asked the anchor itself, or asked `cp`,
+/// which passed the question up to it. `other` still runs under the anchor, so
+/// `cp` doesn't answer for it, and the answer lacks koto's stamp that it did:
+/// the question is open. With `other`'s links unreadable the anchor looks
+/// taken over and the question closed, wherever its copy is kept.
+#[test]
+fn an_unreadable_link_behind_a_copied_question_leaves_the_path_undecided() {
+    for (cloud, passed_up) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("cloud={cloud} passed_up={passed_up}");
+        let s3 = FakeS3::start(BUCKET);
+        let mut host = Host::new(&s3, "machine-a", cloud);
+        // Both anchors have one dispatcher, so `cp` may pass a question to
+        // either. It works elsewhere, so what it holds isn't asked about.
+        let elsewhere = host.home.ws.with_file_name("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let ws = std::mem::replace(&mut host.home.ws, elsewhere);
+        let (top, prefix) = (host.anchor("h-top", None), host.prefix());
+        host.home.ws = ws;
+        let under = Some((top.as_str(), prefix.as_str()));
+        let old = host.anchor_under("h-old", under);
+        let new = host.anchor_under("h-new", under);
+        host.init(&[("KOTO_ANCHOR", &old)], "cp0");
+        let template = host.home.ws.join("work.md");
+        let start = ["init", "cp", "--template", template.to_str().unwrap()];
+        let on = ["--continues", "cp0", "--supersede"];
+        host.ok_env(&[("KOTO_ANCHOR", &new)], &[&start[..], &on].concat());
+        host.child("cpw", "cp");
+        let anchor = format!("anchor:{old}");
+        let asked = if passed_up { "session:cp" } else { &anchor };
+        let to = format!("recipient={asked}");
+        let question = host.escalate("cpw", "q1", &["--subject", &to]);
+        let id = question.split_once('/').unwrap().1;
+        if passed_up {
+            let on = ["--in", "cp", "--to", &anchor, "--by", "session"];
+            host.ok(&[&["decisions", "readdress", "cpw", id][..], &on].concat());
+        }
+        let answer = ["--in", "cp", "--text", "yes", "--by", "session"];
+        host.ok(&[&["decisions", "answer", "cpw", id][..], &answer].concat());
+        host.init(&[("KOTO_ANCHOR", &old)], "other");
+        host.remove("cpw");
+        host.finish("cp");
+        assert!(unstamp_answers(&host, "cp") > 0, "{case}");
+        let (code, line) = host.needed(&["--owner-ended"]);
+        assert_eq!(code, Some(1), "{case}: {line}");
+
+        let log = files(&host.home.home).into_keys();
+        let log = log.filter(|p| p.ends_with("other/koto-other.state.jsonl"));
+        let links = log.max().unwrap().with_file_name("ctx/koto/links");
+        std::fs::remove_dir_all(links.join("held-by")).unwrap();
+        std::fs::write(links.join("held-by"), "").unwrap();
+        // The anchors under the path hold copies too, so there may be more
+        // reads than one that can't be made.
+        let want = "session other's links can't be read, so who may close a question it holds \
+                    a copy of isn't known";
+        let (code, line) = host.needed(&["--owner-ended"]);
+        assert_eq!(code, Some(2), "{case}: {line}");
+        assert!(line.starts_with("can't decide"), "{case}: {line}");
+        assert!(line.ends_with(want), "{case}: {line}");
+    }
+}
+
+/// A record inside a copy counts the same way: one this koto refuses may be
+/// what keeps the copied question open, wherever the copy is kept.
+#[test]
+fn a_refused_record_inside_a_copy_leaves_the_path_undecided() {
+    for cloud in [false, true] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", cloud);
+        host.init(&[], "cp");
+        host.child("cpw", "cp");
+        let question = host.escalate("cpw", "q1", &["--subject", "recipient=session:cp"]);
+        let id = question.split_once('/').unwrap().1;
+        let answer = ["--in", "cp", "--text", "yes", "--by", "session"];
+        let args = [&["decisions", "answer", "cpw", id][..], &answer].concat();
+        host.ok(&args);
+        host.remove("cpw");
+        host.finish("cp");
+        assert_eq!(host.needed(&[]), not_needed(), "cloud={cloud}");
+
+        let refuse = |bytes: &[u8]| {
+            copied_records::changed(bytes, "escalate", &|b| b["kind"] = "future-kind".into())
+        };
+        let mut changed = 0;
+        for key in s3.keys_under(&host.area("cp")) {
+            if let Some(new) = refuse(&s3.object(&key).unwrap()) {
+                s3.put(&key, &new);
+                changed += 1;
+            }
+        }
+        for (path, bytes) in files(&host.home.home) {
+            if !path.to_string_lossy().contains("/cp/ctx/koto/children/") {
+                continue;
+            }
+            if let Some(new) = refuse(&bytes) {
+                std::fs::write(&path, new).unwrap();
+                changed += 1;
+            }
+        }
+        assert!(changed > 0, "cloud={cloud}");
+        // A question names no other it is about, so it isn't taken at its
+        // word.
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(2), "cloud={cloud}: {line}");
+        let want = format!("can't decide: decision {id} of session cp can't be read");
+        assert!(line.starts_with(&want), "cloud={cloud}: {line}");
+    }
+}
+
+/// A copy only the bucket holds that is damaged itself or sits at a key koto
+/// can't read is no reason to let the path go, even when only a delivery link
+/// vouches for the child.
+#[test]
+fn a_damaged_bucket_copy_leaves_the_path_undecided() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new(&s3, "machine-a", true);
+    let question = finished_parent_of_a_removed_child(&host);
+    let id = question.split_once('/').unwrap().1;
+    let key = host.only_copy("cp");
+    let sound = s3.object(&key).unwrap();
+    let pointers = format!("{}/cp/ctx/koto/dispatched/", host.prefix());
+    let pointer = s3.keys_under(&pointers).pop().unwrap();
+    let link = pointer.replace("/koto/dispatched/", "/koto/child-links/");
+    let body = s3.object(&pointer).unwrap();
+    let named: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let child = named["holder_session_id"].as_str().unwrap();
+    s3.put(&format!("{link}/{child}"), &body);
+    s3.remove(&pointer);
+    assert_eq!(
+        host.needed(&[]),
+        kept_for("cp", "question", &question),
+        "the link vouches for the sound copy"
+    );
+
+    let mut newer: serde_json::Value = serde_json::from_slice(&sound).unwrap();
+    newer["v"] = 2.into();
+    for (how, bytes) in [
+        ("cut", sound[..sound.len() / 2].to_vec()),
+        ("empty", Vec::new()),
+        ("version", serde_json::to_vec(&newer).unwrap()),
+    ] {
+        s3.put(&key, &bytes);
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(2), "{how}: {line}");
+        let want = format!("can't decide: decision {id} of session cp can't be read");
+        assert!(line.starts_with(&want), "{how}: {line}");
+    }
+
+    s3.remove(&key);
+    s3.put(&key.replace(id, "note.json"), &sound);
+    let (code, line) = host.needed(&[]);
+    assert_eq!(code, Some(2), "renamed: {line}");
+    let want = "can't decide: a decision of session cp can't be read";
+    assert!(line.starts_with(want), "renamed: {line}");
 }
