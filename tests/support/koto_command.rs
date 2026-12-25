@@ -175,6 +175,11 @@ pub fn test_account_home() -> PathBuf {
 /// would read the real account home once the folder is gone. So the folder
 /// stays, with a message, while a child of this process still runs: a
 /// folder left behind is better than a test in the real home.
+///
+/// Only direct children are seen. koto's detached background runner isn't
+/// one, so it can outlive the folder; it reads no account home itself, but
+/// a background action that starts another koto must end before its test
+/// does. A platform that isn't unix never removes the folder.
 #[cfg(unix)]
 extern "C" fn remove_account_home() {
     let Some((pid, dir)) = ACCOUNT_HOME.get() else {
