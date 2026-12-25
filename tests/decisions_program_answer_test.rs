@@ -896,7 +896,7 @@ fn each_bad_need_or_label_is_refused_on_its_field() {
             "option",
         ),
         (
-            "a need with no options",
+            "a label neither the need nor its content offers",
             &no_options,
             OWNER,
             "yes",

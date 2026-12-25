@@ -2232,7 +2232,7 @@ Each item names the raiser, the machine its pointer named (this machine for a se
 
 ### decisions answer
 
-Answers a question another session raised, recording an `answer` decision with outcome `answered` in the answering session, or closes a question from the session that raised it, with outcome `withdrawn` or `settled`. A program acting for a person can also answer a need with options for that person; see [an answer through a program](#an-answer-through-a-program).
+Answers a question another session raised, recording an `answer` decision with outcome `answered` in the answering session, or closes a question from the session that raised it, with outcome `withdrawn` or `settled`. A program acting for a person can also answer a need for that person by one of its options, or by one its stored content offers when its record has none; see [an answer through a program](#an-answer-through-a-program).
 
 ```bash
 koto decisions answer <raiser-session> <decision-id> --in <session> --text <text> [--by session] [decider flags]
@@ -2450,7 +2450,7 @@ The run is the session and the sessions it continues through a confirmed superse
 | `program` | The program's name, for an answer through a program |
 | `option`, `meaning` | The option the answer or the raiser's settle chose and the meaning the need gives it, only for one by option |
 
-`state` comes from the closing entry koto's one resolution puts in effect: `settled` for an `answered` entry (a person's, or the addressee session's) and for the raiser's own `settled` close, `withdrawn` for the raiser's withdrawal, and `moot` or `settled-on-intent` for a lifecycle entry. The raiser's own settle by option carries `settled_by` (`session`), `option` and `meaning`. A free-text settle, a withdrawal and a free-text answer (including one an older koto accepted on a need with options) carry no `option` or `meaning`. The read takes the option and meaning from the same place the `koto next` report does, so the two never disagree about one answer. Unlike that report, it has no citation filter: an answer the run already cited still lists. A need no longer in effect, because it was reversed, isn't listed.
+`state` comes from the closing entry koto's one resolution puts in effect: `settled` for an `answered` entry (a person's, or the addressee session's) and for the raiser's own `settled` close, `withdrawn` for the raiser's withdrawal, and `moot` or `settled-on-intent` for a lifecycle entry. The raiser's own settle by option carries `settled_by` (`session`), `option` and `meaning`. A free-text settle, a withdrawal and a free-text answer (including one an older koto accepted on a need with options) carry no `option` or `meaning`. Neither does a program's answer by an option that is only in the question's content: `raised` doesn't name the label, the `koto next` report has it as the answer's `text`, and `decisions show`, `list` and `history` print it as `option`. The read takes the option and meaning from the same place the `koto next` report does, so the two never disagree about one answer. Unlike that report, it has no citation filter: an answer the run already cited still lists. A need no longer in effect, because it was reversed, isn't listed.
 
 The read uses the local store only. It takes no lock, pulls nothing, sends no request to a bucket and writes nothing, and it takes no `--deadline-secs`; `--workspace` is refused. Under the cloud backend, a need answered on another machine reads `open` here until that answer reaches this host's copy.
 
