@@ -435,6 +435,13 @@ for bad in 0 -1 two 2.5 "4 x" 007; do
   expect_out "EVAL_MAX_AGENTS='$bad' is explained" "EVAL_MAX_AGENTS must be a whole number"
   no_session "EVAL_MAX_AGENTS='$bad'"
 done
+# In a locale like this one, a range such as 0-9 also covers a fullwidth 4.
+# Without the locale bash falls back to C, and the check holds there anyway.
+export EVAL_MAX_AGENTS="４"
+OUT=$(export LC_ALL=en_US.UTF-8; run_runner "skill-a:pass" skill-a; echo "exit $RC") 2>/dev/null
+expect_out "a digit that isn't ASCII is refused" "^exit 1$"
+no_session "EVAL_MAX_AGENTS with a digit that isn't ASCII"
+export EVAL_MAX_AGENTS=007
 run_runner "skill-a:pass" --all
 expect_rc "--all refuses a bad EVAL_MAX_AGENTS" 1
 no_session "--all with a bad EVAL_MAX_AGENTS"

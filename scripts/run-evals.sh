@@ -119,10 +119,12 @@ DEFAULT_EVAL_MAX_AGENTS=4
 EVAL_MAX_AGENTS="${EVAL_MAX_AGENTS:-$DEFAULT_EVAL_MAX_AGENTS}"
 
 # Claude Code ignores a limit that isn't a positive whole number in plain
-# digits and uses its own, much higher default, so such a value is refused.
+# digits and uses its own, much higher default, so such a value is refused. The
+# digits are listed because a range takes in other scripts' digits in some
+# locales.
 check_max_agents() {
   case "$EVAL_MAX_AGENTS" in
-    ''|0*|*[!0-9]*)
+    ''|0*|*[!0123456789]*)
       echo "Error: EVAL_MAX_AGENTS must be a whole number matching ^[1-9][0-9]*\$"
       exit 1
       ;;
