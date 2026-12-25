@@ -487,6 +487,33 @@ pub(crate) fn local_aimed_dirs(base: &std::path::Path, target: &str) -> Vec<(Str
     out
 }
 
+/// The sessions in the local store at `base` that hold the session id
+/// `target`, as their own or one they took over, and have a copies area,
+/// sorted.
+pub(crate) fn local_copy_holders(
+    backend: &Backend,
+    base: &std::path::Path,
+    target: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            std::fs::symlink_metadata(e.path().join("ctx").join(super::COPIES_AREA)).is_ok()
+        })
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            local_session_id(backend, name).as_deref() == Some(target)
+                || absorbed_pairs(backend, name)
+                    .iter()
+                    .any(|(_, id)| id == target)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// Every session in the local store, sorted by name.
 pub fn local_sessions(backend: &Backend) -> Vec<String> {
     if std::env::var_os(STORE_SCAN_PROBE_ENV).is_some() {

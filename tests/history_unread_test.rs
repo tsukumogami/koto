@@ -1,6 +1,6 @@
 //! What `decisions history` says of the records aimed at a question that it
 //! can't read (koto#1245): each is named in `unread`, the list is always
-//! there, and it's empty when everything koto looks for was read.
+//! there, and it's empty when there is nothing to name.
 //!
 //! The scratch homes share one in-process bucket from `support/fake_s3.rs`;
 //! the local-store cases use one home and no bucket.
@@ -766,6 +766,79 @@ fn a_signed_answer_to_an_original_not_held_here_is_named() {
     let part = format!("decision {signed} of director aimed at question {question}");
     let why = "the question it answers isn't held on this machine";
     names(&home, &[LOCAL], &inherited, &[[ELSEWHERE, &part, why]]);
+}
+
+/// Under the local store, a question held only as a copy, its raiser not
+/// here: the list says the bucket wasn't asked.
+#[test]
+fn a_copy_of_a_question_under_the_local_store_says_the_bucket_wasnt_asked() {
+    let (s3, home, question) = local_pair();
+    let sessions = home.home.join(".koto/sessions");
+    let kept = sessions.join("kept");
+    std::fs::rename(sessions.join("worker"), &kept).unwrap();
+    std::fs::rename(
+        kept.join("koto-worker.state.jsonl"),
+        kept.join("koto-kept.state.jsonl"),
+    )
+    .unwrap();
+    assert!(!kept.join(STAMP).exists() && !kept.join(VERSION).exists());
+    let sid = question.split_once('/').unwrap().0;
+    let part = format!("records aimed at questions of {sid}");
+    names(
+        &home,
+        &[LOCAL],
+        &question,
+        &[[ELSEWHERE, &part, "wasn't asked"]],
+    );
+    assert!(s3.requests().is_empty());
+}
+
+/// A damaged copy of an answer that this machine holds is named.
+#[test]
+fn a_damaged_copy_of_an_answer_this_machine_holds_is_named() {
+    let (_s3, home, question) = local_pair();
+    let sid = question.split_once('/').unwrap().0;
+    let id = answer_here(&home, &question);
+    let sessions = home.home.join(".koto/sessions");
+    let written = aimed_dir(&home, "director", sid).join(&id);
+    let answer: Value = serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+    let recorder = answer["session"]["id"].as_str().unwrap();
+    let copies = sessions.join("worker/ctx/koto/copies").join(recorder);
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::rename(&written, copies.join(&id)).unwrap();
+    std::fs::remove_dir_all(sessions.join("director")).unwrap();
+
+    // `worker` keeps its name and took over the raiser's id.
+    let log = sessions.join("worker/koto-worker.state.jsonl");
+    let whole = std::fs::read_to_string(&log).unwrap();
+    let (first, rest) = whole.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(first).unwrap();
+    header["absorbed"] = json!([{
+        "name": "worker",
+        "session_id": sid,
+        "kind": "replaced",
+        "from": header["created_at"],
+        "until": "2026-12-19T08:00:00.000Z",
+        "through_seq": 1,
+        "package": format!("sha256:{}", "0".repeat(64)),
+    }]);
+    header["session_id"] = json!("5e5e5e5e-0000-4000-8000-000000000001");
+    std::fs::write(&log, format!("{header}\n{rest}")).unwrap();
+
+    let read = names(&home, &[LOCAL], &question, &[]);
+    assert_eq!(read["answer"]["text"], "go left", "{read}");
+
+    std::fs::write(copies.join(&id), "{ PLANTED").unwrap();
+    let machine = "machine-here";
+    let part = format!("decision {id} of worker");
+    let read = names(
+        &home,
+        &[LOCAL],
+        &question,
+        &[[machine, &part, "body doesn't parse"]],
+    );
+    assert_eq!(read["open"], true, "{read}");
+    assert!(!read.to_string().contains("PLANTED"), "{read}");
 }
 
 /// A damaged record on this machine keeps its entry in the history, and is

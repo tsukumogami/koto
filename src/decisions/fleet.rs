@@ -3379,8 +3379,31 @@ pub fn aimed_here(backend: &Backend, questions: &[(String, String)]) -> Vec<Unre
                 note(&mut out, odd_unread(o, &machine, &holder, questions));
             }
         }
+        for holder in read::local_copy_holders(backend, local.base_dir(), target) {
+            for u in local_copies(backend, &holder, &machine) {
+                note(&mut out, u);
+            }
+        }
     }
     out
+}
+
+/// What koto can't read of the copied records this host's session `holder`
+/// holds, named as [`read_session`] names them. Which question a damaged one
+/// is about can't be told.
+fn local_copies(backend: &Backend, holder: &str, machine: &str) -> Vec<Unread> {
+    let mut listing = store::list_local(&local_store(backend).ctx_path(holder));
+    listing
+        .found
+        .retain(|f| matches!(f.area, store::Area::Copies(_)));
+    read_session(
+        listing,
+        &[],
+        machine,
+        || part_here(backend, holder),
+        |l| read::read_listed(backend, holder, l, false),
+    )
+    .unread
 }
 
 /// This host's records of `holder` aimed at `target`, read as

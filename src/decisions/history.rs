@@ -147,7 +147,8 @@ fn bucket_may_hold(
 }
 
 /// Whether the session directory `dir` holds a sync stamp or a version record,
-/// one that can't be looked at included.
+/// one that can't be looked at included. The stamp is saved best-effort, so a
+/// version record without one may still be of a copy that met the bucket.
 fn synced(dir: &std::path::Path) -> bool {
     let record = std::fs::symlink_metadata(dir.join("version.json"));
     let none = record.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
@@ -156,7 +157,9 @@ fn synced(dir: &std::path::Path) -> bool {
 
 /// The questions whose aimed records the history of `q` reads, each its
 /// raiser's session id and its own id, and whether the bucket may hold any.
-/// For an inherited question, the original's records are read too.
+/// For an inherited question, the original's records are read too: an answer
+/// to the original closes the inherited question too, so one koto can't read
+/// could leave `open` wrong.
 fn rests_on(
     backend: &Backend,
     held: &BTreeMap<String, Vec<Entry>>,
