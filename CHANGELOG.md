@@ -214,6 +214,15 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto session origin` lists a session's ties
+  ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
+  `ties` field says for each session above, now or earlier, whether it is the
+  dispatcher, an earlier anchor of the same agent session, or a later change,
+  since when, and what it replaced. What koto doesn't know reads as
+  `unknown`. The field is always printed, so a reader that compares the whole
+  object will notice it. Under the cloud backend the command now exits 3 when
+  the bucket's list of links can't be read, and a `bucket not read` entry says
+  when the bucket couldn't be asked.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the
@@ -985,6 +994,74 @@ to `0.9.x`).
   are told apart by their id. For an inherited question, the original's
   records are read too. The history `koto decisions inherit` stores carries
   the same list.
+- **`koto decisions open` reads this machine's own sessions from disk
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
+  cloud backend, the read with `--person` and `--at` lists what the bucket
+  holds of each session below the position that this machine also holds. When
+  the listing shows that the copy here is current, koto reads the session from
+  disk instead of fetching it. A session whose copy can't be checked, say
+  because the listing doesn't answer or isn't complete, is named in `unread`
+  under this machine's name, and `--gate` doesn't pass. `unread` has one new
+  reason, `this machine's copy couldn't be checked against the bucket`.
+- **`koto session needed` keeps the directory of a session an open question
+  waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
+  It answered `not needed` for a session that a question had been passed up
+  or carried to, unless that session or one below it had dispatched the
+  session that raised it. It now answers `needed` whoever dispatched it. It
+  also answered `not needed` when the session that raised a question
+  couldn't be read. It now exits 2 and names that session, since a session
+  whose decisions can't be read may have asked anybody. One such session holds
+  up every directory with a session under it that nothing else keeps, until
+  its records can be read again. That includes a session whose `ctx/koto` is a
+  link, or whose `ctx` is a link to nothing. A pass-up koto refuses counts for
+  the session it names, also when the session that recorded it is under the
+  same path. A record of a session `koto session replace` sealed is left out
+  only when a successor here holds the same one. A log that is gone or gives
+  another id no longer hides what the session recorded for others. All this
+  holds from the path index and from a full scan, and a question the index
+  never learned of is found too.
+- **A `/clear` follows the anchor opened last
+  ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
+  linked to the one written to last, so resuming or correcting an older
+  anchor made the next `/clear` skip a newer one. `ties` shows anchors skipped
+  that way in existing stores.
+- **A session outside the tree costs `koto decisions open` no request to the
+  bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
+  Under the cloud backend, a read with `--person` and `--at` listed the bucket
+  once for each session in this machine's store that is outside the tree,
+  records no store prefix and names another folder. On a large store it could
+  end with `read_deadline` and list nothing. When these listings used up the
+  read's 20 seconds, it also named the records aimed at a listed question in
+  `unread`, though nothing kept it from reading them. It now looks up where a session
+  is stored only when it has something of that session to name. A
+  `read_deadline` error that has no count of sessions to give says only that
+  the read was still waiting on the bucket.
+- **`koto session needed` says when it can't read a record it needs
+  ([koto#1233](https://github.com/tsukumogami/koto/issues/1233)).** It skipped
+  a damaged decision record and could answer "not needed" for the directory of
+  the session that asked, while the question in it was open. For that directory
+  it now answers "can't decide" (exit 2) unless something else keeps it, so a
+  removal that went through before can be refused. The line names the record,
+  and the CLI guide says what to do. An answer recorded after its session was
+  superseded no longer closes a question. When a question looks closed but a
+  signed answer was passed over because the question it answers isn't on this
+  machine, the answer is "can't decide" too, as a rule unless the question was
+  dismissed or inherited. Where the path index led to "needed" (exit 1) for
+  such a question before, a script now sees exit 2, unless something else there
+  is open; the directory stays either way. In a few of these cases koto can
+  release the directory only with `koto session cleanup --force`, which also
+  discards every answer from a person that the session holds. An answer
+  recorded further up, after the question was passed up, now closes
+  it from the path index too
+  ([koto#1185](https://github.com/tsukumogami/koto/issues/1185)).
+- **An answer from the bucket that breaks off is now a failed read
+  ([koto#1246](https://github.com/tsukumogami/koto/issues/1246)).** koto
+  compares what arrived with the length the bucket announced, and a shorter
+  body fails the read with the message and exit code of any other failed read.
+  koto now also refuses an answer without a length when nothing shows that it's
+  whole: neither its `Content-Range` nor an `ETag` that is its MD5. That can
+  affect a store that sends objects without a length and whose ETags aren't
+  plain MD5s.
 - **`koto decisions open` names the records it can't read
   ([koto#1231](https://github.com/tsukumogami/koto/issues/1231)).** A record
   of a session in the tree that is damaged, over the size limit or can't be

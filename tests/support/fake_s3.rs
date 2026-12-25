@@ -18,6 +18,7 @@
 //! [`FakeS3::fail_all`] does so for every request and
 //! [`FakeS3::fail_writes`] for every PUT and DELETE,
 //! [`FakeS3::garble_listing`] answers a listing with a body that isn't one,
+//! [`FakeS3::end_listing`] ends one at its first page,
 //! and
 //! [`FakeS3::put_after`] stores an object as soon as a given request has
 //! been handled, the way another writer racing the command would.
@@ -30,6 +31,8 @@
 //! [`FakeS3::gather`] answers none of a set of requests until all of them are
 //! waiting, so a test can tell requests sent side by side from requests sent
 //! one after another without timing anything.
+//! [`FakeS3::cut_body`], [`FakeS3::drop_length`], [`FakeS3::send_chunked`]
+//! and [`FakeS3::ignore_range`] change how the answers to a GET are sent.
 //!
 //! A PUT honours `If-Match` and `If-None-Match: *` as S3 does: when the
 //! stored object's ETag isn't the one named, or an object is there for
@@ -136,6 +139,29 @@ impl Fault {
     }
 }
 
+/// How the answers to a GET differ from what S3 sends.
+#[derive(Debug, Clone)]
+enum Flaw {
+    /// The body of the part that starts at `from` ends after `keep` bytes,
+    /// under the headers of the whole part.
+    Cut { from: u64, keep: usize },
+    /// The answer has no `Content-Length`.
+    NoLength,
+    /// The body is sent in chunks, with no `Content-Length`.
+    Chunked,
+    /// The whole object is sent, whatever range was asked for.
+    WholeObject,
+}
+
+/// Whether a GET with this `Range` header asks for the bytes from `from` on;
+/// one without the header asks for them from the first.
+fn starts_at(range: Option<&str>, from: u64) -> bool {
+    match range {
+        Some(r) => r.starts_with(&format!("bytes={from}-")),
+        None => from == 0,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Trigger {
     method: String,
@@ -177,6 +203,11 @@ struct State {
     stalls: Vec<Hold>,
     gathers: Vec<Gather>,
     latency: Duration,
+    /// How the answers to a GET of a key are changed.
+    flaws: Vec<(String, Flaw)>,
+    /// The prefixes whose listings end at the first page, and whether that
+    /// page still says it is truncated: see [`FakeS3::end_listing`].
+    ended: Vec<(String, bool)>,
     /// Store a PUT whatever its `If-None-Match` says.
     ignore_if_none_match: bool,
     shutdown: bool,
@@ -312,6 +343,17 @@ impl FakeS3 {
         });
     }
 
+    /// End every listing of exactly `prefix` at its first page
+    /// ([`PAGE_KEYS`] entries), with no token for the next one. The page
+    /// says it is truncated when `truncated` is true and that it is the
+    /// last one otherwise. A listing asked to start after a key is answered
+    /// in full.
+    pub fn end_listing(&self, prefix: &str, truncated: bool) {
+        lock(&self.state)
+            .ended
+            .push((prefix.to_string(), truncated));
+    }
+
     /// [`FakeS3::fail`] for the next `times` matching requests only; the
     /// ones after are answered normally. rust-s3 retries a failed request
     /// once by default, so one failed call by koto is two failed requests
@@ -326,6 +368,35 @@ impl FakeS3 {
             garble: false,
             remaining: Some(times),
         });
+    }
+
+    /// Close the connection after `keep` bytes of the body whenever a GET of
+    /// exactly `key` asks for the bytes from `from` on: the headers still
+    /// promise the whole part, as they do when a connection breaks off.
+    pub fn cut_body(&self, key: &str, from: u64, keep: usize) {
+        self.push_flaw(key, Flaw::Cut { from, keep });
+    }
+
+    /// Answer every GET of exactly `key` without a `Content-Length`: the body
+    /// ends where the connection does.
+    pub fn drop_length(&self, key: &str) {
+        self.push_flaw(key, Flaw::NoLength);
+    }
+
+    /// Send the body of every GET of exactly `key` in chunks, without a
+    /// `Content-Length`. With [`FakeS3::cut_body`] the last chunk never comes.
+    pub fn send_chunked(&self, key: &str) {
+        self.push_flaw(key, Flaw::Chunked);
+    }
+
+    /// Answer every GET of exactly `key` with 200 and the whole object,
+    /// whatever range it asks for.
+    pub fn ignore_range(&self, key: &str) {
+        self.push_flaw(key, Flaw::WholeObject);
+    }
+
+    fn push_flaw(&self, key: &str, flaw: Flaw) {
+        lock(&self.state).flaws.push((key.to_string(), flaw));
     }
 
     /// Store every PUT to exactly `key` but answer it with `status`: the
@@ -373,9 +444,13 @@ impl FakeS3 {
             .map(|bytes| etag(bytes).trim_matches('"').to_string())
     }
 
-    /// Stop failing requests: undo every [`FakeS3::fail`].
+    /// Stop failing requests: undo every [`FakeS3::fail`], every
+    /// [`FakeS3::end_listing`] and every change to how a GET is answered.
     pub fn clear_faults(&self) {
-        lock(&self.state).faults.clear();
+        let mut st = lock(&self.state);
+        st.faults.clear();
+        st.flaws.clear();
+        st.ended.clear();
     }
 
     /// Once, when the next `method` request for exactly `key` has been
@@ -604,16 +679,11 @@ struct Reply {
     body: Vec<u8>,
 }
 
-/// An object's ETag, quoted as S3 sends it: a hash of its content (64-bit
-/// FNV-1a, which needs no dependency), so a changed object gets a new one
-/// in a listing, a GET, a HEAD and a PUT's reply alike.
+/// An object's ETag, quoted as S3 sends it: the MD5 of its content, so a
+/// changed object gets a new one in a listing, a GET, a HEAD and a PUT's
+/// reply alike.
 fn etag(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("\"{:016x}-{}\"", hash, bytes.len())
+    format!("\"{:x}\"", md5::compute(bytes))
 }
 
 impl Reply {
@@ -686,7 +756,8 @@ fn serve(stream: TcpStream, id: &str, bucket: &str, state: &Mutex<State>) {
     if !latency.is_zero() {
         thread::sleep(latency);
     }
-    let sent = write_reply(stream, &req.method, &reply);
+    let flaws = flaws_of(&req, bucket, state);
+    let sent = write_reply(stream, &req.method, &reply, &flaws);
     let mut st = lock(state);
     if let Some(r) = st.requests.iter_mut().find(|r| r.seq == seq) {
         r.body_sent = sent;
@@ -713,6 +784,23 @@ fn target<'a>(req: &'a Incoming, bucket: &str) -> Option<(&'a str, &'a str)> {
     } else {
         (req.method.as_str(), key)
     })
+}
+
+/// What is changed about the answer to `req`.
+fn flaws_of(req: &Incoming, bucket: &str, state: &Mutex<State>) -> Vec<Flaw> {
+    let Some(("GET", key)) = target(req, bucket) else {
+        return Vec::new();
+    };
+    lock(state)
+        .flaws
+        .iter()
+        .filter(|(at, _)| at == key)
+        .map(|(_, flaw)| flaw.clone())
+        .filter(|flaw| match flaw {
+            Flaw::Cut { from, .. } => starts_at(req.range.as_deref(), *from),
+            _ => true,
+        })
+        .collect()
 }
 
 /// Forget, and return, the first hold `req` matches.
@@ -864,7 +952,14 @@ fn answer_as(req: &Incoming, bucket: &str, state: &Mutex<State>, seq: u64) -> Re
     if is_list {
         let prefix = param("prefix").unwrap_or_default();
         let delimiter = param("delimiter").filter(|d| !d.is_empty());
-        let after = param("continuation-token").filter(|t| !t.is_empty());
+        let after = param("continuation-token")
+            .or_else(|| param("start-after"))
+            .filter(|t| !t.is_empty());
+        let ended = st
+            .ended
+            .iter()
+            .find(|(at, _)| *at == prefix && after.is_none())
+            .map(|(_, truncated)| *truncated);
         let encoded = param("encoding-type").as_deref() == Some("url");
         return Reply::ok(list_xml(
             bucket,
@@ -874,14 +969,20 @@ fn answer_as(req: &Incoming, bucket: &str, state: &Mutex<State>, seq: u64) -> Re
             delimiter.as_deref(),
             after.as_deref(),
             encoded,
+            ended,
         ));
     }
 
+    let whole = st
+        .flaws
+        .iter()
+        .any(|(at, flaw)| *at == key && matches!(flaw, Flaw::WholeObject));
     match req.method.as_str() {
         "GET" => match st.objects.get(&key) {
             Some(bytes) => match req
                 .range
                 .as_deref()
+                .filter(|_| !whole)
                 .and_then(|r| byte_range(r, bytes.len()))
             {
                 Some(Ok((first, last))) => Reply {
@@ -972,6 +1073,10 @@ const PAGE_KEYS: usize = 1000;
 /// delimiter in it is URL-encoded. Otherwise they are sent as stored,
 /// XML-escaped only, so a control character in a key reaches the client
 /// raw.
+///
+/// `ended` gives a page that stops short no token, and is what the page then
+/// says of being truncated.
+#[allow(clippy::too_many_arguments)]
 fn list_xml(
     bucket: &str,
     objects: &BTreeMap<String, Vec<u8>>,
@@ -980,6 +1085,7 @@ fn list_xml(
     delimiter: Option<&str>,
     after_token: Option<&str>,
     encoded: bool,
+    ended: Option<bool>,
 ) -> Vec<u8> {
     let field = |s: &str| {
         if encoded {
@@ -1036,6 +1142,12 @@ fn list_xml(
         }
     }
 
+    let mut truncated = next_token.is_some();
+    if let Some(says) = ended.filter(|_| truncated) {
+        next_token = None;
+        truncated = says;
+    }
+
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -1051,7 +1163,7 @@ fn list_xml(
     xml.push_str(&format!(
         "<KeyCount>{}</KeyCount><MaxKeys>{PAGE_KEYS}</MaxKeys><IsTruncated>{}</IsTruncated>",
         contents.len() + common.len(),
-        next_token.is_some()
+        truncated
     ));
     if let Some(token) = &next_token {
         xml.push_str(&format!(
@@ -1128,9 +1240,9 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Write `reply` and close the connection. Returns how many body bytes went
-/// out before the body ended or the client hung up.
-fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply) -> usize {
+/// Write `reply`, changed as `flaws` says, and close the connection. Returns
+/// how many body bytes went out before the body ended or the client hung up.
+fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply, flaws: &[Flaw]) -> usize {
     let reason = match reply.status {
         200 => "OK",
         204 => "No Content",
@@ -1145,12 +1257,21 @@ fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply) -> usize {
     // A HEAD response has no body, and says so: the client must not wait
     // for bytes that never come.
     let body: &[u8] = if method == "HEAD" { &[] } else { &reply.body };
+    let chunked = flaws.iter().any(|f| matches!(f, Flaw::Chunked));
+    let no_length = flaws.iter().any(|f| matches!(f, Flaw::NoLength));
+    let cut = flaws.iter().find_map(|f| match f {
+        Flaw::Cut { keep, .. } => Some(*keep),
+        _ => None,
+    });
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        reply.status,
-        reason,
-        body.len()
+        "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+        reply.status, reason
     );
+    if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else if !no_length {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
     // Every S3 answer carries the bucket's clock, which a floor's effect
     // is judged on.
     head.push_str(&format!("Date: {}\r\n", http_date(SystemTime::now())));
@@ -1161,12 +1282,21 @@ fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply) -> usize {
     if stream.write_all(head.as_bytes()).is_err() {
         return 0;
     }
+    let body = &body[..cut.unwrap_or(body.len()).min(body.len())];
     let mut sent = 0;
     for chunk in body.chunks(64 * 1024) {
-        if stream.write_all(chunk).is_err() {
+        let framed = if chunked {
+            [format!("{:x}\r\n", chunk.len()).as_bytes(), chunk, b"\r\n"].concat()
+        } else {
+            chunk.to_vec()
+        };
+        if stream.write_all(&framed).is_err() {
             break;
         }
         sent += chunk.len();
+    }
+    if chunked && cut.is_none() {
+        let _ = stream.write_all(b"0\r\n\r\n");
     }
     let _ = stream.flush();
     sent

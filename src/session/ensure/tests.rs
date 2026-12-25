@@ -819,16 +819,24 @@ fn kept(t: &Tree) -> Vec<String> {
 
 /// [`kept`] for a path holding those of `sessions` that still exist.
 fn kept_among(t: &Tree, sessions: &[&str]) -> Vec<String> {
+    let (kept, unread) = judged(t, sessions);
+    assert_eq!(unread, None);
+    kept
+}
+
+/// The sessions [`kept_among`] names, and why the verdict on them isn't
+/// sure, when it isn't.
+fn judged(t: &Tree, sessions: &[&str]) -> (Vec<String>, Option<String>) {
     let names: Vec<String> = sessions
         .iter()
         .map(|n| n.to_string())
         .filter(|n| t.session_dir(n).exists())
         .collect();
-    let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
+    let (verdict, _) = items::judge_items(&t.backend, &names, &[], &mut |s| {
         items::responsible_name(&t.backend, s)
     });
-    assert_eq!(verdict.unread, None);
-    verdict.kept.into_iter().map(|k| k.session).collect()
+    let kept = verdict.kept.into_iter().map(|k| k.session).collect();
+    (kept, verdict.unread)
 }
 
 /// A later run with nothing in its way lands the copy and releases the path.
@@ -921,7 +929,13 @@ fn a_record_that_cannot_be_read_keeps_the_path_and_is_reported() {
     let ran = walk(&t, &Counting::new(&t.backend), &["child", "parent"], &now());
     assert_eq!(ran.report.failed.len(), 1, "{:?}", ran.report);
     assert_eq!(ran.report.exit_code(), 1);
-    assert_eq!(kept(&t), ["child"]);
+    let (kept, unread) = judged(&t, &["child", "parent"]);
+    assert_eq!(kept, ["child"]);
+    let unread = unread.expect("the damaged record is reported");
+    assert!(
+        unread.contains("of session child can't be read"),
+        "{unread}"
+    );
 }
 
 /// [`Counting`], failing only the LISTs of `receiver`'s area.
@@ -1152,7 +1166,7 @@ fn ensure_and_needed_finish_inside_the_budget_on_fifty_sessions_and_five_hundred
     assert!(took < Duration::from_secs(10), "ensure took {took:?}");
 
     let started = Instant::now();
-    let (verdict, _) = items::judge_items(&t.backend, &names, &names, &[], &mut |s| {
+    let (verdict, _) = items::judge_items(&t.backend, &names, &[], &mut |s| {
         items::responsible_name(&t.backend, s)
     });
     let took = started.elapsed();

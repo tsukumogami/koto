@@ -25,7 +25,7 @@ use std::process::{Command as StdCommand, Stdio};
 
 use assert_fs::TempDir;
 use koto::engine::persistence::append_event_idempotent;
-use koto::engine::types::EventPayload;
+use koto::engine::types::{now_iso8601, EventPayload};
 use serde_json::Value;
 
 const READERS: usize = 20;
@@ -161,7 +161,9 @@ fn concurrent_appends_keep_seq_unique_and_every_event_and_read_recorded_once() {
                     &EventPayload::IntentUpdated {
                         intent: intent.clone(),
                     },
-                    "2026-01-01T00:00:00Z",
+                    // The time matters: a read is logged, not spooled, when
+                    // the log's last event is more than two minutes old.
+                    &now_iso8601(),
                     "s",
                     Some(&format!("race-{round}-{i}")),
                 )

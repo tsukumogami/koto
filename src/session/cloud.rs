@@ -2110,9 +2110,17 @@ impl CloudBackend {
     /// refuse one with no home before they get here
     /// ([`CloudBackend::check_located`]).
     pub(crate) fn home(&self, id: &str) -> String {
-        self.home_prefix(id)
-            .map(|home| home.prefix)
-            .unwrap_or_else(|_| self.prefix.clone())
+        self.home_and_own(id).0
+    }
+
+    /// [`CloudBackend::home`] of `id`, and whether it is this directory's
+    /// own prefix, from one lookup. A session whose home isn't found counts
+    /// as this directory's.
+    pub(crate) fn home_and_own(&self, id: &str) -> (String, bool) {
+        match self.home_prefix(id) {
+            Ok(home) => (home.prefix, home.own_workspace),
+            Err(_) => (self.prefix.clone(), true),
+        }
     }
 
     /// PUT the holds pointer `body` naming `workflow` under anchor
@@ -2152,10 +2160,10 @@ impl CloudBackend {
         Ok(())
     }
 
-    /// Whether `id`'s home is this directory's own prefix. A session with
-    /// no home counts as this directory's, as it did before.
+    /// Whether `id`'s home is this directory's own prefix
+    /// ([`CloudBackend::home_and_own`]).
     fn home_is_own(&self, id: &str) -> bool {
-        self.home_prefix(id).map_or(true, |home| home.own_workspace)
+        self.home_and_own(id).1
     }
 
     /// S3 key of a session's migration marker under this backend's prefix.
@@ -4009,7 +4017,15 @@ impl CloudBackend {
         &self,
         id: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, crate::decisions::AREAS.map(str::to_string))
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), false)
+    }
+
+    /// [`Self::decision_objects`], an error when a listing isn't complete.
+    pub(crate) fn decision_objects_whole(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), true)
     }
 
     /// The bucket's objects of session `id` in one decision `area` (one of
@@ -4024,13 +4040,14 @@ impl CloudBackend {
         id: &str,
         area: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, [area.to_string()])
+        self.objects_under(id, [area.to_string()], false)
     }
 
     fn objects_under(
         &self,
         id: &str,
         areas: impl IntoIterator<Item = String>,
+        whole: bool,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
         use crate::decisions::{fan_out, OBJECT_WORKERS};
@@ -4047,6 +4064,10 @@ impl CloudBackend {
         let mut wanted = Vec::new();
         for (area, pages) in areas.iter().zip(listings) {
             let pages = pages?;
+            if whole {
+                let under = format!("{ctx}{area}/");
+                fleet::check_whole(&self.bucket, &under, &pages).map_err(anyhow::Error::msg)?;
+            }
             let mut count = 0usize;
             for obj in pages.iter().flat_map(|p| p.contents.iter()) {
                 let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -4165,11 +4186,30 @@ impl CloudBackend {
         &self,
         target: &str,
     ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, false)
+    }
+
+    /// [`Self::aimed_holders`], an error when the listing isn't complete.
+    pub(crate) fn aimed_holders_whole(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, true)
+    }
+
+    fn holders_of(
+        &self,
+        target: &str,
+        whole: bool,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
         let root = format!("{AIMED_INDEX_ROOT}{target}/");
         let pages = self
             .bucket
             .list(root.clone(), None)
             .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        if whole {
+            fleet::check_whole(&self.bucket, &root, &pages).map_err(anyhow::Error::msg)?;
+        }
         let mut out = std::collections::BTreeSet::new();
         let mut count = 0usize;
         for obj in pages.iter().flat_map(|p| p.contents.iter()) {
@@ -7948,6 +7988,40 @@ impl CloudBackend {
         self.get_keyed(session, key, false)
     }
 
+    /// Whether the bucket answered for `session`'s context keys, so a read can
+    /// tell a key that isn't there from one it couldn't ask about: `false`
+    /// when this host's copy may stand in, because no request is sent for the
+    /// session, it has no home, or its listing failed. A listing that shows a
+    /// manifest which can't be read is an error. For a session of another
+    /// workspace the read of its log before this has already failed when the
+    /// bucket can't be asked.
+    ///
+    /// It asks what [`ContextStore::list_keys`] asks. When the bucket answered,
+    /// the answers are kept and a `list_keys` right after it sends nothing
+    /// more; after a failed listing it still asks for the manifest.
+    pub(crate) fn keys_answered(&self, session: &str) -> anyhow::Result<bool> {
+        self.check_not_migrated(session)?;
+        if offline(session) || self.home_prefix(session).is_err() {
+            return Ok(false);
+        }
+        self.prime_manifest(session);
+        // An empty manifest is kept when the listing shows none.
+        if self.manifest_cache.get(session).is_some() {
+            return Ok(true);
+        }
+        if self.probe(session).is_err() {
+            return Ok(false);
+        }
+        let key = self.manifest_key(session);
+        anyhow::ensure!(
+            sync::fetch_remote_manifest(&self.bucket, &key, session, &self.manifest_cache)
+                .is_some(),
+            "cloud sync: the bucket lists a context manifest for session '{session}' but reading \
+             it failed, so links it holds may be missing here; run the command again"
+        );
+        Ok(true)
+    }
+
     /// The body of [`ContextStore::get`]; `push_kept` says whether a key
     /// this host holds a newer copy of, or the bucket lacks, is pushed.
     fn get_keyed(&self, session: &str, key: &str, push_kept: bool) -> anyhow::Result<Vec<u8>> {
@@ -8830,6 +8904,7 @@ mod continues;
 
 #[path = "cloud_fleet.rs"]
 mod fleet;
+pub(crate) use fleet::LocalFirst;
 
 #[path = "cloud_chain.rs"]
 mod chain;
