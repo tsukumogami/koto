@@ -753,3 +753,310 @@ fn copies_on_disk(h: &Here, n: usize) -> Vec<String> {
         })
         .collect()
 }
+
+/// The machine a read of `h.top` names for the question `identity`.
+fn listed_under(read: &Value, identity: &str) -> String {
+    let items = read["items"].as_array().unwrap();
+    let item = items.iter().find(|i| i["identity"] == json!(identity));
+    let item = item.unwrap_or_else(|| panic!("{identity} isn't listed: {read}"));
+    item["machine"].as_str().unwrap().to_string()
+}
+
+impl Here {
+    /// Rewrite the child's log, here and in the bucket, and what this host
+    /// noted of it, so that the copy here is still confirmed.
+    fn rewrite_log(&self, change: impl FnOnce(&mut Vec<Value>)) {
+        let path = self.dir().join(format!("koto-{}.state.jsonl", self.child));
+        let log = std::fs::read_to_string(&path).unwrap();
+        let before = self.s3.etag_of(&self.state_key()).unwrap();
+        let mut lines: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        change(&mut lines);
+        let log: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&path, &log).unwrap();
+        self.s3.put(&self.state_key(), log.as_bytes());
+
+        let after = self.s3.etag_of(&self.state_key()).unwrap();
+        let stamp_path = self.dir().join("cloud-sync.json");
+        let stamp = std::fs::read_to_string(&stamp_path).unwrap();
+        assert!(stamp.contains(&before), "{stamp}");
+        let mut stamp: Value = serde_json::from_str(&stamp.replace(&before, &after)).unwrap();
+        stamp["state_len"] = json!(log.len());
+        stamp["state_sha256"] = json!(hex::encode(Sha256::digest(log.as_bytes())));
+        std::fs::write(&stamp_path, stamp.to_string()).unwrap();
+    }
+
+    /// Take the machine out of the child's log, as an older koto wrote it.
+    fn name_no_machine(&self) {
+        self.rewrite_log(|lines| {
+            let opened = lines
+                .iter_mut()
+                .find(|l| l["type"] == "workflow_initialized");
+            let payload = opened.expect("an opening event")["payload"].as_object_mut();
+            let machine = payload.unwrap().remove("machine");
+            machine.expect("the log names a machine");
+        });
+    }
+
+    fn pointer(&self) -> String {
+        pointer_key(&self.prefix, &self.top, &self.prefix, &self.child)
+    }
+
+    /// Set `field` of the pointer to the child.
+    fn set_in_pointer(&self, field: &str, value: &str) {
+        let mut body: Value =
+            serde_json::from_slice(&self.s3.object(&self.pointer()).unwrap()).unwrap();
+        assert!(body[field].is_string(), "{body}");
+        body[field] = json!(value);
+        self.s3.put(&self.pointer(), body.to_string().as_bytes());
+    }
+}
+
+/// A child whose copy here is confirmed, holding one question.
+fn here_asked() -> (Here, String) {
+    let h = here();
+    let asked = h.a.ask(&h.child, "asked", "person:owner");
+    (h, asked)
+}
+
+#[test]
+fn a_question_raised_here_is_listed_under_this_machine() {
+    let (h, asked) = here_asked();
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine-a");
+    assert!(!h.fetched(&h.pointer()), "the log names the machine");
+
+    h.name_no_machine();
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine-a");
+    assert!(h.fetched(&h.pointer()));
+}
+
+#[test]
+fn a_question_of_a_session_another_machine_opened_is_listed_under_that_machine() {
+    let mut h = here();
+    let b = h.other_machine();
+    h.child = b.child_of("far", &h.top, &h.a, &h.s3);
+    b.held("far-job", &h.child);
+    let own = b.ask(&h.child, "own", "person:owner");
+    let held = b.ask("far-job", "held", "person:owner");
+    for session in [h.child.as_str(), "far-job"] {
+        copy_dir(&session_dir(&b, session), &session_dir(&h.a, session));
+    }
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &own), "machine-b");
+    assert_eq!(listed_under(&read, &held), "machine-b");
+}
+
+#[test]
+fn a_log_and_a_pointer_that_name_no_machine_leave_it_not_known() {
+    let (h, asked) = here_asked();
+    h.name_no_machine();
+    h.s3.fail("GET", &h.pointer(), 500);
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine not known");
+    h.s3.clear_faults();
+
+    // A pointer to an earlier session of the name says nothing of this one.
+    h.set_in_pointer("holder_session_id", "another session");
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine not known");
+}
+
+#[test]
+fn the_pointer_is_asked_when_the_version_record_here_isnt_the_buckets() {
+    let (h, asked) = here_asked();
+    h.set_in_pointer("machine", "machine-c");
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine-a");
+
+    let key = format!("{}version.json", h.root());
+    let mut record: Value = serde_json::from_slice(&h.s3.object(&key).unwrap()).unwrap();
+    record["version"] = json!(record["version"].as_u64().unwrap() + 1);
+    h.s3.put(&key, record.to_string().as_bytes());
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine-c");
+}
+
+/// One tree read twice: from the confirmed copies here, and from the bucket
+/// once those copies are gone. Both reads say the same.
+#[test]
+fn a_tree_reads_the_same_from_the_copies_here_and_from_the_bucket() {
+    let h = here();
+    let (a, top, near) = (&h.a, h.top.as_str(), h.child.as_str());
+    let b = h.other_machine();
+    let far = &b.child_of("far", top, a, &h.s3);
+    let ended = &b.anchor_with(
+        "ended",
+        &[
+            ("KOTO_DISPATCHER_ANCHOR", top),
+            ("KOTO_DISPATCHER_PREFIX", &h.prefix),
+        ],
+        &["--observed-key", "k"],
+    );
+    a.held("near-job", near);
+    b.held("far-job", far);
+
+    // One with options and a key, raised here.
+    let need = a.ws.join("need.json");
+    let options = json!([
+        {"label": "yes", "meaning": "confirmed", "reason": "r", "description": "d"},
+        {"label": "no", "meaning": "declined", "reason": "r"},
+    ]);
+    let need_text = json!({"need_kind": "ask", "context": "c", "problem": "p", "options": options});
+    std::fs::write(&need, need_text.to_string()).unwrap();
+    let basis = a.attempt(near, "the key", None);
+    let raised = a.ok(&[
+        "decisions",
+        "record",
+        near,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=keyed",
+        "--subject",
+        "text=keyed?",
+        "--subject",
+        "key=the-key",
+        "--subject",
+        "recipient=person:owner",
+        "--need-file",
+        need.to_str().unwrap(),
+        "--basis",
+        &basis,
+        "--by",
+        "session",
+    ]);
+    let identity = |raised: &Value| {
+        let session = raised["decision"]["session"]["id"].as_str().unwrap();
+        format!("{session}/{}", raised["id"].as_str().unwrap())
+    };
+    let keyed = identity(&raised);
+    let plain = b.ask(far, "plain", "person:owner");
+    let of_ended = b.ask(ended, "of the ended one", "person:owner");
+    let near_job = a.ask("near-job", "held here", "person:owner");
+
+    // One the workflow's holder passed up to the owner.
+    let passed = identity(&b.ok(&[
+        "decisions",
+        "record",
+        "far-job",
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=passed up",
+        "--subject",
+        "text=passed up?",
+        "--subject",
+        &format!("recipient=session:{far}"),
+        "--subject",
+        &packet_subject("passed up"),
+        "--by",
+        "session",
+    ]));
+    let bring = |session: &str| copy_dir(&session_dir(&b, session), &session_dir(a, session));
+    let id = |identity: &str| identity.split_once('/').unwrap().1.to_string();
+    let basis = b.attempt(far, "that", Some(&format!("far-job:{}", id(&passed))));
+    b.ok(&[
+        "decisions",
+        "readdress",
+        "far-job",
+        &id(&passed),
+        "--in",
+        far,
+        "--to",
+        "person:owner",
+        "--basis",
+        &basis,
+        "--by",
+        "session",
+    ]);
+    // One the position answered.
+    let answered = b.raise(far, "answered", &format!("session:{top}"));
+    bring(far);
+    a.ok(&[
+        "decisions",
+        "answer",
+        far,
+        &id(&answered),
+        "--in",
+        top,
+        "--text",
+        "koto",
+        "--by",
+        "session",
+    ]);
+    // An entry by a session whose word doesn't count on it.
+    let entry = a.ok(&[
+        "decisions",
+        "carry",
+        far,
+        &id(&plain),
+        "--in",
+        near,
+        "--to",
+        &format!("session:{top}"),
+        "--reason",
+        "a sibling says so",
+        "--by",
+        "session",
+    ]);
+    assert_eq!(entry["counts"], false, "{entry}");
+    b.close("ended", "k");
+    bring(ended);
+    bring("far-job");
+
+    let states: Vec<String> = [near, far, ended, "near-job", "far-job"]
+        .iter()
+        .map(|s| format!("{}/{s}/koto-{s}.state.jsonl", h.prefix))
+        .collect();
+    let read = || {
+        h.s3.clear_requests();
+        let mut read = a.fleet_read(top);
+        let fetched = states.iter().filter(|k| h.fetched(k)).count();
+        let mut gate = h.gate();
+        for list in [&mut read["items"], &mut gate.1["open"]] {
+            for item in list.as_array_mut().unwrap() {
+                let age = item.as_object_mut().unwrap().remove("age_seconds");
+                assert!(age.is_some(), "{item}");
+            }
+        }
+        (read, fetched, gate)
+    };
+    let (from_disk, fetched, gate_from_disk) = read();
+    assert_eq!(fetched, 0, "a state file was fetched");
+    let mut listed = identities(&from_disk);
+    listed.sort();
+    let mut open = vec![keyed, plain.clone(), of_ended.clone(), near_job, passed];
+    open.sort();
+    assert_eq!(listed, open, "{from_disk}");
+    let item = |identity: &str| {
+        let items = from_disk["items"].as_array().unwrap();
+        items
+            .iter()
+            .find(|i| i["identity"] == json!(identity))
+            .unwrap()
+    };
+    assert_eq!(item(&of_ended)["raiser_ended"], true, "{from_disk}");
+    assert_eq!(item(&plain)["anomalies"].as_array().unwrap().len(), 1);
+
+    for session in [near, far, ended, "near-job", "far-job"] {
+        std::fs::remove_dir_all(session_dir(a, session)).unwrap();
+    }
+    let (from_bucket, fetched, gate_from_bucket) = read();
+    assert_eq!(
+        fetched,
+        states.len(),
+        "a session wasn't read from the bucket"
+    );
+    let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap();
+    assert_eq!(pretty(&from_disk), pretty(&from_bucket));
+    assert_eq!(gate_from_disk.0, gate_from_bucket.0);
+    assert_eq!(pretty(&gate_from_disk.1), pretty(&gate_from_bucket.1));
+}

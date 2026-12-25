@@ -37,7 +37,7 @@ use super::read::{self, Entry};
 use super::standing::{Index, QuestionIndex};
 use super::store::{self, RemoteObject};
 use super::{marker, AREAS, FORMAT_VERSION};
-use crate::engine::types::{Event, EventPayload, SessionKind};
+use crate::engine::types::{producing_machine, Event, EventPayload, SessionKind};
 use crate::session::cloud::LocalFirst;
 use crate::session::fleet::{
     self, dispatched_root, holds_root, parse_holds_body, parse_pointer_body, parse_pointer_key,
@@ -159,9 +159,11 @@ pub struct Node {
     /// session to one of its own.
     pub linked_at: String,
     pub name: String,
-    /// The machine the pointer to it named, or this machine for the
-    /// position. A workflow reached through an anchor's holds pointer
-    /// takes the anchor's.
+    /// The machine its questions are listed under: the one its log or the
+    /// pointer to it names ([`machine_of`] when it was read from this host's
+    /// disk, else the pointer's), or [`MACHINE_NOT_KNOWN`]. This machine for
+    /// the position and any other session no pointer led to. A workflow
+    /// reached through an anchor's holds pointer takes the anchor's.
     pub machine: String,
     /// The session id its header carries, when known.
     pub session_id: Option<String>,
@@ -190,8 +192,9 @@ impl Node {
 }
 
 /// A part of the tree the walk or the read couldn't take: the machine it
-/// lives on, or [`MACHINE_NOT_KNOWN`] when no pointer for it was read,
-/// what part it is, and why. Never empty in any field.
+/// lives on, or [`MACHINE_NOT_KNOWN`] when nothing read names one, what part
+/// it is, and why. A copy on this host that couldn't be checked is a part on
+/// this machine. Never empty in any field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Unread {
     pub machine: String,
@@ -445,9 +448,6 @@ fn objects_listed<B: FleetBucket>(
     }
 }
 
-/// A session read from this host's disk: this machine, and the log.
-type Here = (String, Read);
-
 /// The session at `<prefix>/<name>` from this host's disk, when one listing
 /// of it confirms the copy here. `Ok(None)` when this host holds no such
 /// session or its copy isn't confirmed: the bucket is read instead. `Err`
@@ -458,7 +458,7 @@ fn read_here<B: FleetBucket>(
     clock: &Clock,
     prefix: &str,
     name: &str,
-) -> Result<Option<Here>, Unread> {
+) -> Result<Option<Read>, Unread> {
     let Some(machine) = bucket.held_here(prefix, name) else {
         return Ok(None);
     };
@@ -471,8 +471,7 @@ fn read_here<B: FleetBucket>(
     if log.len() > MAX_STATE_BYTES {
         return Err(unread(reasons::CHILD_SIZE.to_string()));
     }
-    let read = parsed(log).map_err(unread)?;
-    Ok(Some((machine.to_string(), read)))
+    parsed(log).map(Some).map_err(unread)
 }
 
 // ---------------------------------------------------------------------
@@ -959,6 +958,34 @@ fn cancelled(events: &[Event]) -> bool {
         .any(|e| matches!(e.payload, EventPayload::WorkflowCancelled { .. }))
 }
 
+/// The machine to list the session at `<prefix>/<name>` under, `read` being
+/// its log from this host's disk. The log's name is taken, with no request.
+/// When the log names none, or the bucket's version record isn't the one on
+/// this host, the pointer at `key` is asked. [`MACHINE_NOT_KNOWN`] when that
+/// doesn't answer for this session, and never this machine by default.
+fn machine_of<B: FleetBucket>(
+    bucket: &B,
+    clock: &Clock,
+    key: &str,
+    (prefix, name): (&str, &str),
+    read: &Read,
+) -> String {
+    let (header, events, _) = read;
+    if bucket.same_version_here(prefix, name) {
+        if let Some(machine) = producing_machine(events) {
+            return shown(&machine);
+        }
+    }
+    let pointer = get(bucket, clock, key, MAX_POINTER_BYTES).ok().flatten();
+    pointer
+        .and_then(|bytes| parse_pointer_body(&bytes).ok())
+        .filter(|body| body.holder_session_id == header.session_id)
+        .map_or_else(
+            || MACHINE_NOT_KNOWN.to_string(),
+            |body| shown(&body.machine),
+        )
+}
+
 /// One children pointer under `node`, at `key`, naming `<prefix>/<name>`,
 /// checked and verified.
 #[allow(clippy::too_many_arguments)]
@@ -977,7 +1004,10 @@ fn child<B: FleetBucket>(
         return unread(MACHINE_NOT_KNOWN, reasons::BODY_SIZE.to_string());
     }
     let (machine, read) = match read_here(bucket, &clock, &prefix, &name) {
-        Ok(Some(here)) => here,
+        Ok(Some(read)) => (
+            machine_of(bucket, &clock, key, (&prefix, &name), &read),
+            read,
+        ),
         Err(part) => return Found::Unread(part),
         Ok(None) => {
             let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {
@@ -1048,7 +1078,7 @@ fn held<B: FleetBucket>(
         return unread(reasons::BODY_SIZE.to_string());
     }
     let read = match read_here(bucket, &clock, &prefix, &name) {
-        Ok(Some((_, read))) => read,
+        Ok(Some(read)) => read,
         Err(part) => return Found::Unread(part),
         Ok(None) => {
             let bytes = match get(bucket, &clock, key, MAX_POINTER_BYTES) {

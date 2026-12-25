@@ -471,4 +471,18 @@ impl FleetBucket for LocalFirst<'_> {
             .insert(root, Arc::new(session));
         Some(log)
     }
+
+    fn same_version_here(&self, prefix: &str, name: &str) -> bool {
+        let key = format!("{prefix}/{name}/version.json");
+        let Some(session) = self.confirmed(&key) else {
+            return false;
+        };
+        let Some(listed) = session.listed.get(&key) else {
+            return true;
+        };
+        std::fs::read(self.cloud.local_version_path(name)).is_ok_and(|here| {
+            let hash = format!("{:x}", md5::compute(&here));
+            listed.etag.as_deref() == Some(hash.as_str())
+        })
+    }
 }

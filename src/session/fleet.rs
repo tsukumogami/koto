@@ -467,6 +467,14 @@ pub trait FleetBucket: Sync {
         let _ = (prefix, name, listed);
         None
     }
+
+    /// Whether the listing [`FleetBucket::confirm_here`] took of
+    /// `<prefix>/<name>` shows the version record this host has, or none.
+    /// `false` for a session that isn't confirmed.
+    fn same_version_here(&self, prefix: &str, name: &str) -> bool {
+        let _ = (prefix, name);
+        false
+    }
 }
 
 /// The session names `keys` hold under workspace prefix `prefix`, each
