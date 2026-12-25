@@ -16,6 +16,7 @@ mod koto_command;
 
 use fake_s3::FakeS3;
 use fleet_home::*;
+use koto::decisions::attest::Attestation;
 use serde_json::{json, Value};
 
 /// Two machines with a checkout of one workspace at the same path, so a
@@ -539,7 +540,12 @@ fn a_session_of_the_same_name_with_another_id_or_none_is_named() {
     let whole = String::from_utf8(s.s3.object(&log).unwrap()).unwrap();
     let (first, rest) = whole.split_once('\n').unwrap();
     let other = "7b0c7a52-6f0f-4b52-9d6e-0d8f3a1c2b4e";
-    for (sid, why) in [(other, "another session"), ("", "couldn't be told")] {
+    // Another session is named whole. With no id to tell by, its record is.
+    let (session, record) = (s.at("director"), s.record(&s.at("director"), &id));
+    for (sid, part, why) in [
+        (other, &session, "another session of that name"),
+        ("", &record, "couldn't be told"),
+    ] {
         let mut header: Value = serde_json::from_str(first).unwrap();
         header["session_id"] = json!(sid);
         s.s3.put(&log, format!("{header}\n{rest}").as_bytes());
@@ -547,14 +553,8 @@ fn a_session_of_the_same_name_with_another_id_or_none_is_named() {
         let mut body: Value = serde_json::from_slice(&s.s3.object(&key).unwrap()).unwrap();
         body["session"]["id"] = json!(sid);
         s.s3.put(&key, &serde_json::to_vec(&body).unwrap());
-        let read = history(&s.here, &s.question);
+        let read = s.names(&[[ELSEWHERE, part, why]]);
         assert_eq!(read["open"], true, "{read}");
-        let said = unread(&read);
-        assert!(!said.is_empty(), "{read}");
-        if !sid.is_empty() {
-            assert_eq!(said[0]["part"], s.at("director"), "{read}");
-            assert!(said[0]["reason"].as_str().unwrap().contains(why), "{read}");
-        }
     }
 }
 
@@ -633,6 +633,19 @@ fn a_copy_with_a_version_record_and_no_sync_stamp_has_the_bucket_asked() {
     asks_the_bucket(&s);
 }
 
+/// Under the cloud backend, a raiser held here with neither a sync stamp nor
+/// a version record: the bucket isn't asked, and the list doesn't say so.
+#[test]
+fn a_copy_with_neither_a_sync_stamp_nor_a_version_record_asks_nothing() {
+    let (s3, home, question) = local_pair();
+    answer_here(&home, &question);
+    let worker = home.home.join(".koto/sessions/worker");
+    assert!(!worker.join(STAMP).exists() && !worker.join(VERSION).exists());
+    let read = names(&home, &[], &question, &[]);
+    assert_eq!(read["answer"]["text"], "go left", "{read}");
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
+}
+
 /// The bucket is asked about a session it doesn't know and has nothing, so
 /// nothing is unread.
 #[test]
@@ -697,6 +710,62 @@ fn a_synced_raiser_read_under_the_local_store_says_the_bucket_wasnt_asked() {
     let read = names(&s.here, &[LOCAL], &s.question, &parts);
     assert_eq!(read["open"], true, "{read}");
     assert!(s.s3.requests().is_empty());
+}
+
+/// A signed answer can only be judged beside the question it answers. For an
+/// inherited question, one to the original is named when the original isn't
+/// held here, and an unsigned one in the same place isn't.
+#[test]
+fn a_signed_answer_to_an_original_not_held_here_is_named() {
+    let (_s3, home, question) = local_pair();
+    let sid = question.split_once('/').unwrap().0;
+    let ok = |args: &[&str]| -> Value {
+        let out = home.run_env(&[LOCAL], args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        out.json()
+    };
+    // An answer koto wrote, set aside so that the question can be inherited.
+    let written = aimed_dir(&home, "director", sid).join(answer_here(&home, &question));
+    let answer: Value = serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+    std::fs::remove_file(&written).unwrap();
+    ok(&["next", "worker", "--no-cleanup"]);
+    let to = ["--in", "director", "--by", "session"];
+    let made = ok(&[&["decisions", "inherit", &question][..], &to].concat());
+    let item = &made["item"];
+    let raiser = item["session"]["id"].as_str().unwrap();
+    let inherited = format!("{raiser}/{}", item["id"].as_str().unwrap());
+
+    let (unsigned, signed) = ("000000000101", "000000000102");
+    let attested = Attestation {
+        machine: "machine-there".to_string(),
+        harness_session: "h".to_string(),
+        question: question.clone(),
+        option: "go left".to_string(),
+        content_digest: format!("sha256:{}", "0".repeat(64)),
+        at: answer["time"].as_str().unwrap().to_string(),
+        sequence: 1,
+        signature: String::new(),
+        typed: None,
+    }
+    .sign(&ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]));
+    for id in [unsigned, signed] {
+        let mut body = answer.clone();
+        body["id"] = json!(id);
+        if id == signed {
+            body["attestation"] = serde_json::to_value(&attested).unwrap();
+        }
+        std::fs::write(
+            written.with_file_name(id),
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+    }
+
+    names(&home, &[LOCAL], &inherited, &[]);
+    std::fs::remove_dir_all(home.home.join(".koto/sessions/worker")).unwrap();
+    let part = format!("decision {signed} of director aimed at question {question}");
+    let why = "the question it answers isn't held on this machine";
+    names(&home, &[LOCAL], &inherited, &[[ELSEWHERE, &part, why]]);
 }
 
 /// A damaged record on this machine keeps its entry in the history, and is

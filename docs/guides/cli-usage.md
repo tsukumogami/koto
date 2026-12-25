@@ -2432,6 +2432,7 @@ Refusals exit 2 and write nothing: `invalid_decision` on `identity` when the arg
 - an index that isn't marked complete, always with the `part` `completion mark of the index of aimed records`, which no other entry has. This isn't a failed read: koto read what the index names, but an older record may exist that the index doesn't name (see `koto decisions backfill-aimed-index`). A history has it once at most;
 - a session the index names that can't be read;
 - a record aimed at one of this raiser's questions that is damaged, over the size limit or of a kind this koto doesn't know. One on this machine keeps its `unreadable` entry in `entries` and is in `unread` too; one in the bucket is in `unread` only;
+- for an inherited question, a signed answer to the original, when the original isn't held on this machine;
 - a session on this machine whose records aimed at this raiser can't be listed;
 - a record that differs between this machine and the bucket;
 - under the local backend, the bucket itself, which isn't asked, when the raiser's session was synced with one or this machine holds only a copy of the question.

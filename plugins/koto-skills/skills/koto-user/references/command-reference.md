@@ -954,6 +954,7 @@ Prints one question by its identity (`identity` in `koto decisions open`): the q
 - an index that isn't marked complete, always with the `part` `completion mark of the index of aimed records`, which no other entry has. This isn't a failed read: koto read what the index names, but an older record may exist that the index doesn't name (see `koto decisions backfill-aimed-index`). A history has it once at most;
 - a session the index names that can't be read;
 - a record aimed at one of this raiser's questions that is damaged, too large or of an unknown kind. One on this machine is also an `unreadable` entry in `entries`; one in the bucket isn't;
+- for an inherited question, a signed answer to the original, when the original isn't held on this machine;
 - a session on this machine whose records aimed at this raiser can't be listed;
 - a record that differs between this machine and the bucket;
 - under the local backend, the bucket, which isn't asked, when the raiser was synced with one or this machine holds only a copy of the question.
