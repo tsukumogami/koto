@@ -560,7 +560,7 @@ impl Env {
     fn snapshot_except(&self, removed: &str) -> BTreeMap<PathBuf, Vec<u8>> {
         let gone = Path::new("sessions").join(removed);
         let wakes = Path::new("home").join("wakes");
-        let signals = Path::new("sessions").join(".changes");
+        let signals = Path::new("sessions").join(".changes.jsonl");
         self.snapshot_all()
             .into_iter()
             .filter(|(p, _)| !p.starts_with(&gone) && !p.starts_with(&wakes) && *p != signals)

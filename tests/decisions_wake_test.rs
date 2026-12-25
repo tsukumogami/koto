@@ -539,7 +539,7 @@ fn an_answer_writes_nothing_in_the_asker_and_its_wake_carries_nothing() {
         changed,
         BTreeSet::from([
             PathBuf::from("home/wakes/asker"),
-            PathBuf::from("sessions/.changes"),
+            PathBuf::from("sessions/.changes.jsonl"),
         ]),
         "paths outside the answering session that changed"
     );

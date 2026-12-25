@@ -2662,6 +2662,11 @@ fn session_dir_report(
     };
     if let Ok(sessions) = koto_session_reader::source::sessions_dir(Some(kind)) {
         out["sessions"] = serde_json::json!(sessions.display().to_string());
+        use crate::engine::change_signal::{CHANGES_FILE, FORMAT_VERSION};
+        out["changes"] = serde_json::json!({
+            "version": FORMAT_VERSION,
+            "path": sessions.join(CHANGES_FILE).display().to_string(),
+        });
     }
     if config.session.backend == "cloud" {
         out["bucket"] = serde_json::json!(config.session.cloud.bucket);

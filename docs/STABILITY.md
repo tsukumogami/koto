@@ -570,6 +570,45 @@ the budget stops with `request_budget`.
 
 ---
 
+### Hearing about changes
+
+A program that shows what koto answers can follow one file instead of asking
+on a timer. `koto session dir --json` gives its place and the version of its
+lines as `changes`; a koto that writes none has no such field, and its reader
+has to ask on a timer. Each non-empty line is a JSON object:
+
+```json
+{"v":1,"id":"1767225600.41.0","changes":[{"session":"build","kinds":["question"],
+ "anchors":["anchor-5f"],"above":["anchor-0c"],"raisers":["01J"],"dir":"/work/project"}]}
+```
+
+What holds at version 1:
+
+- **A line only says to ask again.** It's no answer, and nothing follows from
+  the order of two lines. `id` differs on every line.
+- **When.** koto appends it after the last write it tells of and before the
+  command returns. A command that runs on after a write has a line within
+  about a quarter of a second of that write, and another for what follows.
+- **`changes`** has an entry for each session the command changed. `kinds`
+  holds `question`, `wait`, `mode`, `session` (made, linked, moved, replaced or
+  removed) or `step`. `anchors` hold the session, itself when it is an anchor;
+  `above` are the other anchors whose open questions can include it. `raisers`
+  are the session ids whose questions an answer or a passed-up record is
+  about. `dir` is the folder its run works in, left out when unknown.
+- **`more: true`** says the entries may not tell everything: the file is new
+  or was just cut, a link couldn't be read, or there was too much for a line.
+  Read everything again. Do that too for a `v` or a kind you don't know and
+  for a line that isn't JSON.
+- **A line can be lost.** koto may be killed first, or the file may refuse the
+  append, which never fails the command. A change that comes with time, such as
+  a lease running out, has no line. So a reader still asks now and then.
+- **The file** is only appended to and cut back to nothing in place, never
+  renamed over. It's the person's own, mode 0600, and holds session names and
+  folders, no question's text and no answer.
+
+The version rises when a line changes so that an older reader would read it
+wrong; a new kind or field doesn't raise it.
+
 ## Future Stage 2 surface (informational)
 
 The request-store substrate-orchestration traits (`SubstrateSpawner`,

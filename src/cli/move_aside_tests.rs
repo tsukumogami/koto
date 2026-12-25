@@ -273,6 +273,9 @@ impl Store {
                     // removing it on rollback would race another writer
                     // waiting on it. It isn't part of what a restore restores.
                     continue;
+                } else if p.ends_with(crate::engine::change_signal::CHANGES_FILE) {
+                    // What moved and moved back was announced both times.
+                    continue;
                 } else {
                     out.insert(
                         p.strip_prefix(&self.base).unwrap().to_path_buf(),

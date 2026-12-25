@@ -929,20 +929,17 @@ fn publish(
     if let Ok(d) = std::fs::File::open(&parent) {
         let _ = d.sync_all();
     }
-    // Copies and markers change no read of what's open, so only the two
-    // areas that hold decision records are noted.
-    let noted = match Area::of_key(key) {
-        Some((Area::Decisions, _)) => Some(None),
-        Some((Area::Aimed(target), _)) => Some(Some(target)),
+    // Whatever is published here can change what the session's questions read
+    // as: a decision, a question's content, a copy of another session's.
+    let raiser = match Area::of_key(key) {
+        Some((Area::Aimed(raiser), _)) => Some(raiser),
         _ => None,
     };
-    if let Some(target) = noted {
-        crate::engine::change_signal::note(
-            session_dir,
-            crate::engine::change_signal::Kind::Need,
-            target.as_deref(),
-        );
-    }
+    crate::engine::change_signal::note(
+        session_dir,
+        crate::engine::change_signal::Kind::Question,
+        raiser.as_deref(),
+    );
     Ok(())
 }
 

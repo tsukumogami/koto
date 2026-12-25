@@ -164,19 +164,54 @@ pub fn atomic_create_rename(src: &Path, dst: &Path) -> Result<(), AtomicCreateEr
 }
 
 /// Move the directory `src` to `dst`, failing with
+/// [`Collision`](AtomicCreateError::Collision) when anything is at `dst`, an
+/// empty directory included. A session put in place this way was written
+/// where no reader looks, so it's noted here, whole.
+pub fn atomic_rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
+    rename_dir(src, dst)?;
+    note_placed(dst);
+    Ok(())
+}
+
+/// Swap two existing directories (or files) in one call: afterwards `a`
+/// holds what `b` held and `b` what `a` held, and at no instant is either
+/// name empty. Notes a session it puts in place, as [`atomic_rename_dir`]
+/// does.
+pub fn exchange_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
+    swap_dirs(a, b)?;
+    note_placed(a);
+    note_placed(b);
+    Ok(())
+}
+
+/// Note the session a rename put at `dir`, unless it's a staged one.
+fn note_placed(dir: &Path) {
+    let staged = |p: &Path| {
+        p.file_name().is_some_and(|n| {
+            n.to_string_lossy()
+                .starts_with(crate::session::anchor::STAGING_PREFIX)
+        })
+    };
+    if !staged(dir) && !dir.parent().is_some_and(staged) {
+        use crate::engine::change_signal::{note, Kind};
+        note(dir, Kind::Session, None);
+    }
+}
+
+/// Move the directory `src` to `dst`, failing with
 /// [`Collision`](AtomicCreateError::Collision) when anything is at `dst`,
 /// an empty directory included (a plain `rename` silently replaces one).
 /// Linux uses `renameat2(RENAME_NOREPLACE)`, as
 /// [`atomic_create_rename`] does.
 #[cfg(target_os = "linux")]
-pub fn atomic_rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
+fn rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
     atomic_create_rename(src, dst)
 }
 
 /// macOS: `renamex_np(RENAME_EXCL)`. `link()`, the file fallback, can't
 /// link a directory.
 #[cfg(target_vendor = "apple")]
-pub fn atomic_rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
+fn rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -199,7 +234,7 @@ pub fn atomic_rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError
 
 /// Elsewhere: best-effort check-then-rename, with a non-atomic window.
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-pub fn atomic_rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
+fn rename_dir(src: &Path, dst: &Path) -> Result<(), AtomicCreateError> {
     if dst.exists() {
         return Err(AtomicCreateError::Collision);
     }
@@ -287,7 +322,7 @@ pub fn create_private_dir(path: &Path) -> std::io::Result<()> {
 /// cloud-session-config amendment): with two renames the name would be
 /// empty between them, and a concurrent command could re-create it.
 #[cfg(target_os = "linux")]
-pub fn exchange_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
+fn swap_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = |p: &Path| {
@@ -320,7 +355,7 @@ pub fn exchange_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
 /// macOS: `renamex_np(RENAME_SWAP)`, the call [`atomic_rename_dir`] makes
 /// with `RENAME_EXCL`.
 #[cfg(target_vendor = "apple")]
-pub fn exchange_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
+fn swap_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let c = |p: &Path| {
@@ -343,7 +378,7 @@ pub fn exchange_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
 
 /// Elsewhere there is no atomic exchange.
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
-pub fn exchange_dirs(_a: &Path, _b: &Path) -> std::io::Result<()> {
+fn swap_dirs(_a: &Path, _b: &Path) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "no atomic directory exchange on this platform",

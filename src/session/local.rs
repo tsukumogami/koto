@@ -144,8 +144,9 @@ impl LocalBackend {
         if dir.exists() {
             crate::telemetry::before_session_removal(&dir);
             crate::session::id_check::forget_id(&dir.join(state_file_name(id)));
+            let was = crate::engine::change_signal::Place::of(&dir);
             fs::remove_dir_all(&dir)?;
-            crate::engine::change_signal::note_removed(&dir);
+            crate::engine::change_signal::note_removed(&dir, was);
         }
         Ok(())
     }
@@ -533,7 +534,7 @@ impl SessionBackend for LocalBackend {
                 crate::session::id_check::created_id(&target, &header.session_id);
                 crate::engine::change_signal::note(
                     &session_dir,
-                    crate::engine::change_signal::Kind::Run,
+                    crate::engine::change_signal::Kind::Session,
                     None,
                 );
                 // The lock every tick of the session holds shared, created
@@ -597,6 +598,7 @@ impl SessionBackend for LocalBackend {
         anyhow::ensure!(!to_dir.exists(), "target session '{}' already exists", to);
 
         // Step 1: Rename the session directory.
+        let was = crate::engine::change_signal::Place::of(&from_dir);
         fs::rename(&from_dir, &to_dir).with_context(|| {
             format!(
                 "failed to rename {} -> {}",
@@ -609,6 +611,11 @@ impl SessionBackend for LocalBackend {
         // directory and rewrite the header's identity fields.
         rename_state_file(&to_dir, from, to)?;
         rewrite_header_identity(&to_dir, to)?;
+        {
+            use crate::engine::change_signal::{note, note_removed, Kind};
+            note_removed(&from_dir, was);
+            note(&to_dir, Kind::Session, None);
+        }
 
         // This host's notes of the person's answers it checked name the
         // directory. Without this, an answered question would read as open

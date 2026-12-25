@@ -6662,6 +6662,8 @@ impl CloudBackend {
             std::fs::write(&local_path, data)?;
         }
 
+        use crate::engine::change_signal::{note, Kind};
+        note(&session_dir, Kind::Session, None);
         Ok(())
     }
 }
@@ -6723,7 +6725,12 @@ fn pull_decision_copy(session_dir: &Path, local_path: &Path, bytes: &[u8]) -> an
     let published = atomic_create_rename_strict(&staged, local_path);
     let _ = std::fs::remove_file(&staged);
     match published {
-        Ok(()) | Err(AtomicCreateError::Collision) => Ok(()),
+        Ok(()) => {
+            use crate::engine::change_signal::{note, Kind};
+            note(session_dir, Kind::Question, None);
+            Ok(())
+        }
+        Err(AtomicCreateError::Collision) => Ok(()),
         Err(AtomicCreateError::Io(e)) => Err(anyhow::Error::new(e).context(format!(
             "failed to write the pulled decision {}",
             local_path.display()

@@ -828,7 +828,11 @@ pub fn replace_log_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             path.display(),
             e
         )
-    })
+    })?;
+    // A whole log at once: a pulled one can bring any kind of event.
+    use crate::engine::change_signal::{note_log, Kind};
+    note_log(path, Kind::Session);
+    Ok(())
 }
 
 /// Test support: take the append lock of the log at `log` on a file of its

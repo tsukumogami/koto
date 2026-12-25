@@ -787,12 +787,41 @@ fn store_file<S: ContextStore + SessionBackend + ?Sized>(
             "the mode file of anchor '{anchor}' can't be written: {e:#}"
         ))
     })?;
-    crate::engine::change_signal::note(
-        &store.session_dir(anchor),
-        crate::engine::change_signal::Kind::Mode,
-        None,
-    );
     Ok(())
+}
+
+/// Whether `after` answers as `before` does until the leases `before` holds
+/// run out: nothing differs but leases that now end later.
+fn only_renewed(before: &ModeFile, after: &ModeFile) -> bool {
+    let mut held = after.clone();
+    if held.leases.len() != before.leases.len() {
+        return false;
+    }
+    for (now, was) in held.leases.iter_mut().zip(&before.leases) {
+        let later = match (time(&now.expires_at), time(&was.expires_at)) {
+            (Some(now), Some(was)) => now >= was,
+            _ => false,
+        };
+        if !later {
+            return false;
+        }
+        now.expires_at.clone_from(&was.expires_at);
+    }
+    held == *before
+}
+
+/// Tell the store's readers that `anchor`'s mode file went from `before` to
+/// `after`, unless that changes no answer.
+fn announce<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    before: &ModeFile,
+    after: &ModeFile,
+) {
+    if !only_renewed(before, after) {
+        use crate::engine::change_signal::{note, Kind};
+        note(&store.session_dir(anchor), Kind::Mode, None);
+    }
 }
 
 /// Take `anchor`'s family lock, waiting at most [`LOCK_WAIT`].
@@ -871,15 +900,17 @@ where
             ended.settle(now);
             ended.end_launch_leases(now);
             if ended != prior {
-                older.push((link.anchor.clone(), ended));
+                older.push((link.anchor.clone(), prior, ended));
             }
         }
     }
     if file != before {
         store_file(store, &target, &file)?;
+        announce(store, &target, &before, &file);
     }
-    for (anchor, file) in &older {
+    for (anchor, prior, file) in &older {
         store_file(store, anchor, file)?;
+        announce(store, anchor, prior, file);
     }
     let read = get(store, runner_id, now, None);
     drop(held);
