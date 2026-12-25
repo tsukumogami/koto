@@ -889,10 +889,11 @@ that to answer a command, so this is rare.
 
 ## Context reads
 
-koto logs every read of a context key it makes on a session's behalf (a
-context gate's check, `koto context get` and `koto context exists`, a
-terminal's result map, a decider's context input) as an event in the
-session's log. The journal never gets a line per read. When a state visit
+koto records every read of a context key made on a session's behalf. The
+reads it makes itself (a context gate's check, a terminal's result map, a
+decider's context input) are events in the session's log; those of `koto
+context get` and `koto context exists` go to the read spool or a reader's
+anchor, with a few of a script's own in the log, as [below](#reads-from-another-agent-session). The journal never gets a line per read. When a state visit
 ends, koto sums the visit's reads into `context_reads` records: one per
 distinct key, reader and access, in the order each was first read. A visit's
 first 50 distinct tuples get records of their own. The reads of any further
@@ -923,14 +924,29 @@ journal lines off the host; a tool that does must leave out every
 
 ### Reads from another agent session
 
-A `koto context get` or `koto context exists` outside the session read's own
-tick with no reader's anchor (`KOTO_ANCHOR` unset, or naming no anchor here),
-or with an anchor that is the session read or holds it, goes to this host's
-read spool beside the session read, not to its log. A visit's sum reads the
+A `koto context get` or `koto context exists` that the session's own tick
+runs (in a gate script, say), one with no reader's anchor (`KOTO_ANCHOR`
+unset, or naming no anchor here), and one with an anchor that is the session
+read or holds it all go to this host's read spool beside the session read,
+not to its log, except that one the session's own tick runs is logged there
+when the log's last entry is more than two minutes old, or when the session is
+kept in a bucket and the command's settings name no bucket or another one. A
+visit's sum reads the
 session's log and its spool together, merged by timestamp: a spooled read
 made at or after the event the visit's window starts from counts in that
 visit, in first-read order with the log's reads. The spool is never sent
-anywhere and holds only reads made on this host.
+anywhere and holds only reads made on this host, so when a visit's ticks run
+on two hosts, the host that closes the visit doesn't count the reads the
+other host spooled. A successor that koto builds from a session's log
+gets the log and not the spool, so a visit open at that moment loses the
+spooled reads made before it.
+
+A log holds some of its scripts' reads itself, and one koto 0.61 or earlier
+wrote all of them; each read is in one place only, and the sum takes it from
+there. Because a spooled read is
+placed by its time, two cases aren't exact: a clock set back during a visit
+can leave a read out, and a read made in the same millisecond as the next
+visit's opening event can count in both visits.
 
 A `koto context get` or `koto context exists` run from another agent
 session (one whose `KOTO_ANCHOR` names an anchor that doesn't hold the
@@ -984,7 +1000,7 @@ before that rewind's `state_entered`.
 | `koto.context.overflow` | boolean | on the overflow record only | `true`: the record sums the reads of every tuple past the visit's first 50. |
 | `koto.context.read_count` | integer | always | Reads of the tuple in the visit, at least 1. |
 | `koto.context.present_count` | integer | always | Those of them that found the key. |
-| `koto.context.first_hash` | string | when `koto.context.present_count` is at least 1, except on the overflow record | The unsalted SHA-256 of the content the first read that found the key saw, in lowercase hex, as the session log records it. |
+| `koto.context.first_hash` | string | when `koto.context.present_count` is at least 1, except on the overflow record | The unsalted SHA-256 of the content the first read that found the key saw, in lowercase hex, as the read's record holds it. |
 | `koto.context.last_hash` | string | as `koto.context.first_hash` | The same for the last such read. Equal to the first when the content didn't change. |
 | `koto.context.read_by` | string | on a read a reader's anchor recorded only | The anchor that recorded the read of this session (see [Reads from another agent session](#reads-from-another-agent-session)). Such a record has no `koto.seq` or `koto.visit.seq`. |
 

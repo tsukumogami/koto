@@ -118,16 +118,53 @@ fn assigned_value(events: Option<&[Event]>, key: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadLogTarget {
     /// The session read: the read runs inside the session's own tick (a
-    /// gate script or default action reading its own session).
+    /// gate script or default action reading its own session). Its log gets
+    /// it only when the log has been quiet ([`log_is_quiet`]) or the spool
+    /// doesn't take this process's reads
+    /// ([`crate::session::read_spool::takes_from_this_process`]), and the read
+    /// spool otherwise.
     Session,
     /// The reader's anchor, naming the session read in the event's
     /// `session` field, so the session read stays byte-identical.
     Anchor(String),
     /// Outside the session's own tick with no other agent session reading:
     /// `KOTO_ANCHOR` is unset, names no anchor here, or names an anchor
-    /// that is the session read or holds it. Recorded by
-    /// [`record_anchorless_read`].
+    /// that is the session read or holds it. Recorded by [`spool_read`].
     Anchorless,
+}
+
+/// How long a session's log goes without an entry before a read by its own
+/// tick's script is logged there. Shorter than every fixed time koto waits
+/// before it takes a session as idle, the shortest being the dashboard's
+/// five minutes, and long enough that one script's reading adds about thirty
+/// lines an hour at most. A read made just before the two minutes are up is
+/// spooled, so the log can go without an entry for two minutes plus the time
+/// to the script's next read: under four minutes for a script that reads at
+/// least every two.
+const QUIET_LOG: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether the last of `events` is more than [`QUIET_LOG`] away from `now`,
+/// before it or after it, or carries no readable time.
+///
+/// Several places take a session's last logged event, or its log's
+/// modification time, as its last sign of life: a requester's second wake
+/// (`crate::engine::wake`), and an import's source, which counts as replaced
+/// once it logs nothing after the import (`crate::session::hierarchy`). A
+/// script that only reads would look idle to them if none of its reads were
+/// logged. An entry from the future, left by a clock since set back, must
+/// not hold the next one off until the clock catches up.
+fn log_is_quiet(events: &[Event], now: std::time::SystemTime) -> bool {
+    let last = events
+        .last()
+        .and_then(|e| crate::engine::wake::parse_rfc3339_millis(&e.timestamp));
+    let Some(last) = last else {
+        return true;
+    };
+    let away = match now.duration_since(last) {
+        Ok(ago) => ago,
+        Err(ahead) => ahead.duration(),
+    };
+    away > QUIET_LOG
 }
 
 /// The reader's anchor `koto context get` and `exists` log by: the
@@ -141,13 +178,18 @@ pub fn reader_anchor() -> Option<String> {
 ///
 /// | Reader anchor | Logged in |
 /// |---|---|
-/// | any, from a command `session`'s own tick runs (a gate script's read) | the session read |
+/// | any, from a command `session`'s own tick runs (a gate script's read) | [`ReadLogTarget::Session`] |
 /// | names an existing anchor that is `session`, or that holds `session` (`session` carries `koto/links/held-by/<anchor>`) | [`ReadLogTarget::Anchorless`] |
 /// | names an existing anchor otherwise | the reader's anchor |
 /// | unset, or names no existing anchor | [`ReadLogTarget::Anchorless`] |
 ///
 /// Only the session's own tick appends to the session it reads, so a read
-/// outside that tick leaves the session byte-identical whoever runs it.
+/// outside that tick leaves the session byte-identical whoever runs it. And
+/// a tick's script may read every key many times over, so most of its reads
+/// go into the read spool too: a line in the log per read is what let a
+/// run's log outgrow what koto reads (koto#1240). The reads koto makes
+/// itself (gates, result maps, a decider) don't come through here, and stay
+/// in the log.
 /// Nothing here writes to a session's log or context, and the read
 /// session's header and manifest are read in place. Under the cloud backend
 /// the held-by check may refresh the host-local sync cache beside the read
@@ -175,8 +217,8 @@ pub fn read_log_target(
     ReadLogTarget::Anchor(anchor.to_string())
 }
 
-/// Append a `koto context get`/`exists` read to the log [`read_log_target`]
-/// picks, as `reader: "cli"`, best-effort, naming the state `events` (the
+/// Record a `koto context get`/`exists` read where [`read_log_target`]
+/// says, as `reader: "cli"`, best-effort, naming the state `events` (the
 /// read session's log) ends in. A read with no log behind it (`events` is
 /// `None`) logs nothing. A read recorded in the reader's anchor carries the
 /// session it read in `session`; an append that fails there warns on
@@ -195,12 +237,24 @@ fn log_cli_read(
     let state = derive_state_from_log(events).unwrap_or_default();
     match read_log_target(store, backend, session, reader_anchor) {
         ReadLogTarget::Session => {
-            // A read in the session's own tick: into the session's log on
-            // every backend, which `append_own_read` tells the cloud backend
-            // so it logs the read rather than spooling it.
-            context_log::append_best_effort(&read.into_event(READER_CLI, &state, None), |p| {
-                backend.append_own_read(session, p, &crate::engine::types::now_iso8601())
-            });
+            let payload = read.into_event(READER_CLI, &state, None);
+            // Into one place or the other, never both, so a visit's fold
+            // counts it once. A log that refuses it (an import took the
+            // session over, say) warns, and the read is recorded nowhere: an
+            // append can also fail after its line is in. The spool drops the
+            // reads of a script that resolved another store than its
+            // session's bucket; the log takes them.
+            if log_is_quiet(events, std::time::SystemTime::now())
+                || !crate::session::read_spool::takes_from_this_process(
+                    &backend.session_dir(session),
+                )
+            {
+                context_log::append_best_effort(&payload, |p| {
+                    backend.append_own_read(session, p, &now_iso8601())
+                });
+            } else {
+                spool_read(backend, session, &payload);
+            }
         }
         ReadLogTarget::Anchor(anchor) => {
             context_log::append_to_session_best_effort(
@@ -210,23 +264,28 @@ fn log_cli_read(
             );
         }
         ReadLogTarget::Anchorless => {
-            record_anchorless_read(backend, session, &read.into_event(READER_CLI, &state, None));
+            spool_read(backend, session, &read.into_event(READER_CLI, &state, None));
         }
     }
 }
 
-/// Record a read of `session` made outside its own tick by no other agent
-/// session (no reader's anchor, or one that is or holds `session`): the one
-/// place the anchorless row is written, on either backend.
+/// Record a read of `session` in the reading host's read spool, beside the
+/// session's local copy ([`crate::session::read_spool`]): a read made
+/// outside its own tick by no other agent session (no reader's anchor, or
+/// one that is or holds `session`), and a read by its own tick's script
+/// unless the log takes that one. The one place either is spooled, on either
+/// backend.
 ///
-/// It goes into the reading host's read spool beside the session's local
-/// copy ([`crate::session::read_spool`]), never into the session's log, so
-/// a read from a bare shell writes nothing of the session it read
-/// (koto#412). The spool never leaves the host, counts as no session's
-/// activity, and is read back only through `read_spool::read`, which the
-/// run journal's visit fold uses. Best-effort: a spool that can't be
-/// appended to warns on stderr and the read goes on.
-fn record_anchorless_read(backend: &dyn SessionBackend, session: &str, payload: &EventPayload) {
+/// So a read from a bare shell writes nothing of the session it read
+/// (koto#412) and a tick's scripts don't grow the log by reading
+/// (koto#1240). The append takes no lock, so no read waits on one. The
+/// spool never leaves the host, counts as no session's activity, and is read
+/// back only through `read_spool::read`, which the run journal's visit fold
+/// uses. Best-effort: a spool that can't be appended to warns on stderr and
+/// the read goes on. A read of a session kept in another store than the one
+/// this process resolved is dropped without a warning; `log_cli_read` sends a
+/// tick's own to the log instead.
+fn spool_read(backend: &dyn SessionBackend, session: &str, payload: &EventPayload) {
     let dir = backend.session_dir(session);
     context_log::append_best_effort(payload, |p| {
         crate::session::read_spool::append(&dir, &crate::engine::types::now_iso8601(), p)
@@ -244,8 +303,8 @@ fn record_anchorless_read(backend: &dyn SessionBackend, session: &str, payload: 
 ///
 /// The read is logged as a `context_read` (`reader: "cli"`, `access:
 /// "content"`) when `events` holds the session's log, including a read of an
-/// absent key, which still fails the command. It goes into the session's
-/// log or the reader's anchor, as [`read_log_target`] decides for
+/// absent key, which still fails the command. It goes into the session's log,
+/// the read spool or the reader's anchor, as [`read_log_target`] decides for
 /// `reader_anchor`.
 pub fn handle_get(
     store: &dyn ContextStore,
@@ -1075,6 +1134,40 @@ mod tests {
             payload,
             idempotency_hash: None,
         }
+    }
+
+    /// The log takes an own read once its last entry is more than two
+    /// minutes away, whichever side of now it is on, or has no readable
+    /// time; so does a log with no entry.
+    #[test]
+    fn a_log_is_quiet_two_minutes_from_its_last_entry() {
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let quiet = |timestamp: &str| {
+            let mut old = added(1, "k", b"v", None);
+            old.timestamp = "2020-01-01T00:00:00Z".to_string();
+            let mut last = added(2, "k", b"v", None);
+            last.timestamp = timestamp.to_string();
+            log_is_quiet(&[old, last], now)
+        };
+        let at = |secs: i64| {
+            let when = 1_800_000_000 + secs;
+            crate::engine::types::iso8601_at(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(when as u64),
+            )
+        };
+        for (secs, expected) in [
+            (0, false),
+            (-119, false),
+            (-120, false),
+            (-121, true),
+            (120, false),
+            (121, true),
+            (86_400, true),
+        ] {
+            assert_eq!(quiet(&at(secs)), expected, "{secs}");
+        }
+        assert!(quiet("yesterday"));
+        assert!(log_is_quiet(&[], now));
     }
 
     fn added(seq: u64, key: &str, content: &[u8], writer: Option<&str>) -> Event {

@@ -1,13 +1,15 @@
 //! Concurrent appends to one session log (DESIGN-koto-failure-reporting.md,
 //! Decision 4: the per-session append lock).
 //!
-//! Every `koto context get` now appends a `context_read`, so readers append
-//! while a tick appends. Each append reads the log's last seq and writes the
-//! next one; without a lock around that window two processes can take the
-//! same seq. This test runs twenty `koto context get` processes against one
-//! session while a `koto next` advances it and a thread appends through the
-//! idempotent path, and checks the log comes out with every seq exactly once,
-//! in order, and every read logged exactly once. With the append lock removed
+//! Other processes append while a tick appends. Each append reads the log's
+//! last seq and writes the next one; without a lock around that window two
+//! processes can take the same seq. This test runs twenty `koto decisions
+//! record` processes against one session while a `koto next` advances it and a
+//! thread appends through the idempotent path, and checks the log comes out
+//! with every seq exactly once, in order, and every decision logged exactly
+//! once. Twenty `koto context get` processes, run as the tick's own scripts,
+//! read at the same time: each read is in the read spool exactly once, and
+//! none is in the log. With the append lock removed
 //! it fails: two appends take the same seq, and the tick's next read of the
 //! log refuses it as corrupted ("sequence gap").
 
@@ -27,6 +29,7 @@ use koto::engine::types::EventPayload;
 use serde_json::Value;
 
 const READERS: usize = 20;
+const WRITERS: usize = 20;
 const IDEMPOTENT_APPENDS: usize = 10;
 const ROUNDS: usize = 3;
 const NOTE: &str = "shared note";
@@ -77,7 +80,7 @@ fn chain_template(states: usize) -> String {
 }
 
 #[test]
-fn concurrent_appends_keep_seq_unique_and_every_read_logged_once() {
+fn concurrent_appends_keep_seq_unique_and_every_event_and_read_recorded_once() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     std::fs::create_dir_all(sessions_base(dir)).unwrap();
@@ -112,6 +115,11 @@ fn concurrent_appends_keep_seq_unique_and_every_read_logged_once() {
             note.to_str().unwrap(),
         ],
     );
+    std::fs::write(
+        dir.join("decision.json"),
+        r#"{"choice": "a", "rationale": "b", "alternatives_considered": []}"#,
+    )
+    .unwrap();
     let log = sessions_base(dir).join("s").join("koto-s.state.jsonl");
 
     for round in 0..ROUNDS {
@@ -121,12 +129,20 @@ fn concurrent_appends_keep_seq_unique_and_every_read_logged_once() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                koto(dir)
+                    .args(["decisions", "record", "s", "--with-data", "@decision.json"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
         let readers: Vec<_> = (0..READERS)
             .map(|_| {
                 // Each reader carries the tick's marker naming `s`, as a
-                // command `s`'s own tick runs does, so its read appends to
-                // `s`'s log and races the tick: a read outside the tick
-                // would go to the host's read spool instead.
+                // command `s`'s own tick runs does.
                 koto(dir)
                     .env("KOTO_TICK_SESSION", "s")
                     .args(["context", "get", "s", "note"])
@@ -153,6 +169,15 @@ fn concurrent_appends_keep_seq_unique_and_every_read_logged_once() {
             }
         });
 
+        for writer in writers {
+            let out = writer.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "a writer failed: {} {}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            );
+        }
         for reader in readers {
             let out = reader.wait_with_output().unwrap();
             assert!(
@@ -185,11 +210,16 @@ fn concurrent_appends_keep_seq_unique_and_every_read_logged_once() {
         "seq must run 1..=n with no gap or duplicate"
     );
 
-    let reads = events
-        .iter()
-        .filter(|e| e["type"] == "context_read" && e["payload"]["reader"] == "cli")
+    let count = |kind: &str| events.iter().filter(|e| e["type"] == kind).count();
+    assert_eq!(count("decision_recorded"), WRITERS * ROUNDS);
+    assert_eq!(count("context_read"), 0, "no read is in the log");
+    let spool = std::fs::read_to_string(log.with_file_name("context-reads.jsonl")).unwrap();
+    let reads = spool
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("torn line {l:?}: {e}")))
+        .filter(|e: &Value| e["type"] == "context_read" && e["payload"]["reader"] == "cli")
         .count();
-    assert_eq!(reads, READERS * ROUNDS, "every read logged exactly once");
+    assert_eq!(reads, READERS * ROUNDS, "every read spooled exactly once");
     let idempotent = events
         .iter()
         .filter(|e| {
