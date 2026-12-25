@@ -177,12 +177,28 @@ impl Store {
     }
 }
 
-/// Every request of one read, with `count` sessions outside the tree.
+/// Every request of one read, with `count` sessions outside the tree. The
+/// read asks the bucket about the anchor however long ago the setup last
+/// did, so a slow setup doesn't change the count.
 fn requests_with(count: usize, holding: Holding) -> Vec<String> {
     let store = Store::new(holding);
     store.spread(count);
     store.s3.clear_requests();
-    let read = store.a.fleet_read(&store.top);
+    let out = store.a.run_env(
+        &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")],
+        &[
+            "decisions",
+            "open",
+            "--person",
+            "owner",
+            "--at",
+            &store.top,
+            "--format",
+            "v1",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let read = out.json();
     let requests = store.s3.requests();
     assert_eq!(identities(&read), vec![store.question.clone()], "{read}");
     assert_eq!(unread(&read).len(), 0, "{read}");
@@ -456,6 +472,21 @@ fn print_figures(tree: &WideTree) {
         identities(&read).len(),
         unread(&read).len()
     );
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let mut listed: Vec<String> = read["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            [&i["raised_by"], &i["question"], &i["machine"]]
+                .map(text)
+                .join(" ")
+        })
+        .collect();
+    listed.sort();
+    for question in listed {
+        println!("question: {question}");
+    }
     for u in unread(&read) {
         println!("unread: {u}");
     }
