@@ -26,7 +26,7 @@ mod koto_command;
 use assert_cmd::Command;
 use fake_s3::FakeS3;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BUCKET: &str = "koto-reads";
 const WORKER: &str = "worker";
@@ -462,107 +462,43 @@ fn a_read_of_another_session_is_spooled_and_never_pushed() {
         .all(|k| !k.ends_with("context-reads.jsonl")));
 }
 
-/// The script of an action reading `k.md` from the worker `n` times.
-fn reads_script(n: usize) -> String {
-    let mut lines = vec!["set -e".to_string()];
-    for _ in 0..n {
-        lines.push(format!("koto context get {WORKER} k.md > /dev/null"));
-    }
-    lines.join("\n")
-}
-
 /// Inside a tick, reads of another session after the first make no request:
-/// the tick checked it once.
+/// the tick checks the session once, and past that one listing it makes
+/// exactly the requests a tick that reads nothing makes, for its own session
+/// or anything else.
+///
+/// The reads' cost is counted, never timed: a request per read is what would
+/// run an action past its time limit against a distant bucket, and a busy
+/// host can't add one. Slowness that makes no request goes unseen here.
 #[test]
 fn reads_of_another_session_in_a_tick_check_it_once() {
-    let s3 = FakeS3::start(BUCKET);
-    let h = Host::new(&s3, true);
-    worker_with_a_key(&h);
-    h.init(HUB, &reads_script(10));
-
-    let reqs = requests_during(&s3, &h.prefix(), || {
-        h.ok(&["next", HUB]);
-    });
-    let worker_reqs: Vec<&String> = reqs
-        .iter()
-        .filter(|r| r.contains(&format!("{WORKER}/")))
-        .collect();
-    assert_eq!(
-        worker_reqs,
-        vec![&format!("LIST {WORKER}/")],
-        "ten reads in one tick: {reqs:?}"
-    );
-}
-
-/// [`reads_script`], with the time written to `action-start` before the
-/// reads and to `action-end` after them, in the directory the action runs in.
-fn timed_reads_script(n: usize) -> String {
-    let stamp = |file: &str| format!("perl -MTime::HiRes=time -e 'printf \"%.6f\", time' > {file}");
-    let mut lines = vec!["set -e".to_string(), stamp("action-start")];
-    lines.extend(reads_script(n).lines().skip(1).map(str::to_string));
-    lines.push(stamp("action-end"));
-    lines.join("\n")
-}
-
-/// The action's own time, from the stamps [`timed_reads_script`] wrote.
-fn action_time(h: &Host) -> Duration {
-    let read = |file: &str| -> f64 {
-        std::fs::read_to_string(h.ws.join(file))
-            .unwrap_or_else(|e| panic!("{file}: {e}"))
-            .trim()
-            .parse()
-            .unwrap()
-    };
-    Duration::from_secs_f64(read("action-end") - read("action-start"))
-}
-
-/// An action that reads another session 40 times costs at most twice the
-/// same action on the local backend plus one round trip, against a bucket
-/// that takes `LATENCY` to answer each request. The one round trip is the
-/// tick's single check of the session, which every later read in the tick
-/// reuses: on a fast host 40 local reads take less than one request, so
-/// twice local alone couldn't hold whatever the reads cost, while a request
-/// per read would still add seconds. The action is timed from inside it:
-/// the tick around it also pulls and pushes its own session, a fixed cost
-/// the criterion isn't about. The ticks' times are printed beside the
-/// actions'.
-#[test]
-fn a_forty_read_action_on_the_cloud_backend_is_within_twice_local() {
-    const LATENCY: Duration = Duration::from_millis(150);
     const READS: usize = 40;
-
-    let s3 = FakeS3::start(BUCKET);
-    let cloud = Host::new(&s3, true);
-    let local = Host::new(&s3, false);
-    for h in [&cloud, &local] {
-        worker_with_a_key(h);
-        h.init(HUB, &timed_reads_script(READS));
-    }
-    s3.set_latency(LATENCY);
-
-    let time = |h: &Host| {
-        let start = Instant::now();
-        h.ok(&["next", HUB]);
-        (start.elapsed(), action_time(h))
-    };
-    let (local_tick, local_action) = time(&local);
-    let (cloud_tick, cloud_action) = time(&cloud);
-    s3.set_latency(Duration::ZERO);
-    eprintln!(
-        "{READS} reads at {:?} a request: action local {:?}, cloud {:?}; whole tick local {:?}, cloud {:?}",
-        LATENCY, local_action, cloud_action, local_tick, cloud_tick
+    let reads = vec![format!("koto context get {WORKER} k.md > /dev/null"); READS];
+    let no_reads = hub_tick_requests("true", &[WORKER]);
+    let with_reads = hub_tick_requests(&reads.join("\n"), &[WORKER]);
+    let (worker, rest): (Vec<String>, Vec<String>) = with_reads
+        .into_iter()
+        .partition(|r| r.contains(&format!("{WORKER}/")));
+    assert_eq!(
+        worker,
+        vec![format!("LIST {WORKER}/")],
+        "{READS} reads of the worker in one tick"
     );
     assert!(
-        cloud_action <= local_action * 2 + LATENCY,
-        "a {READS}-read action took {:?} on the cloud backend, over twice the local {:?} plus one round trip",
-        cloud_action,
-        local_action
+        !no_reads.is_empty(),
+        "a tick that reads nothing asked nothing"
+    );
+    assert_eq!(
+        rest, no_reads,
+        "{READS} reads of the worker added requests to the rest of the tick"
     );
 }
 
 /// The requests the bucket answered during one `next HUB` on a cloud host
 /// whose hub action runs `script`. Each of `workers` is a session holding
-/// `k.md` that this host has read once, and the hub holds `mine.md`.
+/// `k.md` that this host has read once, and the hub holds `mine.md`. Fails
+/// when the action didn't run to its end, since a script that stopped early
+/// makes fewer requests too.
 fn hub_tick_requests(script: &str, workers: &[&str]) -> Vec<String> {
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3, true);
@@ -571,11 +507,18 @@ fn hub_tick_requests(script: &str, workers: &[&str]) -> Vec<String> {
         h.add(w, "k.md", b"the value");
         h.ok(&["context", "get", w, "k.md"]);
     }
-    h.init(HUB, &format!("set -e\n{script}"));
+    h.init(HUB, &format!("set -e\n{script}\necho > action-finished"));
     h.add(HUB, "mine.md", b"the hub's own key");
-    requests_during(&s3, &h.prefix(), || {
-        h.ok(&["next", HUB]);
-    })
+    let mut out = None;
+    let reqs = requests_during(&s3, &h.prefix(), || {
+        out = Some(h.ok(&["next", HUB]));
+    });
+    assert!(
+        h.ws.join("action-finished").exists(),
+        "the hub's action stopped before its last command: {}",
+        out.unwrap().describe()
+    );
+    reqs
 }
 
 /// A hub tick whose action writes its own session and then reads it 40
@@ -657,25 +600,26 @@ fn a_hub_select_over_its_workers_checks_each_session_once() {
 
 /// Outside any tick, separate koto processes reading a session share one
 /// check of it while the check window lasts, and a window of 0 turns the
-/// sharing off.
+/// sharing off. The window is set to an hour, not left at its default of a
+/// few seconds, which ten reads on a busy host can outlast; the default's
+/// value is checked where the setting is resolved, in `src/config/resolve.rs`.
 #[test]
 fn reads_from_separate_processes_share_one_check_inside_the_window() {
     const READS: usize = 10;
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3, true);
     worker_with_a_key(&h);
-    let listings = |window: Option<&str>| {
+    let listings = |window: &str| {
         // Start each run with no check on file, so the setup's own read
         // doesn't stand in for the first listing.
         let _ = std::fs::remove_file(h.session_dir(WORKER).join("cloud-check.json"));
         let reqs = requests_during(&s3, &h.prefix(), || {
             for _ in 0..READS {
-                let mut cmd = h.cmd(&["context", "get", WORKER, "k.md"]);
-                match window {
-                    Some(w) => cmd.env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", w),
-                    None => cmd.env_remove("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS"),
-                };
-                let out = cmd.output().unwrap();
+                let out = h
+                    .cmd(&["context", "get", WORKER, "k.md"])
+                    .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", window)
+                    .output()
+                    .unwrap();
                 assert!(out.status.success(), "context get: {out:?}");
             }
         });
@@ -683,33 +627,31 @@ fn reads_from_separate_processes_share_one_check_inside_the_window() {
             .filter(|r| *r == &format!("LIST {WORKER}/"))
             .count()
     };
-    // With nothing set, the first read lists and the other nine reuse its
-    // check: the default window outlasts ten reads.
-    assert_eq!(listings(None), 1, "{READS} reads in the default window");
-    assert_eq!(
-        listings(Some("0")),
-        READS,
-        "{READS} reads with the window off"
-    );
+    // The first read lists and the other nine reuse its check.
+    assert_eq!(listings("3600"), 1, "{READS} reads inside the window");
+    assert_eq!(listings("0"), READS, "{READS} reads with the window off");
 }
 
 /// The window's cost: inside it, a read from this host doesn't see another
-/// host's write; once it passes, the next read lists and does.
+/// host's write; once it passes, the next read lists and does. Each read
+/// brings its own window, and both judge the check on file by its age:
+/// an hour for the read inside it, which no host outlasts, and a second for
+/// the read after the sleep, where a slow host only makes the check older.
 #[test]
 fn another_hosts_write_is_seen_once_the_window_passes() {
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3, true);
     worker_with_a_key(&h);
-    let read = || {
+    let read = |window: &str| {
         let out = h
             .cmd(&["context", "get", WORKER, "k.md"])
-            .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "1")
+            .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", window)
             .output()
             .unwrap();
         assert!(out.status.success(), "context get: {out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    assert_eq!(read(), "the value");
+    assert_eq!(read("3600"), "the value");
     // Another host's push of `k.md`, made straight into the bucket.
     {
         use sha2::{Digest, Sha256};
@@ -724,10 +666,14 @@ fn another_hosts_write_is_seen_once_the_window_passes() {
             &serde_json::to_vec(&manifest).unwrap(),
         );
     }
-    assert_eq!(read(), "the value", "inside the window the check is reused");
+    assert_eq!(
+        read("3600"),
+        "the value",
+        "inside the window the check is reused"
+    );
     std::thread::sleep(Duration::from_millis(1100));
     assert_eq!(
-        read(),
+        read("1"),
         "changed elsewhere",
         "after the window the read lists"
     );

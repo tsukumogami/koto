@@ -790,11 +790,19 @@ that way gets its evals deleted rather than fixed.
 `files` is a list of fixture files the case needs on disk; leave it empty when
 the prompt stands alone.
 
+Add `"calls_koto": true` to a case that can't be done without running koto. A
+run whose assertions all passed then still exits 2 when no such call was logged.
+The calls that the plugin's hooks make don't count. The log belongs to the whole
+session, so with several cases it only shows that some call came through.
+
 Run them:
 
 ```bash
 # One skill
 scripts/run-evals.sh your-new-skill
+
+# Only the evals you name
+scripts/run-evals.sh your-new-skill init-with-the-right-template
 
 # Every skill that has evals
 scripts/run-evals.sh --all
@@ -802,17 +810,30 @@ scripts/run-evals.sh --all
 # Which skills have evals at all
 scripts/run-evals.sh --list
 
-# Re-grade the last run without spending tokens
+# Check the last run's grades again without spending tokens
 scripts/run-evals.sh --validate your-new-skill
 
 # Run on a model other than the default
 EVAL_MODEL=opus scripts/run-evals.sh your-new-skill
 ```
 
-The nested session and every agent it spawns run on `EVAL_MODEL`, sonnet when
-it isn't set. The script always passes the model as `--model` and prints it in
-the run header, so a run never picks up whatever default the host's Claude Code
-settings name.
+The nested session runs on `EVAL_MODEL`, sonnet when it isn't set, and so do the
+agents it starts without naming another model. The script always passes the model
+as `--model` and prints it in the run header, so the session doesn't pick up
+whatever default the host's Claude Code settings name.
+
+In a run of this script, a koto that an agent runs as plain `koto` uses a local
+throwaway store and none of your koto credentials. That the script's settings
+win over a checkout's settings file is taken as known. If they didn't, koto would
+be refused, unless that file also sets `PATH`: then the check may not be found at
+all. The store is deleted when the run ends; `EVAL_KEEP_SCRATCH=1` keeps it and
+prints its path, and a run that is killed leaves it behind. An agent still runs
+as you and can reach your other logins, such as `gh`'s. `CLAUDE.md` says what
+else isn't covered.
+
+`--prep-only` only prepares the workspace. The evals then run in your own Claude
+Code session, where their koto uses your own store, and `--validate` can't check
+their koto calls.
 
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every

@@ -14,6 +14,12 @@
 //!   -- --ignored --nocapture
 //! ```
 //!
+//! `figures_with_copies_missing_or_out_of_date` measures the same tree when
+//! this host holds no copy of 30 of its sessions and an older copy of 30
+//! more, and `figures_with_linked_sessions_of_no_recorded_prefix` with five
+//! more sessions that only this host's links lead to. Put either name in
+//! the command.
+//!
 //! That binary writes and reads only a scratch home and the stand-in bucket,
 //! and gets none of the caller's environment.
 
@@ -28,8 +34,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use fake_s3::FakeS3;
-use fleet_home::{identities, mk, packet_subject, unread, workspace_prefix, Home, BUCKET};
+use fleet_home::{
+    identities, mk, packet_subject, pointer_key, unread, workspace_prefix, Home, BUCKET,
+};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 const OUTSIDE: usize = 100;
 
@@ -168,12 +177,28 @@ impl Store {
     }
 }
 
-/// Every request of one read, with `count` sessions outside the tree.
+/// Every request of one read, with `count` sessions outside the tree. The
+/// read asks the bucket about the anchor however long ago the setup last
+/// did, so a slow setup doesn't change the count.
 fn requests_with(count: usize, holding: Holding) -> Vec<String> {
     let store = Store::new(holding);
     store.spread(count);
     store.s3.clear_requests();
-    let read = store.a.fleet_read(&store.top);
+    let out = store.a.run_env(
+        &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")],
+        &[
+            "decisions",
+            "open",
+            "--person",
+            "owner",
+            "--at",
+            &store.top,
+            "--format",
+            "v1",
+        ],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let read = out.json();
     let requests = store.s3.requests();
     assert_eq!(identities(&read), vec![store.question.clone()], "{read}");
     assert_eq!(unread(&read).len(), 0, "{read}");
@@ -286,16 +311,27 @@ fn run_bin(bin: Option<&Path>, home: &Home, env: &[(&str, &str)], args: &[&str])
     stdout
 }
 
-#[test]
-#[ignore = "a measurement, minutes long"]
-fn figures_for_a_wide_tree() {
-    const LANES: usize = 10;
-    const EACH: usize = 29;
+const LANES: usize = 10;
+const EACH: usize = 29;
+
+/// An anchor with [`LANES`] anchors of [`EACH`] children each, three open
+/// questions, and [`OUTSIDE`] sessions outside the tree.
+struct WideTree {
+    bin: Option<PathBuf>,
+    s3: FakeS3,
+    a: Home,
+    prefix: String,
+    elsewhere: PathBuf,
+    top: String,
+    children: Vec<Vec<String>>,
+}
+
+fn wide_tree() -> WideTree {
     let bin = std::env::var_os(BIN_VAR).map(|b| std::fs::canonicalize(b).unwrap());
     let s3 = FakeS3::start(BUCKET);
     let mut a = Home::new(&s3, "machine-a");
+    let prefix = workspace_prefix(&a.ws);
     let anchor = |a: &Home, harness: &str, under: Option<&str>| -> String {
-        let prefix = workspace_prefix(&a.ws);
         let env = under.map(|d| {
             [
                 ("KOTO_DISPATCHER_ANCHOR", d),
@@ -343,26 +379,7 @@ fn figures_for_a_wide_tree() {
             "recipient=person:owner".to_string(),
             packet_subject(&format!("q{n}")),
         ];
-        let judged = run_bin(
-            bin.as_deref(),
-            &a,
-            &[],
-            &[
-                "decisions",
-                "record",
-                raiser,
-                "--kind",
-                "judgment",
-                "--outcome",
-                "settled",
-                "--subject",
-                "what=could not decide",
-                "--subject",
-                "result=undecided",
-                "--by",
-                "session",
-            ],
-        );
+        let judged = judge(bin.as_deref(), &a, raiser);
         let judged: Value = serde_json::from_str(judged.trim()).unwrap();
         let basis = format!("{raiser}:{}", judged["id"].as_str().unwrap());
         let mut args = vec![
@@ -385,18 +402,55 @@ fn figures_for_a_wide_tree() {
     }
 
     let elsewhere = mk(a.home.join("elsewhere"));
-    let ws = std::mem::replace(&mut a.ws, elsewhere);
+    let ws = std::mem::replace(&mut a.ws, elsewhere.clone());
     let other = anchor(&a, "other", None);
     a.ws = ws;
     let other_id = drop_recorded_prefix(&a, &other);
     spread(&a, &other, &other_id, OUTSIDE);
 
-    s3.set_latency(Duration::from_millis(200));
-    s3.clear_requests();
+    WideTree {
+        bin,
+        s3,
+        a,
+        prefix,
+        elsewhere,
+        top,
+        children,
+    }
+}
+
+/// Record a judgment of `session`; what koto printed.
+fn judge(bin: Option<&Path>, home: &Home, session: &str) -> String {
+    run_bin(
+        bin,
+        home,
+        &[],
+        &[
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=could not decide",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ],
+    )
+}
+
+/// One read of the tree on a slow bucket, and what it cost.
+fn print_figures(tree: &WideTree) {
+    tree.s3.set_latency(Duration::from_millis(200));
+    tree.s3.clear_requests();
     let started = Instant::now();
     let out = run_bin(
-        bin.as_deref(),
-        &a,
+        tree.bin.as_deref(),
+        &tree.a,
         &[],
         &[
             "decisions",
@@ -404,13 +458,13 @@ fn figures_for_a_wide_tree() {
             "--person",
             "owner",
             "--at",
-            &top,
+            &tree.top,
             "--format",
             "v1",
         ],
     );
     let took = started.elapsed();
-    let requests = s3.requests().len();
+    let requests = tree.s3.requests().len();
     let read: Value = serde_json::from_str(out.trim()).unwrap();
     println!(
         "figures: {requests} requests, {:.1} s, {} questions listed, {} parts in unread",
@@ -418,7 +472,97 @@ fn figures_for_a_wide_tree() {
         identities(&read).len(),
         unread(&read).len()
     );
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let mut listed: Vec<String> = read["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| {
+            [&i["raised_by"], &i["question"], &i["machine"]]
+                .map(text)
+                .join(" ")
+        })
+        .collect();
+    listed.sort();
+    for question in listed {
+        println!("question: {question}");
+    }
     for u in unread(&read) {
         println!("unread: {u}");
     }
+}
+
+#[test]
+#[ignore = "a measurement, minutes long"]
+fn figures_for_a_wide_tree() {
+    print_figures(&wide_tree());
+}
+
+/// The ordinary case: other machines work in the tree too. Three children of
+/// each lane have no copy here, and three were continued elsewhere, so the
+/// bucket holds a record the copy here lacks. One question is in a session of
+/// each kind, and one in a session whose copy is current.
+#[test]
+#[ignore = "a measurement, minutes long"]
+fn figures_with_copies_missing_or_out_of_date() {
+    let tree = wide_tree();
+    let store = sessions(&tree.a);
+    let kept = tempfile::TempDir::new().unwrap();
+    for lane in &tree.children {
+        for name in &lane[..3] {
+            std::fs::remove_dir_all(store.join(name)).unwrap();
+        }
+        for name in &lane[EACH / 2 - 1..EACH / 2 + 2] {
+            let (here, copy) = (store.join(name), kept.path().join(name));
+            copy_dir(&here, &copy, &|s| s.to_string());
+            judge(tree.bin.as_deref(), &tree.a, name);
+            std::fs::remove_dir_all(&here).unwrap();
+            copy_dir(&copy, &here, &|s| s.to_string());
+        }
+    }
+    print_figures(&tree);
+}
+
+/// Five more sessions the top anchor dispatched into another folder. Only
+/// the links on this host lead to them, and neither copy of their logs
+/// records a prefix.
+#[test]
+#[ignore = "a measurement, minutes long"]
+fn figures_with_linked_sessions_of_no_recorded_prefix() {
+    let mut tree = wide_tree();
+    let ws = std::mem::replace(&mut tree.a.ws, tree.elsewhere.clone());
+    let at = workspace_prefix(&tree.elsewhere);
+    for i in 0..5 {
+        let id = format!("--harness-session=linked-{i}");
+        let out = run_bin(
+            tree.bin.as_deref(),
+            &tree.a,
+            &[
+                ("KOTO_DISPATCHER_ANCHOR", &tree.top),
+                ("KOTO_DISPATCHER_PREFIX", &tree.prefix),
+            ],
+            &["session", "anchor", "open", &id, "--source=startup"],
+        );
+        let name = out.lines().find_map(|l| l.strip_prefix("anchor=")).unwrap();
+        tree.s3
+            .remove(&pointer_key(&tree.prefix, &tree.top, &at, name));
+
+        let key = format!("{at}/{name}/koto-{name}.state.jsonl");
+        let before = tree.s3.etag_of(&key).expect("the bucket holds the log");
+        drop_recorded_prefix(&tree.a, name);
+        let log = std::fs::read(state_file(&tree.a, name)).unwrap();
+        tree.s3.put(&key, &log);
+        // This host synced that log.
+        let stamp = sessions(&tree.a).join(name).join("cloud-sync.json");
+        let text = std::fs::read_to_string(&stamp).unwrap();
+        let (before, after) = (before.trim_matches('"'), tree.s3.etag_of(&key).unwrap());
+        assert!(text.contains(before), "{text}");
+        let mut stamp_now: Value =
+            serde_json::from_str(&text.replace(before, after.trim_matches('"'))).unwrap();
+        stamp_now["state_len"] = log.len().into();
+        stamp_now["state_sha256"] = hex::encode(Sha256::digest(&log)).into();
+        std::fs::write(&stamp, stamp_now.to_string()).unwrap();
+    }
+    tree.a.ws = ws;
+    print_figures(&tree);
 }

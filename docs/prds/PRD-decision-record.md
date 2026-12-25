@@ -1041,7 +1041,8 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   successor its supersede marker names, while that hop is confirmed; the question's status and whether it is open; `addressee` and `addressees` as the open
   reads print them; the answer in effect with its session, identifier, outcome, text, decider, run
   mode, time and, for a person's answer, its reading, or null while the question is open; and
-  `entries`, every entry this machine's store holds about the question. The entries are the raise;
+  `entries`, every entry koto finds about the question: in this machine's store and, under the
+  cloud backend, the records aimed at it that the bucket holds. The entries are the raise;
   every attempt (R80) tied to the question as R82 ties it, with its session, `what`, `state`,
   `result`, decider and status; every pass-up, with the session that recorded it, the recipient it
   names and the tied attempts recorded no later than it; every `answer`
@@ -1056,12 +1057,32 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   carries `governs`, with the values `koto decisions show` gives the same entry. An entry that
   doesn't count is listed and marked, never left out, and an unreadable entry never counts and is
   never the answer in effect. Entries aimed at another question that reuses the decision id under
-  a new session of the same name are never listed.
+  a new session of the same name are never listed. `unread` is always printed, as
+  `[{"machine", "part", "reason"}]` in the form of `koto decisions open`: the parts koto looked
+  for among the records aimed at the question and couldn't read, and `[]` when there is none. It
+  names the bucket's index or its completion mark when it can't be read or time runs out; once,
+  with the fixed part `completion mark of the index of aimed records`, an index that isn't marked
+  complete, so an older record may exist that it doesn't name (see
+  `koto decisions backfill-aimed-index`); a session the index names that can't be read; a name in
+  the index that koto can't read; a session in the bucket that is another one of the same name, or
+  a record whose session's id can't be told; a directory on this machine that holds records aimed
+  at the raiser and no session log koto can read; a session on this machine whose records can't be
+  listed; a damaged, oversized or unknown record in the raiser's area; a damaged copy of an
+  answer that this machine holds; for an inherited question, a signed answer to the original, when
+  the original isn't held on this machine; a record that differs between this machine and the
+  bucket; and, under the local store, the bucket that wasn't asked, though not just because an
+  inherited question's original isn't held here. A record the index names and the bucket doesn't
+  hold isn't named: koto can't tell one that was removed from one that was never finished.
+  Sessions are told apart by their id. No reason quotes a record, and the exit code stays 0.
+  Attempts and citing decisions come from this machine's store alone and aren't covered. For an
+  inherited question, the original's records are read too.
 - **R97.** The history's entries are in causal order. An attempt the question's `escalate` names
   comes before the raise; then the raise. The rest are ordered by time, then recording session
   name, then identifier, except that a pass-up in the addressee history never comes before the
   pass-up it follows there or a tied attempt it names, and a citing decision never comes before
   the entry it cites, whatever their stored times. Unreadable entries carry no time and come last.
+  Parts in `unread` aren't entries and have no place in the order; a damaged record in a session on
+  this machine is both an `unreadable` entry and a part of `unread`, and one in the bucket is in `unread` only.
 - **R98.** `koto decisions precedent` exits 2, writing nothing, when `--chain` names no session or
   anchor in the store, when `--person` or `--chain` is missing, when the handle isn't one R8
   accepts, or when `--label` is empty or longer than 128 bytes. `koto decisions history` exits 2
@@ -1069,8 +1090,9 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   holds that session id with that decision id, with `invalid_decision` when the decision isn't an
   `escalate` or has an untyped recipient, and when the argument isn't `<session id>/<decision id>`;
   a session's name in place of its id names no question.
-- **R99.** Both reads use only this machine's store: no lock, no pull, no bucket request, and no
-  write, so every session directory is byte-identical before and after either. On a store of 1,000
+- **R99.** Both reads take no lock, pull nothing and write nothing, so every session directory is
+  byte-identical before and after either. `precedent` uses only this machine's store and makes no
+  bucket request; `history` makes none under the local backend. On a store of 1,000
   sessions in dispatcher chains at least three deep, holding 200 open questions, at least 50
   questions closed by a person's verified answer over several labels and questions closed by a
   session's answer, each completes in under five seconds on a release build, under the local
@@ -1723,8 +1745,8 @@ an `escalate` A records with `recipient=session:B`, so B's answer counts (R72).
   stored at the answer's time from a session whose name sorts first lists after the answer; a
   stored answer from a session that isn't the addressee lists with `counted` false and
   `not_addressee` while `open` reads true; a file that doesn't parse in `manager`'s aimed area for
-  q1 lists last as `unreadable` in `manager` with `counted` false and leaves every other entry and
-  the answer in effect unchanged (R96, R97).
+  q1 lists last as `unreadable` in `manager` with `counted` false, is named in `unread`, and leaves
+  every other entry and the answer in effect unchanged (R96, R97).
 - [ ] An attempt the escalate names lists before the raise; an attempt in another session citing
   the question lists after it and before the pass-up recorded later, whose `attempts` names both;
   an attempt naming neither isn't listed, nor is another session's attempt the escalate names (R96,

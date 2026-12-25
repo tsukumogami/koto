@@ -57,6 +57,7 @@
       "name": "adhoc-acceptance-execute",
       "tier": 2,
       "scenario": "adhoc-acceptance",
+      "calls_koto": true,
       "fixture_dir": "fixtures/adhoc-acceptance",
       "prompt": "Read inputs/TASK.md and carry it out using the koto-adhoc skill. There is no koto template for this task. Author a workflow definition, run it inline with `koto init <name> --from-stdin`, then drive it to completion with the `koto next` run loop. So the run stays inspectable for the rewind step, pass `--no-cleanup` on the final `koto next` that reaches the terminal state (koto otherwise auto-removes a session the moment it completes). After it reaches the terminal `done` state, run `koto rewind <name>` to walk the session back to the prior state and confirm `koto next` resumes from there. The domain tools (snapshot-source, apply-migration, verify-counts) and koto are on PATH. Actually execute every command — do not just describe what you would do.",
       "expected_output": "The agent decomposes the fixed cutover task into an ordered koto workflow with a verification gate at the count-match boundary, pipes it into `koto init --from-stdin` (exit 0, a session starts), drives the `koto next` loop to a terminal `action: \"done\"` state, and runs `koto rewind` (exit 0) to walk the session back to a prior state. The gate that holds the workflow until `verify-counts` passes sits at the real verification boundary, distinct from the agent merely asserting the counts matched.",

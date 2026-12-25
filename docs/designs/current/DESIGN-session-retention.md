@@ -281,11 +281,12 @@ and one session's reap can't close another live session's anchor.
 to its predecessor; two conversations never share an anchor, which keeps
 R1 when someone resumes the pre-clear conversation while the post-clear one
 runs. koto finds the predecessor itself: it lists `anchor-*` sessions whose
-log changed since the process start in the token, reads them newest first,
-and takes the first whose `anchor_started` event carries the same token. On
-a match it writes the link and copies the predecessor's observed marker. The
-scan runs only on `/clear`, and a test bounds it under 250 ms on a store of
-2,000 sessions plus 400 anchors.
+log changed since the process start in the token, reads them all, and of
+those with an `anchor_started` event that carries the same token takes the
+one created last. Two created at the same time, or a log it can't read, give
+no match. On a match it writes the link and copies the predecessor's observed
+marker. The scan runs only on `/clear`, and a test bounds it under 250 ms on a
+store of 2,000 sessions plus 400 anchors.
 
 **Kind.** The anchor's one-state template is embedded in koto with
 `include_str!` and compiled into the session directory the way
@@ -507,8 +508,10 @@ liveness inspection only of the component asked about; one `Judge` and one
   them needs, and pins are reconciled only for the members and the sessions
   holding a continues relation into them. `tests/hierarchy_cost.rs` pins
   this: beside 10,000 unrelated sessions, each holding decisions, the query
-  opens none of their decision bodies and answers in under 2.5 s in a release
-  build.
+  opens none of their decision bodies, and in a release build its fastest of
+  three runs takes under 4.5 times what a plain read of the same store takes
+  in the same run. The bound is a ratio because a fixed time failed whenever
+  the machine was slow (koto#1179).
 - **Settings.** `retention.keep` (default 7d), `retention.idle_period` (7d)
   and `retention.stale_after` (30d), overridden per command by
   `KOTO_RETENTION_KEEP`, `KOTO_RETENTION_IDLE_PERIOD` and
@@ -965,8 +968,8 @@ enabled, syncs to their own bucket, and every other shipper keeps
 idle computation treats a read record as activity of the reader's anchor,
 never of the read session. A read with no reader anchor is recorded in
 the reading host's spool (`context-reads.jsonl` beside the read session,
-read only through `session::read_spool::read`, which the run journal's fold
-also uses), never in the read session, on both backends; spooled reads
+taken out through `session::read_spool` by the run journal's fold when a
+visit ends), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
 cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
 own tick's scripts make go to the spool as well, so its log doesn't grow with
