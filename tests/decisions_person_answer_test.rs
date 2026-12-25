@@ -1700,3 +1700,19 @@ fn a_verified_person_answer_rings_the_raiser_wake_as_a_session_answer_does() {
         "the answering session is not rung"
     );
 }
+
+/// On a question with no options on its record, a person's own answer at a
+/// prompt replaces one given through a program.
+#[test]
+fn a_prompt_answer_replaces_one_given_through_a_program() {
+    let (prompt, program, history) = prompt_and_program_in_order(false);
+    assert_eq!(program.code, 0, "{}", program.all());
+    assert_eq!(prompt.code, 0, "{}", prompt.all());
+    let (prompt, program) = (prompt.json(), program.json());
+    assert_eq!(
+        prompt["decision"]["basis"],
+        json!([{"session": program["decision"]["session"]["name"], "id": program["id"]}]),
+        "{prompt}"
+    );
+    assert_eq!(history["answer"]["id"], prompt["id"], "{history}");
+}
