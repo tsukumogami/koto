@@ -1,0 +1,529 @@
+//! Integration tests for `koto session needed` and the directory of a
+//! session that an open question of some other session waits on (koto#1215):
+//! one the question was passed on to, whoever dispatched the session that
+//! raised it, and one that a session whose decisions can't be read may have
+//! asked.
+//!
+//! Each session is anchored in a directory of its own, so asking about one
+//! puts only that session under the path. Every verdict is read twice, from
+//! a trusted path index and from a full scan, and the two must agree; only
+//! the tests that count reads or take rows out of the index ask it alone.
+
+#![cfg(unix)]
+
+#[path = "support/koto_command.rs"]
+mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
+#[path = "support/question_env.rs"]
+mod question_env;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use question_env::{Env, Out, Q};
+use serde_json::Value;
+
+/// The filesystem type a trusted index needs, whatever the test's
+/// temporary directory sits on.
+const FSTYPE: (&str, &str) = ("KOTO_TEST_PATH_INDEX_FSTYPE", "ext4");
+
+/// The directory `session` is anchored in.
+fn dir(env: &Env, session: &str) -> PathBuf {
+    env.root.join("ws").join(session)
+}
+
+/// Run koto in `session`'s own directory, where its run is anchored.
+fn at(env: &Env, session: &str, args: &[&str]) {
+    let out = env
+        .command(&[], args)
+        .current_dir(dir(env, session))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Start `session` in its own directory, dispatched by `parent`.
+fn start(env: &Env, session: &str, parent: Option<&str>) {
+    std::fs::create_dir_all(dir(env, session)).unwrap();
+    let template = env.root.join("work.md");
+    let mut args = vec!["init", session, "--template", template.to_str().unwrap()];
+    if let Some(parent) = parent {
+        args.extend_from_slice(&["--dispatched-by", parent]);
+    }
+    at(env, session, &args);
+}
+
+fn finish(env: &Env, session: &str) {
+    let go = r#"{"go": "go"}"#;
+    at(
+        env,
+        session,
+        &["next", session, "--with-data", go, "--no-cleanup"],
+    );
+}
+
+fn ask(env: &Env, session: &str, envs: &[(&str, &str)]) -> Out {
+    let mut all = vec![FSTYPE];
+    all.extend_from_slice(envs);
+    let path = dir(env, session);
+    env.run_env(&all, &["session", "needed", path.to_str().unwrap()])
+}
+
+/// The answer line: stdout for 0 and 1, the last stderr line for 2.
+fn line(out: &Out) -> String {
+    let text = if out.code == 2 {
+        &out.stderr
+    } else {
+        &out.stdout
+    };
+    text.lines().last().unwrap_or_default().to_string()
+}
+
+fn index(env: &Env) -> PathBuf {
+    env.sessions().join(".path-index.jsonl")
+}
+
+/// Build an index `needed` trusts for the store as it is now.
+fn build_index(env: &Env) {
+    // A witness is written only for a log whose ctime is 2 seconds old.
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    let out = env.run_env(&[FSTYPE], &["session", "path-index", "rebuild"]);
+    assert_eq!(out.code, 0, "{}", out.all());
+}
+
+/// Whether `session`'s directory is needed: the exit code and line, the
+/// same from a trusted path index and from a full scan.
+fn needed(env: &Env, session: &str) -> (i32, String) {
+    build_index(env);
+    let indexed = ask(env, session, &[]);
+    assert!(
+        !indexed.stderr.contains("full scan"),
+        "the index wasn't trusted: {}",
+        indexed.stderr
+    );
+    std::fs::remove_file(index(env)).unwrap();
+    let scanned = ask(env, session, &[]);
+    assert!(
+        scanned.stderr.contains("full scan"),
+        "the scan wasn't taken: {}",
+        scanned.stderr
+    );
+    assert_eq!(
+        (indexed.code, line(&indexed)),
+        (scanned.code, line(&scanned)),
+        "the index and the scan disagree"
+    );
+    (indexed.code, line(&indexed))
+}
+
+fn assert_not_needed(env: &Env, session: &str) {
+    assert_eq!(needed(env, session), (0, "not needed".to_string()));
+}
+
+/// `session`'s directory is needed for `q`, which waits on it.
+fn assert_needed(env: &Env, session: &str, q: &Q) {
+    let (code, text) = needed(env, session);
+    assert_eq!(code, 1, "{text}");
+    let want = format!(
+        "needed: session {session} has undecided question {}",
+        q.identity()
+    );
+    assert!(text.starts_with(&want), "{text}");
+}
+
+/// Nothing is decided about `session`'s directory, and the line says so
+/// starting with `why`.
+fn assert_undecided(env: &Env, session: &str, why: &str) {
+    let (code, text) = needed(env, session);
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.starts_with(&format!("can't decide: {why}")),
+        "{text}, not {why}"
+    );
+    assert!(text.len() <= 200, "{text}");
+}
+
+/// What the line says of a session whose decision areas can't be listed.
+fn unlisted(session: &str) -> String {
+    format!("session {session}'s decisions can't be read; make its ctx/koto readable")
+}
+
+/// A directory nobody can read until this is dropped.
+struct Locked(PathBuf);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Lock `path`, or `None` for a user the mode doesn't stop (root), who has
+/// nothing to test.
+fn lock(path: PathBuf) -> Option<Locked> {
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked = Locked(path);
+    std::fs::read_dir(&locked.0).is_err().then_some(locked)
+}
+
+/// `session`'s own decision area.
+fn own(env: &Env, session: &str) -> PathBuf {
+    env.sessions().join(session).join("ctx/koto/decisions")
+}
+
+/// An empty folder in `holder` for records about the decisions of the
+/// session with id `target`.
+fn aimed_folder(env: &Env, holder: &str, target: &str) -> PathBuf {
+    let folder = env
+        .sessions()
+        .join(holder)
+        .join("ctx/koto/aimed")
+        .join(target);
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+fn session_id(env: &Env, session: &str) -> String {
+    let log = env
+        .sessions()
+        .join(format!("{session}/koto-{session}.state.jsonl"));
+    let text = std::fs::read_to_string(log).unwrap();
+    let header: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    header["session_id"].as_str().unwrap().to_string()
+}
+
+fn body(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Put `body` where the record `path` is.
+fn put(path: &Path, body: &Value) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, serde_json::to_vec(body).unwrap()).unwrap();
+}
+
+/// `asker` and `target`, with nothing between them, and `other`. `target`
+/// is finished, so only a question keeps its directory.
+fn strangers() -> Env {
+    let env = Env::new();
+    for s in ["asker", "other", "target"] {
+        start(&env, s, None);
+    }
+    finish(&env, "target");
+    env
+}
+
+// A session whose decisions can't be read may have asked anybody.
+
+#[test]
+fn an_unreadable_raiser_leaves_the_session_it_asked_undecided() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    assert_needed(&env, "target", &q);
+    let Some(locked) = lock(own(&env, "asker")) else {
+        return;
+    };
+    assert_undecided(&env, "target", &unlisted("asker"));
+    drop(locked);
+    env.say_ok(&q, "target", "yes");
+    assert_not_needed(&env, "target");
+}
+
+/// Nothing readable says who a session asked, so it counts for a directory
+/// it never asked about too, but not for one with no session under it.
+#[test]
+fn an_unreadable_raiser_counts_wherever_a_session_is() {
+    let env = strangers();
+    env.raise("asker", "q1", "session:other", &[]);
+    assert_not_needed(&env, "target");
+    std::fs::create_dir_all(dir(&env, "nobody")).unwrap();
+    let Some(_locked) = lock(own(&env, "asker")) else {
+        return;
+    };
+    assert_undecided(&env, "target", &unlisted("asker"));
+    assert_not_needed(&env, "nobody");
+}
+
+/// What keeps a path is still said while another session can't be read.
+#[test]
+fn an_unreadable_raiser_never_hides_what_keeps_the_path() {
+    let env = strangers();
+    env.raise("asker", "q1", "session:target", &[]);
+    let q = env.raise("other", "q2", "session:target", &[]);
+    let Some(_locked) = lock(own(&env, "asker")) else {
+        return;
+    };
+    assert_needed(&env, "target", &q);
+}
+
+/// Every record that could name the target counts, damaged or of a kind only
+/// a newer koto knows; one that says it names somebody else doesn't.
+#[test]
+fn a_refused_record_counts_for_whom_it_may_name() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    let path = own(&env, "asker").join(&q.id);
+    let sound = body(&path);
+    let refused = format!("session asker's decision {} can't be read", q.id);
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut b = sound.clone();
+        change(&mut b);
+        put(&path, &b);
+    };
+    let no_time = |b: &mut Value| {
+        b.as_object_mut().unwrap().remove("time");
+    };
+
+    changed(&|b| no_time(b));
+    assert_undecided(&env, "target", &refused);
+    changed(&|b| {
+        no_time(b);
+        b["subject"]["recipient"] = "session:other".into();
+    });
+    assert_not_needed(&env, "target");
+    // Who it asks isn't there to read.
+    changed(&|b| {
+        b["subject"].as_object_mut().unwrap().remove("recipient");
+        no_time(b);
+    });
+    assert_undecided(&env, "target", &refused);
+    // In another format version the field may mean something else.
+    changed(&|b| {
+        b["v"] = 2.into();
+        b["subject"]["recipient"] = "session:other".into();
+    });
+    assert_undecided(&env, "target", &refused);
+    // A kind only a newer koto knows.
+    changed(&|b| b["kind"] = "later-kind".into());
+    assert_undecided(&env, "target", &refused);
+    changed(&|b| {
+        b["kind"] = "later-kind".into();
+        b["subject"].as_object_mut().unwrap().remove("recipient");
+    });
+    assert_not_needed(&env, "target");
+    // Bytes that say nothing.
+    std::fs::write(&path, b"{\"v\": 1, \"id\"").unwrap();
+    assert_undecided(&env, "target", &refused);
+}
+
+/// One folder of records about `asker`'s decisions can't be listed. It can
+/// hold a pass-up to anybody.
+#[test]
+fn an_unreadable_folder_may_hide_a_pass_up() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:other", &[]);
+    let folder = aimed_folder(&env, "other", &q.session_id);
+    assert_not_needed(&env, "target");
+    let Some(_locked) = lock(folder) else {
+        return;
+    };
+    assert_undecided(&env, "target", &unlisted("other"));
+}
+
+/// The same folder once `asker` withdrew its only question. A reversal of
+/// that withdrawal would be filed there.
+#[test]
+fn an_unreadable_folder_may_hide_a_reversal_of_a_withdrawal() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.withdraw(&q, "asker", "no longer needed");
+    let folder = aimed_folder(&env, "other", &q.session_id);
+    assert_not_needed(&env, "target");
+    let Some(_locked) = lock(folder) else {
+        return;
+    };
+    assert_undecided(&env, "target", &unlisted("other"));
+}
+
+/// The folder is about `target`, which asked nothing itself but answered
+/// `asker`'s question. A reversal of that answer would be filed there.
+#[test]
+fn an_unreadable_folder_may_hide_a_reversal_of_an_answer() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.say_ok(&q, "target", "yes");
+    let folder = aimed_folder(&env, "other", &session_id(&env, "target"));
+    assert_not_needed(&env, "target");
+    let Some(_locked) = lock(folder) else {
+        return;
+    };
+    assert_undecided(&env, "target", &unlisted("other"));
+}
+
+/// A replaced session's decisions are read in its successor, so the sealed
+/// one holds nothing up while the successor can be read.
+#[test]
+fn a_replaced_raiser_is_read_in_its_successor() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.ok(&["session", "replace", "asker"]);
+    assert_needed(&env, "target", &q);
+    env.say_ok(&q, "target", "yes");
+    assert_not_needed(&env, "target");
+    {
+        let Some(_locked) = lock(own(&env, "asker")) else {
+            return;
+        };
+        let (code, text) = needed(&env, "target");
+        assert_eq!(code, 2, "{text}");
+        assert!(text.contains(&unlisted("asker")), "{text}");
+    }
+    // The successor lost the question, and then is gone altogether.
+    std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
+    assert_eq!(needed(&env, "target").0, 2);
+    std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
+    assert_undecided(&env, "target", "session asker_r1 was replaced");
+}
+
+/// The line is cut at its end, so the session to look at stays whole.
+#[test]
+fn a_long_name_stays_whole_in_the_line() {
+    let env = strangers();
+    let long = "s".repeat(150);
+    start(&env, &long, None);
+    let q = env.raise(&long, "q1", "session:target", &[]);
+    let path = own(&env, &long).join(&q.id);
+    let sound = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    assert_undecided(&env, "target", &format!("session {long}'s decision "));
+    std::fs::write(&path, sound).unwrap();
+    let Some(_locked) = lock(own(&env, &long)) else {
+        return;
+    };
+    assert_undecided(&env, "target", &format!("session {long}'s decisions "));
+}
+
+// A question that was passed on waits on the session it reached.
+
+/// `worker` asked `manager`, which passed it up to `director`, with
+/// `worker` dispatched by `owner`; all are finished.
+fn passed_up(owner: Option<&str>) -> (Env, Q) {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "director", None);
+    start(&env, "manager", Some("director"));
+    start(&env, "worker", owner);
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    env.readdress(&q, "manager", "session:director");
+    for s in ["worker", "manager", "director", "lead"] {
+        finish(&env, s);
+    }
+    (env, q)
+}
+
+#[test]
+fn passed_up_from_a_session_nobody_dispatched() {
+    let (env, q) = passed_up(None);
+    assert_needed(&env, "director", &q);
+}
+
+#[test]
+fn passed_up_from_a_session_dispatched_elsewhere() {
+    let (env, q) = passed_up(Some("lead"));
+    assert_needed(&env, "director", &q);
+    // An answer releases it.
+    env.say_ok(&q, "director", "yes");
+    assert_not_needed(&env, "director");
+}
+
+#[test]
+fn passed_up_from_a_session_below_the_one_it_reached() {
+    for owner in ["director", "manager"] {
+        let (env, q) = passed_up(Some(owner));
+        let (code, text) = needed(&env, "director");
+        assert_eq!(code, 1, "{owner}: {text}");
+        assert!(text.contains(&q.identity()), "{owner}: {text}");
+    }
+}
+
+#[test]
+fn carried_to_a_session_that_didnt_ask_for_it() {
+    let env = Env::new();
+    start(&env, "lead", None);
+    start(&env, "aide", Some("lead"));
+    start(&env, "manager", None);
+    start(&env, "worker", Some("lead"));
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    finish(&env, "aide");
+    assert_not_needed(&env, "aide");
+    let mut args = vec!["decisions", "carry", "--in", "lead", "--by", "session"];
+    args.extend_from_slice(&["--to", "session:aide", "--reason", "taken over"]);
+    args.extend_from_slice(&["--", "worker", &q.id]);
+    env.ok(&args);
+    assert_needed(&env, "aide", &q);
+    env.say_ok(&q, "aide", "yes");
+    assert_not_needed(&env, "aide");
+}
+
+/// The pass-up names a question that the session which raised it no longer
+/// shows. Once that session is gone as well, nobody waits.
+#[test]
+fn passed_up_but_the_question_is_missing() {
+    let (env, q) = passed_up(Some("lead"));
+    std::fs::remove_file(own(&env, "worker").join(&q.id)).unwrap();
+    assert_undecided(
+        &env,
+        "director",
+        &format!("session worker has no readable question {}", q.id),
+    );
+    std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
+    assert_not_needed(&env, "director");
+}
+
+/// The session holding the pass-up can't be read.
+#[test]
+fn passed_up_by_a_session_that_cant_be_read() {
+    let (env, _) = passed_up(Some("lead"));
+    let Some(_locked) = lock(env.sessions().join("manager/ctx/koto/aimed")) else {
+        return;
+    };
+    assert_undecided(&env, "director", &unlisted("manager"));
+}
+
+// What the index route reads.
+
+/// An index that never learned of the question gives the same answer: the
+/// sessions holding records are found in the store, not through its rows.
+#[test]
+fn an_index_without_the_question_still_finds_it() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    build_index(&env);
+    let text = std::fs::read_to_string(index(&env)).unwrap();
+    let is_wait = |l: &&str| serde_json::from_str::<Value>(l).unwrap()["t"] == "waits";
+    assert!(text.lines().any(|l| is_wait(&l)), "no row to drop: {text}");
+    let kept: String = text
+        .lines()
+        .filter(|l| !is_wait(l))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(index(&env), kept).unwrap();
+    let out = ask(&env, "target", &[]);
+    assert!(!out.stderr.contains("full scan"), "{}", out.stderr);
+    assert_eq!(out.code, 1, "{}", out.all());
+    assert!(line(&out).contains(&q.identity()), "{}", line(&out));
+}
+
+/// Each session holding records is read once, and one holding none isn't
+/// read at all unless it is under the path.
+#[test]
+fn only_sessions_holding_records_are_read() {
+    let env = strangers();
+    start(&env, "quiet", None);
+    env.raise("asker", "q1", "session:other", &[]);
+    build_index(&env);
+    let out = ask(&env, "target", &[("KOTO_TEST_NEEDED_READ_PROBE", "1")]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    let mut read: Vec<&str> = out
+        .stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("koto: needed: read decisions "))
+        .collect();
+    read.sort_unstable();
+    assert_eq!(read, ["asker", "target"]);
+}
