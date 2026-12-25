@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Runs a command with none of koto's session, anchor or authority variables
 # in its environment: KOTO_SESSIONS_BASE, every KOTO_SESSION_* variable,
-# KOTO_ANCHOR, KOTO_DISPATCHER_ANCHOR and KOTO_AUTHORITY. It also removes the
-# calling session's identity and settings: CLAUDE_CODE_SESSION_ID,
-# KOTO_WORKFLOWS_DIR, KOTO_TICK_SESSION, KOTO_WORKFLOWS_HOST_SESSION and the
-# decider's KOTO_DECIDER, KOTO_DECIDER_API_KEY and KOTO_DECIDER_ENDPOINT.
+# KOTO_ANCHOR, KOTO_DISPATCHER_ANCHOR, KOTO_DISPATCHER_PREFIX and
+# KOTO_AUTHORITY. It also removes the calling session's identity and settings:
+# CLAUDE_CODE_SESSION_ID, KOTO_WORKFLOWS_DIR, KOTO_TICK_SESSION,
+# KOTO_WORKFLOWS_HOST_SESSION and the decider's KOTO_DECIDER,
+# KOTO_DECIDER_API_KEY and KOTO_DECIDER_ENDPOINT.
 # That is the environment hosted CI gives a suite.
 #
 # Every command in .claude/shirabe-extensions/verification-map.json runs
-# through this script. The koto driving a /work-on run sets
-# KOTO_SESSIONS_BASE on every command its gate starts, and passes on the
-# KOTO_SESSION_* values that chose its backend, so a suite started there
-# would otherwise run against that run's store. A session started through
-# a workspace manager can also export the anchor variables, and a test that
-# inherits them reads the caller's anchor instead of its own fixture.
+# through this script, and so does the session scripts/run-evals.sh starts.
+# The koto driving a /work-on run sets KOTO_SESSIONS_BASE on every command
+# its gate starts, and passes on the KOTO_SESSION_* values that chose its
+# backend, so a suite started there would otherwise run against that run's
+# store. A session started through a workspace manager can also export the
+# anchor variables, and a test that inherits them reads the caller's anchor
+# instead of its own fixture.
 #
 # Claude Code sets CLAUDE_CODE_SESSION_ID in every process it starts, and
 # koto reads it as the run's driver and to decide whose answer a record is.
@@ -58,7 +60,8 @@ session_names() {
   fi
   while IFS= read -r -d '' entry; do
     case "${entry%%=*}" in
-      KOTO_SESSIONS_BASE | KOTO_SESSION_* | KOTO_ANCHOR | KOTO_DISPATCHER_ANCHOR | KOTO_AUTHORITY | \
+      KOTO_SESSIONS_BASE | KOTO_SESSION_* | KOTO_ANCHOR | KOTO_DISPATCHER_ANCHOR | \
+        KOTO_DISPATCHER_PREFIX | KOTO_AUTHORITY | \
         CLAUDE_CODE_SESSION_ID | KOTO_WORKFLOWS_DIR | KOTO_TICK_SESSION | KOTO_WORKFLOWS_HOST_SESSION | \
         KOTO_DECIDER | KOTO_DECIDER_API_KEY | KOTO_DECIDER_ENDPOINT)
         printf '%s\n' "${entry%%=*}"
