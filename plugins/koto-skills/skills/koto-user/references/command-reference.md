@@ -961,7 +961,7 @@ Prints one question by its identity (`identity` in `koto decisions open`): the q
 - for an inherited question, a signed answer to the original, when the original isn't held on this machine;
 - a session on this machine whose records aimed at this raiser can't be listed;
 - a record that differs between this machine and the bucket;
-- under the local backend, the bucket, which isn't asked, when the raiser was synced with one or this machine holds only a copy of the question.
+- under the local backend, the bucket, which isn't asked, when the raiser was synced with one or this machine holds only a copy of the question. For an inherited question, koto doesn't name it just because the original isn't held here.
 
 Records are kept per raiser, so a damaged one can be named for every question of that raiser. Sessions are told apart by their id. `unread` covers the records aimed at the question only; for an inherited question, the original's records are read too. Attempts and citing decisions come from this machine's store alone. `decision_not_found` means the question isn't held here, not that it was never answered.
 
