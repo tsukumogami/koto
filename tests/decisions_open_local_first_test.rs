@@ -165,10 +165,7 @@ impl Here {
         let mut b = Home::new(&self.s3, "machine-b");
         b.ws = self.a.ws.clone();
         // The compiled templates are at the same place on both machines.
-        let cache = self.a.home.join(".koto/cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        std::fs::create_dir_all(b.home.join(".koto")).unwrap();
-        std::os::unix::fs::symlink(&cache, b.home.join(".koto/cache")).unwrap();
+        b.cache = self.a.cache.clone();
         b
     }
 }
@@ -210,7 +207,7 @@ fn a_tree_held_here_is_listed_whole_from_a_slow_bucket() {
         .collect();
     let mut asked: Vec<String> = [0, CHILDREN / 2, CHILDREN - 1]
         .iter()
-        .map(|&i| a.raise(&children[i], &format!("question {i}"), "person:owner"))
+        .map(|&i| a.ask(&children[i], &format!("question {i}"), "person:owner"))
         .collect();
 
     s3.set_latency(Duration::from_millis(1500));
@@ -245,7 +242,7 @@ fn a_confirmed_copy_is_read_from_disk_and_the_gate_can_pass() {
 #[test]
 fn a_session_another_machine_continued_is_read_from_the_bucket() {
     let h = here();
-    let asked = h.elsewhere(|h| h.a.raise(&h.child, "continued", "person:owner"));
+    let asked = h.elsewhere(|h| h.a.ask(&h.child, "continued", "person:owner"));
     // The other machine's log is longer too.
     let mut log = h.s3.object(&h.state_key()).unwrap();
     let last = log.iter().rposition(|b| *b == b'\n').unwrap();
@@ -262,7 +259,7 @@ fn a_session_another_machine_continued_is_read_from_the_bucket() {
 fn a_record_another_machine_added_is_listed_though_the_log_is_unchanged() {
     let h = here();
     let log = h.s3.object(&h.state_key()).unwrap();
-    let asked = h.elsewhere(|h| h.a.raise(&h.child, "added", "person:owner"));
+    let asked = h.elsewhere(|h| h.a.ask(&h.child, "added", "person:owner"));
     h.s3.put(&h.state_key(), &log);
 
     assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
@@ -299,7 +296,7 @@ fn an_equal_etag_with_a_shorter_local_file_isnt_confirmed() {
 #[test]
 fn a_child_known_only_from_the_bucket_is_read_there() {
     let p = pair();
-    let asked = p.b.raise(&p.child, "elsewhere", "person:owner");
+    let asked = p.b.ask(&p.child, "elsewhere", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), [asked]);
     assert_eq!(read["items"][0]["machine"], "machine-b");
@@ -324,7 +321,7 @@ fn a_session_whose_listing_breaks_off_is_named_on_this_machine() {
 #[test]
 fn a_bucket_that_doesnt_answer_leaves_local_questions_listed_and_the_gate_failing() {
     let h = here();
-    let asked = h.a.raise(&h.child, "here", "person:owner");
+    let asked = h.a.ask(&h.child, "here", "person:owner");
     h.s3.fail_all(500);
     let read = h.a.fleet_read(&h.top);
     assert_eq!(identities(&read), [asked]);
@@ -364,7 +361,7 @@ fn a_session_listed_over_two_pages_is_confirmed_by_both() {
     assert_eq!(h.gate().0, Some(0));
 
     let log = h.s3.object(&h.state_key()).unwrap();
-    let asked = h.elsewhere(|h| h.a.raise(&h.child, "added", "person:owner"));
+    let asked = h.elsewhere(|h| h.a.ask(&h.child, "added", "person:owner"));
     h.s3.put(&h.state_key(), &log);
     assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
     h.assert_read_from_the_bucket();
@@ -406,7 +403,7 @@ fn a_session_that_fills_its_last_page_exactly_is_confirmed() {
 #[test]
 fn an_entry_not_yet_pushed_counts_though_the_log_is_the_buckets() {
     let h = here();
-    let asked = h.a.raise(&h.child, "closed here", "person:owner");
+    let asked = h.a.ask(&h.child, "closed here", "person:owner");
     let before = h.s3.keys_under(&h.root());
     let id = asked.rsplit('/').next().unwrap();
     h.a.ok(&[
@@ -446,10 +443,10 @@ fn a_held_workflow_is_read_from_disk_until_another_machine_goes_on() {
     let h = here_held();
     h.assert_read_from_disk();
     assert_eq!(h.gate().0, Some(0));
-    let asked = h.a.raise(&h.child, "here", "person:owner");
+    let asked = h.a.ask(&h.child, "here", "person:owner");
     assert_eq!(identities(&h.assert_read_from_disk()), [asked.clone()]);
 
-    let theirs = h.elsewhere(|h| h.a.raise(&h.child, "elsewhere", "person:owner"));
+    let theirs = h.elsewhere(|h| h.a.ask(&h.child, "elsewhere", "person:owner"));
     let mut listed = identities(&h.a.fleet_read(&h.top));
     listed.sort();
     let mut all = [asked, theirs];
@@ -471,7 +468,7 @@ fn a_session_another_machine_replaced_is_followed_to_its_successor() {
         &["session", "replace", &h.child],
     );
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    let asked = b.raise(&h.child, "after the replace", "person:owner");
+    let asked = b.ask(&h.child, "after the replace", "person:owner");
 
     let read = h.a.fleet_read(&h.top);
     assert_eq!(identities(&read), [asked], "{read}");
@@ -485,7 +482,8 @@ fn a_session_imported_elsewhere_is_read_from_the_bucket() {
     let h = here_held();
     let b = Home::new(&h.s3, "machine-b");
     std::fs::write(b.ws.join("work.md"), TEMPLATE).unwrap();
-    b.ok(&["template", "compile", "work.md"]);
+    let out = b.run(&["template", "compile", "work.md"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
     let from = h.a.ws.to_str().unwrap();
     let out = b.run(&["session", "import", &h.child, "--from", from]);
     assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
@@ -498,7 +496,7 @@ fn a_session_of_the_same_name_in_another_workspace_isnt_taken_for_it() {
     let apart = p.a.anchor("apart", &[]);
     p.a.held("job", &apart);
     p.b.held("job", &p.child);
-    let asked = p.b.raise("job", "theirs", "person:owner");
+    let asked = p.b.ask("job", "theirs", "person:owner");
     let read = p.a.fleet_read(&p.top);
     assert_eq!(identities(&read), [asked]);
     assert_eq!(read["unread"], json!([]), "{read}");
@@ -513,7 +511,9 @@ fn a_session_reached_by_local_links_is_checked_against_the_bucket() {
     assert_eq!(h.gate().0, Some(0));
 
     // A record another machine added is listed.
-    let asked = h.elsewhere(|h| h.a.raise(&h.child, "added", "person:owner"));
+    let asked = h.elsewhere(|h| h.a.ask(&h.child, "added", "person:owner"));
+    // Recording the question wrote the pointer again.
+    h.s3.remove(&pointer_key(&h.prefix, &h.top, &h.prefix, &h.child));
     assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
     assert_eq!(h.gate().0, Some(1));
 
