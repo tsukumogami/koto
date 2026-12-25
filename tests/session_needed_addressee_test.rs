@@ -311,10 +311,11 @@ fn a_refused_record_counts_for_whom_it_may_name() {
     assert_undecided(&env, "target", &refused);
     // A file that isn't named as a record is.
     put(&path, &sound);
-    env.say_ok(&q, "target", "yes");
-    assert_not_needed(&env, "target");
+    start(&env, "bystander", None);
+    finish(&env, "bystander");
+    assert_not_needed(&env, "bystander");
     std::fs::write(path.with_file_name("notes.txt"), b"x").unwrap();
-    let (code, text) = needed(&env, "target");
+    let (code, text) = needed(&env, "bystander");
     assert_eq!(code, 2, "{text}");
     assert!(
         text.starts_with("can't decide: session asker holds a file "),
@@ -373,10 +374,12 @@ fn an_unreadable_folder_may_hide_a_reversal_of_an_answer() {
 fn a_replaced_raiser_is_read_in_its_successor() {
     let env = strangers();
     let q = env.raise("asker", "q1", "session:target", &[]);
+    // koto replaces no session with an open question.
+    let answer = env.say_ok(&q, "target", "yes");
     env.ok(&["session", "replace", "asker"]);
-    assert_needed(&env, "target", &q);
-    env.say_ok(&q, "target", "yes");
     assert_not_needed(&env, "target");
+    std::fs::remove_file(env.aimed("target", &q, &answer)).unwrap();
+    assert_needed(&env, "target", &q);
     {
         let Some(_locked) = lock(own(&env, "asker")) else {
             return;
