@@ -168,7 +168,7 @@ fn fire(command: &'static str, secs: u64) {
 /// What the error says: the deadline, and what the read was waiting on.
 fn message(command: &str, secs: u64, asked: usize, unanswered: usize) -> String {
     let cause = if asked == 0 {
-        "it was still waiting on the bucket before any session's decisions were listed".to_string()
+        "it was still waiting on the bucket".to_string()
     } else if unanswered == 0 {
         format!(
             "the bucket answered all {asked} session reads it was asked for, \
@@ -198,7 +198,11 @@ mod tests {
             "{m}"
         );
         assert!(m.starts_with("koto decisions show didn't finish within its 2 s deadline"));
-        assert!(message("decisions list", 5, 0, 0).contains("before any session"));
+        assert_eq!(
+            message("decisions open", 5, 0, 0),
+            "koto decisions open didn't finish within its 5 s deadline: it was still waiting on \
+             the bucket; pass a larger --deadline-secs to wait longer"
+        );
         assert!(message("decisions list", 5, 4, 0).contains("answered all 4"));
     }
 
