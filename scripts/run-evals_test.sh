@@ -337,6 +337,7 @@ print(json.loads(open(sys.argv[1]).readlines()[-1])[sys.argv[2]])' "$STUB_LOG" "
 prompt() { python3 -c 'import json,sys
 a = json.loads(open(sys.argv[1]).readlines()[-1])["argv"]
 print(a[a.index("-p") + 1])' "$STUB_LOG"; }
+prompt_has() { grep -q -- "$1" <<<"$(prompt)"; } # pattern
 no_session() { # name
   if [ ! -s "$STUB_LOG" ]; then ok "$1 starts no session"
   else not_ok "$1 starts no session"; fi
@@ -347,12 +348,12 @@ expect_rc "a run with one chosen eval passes" 0
 PREPARED=$(evals_in "$(latest "$SKILL_A_WORK")")
 if [ "$PREPARED" = "second " ]; then ok "only the chosen eval is prepared"
 else not_ok "the runner runs every eval of a skill or none: 'second' was chosen, prepared: $PREPARED"; fi
-if prompt | grep -q -- '^- second: TIER' && ! prompt | grep -q -- '^- first: TIER'; then
+if prompt_has '^- second: TIER' && ! prompt_has '^- first: TIER'; then
   ok "the session is given the chosen eval alone"
 else not_ok "the session is given the chosen eval alone"; fi
 LISTED=$(python3 -c 'import json,sys; print(*[e["name"] for e in json.load(open(sys.argv[1]))["evals"]])' \
   "$(latest "$SKILL_A_WORK")/evals.json" 2>/dev/null)
-if [ "$LISTED" = second ] && prompt | grep -qF "The evals to run are at: $(latest "$SKILL_A_WORK")/evals.json"; then
+if [ "$LISTED" = second ] && prompt_has "The evals to run are at: $(latest "$SKILL_A_WORK")/evals.json"; then
   ok "the list the session reads holds the chosen eval alone"
 else not_ok "the list the session reads holds the chosen eval alone: '$LISTED'"; fi
 expect_out "the chosen eval is all that was expected" "Evals expected: 1$"
@@ -408,7 +409,7 @@ rm -rf "$WORK/plugins/stub-plugin/skills/skill-unnamed"
 run_runner "skill-a:pass" skill-a
 if [ "$(last_logged max_agents)" = 4 ]; then ok "with no EVAL_MAX_AGENTS, the session's limit is 4"
 else not_ok "with no EVAL_MAX_AGENTS, the session's limit is 4" "got $(last_logged max_agents)"; fi
-if prompt | grep -q "at most 4 agents at once"; then ok "the session is told the default limit"
+if prompt_has "at most 4 agents at once"; then ok "the session is told the default limit"
 else not_ok "the session is told the default limit"; fi
 expect_out "the header names the default limit" "^  Agents at once: 4$"
 
@@ -416,7 +417,7 @@ export EVAL_MAX_AGENTS=2
 run_runner "skill-a:pass" skill-a
 if [ "$RC" -eq 0 ] && [ "$(last_logged max_agents)" = 2 ]; then ok "EVAL_MAX_AGENTS reaches the session"
 else not_ok "EVAL_MAX_AGENTS reaches the session (exit $RC)" "got $(last_logged max_agents)"; fi
-if prompt | grep -q "at most 2 agents at once"; then ok "the session is told the given limit"
+if prompt_has "at most 2 agents at once"; then ok "the session is told the given limit"
 else not_ok "the session is told the given limit"; fi
 expect_out "the header names the given limit" "^  Agents at once: 2$"
 

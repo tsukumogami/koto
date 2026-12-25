@@ -2,27 +2,47 @@
 # run-evals.sh - Run skill evals using /skill-creator
 #
 # Usage:
-#   scripts/run-evals.sh <skill-name>             Run evals for one skill
+#   scripts/run-evals.sh <skill-name> [<eval>...] Run one skill's evals, or the named ones
 #   scripts/run-evals.sh --all                    Run evals for all skills
 #   scripts/run-evals.sh --list                   List skills with evals
 #   scripts/run-evals.sh --validate <skill>       Re-validate existing results
-#   scripts/run-evals.sh --prep-only <skill>      Prepare workspace only (for /skill-creator)
+#   scripts/run-evals.sh --prep-only <skill> [<eval>...]
+#                                                 Prepare workspace only (for /skill-creator)
+#
+# An <eval> is an eval's name in evals.json, or eval-<id> for one without a
+# name. A name the skill doesn't have is refused before anything is created.
 #
 # Environment:
 #   EVAL_MODEL  The model the nested session and every agent it spawns run on,
 #               as `claude --model` takes it (an alias or a full model ID).
 #               Default: sonnet. The host's Claude Code default model is never
 #               used, so a run's model is the same on every machine.
+#   EVAL_MAX_AGENTS
+#               How many agents the nested session may have working at once, a
+#               whole number of 1 or more. Default: 4. It is set as
+#               CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS, past which Claude Code
+#               refuses to start another agent, and the session is told the
+#               number too. Claude Code before 2.1.217 doesn't know that
+#               variable, so there the session is only asked. A settings file
+#               whose env block sets the variable to another value wins over
+#               this one. Forks and resumed agents count towards the limit but
+#               are never refused, and a claude that a shell command starts
+#               isn't counted.
 #
 # Skills are discovered from plugins/*/skills/*/.
 # Each skill's evals live at plugins/<plugin>/skills/<name>/evals/evals.json.
 # Results go to plugins/<plugin>/skills/<name>/evals/workspace/iteration-<N>/.
+# Beside the results, evals.json there holds the evals the run chose, which are
+# the ones --validate checks (an iteration without the file is checked against
+# the skill's whole suite), and run_header.txt holds what the run printed before
+# its session: the model, commit, folder, uncommitted changes to tracked files,
+# evals and limit. Untracked files aren't looked at.
 #
 # Exit codes:
 #   0  Every eval was graded and every assertion passed
 #   1  One or more assertions failed (any ungraded eval beside them is still
 #      listed, as "Also ungraded"); also a usage error, including an EVAL_MODEL
-#      that is not a model name
+#      that is not a model name, a bad EVAL_MAX_AGENTS and an unknown eval name
 #   2  An eval produced no graded result (zero graded is never a pass),
 #      --validate found no iteration or no evals to check, or --all found no
 #      skill with evals or got a status it doesn't know
@@ -84,6 +104,20 @@ check_eval_model() {
   esac
 }
 
+DEFAULT_EVAL_MAX_AGENTS=4
+EVAL_MAX_AGENTS="${EVAL_MAX_AGENTS:-$DEFAULT_EVAL_MAX_AGENTS}"
+
+# Claude Code ignores a limit that isn't a positive whole number in plain
+# digits and uses its own, much higher default, so such a value is refused.
+check_max_agents() {
+  case "$EVAL_MAX_AGENTS" in
+    ''|0*|*[!0-9]*)
+      echo "Error: EVAL_MAX_AGENTS must be a whole number matching ^[1-9][0-9]*\$"
+      exit 1
+      ;;
+  esac
+}
+
 # Prerequisite checks
 command -v claude >/dev/null 2>&1 || { echo "Error: claude CLI not found"; exit 3; }
 command -v python3 >/dev/null 2>&1 || { echo "Error: python3 not found"; exit 3; }
@@ -109,16 +143,21 @@ refuse_under_claude_home() {
 }
 
 usage() {
-  echo "Usage: $0 <skill-name> | --all | --list | --validate <skill> | --prep-only <skill>"
+  echo "Usage: $0 <skill-name> [<eval>...] | --all | --list | --validate <skill> | --prep-only <skill> [<eval>...]"
   echo ""
-  echo "  <skill-name>       Run evals for a specific skill (prep + execute + validate)"
+  echo "  <skill-name> [<eval>...]"
+  echo "                     Run a skill's evals, or only the named ones (prep + execute + validate)"
   echo "  --all              Run evals for all skills that have evals/"
   echo "  --list             List skills that have evals"
-  echo "  --validate <skill> Re-validate the latest iteration without re-running"
-  echo "  --prep-only <skill>     Prepare workspace only (use with /skill-creator in Claude Code)"
+  echo "  --validate <skill> Re-validate the latest iteration, against the evals its run chose"
+  echo "  --prep-only <skill> [<eval>...]"
+  echo "                     Prepare workspace only (use with /skill-creator in Claude Code)"
   echo ""
   echo "Environment:"
   echo "  EVAL_MODEL         Model for the nested claude session and its agents (default: $DEFAULT_EVAL_MODEL)"
+  echo "  EVAL_MAX_AGENTS    Agents the session may have working at once (default: $DEFAULT_EVAL_MAX_AGENTS)."
+  echo "                     Claude Code 2.1.217 and later refuses to start more; an older one is"
+  echo "                     only asked. The comment at the top of this script lists the exceptions."
   exit 1
 }
 
@@ -177,8 +216,33 @@ latest_iteration() {
   echo "$n"
 }
 
+# choose_evals <skill> <evals-file> [<eval>...]: print the suite as JSON with
+# only the named evals, in the suite's order, or all of them without names.
+# Exits 64, listing the skill's evals, when it has none of that name.
+choose_evals() {
+  python3 - "$@" << 'PYEOF'
+import json, sys
+
+skill, path, wanted = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(path) as f:
+    data = json.load(f)
+names = [ev.get("name", f"eval-{ev['id']}") for ev in data["evals"]]
+unknown = [w for w in wanted if w not in names]
+if unknown:
+    listed = ", ".join(f"'{w}'" for w in unknown)
+    print(f"Error: {skill} has no eval named {listed}. Its evals are:", file=sys.stderr)
+    print("\n".join(f"  {n}" for n in names), file=sys.stderr)
+    sys.exit(64)
+if wanted:
+    data["evals"] = [ev for ev, n in zip(data["evals"], names) if n in wanted]
+json.dump(data, sys.stdout, indent=2)
+PYEOF
+}
+
+# prep_skill_evals <skill> [<eval>...]
 prep_skill_evals() {
   local skill_name="$1"
+  shift
   local skill_dir
   skill_dir=$(resolve_skill_dir "$skill_name") || return $?
   local evals_file="$skill_dir/evals/evals.json"
@@ -193,13 +257,6 @@ prep_skill_evals() {
     return 3
   fi
 
-  local workspace="$skill_dir/evals/workspace"
-  mkdir -p "$workspace"
-
-  local iteration
-  iteration=$(next_iteration "$workspace")
-  local iter_dir="$workspace/iteration-$iteration"
-
   local eval_count
   eval_count=$(python3 -c "import json; print(len(json.load(open('$evals_file'))['evals']))" 2>/dev/null)
   # A suite with no evals would compare zero graded against zero expected and
@@ -209,9 +266,38 @@ prep_skill_evals() {
     return 3
   fi
 
+  # Before the workspace is touched, so a refused name leaves nothing behind.
+  local chosen choose_rc=0
+  chosen=$(choose_evals "$skill_name" "$evals_file" "$@") || choose_rc=$?
+  if [ "$choose_rc" -eq 64 ]; then
+    return 1
+  elif [ "$choose_rc" -ne 0 ]; then
+    echo "Error: could not read the evals in $evals_file"
+    return 3
+  fi
+
+  local workspace="$skill_dir/evals/workspace"
+  mkdir -p "$workspace"
+
+  local iteration
+  iteration=$(next_iteration "$workspace")
+  local iter_dir="$workspace/iteration-$iteration"
+  local chosen_file="$iter_dir/evals.json"
+  if ! mkdir "$iter_dir" || ! printf '%s\n' "$chosen" >"$chosen_file"; then
+    echo "Error: could not write $chosen_file"
+    return 3
+  fi
+
+  PREP_EVALS="all $eval_count"
+  if [ $# -gt 0 ]; then
+    local chosen_names
+    chosen_names=$(eval_names "$chosen_file")
+    PREP_EVALS="$(printf '%s\n' "$chosen_names" | wc -l | tr -d ' ') of $eval_count ($(printf '%s\n' "$chosen_names" | paste -sd ' ' -))"
+  fi
+
   echo "=== Preparing evals for skill: $skill_name ==="
   echo "  Evals file: $evals_file"
-  echo "  Eval count: $eval_count"
+  echo "  Eval count: $PREP_EVALS"
   echo "  Iteration: $iteration"
   echo "  Output: $iter_dir"
   echo ""
@@ -219,7 +305,7 @@ prep_skill_evals() {
   if ! python3 << PYEOF
 import json, os, shutil
 
-with open("$evals_file") as f:
+with open("$chosen_file") as f:
     data = json.load(f)
 
 iter_dir = "$iter_dir"
@@ -275,18 +361,38 @@ PYEOF
   PREP_ITERATION="$iteration"
 }
 
+# Print what a run measures and how, before its session starts.
+run_header() {
+  local commit changed
+  commit=$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null) || commit="unknown (git can't read one here)"
+  echo "  Model: $EVAL_MODEL"
+  echo "  Commit: $commit"
+  echo "  Folder: $REPO_ROOT"
+  if ! changed=$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no 2>/dev/null); then
+    echo "  Uncommitted changes: unknown"
+  elif [ -z "$changed" ]; then
+    echo "  Uncommitted changes: none in tracked files"
+  else
+    echo "  Uncommitted changes: yes, in $(printf '%s\n' "$changed" | wc -l | tr -d ' ') tracked file(s), so this run doesn't measure the commit alone"
+  fi
+  echo "  Evals: $PREP_EVALS"
+  echo "  Agents at once: $EVAL_MAX_AGENTS"
+}
+
+# run_skill_evals <skill> [<eval>...]
 run_skill_evals() {
   local skill_name="$1"
   local skill_dir
   skill_dir=$(resolve_skill_dir "$skill_name") || return $?
-  local evals_file="$skill_dir/evals/evals.json"
 
   # Step 1: Prepare
-  prep_skill_evals "$skill_name" || return $?
+  prep_skill_evals "$@" || return $?
 
   local iter_dir iteration
   iter_dir="$PREP_ITER_DIR"
   iteration="$PREP_ITERATION"
+  # From here on the evals are the ones this run chose.
+  local evals_file="$iter_dir/evals.json"
 
   # Step 2: Build tier-specific instructions for each eval
   local fixtures_bin="$skill_dir/evals/fixtures/bin"
@@ -316,7 +422,7 @@ PYEOF
   # Step 3: Run evals via claude -p with /skill-creator
   echo ""
   echo "Invoking claude with /skill-creator to run evals..."
-  echo "  Model: $EVAL_MODEL"
+  run_header | tee "$iter_dir/run_header.txt"
   echo "(this may take several minutes)"
   echo ""
 
@@ -332,8 +438,11 @@ PYEOF
 Invoke /skill-creator. You already have an existing skill with evals ready to run.
 
 The skill is at: $skill_dir/SKILL.md
-The evals are at: $evals_file
+The evals to run are at: $evals_file
+(paths in that file are relative to $skill_dir/evals)
 The eval workspace is prepared at: $iter_dir
+
+Run those evals and no others, even if the skill's own evals/evals.json has more.
 
 Each eval directory in the workspace has:
 - eval_metadata.json with the prompt and assertions
@@ -353,6 +462,10 @@ These environment variables must be passed to the spawned agent process.
 For tier 1 evals, the agent must NOT execute any commands. It should only read the
 skill file and describe its planned execution sequence.
 
+Have at most $EVAL_MAX_AGENTS agents at once, graders included. Start the next one when
+one has finished; if starting one is refused because of the limit, wait and try again
+rather than skipping it.
+
 Follow the skill-creator workflow for running and evaluating test cases:
 - Step 1: For each eval, spawn a with-skill agent (reads the skill SKILL.md then executes the prompt) and a without-skill baseline agent (same prompt, no skill). Save outputs to the respective outputs/ directories.
   - IMPORTANT: If eval_metadata.json contains "has_fixtures": true, an inputs/ directory exists alongside it with pre-defined artifact files. Before running the with-skill agent for that eval, treat those files as already present -- the skill should read them rather than improvising fixture content.
@@ -371,7 +484,8 @@ PROMPT
   # HOME stays the caller's, for claude's login, so koto needs a root of its
   # own to stay out of ~/.koto and any cloud backend set in its config.toml.
   mkdir "$scratch/koto-home" || return 3
-  (cd "$REPO_ROOT" && TMPDIR="$scratch" KOTO_HOME="$scratch/koto-home" claude -p "$prompt" --model "$EVAL_MODEL" \
+  (cd "$REPO_ROOT" && TMPDIR="$scratch" KOTO_HOME="$scratch/koto-home" \
+    CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS="$EVAL_MAX_AGENTS" claude -p "$prompt" --model "$EVAL_MODEL" \
     --permission-mode "$PERMISSION_MODE" --allowedTools Bash --add-dir "$scratch" \
     --output-format stream-json --verbose >"$transcript") || claude_exit=$?
   rm -rf "$scratch"
@@ -559,8 +673,13 @@ case "$1" in
     list_skills_with_evals
     ;;
   --all)
+    if [ $# -gt 1 ]; then
+      echo "Error: --all runs every eval of every skill; name evals with $0 <skill-name> <eval>..."
+      exit 1
+    fi
     refuse_under_claude_home
     check_eval_model
+    check_max_agents
     failed_skills=()
     ungraded_skills=()
     prereq_skills=()
@@ -605,10 +724,10 @@ case "$1" in
     ;;
   --prep-only)
     if [ $# -lt 2 ]; then
-      echo "Usage: $0 --prep-only <skill-name>"
+      echo "Usage: $0 --prep-only <skill-name> [<eval>...]"
       exit 1
     fi
-    prep_skill_evals "$2" || exit $?
+    prep_skill_evals "${@:2}" || exit $?
     skill_dir=$(resolve_skill_dir "$2")
     iter_dir="$PREP_ITER_DIR"
     echo ""
@@ -624,6 +743,10 @@ case "$1" in
       echo "Usage: $0 --validate <skill-name>"
       exit 1
     fi
+    if [ $# -gt 2 ]; then
+      echo "Error: --validate takes no eval names: it checks the evals its run chose"
+      exit 1
+    fi
     skill_name="$2"
     skill_dir=$(resolve_skill_dir "$skill_name") || exit $?
     workspace="$skill_dir/evals/workspace"
@@ -634,7 +757,12 @@ case "$1" in
     fi
     iter_dir="$workspace/iteration-$iteration"
     echo "=== Validating iteration $iteration for $skill_name ==="
-    validate_results "$iter_dir" "$skill_dir/evals/evals.json"
+    # Both files are missing from an iteration made before they were kept, and
+    # run_header.txt from a --prep-only one too.
+    if [ -f "$iter_dir/run_header.txt" ]; then cat "$iter_dir/run_header.txt"; fi
+    evals_file="$iter_dir/evals.json"
+    [ -f "$evals_file" ] || evals_file="$skill_dir/evals/evals.json"
+    validate_results "$iter_dir" "$evals_file"
     exit $?
     ;;
   --help|-h)
@@ -643,7 +771,8 @@ case "$1" in
   *)
     refuse_under_claude_home
     check_eval_model
-    run_skill_evals "$1"
+    check_max_agents
+    run_skill_evals "$@"
     exit $?
     ;;
 esac
