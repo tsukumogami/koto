@@ -971,6 +971,17 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto session needed` keeps the directory of a session an open question
+  waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
+  It answered `not needed` for a session that a question had been passed up
+  or carried to, unless that session or one below it had dispatched the
+  session that raised it. It now answers `needed` whoever dispatched it. It
+  also answered `not needed` when the session that raised a question
+  couldn't be read. It now exits 2 and names that session, since a session
+  whose decisions can't be read may have asked anybody. One such session holds
+  up every directory with a session under it that nothing else keeps, until
+  its records can be read again. Both hold from the path index and from a full
+  scan, and a question the index never learned of is found too.
 - **`koto session needed` says when it can't read a record it needs
   ([koto#1233](https://github.com/tsukumogami/koto/issues/1233)).** It skipped
   a damaged decision record and could answer "not needed" for the directory of

@@ -6,9 +6,10 @@
 //!
 //! - an open question or need `S` raised, or one its run's predecessors
 //!   raised ([`chain::run_predecessors`]);
-//! - an open question some other session raised naming `S` as its
-//!   recipient, found through the path index's `waits` rows, or on the
-//!   exact scan by reading the other sessions;
+//! - an open question some other session raised that names `S` as its
+//!   recipient, or that was passed up or carried to `S` since, whoever
+//!   recorded that. Both routes find it by reading every session that holds
+//!   decision areas ([`asked`]);
 //! - a copy still owed from `S` (`fleet/owed-copies/<S's session id>/`
 //!   holds a file, the directory the record-time writer spools into), or
 //!   the mark `koto session ensure` leaves in `S` until it has checked that
@@ -57,6 +58,12 @@
 //! that reads as closed was dismissed or inherited ([`Copied::closed`]).
 //! A record deleted outright leaves no trace to notice.
 //!
+//! A session outside the path whose records can't be read may have asked, or
+//! moved a question to, anybody. Then nothing can be decided either, for any
+//! path with a session under it that nothing else keeps, unless the refused
+//! record shows it names nobody under the path, or a session here holds all
+//! that a replaced one recorded ([`asked`]).
+//!
 //! Every read here is local. In this rule each session's decision areas, its spool
 //! listing, its unchecked mark, its reserved area, and each responsible
 //! session's entries are read at most once per call. A debug build prints
@@ -74,11 +81,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+mod asked;
 pub(super) mod left_out;
 
 use left_out::{anchors_of, fate, Broken, Fate, Noted};
 
-use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, Target, MAX_BODY_BYTES};
+use crate::decisions::body::{outcomes_of, DecisionBody, Target, MAX_BODY_BYTES};
 use crate::decisions::children::orphaned::{
     disposed, open_copies, what_of, OpenCopies, OpenCopy, Source,
 };
@@ -94,7 +102,7 @@ use crate::decisions::read::{self, fence_key, Entry};
 use crate::decisions::route::{responsible_for, Responsible, StoreReads};
 use crate::decisions::standing::{Index, QuestionIndex};
 use crate::decisions::store::{is_target_id, Area, Found, Listing};
-use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION};
+use crate::decisions::{is_decision_id, AIMED_AREA, COPIES_AREA, FORMAT_VERSION, REPLACED_PROBLEM};
 use crate::session::hierarchy::is_session_entry;
 use crate::session::local::LocalBackend;
 use crate::session::path_index::Wait;
@@ -152,6 +160,9 @@ pub(super) struct Refused {
     /// `None` when what it is about can't be told, so it may be about any
     /// question.
     about: Option<Vec<Named>>,
+    /// The sessions and anchors it may make a question wait on, or `None`
+    /// when that can't be told ([`asked::may_name`]).
+    names: Option<BTreeSet<String>>,
     /// Whether its format version is one only a newer koto knows.
     newer: bool,
     /// Whether it was read from a copy: its number is then its recorder's,
@@ -251,12 +262,17 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
                     .filter(|f| Some(&f.name) == id.as_ref() && !accepted(f))
                     .collect();
                 let about = files.iter().map(|f| named(f));
+                let names = files.iter().map(|f| asked::may_name(f));
                 Some(Refused {
                     id: id.clone(),
                     reason: reason.clone(),
                     about: about
                         .collect::<Option<Vec<Named>>>()
                         .filter(|a| !a.is_empty()),
+                    names: names
+                        .collect::<Option<Vec<_>>>()
+                        .filter(|n| !n.is_empty())
+                        .map(|n| n.into_iter().flatten().collect()),
                     newer: files.iter().any(|f| newer_format(f)),
                     copied: false,
                 })
@@ -277,6 +293,7 @@ fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, R
         id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
         reason,
         about: file.and_then(named).map(|n| vec![n]),
+        names: file.and_then(asked::may_name),
         newer: file.is_some_and(newer_format),
         copied: true,
     };
@@ -329,6 +346,7 @@ fn refused_copy(key: &CopyKey, bytes: &[u8]) -> Option<Refused> {
         id: Some(key.record_id.clone()),
         reason,
         about: None,
+        names: None,
         newer,
         copied: true,
     })
@@ -415,6 +433,7 @@ impl CopySource for Copied<'_> {
                 id: None,
                 reason: CopyKey::parse(key).err()?.to_string(),
                 about: None,
+                names: None,
                 newer: false,
                 copied: true,
             })
@@ -539,6 +558,9 @@ pub(super) struct Reads<'a> {
     /// The records in `entries` koto refuses, and those in the copies a
     /// session holds, by that session.
     refused: BTreeMap<String, Vec<Refused>>,
+    /// What the sessions `koto session replace` sealed held: their entries
+    /// are read in their successors, never here.
+    sealed: BTreeMap<String, Vec<Found>>,
     /// The sessions a verdict that a question is closed rests on, whose
     /// [`Reads::damage`] keeps it from being given.
     relied: BTreeSet<String>,
@@ -553,20 +575,29 @@ impl<'a> Reads<'a> {
             backend,
             entries: BTreeMap::new(),
             refused: BTreeMap::new(),
+            sealed: BTreeMap::new(),
             relied: BTreeSet::new(),
             holders: None,
         }
     }
 
     /// `session`'s decision entries, read on first ask. `Err` when one of
-    /// its decision areas exists and can't be listed.
+    /// its decision areas exists and can't be listed; the line starts with
+    /// the session's name, which a cut at the end leaves whole.
     pub(super) fn entries(&mut self, session: &str) -> Result<&[Entry], String> {
         if !self.entries.contains_key(session) {
             probe("decisions", session);
             let listing = crate::decisions::store::list_with(self.backend, session, false);
             let read = match &listing.problem {
+                Some(problem) if problem == REPLACED_PROBLEM => {
+                    self.sealed.insert(session.to_string(), listing.found);
+                    Err(format!(
+                        "session {session}'s decision areas can't be read: {REPLACED_PROBLEM}"
+                    ))
+                }
                 Some(problem) => Err(format!(
-                    "session {session}'s decision areas can't be read: {problem}"
+                    "session {session}'s decisions can't be read; make its ctx/koto readable or \
+                     restore it: {problem}"
                 )),
                 None => {
                     let found = listing.found.clone();
@@ -899,15 +930,6 @@ fn owed_by(backend: &Backend, session: &str) -> OwedRead {
     owed::read(local_of(backend), session)
 }
 
-/// The session or anchor a question `body` was first addressed to, when it
-/// names one.
-fn waits_on(body: &DecisionBody) -> Option<String> {
-    match questions::recipient_of(body)? {
-        Recipient::Session(n) | Recipient::Anchor(n) => Some(n),
-        _ => None,
-    }
-}
-
 /// The session responsible for `session`, as the line names it: the
 /// reached session's name, `None` when no session is reachable, or the
 /// resolver's error.
@@ -922,7 +944,8 @@ pub fn responsible_name(backend: &Backend, session: &str) -> Result<Option<Strin
 /// Run the item rule over `under`, the sessions anchored under the path.
 /// `raisers` are other sessions that may hold a question naming one of
 /// them (every session in the graph `judge` built, by either route), and
-/// `waits` the index's rows. `responsible`
+/// `waits` the index's rows. Neither has to be complete: every session here
+/// that holds decision areas is read too. `responsible`
 /// answers each session's responsible session, called once per session.
 pub fn judge_items(
     backend: &Backend,
@@ -959,6 +982,8 @@ pub fn judge_items(
     // The sessions whose own questions were read: one that can't be may be
     // open.
     let mut own_read: Vec<String> = Vec::new();
+    // Sessions a line has already been given for.
+    let mut told: BTreeSet<String> = BTreeSet::new();
 
     for s in under {
         if let Some(broken) = noted.run(s) {
@@ -983,7 +1008,10 @@ pub fn judge_items(
                         }
                     }
                 }
-                Err(why) => unread(&mut verdict, why),
+                Err(why) => {
+                    told.insert(raiser.clone());
+                    unread(&mut verdict, why);
+                }
             }
         }
         let owes = owed_by(backend, s);
@@ -1056,43 +1084,28 @@ pub fn judge_items(
         }
     }
 
-    // Questions other sessions raised naming a session under the path: the
-    // index's rows, then every other session the caller lists.
-    let mut asked: BTreeSet<String> = BTreeSet::new();
-    for w in waits
-        .iter()
-        .filter(|w| under_set.contains(w.recipient.as_str()))
-    {
-        if !under_set.contains(w.raiser.as_str()) {
-            asked.insert(w.raiser.clone());
-        }
-    }
-    asked.extend(
-        raisers
+    // Questions of other sessions that wait on a session under the path. A
+    // path with none under it has nobody to wait on.
+    let mut doubts: Vec<(String, String)> = Vec::new();
+    if !under.is_empty() {
+        let mut outside: BTreeSet<String> = waits
             .iter()
-            .filter(|r| !under_set.contains(r.as_str()))
-            .cloned(),
-    );
-    for raiser in &asked {
-        let Ok(entries) = reads.entries(raiser) else {
-            // A raiser outside the path that can't be read is its own
-            // path's to keep.
-            continue;
-        };
-        for e in entries {
-            if let Entry::Decision(b) = e {
-                if !questions::is_question(b) {
-                    continue;
-                }
-                if let Some(to) = waits_on(b).filter(|to| under_set.contains(to.as_str())) {
-                    candidates.entry(to).or_default().push((
-                        questions::identity(b),
-                        what_of(b),
-                        raiser.clone(),
-                    ));
-                }
-            }
+            .filter(|w| under_set.contains(w.recipient.as_str()))
+            .map(|w| w.raiser.clone())
+            .chain(raisers.iter().cloned())
+            .collect();
+        match asked::holding_records(local_of(backend).base_dir()) {
+            Ok(held) => outside.extend(held),
+            Err(e) => unread(&mut verdict, format!("the sessions can't be listed: {e}")),
         }
+        outside.retain(|s| !under_set.contains(s.as_str()));
+        let found = asked::look(&mut reads, &under_set, &outside);
+        // Those that look closed are among them: the steps below judge that.
+        for (to, identity, what, holder) in found.waiting {
+            let waiting = candidates.entry(to).or_default();
+            waiting.push((identity, what, holder));
+        }
+        doubts = found.doubts;
     }
 
     // Each distinct responsible session, read once.
@@ -1204,6 +1217,14 @@ pub fn judge_items(
     reads.ground_copies(&mut grounds, &copied);
     for s in reads.relied.clone() {
         if let Some(why) = reads.damage(&s, &grounds) {
+            unread(&mut verdict, why);
+            told.insert(s);
+        }
+    }
+    // After what bears on a question known to be asked, and once for each
+    // session.
+    for (s, why) in doubts {
+        if told.insert(s) {
             unread(&mut verdict, why);
         }
     }
