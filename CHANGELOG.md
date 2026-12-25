@@ -971,6 +971,15 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A session outside the tree costs `koto decisions open` no request to the
+  bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
+  Under the cloud backend, a read with `--person` and `--at` listed the bucket
+  once for each session in this machine's store that is outside the tree,
+  records no store prefix and names another folder. On a large store it could
+  end with `read_deadline` and list nothing. It now looks up where a session
+  is stored only when it has something of that session to name. A
+  `read_deadline` error that has no count of sessions to give says only that
+  the read was still waiting on the bucket.
 - **`koto session needed` says when it can't read a record it needs
   ([koto#1233](https://github.com/tsukumogami/koto/issues/1233)).** It skipped
   a damaged decision record and could answer "not needed" for the directory of
