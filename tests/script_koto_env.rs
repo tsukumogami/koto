@@ -73,7 +73,7 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "scripts/run-evals_test.sh",
-        "runs `scripts/run-evals.sh` with a stand-in claude, which starts no koto",
+        "runs `scripts/run-evals.sh` with a stand-in claude and a stand-in koto",
     ),
     (
         "scripts/ci/session-list-build-checks.sh",

@@ -177,15 +177,15 @@ to `0.9.x`).
   session, as an anchorless read already was. The spool stays on the host that
   wrote it and is never uploaded, so other machines don't see those reads. A
   tool that joined such a read to a write by `seq` can join the spooled one by
-  timestamp and hash, whose order isn't certain within one millisecond or after
-  a clock change. The run journal's `context_reads` still count all these
-  reads, with these differences: when a visit's ticks run on two hosts, the
+  timestamp and hash until the visit ends or the file is summed (see the entry
+  on `context-reads.jsonl` below). That order isn't certain within one
+  millisecond or after a clock change. The run journal's `context_reads` still
+  count all these reads, with these differences: when a visit's ticks run on two hosts, the
   host that closes it doesn't count the reads the other host spooled; a
   successor built from a session's log doesn't get its spool, so a visit open
   at that moment loses the earlier ones; and since a spooled read is placed by
-  its time, a clock set back can leave one out, and one in the same millisecond
-  as the next visit's start can count twice. While a script only
-  reads, the log can go without an entry for two minutes plus the time to its
+  its time, a clock set back can count one as late or in the next visit. While
+  a script only reads, the log can go without an entry for two minutes plus the time to its
   next read. A requester can be woken again while such a script runs when
   `request_store.stale_dispatch_timeout_seconds` (600 by default) is shorter
   than that. And while the bucket can't be read, `koto session hierarchy` can
@@ -197,12 +197,26 @@ to `0.9.x`).
   `session_migrated`, and the imported copy's next `koto next` evaluates the
   gate again, so the script can run twice. The import was already accepted
   when the script read nothing.
-  The spool isn't pruned and is read whole when a visit ends. Reads koto makes
+  Reads koto makes
   itself (gates, result maps, deciders) stay in the log, logs already written
   read as before, and the feed's `schema_version` stays 1, since no field or
   event type changed. A run whose scripts poll no longer outgrows what koto
   reads of another session through its own reads, which made gates that look at
   it refuse (koto#1240).
+- **A visit's end takes its context reads out of `context-reads.jsonl`
+  ([koto#1240](https://github.com/tsukumogami/koto/issues/1240)).** The file
+  beside a session on this host had no limit and was read whole at every
+  visit's end. Now the reads leave it once they are in the run journal (or
+  unrecorded, when the journal is turned off), and past 8 MB within one visit
+  its lines are summed in place, one per state, key, reader and access. Reads
+  older than
+  the visit that ends (another host ended theirs, or the journal couldn't be
+  written) are written once as `context_reads` records with the new field
+  `koto.context.late`, without `koto.seq` or `koto.visit.seq`. Their count is
+  an upper limit that can include reads already counted, so don't add it to a
+  visit's numbers. The first visit that ends after the upgrade writes what
+  older releases left in the file that way. An older koto on the same host
+  passes over the summed lines, so a visit it ends counts fewer reads.
 - **The koto-skills plugin now registers a SessionStart hook.**
   `hooks/session-start.sh` runs at every agent session start, resume,
   compaction and `/clear`. With a koto older than the anchor verbs it opens
@@ -992,6 +1006,30 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto decisions history` names the records it can't read
+  ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
+  of what it looks for couldn't be read, the history was just shorter. It now
+  always prints `unread`, a list of `{machine, part, reason}` in the form
+  `koto decisions open` uses, which is empty when there is nothing to name.
+  It names an index, session or record the bucket or this machine couldn't
+  give, a damaged copy of an answer that this machine holds, and a bucket
+  that wasn't asked because the store is local.
+  An index that isn't marked complete has a fixed `part` of its own,
+  `completion mark of the index of aimed records`. The exit code and the
+  other fields don't change. A session held here is now also compared with
+  the bucket's copy, so a record this machine lacks is added, and sessions
+  are told apart by their id. For an inherited question, the original's
+  records are read too. The history `koto decisions inherit` stores carries
+  the same list, unless the child is held here only as a copy.
+- **`koto decisions open` reads this machine's own sessions from disk
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
+  cloud backend, the read with `--person` and `--at` lists what the bucket
+  holds of each session below the position that this machine also holds. When
+  the listing shows that the copy here is current, koto reads the session from
+  disk instead of fetching it. A session whose copy can't be checked, say
+  because the listing doesn't answer or isn't complete, is named in `unread`
+  under this machine's name, and `--gate` doesn't pass. `unread` has one new
+  reason, `this machine's copy couldn't be checked against the bucket`.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up

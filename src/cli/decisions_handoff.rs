@@ -1050,7 +1050,6 @@ fn frozen_history(
             "entries": item.copy.bundle.aimed,
         }),
     };
-    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
     // A debug build's tests shrink the cap to reach it without 64 KiB of
     // entries; a release build never reads the seam.
     let cap = if super::decisions::fault("adopted_cap_small") {
@@ -1058,6 +1057,7 @@ fn frozen_history(
     } else {
         MAX_ADOPTED_BYTES
     };
+    let bytes = frozen_within(doc, cap);
     if bytes.len() > cap {
         refuse(
             command,
@@ -1072,6 +1072,41 @@ fn frozen_history(
         );
     }
     bytes
+}
+
+/// `doc` as an inherit stores it. When it is past `cap` bytes and names
+/// parts that couldn't be read, those become one entry that says how many
+/// there were, so they alone never refuse an inherit. An index that isn't
+/// marked complete keeps its own entry beside the count, unless that doesn't
+/// fit either. Nothing else is ever left out: the caller refuses what is
+/// still past the cap.
+fn frozen_within(mut doc: Value, cap: usize) -> Vec<u8> {
+    use crate::decisions::fleet::{Unread, MARK_PART};
+    let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+    let parts = doc["unread"].as_array().cloned().unwrap_or_default();
+    if bytes.len() <= cap || parts.is_empty() {
+        return bytes;
+    }
+    let counted = |parts: usize| {
+        json!(Unread::new(
+            "",
+            format!("{parts} parts of this history"),
+            "they couldn't be read when the question was inherited, and naming each would pass \
+             the cap on an adopted history",
+        ))
+    };
+    let (mark, others): (Vec<Value>, Vec<Value>) =
+        (parts.iter().cloned()).partition(|u| u["part"] == MARK_PART);
+    // With no others, the mark's entry alone is the list that didn't fit.
+    if !mark.is_empty() && !others.is_empty() {
+        doc["unread"] = Value::Array([mark, vec![counted(others.len())]].concat());
+        let bytes = serde_json::to_vec(&doc).unwrap_or_default();
+        if bytes.len() <= cap {
+            return bytes;
+        }
+    }
+    doc["unread"] = json!([counted(parts.len())]);
+    serde_json::to_vec(&doc).unwrap_or_default()
 }
 
 /// The new item's subject: the original's, waiting on its current
@@ -1241,4 +1276,72 @@ fn print_result(
     }
     println!("{}", serde_json::to_string(&out)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unread(parts: usize) -> Value {
+        let part = |i| json!({"machine": "m", "part": format!("part {i}"), "reason": "r"});
+        Value::Array((0..parts).map(part).collect())
+    }
+
+    /// A list of unread parts that alone passes the cap is stored as one
+    /// entry, with every entry of the history kept.
+    #[test]
+    fn unread_parts_past_the_cap_are_stored_as_one_entry() {
+        let doc = json!({"entries": ["raise", "answer"], "unread": unread(100)});
+        let stored = frozen_within(doc, 400);
+        assert!(stored.len() <= 400, "{} bytes", stored.len());
+        let stored: Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(stored["entries"], json!(["raise", "answer"]));
+        let left = stored["unread"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{stored}");
+        assert_eq!(left[0]["part"], "100 parts of this history");
+    }
+
+    /// An index that isn't marked complete keeps its own entry beside the
+    /// count of the others, unless that is past the cap too: then it is
+    /// counted with them.
+    #[test]
+    fn an_index_not_marked_complete_stays_beside_the_count_when_it_fits() {
+        let mark = json!({
+            "machine": "machine not known",
+            "part": "completion mark of the index of aimed records",
+            "reason": "r".repeat(100),
+        });
+        let mut parts = unread(100).as_array().unwrap().clone();
+        parts.insert(0, mark.clone());
+        let doc = json!({"entries": ["raise", "answer"], "unread": parts});
+        let stored = |cap: usize| -> Value {
+            let stored = frozen_within(doc.clone(), cap);
+            assert!(stored.len() <= cap, "{} bytes, cap {cap}", stored.len());
+            serde_json::from_slice(&stored).unwrap()
+        };
+
+        let both = stored(600);
+        assert_eq!(both["entries"], json!(["raise", "answer"]));
+        let left = both["unread"].as_array().unwrap();
+        assert_eq!(left.len(), 2, "{both}");
+        assert_eq!(left[0], mark);
+        assert_eq!(left[1]["part"], "100 parts of this history");
+
+        // One byte less than both entries need.
+        let one = stored(serde_json::to_vec(&both).unwrap().len() - 1);
+        let left = one["unread"].as_array().unwrap();
+        assert_eq!(left.len(), 1, "{one}");
+        assert_eq!(left[0]["part"], "101 parts of this history");
+    }
+
+    /// A history too long without its unread parts stays past the cap, so
+    /// the inherit is refused as before; one within the cap is untouched.
+    #[test]
+    fn a_history_past_the_cap_without_its_unread_parts_stays_past_it() {
+        let long = json!({"entries": ["x".repeat(500)], "unread": unread(3)});
+        assert!(frozen_within(long, 400).len() > 400);
+        let short = json!({"entries": [], "unread": unread(3)});
+        let stored: Value = serde_json::from_slice(&frozen_within(short.clone(), 400)).unwrap();
+        assert_eq!(stored, short);
+    }
 }

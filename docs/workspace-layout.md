@@ -225,7 +225,8 @@ change in any release:
   `docs/reference/run-journal.md`;
 - the read spool, `<session dir>/context-reads.jsonl`, one line per
   `koto context get` or `koto context exists` read of the session, nearly all of
-  its own scripts' included, kept on this host;
+  its own scripts' included, kept on this host. The end of a visit takes its
+  lines out, and past 8 MB they are summed in place;
 - finished records, `<sessions dir>/.finished/<name>.json`;
 - the owed mark, `<session dir>/.continued-by-owed`;
 - the unchecked mark, `<session dir>/.copies-unchecked`.

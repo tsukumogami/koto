@@ -4154,6 +4154,34 @@ fn tuples(c: &[serde_json::Value]) -> Vec<(String, String, String, u64, u64)> {
         .collect()
 }
 
+/// Reads that can't be taken out of the spool are warned about as that, not
+/// as a journal write that failed.
+#[cfg(unix)]
+#[test]
+fn reads_that_stay_in_the_spool_arent_called_a_failed_journal_write() {
+    use crate::session::read_spool;
+    let f = Fixture::new();
+    let dir = f.home.with_file_name("spooled");
+    std::fs::create_dir_all(&dir).unwrap();
+    let read = cli_read("a", "notes", Some("n1"));
+    read_spool::append(&dir, "2026-10-23T10:00:00.000Z", &read).unwrap();
+    let taken = read_spool::take(&dir, "2026-10-23T11:00:00.000Z");
+    assert!(taken.is_some());
+    // The file that was read is no longer at the path, so its lines can't go.
+    std::fs::remove_file(dir.join(read_spool::SPOOL_FILE)).unwrap();
+    clear_spool(taken, "wf");
+    let warnings = warnings_for_test();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with(
+            "warning: run journal: the context reads of session wf couldn't be taken out of \
+             context-reads.jsonl ("
+        ),
+        "{}",
+        warnings[0]
+    );
+}
+
 /// Within one visit: two keys a gate reads and one `koto context get`
 /// reads give three records, in first-read order; a key read once absent
 /// and twice present counts 3 and 2, with the second and third reads'

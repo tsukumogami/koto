@@ -2110,9 +2110,17 @@ impl CloudBackend {
     /// refuse one with no home before they get here
     /// ([`CloudBackend::check_located`]).
     pub(crate) fn home(&self, id: &str) -> String {
-        self.home_prefix(id)
-            .map(|home| home.prefix)
-            .unwrap_or_else(|_| self.prefix.clone())
+        self.home_and_own(id).0
+    }
+
+    /// [`CloudBackend::home`] of `id`, and whether it is this directory's
+    /// own prefix, from one lookup. A session whose home isn't found counts
+    /// as this directory's.
+    pub(crate) fn home_and_own(&self, id: &str) -> (String, bool) {
+        match self.home_prefix(id) {
+            Ok(home) => (home.prefix, home.own_workspace),
+            Err(_) => (self.prefix.clone(), true),
+        }
     }
 
     /// PUT the holds pointer `body` naming `workflow` under anchor
@@ -2152,10 +2160,10 @@ impl CloudBackend {
         Ok(())
     }
 
-    /// Whether `id`'s home is this directory's own prefix. A session with
-    /// no home counts as this directory's, as it did before.
+    /// Whether `id`'s home is this directory's own prefix
+    /// ([`CloudBackend::home_and_own`]).
     fn home_is_own(&self, id: &str) -> bool {
-        self.home_prefix(id).map_or(true, |home| home.own_workspace)
+        self.home_and_own(id).1
     }
 
     /// S3 key of a session's migration marker under this backend's prefix.
@@ -3932,14 +3940,6 @@ impl CloudBackend {
         self.bucket.end_requests_at(until);
     }
 
-    /// Whether this host's copy of `id` was ever pushed to or pulled from
-    /// the bucket: its directory holds a sync stamp. Reads one local file
-    /// and makes no request. A copy that never met the bucket can't be
-    /// found by another machine, so nothing elsewhere is aimed at it.
-    pub(crate) fn ever_synced(&self, id: &str) -> bool {
-        Stamp::load(&self.local.session_dir(id)).is_some()
-    }
-
     /// On a push of `id`: a pin or release record this host's copy still
     /// indexes (it was set under the local backend) goes up as its own
     /// object and leaves the index ([`crate::session::pin::carry_indexed`]),
@@ -4017,7 +4017,15 @@ impl CloudBackend {
         &self,
         id: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, crate::decisions::AREAS.map(str::to_string))
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), false)
+    }
+
+    /// [`Self::decision_objects`], an error when a listing isn't complete.
+    pub(crate) fn decision_objects_whole(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
+        self.objects_under(id, crate::decisions::AREAS.map(str::to_string), true)
     }
 
     /// The bucket's objects of session `id` in one decision `area` (one of
@@ -4032,13 +4040,14 @@ impl CloudBackend {
         id: &str,
         area: &str,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
-        self.objects_under(id, [area.to_string()])
+        self.objects_under(id, [area.to_string()], false)
     }
 
     fn objects_under(
         &self,
         id: &str,
         areas: impl IntoIterator<Item = String>,
+        whole: bool,
     ) -> anyhow::Result<Vec<crate::decisions::store::RemoteObject>> {
         use crate::decisions::body::MAX_BODY_BYTES;
         use crate::decisions::{fan_out, OBJECT_WORKERS};
@@ -4055,6 +4064,10 @@ impl CloudBackend {
         let mut wanted = Vec::new();
         for (area, pages) in areas.iter().zip(listings) {
             let pages = pages?;
+            if whole {
+                let under = format!("{ctx}{area}/");
+                fleet::check_whole(&self.bucket, &under, &pages).map_err(anyhow::Error::msg)?;
+            }
             let mut count = 0usize;
             for obj in pages.iter().flat_map(|p| p.contents.iter()) {
                 let Some(key) = obj.key.strip_prefix(&ctx) else {
@@ -4173,11 +4186,30 @@ impl CloudBackend {
         &self,
         target: &str,
     ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, false)
+    }
+
+    /// [`Self::aimed_holders`], an error when the listing isn't complete.
+    pub(crate) fn aimed_holders_whole(
+        &self,
+        target: &str,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
+        self.holders_of(target, true)
+    }
+
+    fn holders_of(
+        &self,
+        target: &str,
+        whole: bool,
+    ) -> anyhow::Result<std::collections::BTreeSet<(String, String)>> {
         let root = format!("{AIMED_INDEX_ROOT}{target}/");
         let pages = self
             .bucket
             .list(root.clone(), None)
             .map_err(|e| anyhow::anyhow!("{}", without_url_userinfo(&e.to_string())))?;
+        if whole {
+            fleet::check_whole(&self.bucket, &root, &pages).map_err(anyhow::Error::msg)?;
+        }
         let mut out = std::collections::BTreeSet::new();
         let mut count = 0usize;
         for obj in pages.iter().flat_map(|p| p.contents.iter()) {
@@ -8872,6 +8904,7 @@ mod continues;
 
 #[path = "cloud_fleet.rs"]
 mod fleet;
+pub(crate) use fleet::LocalFirst;
 
 #[path = "cloud_chain.rs"]
 mod chain;

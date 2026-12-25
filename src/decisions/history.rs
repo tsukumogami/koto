@@ -22,23 +22,33 @@
 //! no time and come last, by session name, then file name.
 //!
 //! The read looks at the local store, and under the cloud backend at the
-//! records aimed at the question held on other machines, which the
-//! bucket's index of aimed records names (a manager's carry or moot, the
-//! root's settle on intent): no lock, no pull, no listing beyond those
-//! holders, no write. A question whose raiser this host holds and never
-//! synced with the bucket is read from the local store alone.
+//! records aimed at the question that the bucket's index of aimed records
+//! names (a manager's carry or moot, the root's settle on intent), those of
+//! a session this host has an older copy of among them: no lock, no pull,
+//! no listing beyond those holders, no write. A question whose raiser this
+//! host holds with neither a sync stamp nor a version record is read from
+//! the local store alone. For an inherited question, the original's records are read too;
+//! `entries` lists only what is aimed at the question.
+//!
+//! `unread` names what the read looked for and couldn't get, in the form
+//! `koto decisions open` uses ([`Unread`]). It covers the records aimed at
+//! the question; attempts and citing decisions come from the local store
+//! alone.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
 use super::body::DecisionBody;
+use super::fleet::{self, Unread};
 use super::questions::{self, Runs};
 use super::read::Entry;
 use super::standing::{Index, QuestionIndex};
 use super::store::{self, Area};
 use super::{attempts, chain, packets, FORMAT_VERSION};
-use crate::session::Backend;
+use crate::session::fleet::{reasons, shown};
+use crate::session::sync_stamp::Stamp;
+use crate::session::{Backend, SessionBackend};
 
 /// Why the history can't be read.
 pub enum Refusal {
@@ -90,45 +100,143 @@ struct Item {
     json: Value,
 }
 
-/// Whether sessions on other machines may hold records aimed at question
-/// `id` raised in session `sid`, judged from the local copies in `held`
-/// with no request: a copy of the question is held here, and its raiser is
-/// either not held here or its copy was pushed to or pulled from the
-/// bucket. With no copy held, the read refuses the question anyway.
-fn remote_may_hold(
-    backend: &Backend,
-    cloud: &crate::session::cloud::CloudBackend,
-    held: &std::collections::BTreeMap<String, Vec<Entry>>,
+/// The first copy in `held` of question `id`, raised in session `sid`.
+fn held_question<'h>(
+    held: &'h BTreeMap<String, Vec<Entry>>,
     sid: &str,
     id: &str,
-) -> bool {
-    let raiser = held.values().flatten().find_map(|e| match e {
-        Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&b.session.name),
+) -> Option<&'h DecisionBody> {
+    held.values().flatten().find_map(|e| match e {
+        Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&**b),
         _ => None,
-    });
-    match raiser {
-        Some(name) => {
-            let name = super::read::holder_now(backend, name, sid);
-            !held.contains_key(&name) || cloud.ever_synced(&name)
-        }
-        None => false,
+    })
+}
+
+/// Whether the bucket may hold records aimed at `q`, a question this host
+/// holds a copy of, judged from this host's files with no request: its
+/// raiser, told by its id, isn't held here, or its copy holds a sync stamp,
+/// one that can't be read included, or a version record. Other machines find
+/// a raiser through the bucket, so without either nothing there is aimed at
+/// it. A session the bucket doesn't know may hold a version record too; the
+/// bucket then has nothing to say.
+///
+/// A session that took over another's id always asks: others may still use
+/// the old id.
+fn bucket_may_hold(
+    backend: &Backend,
+    held: &BTreeMap<String, Vec<Entry>>,
+    q: &DecisionBody,
+) -> bool {
+    let name = super::read::holder_now(backend, &q.session.name, &q.session.id);
+    let dir = backend.session_dir(&name);
+    // A session is told by its id, not by its name.
+    let raiser = super::read::local_session_id(backend, &name).as_ref() == Some(&q.session.id)
+        || super::read::absorbed_pairs(backend, &name)
+            .iter()
+            .any(|(_, id)| *id == q.session.id);
+    if !held.contains_key(&name) || !raiser || synced(&dir) {
+        return true;
     }
+    let log = dir.join(crate::session::state_file_name(&name));
+    crate::engine::persistence::read_header(&log).is_ok_and(|h| {
+        h.absorbed.iter().any(|a| {
+            matches!(backend, Backend::Cloud(_))
+                || a.store.as_ref().is_some_and(|s| s.kind == "cloud")
+        })
+    })
+}
+
+/// Whether the session directory `dir` holds a sync stamp or a version record,
+/// one that can't be looked at included. The stamp is saved best-effort, so a
+/// version record without one may still be of a copy that met the bucket.
+fn synced(dir: &std::path::Path) -> bool {
+    let record = std::fs::symlink_metadata(dir.join("version.json"));
+    let none = record.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    Stamp::is_there(dir) || !none
+}
+
+/// The questions whose aimed records the history of `q` reads, each its
+/// raiser's session id and its own id, and whether the bucket may hold any.
+/// For an inherited question, the original's records are read too: an answer
+/// to the original closes the inherited question too, so one koto can't read
+/// could leave `open` wrong.
+fn rests_on(
+    backend: &Backend,
+    held: &BTreeMap<String, Vec<Entry>>,
+    q: &DecisionBody,
+) -> Vec<((String, String), bool)> {
+    let own = (q.session.id.clone(), q.id.clone());
+    let ask = bucket_may_hold(backend, held, q);
+    let mut out = vec![(own.clone(), ask)];
+    if let Some((sid, id)) = questions::adopted_from(q) {
+        let from = (sid.to_string(), id.to_string());
+        if from != own && store::is_target_id(sid) && super::is_decision_id(id) {
+            let ask = match held_question(held, sid, id) {
+                Some(original) => bucket_may_hold(backend, held, original),
+                // Under the local store, an original that isn't here is no
+                // sign of a bucket.
+                None => ask || matches!(backend, Backend::Cloud(_)),
+            };
+            out.push((from, ask));
+        }
+    }
+    out
+}
+
+/// The signed answers [`rests_on`] reads for `q` whose question isn't held
+/// here. Only signed ones are named: a signature can be judged only beside
+/// the question it answers.
+fn unjudged(index: &Index, q: &DecisionBody) -> Vec<Unread> {
+    let Some((sid, id)) = questions::adopted_from(q) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in index.answers_of(sid, id) {
+        let Some(target) = a.target.as_ref().filter(|_| a.attestation.is_some()) else {
+            continue;
+        };
+        if questions::question_of(index, target).is_none() {
+            let part = format!(
+                "decision {} of {} aimed at question {}/{}",
+                shown(&a.id),
+                shown(&a.session.name),
+                shown(sid),
+                shown(id)
+            );
+            fleet::note(&mut out, Unread::new("", part, reasons::ORIGINAL_QUESTION));
+        }
+    }
+    out
 }
 
 /// `koto decisions history <session id>/<decision id>`.
 pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal> {
-    // The local store, and under the cloud backend the records aimed at
-    // the question that sessions on other machines hold (a manager's
-    // carry or moot, the root's settle on intent), as the bucket's index
-    // of aimed records names them. Other machines find a question's raiser
-    // in the bucket, so when this host holds the raiser and its copy never
-    // met the bucket, nothing elsewhere is aimed at the question and the
-    // read asks nothing of the bucket.
-    let index = Index::scan_then(backend, |held| match backend {
-        Backend::Cloud(cloud) if remote_may_hold(backend, cloud, held, sid, id) => {
-            super::fleet::aimed_in_bucket(cloud, sid, held)
+    let mut unread: Vec<Unread> = Vec::new();
+    let mut on: Vec<(String, String)> = Vec::new();
+    // With no copy of the question held, the read refuses it below, and
+    // asks the bucket nothing.
+    let index = Index::scan_then(backend, |held| {
+        let Some(q) = held_question(held, sid, id) else {
+            return Vec::new();
+        };
+        let rests = rests_on(backend, held, q);
+        let ask: Vec<_> = (rests.iter().filter(|(_, ask)| *ask))
+            .map(|(question, _)| question.clone())
+            .collect();
+        on = rests.into_iter().map(|(question, _)| question).collect();
+        match backend {
+            Backend::Cloud(cloud) => {
+                let beyond = fleet::aimed_beyond(cloud, backend, &ask, held);
+                unread = beyond.unread;
+                beyond.found
+            }
+            Backend::Local(_) => {
+                for (sid, _) in &ask {
+                    fleet::note(&mut unread, fleet::not_asked(sid));
+                }
+                Vec::new()
+            }
         }
-        _ => Vec::new(),
     });
     if let Some(koto_session_reader::decisions::claims::IdClaim::Ambiguous(names)) =
         index.maps().claims.get(sid)
@@ -141,6 +249,12 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     };
     if !questions::is_question(q) {
         return Err(Refusal::NotQuestion(q.kind.clone()));
+    }
+    for u in fleet::aimed_here(backend, &on)
+        .into_iter()
+        .chain(unjudged(&index, q))
+    {
+        fleet::note(&mut unread, u);
     }
     let resolution = questions::resolve(&index, &runs, q);
     let identity = questions::identity(q);
@@ -504,6 +618,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "closed_by": closed_by,
         "anomalies": anomalies,
         "entries": entries,
+        "unread": unread,
     }))
 }
 
