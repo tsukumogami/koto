@@ -191,8 +191,8 @@ pub(crate) enum DeclarationRead {
 /// The object is asked for by listing its key first: rust-s3 retries a
 /// 404 GET after a one-second sleep, so an absent declaration, the usual
 /// case, costs one listing. The GET asks for the capped range, and a body
-/// that runs past it anyway (an endpoint ignoring the range, or an object
-/// replaced after the listing) stops being read at the cap.
+/// that runs past it anyway (an endpoint ignoring the range) is read to its
+/// end, kept only up to the cap, and reads as absent.
 pub(crate) fn read_declaration(bucket: &GatedBucket) -> DeclarationRead {
     use crate::session::cloud::without_url_userinfo;
 
@@ -221,9 +221,9 @@ pub(crate) fn read_declaration(bucket: &GatedBucket) -> DeclarationRead {
 
 /// One capped GET of [`DECLARATION_KEY`], with no listing first: the read
 /// a host makes when it expects the object to be there. A body that runs
-/// past [`MAX_DECLARATION_BYTES`] stops being read at the cap and reads
-/// as absent, as does a 404. A request that failed is `Err`, so the
-/// caller can ask again; [`unanswered_get`] words it.
+/// past [`MAX_DECLARATION_BYTES`] reads as absent, as does a 404. A request
+/// that failed is `Err`, so the caller can ask again; [`unanswered_get`]
+/// words it.
 pub(crate) fn get_declaration(bucket: &GatedBucket) -> Result<DeclarationRead, s3::error::S3Error> {
     Ok(match get_capped(bucket, DECLARATION_KEY)? {
         CappedRead::Body(bytes) => match parse_declaration(&bytes) {
@@ -241,8 +241,8 @@ pub(crate) fn get_declaration(bucket: &GatedBucket) -> Result<DeclarationRead, s
 /// One GET of `key` for the range of its first [`MAX_DECLARATION_BYTES`]
 /// bytes, never keeping more than that and one byte: the read of
 /// [`DECLARATION_KEY`] and of [`AUDIT_KEY`]. A body that runs past the cap
-/// (an endpoint ignoring the range) stops being read there and reads as
-/// absent, as does a 404. A request that failed is `Err`.
+/// (an endpoint ignoring the range) reads as absent, as does a 404. A
+/// request that failed is `Err`, one whose answer broke off included.
 pub(crate) fn get_capped(
     bucket: &GatedBucket,
     key: &str,
