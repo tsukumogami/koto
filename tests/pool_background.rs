@@ -10,10 +10,14 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/run_locks.rs"]
+mod run_locks;
 
 use assert_cmd::Command;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use run_locks::{wait_for_runner_exit, wait_until_free, HANG};
 
 // ---------------------------------------------------------------------------
 // harness
@@ -193,43 +197,6 @@ fn wait_for(path: &Path, limit: Duration) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-/// How long a wait for something that must happen may take. It only catches a
-/// hang: nothing is asserted about how fast the machine is.
-const HANG: Duration = Duration::from_secs(30);
-
-/// Whether another process holds an flock on `path`.
-fn held(path: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let file = std::fs::File::open(path).unwrap();
-    // SAFETY: flock on a descriptor this test owns; released on drop.
-    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
-}
-
-fn wait_until_free(lock: &Path) {
-    let started = Instant::now();
-    while held(lock) {
-        assert!(
-            started.elapsed() < HANG,
-            "a process still holds {}",
-            lock.display()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Wait until the runner has exited, so the next tick delivers the result.
-///
-/// `result.json` alone doesn't say that: the runner writes it, then exits, and
-/// holds `runner.lock` until it is gone. A tick in between reads the run as
-/// running, which is what koto means it to do. From the table in "Reading a
-/// run", docs/designs/current/DESIGN-host-resource-pools.md:
-///
-/// | Run directory | runner.lock | result.json | run.lock | Reads as |
-/// | present | held | any | any | running |
-fn wait_for_runner_exit(run_dir: &Path) {
-    wait_until_free(&run_dir.join("runner.lock"));
 }
 
 // ---------------------------------------------------------------------------
