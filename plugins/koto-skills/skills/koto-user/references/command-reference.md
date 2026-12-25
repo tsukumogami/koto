@@ -1398,7 +1398,7 @@ Says which session dispatched `<name>`, a workflow session or an anchor. Read-on
 
 A change adds an entry and rewrites none. No change and no `unknown` entry means the dispatcher never changed. `skipped anchors not checked` also appears when a start gave no `--process`, when you read on a machine the anchor wasn't created on (unless it began at `startup`), and when an anchor's log on this machine is damaged; stderr names that log.
 
-Under the cloud backend, `bucket not read` means the bucket couldn't be asked, so `origin` and `ties` are what this machine's copy shows and may be out of date. When the bucket answers but its list of links can't be read, the command exits 3 instead; run it again.
+Under the cloud backend, `bucket not read` means the bucket couldn't be asked, so `origin` and `ties` are what this machine's copy shows and may be out of date. For a session whose recorded home is another workspace the command exits 3 instead of answering from that copy. When the bucket answers but its list of links can't be read, the command exits 3 too; run it again.
 
 A `koto session link --dispatched-by` written after an anchor was created changes neither its origin nor the fleet walk; only the three record changes above do.
 

@@ -264,7 +264,9 @@ anchor's log already records; Key Interfaces has its shape.
   command exits 3, as it does for a log it can't read. When the bucket can't be
   asked at all, the command answers from this machine's copy, so a machine
   without network still gets one, and an `unknown` entry says `bucket not read`.
-  `origin` then reads as that copy has it.
+  `origin` then reads as that copy has it. A session whose recorded home is
+  another workspace is the exception: koto never answers for one from a copy it
+  couldn't check, so the command exits 3 there.
 - *No predecessor against one not known.* The creating event records how the
   session started. An anchor that began with `startup` and names no predecessor
   shows nothing. One that began any other way, or that was opened again after
@@ -642,9 +644,19 @@ environment trust the hook already extends.
 - Two machines with the same name, or one machine reading another sessions
   folder, count as the machine that created the anchor, so an earlier anchor
   the other one holds is missed.
-- Under the cloud backend, when only the listing of an anchor's dispatcher
-  fails, an older copy of that dispatcher's log can stand in, and the ties
-  don't say so.
+- A workflow session's dispatched-by link that couldn't be written leaves the
+  ties empty and `origin` at `none`, since the session's log isn't consulted.
+  When `koto init` can't write the link on its own machine it says so on stderr
+  and goes on; `koto session link <name> --dispatched-by <dispatcher>` writes
+  it, and the tie then reads `link of unknown kind`. When only the upload to the
+  bucket fails, `koto init` exits 3 with `push_owed`, and other machines miss the
+  link until this one next writes to the session, as `koto next` does.
+- Under the cloud backend, on a machine that didn't create the anchor, a copy
+  of a dispatcher's log that the machine already holds is compared as it is,
+  without asking the bucket. When that dispatcher joined the anchor's process
+  after the copy was made, and the anchor was opened by hand with
+  `--source startup`, the `skipped` succession is missing and the ties don't
+  say so.
 - A listing of the bucket another koto process on the machine made within the
   last seconds counts as asked, so a link another machine wrote since then is
   missing until the next read.

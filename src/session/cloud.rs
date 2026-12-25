@@ -7960,7 +7960,9 @@ impl CloudBackend {
     /// tell a key that isn't there from one it couldn't ask about: `false`
     /// when this host's copy stands in, because no request is sent for the
     /// session, it has no home, or its listing failed. A listing that shows a
-    /// manifest which can't be read is an error.
+    /// manifest which can't be read is an error. For a session of another
+    /// workspace the read of its log before this has already failed when the
+    /// bucket can't be asked.
     ///
     /// It asks what [`ContextStore::list_keys`] asks and keeps the answers, so
     /// a `list_keys` right after it sends nothing more.

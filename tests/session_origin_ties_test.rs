@@ -836,6 +836,23 @@ fn a_clear_beside_a_log_that_cant_be_read_names_no_predecessor() {
     );
 }
 
+/// The same when the log already names the process and its last start is
+/// still being written: what that line says isn't known yet.
+#[test]
+fn a_clear_beside_a_start_being_written_names_no_predecessor() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let manager = cleared_once(dir);
+    let path = log(dir, "anchor-manager-2");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(
+        "{\"seq\":4,\"timestamp\":\"2099-01-01T00:00:00.000Z\",\"type\":\"anchor_started\",\"payl",
+    );
+    std::fs::write(&path, text).unwrap();
+    open(dir, "manager-3", "clear", &manager, None);
+    assert_eq!(recorded_predecessor(dir, "anchor-manager-3"), None);
+}
+
 /// Resuming a conversation another process opened, inside a process that
 /// already had an anchor, puts both in one agent session: the resumed one
 /// leads back to the other, and so does what a `/clear` opens after it.
@@ -1688,6 +1705,72 @@ mod second_machine {
             };
             assert_eq!(got["origin"]["state"], state, "{name}");
         }
+    }
+
+    /// One of the two sessions read is enough to leave the list unknown: the
+    /// run asked about, or the anchor that holds it.
+    #[test]
+    fn a_bucket_that_answers_for_one_of_two_leaves_the_list_unknown() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, _) = homes(&s3);
+        open(&a, "manager-1", "startup", Some("anchor-lead"));
+        init(&a, "held", Some("anchor-manager-1"), &[]);
+        let known = "dispatch lead - -";
+        for (failing, want) in [
+            (None, vec![known]),
+            (Some("held"), vec![known, NOT_READ]),
+            (Some("anchor-manager-1"), vec![known, NOT_READ]),
+        ] {
+            if let Some(session) = failing {
+                let manifest = manifest(&s3, session);
+                let listed = manifest.strip_suffix("ctx/manifest.json").unwrap();
+                s3.fail("LIST", listed, 503);
+            }
+            // No listing another command made a moment ago stands in.
+            let out = a.run_env(
+                &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")],
+                &["session", "origin", "held"],
+            );
+            assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+            let got = out.json();
+            let got = shown(got["ties"].as_array().unwrap());
+            assert_eq!(got, want, "{failing:?} fails");
+            s3.clear_faults();
+        }
+    }
+
+    /// A session that records no workspace and that the bucket doesn't hold,
+    /// read from another directory: koto can't tell where to ask, so an
+    /// answer about the directory's own workspace doesn't count.
+    #[test]
+    fn a_session_of_no_known_workspace_leaves_the_list_unknown() {
+        let s3 = FakeS3::start(BUCKET);
+        let (mut a, b) = homes(&s3);
+        init(&a, "child", None, &["--dispatched-by", "coordinator"]);
+        let log = a
+            .home
+            .join(".koto/sessions/child")
+            .join("koto-child.state.jsonl");
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (header, events) = text.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(header).unwrap();
+        let origin = header.as_object_mut().unwrap().remove("origin");
+        assert!(origin.is_some(), "{header}");
+        std::fs::write(&log, format!("{header}\n{events}")).unwrap();
+        for key in s3.keys().iter().filter(|k| k.contains("/child/")) {
+            s3.remove(key);
+        }
+        a.ws = b._root.path().join("ws-elsewhere");
+        std::fs::create_dir_all(&a.ws).unwrap();
+        let out = a.run_env(
+            &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")],
+            &["session", "origin", "child"],
+        );
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(
+            shown(out.json()["ties"].as_array().unwrap()),
+            ["dispatch coordinator - -", NOT_READ]
+        );
     }
 
     /// `--offline` is for verbs that write, so it gives no list at all.

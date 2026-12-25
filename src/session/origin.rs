@@ -289,6 +289,10 @@ pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<Origin
         ..Reads::new(store)
     };
     let Found { via, origin } = origin_in(&reads, name)?;
+    // The ties list links straight from the store, not through `reads`, so
+    // they may list only sessions `origin_in` has asked the store about: the
+    // session itself, and the anchor it was answered through. Listing any
+    // other here would drop a bucket that couldn't be read without a word.
     let mut ties = match &via {
         None => own_ties(store, name)?,
         Some(anchor) => match reads.take_log(anchor) {
