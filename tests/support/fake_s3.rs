@@ -663,16 +663,11 @@ struct Reply {
     body: Vec<u8>,
 }
 
-/// An object's ETag, quoted as S3 sends it: a hash of its content (64-bit
-/// FNV-1a, which needs no dependency), so a changed object gets a new one
-/// in a listing, a GET, a HEAD and a PUT's reply alike.
+/// An object's ETag, quoted as S3 sends it: the MD5 of its content, so a
+/// changed object gets a new one in a listing, a GET, a HEAD and a PUT's
+/// reply alike.
 fn etag(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("\"{:016x}-{}\"", hash, bytes.len())
+    format!("\"{:x}\"", md5::compute(bytes))
 }
 
 impl Reply {

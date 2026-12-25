@@ -332,11 +332,13 @@ impl GatedBucket {
         self.ask("DELETE", path, move |b| b.delete_object(key))
     }
 
-    /// GET `path`.
+    /// GET `path`. An answer that isn't the whole object is an error: see
+    /// [`whole`].
     pub fn get_object<S: AsRef<str>>(&self, path: S) -> Result<ResponseData, S3Error> {
         let path = path.as_ref();
         let key = path.to_string();
         self.ask("GET", path, move |b| b.get_object(key))
+            .and_then(|response| whole(path, response))
     }
 
     /// GET bytes `start..=end` of `path` (to its end when `end` is `None`).
@@ -349,11 +351,11 @@ impl GatedBucket {
         let path = path.as_ref();
         let key = path.to_string();
         self.ask("GET", path, move |b| b.get_object_range(key, start, end))
+            .and_then(|response| whole(path, response))
     }
 
-    /// [`GatedBucket::get_object_range`], streamed into `writer`. With an
-    /// end time set the range is read whole first: `writer` is borrowed, so
-    /// it can't go to a thread koto may stop waiting for.
+    /// [`GatedBucket::get_object_range`], written to `writer`. The answer is
+    /// read to its end first, so `writer` gets nothing of one that broke off.
     pub fn get_object_range_to_writer<T, S>(
         &self,
         path: S,
@@ -366,11 +368,6 @@ impl GatedBucket {
         S: AsRef<str>,
     {
         nameable("GET", path.as_ref())?;
-        if self.until.get().is_none() {
-            return self
-                .inner
-                .get_object_range_to_writer(path, start, end, writer);
-        }
         let response = self.get_object_range(path, start, end)?;
         writer.write_all(response.bytes()).map_err(S3Error::Io)?;
         Ok(response.status_code())
@@ -545,6 +542,67 @@ fn admit_when(offline: bool, method: &str, key: &str) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// `response`, the answer to a GET of `key`, when all of its body came.
+///
+/// The client hands over whatever arrived before the connection closed, so
+/// a body shorter than the length the bucket announced is an error here, the
+/// kind a dropped connection gives.
+///
+/// Without a `Content-Length` the body was sent in chunks, whose missing end
+/// the client reports, or up to wherever the connection closed, and the
+/// client drops the header that tells them apart. So it has to be shown
+/// whole: a 206 by the length its `Content-Range` covers, any other answer by
+/// an `ETag` that is its MD5. One that can't be is an error too.
+fn whole(key: &str, response: ResponseData) -> Result<ResponseData, S3Error> {
+    let headers = response.headers();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    let status = response.status_code();
+    let announced = match header("content-length").and_then(|n| n.parse::<u64>().ok()) {
+        None if status == 206 => header("content-range").and_then(span),
+        length => length,
+    };
+    // The client neither asks for nor unpacks a compressed answer, so the
+    // length announced is that of the bytes koto gets.
+    let received = response.bytes().len() as u64;
+    let broken = match announced {
+        Some(announced) if received >= announced => return Ok(response),
+        Some(announced) => {
+            format!("broke off after {received} of the {announced} bytes the bucket announced")
+        }
+        None if status == 204 || (status != 206 && hashes_to(&response, header("etag"))) => {
+            return Ok(response)
+        }
+        None => "came without a length, so koto can't tell whether it is whole".to_string(),
+    };
+    Err(S3Error::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        format!("the answer to the S3 GET of {key} {broken}"),
+    )))
+}
+
+/// Whether `etag`, less its quotes, is the MD5 of `response`'s body. One of
+/// another form, weak or of a multipart upload, never is.
+fn hashes_to(response: &ResponseData, etag: Option<&str>) -> bool {
+    let hash = format!("{:x}", md5::compute(response.bytes()));
+    etag.is_some_and(|tag| tag.trim_matches('"').eq_ignore_ascii_case(&hash))
+}
+
+/// How many bytes a `Content-Range` of `bytes <first>-<last>/<size>` covers.
+fn span(range: &str) -> Option<u64> {
+    let (first, last) = range
+        .strip_prefix("bytes ")?
+        .split_once('/')?
+        .0
+        .split_once('-')?;
+    let (first, last) = (first.parse::<u64>().ok()?, last.parse::<u64>().ok()?);
+    last.checked_sub(first)?.checked_add(1)
+}
+
 fn refused(what: String, reason: &str) -> S3Error {
     S3Error::Io(std::io::Error::other(WriteRefused {
         what,
@@ -604,14 +662,200 @@ mod tests {
         assert!(write_refusal(&S3Error::Io(std::io::Error::other("reset"))).is_none());
     }
 
-    /// A handle on an endpoint that takes connections and never answers,
-    /// with how many it has taken.
-    fn silent() -> (GatedBucket, Arc<AtomicUsize>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    /// A handle on the endpoint `listener` serves.
+    fn handle(listener: &std::net::TcpListener) -> GatedBucket {
         let region = s3::Region::Custom {
             region: "us-east-1".into(),
             endpoint: format!("http://{}", listener.local_addr().unwrap()),
         };
+        let credentials =
+            s3::creds::Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
+        let bucket = Bucket::new("b", region, credentials)
+            .unwrap()
+            .with_path_style();
+        GatedBucket::new(bucket)
+    }
+
+    /// A handle on an endpoint that sends `reply` to every request and
+    /// closes the connection.
+    fn answering(reply: &'static str) -> GatedBucket {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = handle(&listener);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let request = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = request
+                    .lines()
+                    .map_while(Result::ok)
+                    .find(|line| line.is_empty());
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        bucket
+    }
+
+    /// The body each kind of read of `k` gets from `bucket`: the object, a
+    /// range of it, and that range written to a writer.
+    fn reads(bucket: &GatedBucket) -> [Result<Vec<u8>, S3Error>; 3] {
+        let mut sink = Vec::new();
+        let written = bucket.get_object_range_to_writer("k", 0, Some(9), &mut sink);
+        [
+            bucket.get_object("k").map(|r| r.bytes().to_vec()),
+            bucket
+                .get_object_range("k", 0, Some(9))
+                .map(|r| r.bytes().to_vec()),
+            written.map(|_| sink),
+        ]
+    }
+
+    #[test]
+    fn an_answer_that_came_whole_is_read() {
+        for (reply, body) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", "abc"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", ""),
+            // A range that runs past the object's end.
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/3\r\n\
+                 Content-Length: 3\r\n\r\nabc",
+                "abc",
+            ),
+            // Without a length, shown whole by the ETag or by the range.
+            (
+                "HTTP/1.1 200 OK\r\nETag: \"900150983cd24fb0d6963f7d28e17f72\"\r\n\r\nabc",
+                "abc",
+            ),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/9\r\n\r\nabc",
+                "abc",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                 ETag: \"900150983cd24fb0d6963f7d28e17f72\"\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                "abc",
+            ),
+            (
+                "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\
+                 Content-Range: bytes 0-2/9\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                "abc",
+            ),
+            ("HTTP/1.1 204 No Content\r\n\r\n", ""),
+        ] {
+            for read in reads(&answering(reply)) {
+                assert_eq!(read.unwrap(), body.as_bytes(), "{reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_that_broke_off_is_a_failed_read() {
+        use crate::session::cloud::is_transient;
+        for (reply, why) in [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc",
+                "broke off after 3 of the 5 bytes",
+            ),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/5\r\n\
+                 Content-Length: 5\r\n\r\nabc",
+                "broke off after 3 of the 5 bytes",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n",
+                "broke off after 0 of the 5 bytes",
+            ),
+            ("HTTP/1.1 200 OK\r\n\r\nabc", "came without a length"),
+            (
+                "HTTP/1.1 200 OK\r\nETag: \"900150983cd24fb0d6963f7d28e17f72\"\r\n\r\nab",
+                "came without a length",
+            ),
+            // An ETag that isn't a plain MD5 shows nothing.
+            (
+                "HTTP/1.1 200 OK\r\nETag: W/\"900150983cd24fb0d6963f7d28e17f72\"\r\n\r\nabc",
+                "came without a length, so koto can't tell whether it is whole",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                 ETag: \"900150983cd24fb0d6963f7d28e17f72-3\"\r\n\r\n3\r\nabc\r\n0\r\n\r\n",
+                "came without a length, so koto can't tell whether it is whole",
+            ),
+            // A range is measured by a 206's `Content-Range` alone.
+            (
+                "HTTP/1.1 200 OK\r\nContent-Range: bytes 0-2/3\r\n\r\nabc",
+                "came without a length",
+            ),
+            (
+                "HTTP/1.1 206 Partial Content\r\n\
+                 ETag: \"900150983cd24fb0d6963f7d28e17f72\"\r\n\r\nabc",
+                "came without a length",
+            ),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-4/9\r\n\r\nabc",
+                "broke off after 3 of the 5 bytes",
+            ),
+        ] {
+            for read in reads(&answering(reply)) {
+                let e = read.unwrap_err();
+                assert!(matches!(e, S3Error::Io(_)), "{reply}: {e}");
+                assert!(e.to_string().contains(why), "{reply}: {e}");
+                assert!(is_transient(&e), "{reply}: {e}");
+                assert!(!is_cut_off(&e) && write_refusal(&e).is_none(), "{reply}");
+            }
+        }
+    }
+
+    #[test]
+    fn chunks_without_their_end_are_a_failed_read() {
+        for reply in [
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+             ETag: \"900150983cd24fb0d6963f7d28e17f72\"\r\n\r\n2\r\nab\r\n",
+            "HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\
+             Content-Range: bytes 0-2/9\r\n\r\n2\r\nab\r\n",
+        ] {
+            for read in reads(&answering(reply)) {
+                assert!(read.is_err(), "{reply}");
+            }
+        }
+    }
+
+    /// A HEAD announces the object's length and carries no body.
+    #[test]
+    fn a_head_is_answered_without_a_body() {
+        let bucket = answering("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n");
+        let (head, status) = bucket.head_object("k").unwrap();
+        assert_eq!((head.content_length, status), (Some(5), 200));
+    }
+
+    #[test]
+    fn an_error_status_stays_one() {
+        for (reply, status) in [
+            (
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
+                416,
+            ),
+            ("HTTP/1.1 404 Not Found\r\n\r\nno such key", 404),
+            ("HTTP/1.1 304 Not Modified\r\n\r\n", 304),
+            // Its own body broke off.
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 11\r\n\r\nno such",
+                404,
+            ),
+        ] {
+            for read in reads(&answering(reply)) {
+                let e = read.unwrap_err();
+                assert!(
+                    matches!(e, S3Error::HttpFailWithBody(s, _) if s == status),
+                    "{reply}: {e}"
+                );
+            }
+        }
+    }
+
+    /// A handle on an endpoint that takes connections and never answers,
+    /// with how many it has taken.
+    fn silent() -> (GatedBucket, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = handle(&listener);
         let taken = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&taken);
         std::thread::spawn(move || {
@@ -621,12 +865,7 @@ mod tests {
                 open.push(stream);
             }
         });
-        let credentials =
-            s3::creds::Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
-        let bucket = Bucket::new("b", region, credentials)
-            .unwrap()
-            .with_path_style();
-        (GatedBucket::new(bucket), taken)
+        (bucket, taken)
     }
 
     #[test]

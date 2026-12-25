@@ -184,6 +184,17 @@ impl Machines {
             .count()
     }
 
+    /// The exit code of `koto status` on machine b when the bucket answers
+    /// the read of the log with an error status.
+    fn code_of_a_refused_read(&self) -> Option<i32> {
+        self.s3.fail("GET", &self.log_key(), 500);
+        let out = self.run("b", &["status", WF]);
+        assert!(text(&out).contains("fetching it failed"), "{}", text(&out));
+        assert_ne!(out.status.code(), Some(0), "{}", text(&out));
+        self.s3.clear_faults();
+        out.status.code()
+    }
+
     fn log_reads(&self) -> usize {
         let key = self.log_key();
         self.s3
@@ -255,6 +266,7 @@ fn a_cut_log_is_a_failed_read(cut: Cut, with_copy: bool) {
     let whole = m.bucket_log();
     let before = m.copy_on_b();
     assert_eq!(before[0].is_some(), with_copy);
+    let failed = m.code_of_a_refused_read();
 
     let keep = cut.keep(&whole, lines(&whole) - 2);
     m.s3.cut_body(&m.log_key(), 0, keep);
@@ -267,7 +279,7 @@ fn a_cut_log_is_a_failed_read(cut: Cut, with_copy: bool) {
         whole.len(),
         text(&out)
     );
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    assert_eq!(out.status.code(), failed, "{}", text(&out));
     assert!(m.copy_on_b() == before, "a file changed: {}", text(&out));
 
     m.s3.clear_faults();
@@ -418,33 +430,36 @@ fn a_cut_context_value_is_a_failed_read() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), value);
 }
 
-/// An answer that announces no length and isn't sent in chunks can't be told
-/// from one that broke off, so it's a failed read. One sent in chunks says
-/// where it ends, and is read, or fails when its end never comes.
+/// An answer that announces no length is read when its bytes hash to the
+/// object's ETag, whether it was sent in chunks or not. One that broke off
+/// doesn't, and is a failed read.
 #[test]
-fn an_answer_without_a_length_is_read_only_in_chunks() {
-    let m = Machines::new();
-    let whole = m.bucket_log();
-    let key = m.log_key();
+fn an_answer_without_a_length_is_read_only_when_whole() {
+    for in_chunks in [false, true] {
+        let m = Machines::new();
+        let whole = m.bucket_log();
+        let key = m.log_key();
+        let failed = m.code_of_a_refused_read();
+        if in_chunks {
+            m.s3.send_chunked(&key);
+        } else {
+            m.s3.drop_length(&key);
+        }
+        m.s3.cut_body(&key, 0, whole.len() / 2);
+        let out = m.run("b", &["status", WF]);
+        assert_eq!(out.status.code(), failed, "{}", text(&out));
+        assert!(text(&out).contains("fetching it failed"), "{}", text(&out));
+        assert!(m.local_log("b").is_none());
 
-    m.s3.drop_length(&key);
-    let out = m.run("b", &["status", WF]);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
-    assert!(text(&out).contains("fetching it failed"), "{}", text(&out));
-    assert!(m.local_log("b").is_none());
-
-    m.s3.clear_faults();
-    m.s3.send_chunked(&key);
-    m.s3.cut_body(&key, 0, whole.len() / 2);
-    let out = m.run("b", &["status", WF]);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
-    assert!(text(&out).contains("fetching it failed"), "{}", text(&out));
-    assert!(m.local_log("b").is_none());
-
-    m.s3.clear_faults();
-    m.s3.send_chunked(&key);
-    m.ok("b", &["status", WF]);
-    assert_eq!(m.local_log("b"), Some(whole));
+        m.s3.clear_faults();
+        if in_chunks {
+            m.s3.send_chunked(&key);
+        } else {
+            m.s3.drop_length(&key);
+        }
+        m.ok("b", &["status", WF]);
+        assert_eq!(m.local_log("b"), Some(whole));
+    }
 }
 
 /// The name-index entry of a session no state object backs.

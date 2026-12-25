@@ -971,6 +971,13 @@ to `0.9.x`).
 
 ### Fixed
 
+- **An answer from the bucket that breaks off is now a failed read
+  ([koto#1246](https://github.com/tsukumogami/koto/issues/1246)).** koto
+  compares what arrived with the length the bucket announced, and a shorter
+  body fails the read with the message and exit code of any other failed read.
+  koto now also refuses an answer without a length when nothing shows that it's
+  whole: neither its `Content-Range` nor an `ETag` that is its MD5. That can
+  affect a store that sends objects in chunks.
 - **`koto decisions open` names the records it can't read
   ([koto#1231](https://github.com/tsukumogami/koto/issues/1231)).** A record
   of a session in the tree that is damaged, over the size limit or can't be
