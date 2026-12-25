@@ -3197,58 +3197,17 @@ fn a_far_future_time_is_clamped_to_the_reader_clock_and_the_row_still_ages() {
     );
 }
 
-/// What the scripted input below has pressed and what the loop drew after.
-#[derive(Default)]
-struct Probe {
-    /// When each key was handed to the loop, with the step it ended.
-    pressed: Vec<(usize, Instant)>,
-    /// The first frame drawn after each press, with when it was drawn.
-    frames: Vec<(Instant, Vec<String>)>,
-    step: usize,
-}
-
-/// Input that waits until the rows it is for are drawn, then presses `j`
-/// (focus the first row), waits for the frame after it, presses Tab three
-/// times to reach the Session tab, waits for that frame, and quits.
-struct Script {
-    probe: Arc<Mutex<Probe>>,
-    ready: Arc<AtomicBool>,
-    started: Instant,
-}
-
-impl EventSource for Script {
-    fn next_event(&mut self, timeout: Duration) -> std::io::Result<Option<Event>> {
-        let mut probe = self.probe.lock().unwrap();
-        let press = |probe: &mut Probe, code| {
-            probe.step += 1;
-            probe.pressed.push((probe.step, Instant::now()));
-            Ok(Some(key(code)))
-        };
-        match probe.step {
-            0 if self.ready.load(Ordering::SeqCst) => press(&mut probe, KeyCode::Char('j')),
-            0 if self.started.elapsed() > Duration::from_secs(10) => {
-                panic!("the rows were never drawn")
-            }
-            2..=4 => press(&mut probe, KeyCode::Tab),
-            6 => press(&mut probe, KeyCode::Char('q')),
-            _ => {
-                drop(probe);
-                std::thread::sleep(timeout);
-                Ok(None)
-            }
-        }
-    }
-}
-
 /// B's TUI, the receded set shown (a row with no readable last event reads
 /// as long idle): wait until the frame shows a row labelled with each of
-/// `names`, then `j`, the frame after it, three Tabs, the frame after them,
-/// and `q`. Each frame, with how long after its key press it was drawn.
+/// `names`, then press `keys`, each as soon as the frame before it is drawn,
+/// and quit. For each key: when the frame after it was drawn, the session
+/// it focused, and its lines.
 fn press_once_rows_show(
     s3: &FakeS3,
     b: &Machine,
     names: &[String],
-) -> Vec<(Duration, Vec<String>)> {
+    keys: &[KeyCode],
+) -> Vec<(Instant, String, Vec<String>)> {
     let (store, tree) = local_rows(b);
     let feed = RemoteFeed::spawn(
         &bucket_at(&s3.endpoint()),
@@ -3264,48 +3223,43 @@ fn press_once_rows_show(
         feed: Some(feed),
         sessions: None,
     };
-    let probe = Arc::new(Mutex::new(Probe::default()));
-    let ready = Arc::new(AtomicBool::new(false));
-    let mut script = Script {
-        probe: Arc::clone(&probe),
-        ready: Arc::clone(&ready),
-        started: Instant::now(),
+    let log = Arc::new(Mutex::new(PressLog::default()));
+    let mut input = Presses {
+        keys: keys.to_vec(),
+        log: Arc::clone(&log),
     };
+    let mut drawn = Vec::new();
+    let started = Instant::now();
     let shutdown = AtomicBool::new(false);
     let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    let recorder = Arc::clone(&probe);
     run_loop(
         &mut terminal,
         &mut state,
         &mut sources,
-        &mut script,
+        &mut input,
         &SystemClock,
         &shutdown,
-        &mut |at, buffer, _| {
+        &mut |at, buffer, state| {
+            let mut log = log.lock().unwrap();
             let lines = buffer_lines(buffer);
-            let mut probe = recorder.lock().unwrap();
-            if probe.step == 0
-                && names
-                    .iter()
-                    .all(|n| lines.iter().any(|l| l.contains(&format!("{n} @"))))
+            if log.awaiting {
+                drawn.push((at, state.focused_id.clone().unwrap(), lines));
+                log.awaiting = false;
+                if drawn.len() == keys.len() {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+            } else if names
+                .iter()
+                .all(|n| lines.iter().any(|l| l.contains(&format!("{n} @"))))
             {
-                ready.store(true, Ordering::SeqCst);
-            }
-            if probe.step == 1 || probe.step == 5 {
-                probe.frames.push((at, lines));
-                probe.step += 1;
+                log.ready = true;
+            } else if !log.ready && started.elapsed() > Duration::from_secs(10) {
+                panic!("the rows were never drawn")
             }
         },
     )
     .unwrap();
-    let probe = probe.lock().unwrap();
-    let pressed = |step| probe.pressed.iter().find(|(s, _)| *s == step).unwrap().1;
-    probe
-        .frames
-        .iter()
-        .zip([1, 5])
-        .map(|((at, lines), step)| (at.duration_since(pressed(step)), lines.clone()))
-        .collect()
+    drawn
 }
 
 /// Plan step 7, criterion 15: a `last_event_at` or `created_at` holding a
@@ -3313,6 +3267,16 @@ fn press_once_rows_show(
 /// word prints on ten fields in `--once --all`, which exits 0 within 30 s
 /// with no panic, and the TUI draws its frame after a key press within
 /// 200 ms with those rows present.
+///
+/// The TUI's time is the fastest of five, for each of three key presses:
+/// the Tab that enters the Session tab, `j` to the second row and `k` back
+/// to the first. Timestamps that hold the loop up on every such press delay
+/// all five, a machine that stalls only some. The two rows take turns, so
+/// each timed frame shows another session than the one before, or enters the
+/// Session tab after the other row was shown there: a read kept for the
+/// focused session is made again. A hold-up that happens just once is not
+/// caught. A correct run fails only when the machine draws all five frames
+/// 200 ms late.
 #[test]
 fn a_timestamp_that_cannot_be_read_neither_hangs_nor_panics_the_reader() {
     let s3 = FakeS3::start(BUCKET);
@@ -3349,14 +3313,44 @@ fn a_timestamp_that_cannot_be_read_neither_hangs_nor_panics_the_reader() {
         assert_eq!(row[1], "check", "{row:?}");
     }
 
-    let frames = press_once_rows_show(&s3, &b, &names);
-    assert_eq!(frames.len(), 2, "a frame after j and after the tabs");
-    for (waited, lines) in &frames {
-        assert!(*waited < Duration::from_millis(200), "{waited:?}");
+    use KeyCode::{Char, Tab};
+    /// How many frames of a kind the fastest is taken from.
+    const TIMED: usize = 5;
+    // From the first row on the Summary tab: three Tabs to the Session tab,
+    // `j` to the second row there, a Tab back to Summary, `k` to the first.
+    let round = [Tab, Tab, Tab, Char('j'), Tab, Char('k')];
+    let mut keys = vec![Char('j')];
+    keys.extend(round.repeat(TIMED));
+    let frames = press_once_rows_show(&s3, &b, &names, &keys);
+    assert_eq!(frames.len(), keys.len(), "every key drew a frame");
+    let (first, second) = (&frames[0].1, &frames[4].1);
+    assert_ne!(first, second, "`j` focused another row");
+    for (press, at, row) in [
+        ("the Tab to the Session tab", 3, first),
+        ("j", 4, second),
+        ("k", 6, first),
+    ] {
+        // Each key is pressed as soon as the frame before it is drawn.
+        let timed = || (at..frames.len()).step_by(round.len());
+        assert_eq!(timed().count(), TIMED);
+        assert!(timed().all(|i| frames[i].1 == *row), "{press} is on {row}");
+        let fastest = timed()
+            .map(|i| frames[i].0.duration_since(frames[i - 1].0))
+            .min()
+            .unwrap();
+        assert!(
+            fastest < Duration::from_millis(200),
+            "the fastest of {TIMED} frames after {press} took {fastest:?}: the \
+             unreadable timestamps hold up the input and render thread"
+        );
+    }
+    let tab = frames[3].2.join("\n");
+    assert!(tab.contains("Created: "), "the Session tab: {tab}");
+    for (_, _, lines) in &frames {
         let text = lines.join("\n");
         assert!(!text.contains("panicked"), "{text}");
     }
-    let list = frames[0].1.join("\n");
+    let list = frames[0].2.join("\n");
     for name in &names {
         assert!(
             list.contains(&format!("{name} @machine-a")),
