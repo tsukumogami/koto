@@ -1,0 +1,577 @@
+//! `koto decisions open --at` over sessions this machine holds (koto#1250):
+//! a copy the bucket confirms is read from disk, and anything else is read
+//! from the bucket or named in `unread`. Each case checks the listing and
+//! `--gate`.
+//!
+//! Every test uses scratch homes against the in-process endpoint of
+//! `support/fake_s3.rs`. Another machine's write is made by a real koto
+//! command, after which this machine's directory is put back as it was.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+use fake_s3::FakeS3;
+use fleet_home::*;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// One home holding `top` and `child`: an anchor `top` dispatched, or a
+/// workflow it holds.
+struct Here {
+    s3: FakeS3,
+    a: Home,
+    top: String,
+    child: String,
+    prefix: String,
+}
+
+fn here() -> Here {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let top = a.anchor("top", &[]);
+    let child = a.child_of("child", &top, &a, &s3);
+    let prefix = prefix_of(&s3, &a, &child);
+    Here {
+        s3,
+        a,
+        top,
+        child,
+        prefix,
+    }
+}
+
+/// [`here`], with a workflow `top` holds as the child.
+fn here_held() -> Here {
+    let mut h = here();
+    h.child = "job".to_string();
+    h.a.held(&h.child, &h.top);
+    h
+}
+
+impl Here {
+    fn dir(&self) -> PathBuf {
+        session_dir(&self.a, &self.child)
+    }
+
+    /// The bucket prefix every object of the child sits under.
+    fn root(&self) -> String {
+        format!("{}/{}/", self.prefix, self.child)
+    }
+
+    fn state_key(&self) -> String {
+        format!("{}koto-{}.state.jsonl", self.root(), self.child)
+    }
+
+    fn part(&self) -> String {
+        format!("{}/{}", self.prefix, self.child)
+    }
+
+    /// Run `write` as another machine would: what it puts in the bucket
+    /// stays, and this machine's directory of the child doesn't change.
+    fn elsewhere<T>(&self, write: impl FnOnce(&Here) -> T) -> T {
+        let kept = tempfile::TempDir::new().unwrap();
+        let copy = kept.path().join("copy");
+        copy_dir(&self.dir(), &copy);
+        let out = write(self);
+        std::fs::remove_dir_all(self.dir()).unwrap();
+        copy_dir(&copy, &self.dir());
+        out
+    }
+
+    fn gate(&self) -> (Option<i32>, Value) {
+        let out = self.a.run(&[
+            "decisions",
+            "open",
+            "--person",
+            "owner",
+            "--at",
+            &self.top,
+            "--gate",
+        ]);
+        (out.code, out.json())
+    }
+
+    fn fetched(&self, key: &str) -> bool {
+        self.s3
+            .requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.list_prefix.is_none() && r.key == key)
+    }
+
+    /// The child is read from the bucket: its state file is fetched, and
+    /// when that fails it is named unread and the gate doesn't pass.
+    fn assert_read_from_the_bucket(&self) {
+        self.s3.clear_requests();
+        let read = self.a.fleet_read(&self.top);
+        assert!(unread(&read).is_empty(), "{read}");
+        assert!(self.fetched(&self.state_key()), "the local copy was used");
+
+        self.s3.fail("GET", &self.state_key(), 500);
+        self.assert_unread();
+        self.s3.clear_faults();
+    }
+
+    /// The child is named unread and the gate doesn't pass because of it.
+    fn assert_unread(&self) -> Value {
+        let read = self.a.fleet_read(&self.top);
+        assert!(names(&read["unread"], &self.part()), "{read}");
+        let (code, verdict) = self.gate();
+        assert_eq!(code, Some(1), "{verdict}");
+        assert!(names(&verdict["unknown"], &self.part()), "{verdict}");
+        read
+    }
+
+    /// The child is read, nothing is unread, and its state file wasn't
+    /// fetched.
+    fn assert_read_from_disk(&self) -> Value {
+        self.s3.clear_requests();
+        let read = self.a.fleet_read(&self.top);
+        assert_eq!(read["unread"], json!([]), "{read}");
+        assert!(
+            !self.fetched(&self.state_key()),
+            "the state file was fetched"
+        );
+        read
+    }
+
+    /// Put objects of no session's kind under the child, so that a listing
+    /// of it takes more than one page and its log is on a later one.
+    fn fill_a_page(&self) {
+        for i in 0..1000 {
+            self.s3.put(&format!("{}ctx/a-{i:04}", self.root()), b"x");
+        }
+    }
+
+    /// The one object of the child in the bucket whose key holds `id`.
+    fn record_key(&self, id: &str) -> String {
+        let keys = self.s3.keys_under(&self.root());
+        let found: Vec<String> = keys.into_iter().filter(|k| k.contains(id)).collect();
+        assert_eq!(found.len(), 1, "{id}: {found:?}");
+        found[0].clone()
+    }
+
+    /// Another machine working in the same workspace directory.
+    fn other_machine(&self) -> Home {
+        let mut b = Home::new(&self.s3, "machine-b");
+        b.ws = self.a.ws.clone();
+        // The compiled templates are at the same place on both machines.
+        let cache = self.a.home.join(".koto/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(b.home.join(".koto")).unwrap();
+        std::os::unix::fs::symlink(&cache, b.home.join(".koto/cache")).unwrap();
+        b
+    }
+}
+
+fn session_dir(home: &Home, name: &str) -> PathBuf {
+    home.home.join(".koto/sessions").join(name)
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), dest).unwrap();
+        }
+    }
+}
+
+/// Whether one of `parts` (an `unread` or `unknown` list) is about `part`.
+fn names(parts: &Value, part: &str) -> bool {
+    parts
+        .as_array()
+        .unwrap_or_else(|| panic!("not a list: {parts}"))
+        .iter()
+        .any(|u| u["part"].as_str().is_some_and(|p| p.contains(part)))
+}
+
+#[test]
+fn a_tree_held_here_is_listed_whole_from_a_slow_bucket() {
+    const CHILDREN: usize = 48;
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let top = a.anchor("top", &[]);
+    let children: Vec<String> = (0..CHILDREN)
+        .map(|i| a.child_of(&format!("child-{i}"), &top, &a, &s3))
+        .collect();
+    let mut asked: Vec<String> = [0, CHILDREN / 2, CHILDREN - 1]
+        .iter()
+        .map(|&i| a.raise(&children[i], &format!("question {i}"), "person:owner"))
+        .collect();
+
+    s3.set_latency(Duration::from_millis(1500));
+    s3.clear_requests();
+    let started = Instant::now();
+    let read = a.fleet_read(&top);
+    eprintln!(
+        "{CHILDREN} children: {} requests in {:?}",
+        s3.requests().len(),
+        started.elapsed()
+    );
+    assert_eq!(
+        read["unread"],
+        json!([]),
+        "every open question is listed and `unread` is empty: {read}"
+    );
+    let mut listed = identities(&read);
+    listed.sort();
+    asked.sort();
+    assert_eq!(listed, asked);
+}
+
+#[test]
+fn a_confirmed_copy_is_read_from_disk_and_the_gate_can_pass() {
+    let h = here();
+    h.assert_read_from_disk();
+    let (code, verdict) = h.gate();
+    assert_eq!(code, Some(0), "{verdict}");
+    assert_eq!(verdict["pass"], true, "{verdict}");
+}
+
+#[test]
+fn a_session_another_machine_continued_is_read_from_the_bucket() {
+    let h = here();
+    let asked = h.elsewhere(|h| h.a.raise(&h.child, "continued", "person:owner"));
+    // The other machine's log is longer too.
+    let mut log = h.s3.object(&h.state_key()).unwrap();
+    let last = log.iter().rposition(|b| *b == b'\n').unwrap();
+    log.truncate(last + 1);
+    log.push(b'\n');
+    h.s3.put(&h.state_key(), &log);
+
+    assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
+    assert_eq!(h.gate().0, Some(1));
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_record_another_machine_added_is_listed_though_the_log_is_unchanged() {
+    let h = here();
+    let log = h.s3.object(&h.state_key()).unwrap();
+    let asked = h.elsewhere(|h| h.a.raise(&h.child, "added", "person:owner"));
+    h.s3.put(&h.state_key(), &log);
+
+    assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
+    assert_eq!(h.gate().0, Some(1));
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_copy_this_machine_still_owes_a_push_of_isnt_confirmed() {
+    let h = here();
+    let path = h.dir().join(format!("koto-{}.state.jsonl", h.child));
+    let mut log = std::fs::read(&path).unwrap();
+    log.push(b'\n');
+    std::fs::write(&path, log).unwrap();
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn an_equal_etag_with_a_shorter_local_file_isnt_confirmed() {
+    let h = here();
+    let path = h.dir().join(format!("koto-{}.state.jsonl", h.child));
+    let mut log = std::fs::read(&path).unwrap();
+    log.pop();
+    std::fs::write(&path, &log).unwrap();
+    // The stamp describes the shorter file, so only the listed size differs.
+    let stamp_path = h.dir().join("cloud-sync.json");
+    let mut stamp: Value = serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    stamp["state_len"] = json!(log.len());
+    stamp["state_sha256"] = json!(hex::encode(Sha256::digest(&log)));
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_child_known_only_from_the_bucket_is_read_there() {
+    let p = pair();
+    let asked = p.b.raise(&p.child, "elsewhere", "person:owner");
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [asked]);
+    assert_eq!(read["items"][0]["machine"], "machine-b");
+    assert_eq!(read["unread"], json!([]));
+}
+
+#[test]
+fn a_session_whose_listing_breaks_off_is_named_on_this_machine() {
+    let h = here();
+    h.s3.garble_listing(&h.root());
+    let read = h.a.fleet_read(&h.top);
+    let named: Vec<&Value> = unread(&read)
+        .iter()
+        .filter(|u| u["part"].as_str().is_some_and(|p| p.contains(&h.part())))
+        .collect();
+    assert!(!named.is_empty(), "{read}");
+    assert!(named.iter().all(|u| u["machine"] == "machine-a"), "{read}");
+    let (code, verdict) = h.gate();
+    assert_eq!(code, Some(1), "{verdict}");
+}
+
+#[test]
+fn a_bucket_that_doesnt_answer_leaves_local_questions_listed_and_the_gate_failing() {
+    let h = here();
+    let asked = h.a.raise(&h.child, "here", "person:owner");
+    h.s3.fail_all(500);
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked]);
+    assert!(
+        unread(&read)
+            .iter()
+            .any(|u| u["machine"] == "machine-a" && u["part"] == h.part().as_str()),
+        "{read}"
+    );
+    assert_eq!(h.gate().0, Some(1));
+}
+
+#[test]
+fn a_record_that_doesnt_answer_after_the_listing_did_fails_the_gate() {
+    let h = here();
+    // An attempt asks nobody anything, so only the read can fail the gate.
+    let attempt = h.a.attempt(&h.child, "later", None);
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    // The bucket's record differs from the one here, at the same length.
+    let key = h.record_key(attempt.rsplit(':').next().unwrap());
+    let ours = String::from_utf8(h.s3.object(&key).unwrap()).unwrap();
+    let theirs = ours.replace("could not decide later", "could not decide other");
+    assert_ne!(ours, theirs);
+    assert_eq!(ours.len(), theirs.len());
+    h.s3.put(&key, theirs.as_bytes());
+    h.s3.fail("GET", &key, 500);
+    h.assert_unread();
+}
+
+#[test]
+fn a_session_listed_over_two_pages_is_confirmed_by_both() {
+    let h = here();
+    h.fill_a_page();
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    let log = h.s3.object(&h.state_key()).unwrap();
+    let asked = h.elsewhere(|h| h.a.raise(&h.child, "added", "person:owner"));
+    h.s3.put(&h.state_key(), &log);
+    assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_listing_that_ends_at_its_first_page_counts_as_not_read() {
+    for truncated in [true, false] {
+        let h = here();
+        h.fill_a_page();
+        h.s3.end_listing(&h.root(), truncated);
+        let read = h.assert_unread();
+        let ours: Vec<&Value> = unread(&read)
+            .iter()
+            .filter(|u| u["part"] == h.part().as_str())
+            .collect();
+        assert_eq!(ours.len(), 1, "truncated={truncated}: {read}");
+        assert_eq!(ours[0]["machine"], "machine-a", "{read}");
+        let reason = ours[0]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("the listing ended before its last page"),
+            "truncated={truncated}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn a_session_that_fills_its_last_page_exactly_is_confirmed() {
+    let h = here();
+    let held = h.s3.keys_under(&h.root()).len();
+    for i in held..1000 {
+        h.s3.put(&format!("{}ctx/a-{i:04}", h.root()), b"x");
+    }
+    assert_eq!(h.s3.keys_under(&h.root()).len(), 1000);
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+}
+
+#[test]
+fn an_entry_not_yet_pushed_counts_though_the_log_is_the_buckets() {
+    let h = here();
+    let asked = h.a.raise(&h.child, "closed here", "person:owner");
+    let before = h.s3.keys_under(&h.root());
+    let id = asked.rsplit('/').next().unwrap();
+    h.a.ok(&[
+        "decisions",
+        "answer",
+        &h.child,
+        id,
+        "--in",
+        &h.child,
+        "--outcome",
+        "withdrawn",
+        "--reason",
+        "settled here",
+        "--by",
+        "session",
+    ]);
+    // The bucket never took the entry; the logs are the same on both sides.
+    let added: Vec<String> =
+        h.s3.keys_under(&format!("{}ctx/", h.root()))
+            .into_iter()
+            .filter(|k| !before.contains(k))
+            .collect();
+    assert!(!added.is_empty());
+    for key in added {
+        h.s3.remove(&key);
+    }
+    let log = std::fs::read(h.dir().join(format!("koto-{}.state.jsonl", h.child))).unwrap();
+    assert_eq!(h.s3.object(&h.state_key()).unwrap(), log);
+
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), Vec::<String>::new(), "{read}");
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_held_workflow_is_read_from_disk_until_another_machine_goes_on() {
+    let h = here_held();
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+    let asked = h.a.raise(&h.child, "here", "person:owner");
+    assert_eq!(identities(&h.assert_read_from_disk()), [asked.clone()]);
+
+    let theirs = h.elsewhere(|h| h.a.raise(&h.child, "elsewhere", "person:owner"));
+    let mut listed = identities(&h.a.fleet_read(&h.top));
+    listed.sort();
+    let mut all = [asked, theirs];
+    all.sort();
+    assert_eq!(listed, all);
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_session_another_machine_replaced_is_followed_to_its_successor() {
+    let h = here_held();
+    let b = h.other_machine();
+    // The version floor a replace needs, in effect for an hour.
+    let floor = "koto-floor.v1.0.1.0";
+    h.s3.put(floor, b"{}");
+    h.s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
+    let out = b.run_env(
+        &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")],
+        &["session", "replace", &h.child],
+    );
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let asked = b.raise(&h.child, "after the replace", "person:owner");
+
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked], "{read}");
+    assert_eq!(read["unread"], json!([]), "{read}");
+    assert_eq!(h.gate().0, Some(1));
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_session_imported_elsewhere_is_read_from_the_bucket() {
+    let h = here_held();
+    let b = Home::new(&h.s3, "machine-b");
+    std::fs::write(b.ws.join("work.md"), TEMPLATE).unwrap();
+    b.ok(&["template", "compile", "work.md"]);
+    let from = h.a.ws.to_str().unwrap();
+    let out = b.run(&["session", "import", &h.child, "--from", from]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    h.assert_read_from_the_bucket();
+}
+
+#[test]
+fn a_session_of_the_same_name_in_another_workspace_isnt_taken_for_it() {
+    let p = pair();
+    let apart = p.a.anchor("apart", &[]);
+    p.a.held("job", &apart);
+    p.b.held("job", &p.child);
+    let asked = p.b.raise("job", "theirs", "person:owner");
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [asked]);
+    assert_eq!(read["unread"], json!([]), "{read}");
+}
+
+#[test]
+fn a_session_reached_by_local_links_is_checked_against_the_bucket() {
+    let h = here();
+    h.s3.remove(&pointer_key(&h.prefix, &h.top, &h.prefix, &h.child));
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(read["unread"], json!([]), "{read}");
+    assert_eq!(h.gate().0, Some(0));
+
+    // A record another machine added is listed.
+    let asked = h.elsewhere(|h| h.a.raise(&h.child, "added", "person:owner"));
+    assert_eq!(identities(&h.a.fleet_read(&h.top)), [asked]);
+    assert_eq!(h.gate().0, Some(1));
+
+    // With no listing to confirm it, the session is named.
+    h.s3.fail("LIST", &h.root(), 500);
+    let read = h.a.fleet_read(&h.top);
+    assert!(
+        unread(&read)
+            .iter()
+            .any(|u| u["machine"] == "machine-a" && u["part"] == h.part().as_str()),
+        "{read}"
+    );
+    assert_eq!(h.gate().0, Some(1));
+}
+
+#[test]
+fn sessions_reached_by_local_links_are_checked_within_the_deadline() {
+    let h = here();
+    h.s3.remove(&pointer_key(&h.prefix, &h.top, &h.prefix, &h.child));
+    let names = copies_on_disk(&h, 160);
+    for name in &names {
+        let root = format!("{}/{name}/", h.prefix);
+        h.s3.stall("LIST", &root, Duration::from_secs(60));
+    }
+    let started = Instant::now();
+    let read = h.a.fleet_read(&h.top);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(28), "took {took:?}");
+    for name in &names {
+        let part = format!("{}/{name}", h.prefix);
+        let named = unread(&read).iter().find(|u| u["part"] == part.as_str());
+        let named = named.unwrap_or_else(|| panic!("{name} isn't named: {read}"));
+        assert_eq!(named["machine"], "machine-a", "{named}");
+    }
+    assert!(
+        unread(&read)
+            .iter()
+            .any(|u| u["reason"].as_str().unwrap().contains("20 s")),
+        "{read}"
+    );
+}
+
+/// `n` copies of the child in this machine's store, each under a name and a
+/// session id of its own; the bucket holds none of them.
+fn copies_on_disk(h: &Here, n: usize) -> Vec<String> {
+    let log = std::fs::read_to_string(h.dir().join(format!("koto-{}.state.jsonl", h.child)));
+    let log = log.unwrap();
+    let header: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let id = header["session_id"].as_str().unwrap();
+    (0..n)
+        .map(|i| {
+            let name = format!("{}-{i:03}", h.child);
+            let own_id = format!("{}{i:04}", &id[..id.len() - 4]);
+            let dir = session_dir(&h.a, &name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let own = log.replace(&h.child, &name).replace(id, &own_id);
+            std::fs::write(dir.join(format!("koto-{name}.state.jsonl")), own).unwrap();
+            name
+        })
+        .collect()
+}

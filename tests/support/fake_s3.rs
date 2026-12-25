@@ -18,6 +18,7 @@
 //! [`FakeS3::fail_all`] does so for every request and
 //! [`FakeS3::fail_writes`] for every PUT and DELETE,
 //! [`FakeS3::garble_listing`] answers a listing with a body that isn't one,
+//! [`FakeS3::end_listing`] ends one at its first page,
 //! and
 //! [`FakeS3::put_after`] stores an object as soon as a given request has
 //! been handled, the way another writer racing the command would.
@@ -204,6 +205,9 @@ struct State {
     latency: Duration,
     /// How the answers to a GET of a key are changed.
     flaws: Vec<(String, Flaw)>,
+    /// The prefixes whose listings end at the first page, and whether that
+    /// page still says it is truncated: see [`FakeS3::end_listing`].
+    ended: Vec<(String, bool)>,
     /// Store a PUT whatever its `If-None-Match` says.
     ignore_if_none_match: bool,
     shutdown: bool,
@@ -339,6 +343,17 @@ impl FakeS3 {
         });
     }
 
+    /// End every listing of exactly `prefix` at its first page
+    /// ([`PAGE_KEYS`] entries), with no token for the next one. The page
+    /// says it is truncated when `truncated` is true and that it is the
+    /// last one otherwise. A listing asked to start after a key is answered
+    /// in full.
+    pub fn end_listing(&self, prefix: &str, truncated: bool) {
+        lock(&self.state)
+            .ended
+            .push((prefix.to_string(), truncated));
+    }
+
     /// [`FakeS3::fail`] for the next `times` matching requests only; the
     /// ones after are answered normally. rust-s3 retries a failed request
     /// once by default, so one failed call by koto is two failed requests
@@ -429,12 +444,13 @@ impl FakeS3 {
             .map(|bytes| etag(bytes).trim_matches('"').to_string())
     }
 
-    /// Stop failing requests: undo every [`FakeS3::fail`], and every change
-    /// to how a GET is answered.
+    /// Stop failing requests: undo every [`FakeS3::fail`], every
+    /// [`FakeS3::end_listing`] and every change to how a GET is answered.
     pub fn clear_faults(&self) {
         let mut st = lock(&self.state);
         st.faults.clear();
         st.flaws.clear();
+        st.ended.clear();
     }
 
     /// Once, when the next `method` request for exactly `key` has been
@@ -936,7 +952,14 @@ fn answer_as(req: &Incoming, bucket: &str, state: &Mutex<State>, seq: u64) -> Re
     if is_list {
         let prefix = param("prefix").unwrap_or_default();
         let delimiter = param("delimiter").filter(|d| !d.is_empty());
-        let after = param("continuation-token").filter(|t| !t.is_empty());
+        let after = param("continuation-token")
+            .or_else(|| param("start-after"))
+            .filter(|t| !t.is_empty());
+        let ended = st
+            .ended
+            .iter()
+            .find(|(at, _)| *at == prefix && after.is_none())
+            .map(|(_, truncated)| *truncated);
         let encoded = param("encoding-type").as_deref() == Some("url");
         return Reply::ok(list_xml(
             bucket,
@@ -946,6 +969,7 @@ fn answer_as(req: &Incoming, bucket: &str, state: &Mutex<State>, seq: u64) -> Re
             delimiter.as_deref(),
             after.as_deref(),
             encoded,
+            ended,
         ));
     }
 
@@ -1049,6 +1073,10 @@ const PAGE_KEYS: usize = 1000;
 /// delimiter in it is URL-encoded. Otherwise they are sent as stored,
 /// XML-escaped only, so a control character in a key reaches the client
 /// raw.
+///
+/// `ended` gives a page that stops short no token, and is what the page then
+/// says of being truncated.
+#[allow(clippy::too_many_arguments)]
 fn list_xml(
     bucket: &str,
     objects: &BTreeMap<String, Vec<u8>>,
@@ -1057,6 +1085,7 @@ fn list_xml(
     delimiter: Option<&str>,
     after_token: Option<&str>,
     encoded: bool,
+    ended: Option<bool>,
 ) -> Vec<u8> {
     let field = |s: &str| {
         if encoded {
@@ -1113,6 +1142,12 @@ fn list_xml(
         }
     }
 
+    let mut truncated = next_token.is_some();
+    if let Some(says) = ended.filter(|_| truncated) {
+        next_token = None;
+        truncated = says;
+    }
+
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">",
@@ -1128,7 +1163,7 @@ fn list_xml(
     xml.push_str(&format!(
         "<KeyCount>{}</KeyCount><MaxKeys>{PAGE_KEYS}</MaxKeys><IsTruncated>{}</IsTruncated>",
         contents.len() + common.len(),
-        next_token.is_some()
+        truncated
     ));
     if let Some(token) = &next_token {
         xml.push_str(&format!(
