@@ -8,13 +8,23 @@
 //! whose sessions hold one is needed, as it is under the local backend
 //! (the copies rule of [`super::items`]).
 //!
-//! [`look`] runs only when nothing else keeps the path. It lists each
-//! session's reserved area (`<prefix>/<name>/ctx/koto/children/`), skipping
-//! a session whose bucket walk already listed it and found no copy, then
-//! reads the copies found, with the pointers and links that vouch for them,
-//! and judges them by the one open-copy rule ([`open_copies`]). An open copy
-//! that a responsible session has settled keeps nothing ([`disposed`],
-//! [`Settlers`]). Everything is listed or read; nothing is written.
+//! [`look`] runs only when nothing else keeps the path. When what is here
+//! leaves the path undecided, only an open copy it finds changes that.
+//!
+//! It lists each session's reserved area
+//! (`<prefix>/<name>/ctx/koto/children/`), skipping a session whose bucket
+//! walk already listed it and found no copy, then reads the copies found,
+//! with the pointers and links that vouch for them, and judges them by the
+//! one open-copy rule ([`open_copies`]). An open copy that a responsible
+//! session has settled keeps nothing ([`disposed`], [`Settlers`]).
+//!
+//! When none is open but the holder has a record koto refuses about a
+//! question among its copies, or a file that shows whether an answer to one
+//! counts can't be read ([`Noted`]), nothing can be decided, as for a
+//! question of its own. The same goes for a signed answer passed over because
+//! the session that asked its question isn't here, unless every copied
+//! question that reads as closed was dismissed or inherited
+//! ([`Copied::closed`]). Everything is listed or read; nothing is written.
 //!
 //! What can't be listed or read keeps the path, with a line of its own that
 //! counts the sessions not checked and says why, and whether the time limit
@@ -32,8 +42,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::asks::{self, Limit, Missed};
-use super::items::{self, Kept};
+use super::items::left_out::{Broken, Noted};
+use super::items::{self, Copied, Kept, Reads, Refused};
 use super::{read_header, Answer, Bucket, PathReads};
+use crate::decisions::body::DecisionBody;
 use crate::decisions::children::carry;
 use crate::decisions::children::orphaned::{disposed, holds_child_copies, open_copies, OpenCopy};
 use crate::decisions::children::read::{BucketSource, Standing};
@@ -300,13 +312,20 @@ pub(super) fn look(
                 })
         })
         .collect();
-    let own: BTreeMap<&str, Vec<Entry>> = holding
-        .iter()
-        .map(|h| {
-            let entries = read_session_with(&store, &h.name, false);
-            (h.name.as_str(), entries)
-        })
-        .collect();
+    let mut reads = Reads::new(&store);
+    let mut unlisted: BTreeMap<&str, String> = BTreeMap::new();
+    let mut own: BTreeMap<&str, Vec<Entry>> = BTreeMap::new();
+    for h in &holding {
+        reads.rely(&h.name);
+        let entries = match reads.entries(&h.name) {
+            Ok(entries) => entries.to_vec(),
+            Err(why) => {
+                unlisted.insert(&h.name, why);
+                Vec::new()
+            }
+        };
+        own.insert(&h.name, entries);
+    }
 
     // A round reads what the one before it found missing: the copies with
     // their pointers, then the links of the copies no pointer vouches for.
@@ -325,23 +344,41 @@ pub(super) fn look(
 
     let mut kept: Vec<Kept> = Vec::new();
     let mut unchecked = Unchecked::default();
+    // The first refused record about a question its session holds a copy of,
+    // or file that can't be read behind what the rules made of the copy.
+    let mut refused: Option<String> = None;
+    // The first signed answer passed over that may open a copied question.
+    let mut passed_over: Option<String> = None;
     let mut responsible: Option<Result<Option<String>, String>> = None;
     // A copy is released by the session responsible for its holder, or by
     // the one responsible for the child that raised it: they differ once
     // the holder was moved aside.
     let mut settlers = Settlers::default();
     for (holder, judged) in judged {
-        if !judged.open.is_empty() {
+        reads.add_refused(&holder.name, judged.refused);
+        if refused.is_none() {
+            refused = reads
+                .refused_on_copies(&holder.name, &judged.copied)
+                .or(judged.broken);
+        }
+        if !judged.open.is_empty() || judged.passed_over.is_some() {
             let whom = items::responsible_name(&store, &holder.name);
             let decided = match &whom {
                 Ok(Some(r)) => read_session_with(&store, r, false),
                 _ => Vec::new(),
             };
+            let mut released = |copy: &OpenCopy| {
+                disposed(&decided, &copy.identity)
+                    || settlers.settled(&store, copy, &mut |s| read_session_with(&store, s, false))
+            };
+            if let Some((line, closed)) = judged.passed_over {
+                if passed_over.is_none() && !closed.iter().all(&mut released) {
+                    passed_over = Some(line);
+                }
+            }
             let before = kept.len();
             for copy in judged.open {
-                if disposed(&decided, &copy.identity)
-                    || settlers.settled(&store, &copy, &mut |s| read_session_with(&store, s, false))
-                {
+                if released(&copy) {
                     continue;
                 }
                 kept.push(Kept {
@@ -364,13 +401,17 @@ pub(super) fn look(
                 responsible = Some(items::responsible_name(&store, &holder.name));
             }
         }
-        if let Some(why) = judged.unread {
+        let unlisted = unlisted.remove(holder.name.as_str());
+        if let Some(why) = judged.unread.or(unlisted) {
             unchecked.add(&holder.name, why);
         }
     }
     if !kept.is_empty() {
         let responsible = responsible.unwrap_or(Ok(None));
         return Some(Answer::Needed(items::kept_line(&kept, &responsible)));
+    }
+    if let Some(why) = refused.or(passed_over) {
+        return Some(Answer::Undecided(format!("can't decide: {why}")));
     }
     unchecked.answer(under.len(), gathered.late.then_some(limit))
 }
@@ -386,6 +427,16 @@ fn ctx_of(store: &Backend, name: &str) -> Option<PathBuf> {
 /// What one session's reserved area holds, as far as it was read.
 struct Judged {
     open: Vec<OpenCopy>,
+    /// The records of every copy read, open or not.
+    copied: Vec<DecisionBody>,
+    /// The records of those copies koto refuses.
+    refused: Vec<Refused>,
+    /// The line for a file that can't be read, behind what the question
+    /// rules made of those copies.
+    broken: Option<String>,
+    /// The line for a signed answer they passed over, with the copied
+    /// questions that read as closed beside it.
+    passed_over: Option<(String, Vec<OpenCopy>)>,
     /// Whether its entries aren't all carried up yet to the session
     /// responsible for it.
     uncarried: bool,
@@ -399,12 +450,17 @@ struct Judged {
 fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -> Judged {
     let mut out = Judged {
         open: Vec::new(),
+        copied: Vec::new(),
+        refused: Vec::new(),
+        broken: None,
+        passed_over: None,
         uncarried: false,
         unread: None,
     };
     if holder.prefixes.is_empty() {
         out.unread = Some("where the bucket keeps it is unknown".to_string());
     }
+    let noted = Noted::new(store);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for (i, prefix) in holder.prefixes.iter().enumerate() {
         let ctx = ctx_of(store, &holder.name).filter(|_| i == 0);
@@ -418,9 +474,26 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         let standing = Standing {
             receiver: holder.name.clone(),
             own: own.to_vec(),
-            host: store,
+            host: &noted,
         };
-        match open_copies(&source, &standing) {
+        let area = Copied::new(&source);
+        let judged = open_copies(&area, &standing);
+        let anchors = area.anchors(&standing.own);
+        let closed = area.closed(&judged, &standing.own);
+        let (records, refused) = area.into_records();
+        match noted.broken(&anchors) {
+            Some(broken @ Broken::Question(_)) => {
+                let line = || (broken.copy_line(), Vec::new());
+                out.passed_over.get_or_insert_with(line).1.extend(closed);
+            }
+            Some(broken) => {
+                out.broken.get_or_insert_with(|| broken.copy_line());
+            }
+            None => {}
+        }
+        out.copied.extend(records);
+        out.refused.extend(refused);
+        match judged {
             Ok(copies) => {
                 for copy in copies.open {
                     if seen.insert(copy.identity.clone()) {
