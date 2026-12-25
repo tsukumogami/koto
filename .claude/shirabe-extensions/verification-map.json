@@ -79,7 +79,7 @@
       "commands": ["doc-names", "shipped-spec"]
     },
     {
-      "paths": ["scripts/run-evals.sh", "scripts/run-evals_test.sh", "scripts/classify-eval-session.py"],
+      "paths": ["scripts/run-evals.sh", "scripts/run-evals_test.sh", "scripts/classify-eval-session.py", "scripts/without-session-env.sh"],
       "commands": ["run-evals-test"]
     },
     {

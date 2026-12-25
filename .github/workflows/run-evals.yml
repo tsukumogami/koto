@@ -10,6 +10,7 @@ on:
       - 'scripts/run-evals.sh'
       - 'scripts/run-evals_test.sh'
       - 'scripts/classify-eval-session.py'
+      - 'scripts/without-session-env.sh'
       - '.github/workflows/run-evals.yml'
 
 concurrency:

@@ -1727,7 +1727,7 @@ fn a_prompt_answer_replaces_one_given_through_a_program() {
     assert_eq!(
         prompt["decision"]["basis"],
         json!([{"session": program["decision"]["session"]["name"], "id": program["id"]}]),
-        "{prompt}"
+        "a person's own answer at a prompt replaces one given through a program: {prompt}"
     );
     assert_eq!(history["answer"]["id"], prompt["id"], "{history}");
 }

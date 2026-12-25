@@ -21,7 +21,7 @@ A command's `hosted` names the PR CI jobs that run all of it, so a run may leave
 holds each name to its workflow and suite list. Each test partition runs a share, so a command they cover names every one.
 `evals-exist` and `session-start-workflows-hook` name none: their jobs skip drafts and some paths that select them.
 Each JSON command runs through `scripts/without-session-env.sh`, which removes `KOTO_SESSIONS_BASE`,
-every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_AUTHORITY`,
+every `KOTO_SESSION_*` variable, `KOTO_ANCHOR`, `KOTO_DISPATCHER_ANCHOR`, `KOTO_DISPATCHER_PREFIX`, `KOTO_AUTHORITY`,
 `CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`, `KOTO_TICK_SESSION`, `KOTO_WORKFLOWS_HOST_SESSION`,
 `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY` and `KOTO_DECIDER_ENDPOINT` and refuses to start the command
 while any is still set, since the koto driving the gate or the session around it can set them. Each JSON command that runs `cargo`, directly or through a script, also gets three settings from `env`
@@ -54,7 +54,7 @@ commands below are listed without either prefix.
   - `cargo test --locked --test doc_names` and `cargo test --locked --lib shipped_spec` (the only tests that read `docs/`)
   - `B=$(git merge-base origin/main HEAD) && git diff --name-only --diff-filter=ACMR "$B" -- :/docs/ | grep -vE "(^|/)(evals|tests)/fixtures/" | xargs -r shirabe validate --visibility=public` (errors out when `origin/main` is missing: that is cannot-verify, not a failed change)
   - `shirabe validate --visibility=public --lifecycle . --mode=draft` (not `ready`: an in-flight `/execute` chain keeps its PLAN, which the ready posture rejects)
-- `scripts/run-evals.sh`, `scripts/run-evals_test.sh`, `scripts/classify-eval-session.py` ->
+- `scripts/run-evals.sh`, `scripts/run-evals_test.sh`, `scripts/classify-eval-session.py`, `scripts/without-session-env.sh` ->
   `scripts/run-evals_test.sh` (the `run-evals` workflow's step)
 - `scripts/run-tests.sh`, `scripts/run-tests_test.sh` -> `bash scripts/run-tests_test.sh`
   (the `run-tests-test` entry of `scripts/ci/static-checks.list`; builds a throwaway crate offline, so it needs cargo)
