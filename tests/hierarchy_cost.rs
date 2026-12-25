@@ -81,10 +81,11 @@ const ROUNDS: usize = 3;
 /// and a half times that 3.0, room for a machine where the two kinds of work
 /// compare differently; every run prints its ratio.
 ///
-/// What it lets through: one more scan of the whole store (4.3 to 4.4)
-/// passes, and a second one (6.1) fails. The first query reads a store
-/// nothing has read yet and is the slowest, so a slowdown of that run alone
-/// passes too.
+/// What it catches there: two more scans of the whole store in every query
+/// (6.1 to 6.3) always failed. One more reads 4.3 to 4.6 and may pass or
+/// fail. 225 ms added to every query failed only just (4.5 to 4.6), 200 ms
+/// passed. The first query reads a store nothing has read yet and is the
+/// slowest, so a slowdown of that run alone passes.
 const MOST_TIMES_CALIBRATION: f64 = 4.5;
 
 /// Each unrelated session's decision bodies carry this much rationale,
