@@ -67,3 +67,61 @@ pub fn ensure_private_root(root: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::test_home::{lock_home, HomeGuard};
+    use std::path::Path;
+
+    fn home() -> Option<std::ffi::OsString> {
+        std::env::var_os("HOME")
+    }
+
+    /// Threads that set `HOME` at once, as `cargo test` runs tests, each keep
+    /// their own until they are done, and whoever takes the lock next finds
+    /// the process's `HOME` back in place.
+    #[test]
+    fn tests_that_set_home_at_once_each_see_their_own() {
+        let process_home = {
+            let _lock = lock_home();
+            home()
+        };
+        std::thread::scope(|threads| {
+            for n in 0..4 {
+                let process_home = &process_home;
+                threads.spawn(move || {
+                    let own = format!("/home-of-thread-{n}");
+                    for _ in 0..200 {
+                        {
+                            let _home = HomeGuard::set(Path::new(&own));
+                            std::thread::yield_now();
+                            assert_eq!(home().as_deref(), Some(own.as_ref()));
+                        }
+                        let _lock = lock_home();
+                        assert_eq!(&home(), process_home, "released before it was restored");
+                    }
+                });
+            }
+        });
+    }
+
+    /// A test that panics with `HOME` changed restores it and leaves the lock
+    /// usable, so it doesn't fail the tests that take it next.
+    #[test]
+    fn a_panic_while_home_is_set_leaves_the_lock_usable() {
+        let process_home = {
+            let _lock = lock_home();
+            home()
+        };
+        let panicked = std::thread::spawn(|| {
+            let _home = HomeGuard::set(Path::new("/home-of-a-panicking-test"));
+            // Unwinds as a failed assertion does, without printing one.
+            std::panic::resume_unwind(Box::new("a failed test"));
+        })
+        .join();
+        assert!(panicked.is_err());
+
+        let _lock = lock_home();
+        assert_eq!(home(), process_home);
+    }
+}

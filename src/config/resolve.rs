@@ -2499,9 +2499,11 @@ mod tests {
     /// Serializes the tests that change the process-wide cwd and env.
     /// Without it they race each other under the parallel test runner:
     /// one test's `SetCwd` restore can land while another is mid-load.
+    /// It is the lock every unit test that sets `HOME` takes, so these tests
+    /// don't race the ones in other modules either. Take it before the
+    /// guards below, so they restore what they changed while it is held.
     fn process_env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::test_home::lock_home()
     }
 
     /// RAII guard that sets an env var and restores the previous value on drop.

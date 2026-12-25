@@ -34,11 +34,17 @@
 //! store variables set sees none of them.
 //!
 //! Unix only: on Windows `dirs::home_dir` doesn't read `HOME`.
+//!
+//! A test that needs a `HOME` other than the process's sets it with
+//! [`HomeGuard`]. `cargo test` runs the tests of one binary on several
+//! threads of one process, and `HOME` belongs to the process, so the guard
+//! holds one lock, [`lock_home`], for as long as `HOME` is changed.
 
 #![allow(dead_code)]
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 /// Set once a process's home is redirected; its children inherit it.
 pub const TEST_HOME_ENV: &str = "KOTO_TEST_HOME";
@@ -67,6 +73,48 @@ fn inherited_home_is_ours() -> bool {
     };
     let marker = PathBuf::from(marker);
     marker.as_os_str() == home && marker.starts_with(std::env::temp_dir()) && marker.is_dir()
+}
+
+/// Held by every test that changes `HOME`, for as long as it is changed.
+static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+/// Takes the one lock for changing `HOME` in this process. A test that
+/// panicked while it held the lock poisons it. The `()` inside can't be left
+/// half-changed, so the poison is ignored and the next test goes on.
+///
+/// The lock isn't reentrant: a test takes it once, here or through
+/// [`HomeGuard::set`], never both.
+pub fn lock_home() -> MutexGuard<'static, ()> {
+    HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Points `HOME` at a directory for one test, and restores it on drop, a
+/// panic's unwind included. Holds [`lock_home`] meanwhile, so tests that set
+/// `HOME` run one after another. A test that only reads `HOME` doesn't wait
+/// for it, and can see another test's.
+pub struct HomeGuard {
+    prev: Option<OsString>,
+    // Released after `drop` below has restored `HOME`: a struct's fields are
+    // dropped once its own `drop` returns.
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl HomeGuard {
+    pub fn set(path: &Path) -> Self {
+        let lock = lock_home();
+        let prev = std::env::var_os("HOME");
+        std::env::set_var("HOME", path);
+        HomeGuard { prev, _lock: lock }
+    }
+}
+
+impl Drop for HomeGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+    }
 }
 
 /// The directory this process created, removed at exit.
