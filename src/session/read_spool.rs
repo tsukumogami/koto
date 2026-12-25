@@ -42,7 +42,9 @@
 //! The spool is `context-reads.jsonl` in the session's local directory: one
 //! line per read or pull, `{"timestamp": ..., "type": "context_read" |
 //! "context_added", "payload": {...}}`, an event line without a `seq`,
-//! appended by whichever process read. It is host-local: nothing uploads
+//! appended by whichever process read. A third type, `context_reads_sum`,
+//! stands for many reads and is written only when the file is summed (see
+//! below). The file is host-local: nothing uploads
 //! it, and a read made on another host isn't in it. So when one visit's
 //! ticks run on two hosts, the host that closes the visit doesn't count the
 //! reads the other spooled; that other host journals them as late, at the
@@ -95,8 +97,9 @@
 //! only part of the batch or its flush to disk failed, which counts as not
 //! written. The next visit's end then writes them again, as late. That is why
 //! a late count is an upper limit. A visit's own is not: a read made from the
-//! closing event on is left for the next visit, so as long as the clock isn't
-//! set back no read is in two visits' own counts.
+//! closing event on is left for the next visit. So no read is in two visits'
+//! own counts when a koto that takes reads out ends every visit, on hosts
+//! whose clocks agree and aren't set back.
 //!
 //! An older koto appends without a lock, and so does an append that couldn't
 //! get it. What they wrote to the replaced file by the time of the swap is
@@ -485,7 +488,7 @@ fn split(text: &str, until: &str) -> (Vec<Timed>, String) {
 
 impl Taken {
     /// Whether [`clear`](Taken::clear) can take the lines out.
-    pub(crate) fn goes(&self) -> bool {
+    pub(crate) fn can_clear(&self) -> bool {
         #[cfg(unix)]
         return self.held.is_some();
         #[cfg(not(unix))]
@@ -667,6 +670,9 @@ fn sum_lines(session_dir: &Path) -> std::io::Result<()> {
 /// out, and so is a sum of reads. A missing spool is empty; a line that
 /// doesn't parse (a torn last write) is skipped. Nothing is taken out of the
 /// file.
+///
+/// koto itself reads the spool through [`take`]; this stays public for callers
+/// outside the crate, as `docs/reference/session-feed.md` describes it.
 pub fn read(session_dir: &Path, since: &str) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(session_dir.join(SPOOL_FILE)) else {
         return Vec::new();
@@ -773,7 +779,7 @@ mod tests {
         mode(0o700);
         let taken = taken.expect("the reads are there");
         assert_eq!(taken.reads.len(), 1);
-        assert!(!taken.goes());
+        assert!(!taken.can_clear());
         taken.clear().unwrap();
         assert_eq!(read(dir.path(), "").len(), 1);
     }

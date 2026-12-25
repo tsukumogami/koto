@@ -958,11 +958,14 @@ out too, and they are recorded nowhere. Within one visit the file is held down
 as well: each time it passes a multiple of 8 MB, koto sums its lines in place,
 into one line per state, key, reader and access. So it grows with the number
 of different keys read, and not with the number of reads. The records come out
-the same, with two exceptions. An older koto on the same host passes over the
-summed lines, so a visit it ends counts fewer reads. And when another host
+the same, with three exceptions. An older koto on the same host passes over the
+summed lines, so a visit it ends counts fewer reads. When another host
 ended a visit and this host's copy of the log doesn't show that yet, a sum can
 hold reads from both sides of that end. All of them are then late, and the
-later visit's own count is too low.
+later visit's own count is too low. And a sum made at the moment a visit ends,
+before the event that ends it is in the log, can hold a read made just after
+that event's time. The read is then counted once, in the visit that ended and
+not in the next one.
 
 Where the session's directory can't be locked, as on some network file systems,
 koto neither sums lines nor takes them out. Each visit still counts its own
@@ -1214,7 +1217,8 @@ Writing the journal is best-effort. When a record can't be written (a koto
 home that can't be created, a read-only or full disk, a symlink at the
 journal's path, a record over 4096 bytes), koto prints one warning line
 naming the run journal on standard error, the first time in that process,
-and carries on. The command's standard output, exit code, session state and
+and carries on. The same one warning says when a visit's reads couldn't be
+taken out of the spool. The command's standard output, exit code, session state and
 gate decisions don't change. A record over the cap is dropped, and the
 command's other records are still written.
 

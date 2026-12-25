@@ -518,13 +518,18 @@ fn max_line_bytes() -> usize {
     MAX_LINE_BYTES
 }
 
-/// Warn about a failed write once per process.
-#[cfg(not(test))]
+/// Warn about a failed write, unless this process has warned already.
 fn warn_once(message: &str) {
+    warn_line_once(&format!("run journal write failed ({message})"));
+}
+
+/// Print `line` as the one warning this process gives about the run journal.
+#[cfg(not(test))]
+fn warn_line_once(line: &str) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
     if !WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!("warning: run journal write failed ({})", message);
+        eprintln!("warning: {line}");
     }
 }
 
@@ -622,12 +627,9 @@ fn max_line_bytes() -> usize {
 }
 
 #[cfg(test)]
-fn warn_once(message: &str) {
+fn warn_line_once(line: &str) {
     if !TEST_WARNED.with(|w| w.replace(true)) {
-        TEST_WARNINGS.with(|w| {
-            w.borrow_mut()
-                .push(format!("warning: run journal write failed ({})", message))
-        });
+        TEST_WARNINGS.with(|w| w.borrow_mut().push(format!("warning: {line}")));
     }
 }
 
@@ -870,12 +872,13 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
 }
 
 /// Take the reads whose records are written out of the spool. When that
-/// fails, the next visit's end writes them again, as late.
+/// fails, the next visit's end writes them again, as late. The journal has its
+/// records by then, so the warning doesn't call it a failed write.
 fn clear_spool(taken: Option<crate::session::read_spool::Taken>, session: &str) {
     if let Some(Err(e)) = taken.map(|t| t.clear()) {
         let file = crate::session::read_spool::SPOOL_FILE;
-        warn_once(&format!(
-            "session {session}: journaled context reads are still in {file}: {e}"
+        warn_line_once(&format!(
+            "run journal: the context reads of session {session} couldn't be taken out of {file} ({e})"
         ));
     }
 }

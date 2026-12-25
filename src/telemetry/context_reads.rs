@@ -23,8 +23,8 @@
 //! late count can hold reads that were already counted.
 //!
 //! A visit writes at most [`MAX_TUPLES`] records and one for the overflow,
-//! however long it is, and its end at most as many again for late reads. Of the log only the lines whose type word is
-//! `context_read` are parsed.
+//! however long it is, and its end at most as many again for late reads. Of
+//! the log only the lines whose type word is `context_read` are parsed.
 //!
 //! A read from another agent session is logged in the reader's anchor, not
 //! in the session it read, with a `session` field naming that session
@@ -141,10 +141,10 @@ pub(super) fn take_visit(log: &str, visit_seq: u64, until: &str, session_dir: &P
         }
         _ => None,
     };
-    let goes = taken.as_ref().is_some_and(Taken::goes);
+    let can_clear = taken.as_ref().is_some_and(Taken::can_clear);
     VisitReads {
         own,
-        late: fold_sums(late, true).filter(|_| goes),
+        late: fold_sums(late, true).filter(|_| can_clear),
         taken,
     }
 }
@@ -269,23 +269,7 @@ pub(super) fn records(log: &str, visit_seq: u64, relay: &Relay<'_>) -> Vec<Recor
     fold(log, visit_seq).map_or_else(Vec::new, |f| f.into_records(relay))
 }
 
-/// The part of `log` whose reads belong to the visit that opened at
-/// `visit_seq` and haven't been written yet: the lines after the opening
-/// event, or after the last `session_imported` among them, since the reads
-/// before an import belong to the session it was imported from.
-///
-/// `None` when a `request_store.result` or `workflow_cancelled` comes
-/// later in the visit than any import. Those already closed the visit and
-/// wrote its reads, and a read logged after them (a `koto context get` on a
-/// kept terminal session, say) belongs to no open visit. This is what keeps
-/// a second cancel, or a rewind out of a kept terminal, from writing a
-/// visit's reads twice.
-///
-/// Scans backwards from the end, reading only each line's leading `seq`
-/// and type word, so the work is bounded by the visit's length. It stops
-/// at `visit_seq`, or earlier at the last line that opens a visit by
-/// itself (a state entry other than a self-transition), so the window
-/// never reaches back past an arrival whatever `visit_seq` says.
+/// The log of an open [`window_from`]; `None` for a closed one.
 #[cfg(test)]
 fn window(log: &str, visit_seq: u64) -> Option<&str> {
     match window_from(log, visit_seq)? {
@@ -303,8 +287,27 @@ enum Window<'a> {
     Closed(&'a str),
 }
 
-/// [`window`], with the line that opens or closes it; `None` for a log with
-/// no such line.
+/// The part of `log` whose reads belong to the visit that opened at
+/// `visit_seq` and haven't been written yet: the lines after the opening
+/// event, or after the last `session_imported` among them, since the reads
+/// before an import belong to the session it was imported from. `None` for a
+/// log with no line that opens or closes the visit.
+///
+/// It is [`Window::Closed`] when a `request_store.result` or
+/// `workflow_cancelled` comes later in the visit than any import. Those
+/// already closed the visit and wrote its reads, and a read logged after them
+/// (a `koto context get` on a kept terminal session, say) belongs to no open
+/// visit. This is what keeps a second cancel, or a rewind out of a kept
+/// terminal, from writing a visit's reads twice.
+///
+/// Scans backwards from the end, reading only each line's leading `seq`
+/// and type word, so the work is bounded by the visit's length. It stops
+/// at `visit_seq`, or earlier at the last line that opens a visit by
+/// itself (a state entry other than a self-transition), so the window
+/// never reaches back past an arrival whatever `visit_seq` says.
+///
+/// [`last_boundary`] looks for the same events: one that opens or closes a
+/// visit belongs in both.
 fn window_from(log: &str, visit_seq: u64) -> Option<Window<'_>> {
     let mut closed = None;
     for line in log.lines().rev() {
@@ -329,7 +332,8 @@ fn window_from(log: &str, visit_seq: u64) -> Option<Window<'_>> {
 
 /// The time of `log`'s last event that opened or closed a visit, or brought
 /// the session here from another host: reads from before it and reads since
-/// never belong to the same visit.
+/// never belong to the same visit. The events are those [`window_from`] stops
+/// at or takes for a close.
 pub(crate) fn last_boundary(log: &str) -> Option<&str> {
     log.lines()
         .rev()

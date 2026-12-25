@@ -101,20 +101,12 @@ impl Env {
     }
 
     fn cmd(&self, args: &[&str]) -> std::process::Command {
-        let mut cmd = std::process::Command::new(koto_command::koto_bin());
+        let mut cmd = koto_command::koto_std();
         cmd.args(args)
             .current_dir(self.dir())
             .env("HOME", self.dir())
             .env("KOTO_SESSIONS_BASE", self.sessions());
-        for var in [
-            "KOTO_HOME",
-            "KOTO_ANCHOR",
-            "KOTO_DISPATCHER_ANCHOR",
-            "KOTO_TICK_SESSION",
-            "KOTO_SESSION_BACKEND",
-            "KOTO_WORKFLOWS_DIR",
-            "CLAUDE_CODE_SESSION_ID",
-        ] {
+        for var in ["KOTO_TICK_SESSION", "KOTO_WORKFLOWS_DIR"] {
             cmd.env_remove(var);
         }
         cmd
