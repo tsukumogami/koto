@@ -1524,3 +1524,65 @@ fn a_path_record_matches_after_suffix_stripping() {
         tokens(&f)
     );
 }
+
+// --- the fixtures clean up -------------------------------------------------
+
+/// The start of a fixture folder's name.
+const FIXTURE_PREFIX: &str = "koto-doc-names-";
+
+/// Set on a re-run of this binary to `pass` or `panic`: how the probe ends.
+const PROBE: &str = "KOTO_DOC_NAMES_PROBE";
+
+/// The probe [`a_fixture_folder_is_gone_after_a_pass_and_a_panic`] runs in a
+/// child of this binary. Elsewhere it does nothing.
+#[test]
+fn probe_makes_a_fixture_folder() {
+    let Some(end) = std::env::var_os(PROBE) else {
+        return;
+    };
+    let root = tmp();
+    write(&root, "tests/t.rs", "fn t() {}\n");
+    assert!(root.join("tests/t.rs").is_file());
+    println!("made {}", root.display());
+    if end == "panic" {
+        panic!("the probe panics on purpose");
+    }
+}
+
+/// Runs the probe with a temporary directory of its own, so the folders
+/// other tests have open at the same time don't count.
+#[test]
+fn a_fixture_folder_is_gone_after_a_pass_and_a_panic() {
+    for end in ["pass", "panic"] {
+        let scratch = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(PROBE, end)
+            .env("TMPDIR", scratch.path())
+            .args([
+                "--exact",
+                "probe_makes_a_fixture_folder",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let made = scratch.path().join(FIXTURE_PREFIX);
+        assert!(
+            stdout.contains(&format!("made {}", made.display())),
+            "{end}: the probe made no fixture folder in its own TMPDIR, so an \
+             empty one proves nothing:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.success(), end == "pass", "{end}:\n{stdout}");
+        let left: Vec<_> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(FIXTURE_PREFIX))
+            .collect();
+        assert!(
+            left.is_empty(),
+            "{end}: tmp() left its folder behind: {left:?}"
+        );
+    }
+}
