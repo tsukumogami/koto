@@ -369,7 +369,8 @@ fn an_unreadable_folder_may_hide_a_reversal_of_an_answer() {
 }
 
 /// A replaced session's decisions are read in its successor, so the sealed
-/// one holds nothing up while the successor can be read.
+/// one holds nothing up while the successor can be read, and is read itself
+/// once the successor is gone.
 #[test]
 fn a_replaced_raiser_is_read_in_its_successor() {
     let env = strangers();
@@ -396,7 +397,91 @@ fn a_replaced_raiser_is_read_in_its_successor() {
     );
     assert_undecided(&env, "target", &lost);
     std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
-    assert_undecided(&env, "target", "session asker_r1 was replaced");
+    assert_needed(&env, "target", &q);
+}
+
+/// The usual end of a replaced session: its successor finishes and is
+/// removed, and the sealed one is left for a week. Here it was replaced
+/// twice. It asked `other`, withdrew that, and asked `target`, which
+/// answered, so it holds up neither of them nor anybody else.
+#[test]
+fn a_replaced_raiser_left_behind_is_read_itself() {
+    let env = strangers();
+    start(&env, "bystander", None);
+    finish(&env, "other");
+    finish(&env, "bystander");
+    let first = env.raise("asker", "q0", "session:other", &[]);
+    env.withdraw(&first, "asker", "no longer needed");
+    env.ok(&["session", "replace", "asker"]);
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    let answer = env.say_ok(&q, "target", "yes");
+    env.ok(&["session", "replace", "asker"]);
+    std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
+    assert!(env.sessions().join("asker_r2").is_dir());
+    for s in ["target", "other", "bystander"] {
+        assert_not_needed(&env, s);
+    }
+    std::fs::remove_file(env.aimed("target", &q, &answer)).unwrap();
+    assert_needed(&env, "target", &q);
+    assert_not_needed(&env, "other");
+}
+
+/// A record of the sealed session that can't be read counts for whom it may
+/// name, and one that says nothing for everybody.
+#[test]
+fn a_damaged_record_of_a_replaced_raiser_left_behind_counts() {
+    let env = strangers();
+    finish(&env, "other");
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.say_ok(&q, "target", "yes");
+    env.ok(&["session", "replace", "asker"]);
+    std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
+    let path = own(&env, "asker_r1").join(&q.id);
+    let mut b = body(&path);
+    b.as_object_mut().unwrap().remove("time");
+    put(&path, &b);
+    let refused = format!("session asker_r1's decision {} can't be read", q.id);
+    assert_undecided(&env, "target", &refused);
+    assert_not_needed(&env, "other");
+    std::fs::write(&path, b"{").unwrap();
+    assert_undecided(&env, "target", &refused);
+    assert_undecided(&env, "other", &refused);
+}
+
+/// `ctx`, or `koto` in it, is a link to nothing, so what `asker` recorded is
+/// out of reach rather than absent. A link to a folder that is there reads
+/// as before: koto follows `ctx`, and takes no link for `koto`.
+#[test]
+fn a_link_to_nothing_hides_what_a_session_asked() {
+    for part in ["ctx", "ctx/koto"] {
+        let env = strangers();
+        let q = env.raise("asker", "q1", "session:target", &[]);
+        assert_needed(&env, "target", &q);
+        let at = env.sessions().join("asker").join(part);
+        let away = env.root.join("away");
+        std::fs::rename(&at, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &at).unwrap();
+        if part == "ctx" {
+            assert_needed(&env, "target", &q);
+        } else {
+            assert_undecided(&env, "target", &unlisted("asker"));
+        }
+        std::fs::rename(&away, env.root.join("gone")).unwrap();
+        assert_undecided(&env, "target", &unlisted("asker"));
+    }
+}
+
+/// `target` itself has such a link. It may have asked something too.
+#[test]
+fn a_link_to_nothing_under_the_path_counts() {
+    let env = strangers();
+    assert_not_needed(&env, "target");
+    let ctx = env.sessions().join("target/ctx");
+    if ctx.exists() {
+        std::fs::remove_dir_all(&ctx).unwrap();
+    }
+    std::os::unix::fs::symlink(env.root.join("nowhere"), &ctx).unwrap();
+    assert_undecided(&env, "target", &unlisted("target"));
 }
 
 /// The line is cut at its end, so the session to look at stays whole.
@@ -520,6 +605,95 @@ fn passed_up_by_a_session_that_cant_be_read() {
         return;
     };
     assert_undecided(&env, "director", &unlisted("manager"));
+}
+
+/// `second` took `manager` over in `director`'s directory and passed the
+/// question on to `director` from there, and koto refuses that pass-up.
+/// Nothing else ties the question to the path.
+#[test]
+fn a_refused_pass_up_under_the_path_counts() {
+    let env = Env::new();
+    start(&env, "director", None);
+    start(&env, "manager", Some("director"));
+    start(&env, "worker", None);
+    let q = env.raise("worker", "q1", "session:manager", &[]);
+    std::os::unix::fs::symlink(dir(&env, "director"), dir(&env, "second")).unwrap();
+    let template = env.root.join("work.md");
+    let mut args = vec!["init", "second", "--template", template.to_str().unwrap()];
+    args.extend_from_slice(&["--continues", "manager", "--supersede"]);
+    at(&env, "second", &args);
+    env.readdress(&q, "second", "session:director");
+    finish(&env, "director");
+    finish(&env, "second");
+    assert_needed(&env, "director", &q);
+    let folder = env.sessions().join("second/ctx/koto/aimed");
+    let folder = folder.join(&q.session_id);
+    let mut files = std::fs::read_dir(folder).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    let sound = body(&path);
+    let id = sound["id"].as_str().unwrap().to_string();
+    let refused = format!("session second's decision {id} can't be read");
+    let no_time = |b: &mut Value| {
+        b.as_object_mut().unwrap().remove("time");
+    };
+    let changes: [&dyn Fn(&mut Value); 3] =
+        [&no_time, &|b| b["outcome"] = "later-outcome".into(), &|b| {
+            b["kind"] = "later-kind".into()
+        }];
+    for change in changes {
+        let mut b = sound.clone();
+        change(&mut b);
+        put(&path, &b);
+        assert_undecided(&env, "director", &refused);
+        // One that names somebody else doesn't count.
+        b["subject"]["recipient"] = "session:manager".into();
+        put(&path, &b);
+        assert_not_needed(&env, "director");
+    }
+}
+
+/// All that is left of the pass-up is a copy in `keeper`, where a replace
+/// puts one, and koto refuses it: the sessions that asked and passed it on
+/// are gone. `keeper` is outside the path, and nothing else names `director`.
+#[test]
+fn a_refused_copy_of_a_pass_up_outside_the_path_counts() {
+    let (env, q) = passed_up(None);
+    start(&env, "keeper", None);
+    let passed = env.sessions().join("manager/ctx/koto/aimed");
+    let mut files = std::fs::read_dir(passed.join(&q.session_id)).unwrap();
+    let mut b = body(&files.next().unwrap().unwrap().path());
+    let id = b["id"].as_str().unwrap().to_string();
+    let manager = session_id(&env, "manager");
+    for gone in ["worker", "manager"] {
+        std::fs::remove_dir_all(env.sessions().join(gone)).unwrap();
+    }
+    assert_not_needed(&env, "director");
+    let copies = env.sessions().join("keeper/ctx/koto/copies").join(manager);
+    std::fs::create_dir_all(&copies).unwrap();
+    let path = copies.join(&id);
+    b.as_object_mut().unwrap().remove("time");
+    std::fs::write(&path, serde_json::to_vec(&b).unwrap()).unwrap();
+    let refused = format!("session keeper's decision {id} can't be read");
+    assert_undecided(&env, "director", &refused);
+    // It names somebody else.
+    b["subject"]["recipient"] = "session:lead".into();
+    put(&path, &b);
+    assert_not_needed(&env, "director");
+}
+
+/// `worker` lost its log, so nothing ties its records to its id, and koto
+/// refuses the question itself. The pass-up can still be read.
+#[test]
+fn passed_up_from_a_session_with_no_log_and_a_damaged_question() {
+    let (env, q) = passed_up(None);
+    std::fs::remove_file(env.sessions().join("worker/koto-worker.state.jsonl")).unwrap();
+    assert_needed(&env, "director", &q);
+    let path = own(&env, "worker").join(&q.id);
+    let mut b = body(&path);
+    b.as_object_mut().unwrap().remove("time");
+    put(&path, &b);
+    let lost = format!("session worker has no readable log or decision {}", q.id);
+    assert_undecided(&env, "director", &lost);
 }
 
 // What the index route reads.

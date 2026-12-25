@@ -980,8 +980,12 @@ to `0.9.x`).
   couldn't be read. It now exits 2 and names that session, since a session
   whose decisions can't be read may have asked anybody. One such session holds
   up every directory with a session under it that nothing else keeps, until
-  its records can be read again. Both hold from the path index and from a full
-  scan, and a question the index never learned of is found too.
+  its records can be read again. That includes a session whose `ctx` or
+  `ctx/koto` is a link to nothing. A pass-up koto refuses counts for the
+  session it names, also when the session that recorded it is under the same
+  path. A session `koto session replace` left behind is read itself once its
+  successor is gone. All this holds from the path index and from a full scan,
+  and a question the index never learned of is found too.
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket

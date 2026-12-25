@@ -561,6 +561,8 @@ pub(super) struct Reads<'a> {
     /// What the sessions `koto session replace` sealed held: their entries
     /// are read in their successors, never here.
     sealed: BTreeMap<String, Vec<Found>>,
+    /// Those of them read here after all ([`Reads::read_sealed`]).
+    unsealed: BTreeSet<String>,
     /// The sessions a verdict that a question is closed rests on, whose
     /// [`Reads::damage`] keeps it from being given.
     relied: BTreeSet<String>,
@@ -576,6 +578,7 @@ impl<'a> Reads<'a> {
             entries: BTreeMap::new(),
             refused: BTreeMap::new(),
             sealed: BTreeMap::new(),
+            unsealed: BTreeSet::new(),
             relied: BTreeSet::new(),
             holders: None,
         }
@@ -588,7 +591,13 @@ impl<'a> Reads<'a> {
         if !self.entries.contains_key(session) {
             probe("decisions", session);
             let listing = crate::decisions::store::list_with(self.backend, session, false);
+            let ctx = local_of(self.backend).ctx_path(session);
             let read = match &listing.problem {
+                None if listing.found.is_empty() && leads_nowhere(&ctx) => Err(format!(
+                    "session {session}'s decisions can't be read; make its ctx/koto readable or \
+                     restore it: {} is a link to nothing",
+                    ctx.display()
+                )),
                 Some(problem) if problem == REPLACED_PROBLEM => {
                     self.sealed.insert(session.to_string(), listing.found);
                     Err(format!(
@@ -599,16 +608,7 @@ impl<'a> Reads<'a> {
                     "session {session}'s decisions can't be read; make its ctx/koto readable or \
                      restore it: {problem}"
                 )),
-                None => {
-                    let found = listing.found.clone();
-                    let entries =
-                        crate::decisions::read::read_listed(self.backend, session, listing, false);
-                    let refused = refused_among(&entries, &found);
-                    if !refused.is_empty() {
-                        self.refused.insert(session.to_string(), refused);
-                    }
-                    Ok(entries)
-                }
+                None => Ok(self.read_listed(session, listing)),
             };
             self.entries.insert(session.to_string(), read);
         }
@@ -616,6 +616,17 @@ impl<'a> Reads<'a> {
             Ok(entries) => Ok(entries),
             Err(e) => Err(e.clone()),
         }
+    }
+
+    /// The entries of `listing`, `session`'s, keeping those koto refuses.
+    fn read_listed(&mut self, session: &str, listing: Listing) -> Vec<Entry> {
+        let found = listing.found.clone();
+        let entries = read::read_listed(self.backend, session, listing, false);
+        let refused = refused_among(&entries, &found);
+        if !refused.is_empty() {
+            self.refused.insert(session.to_string(), refused);
+        }
+        entries
     }
 
     /// Count `refused`, from the copies `session` holds, among the records
@@ -663,7 +674,8 @@ impl<'a> Reads<'a> {
     /// isn't all known, if it isn't.
     fn damage(&mut self, session: &str, grounds: &Grounds) -> Option<String> {
         let dir = crate::session::SessionBackend::session_dir(self.backend, session);
-        if crate::session::tombstone::is_replaced(&dir, session) {
+        if crate::session::tombstone::is_replaced(&dir, session) && !self.unsealed.contains(session)
+        {
             return self.lost_successor(session);
         }
         if !is_session_entry(local_of(self.backend).base_dir(), session) {
@@ -915,6 +927,13 @@ fn directory_for_a_copy(ctx: &Path, dir: &str, depth: usize) -> Option<String> {
 
 fn absent(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Whether `path` is a symlink to something that isn't there. Reading
+/// through it says "not found", as for a path that was never made.
+fn leads_nowhere(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && matches!(std::fs::metadata(path), Err(e) if absent(&e))
 }
 
 fn local_of(backend: &Backend) -> &LocalBackend {
