@@ -126,12 +126,7 @@ pub(super) fn look(reads: &mut Reads, under: &BTreeSet<&str>, outside: &BTreeSet
     for s in outside {
         let doubt = match reads.entries(s).map(|_| ()) {
             Ok(()) => reads.hidden_name(s, under),
-            Err(_) if reads.sealed.contains_key(s) => (!reads.carried_over(s)).then(|| {
-                format!(
-                    "session {s} was replaced, and no session here is known to hold all its \
-                     decisions; finish the replace or restore its successor"
-                )
-            }),
+            Err(_) if reads.sealed.contains_key(s) => reads.not_carried_over(s),
             Err(why) => Some(why),
         };
         asked.doubts.extend(doubt.map(|why| (s.clone(), why)));
@@ -200,7 +195,13 @@ impl Reads<'_> {
             None => true,
         };
         let r = self.refused.get(session)?.iter().find(may)?;
-        let which = r.id.as_deref().unwrap_or("of an unknown id");
+        // A file whose name isn't a decision id: the reason starts with it.
+        let Some(which) = r.id.as_deref() else {
+            return Some(format!(
+                "session {session} holds a file koto can't take for a decision; move it away: {}",
+                r.reason
+            ));
+        };
         let helps = if r.newer {
             "a newer koto may read it"
         } else {
@@ -213,30 +214,42 @@ impl Reads<'_> {
         ))
     }
 
-    /// Whether a session here that can be read holds every record of
-    /// `session`, which `koto session replace` sealed. A replace carries the
-    /// files over as they are, so they are compared byte for byte.
-    fn carried_over(&mut self, session: &str) -> bool {
-        let Some(id) = read::local_session_id(self.backend, session) else {
-            return false;
-        };
-        let others = self.holding(&id);
+    /// The line for `session`, which `koto session replace` sealed, unless a
+    /// session here that can be read holds every record of it. A replace
+    /// carries the files over as they are, so they are compared byte for
+    /// byte. When one that can be read lacks some, the line names the first.
+    fn not_carried_over(&mut self, session: &str) -> Option<String> {
         let backend = self.backend;
-        let Some(sealed) = self.sealed.get(session) else {
-            return false;
-        };
-        sealed.is_empty()
-            || others.iter().filter(|s| *s != session).any(|s| {
-                let ctx = local_of(backend).ctx_path(s);
-                let listing = crate::decisions::store::list_local(&ctx);
-                listing.problem.is_none()
-                    && sealed.iter().all(|f| {
-                        matches!(f.bytes, Some(Ok(_)))
-                            && listing
-                                .found
-                                .iter()
-                                .any(|g| g.name == f.name && g.bytes == f.bytes)
-                    })
-            })
+        let others = read::local_session_id(backend, session)
+            .map(|id| self.holding(&id))
+            .unwrap_or_default();
+        let sealed = self.sealed.get(session)?;
+        if sealed.is_empty() {
+            return None;
+        }
+        let mut lacking = None;
+        for s in others.iter().filter(|s| *s != session) {
+            let listing = crate::decisions::store::list_local(&local_of(backend).ctx_path(s));
+            if listing.problem.is_some() {
+                continue;
+            }
+            let held = |f: &Found| {
+                let mut there = listing.found.iter();
+                matches!(f.bytes, Some(Ok(_)))
+                    && there.any(|g| g.name == f.name && g.bytes == f.bytes)
+            };
+            let lost = sealed.iter().find(|f| !held(f))?;
+            lacking.get_or_insert((s, &lost.name));
+        }
+        Some(match lacking {
+            Some((s, id)) => format!(
+                "session {session} was replaced, and its decision {id} isn't in its successor \
+                 {s} as it was; restore it there"
+            ),
+            None => format!(
+                "session {session} was replaced, and no session here is known to hold its \
+                 decisions; finish the replace or restore its successor"
+            ),
+        })
     }
 }

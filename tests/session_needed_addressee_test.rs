@@ -309,6 +309,18 @@ fn a_refused_record_counts_for_whom_it_may_name() {
     // Bytes that say nothing.
     std::fs::write(&path, b"{\"v\": 1, \"id\"").unwrap();
     assert_undecided(&env, "target", &refused);
+    // A file that isn't named as a record is.
+    put(&path, &sound);
+    env.say_ok(&q, "target", "yes");
+    assert_not_needed(&env, "target");
+    std::fs::write(path.with_file_name("notes.txt"), b"x").unwrap();
+    let (code, text) = needed(&env, "target");
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.starts_with("can't decide: session asker holds a file "),
+        "{text}"
+    );
+    assert!(text.contains("'notes.txt'"), "{text}");
 }
 
 /// One folder of records about `asker`'s decisions can't be listed. It can
@@ -375,7 +387,11 @@ fn a_replaced_raiser_is_read_in_its_successor() {
     }
     // The successor lost the question, and then is gone altogether.
     std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
-    assert_eq!(needed(&env, "target").0, 2);
+    let lost = format!(
+        "session asker_r1 was replaced, and its decision {} isn't in its successor asker ",
+        q.id
+    );
+    assert_undecided(&env, "target", &lost);
     std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
     assert_undecided(&env, "target", "session asker_r1 was replaced");
 }
@@ -473,6 +489,24 @@ fn passed_up_but_the_question_is_missing() {
     );
     std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
     assert_not_needed(&env, "director");
+}
+
+/// A known limit: with the session that raised a question gone from this
+/// machine, nothing here says whether the question is still open, and what
+/// is left releases the directory. It may be open on another machine. A
+/// question addressed to the session directly is lost the same way.
+#[test]
+fn a_raiser_that_is_gone_keeps_nothing() {
+    let (env, q) = passed_up(None);
+    assert_needed(&env, "director", &q);
+    std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
+    assert_not_needed(&env, "director");
+
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    assert_needed(&env, "target", &q);
+    std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
+    assert_not_needed(&env, "target");
 }
 
 /// The session holding the pass-up can't be read.
