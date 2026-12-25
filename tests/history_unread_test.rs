@@ -564,6 +564,60 @@ fn a_sync_stamp_that_cant_be_read_has_the_bucket_asked() {
     asks_the_bucket(&s);
 }
 
+/// A copy with a version record and no sync stamp: the bucket is asked, and
+/// named when it can't be read.
+#[test]
+fn a_copy_with_a_version_record_and_no_sync_stamp_has_the_bucket_asked() {
+    let s = Shared::holding(&["worker"]);
+    s.answer_there();
+    let worker = s.here.home.join(".koto/sessions/worker");
+    std::fs::remove_file(worker.join(STAMP)).unwrap();
+    version_record(&worker);
+
+    asks_the_bucket(&s);
+}
+
+/// The bucket is asked about a session it doesn't know and has nothing, so
+/// nothing is unread.
+#[test]
+fn a_session_the_bucket_doesnt_know_adds_nothing_to_the_list() {
+    let (s3, home, question) = unknown_to_the_bucket();
+    names(&home, &[], &question, &[]);
+    let index = format!("koto-aimed/{}/", question.split_once('/').unwrap().0);
+    let asked = s3.requests();
+    assert!((asked.iter()).any(|r| r.list_prefix.as_deref() == Some(index.as_str())));
+}
+
+/// The same session, and the request fails: that is named.
+#[test]
+fn a_failed_request_about_a_session_the_bucket_doesnt_know_is_named() {
+    let (s3, home, question) = unknown_to_the_bucket();
+    let sid = question.split_once('/').unwrap().0;
+    s3.fail("LIST", &format!("koto-aimed/{sid}/"), 500);
+    let part = format!("records aimed at questions of {sid}");
+    let parts = [[ELSEWHERE, &part, "couldn't be read from the bucket"]];
+    names(&home, &[], &question, &parts);
+}
+
+/// A question whose raiser holds a version record and was never pushed, and
+/// a bucket whose index is marked complete.
+fn unknown_to_the_bucket() -> (FakeS3, Home, String) {
+    let (s3, home, question) = local_pair();
+    let other = Home::new(&s3, "machine-there");
+    other.ok(&["decisions", "backfill-aimed-index"]);
+    let worker = home.home.join(".koto/sessions/worker");
+    assert!(!worker.join(STAMP).exists());
+    version_record(&worker);
+    s3.clear_requests();
+    (s3, home, question)
+}
+
+/// Write a version record that counts no push into the session directory.
+fn version_record(dir: &std::path::Path) {
+    let record = json!({"version": 0, "last_sync_base": 0, "machine_id": "machine-here"});
+    std::fs::write(dir.join(VERSION), record.to_string()).unwrap();
+}
+
 /// The history here reads the answer from the bucket, and names the bucket's
 /// index once it can't be listed.
 fn asks_the_bucket(s: &Shared) {

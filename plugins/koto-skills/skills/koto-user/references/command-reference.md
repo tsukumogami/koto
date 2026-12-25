@@ -960,7 +960,7 @@ Prints one question by its identity (`identity` in `koto decisions open`): the q
 
 Records are kept per raiser, so a damaged one can be named for every question of that raiser. Sessions are told apart by their id. `unread` covers the records aimed at the question only: attempts and citing decisions come from this machine's store alone. `decision_not_found` means the question isn't held here, not that it was never answered. For an inherited question, the original's records are read too.
 
-It takes no lock, pulls nothing and writes nothing. Under the cloud backend it reads the bucket for the records aimed at the question, for 20 s at most, unless the raiser is held here and never met the bucket. `koto decisions inherit` stores the same output, `unread` included, with the item it raises.
+It takes no lock, pulls nothing and writes nothing. Under the cloud backend it reads the bucket for the records aimed at the question, for 20 s at most. For a raiser held here, koto asks the bucket when the copy here holds a sync stamp or a version record. Without either it doesn't ask, and `unread` doesn't mention it. A session that took over another's id always asks the bucket. `koto decisions inherit` stores the same output, `unread` included, with the item it raises.
 
 ---
 

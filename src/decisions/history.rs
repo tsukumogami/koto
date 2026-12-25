@@ -26,8 +26,8 @@
 //! names (a manager's carry or moot, the root's settle on intent), those of
 //! a session this host has an older copy of among them: no lock, no pull,
 //! no listing beyond those holders, no write. A question whose raiser this
-//! host holds and never synced with the bucket is read from the local store
-//! alone. For an inherited question, the original's records are read too;
+//! host holds with neither a sync stamp nor a version record is read from
+//! the local store alone. For an inherited question, the original's records are read too;
 //! `entries` lists only what is aimed at the question.
 //!
 //! `unread` names what the read looked for and couldn't get, in the form
@@ -116,8 +116,8 @@ fn held_question<'h>(
 /// Whether the bucket may hold records aimed at `q`, a question this host
 /// holds a copy of, judged from this host's files with no request: its
 /// raiser isn't held here, or its copy holds a sync stamp, one that can't
-/// be read included. Other machines find a raiser in the bucket, so nothing
-/// elsewhere is aimed at one that never met it.
+/// be read included, or a version record. A session the bucket doesn't know
+/// may hold a version record too; the bucket then has nothing to say.
 ///
 /// A session that took over another's id always asks: others may still use
 /// the old id.
@@ -128,7 +128,7 @@ fn bucket_may_hold(
 ) -> bool {
     let name = super::read::holder_now(backend, &q.session.name, &q.session.id);
     let dir = backend.session_dir(&name);
-    if !held.contains_key(&name) || Stamp::is_there(&dir) {
+    if !held.contains_key(&name) || synced(&dir) {
         return true;
     }
     let log = dir.join(crate::session::state_file_name(&name));
@@ -138,6 +138,14 @@ fn bucket_may_hold(
                 || a.store.as_ref().is_some_and(|s| s.kind == "cloud")
         })
     })
+}
+
+/// Whether the session directory `dir` holds a sync stamp or a version record,
+/// one that can't be looked at included.
+fn synced(dir: &std::path::Path) -> bool {
+    let record = std::fs::symlink_metadata(dir.join("version.json"));
+    let none = record.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    Stamp::is_there(dir) || !none
 }
 
 /// The questions whose aimed records the history of `q` reads, each its
