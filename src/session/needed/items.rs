@@ -164,8 +164,9 @@ pub(super) struct Refused {
     /// The sessions and anchors it may make a question wait on, or `None`
     /// when that can't be told ([`asked::may_name`]).
     names: Option<BTreeSet<String>>,
-    /// The session ids it gives for the session that recorded it.
-    recorders: BTreeSet<String>,
+    /// The session ids it gives for the session that recorded it, with
+    /// `None` for a file that gives none.
+    recorders: BTreeSet<Option<String>>,
     /// Whether its format version is one only a newer koto knows.
     newer: bool,
     /// Whether it was read from a copy: its number is then its recorder's,
@@ -276,7 +277,7 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
                         .collect::<Option<Vec<_>>>()
                         .filter(|n| !n.is_empty())
                         .map(|n| n.into_iter().flatten().collect()),
-                    recorders: files.iter().filter_map(|f| asked::recorder_of(f)).collect(),
+                    recorders: files.iter().map(|f| asked::recorder_of(f)).collect(),
                     newer: files.iter().any(|f| newer_format(f)),
                     copied: false,
                 })
@@ -299,7 +300,7 @@ fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, B
             reason,
             about: file.and_then(named).map(|n| vec![n]),
             names: file.and_then(asked::may_name),
-            recorders: file.and_then(asked::recorder_of).into_iter().collect(),
+            recorders: file.map(asked::recorder_of).into_iter().collect(),
             newer: file.is_some_and(newer_format),
             copied: true,
         })

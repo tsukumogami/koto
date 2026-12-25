@@ -256,14 +256,16 @@ impl Reads<'_> {
     /// the record there. The record names the session id it was made under,
     /// so a log that is gone, or a header that gives another id, hides
     /// nothing. In a session whose own id can't be read, a refused record of
-    /// that number counts whatever id it gives.
+    /// that number counts when it gives no id either.
     fn astray(&self, key: &Key) -> Option<String> {
         let mut holders = self.refused.iter().filter(|(s, records)| {
             let mut own = records
                 .iter()
                 .filter(|r| !r.copied && r.id.as_ref() == Some(&key.1));
             own.any(|r| {
-                r.recorders.contains(&key.0) || read::local_session_id(self.backend, s).is_none()
+                let gives_none = r.recorders.is_empty() || r.recorders.contains(&None);
+                r.recorders.contains(&Some(key.0.clone()))
+                    || gives_none && read::local_session_id(self.backend, s).is_none()
             })
         });
         holders.next().map(|(s, _)| s.clone())
@@ -339,9 +341,10 @@ impl Reads<'_> {
     /// The sessions holding a record koto refuses that the session with id
     /// `id` made, by what the record says.
     pub(super) fn refused_from(&self, id: &str) -> Vec<String> {
+        let id = Some(id.to_string());
         let holds = |records: &[Refused]| {
             let mut own = records.iter().filter(|r| !r.copied);
-            own.any(|r| r.recorders.contains(id))
+            own.any(|r| r.recorders.contains(&id))
         };
         let holders = self.refused.iter().filter(|(_, records)| holds(records));
         holders.map(|(s, _)| s.clone()).collect()

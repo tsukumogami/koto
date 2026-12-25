@@ -848,6 +848,36 @@ fn passed_up_from_a_replaced_session_with_a_damaged_log() {
     }
 }
 
+/// `solo` has nothing to do with the question passed on to `director`, whose
+/// raiser is gone. Decisions are numbered in each session, so `solo` holds
+/// one of the same number, and without its log koto refuses it. It says that
+/// `solo` made it, so it isn't the question, unless it can't be read.
+#[test]
+fn a_record_of_the_same_number_from_another_session_isnt_the_question() {
+    let (env, q) = passed_up(None);
+    start(&env, "solo", None);
+    let judgment = ["--kind", "judgment", "--outcome", "settled"];
+    let about = ["--subject", "what=x", "--by", "session"];
+    let record = ["decisions", "record", "solo"];
+    env.ok(&[&record[..], &judgment, &about].concat());
+    env.ok(&["session", "replace", "solo"]);
+    std::fs::remove_dir_all(env.sessions().join("solo")).unwrap();
+    std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
+    let same = own(&env, "solo_r1").join(&q.id);
+    assert!(same.exists(), "not the same number");
+    assert_not_needed(&env, "director");
+    damage(&env, "solo_r1", Log::Gone);
+    assert_not_needed(&env, "director");
+
+    // A readable record of that number beside the damaged one, in a copy of
+    // another session's, doesn't speak for it.
+    let copies = env.sessions().join("solo_r1/ctx/koto/copies/elsewhere");
+    std::fs::create_dir_all(&copies).unwrap();
+    std::fs::copy(&same, copies.join(&q.id)).unwrap();
+    std::fs::write(&same, "{").unwrap();
+    assert_undecided(&env, "director", &astray("solo_r1", &q));
+}
+
 /// Seal `session` by a replace that stops before its successor is in place.
 fn stopped_replace(env: &Env, session: &str) {
     let fault = [("KOTO_TEST_REPLACE_FAULT", "after-seal")];
@@ -1050,7 +1080,8 @@ fn every_state_of_a_replaced_sessions_record_of_unknown_kind() {
 
 /// A known limit, not what is wanted (koto#1269): only a session's log says
 /// where it is anchored, so without it nothing ties its own open question to
-/// its own directory. The directory of the session it asked is still kept.
+/// its own directory. The directory of the session it asked is still kept,
+/// until that session's log is gone too.
 #[test]
 fn a_session_without_its_log_doesnt_keep_its_own_directory() {
     let env = strangers();
@@ -1061,6 +1092,8 @@ fn a_session_without_its_log_doesnt_keep_its_own_directory() {
     damage(&env, "asker", Log::Gone);
     assert_not_needed(&env, "asker");
     assert_needed(&env, "target", &q);
+    damage(&env, "target", Log::Gone);
+    assert_not_needed(&env, "target");
 }
 
 // What the index route reads.
