@@ -838,7 +838,7 @@ fn once_on(s3: &FakeS3, b: &Machine, args: &[&str]) -> Out {
 const FEED_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Draw B's interactive dashboard in process, its feed rescanning every
-/// 200 ms, and call `step` with each frame's lines until it returns true.
+/// [`FEED_INTERVAL`], and call `step` with each frame's lines until it returns true.
 /// Panics after 60 s, a limit that only catches a hang.
 fn drive_tui(
     s3: &FakeS3,
@@ -1772,8 +1772,8 @@ fn remote_feed_once_reads_every_summary_on_every_run() {
 
 /// Where [`remote_feed_tui_shows_a_change_within_one_interval`] stands.
 enum ChangeStep {
-    /// B's first scan hasn't shown A's session yet.
-    FirstScan,
+    /// B hasn't shown A's session yet, or hasn't started its third scan.
+    FirstScans,
     /// The next listing of A's workspace waits, already answered, until the
     /// test lists [`RELEASE`].
     HoldingScan,
@@ -1786,25 +1786,34 @@ enum ChangeStep {
 /// A prefix nothing is under and koto never lists.
 const RELEASE: &str = "release/";
 
+/// The smallest wait between two scans of a run must stay under this. It is
+/// far over [`FEED_INTERVAL`] on purpose: a slow or paused machine stretches
+/// the waits, so a limit near the interval would fail it with nothing wrong.
+const MAX_SMALLEST_WAIT: Duration = Duration::from_millis(2500);
+
 /// B's TUI shows A's new state with the first rescan after the summary's
-/// PUT, and its feed waits the 200 ms interval out before each rescan.
+/// PUT, and its feed waits [`FEED_INTERVAL`] out before each rescan.
 ///
-/// The change is judged by which scan showed it, not by how long that took,
-/// so a slow or busy machine doesn't fail the test:
+/// The change is judged by which scan showed it, not by how long that took:
+/// it is made while a scan is under way that has already listed A's
+/// workspace, so that scan can't show it and the next one must. The one
+/// after that is stopped at its first listing. The feed hands a scan over
+/// before it waits, so once that listing is in the log the next frame has
+/// all the first rescan found.
 ///
-/// - The change is made while a scan is under way that has already listed
-///   A's workspace, so that scan can't show it and the next one must. The
-///   one after that is held at its first listing. The feed hands a scan
-///   over before it waits, so once that listing is in the log the next frame
-///   has all the first rescan found.
-/// - The interval is checked from below only: without that, a feed that
-///   rescans without a pause would pass. A delay makes the time between two
-///   requests longer, never shorter.
+/// The waits between scans are checked from both sides:
 ///
-/// An interval that is too long isn't caught, since from here it looks like
-/// a slow machine. The limits left are [`drive_tui`]'s 60 s, which catches a
-/// feed that stops rescanning, and koto's own 10 s for one request, which
-/// the held listing meets if A's change takes that long to make.
+/// - None may be shorter than the interval. A delay makes the time between
+///   two requests longer, never shorter.
+/// - The smallest must stay under [`MAX_SMALLEST_WAIT`]. One slow moment
+///   makes one wait long, not all of them, and the test lets three scans
+///   start before the change so that there are several.
+///
+/// So an interval that is too long, but under that limit, isn't caught, and
+/// neither is a single late rescan. The other limits are [`drive_tui`]'s
+/// 60 s, which catches a feed that stops before the change shows, and koto's
+/// own 10 s for one request, which the listing kept waiting while A changes
+/// meets if that takes as long.
 #[test]
 fn remote_feed_tui_shows_a_change_within_one_interval() {
     let (s3, a, b) = two_machines();
@@ -1812,7 +1821,7 @@ fn remote_feed_tui_shows_a_change_within_one_interval() {
     let remote = dashboard_data::remote_key(WF, &ws);
     let listing = format!("{ws}/");
     s3.clear_requests();
-    let mut step = ChangeStep::FirstScan;
+    let mut step = ChangeStep::FirstScans;
     drive_tui(&s3, &b, &mut |_, state| {
         let current = state
             .tree
@@ -1820,8 +1829,8 @@ fn remote_feed_tui_shows_a_change_within_one_interval() {
             .get(&remote)
             .and_then(|s| s.current_state.as_deref());
         match &mut step {
-            ChangeStep::FirstScan => {
-                if current == Some("check") {
+            ChangeStep::FirstScans => {
+                if current == Some("check") && top_level_listings(&s3) >= 3 {
                     s3.gather("LIST", &[listing.clone(), RELEASE.to_string()]);
                     step = ChangeStep::HoldingScan;
                 }
@@ -1829,8 +1838,9 @@ fn remote_feed_tui_shows_a_change_within_one_interval() {
             }
             ChangeStep::HoldingScan => {
                 if s3.not_gathered() == [[RELEASE.to_string()]] {
-                    // A hold takes one listing: the first rescan's goes
-                    // straight through, the one after it stays.
+                    // A hold takes one listing. The first, of no length,
+                    // is there for the first rescan to use up, so that
+                    // the second stops the scan after it.
                     s3.hold("LIST", "", Duration::ZERO);
                     s3.hold("LIST", "", Duration::from_secs(60));
                     advance(&a, WF);
@@ -1855,24 +1865,33 @@ fn remote_feed_tui_shows_a_change_within_one_interval() {
                 );
                 // The scan after the first rescan has started.
                 *rescan_over = top_level_listings(&s3) >= *held_scan + 2;
-                shown
+                shown && *rescan_over
             }
         }
     });
 
-    // Each scan's first listing, and the request before it. Nothing but the
-    // feed asks the bucket for anything while the feed waits, so that request
-    // is the last of the scan before, sent before the wait began.
-    for pair in s3.requests().windows(2) {
-        if pair[1].list_prefix.as_deref() == Some("") {
-            let gap = pair[1].at.duration_since(pair[0].at);
-            assert!(
-                gap >= FEED_INTERVAL,
-                "rescans too often: a scan started {gap:?} after the request before it, \
-                 under the {FEED_INTERVAL:?} interval"
-            );
-        }
-    }
+    // The wait before each rescan: from the request before its first listing
+    // to that listing. The request before is the last of the scan before, or
+    // the test's own of RELEASE, sent while that scan still waited for an
+    // answer. Either way the feed's wait began after it.
+    let waits: Vec<Duration> = s3
+        .requests()
+        .windows(2)
+        .filter(|pair| pair[1].list_prefix.as_deref() == Some(""))
+        .map(|pair| pair[1].at.duration_since(pair[0].at))
+        .collect();
+    let smallest = *waits.iter().min().unwrap();
+    println!("waits between scans: {waits:?}");
+    assert!(
+        smallest >= FEED_INTERVAL,
+        "rescans too often: a scan started {smallest:?} after the request before it, \
+         under the {FEED_INTERVAL:?} interval"
+    );
+    assert!(
+        smallest < MAX_SMALLEST_WAIT,
+        "rescans too seldom: every wait between scans took {MAX_SMALLEST_WAIT:?} or \
+         more, for a {FEED_INTERVAL:?} interval: {waits:?}"
+    );
 }
 
 /// With 200 prefixes holding 2,000 sessions and every request answered
