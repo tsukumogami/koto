@@ -215,13 +215,29 @@ fn concurrent_appends_keep_seq_unique_and_every_event_and_read_recorded_once() {
     let count = |kind: &str| events.iter().filter(|e| e["type"] == kind).count();
     assert_eq!(count("decision_recorded"), WRITERS * ROUNDS);
     assert_eq!(count("context_read"), 0, "no read is in the log");
-    let spool = std::fs::read_to_string(log.with_file_name("context-reads.jsonl")).unwrap();
-    let reads = spool
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("torn line {l:?}: {e}")))
-        .filter(|e: &Value| e["type"] == "context_read" && e["payload"]["reader"] == "cli")
-        .count();
-    assert_eq!(reads, READERS * ROUNDS, "every read spooled exactly once");
+    // The ticks ended visits on the way, each taking the reads made by then
+    // out of the spool and into the run journal.
+    let lines = |path: &Path| -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("torn line {l:?}: {e}")))
+            .collect()
+    };
+    let spooled = lines(&log.with_file_name("context-reads.jsonl"))
+        .iter()
+        .filter(|e| e["type"] == "context_read" && e["payload"]["reader"] == "cli")
+        .count() as u64;
+    let journaled: u64 = lines(&sessions_base(dir).join("_run_journal.jsonl"))
+        .iter()
+        .filter(|r| r["kind"] == "context_reads" && r["koto.context.reader"] == "cli")
+        .map(|r| r["koto.context.read_count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        spooled + journaled,
+        (READERS * ROUNDS) as u64,
+        "every read is spooled or journaled exactly once"
+    );
     let idempotent = events
         .iter()
         .filter(|e| {

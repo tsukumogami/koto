@@ -121,6 +121,8 @@ pub fn append_event_in<H: LogHeader>(
 pub(crate) struct CommitInfo {
     /// The committed event's `seq`.
     pub seq: u64,
+    /// The committed event's timestamp.
+    pub timestamp: String,
     /// The log as it stood before this event: the bytes the append read to
     /// find the next `seq`, moved rather than copied. When the append split
     /// a merged last line first, these are the split bytes, so every event
@@ -156,7 +158,11 @@ pub(crate) fn append_event_tracked(
     timestamp: &str,
 ) -> anyhow::Result<CommitInfo> {
     let (seq, prior_log) = append_event_reading::<StateFileHeader>(path, payload, timestamp)?;
-    Ok(CommitInfo { seq, prior_log })
+    Ok(CommitInfo {
+        seq,
+        timestamp: timestamp.to_string(),
+        prior_log,
+    })
 }
 
 /// The one append: returns the `seq` taken and the log's bytes as read
@@ -185,7 +191,11 @@ pub(crate) fn append_event_tracked_held(
 ) -> anyhow::Result<CommitInfo> {
     held.check(path)?;
     let (seq, prior_log) = append_under_lock::<StateFileHeader>(path, payload, timestamp)?;
-    Ok(CommitInfo { seq, prior_log })
+    Ok(CommitInfo {
+        seq,
+        timestamp: timestamp.to_string(),
+        prior_log,
+    })
 }
 
 /// The body of every append, run with the log's append lock held by the

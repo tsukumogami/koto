@@ -22,7 +22,9 @@
 # `koto context get` log, and the writer `koto context add` records). The
 # `koto context get` runs with no reader anchor, so its read lands in the
 # host-local read spool beside the log (`context-reads.jsonl`) rather than in
-# the log; the checks and the mutations read both.
+# the log; the checks and the mutations read both. A visit's end takes its
+# reads out of the spool and writes them to the run journal, so the read made
+# in review must be there, counted once as that visit's own (JOURNAL_READ).
 # v0.14.1 must then run `koto status`, `koto next` and `koto context get` on
 # that session, exit 0, and report the state the new build reports.
 #
@@ -58,6 +60,10 @@
 #   strip-field:K    delete payload field K from every check event that
 #                    carries it (one mutation per STRIPPED_FIELDS entry), so
 #                    the events stay but a check-event field goes missing
+#   drop-journal-read
+#                    delete the run journal's record of the read in review
+#   miscount-journal-read
+#                    raise that record's read count by one
 #   drop-transition  delete the last `transitioned` event, so v0.14.1 sees a
 #                    different current state than the new build reported
 #   template-drift   the new build compiles an edited copy of one template
@@ -110,6 +116,10 @@ WRITER_CHECKS=(
   'koto write|.type? == "context_added" and .payload.key == "workflows/publish-location" and .payload.writer == "koto"'
 )
 
+# The run journal's record of the `koto context get` made in review, as a jq
+# filter on one journal line.
+JOURNAL_READ='.kind? == "context_reads" and .session == "wf" and .["koto.state"] == "review" and .["koto.context.key"] == "review_note" and .["koto.context.reader"] == "cli"'
+
 # Fields the check events gained, as "field|jq filter selecting the events
 # that carry it". A strip-field mutation deletes each one in turn, and one of
 # the EVENT_CHECKS entries above has to notice.
@@ -147,6 +157,8 @@ mutations() {
   for i in "${!STRIPPED_FIELDS[@]}"; do
     echo "strip-field:${STRIPPED_FIELDS[$i]%%|*}"
   done
+  echo drop-journal-read
+  echo miscount-journal-read
   echo drop-transition
   echo hide-koto-write
   echo drop-sync-write
@@ -304,6 +316,11 @@ pass "session: koto context add and get round-trip review_note"
 
 new_next "context gate passes" wrapup evidence_required
 
+# The tick above ended review's visit and took its reads out of the spool, so
+# read the key once more: wrapup's visit stays open and this read stays there.
+got_note="$(new_koto context get wf review_note)" || fail "session: koto context get in wrapup failed"
+[ "$got_note" = "$REVIEW_NOTE" ] || fail "session: koto context get in wrapup returned '$got_note'"
+
 new_status="$(new_koto status wf 2>&1)" || fail "session: new build koto status failed: $new_status"
 NEW_STATE="$(printf '%s' "$new_status" | jq -er '.current_state')" \
   || fail "session: new build koto status has no current_state: $new_status"
@@ -314,6 +331,8 @@ LOG_FILE="$(find "$HOME_DIR" "$WORK_DIR" -name 'koto-wf.state.jsonl' -type f | h
 # An anchorless read is spooled beside the log, never written into it.
 SPOOL_FILE="$(dirname "$LOG_FILE")/context-reads.jsonl"
 [ -f "$SPOOL_FILE" ] || fail "session: the anchorless koto context get left no read spool"
+JOURNAL_FILE="$(find "$HOME_DIR" -name '_run_journal.jsonl' -type f | head -n 1)"
+[ -n "$JOURNAL_FILE" ] || fail "session: no run journal was written"
 
 # Context writers: a transition assigns the published-location key, then koto
 # overwrites it.
@@ -390,6 +409,16 @@ case "$MUTATION" in
     echo "MUTATION: deleting wf2 log lines for '${entry%%|*}'"
     drop_lines "${entry#*|}" "$LOG_FILE2"
     ;;
+  drop-journal-read)
+    echo "MUTATION: deleting the run journal's record of the read in review"
+    drop_lines "$JOURNAL_READ" "$JOURNAL_FILE"
+    ;;
+  miscount-journal-read)
+    echo "MUTATION: raising the read count of the run journal's record by one"
+    jq -c "if ($JOURNAL_READ) then .[\"koto.context.read_count\"] += 1 else . end" \
+      "$JOURNAL_FILE" >"$JOURNAL_FILE.mut"
+    mv "$JOURNAL_FILE.mut" "$JOURNAL_FILE"
+    ;;
   drop-transition)
     last_seq="$(jq -s '[.[] | select(.type? == "transitioned") | .seq] | max' "$LOG_FILE")"
     [ "$last_seq" != "null" ] || fail "self-test: the log holds no transitioned event to drop"
@@ -416,6 +445,20 @@ for entry in "${WRITER_CHECKS[@]}"; do
   [ "$n" -ge 1 ] || fail "events: the wf2 log holds no event for '$label'"
   pass "events: $label ($n)"
 done
+
+# The read in review is one record, of one read, as that visit's own: a record
+# of late reads has koto.context.late and no koto.visit.seq.
+record="$(jq -c "select($JOURNAL_READ)" "$JOURNAL_FILE")" \
+  || fail "journal: the filter for the read in review did not run"
+printf '%s' "$record" | jq -se '
+    length == 1
+    and .[0]["koto.context.read_count"] == 1
+    and .[0]["koto.context.present_count"] == 1
+    and .[0]["koto.context.access"] == "content"
+    and .[0]["koto.context.late"] == null
+    and (.[0]["koto.visit.seq"] | type) == "number"' >/dev/null \
+  || fail "journal: expected one record of one read of review_note in review, got: ${record:-none}"
+pass "journal: the read in review is counted once, as its visit's own"
 
 # A template without a polling gate never writes the `pending` outcome, which
 # only polling gates emit (DESIGN-koto-ci-wait-stale-keys.md Decision 6).
