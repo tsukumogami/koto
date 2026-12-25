@@ -422,8 +422,8 @@ fn get<B: FleetBucket>(
     ask(clock, |wait| bucket.fleet_get_within(key, max, wait))
 }
 
-/// Every object of the session at `<prefix>/<name>`, each page a request
-/// of its own.
+/// Every object of the session at `<prefix>/<name>`, listed a page at a
+/// time.
 fn objects_listed<B: FleetBucket>(
     bucket: &B,
     clock: &Clock,
@@ -451,7 +451,8 @@ type Here = (String, Read);
 /// The session at `<prefix>/<name>` from this host's disk, when one listing
 /// of it confirms the copy here. `Ok(None)` when this host holds no such
 /// session or its copy isn't confirmed: the bucket is read instead. `Err`
-/// is the unread part, on this machine, when the listing didn't answer.
+/// is the unread part, on this machine, when the listing failed, or when
+/// the confirmed log is over the size cap or can't be parsed.
 fn read_here<B: FleetBucket>(
     bucket: &B,
     clock: &Clock,
@@ -631,17 +632,19 @@ pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
 /// ends. With `opts.areas` set, each member below the position has those
 /// decision areas read too.
 ///
-/// A session `bucket` holds on this host ([`FleetBucket::held_here`]) is
-/// listed once; when that listing confirms the copy here, the session is
-/// read from disk, its pointer isn't fetched, and its own log says whether
-/// it is a member.
+/// A session a pointer names and `bucket` holds on this host
+/// ([`FleetBucket::held_here`]) is listed first. When that listing confirms
+/// the copy here, the session is read from disk and its pointer isn't
+/// fetched: a child's own dispatcher record, or a workflow's held-by link,
+/// says whether it is a member.
 ///
 /// Each request waits at most `opts.deadlines.request`; the reads below
 /// one child of the position stop once they have been under way for
 /// `opts.deadlines.subtree`, and the whole walk, reads still queued
 /// included, at `opts.deadlines.listing` from its start. Every read a
 /// deadline cut, or that never started, is named unread with its
-/// machine, or [`MACHINE_NOT_KNOWN`] when no pointer for it was read.
+/// machine: this one for a pointer to a session held here, and
+/// [`MACHINE_NOT_KNOWN`] when no pointer for it was read otherwise.
 pub fn walk_with<B: FleetBucket>(bucket: &B, root: Node, opts: &Walk) -> Tree {
     walk_from(bucket, root, opts, Clock::start(opts.deadlines))
 }
@@ -1413,11 +1416,11 @@ fn read_merged(
     )
 }
 
-/// What the bucket holds of a member beside this host's copy: its objects,
-/// and its state file when there is one.
+/// What the bucket holds of a member beside this host's copy: its decision
+/// objects, and its state file when that was read.
 type Beside = (Vec<RemoteObject>, Option<Read>);
 
-/// A member this host's own links name and no pointer led to.
+/// A member this host's own links name and the walk didn't reach.
 struct Linked {
     prefix: String,
     name: String,
@@ -1427,19 +1430,19 @@ struct Linked {
 
 /// What the bucket adds to a linked member: `Ok(None)` when the bucket holds
 /// nothing of a session of this workspace, so disk is enough. When this
-/// host's copy is confirmed, its state file isn't read, and its records are
-/// still compared with the listing: an equal one comes from disk. `Err` says
-/// why the session couldn't be checked, so that it is named unread:
+/// host's copy is confirmed, the bucket's state file isn't read, and each
+/// record that equals the listed one comes from disk. `Err` says why the
+/// session couldn't be checked, so that it is named unread:
 ///
 /// - a read that failed or passed the deadline;
-/// - a session whose state moved elsewhere;
+/// - a marker in the bucket that the session's state moved elsewhere;
 /// - no state file, for a session of another workspace: this host's copy
 ///   may be older than what became of it;
 /// - a state file the listing shows and the bucket then doesn't have: the
 ///   copy here may be older than that file was;
-/// - a state file that is another session's, was replaced, or took over
-///   sessions this host's copy doesn't name, so that copy can't say which
-///   records are the session's;
+/// - a state file that is another session's, was replaced, or names other
+///   taken-over sessions than this host's copy does, or a copy here with no
+///   readable header: the copy can't say which records are the session's;
 /// - a log that holds an event this host's `log` lacks, and the reverse.
 fn beside_local<B: FleetBucket>(
     bucket: &B,
@@ -1644,7 +1647,8 @@ fn open_positions_with(
             // Each is checked against the bucket, inside the listing's
             // deadline, its header included: none is pulled. One that isn't
             // is named unread, and what this host holds of it is still read.
-            // One the walk already named unread isn't asked for again.
+            // One the walk already named unread on this machine isn't asked
+            // for again.
             let named: BTreeSet<String> = unread
                 .iter()
                 .filter(|u| u.machine == this_machine)

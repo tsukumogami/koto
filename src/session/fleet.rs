@@ -452,7 +452,8 @@ pub trait FleetBucket: Sync {
     }
 
     /// This machine's name, when this host holds the session the bucket
-    /// keeps at `<prefix>/<name>` and reads may use that copy.
+    /// keeps at `<prefix>/<name>` and reads may use that copy once
+    /// [`FleetBucket::confirm_here`] confirms it.
     fn held_here(&self, prefix: &str, name: &str) -> Option<&str> {
         let _ = (prefix, name);
         None
@@ -461,7 +462,7 @@ pub trait FleetBucket: Sync {
     /// This host's state file of `<prefix>/<name>`, when `listed`, the whole
     /// listing of the session, shows that this host's copy is current; reads
     /// of the session may then be answered from disk. `None` when it
-    /// doesn't: the session is read from the bucket.
+    /// doesn't.
     fn confirm_here(&self, prefix: &str, name: &str, listed: Vec<Tagged>) -> Option<Vec<u8>> {
         let _ = (prefix, name, listed);
         None

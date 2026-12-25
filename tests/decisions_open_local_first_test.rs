@@ -1,11 +1,9 @@
 //! `koto decisions open --at` over sessions this machine holds (koto#1250):
-//! a copy the bucket confirms is read from disk, and anything else is read
-//! from the bucket or named in `unread`. Each case checks the listing and
-//! `--gate`.
+//! a copy the bucket confirms is read from disk, and one it doesn't is read
+//! from the bucket or named in `unread`.
 //!
 //! Every test uses scratch homes against the in-process endpoint of
-//! `support/fake_s3.rs`. Another machine's write is made by a real koto
-//! command, after which this machine's directory is put back as it was.
+//! `support/fake_s3.rs`.
 
 #![cfg(unix)]
 
@@ -144,8 +142,8 @@ impl Here {
         read
     }
 
-    /// Put objects of no session's kind under the child, so that a listing
-    /// of it takes more than one page and its log is on a later one.
+    /// Put 1,000 other objects under the child, so that a listing of it
+    /// takes more than one page and its log is on a later one.
     fn fill_a_page(&self) {
         for i in 0..1000 {
             self.s3.put(&format!("{}ctx/a-{i:04}", self.root()), b"x");

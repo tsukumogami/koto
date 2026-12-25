@@ -468,7 +468,7 @@ fn figures_for_a_wide_tree() {
 }
 
 /// The ordinary case: other machines work in the tree too. Three children of
-/// each anchor have no copy here, and three were continued elsewhere, so the
+/// each lane have no copy here, and three were continued elsewhere, so the
 /// bucket holds a record the copy here lacks. One question is in a session of
 /// each kind, and one in a session whose copy is current.
 #[test]

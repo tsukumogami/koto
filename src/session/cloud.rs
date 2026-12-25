@@ -2114,8 +2114,8 @@ impl CloudBackend {
     }
 
     /// [`CloudBackend::home`] of `id`, and whether it is this directory's
-    /// own prefix, from one lookup. A session with no home counts as this
-    /// directory's.
+    /// own prefix, from one lookup. A session whose home isn't found counts
+    /// as this directory's.
     pub(crate) fn home_and_own(&self, id: &str) -> (String, bool) {
         match self.home_prefix(id) {
             Ok(home) => (home.prefix, home.own_workspace),

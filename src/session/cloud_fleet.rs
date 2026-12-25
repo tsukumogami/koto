@@ -268,7 +268,7 @@ pub(crate) struct LocalFirst<'a> {
     confirmed: Mutex<BTreeMap<String, Arc<Confirmed>>>,
 }
 
-/// A session whose copy on this host is current.
+/// A session whose copy on this host its listing confirmed.
 struct Confirmed {
     ctx: PathBuf,
     /// Every object the bucket holds of it, by key.
@@ -408,10 +408,11 @@ impl FleetBucket for LocalFirst<'_> {
         (self.cloud.holds_at(prefix, name) && state.is_file()).then_some(self.machine.as_str())
     }
 
-    /// The copy is current when the listing's ETag of the state file is the
-    /// one this host last synced and the local file is as long as the
+    /// The copy is current only when the listing's ETag of the state file is
+    /// the one this host last synced and the local file is as long as the
     /// listing says and is the file that was synced, and when the listing
-    /// and this host have the same decision records, each of one size.
+    /// and this host have the same decision records, each of one size. A
+    /// session the listing shows to have moved is never current here.
     fn confirm_here(&self, prefix: &str, name: &str, listed: Vec<Tagged>) -> Option<Vec<u8>> {
         let root = format!("{prefix}/{name}/");
         let listed: BTreeMap<String, Tagged> =
