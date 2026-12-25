@@ -116,9 +116,10 @@ fn held_question<'h>(
 /// Whether the bucket may hold records aimed at `q`, a question this host
 /// holds a copy of, judged from this host's files with no request: its
 /// raiser, told by its id, isn't held here, or its copy holds a sync stamp,
-/// one that can't be read included, or a version record. A session the
-/// bucket doesn't know may hold a version record too; the bucket then has
-/// nothing to say.
+/// one that can't be read included, or a version record. Other machines find
+/// a raiser through the bucket, so without either nothing there is aimed at
+/// it. A session the bucket doesn't know may hold a version record too; the
+/// bucket then has nothing to say.
 ///
 /// A session that took over another's id always asks: others may still use
 /// the old id.
@@ -173,6 +174,8 @@ fn rests_on(
         if from != own && store::is_target_id(sid) && super::is_decision_id(id) {
             let ask = match held_question(held, sid, id) {
                 Some(original) => bucket_may_hold(backend, held, original),
+                // Under the local store, an original that isn't here is no
+                // sign of a bucket.
                 None => ask || matches!(backend, Backend::Cloud(_)),
             };
             out.push((from, ask));

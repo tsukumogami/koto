@@ -319,7 +319,8 @@ fn an_index_that_doesnt_answer_in_time_is_named() {
     let root = format!("koto-aimed/{}/", s.sid());
     s.s3.stall("LIST", &root, std::time::Duration::from_secs(30));
     let begun = std::time::Instant::now();
-    s.names(&[[ELSEWHERE, &s.all(), ""]]);
+    let why = "couldn't be read from the bucket: no answer within 3 s";
+    s.names(&[[ELSEWHERE, &s.all(), why]]);
     assert!(begun.elapsed().as_secs() < 25, "{:?}", begun.elapsed());
 }
 
@@ -524,7 +525,11 @@ fn a_record_held_differently_here_and_in_the_bucket_is_named() {
     body["subject"]["text"] = json!("go right");
     s.s3.put(&key, &serde_json::to_vec(&body).unwrap());
     let part = s.record(&s.at("director"), &id);
-    let read = s.names(&[[ELSEWHERE, &part, "aren't the same"]]);
+    let read = s.names(&[[
+        ELSEWHERE,
+        &part,
+        "the copies of it that koto read aren't the same",
+    ]]);
     assert_eq!(read["answer"]["text"], "go left", "{read}");
     assert!(!read.to_string().contains("go right"), "{read}");
 }

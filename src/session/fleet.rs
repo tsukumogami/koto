@@ -273,8 +273,7 @@ pub mod reasons {
         "the bucket holds records aimed at a question under it and no session log";
     pub const NO_LOG_HERE: &str =
         "this machine holds records aimed at a question under it and no session log it can read";
-    pub const COPIES_DIFFER: &str =
-        "the copy of it held on this machine and the bucket's copy aren't the same";
+    pub const COPIES_DIFFER: &str = "the copies of it that koto read aren't the same";
     pub const OTHER_SESSION: &str =
         "it is another session of that name: sessions are told apart by their id";
     pub const SESSION_ID: &str =

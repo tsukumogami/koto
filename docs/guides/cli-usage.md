@@ -2441,7 +2441,7 @@ Refusals exit 2 and write nothing: `invalid_decision` on `identity` when the arg
 - a record that differs between this machine and the bucket;
 - under the local backend, the bucket itself, which isn't asked, when the raiser's session was synced with one or this machine holds only a copy of the question. For an inherited question, koto doesn't name it just because the original isn't held here.
 
-Records are kept per raiser, not per question, so a damaged one can be named for every question of that raiser. Sessions are told apart by their id.
+Records are kept per raiser, not per question, so a damaged one can be named for every question of that raiser. Sessions are told apart by their id. A record the index names and the bucket doesn't hold isn't named: koto can't tell one that was removed from one that was never finished.
 
 `unread` covers the records aimed at the question only; for an inherited question, the original's records are read too. Attempts and citing decisions come from this machine's store alone, and nothing says when one is missing. A question this machine holds no copy of is refused as `decision_not_found`, which means it isn't held here, not that it was never answered.
 

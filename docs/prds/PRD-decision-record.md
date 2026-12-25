@@ -1063,11 +1063,18 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   names the bucket's index or its completion mark when it can't be read or time runs out; once,
   with the fixed part `completion mark of the index of aimed records`, an index that isn't marked
   complete, so an older record may exist that it doesn't name (see
-  `koto decisions backfill-aimed-index`); a session the index names that can't be read; a session
-  on this machine whose records can't be listed; each damaged, oversized or unknown record in the
-  raiser's area; a record that differs between this machine and the bucket; and, under the local
-  store, the bucket that wasn't asked. Sessions are told apart by their id. No reason quotes a
-  record, and the exit code stays 0. Attempts and citing decisions come from this machine's store alone and aren't covered. For an
+  `koto decisions backfill-aimed-index`); a session the index names that can't be read; a name in
+  the index that koto can't read; a session in the bucket that is another one of the same name, or
+  a record whose session's id can't be told; a directory on this machine that holds records aimed
+  at the raiser and no session log koto can read; a session on this machine whose records can't be
+  listed; each damaged, oversized or unknown record in the raiser's area; a damaged copy of an
+  answer that this machine holds; for an inherited question, a signed answer to the original, when
+  the original isn't held on this machine; a record that differs between this machine and the
+  bucket; and, under the local store, the bucket that wasn't asked, though not just because an
+  inherited question's original isn't held here. A record the index names and the bucket doesn't
+  hold isn't named: koto can't tell one that was removed from one that was never finished.
+  Sessions are told apart by their id. No reason quotes a record, and the exit code stays 0.
+  Attempts and citing decisions come from this machine's store alone and aren't covered. For an
   inherited question, the original's records are read too.
 - **R97.** The history's entries are in causal order. An attempt the question's `escalate` names
   comes before the raise; then the raise. The rest are ordered by time, then recording session

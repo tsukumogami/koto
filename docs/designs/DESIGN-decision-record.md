@@ -1181,7 +1181,9 @@ removes on `koto session cleanup` without asking, so a store shared with one los
 as it loses retention's.
 
 **Precedent and one question's history.** Two reads sit on the same local scan the open reads
-use (`Index::scan` with `remote` unset): no lock, no pull, no bucket listing and no write.
+use, with no lock, no pull and no write. The precedent read sends the bucket no request. The
+history, under the cloud backend, also reads the records aimed at the question from the bucket,
+found through its index of aimed records, when the bucket may hold any.
 `src/decisions/precedent.rs` holds the first, `src/decisions/history.rs` the second.
 
 *The chain.* `koto decisions precedent --person <handle> --chain <name>` takes every session and
