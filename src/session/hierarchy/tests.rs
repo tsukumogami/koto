@@ -11,6 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+// More than one test module loads it.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/mode_guard.rs"]
+mod mode_guard;
+
+use mode_guard::ModeGuard;
+
 use super::*;
 use crate::engine::types::iso8601_at;
 use crate::session::anchor::{CLOSE_RECORD_KEY, OBSERVED_KEY};
@@ -877,14 +884,13 @@ fn an_unreadable_manifest_or_links_directory_taints_every_component() {
 
 #[test]
 fn an_unlistable_sessions_directory_fails_the_scan_and_answers_edge() {
-    use std::os::unix::fs::PermissionsExt;
     let s = store();
     s.finished("a", 10);
-    std::fs::set_permissions(&s.base, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&s.base, 0o000);
     let listable = std::fs::read_dir(&s.base).is_ok();
     let scan = Graph::scan(&s.base);
     let edge = edge_of(&s.base, "a");
-    std::fs::set_permissions(&s.base, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if listable {
         // Running as root: permissions don't bind, nothing to check.
         return;
@@ -2380,7 +2386,6 @@ fn the_session_layer_depends_on_nothing_in_the_cli() {
 #[cfg(unix)]
 #[test]
 fn an_unreadable_directory_is_a_session_entry() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path();
     std::fs::create_dir(base.join("empty")).unwrap();
@@ -2397,14 +2402,11 @@ fn an_unreadable_directory_is_a_session_entry() {
     for name in ["empty", "file", "gone"] {
         assert_eq!(answers(name), (false, false), "{name}");
     }
-    let chmod = |mode| {
-        std::fs::set_permissions(base.join("held"), std::fs::Permissions::from_mode(mode)).unwrap()
-    };
-    chmod(0o000);
+    let guard = ModeGuard::set(base.join("held"), 0o000);
     let readable = std::fs::read_dir(base.join("held")).is_ok();
     let hidden = answers("held");
     let names = session_names(base).unwrap();
-    chmod(0o755);
+    drop(guard);
     if !readable {
         assert_eq!(hidden, (true, true));
         assert_eq!(names, ["held"]);

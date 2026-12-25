@@ -3,6 +3,13 @@
 //! and the flat keys of a line of three runs. Every test runs in its own
 //! temporary koto root.
 
+// More than one test module loads it.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../../tests/support/mode_guard.rs"]
+mod mode_guard;
+
+use mode_guard::ModeGuard;
+
 use super::super::tests::{is_root, link_path, plant_wrong_link, Tree};
 use super::super::{key_path, parse_envelope, Admission};
 use super::*;
@@ -248,13 +255,12 @@ fn the_mark_comes_before_the_listing() {
     if is_root() {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let t = Tree::new();
     let (line, _, _) = a_parent(&t, 1);
     let area = t.ctx("parent").join("koto").join("children");
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&area, 0o000);
     let got = run(&t.backend, &line);
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(hidden);
     assert!(matches!(got, Err(StartCopyError::Failed(_))), "{got:?}");
     let mark = read_mark(t.local(), "succ")
         .unwrap()
@@ -268,13 +274,10 @@ fn the_mark_comes_before_the_listing() {
 /// Make S's `ctx/koto` read-only (so the owed signal can't be written),
 /// run `f`, and restore it.
 fn with_signal_unwritable<R>(t: &Tree, succ: &str, f: impl FnOnce() -> R) -> R {
-    use std::os::unix::fs::PermissionsExt;
     let dir = t.ctx(succ).join("koto");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let got = f();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    got
+    let _read_only = ModeGuard::set(&dir, 0o500);
+    f()
 }
 
 /// With the owed signal unwritable and no mark here, the copy isn't
@@ -732,16 +735,15 @@ fn put_copy_failed_put_at_a_later_hop_leaves_the_copy_owed() {
     if is_root() {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let t = Tree::new();
     let (first, second, c_sid, _) = a_line_of_three(&t, 0);
     run(&t.backend, &first).unwrap();
     run(&t.backend, &second).unwrap();
     let area = key_path(&t.ctx("succ3"), AREA);
     std::fs::create_dir_all(&area).unwrap();
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = ModeGuard::set(&area, 0o555);
     let id = t.write("child", "raise");
-    std::fs::set_permissions(&area, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(read_only);
     let id = id.unwrap().id;
     assert!(nested(&t, "succ", "parent", &first.pred_sid, &c_sid, &id).is_file());
     assert!(t.children_files("succ3").is_empty());
@@ -759,14 +761,13 @@ fn put_copy_failed_successor_put_leaves_the_copy_owed() {
     if is_root() {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let t = Tree::new();
     let (line, c_sid) = handed_over_parent(&t);
     let ctx = key_path(&t.ctx("succ"), AREA);
     std::fs::create_dir_all(&ctx).unwrap();
-    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let read_only = ModeGuard::set(&ctx, 0o555);
     let id = t.write("child", "raise");
-    std::fs::set_permissions(&ctx, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(read_only);
     let id = id.unwrap().id;
     assert!(t.copy_path("parent", "child", &c_sid, &id).is_file());
     assert!(t.children_files("succ").is_empty());

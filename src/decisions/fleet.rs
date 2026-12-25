@@ -1402,9 +1402,13 @@ fn read_merged(
     let strays = objects.as_mut().map(take_strays).unwrap_or_default();
     let mut listing = store::list_merged(backend, name, &[&objects]);
     read::leave_out(backend, name, &mut listing);
-    read_session(listing, &strays, machine, part, |l| {
-        read::read_listed(backend, name, l, true)
-    })
+    read_session(
+        listing,
+        &strays,
+        machine,
+        || part.to_string(),
+        |l| read::read_listed(backend, name, l, true),
+    )
 }
 
 /// What the bucket holds of a member beside this host's copy: its objects,
@@ -1687,9 +1691,14 @@ fn open_positions_with(
         let read = if in_store.contains(s.as_str()) {
             let mut listing = store::list_with(backend, s, false);
             read::leave_out(backend, s, &mut listing);
-            read_session(listing, &[], &this_machine, &part_here(s), |l| {
-                read::read_listed(backend, s, l, false)
-            })
+            let part = part_here(s);
+            read_session(
+                listing,
+                &[],
+                &this_machine,
+                || part.clone(),
+                |l| read::read_listed(backend, s, l, false),
+            )
         } else {
             SessionRead {
                 entries: read::read_session_with(backend, s, false),
@@ -1747,12 +1756,14 @@ fn open_positions_with(
         if let Some(c) = cutoff {
             cutoffs.insert(read::fence_key(backend, &s), c);
         }
-        let part = part_here(&s);
+        // Finding a session's part can take a request to the bucket, so only
+        // one with something to name is asked for.
+        let part = (!read.odd.is_empty()).then(|| part_here(&s));
         unread.extend(read.unread);
         odd.extend(
             read.odd
                 .into_iter()
-                .map(|o| o.at(&this_machine, &s, Some(&part))),
+                .map(|o| o.at(&this_machine, &s, part.as_deref())),
         );
         let entries = position_entries.remove(&s).unwrap_or(read.entries);
         sessions.insert(s, entries);
@@ -1851,9 +1862,13 @@ fn open_positions_with(
             read::leave_out(backend, &holder, &mut listing);
             // Under the part the walk names it by, so a record both reads
             // miss is named once.
-            let read = read_session(listing, &[], &this_machine, &part_here(&holder), |l| {
-                read::read_listed(backend, &holder, l, false)
-            });
+            let read = read_session(
+                listing,
+                &[],
+                &this_machine,
+                || part_here(&holder),
+                |l| read::read_listed(backend, &holder, l, false),
+            );
             for u in read.unread {
                 if !unread.contains(&u) {
                     unread.push(u);
@@ -2347,8 +2362,9 @@ struct SessionRead {
     odd: Vec<Odd>,
 }
 
-/// Read `listing`, of the session `part` on `machine`, with `read`, and name
-/// what couldn't be read: the session whole when its areas couldn't be
+/// Read `listing`, of a session on `machine`, with `read`, and name what
+/// couldn't be read by the place `part` gives, asked for only then: the
+/// session whole when its areas couldn't be
 /// listed, each of `strays` ([`take_strays`]), and each record that is
 /// missing its bytes or fails a check a read makes. What could be read still
 /// counts. A replaced session's areas aren't damaged: its decisions are its
@@ -2357,7 +2373,7 @@ fn read_session(
     mut listing: store::Listing,
     strays: &[String],
     machine: &str,
-    part: &str,
+    part: impl Fn() -> String,
     read: impl FnOnce(store::Listing) -> Vec<Entry>,
 ) -> SessionRead {
     let mut out = SessionRead::default();
@@ -2368,12 +2384,12 @@ fn read_session(
             return out;
         }
         out.unread
-            .push(Unread::new(machine, part, shown_message(&problem)));
+            .push(Unread::new(machine, part(), shown_message(&problem)));
     }
     for key in strays {
         out.unread.push(Unread::new(
             machine,
-            format!("entry {} of {part}", shown(key)),
+            format!("entry {} of {}", shown(key), part()),
             reasons::ENTRY_READ,
         ));
     }
@@ -2387,7 +2403,7 @@ fn read_session(
             let why = bytes.as_ref().err().map(String::as_str);
             out.unread.push(Unread::new(
                 machine,
-                record_part(Some(&f.area), &f.name, part),
+                record_part(Some(&f.area), &f.name, &part()),
                 shown_message(why.unwrap_or(reasons::RECORD_NAME)),
             ));
             continue;
@@ -2425,7 +2441,11 @@ fn read_session(
             Some([area]) => Some(area),
             _ => None,
         };
-        let u = Unread::new(machine, record_part(area, id, part), check_message(reason));
+        let u = Unread::new(
+            machine,
+            record_part(area, id, &part()),
+            check_message(reason),
+        );
         if !out.unread.contains(&u) {
             out.unread.push(u);
         }
@@ -2445,9 +2465,13 @@ fn read_remote(
     let strays = take_strays(&mut objects);
     let mut listing = store::Listing::default();
     store::merge_remote(&mut listing, objects);
-    read_session(listing, &strays, machine, part, |l| {
-        read_listed_owned(name, l, || own)
-    })
+    read_session(
+        listing,
+        &strays,
+        machine,
+        || part.to_string(),
+        |l| read_listed_owned(name, l, || own),
+    )
 }
 
 /// Take the entries koto can't read by their key out of `objects`, so the

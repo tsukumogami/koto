@@ -12,6 +12,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 #[path = "support/prompt_fixture.rs"]
 mod prompt_fixture;
 
@@ -20,6 +22,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 
 const CLEARED_ENV: [&str; 12] = [
@@ -737,23 +740,21 @@ fn needed_items_an_unreadable_area_is_undecided_unless_something_keeps() {
     env.finish("cpw");
     let area = env.sessions().join("cpw/ctx/koto/decisions");
     std::fs::create_dir_all(&area).unwrap();
-    let lock = |mode| std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode));
-    lock(0o000).unwrap();
+    let locked = ModeGuard::set(&area, 0o000);
     if std::fs::read_dir(&area).is_ok() {
         // A user the mode doesn't stop (root): nothing to test.
-        lock(0o700).unwrap();
         return;
     }
     let (code, line) = env.answer(&[]);
-    lock(0o700).unwrap();
+    drop(locked);
     assert_eq!(code, 2, "{line}");
     assert!(line.contains("can't be read"), "{line}");
 
     env.child("cp", "cpx");
     env.raise("cpx", "q1", "session:cp");
-    lock(0o000).unwrap();
+    let locked = ModeGuard::set(&area, 0o000);
     let (code, line) = env.answer(&[]);
-    lock(0o700).unwrap();
+    drop(locked);
     assert_eq!(code, 1, "{line}");
     assert!(
         line.contains("session cpx has undecided question"),
@@ -1115,12 +1116,11 @@ impl Env {
         ]);
     }
 
-    /// Make `name` refuse any copy (`open` false), or take them again.
-    fn takes_copies(&self, name: &str, open: bool) {
+    /// Make `name` refuse any copy until the guard drops.
+    fn refuse_copies(&self, name: &str) -> ModeGuard {
         let area = self.sessions().join(name).join("ctx/koto/children");
         std::fs::create_dir_all(&area).unwrap();
-        let mode = if open { 0o700 } else { 0o500 };
-        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
+        ModeGuard::set(&area, 0o500)
     }
 
     /// The command a session under the workspace is told to deliver with.
@@ -1130,18 +1130,18 @@ impl Env {
 }
 
 /// `cpw`, finished, owing `cp` the copy of a question `cp` has dismissed,
-/// so nothing but the owed copy can keep it; `cp` refuses copies. The
-/// copy's identity and the terminal tick's answer.
-fn finished_owing(env: &Env) -> (String, Value) {
+/// so nothing but the owed copy can keep it; `cp` refuses copies until the
+/// guard drops. The copy's identity, the terminal tick's answer and the guard.
+fn finished_owing(env: &Env) -> (String, Value, ModeGuard) {
     env.init("cp");
     env.child("cp", "cpw");
     let identity = env.raise_owed("cpw");
     env.dismiss_running(&identity, "cp");
-    env.takes_copies("cp", false);
+    let refused = env.refuse_copies("cp");
     let tick = env
         .ok(&["next", "cpw", "--with-data", r#"{"go":"go"}"#])
         .json();
-    (identity, tick)
+    (identity, tick, refused)
 }
 
 /// Which of the places that keep a session keep `cpw` for what it owes:
@@ -1205,7 +1205,7 @@ fn an_owed_copy_keeps_its_session_at_every_site_until_ensure_delivers_it() {
         return;
     }
     let env = Env::new();
-    let (identity, tick) = finished_owing(&env);
+    let (identity, tick, refused) = finished_owing(&env);
     let id = identity.as_str();
     let command = env.ensure_command();
     assert_eq!(
@@ -1241,7 +1241,7 @@ fn an_owed_copy_keeps_its_session_at_every_site_until_ensure_delivers_it() {
     assert_eq!(out.json()["owed_copies"], serde_json::json!([id]));
     assert!(env.sessions().join("cpw").exists());
 
-    env.takes_copies("cp", true);
+    drop(refused);
     assert_eq!(env.ensure(&[]).code, 0);
     assert_eq!(owing_at_every_site(&env), owing_everywhere(&[], false));
     env.ok(&["session", "cleanup", "cpw"]);
@@ -1368,7 +1368,7 @@ fn an_owed_copy_goes_with_force() {
         return;
     }
     let env = Env::new();
-    let (identity, _) = finished_owing(&env);
+    let (identity, _, _refused) = finished_owing(&env);
     let out = env.ok(&["session", "cleanup", "cpw", "--force"]);
     assert!(
         out.stderr.contains(&identity) && out.stderr.contains("nothing was delivered"),
@@ -1548,14 +1548,11 @@ fn ensure_exits_non_zero_when_the_receiving_store_refuses_the_write() {
     if nix_is_root() {
         return;
     }
-    for d in &all {
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
+    let read_only: Vec<ModeGuard> = all.iter().map(|d| ModeGuard::set(d, 0o500)).collect();
 
     let out = env.ensure(&[]);
-    for d in all.iter().rev() {
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    // In reverse, which a Vec's own drop isn't.
+    read_only.into_iter().rev().for_each(drop);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stderr.contains("still owed"), "{}", out.stderr);
     assert_eq!(env.spooled("cpw").len(), 1);
@@ -1598,12 +1595,9 @@ fn ensure_that_cannot_list_keeps_the_path_for_a_settled_decision() {
     }
     assert_eq!(copies.len(), 1, "{copies:?}");
     std::fs::remove_file(&copies[0]).unwrap();
-    let chmod = |mode| {
-        std::fs::set_permissions(&area, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
-    chmod(0o000);
+    let hidden = ModeGuard::set(&area, 0o000);
     let out = env.ensure(&["--owner-ended"]);
-    chmod(0o700);
+    drop(hidden);
     assert_eq!(out.code, 1, "{}\n{}", out.stdout, out.stderr);
     assert!(env.spooled("cpw").is_empty());
     for flags in [&[][..], &["--owner-ended"]] {
