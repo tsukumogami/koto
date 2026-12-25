@@ -8,11 +8,11 @@
 //! file, read from the bucket, carries the session id the pointer names
 //! and a current dispatcher record naming the node the pointer sits under.
 //! A child this host holds, and whose copy the bucket's listing confirms,
-//! is read from disk; its pointer isn't fetched, and its own log says where
-//! it belongs. A pointer that fails the check is ignored; one that can't be
-//! read or doesn't validate names its part in `unread`, never an empty
-//! branch. A visited set stops a cycle, and caps on depth and fan-out name
-//! what they leave out.
+//! is read from disk; its own log says where it belongs, and its pointer is
+//! fetched only when [`machine_of`] needs it. A pointer that fails the check
+//! is ignored; one that can't be read or doesn't validate names its part in
+//! `unread`, never an empty branch. A visited set stops a cycle, and caps on
+//! depth and fan-out name what they leave out.
 //!
 //! [`open_fleet`] reads every node's decisions, resolves each question
 //! with koto's one rule ([`super::questions::resolve`]) over an index
@@ -633,9 +633,9 @@ pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
 ///
 /// A session a pointer names and `bucket` holds on this host
 /// ([`FleetBucket::held_here`]) is listed first. When that listing confirms
-/// the copy here, the session is read from disk and its pointer isn't
-/// fetched: a child's own dispatcher record, or a workflow's held-by link,
-/// says whether it is a member.
+/// the copy here, the session is read from disk: a child's own dispatcher
+/// record, or a workflow's held-by link, says whether it is a member. A
+/// child's pointer is then fetched only when [`machine_of`] needs it.
 ///
 /// Each request waits at most `opts.deadlines.request`; the reads below
 /// one child of the position stop once they have been under way for
