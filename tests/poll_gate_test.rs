@@ -508,6 +508,30 @@ fn a_custom_pending_code_is_honoured() {
     assert_eq!(c["poll"]["status"], "failed");
 }
 
+/// A `koto next` left holding. Dropping it kills koto and reaps it, so a
+/// test that panics leaves no koto process behind.
+struct HeldTick(std::process::Child);
+
+impl Drop for HeldTick {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The test compares the order of the two gates' runs, not how many fit in a
+/// fixed time. It stops the hold at the 1-second gate's third run, long before
+/// the 60-second gate is due again, so on a busy machine the runs come later
+/// but in the same order. The scripts' own clock wouldn't do: a late first run
+/// shortens the distance to the second.
+///
+/// koto runs every gate once, one after the other, before the hold begins, so
+/// the slow gate's first run is over before the fast gate's second starts.
+/// "Exactly once" below therefore can't be read too early.
+///
+/// On one shared schedule the test fails either way. At the fast gate's pace
+/// the slow gate runs again before the fast gate's third run. At the slow
+/// gate's pace the hold ends before the fast gate has run three times.
 #[test]
 fn each_polling_gate_keeps_its_own_interval() {
     use std::os::unix::fs::PermissionsExt;
@@ -534,14 +558,14 @@ states:
         poll:
           interval_secs: 1
           timeout_secs: 600
-          hold_secs: 3
+          hold_secs: 60
       slow:
         type: command
         command: ./slow.sh
         poll:
-          interval_secs: 3
+          interval_secs: 60
           timeout_secs: 600
-          hold_secs: 3
+          hold_secs: 60
     transitions:
       - target: done
         when:
@@ -562,14 +586,59 @@ Done.
     )
     .unwrap();
     run_ok(&dir, &["init", "wf", "--template", src.to_str().unwrap()]);
-    next(&dir, "wf", None);
     let count = |log: &str| {
         std::fs::read_to_string(dir.join(log))
             .map(|s| s.lines().count())
             .unwrap_or(0)
     };
+
+    let output = std::fs::File::create(dir.join("next.out")).unwrap();
+    let mut tick = HeldTick(
+        koto_command::koto_std()
+            .args(["next", "wf", "--no-cleanup"])
+            .current_dir(&dir)
+            .env("KOTO_SESSIONS_BASE", sessions_base(&dir))
+            .env("HOME", &dir)
+            .env_remove("KOTO_ANCHOR")
+            .env_remove("KOTO_WORKFLOWS_DIR")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap(),
+    );
+    // No time limit of its own: koto's hold ends the wait if the third run
+    // never comes.
+    while count("fast.log") < 3 {
+        if let Some(status) = tick.0.try_wait().unwrap() {
+            panic!(
+                "koto next ended ({status}) before the 1-second gate ran 3 times: \
+                 it ran {} times, the 60-second gate {}; output: {}",
+                count("fast.log"),
+                count("slow.log"),
+                std::fs::read_to_string(dir.join("next.out")).unwrap()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let stopped = std::process::Command::new("kill")
+        .args(["-TERM", &tick.0.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+    let asked = std::time::Instant::now();
+    while tick.0.try_wait().unwrap().is_none() {
+        // Only a koto that ignores the signal gets here, so the limit is wide.
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(30),
+            "koto next was still running 30 seconds after SIGTERM"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
     let (fast, slow) = (count("fast.log"), count("slow.log"));
-    // Under one shared schedule both would run at the fast gate's pace.
-    assert!(fast >= 3, "the 1-second gate ran {fast} times");
-    assert!(slow <= 2, "the 3-second gate ran {slow} times, fast {fast}");
+    assert_eq!(
+        slow, 1,
+        "the 60-second gate ran {slow} times while the 1-second gate ran {fast}"
+    );
 }
