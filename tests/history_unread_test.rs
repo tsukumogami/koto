@@ -39,10 +39,28 @@ fn start(home: &Home, name: &str, by: Option<&str>) {
     home.ok(&args);
 }
 
-/// Bring `session` down from the bucket.
-fn pull(home: &Home, session: &str) {
-    let out = home.run(&["session", "resolve", session, "--keep", "remote"]);
-    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+/// Give `to` the copy of `session` that `from` holds, without what `from`
+/// noted of its own syncs, and read the session there once: that read asks
+/// the bucket and leaves `to`'s own sync stamp.
+fn copy_over(from: &Home, to: &Home, session: &str) {
+    let dir = |home: &Home| home.home.join(".koto/sessions").join(session);
+    copy_dir(&dir(from), &dir(to));
+    to.ok(&["status", session]);
+    assert!(dir(to).join(STAMP).is_file(), "{session} has no sync stamp");
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        let (path, target) = (entry.path(), to.join(&name));
+        if path.is_dir() {
+            copy_dir(&path, &target);
+        } else if !name.to_str().unwrap().starts_with("cloud-") && name != VERSION {
+            std::fs::copy(&path, &target).unwrap();
+        }
+    }
 }
 
 impl Shared {
@@ -62,7 +80,7 @@ impl Shared {
         let question = there.raise("worker", "which-way", "session:director");
         there.ok(&["decisions", "backfill-aimed-index"]);
         for session in held {
-            pull(&here, session);
+            copy_over(&there, &here, session);
         }
         Shared {
             s3,
@@ -138,6 +156,10 @@ impl Shared {
 
 const LOCAL: (&str, &str) = ("KOTO_SESSION_BACKEND", "local");
 const ELSEWHERE: &str = "not known";
+/// The files a synced session's directory holds: its sync stamp, and its
+/// version record.
+const STAMP: &str = "cloud-sync.json";
+const VERSION: &str = "version.json";
 
 fn history_env(home: &Home, env: &[(&str, &str)], identity: &str) -> Value {
     let out = home.run_env(env, &["decisions", "history", identity]);
@@ -176,7 +198,8 @@ fn history(home: &Home, identity: &str) -> Value {
 }
 
 /// A session the index names may also be held here. The copy here is older
-/// than the bucket's, so the answer in the bucket is read from there.
+/// than the bucket's, so the answer in the bucket is read from there. Both
+/// copies hold a sync stamp, so the bucket is asked.
 #[test]
 fn an_answer_missing_from_an_older_copy_here_is_read_from_the_bucket() {
     let s = Shared::new();
@@ -184,7 +207,14 @@ fn an_answer_missing_from_an_older_copy_here_is_read_from_the_bucket() {
     s.answer_there();
     assert_eq!(history(&s.there, &s.question)["open"], false);
 
+    s.s3.clear_requests();
     let read = history(&s.here, &s.question);
+    let index = format!("koto-aimed/{}/", s.sid());
+    let asked = s.s3.requests();
+    assert!(
+        (asked.iter()).any(|r| r.list_prefix.as_deref() == Some(index.as_str())),
+        "the bucket's index wasn't asked"
+    );
     assert_eq!(
         read["answer"]["text"], "go left",
         "the history is just shorter, and nothing says so: {read}"
@@ -415,10 +445,7 @@ fn a_damaged_record_is_named_for_every_question_of_its_raiser() {
     let s = Shared::holding(&["worker"]);
     let id = s.answer_there();
     let other = s.there.raise("worker", "how-far", "session:director");
-    let out = s
-        .here
-        .run(&["session", "resolve", "worker", "--keep", "remote"]);
-    assert_eq!(out.code, Some(0), "{}", out.stderr);
+    copy_over(&s.there, &s.here, "worker");
     s.s3.put(&s.key("director", &id), b"{");
     let part = s.record(&s.at("director"), &id);
     for question in [&s.question, &other] {
@@ -491,6 +518,29 @@ fn a_session_held_alike_on_both_sides_is_compared_record_by_record() {
     let director = asked.iter().filter(|a| a.contains(&s.at("director")));
     assert_eq!(director.count(), 1, "{asked:?}");
     assert!(asked.iter().any(|a| a.contains(&key)), "{asked:?}");
+}
+
+/// A sync stamp that is there and can't be read: the bucket is asked, and
+/// named when it can't be read either.
+#[test]
+fn a_sync_stamp_that_cant_be_read_has_the_bucket_asked() {
+    let s = Shared::holding(&["worker"]);
+    s.answer_there();
+    let stamp = s.here.home.join(".koto/sessions/worker").join(STAMP);
+    assert!(stamp.is_file());
+    std::fs::write(&stamp, "{").unwrap();
+
+    asks_the_bucket(&s);
+}
+
+/// The history here reads the answer from the bucket, and names the bucket's
+/// index once it can't be listed.
+fn asks_the_bucket(s: &Shared) {
+    let read = history(&s.here, &s.question);
+    assert_eq!(read["answer"]["text"], "go left", "{read}");
+    assert_eq!(unread(&read), &Vec::<Value>::new(), "{read}");
+    s.s3.fail("LIST", &format!("koto-aimed/{}/", s.sid()), 500);
+    s.names(&[[ELSEWHERE, &s.all(), "couldn't be read from the bucket"]]);
 }
 
 // --- The local store --------------------------------------------------------
