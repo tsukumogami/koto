@@ -75,13 +75,16 @@ const WATCHED: usize = 200;
 const ROUNDS: usize = 3;
 
 /// The most the query may take at 10,000 unrelated sessions, as a multiple
-/// of [`calibrate`] on the same store. It takes 2.6 to 2.8 times that on
-/// four quiet cores and up to 3.0 with twelve busy loops on them, where its
-/// own time triples. One more scan of the whole store takes it to 4.3, a
-/// second one to 6.1.
+/// of [`calibrate`] on the same store. Measured on one machine with four
+/// cores, it takes 2.6 to 2.8 times that when quiet and up to 3.0 with
+/// twelve busy loops beside it, where its own time triples. The bound is one
+/// and a half times that 3.0, room for a machine where the two kinds of work
+/// compare differently; every run prints its ratio.
 ///
-/// The first query reads a store nothing has read yet and is the slowest, so
-/// a slowdown of that run alone doesn't fail the test.
+/// What it lets through: one more scan of the whole store (4.3 to 4.4)
+/// passes, and a second one (6.1) fails. The first query reads a store
+/// nothing has read yet and is the slowest, so a slowdown of that run alone
+/// passes too.
 const MOST_TIMES_CALIBRATION: f64 = 4.5;
 
 /// Each unrelated session's decision bodies carry this much rationale,
@@ -460,9 +463,11 @@ fn ask(store: &Store) -> Answer {
 }
 
 /// The calibration read: the least a light scan of the store under `base`
-/// can do, written with the standard library alone, so a change to koto
-/// can't change its cost. For each session it reads and parses the log's
-/// first line and lists everything under `ctx/koto/`, opening no file there.
+/// can do. It calls none of koto's code, so a change to koto can't change its
+/// cost. For each session it reads and parses the log's first line and lists
+/// everything under `ctx/koto/`. It opens no file there: the watch on the
+/// decision bodies covers this read too, and would blame the query for it.
+/// Dot entries under `base` aren't sessions, as in koto's own listing.
 /// Returns how long it took and how many sessions it read.
 fn calibrate(base: &Path) -> (Duration, usize) {
     fn list(dir: &Path) {
@@ -481,7 +486,12 @@ fn calibrate(base: &Path) -> (Duration, usize) {
     for entry in std::fs::read_dir(base).unwrap() {
         let dir = entry.unwrap().path();
         let name = dir.file_name().unwrap().to_str().unwrap();
-        let log = std::fs::File::open(dir.join(format!("koto-{name}.state.jsonl"))).unwrap();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = dir.join(format!("koto-{name}.state.jsonl"));
+        let log = std::fs::File::open(&path)
+            .unwrap_or_else(|e| panic!("the calibration read of {}: {e}", path.display()));
         let mut header = String::new();
         BufReader::new(log).read_line(&mut header).unwrap();
         let header: Value = serde_json::from_str(&header).unwrap();
@@ -563,7 +573,9 @@ fn the_hierarchy_read_does_not_grow_with_unrelated_sessions() {
             times < MOST_TIMES_CALIBRATION,
             "the query's fastest run took {query:?} beside {UNRELATED} unrelated sessions, \
              {times:.2} times the {least:?} of the fastest calibration read of the same store, \
-             over its bound of {MOST_TIMES_CALIBRATION} (queries {took:?}; calibration {calibration:?})"
+             over its bound of {MOST_TIMES_CALIBRATION} (queries {took:?}; calibration {calibration:?}). \
+             Look for work the query now does for each unrelated session, and check that \
+             `calibrate` still reads the store as koto lays it out"
         );
     }
 }

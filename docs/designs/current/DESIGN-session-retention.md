@@ -509,7 +509,8 @@ liveness inspection only of the component asked about; one `Judge` and one
   this: beside 10,000 unrelated sessions, each holding decisions, the query
   opens none of their decision bodies, and in a release build its fastest of
   three runs takes under 4.5 times what a plain read of the same store takes
-  in the same run.
+  in the same run. The bound is a ratio because a fixed time failed whenever
+  the machine was slow (koto#1179).
 - **Settings.** `retention.keep` (default 7d), `retention.idle_period` (7d)
   and `retention.stale_after` (30d), overridden per command by
   `KOTO_RETENTION_KEEP`, `KOTO_RETENTION_IDLE_PERIOD` and
