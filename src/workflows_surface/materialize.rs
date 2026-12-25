@@ -652,6 +652,7 @@ mod tests {
     use super::*;
     use crate::engine::types::{Event, EventPayload, StateFileHeader};
     use crate::host_env::set_host_env_for_test;
+    use crate::test_home::HomeGuard;
     use tempfile::TempDir;
 
     /// The name an inline session's log records for the compiled template
@@ -1368,33 +1369,6 @@ mod tests {
         let path = dir.join(workflow_filename(uuid));
         let bytes = std::fs::read(path).ok()?;
         serde_json::from_slice(&bytes).ok()
-    }
-
-    /// RAII guard that overrides `$HOME` for the duration of a test and restores
-    /// it on drop, so the config load and env self-discovery resolve against a
-    /// controlled directory. Env mutation is process-global, but nextest runs
-    /// each test in its own process, so the override can't race another test.
-    /// Locally, `scripts/run-tests.sh` falls back to a serial `cargo test`
-    /// when nextest isn't installed, which keeps that true.
-    struct HomeGuard {
-        prev: Option<std::ffi::OsString>,
-    }
-
-    impl HomeGuard {
-        fn set(path: &Path) -> Self {
-            let prev = std::env::var_os("HOME");
-            std::env::set_var("HOME", path);
-            HomeGuard { prev }
-        }
-    }
-
-    impl Drop for HomeGuard {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
     }
 
     #[test]

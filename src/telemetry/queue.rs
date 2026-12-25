@@ -585,7 +585,14 @@ mod tests {
         let started = Instant::now();
         flush();
         let took = started.elapsed();
-        assert!(took >= budget, "the call was ended early: {took:?}");
+        // `wait_timeout` rounds its wait down to whole milliseconds, so it can
+        // end a call just under 1 ms before the deadline. 5 ms leaves room for
+        // that, and a call ended well before its deadline still fails here.
+        let tolerance = Duration::from_millis(5);
+        assert!(
+            took >= budget - tolerance,
+            "the call was ended early: {took:?}"
+        );
         // Two calls were made; the third chunk never was.
         let calls = f.stub.calls();
         assert_eq!(f.sizes(), vec![200, 200]);

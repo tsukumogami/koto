@@ -214,6 +214,15 @@ to `0.9.x`).
 
 ### Added
 
+- **`koto session origin` lists a session's ties
+  ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
+  `ties` field says for each session above, now or earlier, whether it is the
+  dispatcher, an earlier anchor of the same agent session, or a later change,
+  since when, and what it replaced. What koto doesn't know reads as
+  `unknown`. The field is always printed, so a reader that compares the whole
+  object will notice it. Under the cloud backend the command now exits 3 when
+  the bucket's list of links can't be read, and a `bucket not read` entry says
+  when the bucket couldn't be asked.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the
@@ -980,6 +989,28 @@ to `0.9.x`).
   because the listing doesn't answer or isn't complete, is named in `unread`
   under this machine's name, and `--gate` doesn't pass. `unread` has one new
   reason, `this machine's copy couldn't be checked against the bucket`.
+- **`koto session needed` keeps the directory of a session an open question
+  waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
+  It answered `not needed` for a session that a question had been passed up
+  or carried to, unless that session or one below it had dispatched the
+  session that raised it. It now answers `needed` whoever dispatched it. It
+  also answered `not needed` when the session that raised a question
+  couldn't be read. It now exits 2 and names that session, since a session
+  whose decisions can't be read may have asked anybody. One such session holds
+  up every directory with a session under it that nothing else keeps, until
+  its records can be read again. That includes a session whose `ctx/koto` is a
+  link, or whose `ctx` is a link to nothing. A pass-up koto refuses counts for
+  the session it names, also when the session that recorded it is under the
+  same path. A record of a session `koto session replace` sealed is left out
+  only when a successor here holds the same one. A log that is gone or gives
+  another id no longer hides what the session recorded for others. All this
+  holds from the path index and from a full scan, and a question the index
+  never learned of is found too.
+- **A `/clear` follows the anchor opened last
+  ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
+  linked to the one written to last, so resuming or correcting an older
+  anchor made the next `/clear` skip a newer one. `ties` shows anchors skipped
+  that way in existing stores.
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket

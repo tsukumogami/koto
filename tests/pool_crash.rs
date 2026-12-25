@@ -13,10 +13,14 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/run_locks.rs"]
+mod run_locks;
 
 use assert_cmd::Command;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use run_locks::{held, wait_for_runner_exit};
 
 // ---------------------------------------------------------------------------
 // harness
@@ -167,17 +171,6 @@ impl Host {
     fn slot_held(&self) -> bool {
         held(&self.root.join("pools/test-suite/slot-0.lock"))
     }
-}
-
-/// Whether another process holds an flock on `path`.
-fn held(path: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    // SAFETY: flock on a descriptor this test owns; released on drop.
-    let got = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    !got
 }
 
 fn run_record(run_dir: &Path) -> serde_json::Value {
@@ -871,6 +864,7 @@ fn a_timeout_above_the_cap_is_cut_to_it() {
     assert!(took >= Duration::from_secs(10), "{took:?}");
     assert!(took < Duration::from_secs(14), "{took:?}");
     assert!(!alive(pid));
+    wait_for_runner_exit(&run_dir);
     let resp = host.next(&ws, "t");
     let c = action_condition(&resp);
     assert_eq!(c["output"]["failure_kind"], "timed_out", "got {c}");
@@ -891,6 +885,7 @@ fn a_hundred_kib_of_output_is_cut_to_its_first_64_kib() {
     wait_for(Duration::from_secs(20), "the result", || {
         run_dir.join("result.json").exists()
     });
+    wait_for_runner_exit(&run_dir);
     let resp = host.next(&ws, "big");
     let c = action_condition(&resp);
     assert_eq!(c["output"]["failure_kind"], "nonzero_exit", "got {c}");

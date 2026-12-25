@@ -1183,7 +1183,8 @@ pub enum SessionCommand {
 
     /// Show which session dispatched a session, as JSON.
     ///
-    /// Prints `{"session", "via", "origin"}`. `origin.state` is
+    /// Prints `{"session", "via", "origin", "ties"}`. `ties` lists every
+    /// session above it, now or earlier, oldest first. `origin.state` is
     /// `dispatched` (with `dispatcher` and `dispatcher_kind`, `anchor` or
     /// `workflow`), `none` (nothing named a dispatcher) or `unrecorded`
     /// (with `named`, a bounded preview of what was named, and `reason`).
@@ -14559,37 +14560,6 @@ Done.
         );
     }
 
-    /// Points `$HOME` at a scratch directory for one test and restores it,
-    /// so the terminal tick's writes under `$HOME/.koto` (the terminal index)
-    /// land there. Env mutation is process-global, but nextest runs each
-    /// test in its own process, so the swap can't race another test that
-    /// reads `$HOME`. Locally, `scripts/run-tests.sh` falls back to a serial
-    /// `cargo test` when nextest isn't installed, which keeps that true. The
-    /// workflows surface tests that do the same rely on it too.
-    #[cfg(unix)]
-    struct ScratchHome {
-        prev: Option<std::ffi::OsString>,
-    }
-
-    #[cfg(unix)]
-    impl ScratchHome {
-        fn set(path: &Path) -> Self {
-            let prev = std::env::var_os("HOME");
-            std::env::set_var("HOME", path);
-            ScratchHome { prev }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for ScratchHome {
-        fn drop(&mut self) {
-            match &self.prev {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
-
     #[cfg(unix)]
     #[test]
     fn the_finished_record_is_written_after_the_journal_and_before_the_removal() {
@@ -14598,7 +14568,8 @@ Done.
         use std::rc::Rc;
 
         let tmp = tempfile::TempDir::new().unwrap();
-        let _home = ScratchHome::set(&tmp.path().join("home"));
+        // The terminal tick writes its index under `$HOME/.koto`.
+        let _home = crate::test_home::HomeGuard::set(&tmp.path().join("home"));
         let md = tmp.path().join("t.md");
         std::fs::write(
             &md,
