@@ -65,9 +65,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use koto_session_reader::decisions::entry::OwnIds;
+
 use crate::session::object_names;
 
 use super::children::{refused_name, Found, Gone};
+use super::copies::{self, Filed, Missed, Recorder};
 use super::local::{
     build, busy, io_failed, list_rel, lock_name, now, sealed_refusal, staging_name, write, Attempt,
     BuildFrom, Context,
@@ -1840,6 +1843,7 @@ fn place_and_seal(
         }
     };
     let template = template_for(run, cut, opts).map_err(dead)?;
+    let shown_at = rec.place_prefix().trim_end_matches('/').to_string();
     let others = aimed_copies(run, cut, staging).map_err(|e| dead(unusable(e)))?;
 
     let attempt = Attempt {
@@ -1852,6 +1856,7 @@ fn place_and_seal(
     let from = BuildFrom {
         source_dir: source_dir.clone(),
         others,
+        shown_at,
         template: Some(template),
         manifest,
         source_store: cloud.replace_store_at(&run.src_prefix),
@@ -2276,7 +2281,7 @@ fn aimed_copies(
     run: &Run<'_>,
     cut: &Cut,
     staging: &Path,
-) -> Result<Vec<(PathBuf, String)>, object_names::UnusableObjectName> {
+) -> Result<Vec<Recorder>, object_names::UnusableObjectName> {
     let mut ids = vec![cut.session_id().to_string()];
     if let Some(a) = cut.header["absorbed"].as_array() {
         ids.extend(
@@ -2289,15 +2294,16 @@ fn aimed_copies(
     }
     let mut placed = Vec::new();
     for id in &ids {
-        for (recorder_id, records) in aimed_records(run, id) {
+        for holder in aimed_records(run, id) {
             // Where the successor keeps them, which the build writes.
             object_names::context_path(
                 &run.name,
                 Path::new(""),
-                &format!("koto/copies/{recorder_id}"),
+                &format!("koto/copies/{}", holder.id),
             )?;
             let dir = staging.join(".others").join(placed.len().to_string());
-            let files = records
+            let files = holder
+                .records
                 .into_iter()
                 .map(|(record, bytes)| {
                     let key = format!("koto/aimed/{id}/{record}");
@@ -2305,17 +2311,30 @@ fn aimed_copies(
                     Ok((path, bytes))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            placed.push((dir, recorder_id, files));
+            let recorder = Recorder {
+                dir,
+                name: holder.name,
+                id: holder.id,
+                own: Some(holder.own),
+                // Records aimed at the source's present id are read again
+                // after the seal, and what can't be is named then.
+                missed: if *id == ids[0] {
+                    Vec::new()
+                } else {
+                    holder.missed
+                },
+            };
+            placed.push((recorder, files));
         }
     }
     let mut out = Vec::new();
-    for (dir, recorder_id, files) in placed {
+    for (recorder, files) in placed {
         let mut wrote = false;
         for (path, bytes) in files {
             wrote |= write(&path, &bytes, "copying").is_ok();
         }
-        if wrote {
-            out.push((dir, recorder_id));
+        if wrote || !recorder.missed.is_empty() {
+            out.push(recorder);
         }
     }
     Ok(out)
@@ -2324,10 +2343,20 @@ fn aimed_copies(
 /// One decision record's id and bytes.
 type AimedRecord = (String, Vec<u8>);
 
-/// For each session the index names as holding records aimed at `id`
-/// (other than the source): its session id, and each record's id and
-/// bytes.
-fn aimed_records(run: &Run<'_>, id: &str) -> Vec<(String, Vec<AimedRecord>)> {
+/// A session in the bucket holding records aimed at one of the source's
+/// ids.
+struct Holder {
+    name: String,
+    /// Its header's session id.
+    id: String,
+    own: OwnIds,
+    records: Vec<AimedRecord>,
+    missed: Vec<Missed>,
+}
+
+/// Each session the index names as holding records aimed at `id`, other
+/// than the source.
+fn aimed_records(run: &Run<'_>, id: &str) -> Vec<Holder> {
     let Ok(holders) = run.cloud.aimed_holders(id) else {
         return Vec::new();
     };
@@ -2344,28 +2373,48 @@ fn aimed_records(run: &Run<'_>, id: &str) -> Vec<(String, Vec<AimedRecord>)> {
             continue;
         }
         let log_key = format!("{prefix}/{holder}/{}", state_file_name(&holder));
-        let Some(recorder_id) = run
-            .cloud
-            .replace_get(&log_key)
-            .ok()
-            .flatten()
-            .and_then(|b| header_of(&b))
-            .and_then(|h| h["session_id"].as_str().map(str::to_string))
+        let Some(log) = run.cloud.replace_get(&log_key).ok().flatten() else {
+            continue;
+        };
+        let Some(recorder_id) =
+            header_of(&log).and_then(|h| h["session_id"].as_str().map(str::to_string))
         else {
             continue;
         };
-        let records = listed
-            .iter()
-            .filter_map(|o| {
-                let record = o.key.strip_prefix(&area)?;
-                if record.is_empty() || record.contains('/') {
-                    return None;
+        let mut records = Vec::new();
+        let own = copies::own_ids_of(&log);
+        let mut missed = Vec::new();
+        for o in &listed {
+            let Some(record) = o.key.strip_prefix(&area) else {
+                continue;
+            };
+            if record.is_empty() || record.contains('/') {
+                continue;
+            }
+            let (why, gone) = match run.cloud.replace_get(&o.key) {
+                Ok(Some(bytes)) => {
+                    records.push((record.to_string(), bytes));
+                    continue;
                 }
-                let bytes = run.cloud.replace_get(&o.key).ok().flatten()?;
-                Some((record.to_string(), bytes))
-            })
-            .collect();
-        out.push((recorder_id, records));
+                Ok(None) => (String::new(), true),
+                Err(e) => (format!("{e:#}"), false),
+            };
+            missed.push(Missed {
+                recorder: holder.clone(),
+                record: record.to_string(),
+                at: o.key.clone(),
+                why,
+                gone,
+                folders: copies::folders(&recorder_id, &own),
+            });
+        }
+        out.push(Holder {
+            name: holder,
+            id: recorder_id,
+            own,
+            records,
+            missed,
+        });
     }
     out
 }
@@ -2462,11 +2511,65 @@ fn finish(
             .map_err(|e| sealed_err(e.stage("carrying")))?;
         carried.push((rel, bytes));
     }
-    for (recorder_id, records) in aimed_records(run, &rec.source_id) {
-        for (record, bytes) in records {
-            let rel = format!("ctx/koto/copies/{recorder_id}/{record}");
-            if !there.contains(&rel) {
-                carried.push((rel, bytes));
+    let aimed = aimed_records(run, &rec.source_id);
+    let held = if aimed.is_empty() {
+        Vec::new()
+    } else {
+        let log_rel = state_file_name(&rec.target);
+        let log = std::fs::read(succ.join(&log_rel)).ok().or_else(|| {
+            cloud
+                .replace_get(&format!("{place}{log_rel}"))
+                .ok()
+                .flatten()
+        });
+        copies::held_ids(&log.unwrap_or_default())
+    };
+    let mut missed = Vec::new();
+    for holder in aimed {
+        missed.extend(holder.missed);
+        for (record, bytes) in holder.records {
+            let at = copies::place(
+                &holder.id,
+                &holder.own,
+                &rec.source_id,
+                &record,
+                &bytes,
+                &held,
+            );
+            // What the successor holds at a path: what this step is about to
+            // write there, else the bucket's object. One that can't be
+            // read stops the step, since writing over it could lose it.
+            let held_at = |rel: &str| -> Result<Option<Vec<u8>>, ReplaceError> {
+                if let Some((_, b)) = carried.iter().rev().find(|(r, _)| r == rel) {
+                    return Ok(Some(b.clone()));
+                }
+                if !there.contains(rel) {
+                    return Ok(None);
+                }
+                cloud
+                    .replace_get(&format!("{place}{rel}"))
+                    .map_err(|e| unread(&e, format!("the successor's {rel} can't be read: {e:#}")))
+            };
+            let filed = copies::file(
+                &holder.name,
+                &at,
+                &bytes,
+                &held,
+                place.trim_end_matches('/'),
+                held_at,
+            )
+            .map_err(|e| sealed_err(e.stage("carrying")))?;
+            match filed {
+                Filed::Held => {}
+                Filed::At(rel) => carried.push((rel, bytes)),
+                Filed::Swap(moved) => {
+                    if let Some(old) =
+                        held_at(&at.rel()).map_err(|e| sealed_err(e.stage("carrying")))?
+                    {
+                        carried.push((moved, old));
+                    }
+                    carried.push((at.rel(), bytes));
+                }
             }
         }
     }
@@ -2490,6 +2593,11 @@ fn finish(
         if succ.is_dir() {
             let _ = write(path, bytes, "carrying");
         }
+    }
+    for m in missed {
+        m.say(place.trim_end_matches('/'), |rel| {
+            there.contains(rel) || placed.iter().any(|(r, _, _)| r == rel)
+        });
     }
     fault("after-carry");
 

@@ -531,7 +531,12 @@ pair in `absorbed`. These readers change:
 - The retention graph's aimed edges match absorbed ids.
 
 Entries copied from other sessions go to a new area,
-`koto/copies/<recorder id>/<record id>`. In `koto/aimed/` their ids would
+`koto/copies/<recorder id>/<record id>`, where the recorder id is the
+session id the entry itself names: a recorder that was replaced since has a
+new one. An entry koto can't read is copied unchanged under its recorder's
+present id and listed as unreadable. When two copies of one entry differ,
+the readable one has that name and the other is kept beside it as
+`<record id>.<first 12 hex digits of its SHA-256>`. In `koto/aimed/` their ids would
 collide with absorbed ids and trip "the id appears in more than one area"
 (read: `entry.rs:190-197`).
 

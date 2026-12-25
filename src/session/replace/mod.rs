@@ -11,6 +11,7 @@
 
 pub mod children;
 pub mod cloud;
+pub mod copies;
 pub mod local;
 pub mod package;
 

@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::children::Gone;
+use super::copies::{self, Filed, Missed, Recorder};
 use super::package::{self, Contents, Cut};
 use super::{
     fault, mint_session_id, pause, progress, ReplaceError, ReplaceErrorCode, ReplaceOutcome,
@@ -968,7 +969,8 @@ fn sealed_source_name(base: &Path, name: &str, sid: &str) -> Option<String> {
 }
 
 /// Copy into the successor's copies area every entry another session
-/// recorded aimed at the source's id that it doesn't hold yet. A recorder
+/// recorded aimed at the source's id that it doesn't hold yet, under the
+/// session id the entry names ([`copies::place`]). A recorder
 /// whose log gives it an id that can't be a folder's name is an error, and
 /// the attempt stays for a run after that is settled.
 fn carry_late(
@@ -987,29 +989,85 @@ fn carry_late(
         })
     };
     let base = local.base_dir();
-    let copies = base.join(target).join("ctx/koto/copies");
-    for (dir, recorder_id) in other_sessions(local, &[source, target, sealed_at]) {
-        let aimed = recorded(source, &dir.join("ctx/koto/aimed"), source_id)?;
-        let Ok(entries) = std::fs::read_dir(&aimed) else {
-            continue;
+    let succ = base.join(target);
+    let copies = succ.join("ctx/koto/copies");
+    let shown = succ.display().to_string();
+    let held = copies::held_ids(&std::fs::read(log_of(&succ, target)).unwrap_or_default());
+    let there = |rel: &str| match std::fs::read(succ.join(rel)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let mut missed = Vec::new();
+    for recorder in recorders(local, &[source, target, sealed_at]) {
+        let aimed = recorded(source, &recorder.dir.join("ctx/koto/aimed"), source_id)?;
+        let not_listed = |e: std::io::Error| {
+            let at = aimed.display().to_string();
+            copies::say_not_listed(&recorder.name, &at, &shown, &e.to_string());
         };
-        for entry in entries.flatten() {
+        let entries = match std::fs::read_dir(&aimed) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                not_listed(e);
+                continue;
+            }
+        };
+        let mut own = None;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    not_listed(e);
+                    break;
+                }
+            };
             let file_name = entry.file_name().to_string_lossy().into_owned();
             if file_name.ends_with(".lock") || file_name.starts_with('.') {
                 continue;
             }
-            let recorder = dir.file_name().unwrap_or_default().to_string_lossy();
-            let to = recorded(&recorder, &copies, &recorder_id)?.join(&file_name);
-            if to.exists() {
+            // The build carried what a folder holds.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
+            recorded(&recorder.name, &copies, &recorder.id)?;
             // Best effort: the source is already sealed and the run can't
-            // turn back, and an entry that fails to copy stays readable in
-            // the sealed source under its move-aside name.
-            if let Ok(bytes) = std::fs::read(entry.path()) {
-                let _ = write(&to, &bytes, "carrying");
+            // turn back, and an entry that fails to copy stays in the
+            // session that recorded it, so the output names it.
+            let mut carry = || -> Result<(), String> {
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if !kind.is_file() {
+                    return Err(copies::not_a_file(kind).to_string());
+                }
+                let bytes = std::fs::read(entry.path()).map_err(|e| e.to_string())?;
+                let own = own.get_or_insert_with(|| recorder.own_ids());
+                let place = copies::place(&recorder.id, own, source_id, &file_name, &bytes, &held);
+                let unread = |e: std::io::Error| format!("{} can't be read: {e}", place.rel());
+                let put = |rel: &str, bytes: &[u8]| {
+                    write(&succ.join(rel), bytes, "carrying").map_err(|e| e.to_string())
+                };
+                match copies::file(&recorder.name, &place, &bytes, &held, &shown, there)
+                    .map_err(unread)?
+                {
+                    Filed::Held => Ok(()),
+                    Filed::At(rel) => put(&rel, &bytes),
+                    Filed::Swap(moved) => {
+                        if let Some(old) = there(&place.rel()).map_err(unread)? {
+                            put(&moved, &old)?;
+                        }
+                        put(&place.rel(), &bytes)
+                    }
+                }
+            };
+            if let Err(why) = carry() {
+                let own = own.get_or_insert_with(|| recorder.own_ids());
+                let folders = copies::folders(&recorder.id, own);
+                missed.push(Missed::file(&recorder.name, folders, &entry.path(), why));
             }
         }
+    }
+    for m in missed {
+        m.say(&shown, |rel| succ.join(rel).is_file());
     }
     Ok(())
 }
@@ -1024,6 +1082,25 @@ pub fn other_sessions(local: &LocalBackend, except: &[&str]) -> Vec<(PathBuf, St
         .into_iter()
         .filter(|s| !except.contains(&s.id.as_str()))
         .filter_map(|s| Some((base.join(&s.id), s.session_id?)))
+        .collect()
+}
+
+/// [`other_sessions`], as sessions that may hold records aimed at the
+/// source.
+fn recorders(local: &LocalBackend, except: &[&str]) -> Vec<Recorder> {
+    other_sessions(local, except)
+        .into_iter()
+        .map(|(dir, id)| Recorder {
+            name: dir
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            dir,
+            id,
+            own: None,
+            missed: Vec::new(),
+        })
         .collect()
 }
 
@@ -1068,9 +1145,11 @@ pub(super) struct Built {
 pub(super) struct BuildFrom {
     /// The directory holding the source's log and `ctx/`.
     pub(super) source_dir: PathBuf,
-    /// Every other session's directory and session id, for the copies of
-    /// entries aimed at the source.
-    pub(super) others: Vec<(PathBuf, String)>,
+    /// Every other session, for the copies of entries aimed at the source.
+    pub(super) others: Vec<Recorder>,
+    /// Where the successor will live, as messages name it: its directory,
+    /// or its place in the bucket.
+    pub(super) shown_at: String,
     /// The compiled template, already checked against the header's
     /// `template_hash`; `None` reads it from the path the log names.
     pub(super) template: Option<(PathBuf, Vec<u8>)>,
@@ -1096,7 +1175,8 @@ pub(super) struct BuildFrom {
 fn local_from(local: &LocalBackend, name: &str, target: &str) -> BuildFrom {
     BuildFrom {
         source_dir: local.base_dir().join(name),
-        others: other_sessions(local, &[name]),
+        others: recorders(local, &[name]),
+        shown_at: local.base_dir().join(target).display().to_string(),
         template: None,
         manifest: local.read_manifest(name).unwrap_or_default(),
         source_store: local.store_identity(),
@@ -1136,7 +1216,7 @@ pub(super) fn build(
         Some(t) => t.clone(),
         None => package::checked_template(cut)?,
     };
-    let contents = package::gather(source_dir, cut, &own_ids, &from.others)?;
+    let contents = package::gather(source_dir, cut, &own_ids, &from.others, &from.shown_at)?;
 
     let index = package::index(name, cut, &contents, req.restart);
     let index_bytes = serde_json::to_vec_pretty(&index).unwrap();

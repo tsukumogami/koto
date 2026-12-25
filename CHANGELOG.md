@@ -940,6 +940,21 @@ to `0.9.x`).
   while there is one, and the session's readable records still count. This
   doesn't change whether an imported session's earlier questions are listed;
   that is separate work.
+- **`koto session replace` files a copied record under the session id the
+  record names
+  ([koto#1234](https://github.com/tsukumogami/koto/issues/1234)).** When two
+  sessions that share a question were both replaced, the second successor
+  could file the first one's record in a folder where koto refuses to read
+  it, so it was listed as unreadable. Local and cloud replaces now both use
+  the id in the record. A record koto can't read is carried over unchanged,
+  stays listed as unreadable at the successor, and the command's output names
+  it. With the local store, a record or folder koto finds but can't open is
+  named in the output. When two copies of one record differ, both are kept and
+  the output gives both paths; while both are there, `koto session needed` can
+  answer that it can't decide, and koto can refuse to replace the session
+  again. Under the cloud backend, a replace that can't read a record its
+  successor already holds now stops after the seal, and running it again
+  finishes it. Copies an earlier replace already misfiled stay as they are.
 - **koto doesn't warn about its own `.koto-probe` folder in the bucket
   ([koto#1232](https://github.com/tsukumogami/koto/issues/1232)).** Under the
   cloud backend, koto checks once that the bucket refuses a second create-only
