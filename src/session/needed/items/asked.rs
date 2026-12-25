@@ -51,9 +51,10 @@ pub(super) struct Asked {
 
 /// The sessions in `base` that hold a decision area, or may: one whose areas
 /// can't be looked at is listed too, for its read to say why. Both routes
-/// take this list, so they can't differ on whose records count. A session
-/// with `koto/packs/` alone isn't in it: no question is kept there. Nothing
-/// is opened here.
+/// take this list, so neither misses records the other reads. With the index
+/// `judge_items` adds the raisers in its rows: one that lost its areas since
+/// can only make the answer more careful. A session with `koto/packs/` alone
+/// isn't in the list: no question is kept there. Nothing is opened here.
 pub(super) fn holding_records(base: &Path) -> std::io::Result<Vec<String>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(base)? {
