@@ -994,6 +994,21 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto decisions history` names the records it can't read
+  ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
+  of what it looks for couldn't be read, the history was just shorter. It now
+  always prints `unread`, a list of `{machine, part, reason}` in the form
+  `koto decisions open` uses, which is empty when there is nothing to name.
+  It names an index, session or record the bucket or this machine couldn't
+  give, a damaged copy of an answer that this machine holds, and a bucket
+  that wasn't asked because the store is local.
+  An index that isn't marked complete has a fixed `part` of its own,
+  `completion mark of the index of aimed records`. The exit code and the
+  other fields don't change. A session held here is now also compared with
+  the bucket's copy, so a record this machine lacks is added, and sessions
+  are told apart by their id. For an inherited question, the original's
+  records are read too. The history `koto decisions inherit` stores carries
+  the same list, unless the child is held here only as a copy.
 - **`koto decisions open` reads this machine's own sessions from disk
   ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
   cloud backend, the read with `--person` and `--at` lists what the bucket

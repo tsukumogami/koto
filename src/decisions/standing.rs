@@ -215,8 +215,9 @@ impl Index {
     }
 
     /// [`Self::scan`] with `remote` unset, plus the sessions `more` adds
-    /// given the local ones: sessions held on other machines, read from
-    /// the bucket. A name the local store already holds is kept local.
+    /// given the local ones: records held on other machines, read from the
+    /// bucket. What it gives for a name the local store holds joins the
+    /// local copy's records, and is judged as they are.
     pub fn scan_then(
         backend: &Backend,
         more: impl FnOnce(&BTreeMap<String, Vec<Entry>>) -> Vec<(String, Vec<Entry>)>,
@@ -233,7 +234,7 @@ impl Index {
             })
             .collect();
         for (name, entries) in more(&sessions) {
-            sessions.entry(name).or_insert(entries);
+            sessions.entry(name).or_default().extend(entries);
         }
         Self::from_sessions_cut(sessions, cutoffs).with_local_claims(backend)
     }

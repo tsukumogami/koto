@@ -2401,7 +2401,7 @@ Refusals exit 2 and write nothing: a `--chain` naming no session or anchor in th
 
 ### decisions history
 
-Prints one question by its identity: as raised, where it stands now, and every entry this host's store holds about it.
+Prints one question by its identity: as raised, where it stands now, and every entry koto finds about it: in this host's store and, under the cloud backend, the records aimed at it in the bucket.
 
 ```bash
 koto decisions history <session id>/<decision-id>
@@ -2426,7 +2426,28 @@ An attempt the question's escalate names was made before the question and lists 
 
 Refusals exit 2 and write nothing: `invalid_decision` on `identity` when the argument isn't `<session id>/<decision-id>`, `decision_not_found` naming the identity when no session holds it, and `invalid_decision` when the decision isn't an `escalate` or its recipient is untyped.
 
-Neither read takes a lock, pulls, sends a request to a bucket or writes anything, under the local backend or the cloud backend's local copy; `--workspace` is refused on both.
+`unread` is always there, and is `[]` when there is nothing to name. `unread` names what koto tried to read and couldn't. An empty list doesn't prove that no other record exists, and it says nothing about a record koto read but couldn't accept. Each element is `{"machine", "part", "reason"}`, in the form [decisions open](#decisions-open) uses, and none quotes what a record holds. The exit code stays 0. koto names:
+
+- the bucket's index of aimed records or its completion mark, when it can't be read or time runs out;
+- an index that isn't marked complete, always with the `part` `completion mark of the index of aimed records`, which no other entry has. This isn't a failed read: koto read what the index names, but an older record may exist that the index doesn't name (see `koto decisions backfill-aimed-index`). A history has it once at most;
+- a session the index names that can't be read;
+- a name in the index that koto can't read, without printing the name;
+- a session in the bucket that is another one of the same name, or a record whose session's id can't be told;
+- a directory on this machine that holds records aimed at this raiser and no session log koto can read;
+- a record aimed at one of this raiser's questions that is damaged, over the size limit or of a kind this koto doesn't know. One in a session on this machine keeps its `unreadable` entry in `entries` and is in `unread` too, and so is one here whose id sits in another area of the same session; one in the bucket, or aimed at the original of an inherited question, is in `unread` only;
+- a damaged copy of an answer that this machine holds;
+- for an inherited question, a signed answer to the original, when the original isn't held on this machine;
+- a session on this machine whose records aimed at this raiser can't be listed. A listing on this machine that breaks off partway isn't always named;
+- a record that differs between this machine and the bucket;
+- under the local backend, the bucket itself, which isn't asked, when the raiser's session was synced with one or this machine holds only a copy of the question. For an inherited question, koto doesn't name it just because the original isn't held here.
+
+Records are kept per raiser, not per question, so a damaged one can be named for every question of that raiser. Sessions are told apart by their id. A record the index names and the bucket doesn't hold isn't named: koto can't tell one that was removed from one that was never finished.
+
+`unread` covers the records aimed at the question only; for an inherited question, the original's records are read too. Attempts and citing decisions come from this machine's store alone, and nothing says when one is missing. A question this machine holds no copy of is refused as `decision_not_found`, which means it isn't held here, not that it was never answered.
+
+`koto decisions inherit` stores the same history with the item it raises, `unread` included. For a child held here only as a copy, it stores that copy's records instead, with no `unread`. When naming every part would take that copy past its 64 KiB cap, one entry says how many there were. An index that isn't marked complete keeps its own entry beside it, unless that doesn't fit either; then it's counted with the rest.
+
+Neither read takes a lock, pulls or writes anything, and `--workspace` is refused on both. `decisions precedent` sends no request to a bucket. `decisions history` sends none under the local backend, and asks under the cloud backend when the raiser isn't held here. For a raiser held here, koto asks the bucket when the copy here holds a sync stamp or a version record. Without either it doesn't ask, and `unread` doesn't mention it. A session that took over another's id always asks the bucket. When it asks, it lists the index's completion mark and the raiser's pointers in the index. For a session held here it then reads each record the index names, and the session whole only when one is missing here or differs. For any other session it reads the log's header and the records. Each request waits 3 s at most and the whole read 20 s, and what doesn't fit is named in `unread`.
 
 ### decisions raised
 
