@@ -1922,8 +1922,10 @@ pub enum DecisionsSubcommand {
     },
     /// Print one question's history by its identity `<raiser's session
     /// id>/<decision id>`: the question as raised, where it stands, and
-    /// every entry about it in causal order. Reads the local store only;
-    /// records nothing
+    /// every entry koto finds about it in causal order. Under the local
+    /// backend it reads the local store only; under the cloud backend it
+    /// may also ask the bucket. `unread` names what koto tried to read and
+    /// couldn't. Records nothing
     History {
         /// The question's identity
         identity: String,
