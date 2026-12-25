@@ -50,9 +50,12 @@
 //! session responsible for it in the bucket alone, so the local item rule
 //! ([`items`]) can't see it. When nothing else keeps the path, the copies
 //! those sessions hold in the bucket are read too ([`copies`]), and an open
-//! one keeps the path as it does under the local backend. All the bucket
-//! reads of one call share one time limit ([`BUCKET_LIMIT`]); what it cuts
-//! off counts as unchecked.
+//! one keeps the path as it does under the local backend. That holds also when
+//! a session's header, or something an item rests on, can't be read here or is
+//! missing: an open copy in the bucket is certain, so it answers before that
+//! does, and without one the answer stays undecided for what is here. All
+//! the bucket reads of one call share one time limit ([`BUCKET_LIMIT`]);
+//! what it cuts off counts as unchecked.
 //!
 //! A session superseded by `koto init --supersede` keeps the path until
 //! its successor holds the completion marker of its start-copy
@@ -427,21 +430,30 @@ fn judge(
     if let Some(answer @ Answer::Needed(_)) = handover.answer {
         return answer;
     }
-    if let Some(first) = undecided.first() {
-        return Answer::Undecided(format!(
+    let undecided_here = if let Some(first) = undecided.first() {
+        Some(format!(
             "can't decide{}: session {first}'s {} can't be read, so where it is anchored is \
              unknown",
             count_note(undecided.len()),
             path_index::unread_part(base, first)
-        ));
-    }
-    if let Some(why) = items.unread {
-        let count = if items.unread_count > 1 {
-            format!(" ({} reads)", items.unread_count)
-        } else {
-            String::new()
+        ))
+    } else {
+        items.unread.map(|why| {
+            let count = if items.unread_count > 1 {
+                format!(" ({} reads)", items.unread_count)
+            } else {
+                String::new()
+            };
+            format!("can't decide{count}: {why}")
+        })
+    };
+    if let Some(line) = undecided_here {
+        // An open copy in the bucket keeps the path whatever can't be told
+        // here. Nothing else the bucket says, or fails to, changes the line.
+        return match copies::look(base, &under, &no_copies, bucket) {
+            Some(answer @ Answer::Needed(_)) => answer,
+            _ => Answer::Undecided(line),
         };
-        return Answer::Undecided(format!("can't decide{count}: {why}"));
     }
     if let Some(answer) = handover.answer {
         return answer;

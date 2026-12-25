@@ -31,10 +31,10 @@
 //! supersede marker removed by hand reads as a handover by a koto from
 //! before the marker.
 //!
-//! A signed answer can't be checked when the question it answers is nowhere
-//! here, and the rules then pass it over. [`Noted::lost_that`] asks them
-//! again with such answers counted: if that opens the question, `needed`
-//! can't decide.
+//! A signed answer can't be checked when the session that asked its question
+//! isn't here, and the rules then pass it over. [`Noted::broken`] reports that
+//! question as missing ([`Broken::Question`]), whatever the answer would have
+//! changed, once every file reads.
 //!
 //! **Was every record weighed?** [`fate`] says what became of a record aimed
 //! at a question. The path goes only on one of these, each of which can't
@@ -54,7 +54,7 @@
 //! record. Anything else is [`Fate::Unread`], and `needed` can't decide.
 //! Records koto refuses never get here: `Reads::refused_on` reports them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -136,7 +136,7 @@ pub(in crate::session::needed) fn anchors_of<'b>(
 
 /// What of a session the rules' answer can rest on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Part {
+pub(in crate::session::needed) enum Part {
     Directory,
     Log,
     Marker,
@@ -170,34 +170,63 @@ impl Part {
     }
 }
 
-/// A file the rules' answer rests on that can't be read.
+/// What the rules' answer rests on that is missing or can't be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::session::needed) struct Broken {
-    /// The session it belongs to, `None` for one of the koto home.
-    session: Option<String>,
-    what: Part,
+pub(in crate::session::needed) enum Broken {
+    /// A file that can't be read.
+    File {
+        /// The session it belongs to, `None` for one of the koto home.
+        session: Option<String>,
+        what: Part,
+    },
+    /// The question of a signed answer the rules passed over for want of it
+    /// alone, as `<raiser's session id>/<decision id>`.
+    Question(String),
 }
 
 impl Broken {
     fn new(session: &str, what: Part) -> Self {
-        Broken {
+        Broken::File {
             session: Some(session.to_string()),
             what,
         }
     }
 
     fn of_home(what: Part) -> Self {
-        Broken {
+        Broken::File {
             session: None,
             what,
         }
     }
 
-    /// The line for it, `unknown` being what can't be told without it.
+    /// The line for it when a session's own question was judged, `unknown`
+    /// being what can't be told without a file.
     pub(in crate::session::needed) fn line(&self, unknown: &str) -> String {
-        let what = self.what.name();
+        self.line_with(unknown, "")
+    }
+
+    /// The line for it when the copies a session holds were judged. The
+    /// question of a signed answer is then looked for only in the session
+    /// that asked it, so one held under another name isn't found.
+    pub(in crate::session::needed) fn copy_line(&self) -> String {
+        self.line_with(
+            "who may close a question it holds a copy of",
+            " under its own session's name",
+        )
+    }
+
+    fn line_with(&self, unknown: &str, looked: &str) -> String {
+        let (session, what) = match self {
+            Broken::File { session, what } => (session, what.name()),
+            Broken::Question(id) => {
+                return format!(
+                    "question {id} isn't here{looked}, so whether a signed answer to it counts \
+                     isn't known"
+                )
+            }
+        };
         let must = format!("'s {what} can't be read, so {unknown} isn't known");
-        match &self.session {
+        match session {
             Some(s) => fitted("session ", s, &must, ""),
             None => format!("this koto home{must}"),
         }
@@ -230,6 +259,8 @@ struct Attested {
     decision: String,
     /// The hash the question gives its packet, when the caller had it.
     packet: Option<String>,
+    /// Whether the answer was passed over for want of its question alone.
+    unchecked: bool,
 }
 
 /// The store as the question rules ask it, with a note of what they asked.
@@ -239,11 +270,6 @@ pub(in crate::session::needed) struct Noted<'a> {
     asks: RefCell<Asks>,
     trees: RefCell<BTreeMap<String, Option<RaiserTree>>>,
     taken: RefCell<Option<Takeovers>>,
-    /// The question of a signed answer passed over because nothing here
-    /// holds that question.
-    lost: RefCell<Option<String>>,
-    /// Whether such an answer counts, which only [`Noted::lost_that`] asks.
-    count_lost: Cell<bool>,
 }
 
 impl QuestionHost for Noted<'_> {
@@ -261,6 +287,7 @@ impl QuestionHost for Noted<'_> {
     }
 
     fn attestation_verified(&self, body: &DecisionBody, question: Option<&DecisionBody>) -> bool {
+        let verdict = attest::verdict(self.backend, body, question);
         if let Some(t) = &body.target {
             self.asks.borrow_mut().attested.insert(Attested {
                 raiser: (t.name.clone(), t.id.clone()),
@@ -268,13 +295,8 @@ impl QuestionHost for Noted<'_> {
                 packet: question
                     .and_then(|q| questions::subject_str(q, "packet"))
                     .map(str::to_string),
+                unchecked: question.is_none() && lacks_its_question(body, &verdict),
             });
-        }
-        let verdict = attest::verdict(self.backend, body, question);
-        if question.is_none() && lacks_its_question(body, &verdict) {
-            let of = body.target.as_ref();
-            *self.lost.borrow_mut() = of.map(|t| format!("{}/{}", t.id, t.decision));
-            return self.count_lost.get();
         }
         verdict.verified()
     }
@@ -316,29 +338,13 @@ impl<'a> Noted<'a> {
             asks: RefCell::default(),
             trees: RefCell::default(),
             taken: RefCell::default(),
-            lost: RefCell::default(),
-            count_lost: Cell::new(false),
         }
     }
 
-    /// The line for a signed answer the rules passed over because its
-    /// question isn't here, when `open`, which judges a question they read
-    /// as closed, finds it open with such answers counted.
-    pub(super) fn lost_that(&self, open: impl FnOnce() -> bool) -> Option<String> {
-        self.lost.take()?;
-        self.count_lost.set(true);
-        let reopened = open();
-        self.count_lost.set(false);
-        self.asks.take();
-        let question = self.lost.take().filter(|_| reopened)?;
-        Some(format!(
-            "question {question} isn't here, so whether a signed answer to it counts isn't known"
-        ))
-    }
-
     /// The first file that can't be read behind what the rules asked since
-    /// the last call. `anchors` are those the questions judged since then
-    /// name ([`anchors_of`]).
+    /// the last call, and when all of them read, the first question a signed
+    /// answer was passed over for want of. `anchors` are those the questions
+    /// judged since then name ([`anchors_of`]).
     pub(in crate::session::needed) fn broken(&self, anchors: &BTreeSet<String>) -> Option<Broken> {
         let asks = self.asks.take();
         let runs = || asks.runs.iter().find_map(|s| self.run(s));
@@ -356,6 +362,20 @@ impl<'a> Noted<'a> {
             .or_else(|| asks.unnoted.iter().find_map(|s| self.note(s)))
             .or_else(|| asks.attested.iter().find_map(|q| self.packet(q)))
             .or_else(|| (!asks.attested.is_empty()).then(keys).flatten())
+            .or_else(|| asks.attested.iter().find_map(|q| self.missing(q)))
+    }
+
+    /// The question of an answer passed over for want of it. `None` when the
+    /// session that asked it is here: [`attest::verdict`] then read the
+    /// question there itself, and [`Noted::packet`] found its files whole.
+    fn missing(&self, q: &Attested) -> Option<Broken> {
+        if !q.unchecked {
+            return None;
+        }
+        let (name, sid) = &q.raiser;
+        let holder = read::holder_now(self.backend, name, sid);
+        let here = read::local_session_id(self.backend, &holder).as_ref() == Some(sid);
+        (!here).then(|| Broken::Question(format!("{sid}/{}", q.decision)))
     }
 
     /// The first file that can't be read behind the runs `session`

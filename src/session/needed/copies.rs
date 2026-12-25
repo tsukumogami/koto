@@ -8,16 +8,23 @@
 //! whose sessions hold one is needed, as it is under the local backend
 //! (the copies rule of [`super::items`]).
 //!
-//! [`look`] runs only when nothing else keeps the path. It lists each
-//! session's reserved area (`<prefix>/<name>/ctx/koto/children/`), skipping
-//! a session whose bucket walk already listed it and found no copy, then
-//! reads the copies found, with the pointers and links that vouch for them,
-//! and judges them by the one open-copy rule ([`open_copies`]). An open copy
-//! that a responsible session has settled keeps nothing ([`disposed`],
-//! [`Settlers`]). When none is open but the holder has a record koto refuses
-//! about a question among its copies, or a file that shows whether an answer
-//! to one counts can't be read ([`Noted`]), nothing can be decided, as for a
-//! question of its own. Everything is listed or read; nothing is written.
+//! [`look`] runs only when nothing else keeps the path. When what is here
+//! leaves the path undecided, only an open copy it finds changes that.
+//!
+//! It lists each session's reserved area
+//! (`<prefix>/<name>/ctx/koto/children/`), skipping a session whose bucket
+//! walk already listed it and found no copy, then reads the copies found,
+//! with the pointers and links that vouch for them, and judges them by the
+//! one open-copy rule ([`open_copies`]). An open copy that a responsible
+//! session has settled keeps nothing ([`disposed`], [`Settlers`]).
+//!
+//! When none is open but the holder has a record koto refuses about a
+//! question among its copies, or a file that shows whether an answer to one
+//! counts can't be read ([`Noted`]), nothing can be decided, as for a
+//! question of its own. The same goes for a signed answer passed over because
+//! the session that asked its question isn't here, unless every copied
+//! question that reads as closed was dismissed or inherited
+//! ([`Copied::closed`]). Everything is listed or read; nothing is written.
 //!
 //! What can't be listed or read keeps the path, with a line of its own that
 //! counts the sessions not checked and says why, and whether the time limit
@@ -35,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::asks::{self, Limit, Missed};
-use super::items::left_out::Noted;
+use super::items::left_out::{Broken, Noted};
 use super::items::{self, Copied, Kept, Reads, Refused};
 use super::{read_header, Answer, Bucket, PathReads};
 use crate::decisions::body::DecisionBody;
@@ -340,6 +347,8 @@ pub(super) fn look(
     // The first refused record about a question its session holds a copy of,
     // or file that can't be read behind what the rules made of the copy.
     let mut refused: Option<String> = None;
+    // The first signed answer passed over that may open a copied question.
+    let mut passed_over: Option<String> = None;
     let mut responsible: Option<Result<Option<String>, String>> = None;
     // A copy is released by the session responsible for its holder, or by
     // the one responsible for the child that raised it: they differ once
@@ -352,17 +361,24 @@ pub(super) fn look(
                 .refused_on_copies(&holder.name, &judged.copied)
                 .or(judged.broken);
         }
-        if !judged.open.is_empty() {
+        if !judged.open.is_empty() || judged.passed_over.is_some() {
             let whom = items::responsible_name(&store, &holder.name);
             let decided = match &whom {
                 Ok(Some(r)) => read_session_with(&store, r, false),
                 _ => Vec::new(),
             };
+            let mut released = |copy: &OpenCopy| {
+                disposed(&decided, &copy.identity)
+                    || settlers.settled(&store, copy, &mut |s| read_session_with(&store, s, false))
+            };
+            if let Some((line, closed)) = judged.passed_over {
+                if passed_over.is_none() && !closed.iter().all(&mut released) {
+                    passed_over = Some(line);
+                }
+            }
             let before = kept.len();
             for copy in judged.open {
-                if disposed(&decided, &copy.identity)
-                    || settlers.settled(&store, &copy, &mut |s| read_session_with(&store, s, false))
-                {
+                if released(&copy) {
                     continue;
                 }
                 kept.push(Kept {
@@ -394,7 +410,7 @@ pub(super) fn look(
         let responsible = responsible.unwrap_or(Ok(None));
         return Some(Answer::Needed(items::kept_line(&kept, &responsible)));
     }
-    if let Some(why) = refused {
+    if let Some(why) = refused.or(passed_over) {
         return Some(Answer::Undecided(format!("can't decide: {why}")));
     }
     unchecked.answer(under.len(), gathered.late.then_some(limit))
@@ -418,6 +434,9 @@ struct Judged {
     /// The line for a file that can't be read, behind what the question
     /// rules made of those copies.
     broken: Option<String>,
+    /// The line for a signed answer they passed over, with the copied
+    /// questions that read as closed beside it.
+    passed_over: Option<(String, Vec<OpenCopy>)>,
     /// Whether its entries aren't all carried up yet to the session
     /// responsible for it.
     uncarried: bool,
@@ -434,6 +453,7 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         copied: Vec::new(),
         refused: Vec::new(),
         broken: None,
+        passed_over: None,
         uncarried: false,
         unread: None,
     };
@@ -459,10 +479,17 @@ fn judge(store: &Backend, gathered: &Gathered, holder: &Holder, own: &[Entry]) -
         let area = Copied::new(&source);
         let judged = open_copies(&area, &standing);
         let anchors = area.anchors(&standing.own);
+        let closed = area.closed(&judged, &standing.own);
         let (records, refused) = area.into_records();
-        if let Some(broken) = noted.broken(&anchors) {
-            out.broken
-                .get_or_insert_with(|| broken.line(items::COPY_STANDING));
+        match noted.broken(&anchors) {
+            Some(broken @ Broken::Question(_)) => {
+                let line = || (broken.copy_line(), Vec::new());
+                out.passed_over.get_or_insert_with(line).1.extend(closed);
+            }
+            Some(broken) => {
+                out.broken.get_or_insert_with(|| broken.copy_line());
+            }
+            None => {}
         }
         out.copied.extend(records);
         out.refused.extend(refused);

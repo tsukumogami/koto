@@ -939,9 +939,12 @@ to `0.9.x`).
   it now answers "can't decide" (exit 2) unless something else keeps it, so a
   removal that went through before can be refused. The line names the record,
   and the CLI guide says what to do. An answer recorded after its session was
-  superseded no longer closes a question. A signed answer to a question that
-  isn't on this machine gives "can't decide" when it would open another one.
-  An answer recorded further up, after the question was passed up, now closes
+  superseded no longer closes a question. When a question looks closed but a
+  signed answer was passed over because the question it answers isn't on this
+  machine, the answer is "can't decide" too. In a few of these cases koto can
+  release the directory only with `koto session cleanup --force`, which also
+  discards every answer from a person that the session holds. An answer
+  recorded further up, after the question was passed up, now closes
   it from the path index too
   ([koto#1185](https://github.com/tsukumogami/koto/issues/1185)).
 - **`koto decisions open` names the records it can't read

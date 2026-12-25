@@ -51,7 +51,10 @@
 //! over whom, and pass over in silence what they can't read there. When they
 //! read a question as closed, the files behind what they asked have to read
 //! too, and every record about the question has to have reached them
-//! ([`left_out`]). Otherwise nothing can be decided.
+//! ([`left_out`]). Otherwise nothing can be decided. The same goes for a
+//! signed answer they passed over because the session that asked its question
+//! isn't here, whatever it would have changed, unless every copied question
+//! that reads as closed was dismissed or inherited ([`Copied::closed`]).
 //! A record deleted outright leaves no trace to notice.
 //!
 //! Every read here is local. In this rule each session's decision areas, its spool
@@ -64,7 +67,8 @@
 //! session's log, links, supersede marker and decisions again; none of these
 //! prints a line. Nothing is written. Under the cloud backend a
 //! session's reserved area is in the bucket, not here; the last look of
-//! [`super::copies`] reads it there, when nothing found here keeps the path.
+//! [`super::copies`] reads it there, when nothing found here keeps the path,
+//! also when what is here leaves it undecided.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,10 +76,12 @@ use std::path::Path;
 
 pub(super) mod left_out;
 
-use left_out::{anchors_of, fate, Fate, Noted};
+use left_out::{anchors_of, fate, Broken, Fate, Noted};
 
 use crate::decisions::body::{outcomes_of, DecisionBody, Recipient, Target, MAX_BODY_BYTES};
-use crate::decisions::children::orphaned::{disposed, open_copies, what_of, OpenCopy};
+use crate::decisions::children::orphaned::{
+    disposed, open_copies, what_of, OpenCopies, OpenCopy, Source,
+};
 use crate::decisions::children::owed::{self, OwedRead};
 use crate::decisions::children::read::{
     parse_copy, CopyKey, CopySource, PointerRead, Refusal, MAX_KEY_DEPTH,
@@ -335,6 +341,8 @@ fn refused_copy(key: &CopyKey, bytes: &[u8]) -> Option<Refused> {
 pub(super) struct Copied<'a> {
     source: &'a dyn CopySource,
     records: RefCell<Vec<DecisionBody>>,
+    /// The questions and needs copied, open or not.
+    questions: RefCell<Vec<OpenCopy>>,
     /// The names at and above each decider's place, as its copy gives them.
     places: RefCell<BTreeSet<String>>,
     refused: RefCell<Vec<Refused>>,
@@ -345,6 +353,7 @@ impl<'a> Copied<'a> {
         Copied {
             source,
             records: RefCell::new(Vec::new()),
+            questions: RefCell::default(),
             places: RefCell::default(),
             refused: RefCell::new(Vec::new()),
         }
@@ -368,6 +377,26 @@ impl<'a> Copied<'a> {
         let mut anchors = anchors_of(records.iter().chain(about));
         anchors.extend(self.places.borrow().iter().cloned());
         anchors
+    }
+
+    /// The questions copied that `judged`, the open-copy rule's answer,
+    /// doesn't give as open, and `own`, the holder's entries, didn't dismiss
+    /// or inherit. A signed answer passed over may be what would open one of
+    /// these. One the rule gives as open keeps the path by itself, until the
+    /// session responsible dismisses it, which counts whatever answers it.
+    pub(super) fn closed(
+        &self,
+        judged: &Result<OpenCopies, String>,
+        own: &[Entry],
+    ) -> Vec<OpenCopy> {
+        let open: BTreeSet<&str> = judged
+            .iter()
+            .flat_map(|copies| &copies.open)
+            .map(|copy| copy.identity.as_str())
+            .collect();
+        let mut closed = self.questions.borrow().clone();
+        closed.retain(|c| !open.contains(c.identity.as_str()) && !disposed(own, &c.identity));
+        closed
     }
 
     /// The records of the copies read: each copied decision, and its
@@ -410,7 +439,22 @@ impl CopySource for Copied<'_> {
             let parts = std::iter::once(&bundle.record).chain(&bundle.aimed);
             for part in parts {
                 match copied_record(part, &bundle.decider) {
-                    Ok(body) => self.records.borrow_mut().push(body),
+                    Ok(body) => {
+                        if questions::is_question(&body) {
+                            let raiser = bundle.decider.clone();
+                            self.questions.borrow_mut().push(OpenCopy {
+                                identity: questions::identity(&body),
+                                what: what_of(&body),
+                                source: Source {
+                                    prefix: raiser.prefix.clone(),
+                                    name: raiser.name.clone(),
+                                    session_id: raiser.session_id.clone(),
+                                },
+                                raiser,
+                            });
+                        }
+                        self.records.borrow_mut().push(body);
+                    }
                     Err(refused) => self.refused.borrow_mut().push(refused),
                 }
             }
@@ -902,6 +946,9 @@ pub fn judge_items(
     let mut owing: BTreeMap<String, OwedRead> = BTreeMap::new();
     // Accepted open copies, already judged by the reader.
     let mut copy_items: BTreeMap<String, Vec<OpenCopy>> = BTreeMap::new();
+    // The line for a signed answer passed over while a session's copies were
+    // judged, with those of them that read as closed.
+    let mut passed_over: BTreeMap<String, (String, Vec<OpenCopy>)> = BTreeMap::new();
     // The records of every copy read, of closed ones too: a refused record
     // may be what would reopen one.
     let mut copied: Vec<DecisionBody> = Vec::new();
@@ -968,9 +1015,14 @@ pub fn judge_items(
                 let area = Copied::new(source.as_ref());
                 let judged = open_copies(&area, &standing);
                 let anchors = area.anchors(&standing.own);
+                let closed = area.closed(&judged, &standing.own);
                 let (records, refused) = area.into_records();
-                if let Some(broken) = noted.broken(&anchors) {
-                    unread(&mut verdict, broken.line(COPY_STANDING));
+                match noted.broken(&anchors) {
+                    Some(broken @ Broken::Question(_)) => {
+                        passed_over.insert(s.clone(), (broken.copy_line(), closed));
+                    }
+                    Some(broken) => unread(&mut verdict, broken.copy_line()),
+                    None => {}
                 }
                 copied.extend(records);
                 reads.add_refused(s, refused);
@@ -1049,7 +1101,8 @@ pub fn judge_items(
         let has_any = candidates.get(s).is_some_and(|c| !c.is_empty())
             || owing.contains_key(s)
             || carrying.contains(s)
-            || copy_items.get(s).is_some_and(|c| !c.is_empty());
+            || copy_items.get(s).is_some_and(|c| !c.is_empty())
+            || passed_over.contains_key(s);
         if has_any {
             responsibles.insert(s.clone(), responsible(s));
         }
@@ -1218,7 +1271,8 @@ pub fn judge_items(
     };
     // The copies the session responsible for their child has settled.
     let mut settlers = Settlers::default();
-    for copies in copy_items.values_mut() {
+    let closed = passed_over.values_mut().map(|(_, closed)| closed);
+    for copies in copy_items.values_mut().chain(closed) {
         copies.retain(|copy| {
             !settlers.settled(backend, copy, &mut |r| {
                 reads.entries(r).map(<[Entry]>::to_vec).unwrap_or_default()
@@ -1235,6 +1289,15 @@ pub fn judge_items(
         }
     };
 
+    for (s, (line, closed)) in passed_over {
+        if closed
+            .iter()
+            .any(|c| !closed_by_responsible(&s, &c.identity))
+        {
+            unread(&mut verdict, line);
+        }
+    }
+
     for s in under {
         let mut seen: BTreeSet<String> = BTreeSet::new();
         for (identity, what, raiser) in candidates.get(s).into_iter().flatten() {
@@ -1250,12 +1313,9 @@ pub fn judge_items(
                     });
                 }
             } else if let Some(broken) = noted.broken(&anchors) {
-                // The rules read it as closed without seeing all they asked
-                // for.
+                // The rules read it as closed without all they asked for.
                 let unknown = format!("who may close question {identity}");
                 unread(&mut verdict, broken.line(&unknown));
-            } else if let Some(lost) = noted.lost_that(|| open(raiser, identity)) {
-                unread(&mut verdict, lost);
             }
         }
         for OpenCopy { identity, what, .. } in copy_items.get(s).into_iter().flatten() {
@@ -1287,10 +1347,6 @@ pub fn judge_items(
     }
     (verdict, responsibles)
 }
-
-/// What can't be told of a copied question when a file behind it can't be
-/// read.
-pub(super) const COPY_STANDING: &str = "who may close a question it holds a copy of";
 
 /// The line for `b`, a record in `holder` aimed at a question that the
 /// question rules never saw.

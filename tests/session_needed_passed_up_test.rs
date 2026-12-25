@@ -2185,7 +2185,7 @@ fn settled_on_a_signed_answer_to_a_session_held_under_another_name() {
 }
 
 /// `other` is nowhere here, so whether the signed answer to its question
-/// counts can't be told, and it would open `worker`'s question.
+/// counts can't be told.
 #[test]
 fn a_signed_answer_to_a_question_not_here_leaves_the_question_undecided() {
     let env = Env::new();
@@ -2207,6 +2207,328 @@ fn a_question_not_here_with_no_later_answer_keeps_nothing() {
     assert_released(&env, &q);
     gone(&env, "other");
     assert_released(&env, &q);
+}
+
+/// The answer for a directory whose question, read as closed, had a signed
+/// answer to `asked` passed over.
+fn unchecked_answer_to(asked: &Q) -> (i32, String) {
+    let line = format!(
+        "can't decide: question {} isn't here, so whether a signed answer to it counts isn't known",
+        asked.identity()
+    );
+    (2, line)
+}
+
+/// The same for a directory whose session holds a copy of such a question.
+fn unchecked_answer_behind_a_copy(asked: &Q) -> (i32, String) {
+    let line = format!(
+        "can't decide: question {} isn't here under its own session's name, so whether a signed \
+         answer to it counts isn't known",
+        asked.identity()
+    );
+    (2, line)
+}
+
+/// `worker`'s question is settled on two answers, each replaced since: the
+/// one to `other`'s by a signed one, the other by one that `clerk`'s note
+/// alone vouches for. With `other` gone the first can't be checked, and
+/// damage to the note, which matters only if it counts, changes nothing.
+#[test]
+fn a_damaged_note_behind_an_unchecked_answer_doesnt_release_the_path() {
+    let env = Env::new();
+    for (session, parent) in [
+        ("lead", None),
+        ("worker", Some("lead")),
+        ("boss", None),
+        ("deputy", None),
+        ("other", None),
+        ("another", None),
+        ("bystander", None),
+        ("clerk", None),
+    ] {
+        start(&env, session, parent);
+    }
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let second = env.raise("another", "q3", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let one = format!("boss:{}", env.person(&first, "boss"));
+    let two = format!("deputy:{}", env.person(&second, "deputy"));
+    let settled = env.settle(&q, "worker", &["--basis", &one, "--basis", &two]);
+    assert_eq!(settled.code, 0, "{}", settled.all());
+    env.person_with(&second, "clerk", &["--basis", &two]);
+    koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
+    env.person_with(&first, "bystander", &["--basis", &one]);
+    finish(&env, "worker");
+    assert_kept(&env, &q);
+    gone(&env, "other");
+    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+    cut(&env.sessions().join("clerk/koto-verified-here"));
+    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+}
+
+/// Two signed answers whose questions are both gone. The one to `another`'s,
+/// which the settle rests on, didn't match its question while that was here.
+#[test]
+fn two_signed_answers_to_questions_not_here_leave_the_question_undecided() {
+    let env = Env::new();
+    for (session, parent) in [
+        ("lead", None),
+        ("worker", Some("lead")),
+        ("boss", None),
+        ("deputy", None),
+        ("other", None),
+        ("another", None),
+        ("bystander", None),
+    ] {
+        start(&env, session, parent);
+    }
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let second = env.raise("another", "q3", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let one = format!("boss:{}", env.person(&first, "boss"));
+    koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
+    let two = format!("deputy:{}", env.person(&second, "deputy"));
+    let settled = env.settle(&q, "worker", &["--basis", &one, "--basis", &two]);
+    assert_eq!(settled.code, 0, "{}", settled.all());
+    env.person_with(&first, "bystander", &["--basis", &one]);
+    finish(&env, "worker");
+    assert_released(&env, &q);
+
+    let stored = env.sessions().join("another/ctx/koto/decisions");
+    let stored = stored.join(&second.id);
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stored).unwrap()).unwrap();
+    assert!(body["subject"]["packet"].is_string(), "{body}");
+    body["subject"]["packet"] = "0".repeat(64).into();
+    std::fs::write(&stored, body.to_string()).unwrap();
+    assert_kept(&env, &q);
+    gone(&env, "other");
+    gone(&env, "another");
+    let got = needed(&env, "worker");
+    let want = [&first, &second].map(unchecked_answer_to);
+    assert!(want.contains(&got), "{got:?}");
+}
+
+/// What the rule costs, on purpose: any signed answer passed over leaves the
+/// question undecided, also when the owner has since answered it directly
+/// and nothing about the other answer could open it. It isn't worked out
+/// whether that answer would matter, so the directory can stay longer than
+/// it has to.
+#[test]
+fn an_unchecked_answer_leaves_a_question_answered_directly_undecided_too() {
+    let env = Env::new();
+    for (session, parent) in [
+        ("boss", None),
+        ("lead", None),
+        ("worker", Some("lead")),
+        ("other", None),
+    ] {
+        start(&env, session, parent);
+    }
+    koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let basis = format!("boss:{}", env.person(&first, "boss"));
+    env.settle_ok(&q, "worker", &basis);
+    finish(&env, "worker");
+    finish(&env, "other");
+    assert_released(&env, &q);
+    env.cleanup("other");
+    assert_kept(&env, &q);
+    env.person(&q, "lead");
+    assert!(!history_open(&env, &q));
+    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+}
+
+/// `boss`, under `top`, holds the only copy of removed `worker`'s question,
+/// which rests on a person's answer to `other`'s that `boss` holds too.
+/// `signed` replaces that answer with a signed one. Gives `other`'s question
+/// and `worker`'s.
+fn copy_settled_on_an_answer(env: &Env, signed: bool) -> (Q, Q) {
+    for (session, parent) in [
+        ("top", None),
+        ("boss", Some("top")),
+        ("worker", Some("boss")),
+        ("other", None),
+    ] {
+        start(env, session, parent);
+    }
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let basis = format!("boss:{}", env.person(&first, "boss"));
+    env.settle_ok(&q, "worker", &basis);
+    if signed {
+        koto::decisions::attest::create_key(&env.root.join("home")).unwrap();
+        env.person_with(&first, "boss", &["--basis", &basis]);
+    }
+    finish(env, "worker");
+    finish(env, "other");
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    // Carries what it holds up to `top`.
+    finish(env, "boss");
+    (first, q)
+}
+
+/// The later answer opens the copied question while `other` is here. For a
+/// copy, `other`'s question is looked for only in the session that asked it,
+/// so it's missed whether `other` was cleaned up, is gone, or is held under
+/// another name.
+#[test]
+fn an_unchecked_answer_leaves_a_copied_question_undecided() {
+    for how in ["cleaned up", "gone", "under another name"] {
+        let env = Env::new();
+        let (first, q) = copy_settled_on_an_answer(&env, true);
+        let (code, text) = needed(&env, "boss");
+        assert_eq!(code, 1, "{how}: {text}");
+        assert!(text.contains(&q.identity()), "{how}: {text}");
+        match how {
+            "cleaned up" => env.cleanup("other"),
+            "gone" => gone(&env, "other"),
+            _ => {
+                hold_as(&env, "other", "other-b");
+                gone(&env, "other");
+            }
+        }
+        let want = unchecked_answer_behind_a_copy(&first);
+        assert_eq!(needed(&env, "boss"), want, "{how}");
+    }
+}
+
+/// Nothing replaced the answer the copied question rests on, so the copy
+/// keeps nothing, with `other` here or cleaned up.
+#[test]
+fn a_copied_question_settled_on_an_answer_that_stands_keeps_nothing() {
+    let env = Env::new();
+    copy_settled_on_an_answer(&env, false);
+    assert_eq!(needed(&env, "boss"), not_needed());
+    env.cleanup("other");
+    assert_eq!(needed(&env, "boss"), not_needed());
+}
+
+fn dismiss(env: &Env, q: &Q, holder: &str) {
+    let to = ["--in", holder, "--by", "session"];
+    let why = ["--disposition", "obsolete", "--reason", "gone stale"];
+    env.ok(&[&["decisions", "dismiss", &q.identity()][..], &to, &why].concat());
+}
+
+/// A dismissal ends the copied question whatever was answered, so an answer
+/// that can't be checked no longer matters: the holder's own dismissal, and
+/// one by the session responsible for the holder.
+#[test]
+fn a_dismissed_copy_keeps_nothing_for_an_unchecked_answer() {
+    let env = Env::new();
+    let (first, q) = copy_settled_on_an_answer(&env, true);
+    env.cleanup("other");
+    let undecided = unchecked_answer_behind_a_copy(&first);
+    assert_eq!(needed(&env, "boss"), undecided);
+    dismiss(&env, &q, "boss");
+    assert_eq!(needed(&env, "boss"), not_needed());
+
+    // The same dismissal, as `top`'s alone.
+    let in_boss = env.aimed("boss", &q, "").read_dir().unwrap();
+    let in_boss: Vec<PathBuf> = in_boss
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.file_name().is_some_and(|n| n.len() == ID.len()))
+        .collect();
+    assert_eq!(in_boss.len(), 1, "{in_boss:?}");
+    let id = in_boss[0].file_name().unwrap().to_str().unwrap();
+    let from = env.stored("boss", &q, id);
+    std::fs::remove_file(&in_boss[0]).unwrap();
+    assert_eq!(needed(&env, "boss"), undecided);
+    env.plant("top", &q, id, &record(&env, &from, "top", &q, id));
+    assert_eq!(needed(&env, "boss"), not_needed());
+}
+
+/// [`copy_settled_on_an_answer`] with the copy in the bucket alone, the
+/// stand-in of `tests/support/fake_s3.rs`, and every session in one
+/// workspace.
+fn copy_in_the_bucket(env: &Env, s3: &fake_s3::FakeS3, signed: bool) -> (Q, Q) {
+    let config = format!(
+        "[session]\nbackend = \"cloud\"\n\n[session.cloud]\nendpoint = \"{}\"\n\
+         bucket = \"{}\"\nregion = \"us-east-1\"\npath_style = true\n\
+         access_key = \"test-access-key\"\nsecret_key = \"test-secret-key\"\n",
+        s3.endpoint(),
+        s3.bucket()
+    );
+    std::fs::write(env.root.join("home/.koto/config.toml"), config).unwrap();
+    env.init("boss", &[]);
+    env.init("worker", &["--dispatched-by", "boss"]);
+    env.init("other", &[]);
+    let first = env.raise("other", "q1", "person:owner", &["label=same"]);
+    let q = env.raise("worker", "q2", "person:owner", &["label=same"]);
+    let basis = format!("boss:{}", env.person(&first, "boss"));
+    env.settle_ok(&q, "worker", &basis);
+    if signed {
+        koto::decisions::attest::create_key(&env.root.join("home/.koto")).unwrap();
+        env.person_with(&first, "boss", &["--basis", &basis]);
+    }
+    for session in ["worker", "other"] {
+        let go = r#"{"go": "go"}"#;
+        env.ok(&["next", session, "--with-data", go, "--no-cleanup"]);
+    }
+    env.ok(&["session", "cleanup", "worker", "--force"]);
+    let go = r#"{"go": "go"}"#;
+    env.ok(&["next", "boss", "--with-data", go, "--no-cleanup"]);
+    let here = env.sessions().join("boss/ctx/koto/children");
+    if here.exists() {
+        std::fs::remove_dir_all(here).unwrap();
+    }
+    let copied = |k: &String| k.contains("/boss/ctx/koto/children/");
+    assert!(s3.keys().iter().any(copied), "{:?}", s3.keys());
+    (first, q)
+}
+
+/// Whether the one workspace of [`copy_in_the_bucket`] is needed, the same
+/// from an index and from a scan.
+fn workspace_needed(env: &Env) -> (i32, String) {
+    let local = ("KOTO_SESSION_BACKEND", "local");
+    std::thread::sleep(std::time::Duration::from_millis(2300));
+    let built = env.run_env(&[FSTYPE, local], &["session", "path-index", "rebuild"]);
+    assert_eq!(built.code, 0, "{}", built.all());
+    let ws = env.root.join("ws");
+    let [indexed, scanned] = [false, true].map(|scan| {
+        if scan {
+            std::fs::remove_file(index(env)).unwrap();
+        }
+        let out = env.run_env(&[FSTYPE], &["session", "needed", ws.to_str().unwrap()]);
+        assert_eq!(out.stderr.contains("full scan"), scan, "{}", out.all());
+        (out.code, line(&out))
+    });
+    assert_eq!(indexed, scanned, "the index and the scan disagree");
+    indexed
+}
+
+/// `other` is gone here and in the bucket.
+fn gone_everywhere(env: &Env, s3: &fake_s3::FakeS3) {
+    gone(env, "other");
+    for key in s3.keys().iter().filter(|k| k.contains("/other/")) {
+        s3.remove(key);
+    }
+}
+
+#[test]
+fn an_unchecked_answer_leaves_a_question_copied_to_the_bucket_undecided() {
+    let env = Env::cloud_copy();
+    let s3 = fake_s3::FakeS3::start("koto-needed-copies");
+    let (first, q) = copy_in_the_bucket(&env, &s3, true);
+    let (code, text) = workspace_needed(&env);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains(&q.identity()), "{text}");
+    gone_everywhere(&env, &s3);
+    let undecided = unchecked_answer_behind_a_copy(&first);
+    assert_eq!(workspace_needed(&env), undecided);
+    dismiss(&env, &q, "boss");
+    assert_eq!(workspace_needed(&env), not_needed());
+}
+
+#[test]
+fn a_question_copied_to_the_bucket_settled_on_an_answer_that_stands_keeps_nothing() {
+    let env = Env::cloud_copy();
+    let s3 = fake_s3::FakeS3::start("koto-needed-copies");
+    copy_in_the_bucket(&env, &s3, false);
+    assert_eq!(workspace_needed(&env), not_needed());
+    gone_everywhere(&env, &s3);
+    assert_eq!(workspace_needed(&env), not_needed());
 }
 
 /// `worker`'s question is settled on the answer `clerk` holds. Gives the
@@ -2258,10 +2580,10 @@ fn an_answer_of_a_later_session_of_the_cited_name_isnt_the_one_cited() {
     assert_kept(&env, &q);
 }
 
-/// The same through koto's own import, with the in-process stand-in of
-/// `tests/support/fake_s3.rs` for a bucket. Every session is anchored in the
-/// one workspace the import reads from, and `needed` reads this host's copies
-/// alone, from an index and from a scan.
+/// `other` held under another name through koto's own import, with the
+/// in-process stand-in of `tests/support/fake_s3.rs` for a bucket. Every
+/// session is anchored in the one workspace the import reads from, and
+/// `needed` reads this host's copies alone, from an index and from a scan.
 #[test]
 fn a_signed_answer_to_a_session_imported_under_another_name_keeps_the_path() {
     let env = Env::cloud_copy();

@@ -415,3 +415,34 @@ fn a_store_that_cant_be_entered_is_reported() {
     lock(0o700);
     assert_eq!(got, Some(Broken::new("raiser", Part::Directory)));
 }
+
+/// The question a signed answer is to is named whole in both lines, within
+/// what `needed` prints.
+#[test]
+fn a_missing_question_is_named_whole() {
+    let id = "ec7edc9b-977e-4de4-8350-4be248384024/000000000001";
+    let broken = Broken::Question(id.to_string());
+    let own = broken.line("anything");
+    let copied = broken.copy_line();
+    assert_eq!(
+        own,
+        format!("question {id} isn't here, so whether a signed answer to it counts isn't known")
+    );
+    assert_eq!(
+        copied,
+        format!(
+            "question {id} isn't here under its own session's name, so whether a signed answer \
+             to it counts isn't known"
+        )
+    );
+    let before = "can't decide (99 reads): ".len();
+    assert!(before + copied.len() <= crate::session::needed::MAX_LINE_BYTES);
+}
+
+/// An answer that isn't signed isn't passed over for want of its question.
+#[test]
+fn an_unsigned_answer_wants_no_question() {
+    let t = store();
+    std::fs::remove_dir_all(t.session_dir("raiser")).unwrap();
+    assert_eq!(broken(&t, Asked::Attested), None);
+}

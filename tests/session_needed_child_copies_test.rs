@@ -530,6 +530,62 @@ fn an_open_copy_is_named_before_what_couldnt_be_read() {
     assert_eq!(host.needed(&[]), kept_for("cp", "question", &question));
 }
 
+/// An open copy in the bucket keeps the path by name though something here
+/// can't be read: a session's links, which leave its items unknown, or its
+/// header, which leaves unknown where it is anchored. A bucket that can't
+/// say changes nothing about the line for what is here.
+#[test]
+fn an_open_copy_is_named_before_what_cant_be_read_here() {
+    for damaged in ["links", "header"] {
+        let s3 = FakeS3::start(BUCKET);
+        let host = Host::new(&s3, "machine-a", true);
+        host.init(&[], "a-other");
+        host.finish("a-other");
+        let question = finished_parent_of_a_removed_child(&host);
+        // Nothing listens on this port. While all here can be read, the line
+        // says the bucket wasn't checked, so the setting itself is accepted.
+        let unreachable = [("KOTO_SESSION_CLOUD_ENDPOINT", "http://127.0.0.1:1")];
+        let (code, line) = host.needed_env(&unreachable, &[]);
+        assert_eq!(code, Some(2), "{line}");
+        let unchecked = "sessions' bucket copies weren't checked";
+        assert!(line.contains(unchecked), "{line}");
+        let log = files(&host.home.home)
+            .into_keys()
+            .find(|p| p.ends_with("a-other/koto-a-other.state.jsonl"))
+            .expect("a-other's state file");
+        if damaged == "links" {
+            let links = log.with_file_name("ctx/koto/links");
+            std::fs::create_dir_all(&links).unwrap();
+            std::fs::remove_dir_all(links.join("continues")).ok();
+            std::fs::write(links.join("continues"), "").unwrap();
+        } else {
+            std::fs::write(&log, "{").unwrap();
+        }
+        let (code, line) = host.needed(&[]);
+        assert_eq!(code, Some(1), "{damaged}: {line}");
+        let kept = format!("needed: session cp has undecided question {question} for ");
+        assert!(line.starts_with(&kept), "{damaged}: {line}");
+
+        s3.fail("LIST", &host.area("cp"), 500);
+        let here = host.needed(&[]);
+        s3.clear_faults();
+        assert_eq!(here.0, Some(2), "{damaged}: {}", here.1);
+        assert!(here.1.starts_with("can't decide"), "{damaged}: {}", here.1);
+        assert!(here.1.contains("session a-other's"), "{}", here.1);
+        assert_eq!(host.needed_env(&unreachable, &[]), here, "{damaged}");
+        if damaged == "links" {
+            // With the copy dismissed the bucket has nothing to add.
+            host.dismiss(&question, "cp");
+            assert_eq!(host.needed(&[]), here, "dismissed");
+        }
+        s3.set_latency(NEVER);
+        let started = Instant::now();
+        assert_eq!(host.needed(&[]), here, "{damaged}, no answer in time");
+        let judged = started.elapsed();
+        assert!(judged < Duration::from_secs(6), "{damaged}: {judged:?}");
+    }
+}
+
 /// Several copies, some with no pointer or link to vouch for them: the
 /// absent objects are asked for once each, not again a second later, and
 /// the vouched-for copies are all counted.
