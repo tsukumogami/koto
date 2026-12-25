@@ -1415,39 +1415,76 @@ fn read_merged(
 /// and its state file when there is one.
 type Beside = (Vec<RemoteObject>, Option<Read>);
 
-/// What the bucket adds to a member this host's own links name and no
-/// pointer led to: `Ok(None)` when this host's copy is confirmed or the
-/// bucket holds nothing of the session, so disk is enough. `Err` says why
-/// the session couldn't be checked: a read that failed or passed the
-/// deadline, or a state file there that is another session's, was replaced,
-/// or took over sessions this host's `own` header doesn't name, so this
-/// host's copy can't say which records are the session's.
+/// A member this host's own links name and no pointer led to.
+struct Linked {
+    prefix: String,
+    name: String,
+    /// Whether `prefix` is the prefix of the directory the command runs in.
+    own_workspace: bool,
+}
+
+/// What the bucket adds to a linked member: `Ok(None)` when the bucket holds
+/// nothing of the session, so disk is enough. When this host's copy is
+/// confirmed, its state file isn't read, and its records are still compared
+/// with the listing: an equal one comes from disk. `Err` says why the
+/// session couldn't be checked, so that it is named unread:
+///
+/// - a read that failed or passed the deadline;
+/// - a session whose state moved elsewhere;
+/// - no state file, for a session of another workspace: this host's copy
+///   may be older than what became of it;
+/// - a state file that is another session's, was replaced, or took over
+///   sessions this host's copy doesn't name, so that copy can't say which
+///   records are the session's;
+/// - a log that holds an event this host's `log` lacks, and the reverse.
 fn beside_local<B: FleetBucket>(
     bucket: &B,
     clock: &Clock,
-    prefix: &str,
-    name: &str,
+    member: &Linked,
     own: Option<&crate::engine::types::StateFileHeader>,
+    log: &std::path::Path,
 ) -> Result<Option<Beside>, String> {
+    use crate::session::cloud::MIGRATED_MARKER;
+    use crate::session::state_log::{compare, LogOrder};
+    let Linked {
+        prefix,
+        name,
+        own_workspace,
+    } = member;
     let clock = clock.clone().in_subtree();
     let missed = |miss: Miss| miss.reason(reasons::HERE_READ);
+    let unchecked = || Err(reasons::HERE_READ.to_string());
     let listed = objects_listed(bucket, &clock, prefix, name).map_err(missed)?;
-    if listed.is_empty() || bucket.confirm_here(prefix, name, listed).is_some() {
+    if listed.is_empty() && *own_workspace {
         return Ok(None);
     }
-    let read = match state_of(bucket, &clock, prefix, name)? {
-        Some(read) => {
-            let (at, read) = followed(bucket, &clock, prefix.to_string(), name, read)?;
-            let same = own.is_some_and(|own| {
-                own.session_id == read.0.session_id
-                    && absorbed_pairs(own) == absorbed_pairs(&read.0)
-            });
-            if at != prefix || !same {
-                return Err(reasons::HERE_READ.to_string());
+    let marker = format!("{prefix}/{name}/{MIGRATED_MARKER}");
+    if listed.iter().any(|o| o.key == marker) {
+        return unchecked();
+    }
+    let read = if bucket.confirm_here(prefix, name, listed).is_some() {
+        None
+    } else {
+        match state_of(bucket, &clock, prefix, name)? {
+            Some(read) => {
+                let diverged = std::fs::read(log)
+                    .is_ok_and(|here| compare(&here, &read.2) == LogOrder::Diverged);
+                let (at, read) = followed(bucket, &clock, prefix.clone(), name, read)?;
+                // Outside this workspace, two copies that record no id
+                // can't be told to be one session's.
+                let same = own.is_some_and(|own| {
+                    own.session_id == read.0.session_id
+                        && (*own_workspace || !own.session_id.is_empty())
+                        && absorbed_pairs(own) == absorbed_pairs(&read.0)
+                });
+                if diverged || at != *prefix || !same {
+                    return unchecked();
+                }
+                Some(read)
             }
-            Some(read)
+            None if *own_workspace => None,
+            None => return unchecked(),
         }
-        None => None,
     };
     let areas = AREAS.map(str::to_string);
     let objects = objects_within(bucket, &clock, prefix, name, &areas).map_err(missed)?;
@@ -1581,11 +1618,16 @@ fn open_positions_with(
             // runs its anchors hold, the sessions initialized with a
             // dispatcher) are members on this machine, as they are under
             // the local backend.
-            let mut linked: Vec<(String, String)> = Vec::new();
+            let mut linked: Vec<Linked> = Vec::new();
             for p in positions {
                 for name in local_below_in(backend, &children, &taken, p) {
                     if walked.insert(name.clone()) {
-                        linked.push((cloud.home(&name), name));
+                        let (prefix, own_workspace) = cloud.home_and_own(&name);
+                        linked.push(Linked {
+                            prefix,
+                            name,
+                            own_workspace,
+                        });
                     }
                 }
             }
@@ -1598,14 +1640,20 @@ fn open_positions_with(
                 .filter(|u| u.machine == this_machine)
                 .map(|u| u.part.clone())
                 .collect();
-            let checks = super::fan_out(&linked, LEVEL_WORKERS, |(prefix, name)| {
-                if named.contains(&format!("{prefix}/{name}")) {
+            let checks = super::fan_out(&linked, LEVEL_WORKERS, |member| {
+                let name = &member.name;
+                if named.contains(&format!("{}/{name}", member.prefix)) {
                     return Ok(None);
                 }
+                // A command naming the session would refuse the copy here.
+                if cloud.local_guard(name).is_err() {
+                    return Err(reasons::HERE_READ.to_string());
+                }
                 let own = local_store(backend).read_header(name).ok();
-                beside_local(bucket, clock, prefix, name, own.as_ref())
+                let log = backend.session_dir(name).join(state_file_name(name));
+                beside_local(bucket, clock, member, own.as_ref(), &log)
             });
-            for ((prefix, name), check) in linked.into_iter().zip(checks) {
+            for (Linked { prefix, name, .. }, check) in linked.into_iter().zip(checks) {
                 let part = format!("{prefix}/{name}");
                 let mut node = local_node(backend, &name, &prefix, this);
                 match check {

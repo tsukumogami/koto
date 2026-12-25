@@ -562,6 +562,100 @@ fn a_session_reached_by_local_links_is_checked_against_the_bucket() {
     assert_eq!(h.gate().0, Some(1));
 }
 
+#[test]
+fn a_linked_session_whose_record_differs_at_the_same_length_is_named_unread() {
+    let h = here();
+    // An attempt asks nobody anything, so only the read can fail the gate.
+    let attempt = h.a.attempt(&h.child, "later", None);
+    h.unlink();
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    let key = h.record_key(attempt.rsplit(':').next().unwrap());
+    let ours = String::from_utf8(h.s3.object(&key).unwrap()).unwrap();
+    let theirs = ours.replace("could not decide later", "could not decide other");
+    assert_ne!(ours, theirs);
+    assert_eq!(ours.len(), theirs.len());
+    h.s3.put(&key, theirs.as_bytes());
+    h.assert_unread();
+}
+
+#[test]
+fn a_session_known_only_through_links_whose_state_moved_elsewhere_is_named_unread() {
+    let h = here_held();
+    h.unlink();
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    h.s3.put(&format!("{}migrated.json", h.root()), b"{}");
+    h.assert_unread();
+}
+
+#[test]
+fn a_linked_session_whose_copy_here_is_refused_is_named_unread() {
+    let h = here_held();
+    h.unlink();
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    let staged = h.a.home.join(".koto/sessions/.takeover-job");
+    std::fs::create_dir_all(staged).unwrap();
+    h.assert_unread();
+}
+
+#[test]
+fn a_linked_session_that_went_on_on_both_machines_is_named_unread() {
+    let h = here_held();
+    h.unlink();
+    let path = h.dir().join(format!("koto-{}.state.jsonl", h.child));
+    let log = std::fs::read_to_string(&path).unwrap();
+    let with_event = |at: &str| {
+        let mut event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        event["seq"] = json!(event["seq"].as_u64().unwrap() + 1);
+        event["timestamp"] = json!(at);
+        format!("{log}{event}\n")
+    };
+    // One that went on only there is read.
+    h.s3.put(
+        &h.state_key(),
+        with_event("2026-01-01T00:00:01Z").as_bytes(),
+    );
+    assert_eq!(h.a.fleet_read(&h.top)["unread"], json!([]));
+    assert_eq!(h.gate().0, Some(0));
+
+    std::fs::write(&path, with_event("2026-01-01T00:00:02Z")).unwrap();
+    h.assert_unread();
+}
+
+#[test]
+fn a_linked_session_of_another_workspace_with_no_state_file_there_is_named_unread() {
+    let mut h = here();
+    let ws = h.a.ws.clone();
+    h.a.ws = mk(ws.with_file_name("apart"));
+    let dispatcher = [
+        ("KOTO_DISPATCHER_ANCHOR", h.top.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", h.prefix.as_str()),
+    ];
+    let child = h.a.anchor("apart", &dispatcher);
+    let apart = prefix_of(&h.s3, &h.a, &child);
+    assert_ne!(apart, h.prefix);
+    h.a.ws = ws;
+    let pointer = pointer_key(&h.prefix, &h.top, &apart, &child);
+    assert!(h.s3.object(&pointer).is_some());
+    h.s3.remove(&pointer);
+    h.child = child;
+    h.prefix = apart;
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    h.s3.remove(&h.state_key());
+    h.assert_unread();
+    for key in h.s3.keys_under(&h.root()) {
+        h.s3.remove(&key);
+    }
+    h.assert_unread();
+}
+
 // A copy here that can't say which records are the session's is named in
 // `unread`: the next three tests.
 

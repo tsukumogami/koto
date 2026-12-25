@@ -976,9 +976,10 @@ to `0.9.x`).
   cloud backend, the read with `--person` and `--at` lists each session this
   machine holds once in the bucket. When the listing shows that the copy here
   is current, the session is read from disk; otherwise it is read from the
-  bucket. A session whose listing doesn't answer or isn't complete is named in
-  `unread` under this machine's name, and `--gate` doesn't pass. `unread` has
-  one new reason, `this machine's copy couldn't be checked against the bucket`.
+  bucket. A session whose copy can't be checked, say because its listing
+  doesn't answer or isn't complete, is named in `unread` under this machine's
+  name, and `--gate` doesn't pass. `unread` has one new reason, `this machine's
+  copy couldn't be checked against the bucket`.
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket

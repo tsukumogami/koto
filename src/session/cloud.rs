@@ -2110,9 +2110,17 @@ impl CloudBackend {
     /// refuse one with no home before they get here
     /// ([`CloudBackend::check_located`]).
     pub(crate) fn home(&self, id: &str) -> String {
-        self.home_prefix(id)
-            .map(|home| home.prefix)
-            .unwrap_or_else(|_| self.prefix.clone())
+        self.home_and_own(id).0
+    }
+
+    /// [`CloudBackend::home`] of `id`, and whether it is this directory's
+    /// own prefix, from one lookup. A session with no home counts as this
+    /// directory's.
+    pub(crate) fn home_and_own(&self, id: &str) -> (String, bool) {
+        match self.home_prefix(id) {
+            Ok(home) => (home.prefix, home.own_workspace),
+            Err(_) => (self.prefix.clone(), true),
+        }
     }
 
     /// PUT the holds pointer `body` naming `workflow` under anchor
@@ -2152,10 +2160,10 @@ impl CloudBackend {
         Ok(())
     }
 
-    /// Whether `id`'s home is this directory's own prefix. A session with
-    /// no home counts as this directory's, as it did before.
+    /// Whether `id`'s home is this directory's own prefix
+    /// ([`CloudBackend::home_and_own`]).
     fn home_is_own(&self, id: &str) -> bool {
-        self.home_prefix(id).map_or(true, |home| home.own_workspace)
+        self.home_and_own(id).1
     }
 
     /// S3 key of a session's migration marker under this backend's prefix.
