@@ -49,12 +49,15 @@
 # evals, limit and extra instructions. Untracked files aren't looked at.
 #
 # Exit codes:
-#   0  Every eval was graded and every assertion passed
+#   0  Every eval was graded, both its agents left output and every assertion
+#      passed
 #   1  One or more assertions failed (any ungraded eval beside them is still
-#      listed, as "Also ungraded"); also a usage error, including an EVAL_MODEL
+#      listed, as "Also ungraded", and any missing output under "Missing
+#      outputs"); also a usage error, including an EVAL_MODEL
 #      that is not a model name, a bad EVAL_MAX_AGENTS, an unusable
 #      EVAL_EXTRA_INSTRUCTIONS file and an unknown eval name
-#   2  An eval produced no graded result (zero graded is never a pass),
+#   2  An eval produced no graded result (zero graded is never a pass), an agent
+#      with or without the skill left no file with content in its outputs/,
 #      --validate found no iteration or no evals to check, or --all found no
 #      skill with evals or got a status it doesn't know
 #   3  Missing prerequisites, including a suite that defines no evals
@@ -197,6 +200,9 @@ usage() {
   echo "                     Text file whose content the session is asked to put, word for word, at"
   echo "                     the top of every agent's prompt; nothing enforces that it does"
   echo "                     (default: none)"
+  echo ""
+  echo "A run exits 2 when an eval has no grade or an agent, with or without the skill, left no output."
+  echo "The comment at the top of this script lists every exit code."
   exit 1
 }
 
@@ -533,6 +539,7 @@ rather than skipping it. This limit wins over any instruction to start all runs 
 
 Follow the skill-creator workflow for running and evaluating test cases:
 - Step 1: For each eval, spawn a with-skill agent (reads the skill SKILL.md then executes the prompt) and a without-skill baseline agent (same prompt, no skill). Save outputs to the respective outputs/ directories.
+  - Every agent, with or without the skill, must leave at least one file that is not empty in its outputs/ directory. Tell each of them so, in the same words.
   - IMPORTANT: If eval_metadata.json contains "has_fixtures": true, an inputs/ directory exists alongside it with pre-defined artifact files. Before running the with-skill agent for that eval, treat those files as already present -- the skill should read them rather than improvising fixture content.
 - Step 2: Grade each with-skill run against the assertions in eval_metadata.json. Write grading.json in each with_skill/ directory.
 - Step 3: Capture timing data (total_tokens, duration_ms) to timing.json in each run directory.
@@ -595,6 +602,12 @@ for ev in json.load(open(sys.argv[1]))['evals']:
 " "$1" 2>/dev/null
 }
 
+# Whether an agent left output: a file with content, at any depth. An agent that
+# never started leaves the empty directory prep made.
+has_output() {
+  [ -n "$(find "$1/outputs" -type f -size +0c -print 2>/dev/null | head -n 1)" ]
+}
+
 validate_results() {
   local iter_dir="$1"
   local evals_file="$2"
@@ -617,19 +630,13 @@ validate_results() {
   local passed_assertions=0
   local failed_assertions=0
 
-  local name
+  local name side
   for name in "${names[@]}"; do
     local eval_dir="$iter_dir/$name"
 
-    # Check with_skill outputs exist
-    if [ ! -d "$eval_dir/with_skill/outputs" ] || [ -z "$(ls -A "$eval_dir/with_skill/outputs" 2>/dev/null)" ]; then
-      missing_outputs+=("$name/with_skill")
-    fi
-
-    # Check without_skill outputs exist
-    if [ ! -d "$eval_dir/without_skill/outputs" ] || [ -z "$(ls -A "$eval_dir/without_skill/outputs" 2>/dev/null)" ]; then
-      missing_outputs+=("$name/without_skill")
-    fi
+    for side in with_skill without_skill; do
+      has_output "$eval_dir/$side" || missing_outputs+=("$name/$side")
+    done
 
     # Check grading exists and tally
     # Only with_skill is graded against assertions; without_skill is the baseline
@@ -722,6 +729,15 @@ for e in exps:
     return 2
   fi
 
+  # A grade alone doesn't show that both agents ran: without the baseline there
+  # is nothing to compare with.
+  if [ ${#missing_outputs[@]} -gt 0 ]; then
+    echo ""
+    echo "  MISSING OUTPUTS: ${#missing_outputs[@]} of the $((2 * expected_count)) expected outputs are missing, so this isn't a pass."
+    echo "  Check the workspace: $iter_dir"
+    return 2
+  fi
+
   echo ""
   echo "  All assertions passed."
   return 0
@@ -777,7 +793,7 @@ case "$1" in
     echo "=== Summary ==="
     [ "$ran" -gt 0 ] || echo "  No skill under $PLUGINS_DIR has evals, so nothing was graded."
     [ ${#failed_skills[@]} -gt 0 ] && echo "  Failed assertions: ${failed_skills[*]}"
-    [ ${#ungraded_skills[@]} -gt 0 ] && echo "  Ungraded evals: ${ungraded_skills[*]}"
+    [ ${#ungraded_skills[@]} -gt 0 ] && echo "  Ungraded evals or missing outputs: ${ungraded_skills[*]}"
     [ ${#prereq_skills[@]} -gt 0 ] && echo "  Missing prerequisites: ${prereq_skills[*]}"
     [ ${#not_executed_skills[@]} -gt 0 ] && echo "  Nested session did not execute: ${not_executed_skills[*]}"
     [ ${#other_skills[@]} -gt 0 ] && echo "  Unexpected runner status: ${other_skills[*]}"
