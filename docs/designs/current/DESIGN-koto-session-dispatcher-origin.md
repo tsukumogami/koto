@@ -557,8 +557,12 @@ Five rules keep the record from carrying more than it should:
   which can carry endpoints or fragments of credentials: `malformed: not an
   anchor name`, `self: names this anchor`, `link write failed: store error`,
   `link not found`, `anchor not found`, and `recorded before koto tracked
-  origin`. A test feeds a store error carrying a marker string through the
-  link writer and checks the marker never reaches the record or the verb.
+  origin`. The ties add `clear`, `resume`, `closed`, `migrated` and `skipped`
+  on a succession, and `predecessor not recorded`, `skipped anchors not
+  checked`, `link of unknown kind`, `dispatcher change not readable` and
+  `bucket not read` on an unknown tie. A test feeds a store error carrying a
+  marker string through the link writer and checks the marker never reaches the
+  record or the verb.
 - The hook cuts the value to 256 bytes, and koto records a longer one as
   `unrecorded` with `malformed: not an anchor name`. The `named`
   preview is bounded, and control characters and newlines in it are
@@ -631,6 +635,11 @@ environment trust the hook already extends.
 - A link written by hand to a session that later becomes the dispatcher is no
   longer listed after that change, so the ties show that session only since the
   change.
+- When an earlier dispatcher adopts the anchor again with `--adopted-by`, and
+  the link is written but the event after it isn't, the ties don't show the
+  lost adoption, because the dispatcher's older entry accounts for the link. The
+  command itself reports the failure, and the record still names the dispatcher
+  from before it.
 - A skipped anchor that was since removed leaves nothing to find it by, so its
   successor's ties read as complete.
 - From another machine, an anchor opened by hand with `--source startup` whose

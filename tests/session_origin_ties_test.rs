@@ -700,9 +700,9 @@ fn append(dir: &Path, session: &str, event: &Value) {
     std::fs::write(&path, text).unwrap();
 }
 
-/// Make `anchor`'s creating event name `predecessor`, or none, as a koto
-/// that chose by the last write recorded it, and leave the link such a koto
-/// writes in place of the one there.
+/// Make `anchor`'s log name `now` where it named `was`, as a koto that chose
+/// by the last write recorded it, and leave the link such a koto writes in
+/// place of the one there.
 fn record_predecessor(dir: &Path, anchor: &str, was: &str, now: &str) {
     let path = log(dir, anchor);
     let text = std::fs::read_to_string(&path).unwrap();

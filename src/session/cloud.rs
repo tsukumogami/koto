@@ -7958,14 +7958,15 @@ impl CloudBackend {
 
     /// Whether the bucket answered for `session`'s context keys, so a read can
     /// tell a key that isn't there from one it couldn't ask about: `false`
-    /// when this host's copy stands in, because no request is sent for the
+    /// when this host's copy may stand in, because no request is sent for the
     /// session, it has no home, or its listing failed. A listing that shows a
     /// manifest which can't be read is an error. For a session of another
     /// workspace the read of its log before this has already failed when the
     /// bucket can't be asked.
     ///
-    /// It asks what [`ContextStore::list_keys`] asks and keeps the answers, so
-    /// a `list_keys` right after it sends nothing more.
+    /// It asks what [`ContextStore::list_keys`] asks. When the bucket answered,
+    /// the answers are kept and a `list_keys` right after it sends nothing
+    /// more; after a failed listing it still asks for the manifest.
     pub(crate) fn keys_answered(&self, session: &str) -> anyhow::Result<bool> {
         self.check_not_migrated(session)?;
         if offline(session) || self.home_prefix(session).is_err() {

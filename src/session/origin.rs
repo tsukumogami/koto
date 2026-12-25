@@ -96,7 +96,7 @@ pub const REASON_LINK_NOT_FOUND: &str = "link not found";
 pub const REASON_LEGACY: &str = "recorded before koto tracked origin";
 
 /// On a succession: the anchor belongs to the same agent process, or on a
-/// resume to the same conversation, and was opened earlier, and nothing the
+/// resume to the same conversation, and joined it earlier, and nothing the
 /// new anchor recorded leads back to it. A conversation resumed inside a
 /// process that already had an anchor gives one, and so does a `/clear` by
 /// an older koto, which named the anchor written to last and passed over a
