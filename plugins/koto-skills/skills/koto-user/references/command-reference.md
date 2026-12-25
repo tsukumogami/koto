@@ -41,7 +41,7 @@ Subcommands confirmed from `src/cli/mod.rs`:
 | `koto session pin/unpin` | Runner and operator — keeping a finished session's record past every removal, and releasing it |
 | `koto session import` | Runner — cloud backend only, after a session moves to another host or workspace |
 | `koto session resolve` | Runner — cloud backend only |
-| `koto session needed` | Workspace tooling — whether any running session still needs a directory (exit 0 not needed, 1 needed, 2 can't decide, which includes any session whose directory or header can't be read); answers from the path index while it is trusted and from a full scan, with one stderr line, when it isn't |
+| `koto session needed` | Workspace tooling — whether any session, running or finished, still needs a directory (exit 0 not needed, 1 needed, 2 can't decide, which includes any session whose directory, header or decision records can't be read); answers from the path index while it is trusted and from a full scan, with one stderr line, when it isn't |
 | `koto session path-index rebuild/status` | Operator — `rebuild` builds the index `koto session needed` reads; `status` (`--json`) says what it holds and whether `needed` would trust it, and writes nothing |
 | `koto session index audit/declare/revoke` | Operator — cloud backend only, backfilling and declaring the bucket's name index; not part of a workflow run |
 | `koto session floor show/raise/lower` | Operator — cloud backend only, the bucket's minimum koto version; `show` reads it (`--json`), `raise` and `lower` change it. Not part of a workflow run: an agent refused with `version_floor_unmet` reports it, never changes the floor |

@@ -73,7 +73,9 @@ const MAX_SHOWN_NAME: usize = 40;
 enum Ask {
     /// Every object under a prefix.
     List(String),
-    /// One object, read no further than this many bytes.
+    /// One object, and the most bytes of it to take. The request asks for
+    /// that range alone, but the answer is read to its end before the cap
+    /// applies, so a service that ignores the range sends the whole object.
     Get(String, usize),
 }
 
