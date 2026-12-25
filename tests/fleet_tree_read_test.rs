@@ -17,9 +17,12 @@ mod koto_command;
 
 #[path = "support/fleet_home.rs"]
 mod fleet_home;
+#[path = "support/mode_guard.rs"]
+mod mode_guard;
 
 use fake_s3::FakeS3;
 use fleet_home::*;
+use mode_guard::ModeGuard;
 use serde_json::Value;
 
 #[test]
@@ -452,15 +455,14 @@ fn find_dir(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
 
 #[test]
 fn with_v1_a_store_that_cant_be_read_refuses_as_store_unreadable() {
-    use std::os::unix::fs::PermissionsExt;
     let p = pair();
     let session = find_dir(&p.a.home, &p.top).expect("the top session's directory");
     let sessions = session.parent().unwrap().to_path_buf();
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let hidden = ModeGuard::set(&sessions, 0o000);
     // A user who reads past permissions (root) can't see the store fail.
     let still_readable = std::fs::read_dir(&sessions).is_ok();
     let out = open_v1(&p.a, &p.top);
-    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+    drop(hidden);
     if still_readable {
         return;
     }
