@@ -25,7 +25,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 # The runner's defaults are under test, so a caller's settings must not leak in;
 # the cases that set one do it themselves.
-unset EVAL_MODEL EVAL_MAX_AGENTS CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
+unset EVAL_MODEL EVAL_MAX_AGENTS EVAL_EXTRA_INSTRUCTIONS CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
 
 pass=0
 fail=0
@@ -432,6 +432,72 @@ run_runner "skill-a:pass" --all
 expect_rc "--all refuses a bad EVAL_MAX_AGENTS" 1
 no_session "--all with a bad EVAL_MAX_AGENTS"
 unset EVAL_MAX_AGENTS
+
+# --- extra instructions for the agents ----------------------------------------
+EXTRA="$WORK/extra.txt"
+# Characters a shell or a heredoc would change, to show the text goes unchanged.
+printf '%s\n' 'Stay in $HOME/`pwd`, "always".' '' '  - Use a \n as typed.' >"$EXTRA"
+
+run_runner "skill-a:pass" skill-a
+expect_out "the header says when there are no extra instructions" "^  Extra instructions: none$"
+if ! prompt_has "EXTRA INSTRUCTIONS"; then ok "a run without them doesn't mention them to the session"
+else not_ok "a run without them doesn't mention them to the session"; fi
+
+export EVAL_EXTRA_INSTRUCTIONS="$EXTRA"
+run_runner "skill-a:pass" skill-a
+expect_rc "a run with extra instructions passes" 0
+if python3 -c 'import sys
+sys.exit(open(sys.argv[2]).read() not in sys.argv[1])' "$(prompt)" "$EXTRA"; then
+  ok "the text reaches the session word for word"
+else not_ok "the text reaches the session word for word"; fi
+if prompt_has "Put that text, word for word, at the top of the prompt of every agent"; then
+  ok "the session is told to pass it to every agent"
+else not_ok "the session is told to pass it to every agent"; fi
+expect_out "the header names the file" "^  Extra instructions: $EXTRA"
+expect_out "the header says they aren't enforced" "^  Extra instructions: .*asked to pass them on.*not enforced"
+
+run_runner "skill-a:pass,skill-b:pass" --all
+if [ "$(grep -c 'Put that text, word for word' "$STUB_LOG")" -eq 2 ]; then
+  ok "--all gives them to every skill's session"
+else not_ok "--all gives them to every skill's session"; fi
+
+# A file named relative to the caller's folder is found, though the session
+# itself starts in the repo root.
+OUT=$(cd "$WORK" && export STUB_LOG && : >"$STUB_LOG" && EVAL_EXTRA_INSTRUCTIONS=extra.txt HOME="$WORK/home" \
+  PATH="$WORK/bin:$PATH" RUN_EVALS_PLUGINS_DIR="$WORK/plugins" "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
+if prompt_has "Use a .n as typed"; then ok "a relative path is taken from the caller's folder"
+else not_ok "a relative path is taken from the caller's folder" "$OUT"; fi
+
+refused_extra() { # name file reason
+  local before
+  before=$(latest "$SKILL_A_WORK")
+  for target in skill-a --all; do
+    export EVAL_EXTRA_INSTRUCTIONS="$2"
+    run_runner "skill-a:pass" "$target"
+    expect_rc "$1 is refused ($target)" 1
+    expect_out "$1 is explained ($target)" "EVAL_EXTRA_INSTRUCTIONS.*$3"
+    no_session "$1 ($target)"
+  done
+  if [ "$(latest "$SKILL_A_WORK")" = "$before" ]; then ok "$1 leaves no iteration behind"
+  else not_ok "$1 leaves no iteration behind"; fi
+}
+: >"$WORK/empty.txt"
+printf ' \n\t\n' >"$WORK/blank.txt"
+printf 'not for you\n' >"$WORK/unreadable.txt"
+chmod 000 "$WORK/unreadable.txt"
+refused_extra "a missing file" "$WORK/no-such.txt" "no such file"
+refused_extra "a folder" "$WORK/home" "no such file"
+refused_extra "an empty file" "$WORK/empty.txt" "is empty"
+refused_extra "a blank file" "$WORK/blank.txt" "is empty"
+# A variable meant to name a file, but set to nothing, must not run without it.
+refused_extra "an empty EVAL_EXTRA_INSTRUCTIONS" "" "names no file"
+if [ -r "$WORK/unreadable.txt" ]; then echo "skip an unreadable file: this user can read any file"
+else refused_extra "an unreadable file" "$WORK/unreadable.txt" "can't be read"; fi
+unset EVAL_EXTRA_INSTRUCTIONS
+
+run_runner "" --help
+expect_out "usage names EVAL_EXTRA_INSTRUCTIONS" "^  EVAL_EXTRA_INSTRUCTIONS"
+expect_out "usage says they aren't enforced" "nothing enforces"
 
 # --- the run header -----------------------------------------------------------
 # A repository of the test's own, so the test can change a tracked file.

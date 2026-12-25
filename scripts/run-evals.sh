@@ -28,6 +28,15 @@
 #               this one. Forks and resumed agents count towards the limit but
 #               are never refused, and a claude that a shell command starts
 #               isn't counted.
+#   EVAL_EXTRA_INSTRUCTIONS
+#               A text file with extra instructions for every agent the run
+#               starts. Default: none. The script puts its text into the
+#               session's prompt and asks the session to put the same text, word
+#               for word, at the top of every agent's prompt. That is a request:
+#               the session writes those prompts, and nothing enforces or checks
+#               that the text is in them. The script refuses to start when the
+#               variable is set but names no file, or the file is missing,
+#               unreadable or empty.
 #
 # Skills are discovered from plugins/*/skills/*/.
 # Each skill's evals live at plugins/<plugin>/skills/<name>/evals/evals.json.
@@ -36,13 +45,14 @@
 # the ones --validate checks (an iteration without the file is checked against
 # the skill's whole suite), and run_header.txt holds what the run printed before
 # its session: the model, commit, folder, uncommitted changes to tracked files,
-# evals and limit. Untracked files aren't looked at.
+# evals, limit and extra instructions. Untracked files aren't looked at.
 #
 # Exit codes:
 #   0  Every eval was graded and every assertion passed
 #   1  One or more assertions failed (any ungraded eval beside them is still
 #      listed, as "Also ungraded"); also a usage error, including an EVAL_MODEL
-#      that is not a model name, a bad EVAL_MAX_AGENTS and an unknown eval name
+#      that is not a model name, a bad EVAL_MAX_AGENTS, an unusable
+#      EVAL_EXTRA_INSTRUCTIONS file and an unknown eval name
 #   2  An eval produced no graded result (zero graded is never a pass),
 #      --validate found no iteration or no evals to check, or --all found no
 #      skill with evals or got a status it doesn't know
@@ -118,6 +128,28 @@ check_max_agents() {
   esac
 }
 
+# Read the extra instructions into EXTRA_TEXT, which stays empty without them.
+# Set but empty is refused too: a caller whose own variable came out empty meant
+# to give some.
+EXTRA_TEXT=""
+read_extra_instructions() {
+  [ -n "${EVAL_EXTRA_INSTRUCTIONS+set}" ] || return 0
+  local file="$EVAL_EXTRA_INSTRUCTIONS" problem=""
+  if [ -z "$file" ]; then
+    problem="is set but names no file; unset it to run without extra instructions"
+  elif [ ! -f "$file" ]; then
+    problem="names '$file', but there is no such file"
+  elif ! EXTRA_TEXT=$(cat -- "$file" 2>/dev/null); then
+    problem="names '$file', which can't be read"
+  elif [ -z "${EXTRA_TEXT//[[:space:]]/}" ]; then
+    problem="names '$file', which is empty"
+  fi
+  if [ -n "$problem" ]; then
+    echo "Error: EVAL_EXTRA_INSTRUCTIONS $problem"
+    exit 1
+  fi
+}
+
 # Prerequisite checks
 command -v claude >/dev/null 2>&1 || { echo "Error: claude CLI not found"; exit 3; }
 command -v python3 >/dev/null 2>&1 || { echo "Error: python3 not found"; exit 3; }
@@ -158,6 +190,10 @@ usage() {
   echo "  EVAL_MAX_AGENTS    Agents the session may have working at once (default: $DEFAULT_EVAL_MAX_AGENTS)."
   echo "                     Claude Code 2.1.217 and later refuses to start more; an older one is"
   echo "                     only asked. The comment at the top of this script lists the exceptions."
+  echo "  EVAL_EXTRA_INSTRUCTIONS"
+  echo "                     Text file whose content the session is asked to put, word for word, at"
+  echo "                     the top of every agent's prompt; nothing enforces that it does"
+  echo "                     (default: none)"
   exit 1
 }
 
@@ -377,6 +413,30 @@ run_header() {
   fi
   echo "  Evals: $PREP_EVALS"
   echo "  Agents at once: $EVAL_MAX_AGENTS"
+  if [ -n "$EXTRA_TEXT" ]; then
+    echo "  Extra instructions: $EVAL_EXTRA_INSTRUCTIONS (the session is asked to pass them on to every agent; not enforced)"
+  else
+    echo "  Extra instructions: none"
+  fi
+}
+
+# Print the prompt's section with the extra instructions, or nothing without
+# them.
+extra_section() {
+  [ -n "$EXTRA_TEXT" ] || return 0
+  cat <<SECTION
+
+EXTRA INSTRUCTIONS FOR EVERY AGENT:
+The text between the BEGIN and END lines below holds for you and for every agent
+of this run: with-skill agents, without-skill agents, graders and any other.
+Put that text, word for word, at the top of the prompt of every agent you start,
+before anything else in it. Don't shorten, reword or summarize it, and don't leave
+it out of any prompt: an agent sees only the prompt you write for it.
+
+--- BEGIN EXTRA INSTRUCTIONS ---
+$EXTRA_TEXT
+--- END EXTRA INSTRUCTIONS ---
+SECTION
 }
 
 # run_skill_evals <skill> [<eval>...]
@@ -448,6 +508,7 @@ Each eval directory in the workspace has:
 - eval_metadata.json with the prompt and assertions
 - with_skill/outputs/ (empty, for you to fill)
 - without_skill/outputs/ (empty, for you to fill)
+$(extra_section)
 
 TIER-SPECIFIC INSTRUCTIONS:
 Evals are split into two tiers. For each eval, apply the matching tier instruction below.
@@ -680,6 +741,7 @@ case "$1" in
     refuse_under_claude_home
     check_eval_model
     check_max_agents
+    read_extra_instructions
     failed_skills=()
     ungraded_skills=()
     prereq_skills=()
@@ -772,6 +834,7 @@ case "$1" in
     refuse_under_claude_home
     check_eval_model
     check_max_agents
+    read_extra_instructions
     run_skill_evals "$@"
     exit $?
     ;;
