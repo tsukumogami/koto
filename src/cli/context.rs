@@ -278,10 +278,10 @@ fn log_cli_read(
 ///
 /// So a read from a bare shell writes nothing of the session it read
 /// (koto#412) and a tick's scripts don't grow the log by reading
-/// (koto#1240). The append takes no lock, so no read waits on one. The
-/// spool never leaves the host, counts as no session's activity, and is read
-/// back only through `read_spool::read`, which the run journal's visit fold
-/// uses. Best-effort: a spool that can't be appended to warns on stderr and
+/// (koto#1240). The append waits only while another process replaces the
+/// file, at most a second (see `read_spool`). The spool never leaves the host,
+/// counts as no session's activity, and is journaled and emptied when a visit
+/// ends here. Best-effort: a spool that can't be appended to warns on stderr and
 /// the read goes on. A read of a session kept in another store than the one
 /// this process resolved is dropped without a warning; `log_cli_read` sends a
 /// tick's own to the log instead.

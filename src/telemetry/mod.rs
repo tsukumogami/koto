@@ -320,6 +320,7 @@
 #[cfg(unix)]
 mod carry;
 mod context_reads;
+pub(crate) use context_reads::last_boundary as last_visit_boundary;
 pub(crate) mod driver;
 mod emit;
 mod fixture;
@@ -782,9 +783,12 @@ fn write(root: &Path, records: &[Record]) {
 /// Called by `emit` alone, and only with a journal root: a store with no
 /// journal, or `run_journal.enabled` set to false, never gets here (see
 /// `emit::destination`).
-fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration) {
+///
+/// `false` when the batch couldn't be appended, whole or in part. A record
+/// over the line cap doesn't count: no later write would take it either.
+fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration) -> bool {
     if records.is_empty() {
-        return;
+        return true;
     }
     let path = root.join(JOURNAL_FILE);
     let max = max_line_bytes();
@@ -841,6 +845,7 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
                 count_batch(flushed);
                 set_gave_up(false);
             }
+            true
         }
         Err(e) => {
             // Only a wait that ran out on another writer's lock means a
@@ -850,8 +855,22 @@ fn write_within(root: &Path, records: &[Record], lock_wait: std::time::Duration)
             if crate::engine::jsonl_append::lock_timeout(&e).is_some_and(|t| !t.after_own_move()) {
                 set_gave_up(true);
             }
-            warn_once(&format!("{}: {}", path.display(), e.root_cause()))
+            warn_once(&format!("{}: {}", path.display(), e.root_cause()));
+            false
         }
+    }
+}
+
+/// Take the reads whose records are written out of the spool. When that
+/// fails, the next visit's end writes them again, as late.
+fn clear_spool(taken: Option<crate::session::read_spool::Taken>, session: &str) {
+    if let Some(Err(e)) = taken.map(|t| t.clear()) {
+        warn_once(&format!(
+            "the context reads of session {session} that were just journaled \
+             couldn't be taken out of {}, so the next visit's end journals them \
+             again, as late: {e}",
+            crate::session::read_spool::SPOOL_FILE
+        ));
     }
 }
 
@@ -2063,7 +2082,10 @@ pub(crate) fn after_init(
 /// arrival, a rewind, a cancel, or the terminal tick's
 /// `request_store.result`) first folds that visit's `context_read` events
 /// out of `commit`'s copy of the log, and writes the resulting
-/// `context_reads` after any `driver_seen` and before its own record. A
+/// `context_reads` after any `driver_seen` and before its own record, those
+/// of late reads first. Once the batch is written, or the journal is turned
+/// off, the reads are taken out of the read spool; a batch that couldn't be
+/// written leaves them there for the next visit's end. A
 /// `request_store.result` writes nothing else, so when its visit has no
 /// reads left to write, it reads nothing more. Without a driver change, a
 /// payload that is none of these (a state entry, a cancel, that result, a
@@ -2097,14 +2119,23 @@ pub(crate) fn after_commit(
     let reads = context_reads::closes_visit(payload)
         .then(|| commit.prior_visit_seq())
         .flatten()
-        .and_then(|visit| {
-            let fold = context_reads::fold_with_spool(&commit.prior_log, visit, &session_dir)?;
-            Some((visit, fold))
+        .map(|visit| {
+            let reads = context_reads::take_visit(&commit.prior_log, visit, &session_dir);
+            (visit, reads)
         });
+    let (visit_seq, folds, taken) = match reads {
+        Some((visit, reads)) => (Some(visit), [reads.late, reads.own], reads.taken),
+        None => (None, [None, None], None),
+    };
     // A read a reader's anchor recorded for another session, journaled
     // against the session it read.
     let anchor_read = context_reads::anchor_read(backend, session, payload);
-    if new_driver.is_none() && reads.is_none() && anchor_read.is_none() && !journals(payload) {
+    if new_driver.is_none()
+        && folds.iter().all(Option::is_none)
+        && anchor_read.is_none()
+        && !journals(payload)
+    {
+        clear_spool(taken, session);
         return;
     }
     let header = match header_of(commit, backend, session) {
@@ -2132,14 +2163,15 @@ pub(crate) fn after_commit(
         );
     }
     // A commit that ends a visit writes that visit's reads first, before
-    // the `state_entered` or `cancelled` it maps to.
-    if let Some((visit_seq, fold)) = reads {
+    // the `state_entered` or `cancelled` it maps to, and before them the late
+    // ones, which are older.
+    for fold in folds.into_iter().flatten() {
         records.extend(fold.into_records(&Relay {
             session,
             session_id: &header.session_id,
             run_id: run_id.as_deref(),
             seq: commit.seq,
-            visit_seq: Some(visit_seq),
+            visit_seq,
         }));
     }
     records.extend(record_for(payload, session, &header, run_id.as_deref()));
@@ -2167,7 +2199,7 @@ pub(crate) fn after_commit(
         records.extend(relayed_records);
         records.extend(paired(payload, &relay, &commit.prior_log));
     }
-    emit::emit(
+    let written = emit::emit(
         &emit::EmitCtx {
             journal_root,
             session_dir: &session_dir,
@@ -2176,6 +2208,9 @@ pub(crate) fn after_commit(
         &records,
         journal_lock_wait(),
     );
+    if written {
+        clear_spool(taken, session);
+    }
     // The cache moves only after the journal write, so a crash between the
     // two repeats the `driver_seen` on the next command rather than losing
     // it. A write that failed (and warned) is not retried: the cache moves
