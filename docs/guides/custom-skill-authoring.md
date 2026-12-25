@@ -790,6 +790,9 @@ that way gets its evals deleted rather than fixed.
 `files` is a list of fixture files the case needs on disk; leave it empty when
 the prompt stands alone.
 
+Add `"calls_koto": true` to a case that can't be done without running koto. A
+run then exits 2 when no koto call was logged, even if every assertion passed.
+
 Run them:
 
 ```bash
@@ -816,6 +819,12 @@ The nested session and every agent it spawns run on `EVAL_MODEL`, sonnet when
 it isn't set. The script always passes the model as `--model` and prints it in
 the run header, so a run never picks up whatever default the host's Claude Code
 settings name.
+
+A koto that an eval runs uses a local throwaway store and none of your koto
+credentials, as long as the agent runs plain `koto`. The store is deleted when
+the run ends; `EVAL_KEEP_SCRATCH=1` keeps it and prints its path. An agent still
+runs as you and can reach your other logins, such as `gh`'s. `CLAUDE.md` says
+what isn't covered.
 
 Running evals needs an `ANTHROPIC_API_KEY` and spawns real Claude sessions, so
 it is a manual step rather than a CI one. What CI does enforce is that every

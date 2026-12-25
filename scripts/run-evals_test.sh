@@ -15,9 +15,15 @@
 #   silent     leaves an empty transcript and grades nothing
 #   stray      grades the first eval and a directory no eval defines
 #   errored    runs a command, then ends in an error result, grading nothing
-# In every kind that grades, both agents of each eval leave an output file.
-# STUB_NO_OUTPUT and STUB_EMPTY_OUTPUT name, as <skill>/<eval>/<side>, the one
-# that leaves no file, or an empty one.
+# Every kind that runs commands and ends without an error leaves an output file
+# for both agents of each eval, graded or not; only stray leaves none for the
+# second. STUB_NO_OUTPUT and STUB_EMPTY_OUTPUT name, as <skill>/<eval>/<side>,
+# the one that leaves no file, or an empty one.
+# STUB_RUN names a script the stub runs the way a session runs a command: with
+# the environment it was started in, then, with STUB_SETTINGS=1, the env block of
+# the checkout's settings file, then the one of --settings on top. That order is
+# copied from what is known of Claude Code; nothing here proves it.
+# A stand-in koto goes on PATH beside the stub, so no real koto can start.
 #
 # Usage: scripts/run-evals_test.sh
 
@@ -28,7 +34,7 @@ WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 # The runner's defaults are under test, so a caller's settings must not leak in;
 # the cases that set one do it themselves.
-unset EVAL_MODEL EVAL_MAX_AGENTS EVAL_EXTRA_INSTRUCTIONS CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
+unset EVAL_MODEL EVAL_MAX_AGENTS EVAL_EXTRA_INSTRUCTIONS EVAL_KEEP_SCRATCH CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
 
 pass=0
 fail=0
@@ -39,7 +45,7 @@ not_ok() { fail=$((fail + 1)); echo "FAIL $1"; [ -n "${2:-}" ] && echo "$2" | se
 mkdir -p "$WORK/bin"
 cat >"$WORK/bin/claude" <<'STUB'
 #!/usr/bin/env python3
-import json, os, re, sys
+import json, os, re, subprocess, sys
 
 args = sys.argv[1:]
 prompt = args[args.index("-p") + 1] if "-p" in args else ""
@@ -55,7 +61,18 @@ with open(os.environ["STUB_LOG"], "a") as log:
                           "koto_home": os.environ.get("KOTO_HOME"),
                           "koto_home_exists": os.path.isdir(os.environ.get("KOTO_HOME", "")),
                           "koto_session_names": sorted(n for n in os.environ if n.startswith("KOTO_SESSION")),
+                          "home": os.environ.get("HOME"),
+                          "callers_names": sorted(n for n, v in os.environ.items() if "callers-value" in v),
                           "tmpdir_exists": os.path.isdir(os.environ.get("TMPDIR", ""))}) + "\n")
+
+if os.environ.get("STUB_RUN"):
+    env = dict(os.environ)
+    if os.environ.get("STUB_SETTINGS") == "1":
+        with open(os.path.join(".claude", "settings.json")) as f:
+            env.update(json.load(f)["env"])
+    if "--settings" in args:
+        env.update(json.loads(args[args.index("--settings") + 1])["env"])
+    subprocess.run(["bash", os.environ["STUB_RUN"]], env=env, stdout=sys.stderr)
 
 def emit(event):
     print(json.dumps(event))
@@ -119,6 +136,19 @@ for i, name in enumerate(evals):
 emit({"type": "result", "subtype": "success", "result": f"stub session for {skill} ({mode}) done"})
 STUB
 chmod +x "$WORK/bin/claude"
+
+# The stand-in koto writes down what it was started with, in files whose names
+# start with $REC, and exits 7.
+REC="$WORK/koto-was-given"
+cat >"$WORK/bin/koto" <<STANDIN
+#!/bin/sh
+echo started >>"$REC.starts"
+for arg in "\$@"; do printf '[%s]' "\$arg"; done >"$REC.args"
+cat >"$REC.stdin"
+printf '%s' "\${FLEET_EVENT_SINK-unset}" >"$REC.sink"
+exit 7
+STANDIN
+chmod +x "$WORK/bin/koto"
 
 # --- a throwaway suite --------------------------------------------------------
 make_skill() {
@@ -249,7 +279,8 @@ unset KOTO_HOME KOTO_SESSIONS_BASE KOTO_SESSION_TEST_MARKER
 CALLERS=$(head -n1 "$STUB_LOG")
 if python3 -c 'import json,sys
 e = json.loads(sys.argv[1])
-sys.exit(e["koto_home"] != e["tmpdir"] + "/koto-home" or e["koto_session_names"] != [])' "$CALLERS"; then
+sys.exit(e["koto_home"] != e["tmpdir"] + "/koto-home"
+         or e["koto_session_names"] != ["KOTO_SESSIONS_BASE", "KOTO_SESSION_BACKEND"])' "$CALLERS"; then
   ok "the caller's koto settings don't reach the session"
 else not_ok "the caller's koto settings don't reach the session" "$CALLERS"; fi
 
@@ -300,7 +331,7 @@ expect_out "--all says all passed" "All skills passed"
 # The defect in issue 273: a skill that graded nothing was reported as passing.
 run_runner "skill-a:pass,skill-b:none" --all
 expect_rc "--all with a skill that graded nothing fails" 2
-expect_out "--all names the ungraded skill" "Ungraded evals or missing outputs: skill-b"
+expect_out "--all names the ungraded skill" "Ungraded evals, missing outputs, or koto calls refused or missing: skill-b"
 expect_no_out "--all does not claim success" "All skills passed"
 
 run_runner "skill-a:fail,skill-b:pass" --all
@@ -314,7 +345,7 @@ expect_out "--all names skills whose session did not execute" "Nested session di
 run_runner "skill-a:fail,skill-b:none" --all
 expect_rc "--all reports the more severe status" 2
 expect_out "--all lists both causes (failed)" "Failed assertions: skill-a"
-expect_out "--all lists both causes (ungraded)" "Ungraded evals or missing outputs: skill-b"
+expect_out "--all lists both causes (ungraded)" "Ungraded evals, missing outputs, or koto calls refused or missing: skill-b"
 
 # --- modes that start no session ------------------------------------------
 run_runner "" --prep-only skill-a
@@ -453,7 +484,7 @@ expect_out "the missing output beside it is still named" "^    - second/without_
 
 run_runner "skill-a:pass,skill-b:pass" --all
 expect_rc "--all with a missing output fails" 2
-expect_out "--all names the skill with a missing output" "Ungraded evals or missing outputs: skill-a$"
+expect_out "--all names the skill with a missing output" "Ungraded evals, missing outputs, or koto calls refused or missing: skill-a$"
 expect_no_out "--all does not claim success with a missing output" "All skills passed"
 unset STUB_NO_OUTPUT
 
@@ -489,9 +520,13 @@ for bad in 0 -1 two 2.5 "4 x" 007; do
 done
 # In a locale like this one, a range such as 0-9 also covers a fullwidth 4.
 # Without the locale bash falls back to C, and the check holds there anyway.
+if ! grep -qiE '^en_US\.utf-?8$' <<<"$(locale -a 2>/dev/null)"; then
+  echo "note the locale en_US.UTF-8 is missing here, so the next check runs in C and can't show the difference"
+fi
 export EVAL_MAX_AGENTS="４"
-OUT=$(export LC_ALL=en_US.UTF-8; run_runner "skill-a:pass" skill-a; echo "exit $RC") 2>/dev/null
+OUT=$(export LC_ALL=en_US.UTF-8; run_runner "skill-a:pass" skill-a; printf '%s\n' "$OUT" "exit $RC") 2>/dev/null
 expect_out "a digit that isn't ASCII is refused" "^exit 1$"
+expect_out "the refusal asks for plain digits" "EVAL_MAX_AGENTS must be a whole number in plain digits 0-9"
 no_session "EVAL_MAX_AGENTS with a digit that isn't ASCII"
 export EVAL_MAX_AGENTS=007
 run_runner "skill-a:pass" --all
@@ -570,7 +605,7 @@ expect_out "usage says they aren't enforced" "nothing enforces"
 REPO="$WORK/repo"
 mkdir -p "$REPO/scripts" "$REPO/plugins"
 REPO=$(cd "$REPO" && pwd)
-cp "$SCRIPT_DIR/run-evals.sh" "$SCRIPT_DIR/classify-eval-session.py" "$REPO/scripts/"
+cp "$SCRIPT_DIR/run-evals.sh" "$SCRIPT_DIR/classify-eval-session.py" "$SCRIPT_DIR/without-session-env.sh" "$REPO/scripts/"
 cp -R "$WORK/plugins/stub-plugin" "$REPO/plugins/"
 rm -rf "$REPO"/plugins/stub-plugin/skills/*/evals/workspace
 echo 'workspace/' >"$REPO/.gitignore"
@@ -619,10 +654,335 @@ run_runner "" --help
 expect_out "usage names the evals" "<skill-name> \[<eval>\.\.\.\]"
 expect_out "usage names EVAL_MAX_AGENTS and its default" "EVAL_MAX_AGENTS .*default: 4"
 
+# --- the koto an eval runs -----------------------------------------------------
+# What a session's command sees is written to $SEEN, one NAME=value per entry.
+SEEN="$WORK/seen.env"
+cat >"$WORK/look.sh" <<LOOK
+env -0 >"$SEEN"
+koto probe </dev/null
+LOOK
+# seen <name>: its value in the session's command, or "unset".
+seen() { python3 -c 'import sys
+env = dict(e.split("=", 1) for e in open(sys.argv[1]).read().split("\0") if "=" in e)
+print(env.get(sys.argv[2], "unset"))' "$SEEN" "$1" 2>/dev/null; }
+calls() { cat "$(latest "$1")/koto_calls.log" 2>/dev/null; } # workspace
+REPO_WORK="$REPO/plugins/stub-plugin/skills/skill-a/evals/workspace"
+
+is() { # name got want
+  if [ "$2" = "$3" ]; then ok "$1"; else not_ok "$1" "want: $3
+got:  $2"; fi
+}
+
+# The caller's values, where every one of them would do harm.
+CALLERS_NAMES="KOTO_HOME KOTO_SESSIONS_BASE KOTO_SESSION_BACKEND KOTO_SESSION_CLOUD_ENDPOINT
+  KOTO_SESSION_CLOUD_BUCKET KOTO_SESSION_CLOUD_REGION KOTO_SESSION_CLOUD_PATH_STYLE
+  KOTO_SESSION_CLOUD_ACCESS_KEY KOTO_SESSION_CLOUD_SECRET_KEY KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS
+  KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS KOTO_DECIDER KOTO_DECIDER_API_KEY KOTO_DECIDER_ENDPOINT
+  KOTO_ANCHOR KOTO_DISPATCHER_ANCHOR KOTO_DISPATCHER_PREFIX KOTO_AUTHORITY"
+echo 'export KOTO_DECIDER=callers-value-again' >"$WORK/callers-value.sh"
+export STUB_RUN="$WORK/look.sh"
+(
+  for name in $CALLERS_NAMES; do export "$name=callers-value"; done
+  export BASH_ENV="$WORK/callers-value.sh" CLAUDE_ENV_FILE="$WORK/callers-value.sh"
+  run_in_repo skill-a
+  printf '%s\n' "$OUT" "exit $RC" >"$WORK/callers.out"
+)
+OUT=$(cat "$WORK/callers.out")
+expect_out "a run started with the caller's koto settings passes" "^exit 0$"
+is "none of the caller's koto values reach the session" "$(last_logged callers_names)" "[]"
+is "its koto call has the run's settings" "$(calls "$REPO_WORK")" "right"
+is "HOME stays the caller's" "$(last_logged home)" "$WORK/home"
+
+# A settings file in the checkout, made here and never committed.
+mkdir -p "$REPO/.claude"
+# write_settings <NAME=value>...: a settings file with that env block.
+write_settings() {
+  python3 -c 'import json, sys
+json.dump({"env": dict(p.split("=", 1) for p in sys.argv[2:])}, open(sys.argv[1], "w"))' \
+    "$REPO/.claude/settings.json" "$@"
+}
+SETTINGS=("PATH=$WORK/bin:$PATH" BASH_ENV="$WORK/callers-value.sh" CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=99 FLEET_EVENT_SINK=on)
+for name in $CALLERS_NAMES; do SETTINGS+=("$name=settings-value"); done
+write_settings "${SETTINGS[@]}"
+export STUB_SETTINGS=1
+run_in_repo skill-a
+expect_rc "a run in a checkout with koto settings passes" 0
+SCRATCH=$(last_logged tmpdir)
+is "KOTO_HOME wins over the settings file" "$(seen KOTO_HOME)" "$SCRATCH/koto-home"
+is "KOTO_SESSIONS_BASE wins over the settings file" "$(seen KOTO_SESSIONS_BASE)" "$SCRATCH/koto-home/sessions"
+is "KOTO_SESSION_BACKEND wins over the settings file" "$(seen KOTO_SESSION_BACKEND)" "local"
+is "the agent limit wins over the settings file" "$(seen CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS)" "4"
+is "the event sink stays off" "$(seen FLEET_EVENT_SINK)" "off"
+is "PATH wins over the settings file" "$(seen PATH | cut -d: -f1)" "$SCRATCH/bin"
+is "BASH_ENV of the settings file is emptied" "$(seen BASH_ENV)" ""
+for name in $CALLERS_NAMES; do
+  case "$name" in KOTO_HOME | KOTO_SESSIONS_BASE | KOTO_SESSION_BACKEND) continue ;; esac
+  is "$name of the settings file is emptied" "$(seen "$name")" ""
+done
+is "a koto call there has the run's settings" "$(calls "$REPO_WORK")" "right"
+
+# A name the script doesn't know can't be emptied, so the guard refuses.
+write_settings KOTO_SESSION_FUTURE=settings-value
+rm -f "$REC".*
+run_in_repo skill-a
+expect_rc "a refused koto call fails a run whose assertions all passed" 2
+expect_out "the refused calls are counted" "KOTO CALLS REFUSED: 1 koto calls"
+expect_no_out "a refused call is no pass" "All assertions passed"
+is "the unknown name is logged" "$(calls "$REPO_WORK")" "wrong: KOTO_SESSION_FUTURE"
+if [ ! -e "$REC.starts" ]; then ok "the refused call starts no koto"; else not_ok "the refused call starts no koto"; fi
+expect_no_out "its value isn't printed" "settings-value"
+run_in_repo --validate skill-a
+expect_rc "--validate fails a run with a refused call" 2
+export STUB_MODES="skill-a:fail"
+run_in_repo skill-a
+expect_rc "a failed assertion decides beside a refused call" 1
+expect_out "the refused call beside it is counted" "0 right, 1 wrong and refused"
+unset STUB_MODES STUB_SETTINGS
+rm "$REPO/.claude/settings.json"
+
+# Whether a call is expected comes from the eval. "first" needs koto here.
+cat >"$REPO/plugins/stub-plugin/skills/skill-a/evals/evals.json" <<'JSON'
+{"evals": [
+  {"id": 1, "name": "first", "calls_koto": true, "prompt": "do one", "assertions": ["does the thing"]},
+  {"id": 2, "name": "second", "prompt": "do two", "assertions": ["does the thing"]}
+]}
+JSON
+run_in_repo skill-a first
+expect_rc "an expected koto call that came passes" 0
+expect_out "the right calls are counted" "1 right, 0 wrong and refused"
+unset STUB_RUN
+run_in_repo skill-a first
+expect_rc "an expected koto call that is missing fails the run" 2
+expect_out "the missing call is explained" "no koto call was logged although one was expected"
+run_in_repo --validate skill-a
+expect_rc "--validate fails a run whose expected call is missing" 2
+export STUB_MODES="skill-a:fail"
+run_in_repo skill-a first
+expect_rc "a failed assertion decides beside a missing call" 1
+unset STUB_MODES
+run_in_repo skill-a second
+expect_rc "no call passes where none is expected" 0
+expect_out "the run still says that none was logged" "no koto call was logged$"
+run_in_repo skill-a first
+rm -f "$(latest "$REPO_WORK")/koto_calls.log"
+run_in_repo --validate skill-a
+expect_rc "--validate passes an iteration from before the log was kept" 0
+expect_out "and says that it has no log" "not logged in this iteration"
+
+# The names of sessions and anchors, and the temporary folder.
+cat >"$WORK/leave.sh" <<'LEAVE'
+mkdir -p "$KOTO_SESSIONS_BASE/my-session" "$KOTO_SESSIONS_BASE/anchor-mine"
+echo "a line in a session" >"$KOTO_SESSIONS_BASE/my-session/state"
+LEAVE
+export STUB_RUN="$WORK/leave.sh"
+for mode in pass silent; do
+  run_runner "skill-a:$mode" skill-a
+  expect_out "the session is named ($mode)" "^  my-session$"
+  expect_out "the anchor is named ($mode)" "^  anchor-mine$"
+  expect_no_out "nothing of a session but its name is printed ($mode)" "a line in a session"
+  if [ -n "$(last_logged tmpdir)" ] && [ ! -e "$(last_logged tmpdir)" ]; then ok "the temporary folder is removed ($mode)"
+  else not_ok "the temporary folder is removed ($mode)"; fi
+  export EVAL_KEEP_SCRATCH=1
+  run_runner "skill-a:$mode" skill-a
+  unset EVAL_KEEP_SCRATCH
+  KEPT=$(last_logged tmpdir)
+  expect_out "EVAL_KEEP_SCRATCH=1 prints the folder ($mode)" "^Kept the temporary folder: $KEPT$"
+  if [ -d "$KEPT/koto-home/sessions/my-session" ]; then ok "EVAL_KEEP_SCRATCH=1 keeps the folder ($mode)"
+  else not_ok "EVAL_KEEP_SCRATCH=1 keeps the folder ($mode)"; fi
+  rm -rf "$KEPT"
+done
+export EVAL_KEEP_SCRATCH=0
+run_runner "skill-a:pass" skill-a
+unset EVAL_KEEP_SCRATCH
+if [ ! -e "$(last_logged tmpdir)" ]; then ok "any other EVAL_KEEP_SCRATCH removes the folder"
+else not_ok "any other EVAL_KEEP_SCRATCH removes the folder"; fi
+
+# A relative TMPDIR, and one with characters a shell reads.
+export STUB_RUN="$WORK/look.sh"
+mkdir "$WORK/relative" "$WORK/it's a \$folder"
+for tmp in relative "$WORK/it's a \$folder"; do
+  OLD_TMPDIR=${TMPDIR-}
+  export TMPDIR="$tmp"
+  cd "$WORK" || exit 1
+  run_in_repo skill-a
+  cd - >/dev/null || exit 1
+  if [ -n "$OLD_TMPDIR" ]; then TMPDIR="$OLD_TMPDIR"; else unset TMPDIR; fi
+  case "$(last_logged koto_home)" in
+    /*) ok "koto's home is an absolute path with TMPDIR=$(basename "$tmp")" ;;
+    *) not_ok "koto's home is an absolute path with TMPDIR=$(basename "$tmp")" "$(last_logged koto_home)" ;;
+  esac
+  is "a koto call is right with TMPDIR=$(basename "$tmp")" "$(calls "$REPO_WORK")" "right"
+done
+
+# --- the guard -----------------------------------------------------------------
+# One run leaves its folder, and plain koto is then called on that session's
+# PATH, in an environment built from nothing.
+export EVAL_KEEP_SCRATCH=1
+run_in_repo skill-a
+unset EVAL_KEEP_SCRATCH STUB_RUN
+LOG=$(head -n1 "$STUB_LOG")
+SCRATCH=$(logged tmpdir)
+SESSION_ID=$(flag --session-id)
+SESSION_PATH=$(seen PATH)
+CALLS="$(latest "$REPO_WORK")/koto_calls.log"
+KHOME="$SCRATCH/koto-home"
+mkdir -p "$SCRATCH"
+if grep -qF "finds the one in $SCRATCH/bin" <<<"$(prompt)"; then ok "the session is told which folder's koto to run"
+else not_ok "the session is told which folder's koto to run"; fi
+if prompt_has "Every agent must run koto as plain koto"; then ok "the session is told to use plain koto"
+else not_ok "the session is told to use plain koto"; fi
+if grep -qE '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' <<<"$SESSION_ID"; then ok "the session gets an id"
+else not_ok "the session gets an id" "$SESSION_ID"; fi
+run_in_repo skill-a
+if [ "$(LOG=$(head -n1 "$STUB_LOG"); flag --session-id)" != "$SESSION_ID" ]; then ok "every session gets its own id"
+else not_ok "every session gets its own id"; fi
+
+# koto_with <env argument>...: call koto with the right values, changed by those
+# arguments to env (-u NAME or NAME=value). Sets GOT and GOT_RC.
+koto_with() {
+  : >"$CALLS"
+  rm -f "$REC".*
+  GOT=$(env -i HOME="$WORK/home" PATH="$SESSION_PATH" TMPDIR="$SCRATCH" KOTO_HOME="$KHOME" \
+    KOTO_SESSIONS_BASE="$KHOME/sessions" KOTO_SESSION_BACKEND=local env "$@" koto probe 2>&1 </dev/null)
+  GOT_RC=$?
+}
+judge_refused() { # name names value
+  local problem=""
+  [ "$GOT_RC" -eq 126 ] || problem="exit $GOT_RC"
+  [ ! -e "$REC.starts" ] || problem="$problem; koto was started"
+  [ "$(cat "$CALLS")" = "wrong: $2" ] || problem="$problem; log: $(cat "$CALLS")"
+  case "$GOT" in *"values: $2") ;; *) problem="$problem; printed: $GOT" ;; esac
+  if [ -n "$3" ]; then
+    case "$GOT$(cat "$CALLS")" in *"$3"*) problem="$problem; the value is shown" ;; esac
+  fi
+  if [ -z "$problem" ]; then ok "refused: $1"; else not_ok "refused: $1" "$problem"; fi
+}
+refused() { # name names value env-argument...
+  local name="$1" names="$2" value="$3"
+  shift 3
+  koto_with "$@"
+  judge_refused "$name" "$names" "$value"
+}
+right() { # name env-argument...
+  local name="$1" problem=""
+  shift
+  koto_with "$@"
+  [ "$GOT_RC" -eq 7 ] || problem="exit $GOT_RC"
+  [ -e "$REC.starts" ] || problem="$problem; koto wasn't started"
+  [ "$(cat "$CALLS")" = right ] || problem="$problem; log: $(cat "$CALLS")"
+  if [ -z "$problem" ]; then ok "let through: $name"; else not_ok "let through: $name" "$problem $GOT"; fi
+}
+
+AWAY="$WORK/elsewhere"
+mkdir -p "$AWAY/deep" "$AWAY/koto-home" "$AWAY/sessions" "${KHOME}2/sessions" "$KHOME/sessions2" "$SCRATCH/other"
+ln -s "$AWAY" "$WORK/link-away"
+ln -s "$AWAY/deep" "$SCRATCH/link"
+ln -s "$KHOME" "$WORK/link-home"
+
+refused "home unset" KOTO_HOME "" -u KOTO_HOME
+refused "home empty" KOTO_HOME "" KOTO_HOME=
+refused "home elsewhere" KOTO_HOME "$AWAY" KOTO_HOME="$AWAY"
+refused "home is a neighbour with a longer name" KOTO_HOME "${KHOME}2" KOTO_HOME="${KHOME}2"
+refused "home leaves the right one through .." KOTO_HOME "$SCRATCH" KOTO_HOME="$KHOME/../other"
+refused "home reads right but passes a link and .." KOTO_HOME "$SCRATCH" KOTO_HOME="$SCRATCH/link/../koto-home"
+refused "home is a link elsewhere" KOTO_HOME "$WORK/link-away" KOTO_HOME="$WORK/link-away"
+refused "home doesn't exist" KOTO_HOME "$WORK/none" KOTO_HOME="$WORK/none"
+cd "$SCRATCH" || exit 1
+refused "home relative" KOTO_HOME "koto-home" KOTO_HOME=koto-home
+cd - >/dev/null || exit 1
+mv "$KHOME" "$KHOME.aside" 2>/dev/null
+ln -s "$AWAY" "$KHOME"
+refused "home replaced by a link" "KOTO_HOME, KOTO_SESSIONS_BASE" "$AWAY"
+rm "$KHOME"
+mv "$KHOME.aside" "$KHOME" 2>/dev/null
+
+refused "sessions folder unset" KOTO_SESSIONS_BASE "" -u KOTO_SESSIONS_BASE
+refused "sessions folder empty" KOTO_SESSIONS_BASE "" KOTO_SESSIONS_BASE=
+refused "sessions folder elsewhere" KOTO_SESSIONS_BASE "$AWAY" KOTO_SESSIONS_BASE="$AWAY/sessions"
+refused "sessions folder is a neighbour" KOTO_SESSIONS_BASE "$KHOME" KOTO_SESSIONS_BASE="$KHOME/sessions2"
+refused "sessions folder is a link elsewhere" KOTO_SESSIONS_BASE "link-away" KOTO_SESSIONS_BASE="$WORK/link-away"
+
+refused "backend unset" KOTO_SESSION_BACKEND "" -u KOTO_SESSION_BACKEND
+refused "backend empty" KOTO_SESSION_BACKEND "" KOTO_SESSION_BACKEND=
+refused "backend cloud" KOTO_SESSION_BACKEND cloud KOTO_SESSION_BACKEND=cloud
+
+for name in $CALLERS_NAMES KOTO_SESSION_FUTURE; do
+  case "$name" in KOTO_HOME | KOTO_SESSIONS_BASE | KOTO_SESSION_BACKEND) continue ;; esac
+  refused "$name set" "$name" callers-value "$name=callers-value"
+done
+refused "anchor with a letter added" KOTO_ANCHOR "$SESSION_ID" KOTO_ANCHOR="anchor-${SESSION_ID}x"
+refused "dispatcher with a letter added" KOTO_DISPATCHER_ANCHOR "$SESSION_ID" KOTO_DISPATCHER_ANCHOR="anchor-${SESSION_ID}x"
+refused "two wrong at once" "KOTO_HOME, KOTO_DECIDER" callers-value KOTO_HOME="$AWAY" KOTO_DECIDER=callers-value
+refused "a name with other characters isn't repeated" "odd name" KOTO_SESSION_lower KOTO_SESSION_lower=1
+
+rm -f "$CALLS.aside"
+mv "$CALLS" "$CALLS.aside" 2>/dev/null
+mkdir "$CALLS"
+rm -f "$REC".*
+GOT=$(env -i PATH="$SESSION_PATH" KOTO_HOME="$KHOME" KOTO_SESSIONS_BASE="$KHOME/sessions" \
+  KOTO_SESSION_BACKEND=local koto probe 2>&1 </dev/null)
+GOT_RC=$?
+if [ "$GOT_RC" -eq 126 ] && [ ! -e "$REC.starts" ] && grep -q "can't be logged" <<<"$GOT"; then
+  ok "refused: a call that can't be logged"
+else not_ok "refused: a call that can't be logged" "exit $GOT_RC $GOT"; fi
+rmdir "$CALLS"
+mv "$CALLS.aside" "$CALLS" 2>/dev/null
+
+right "the run's own values" HOME="$WORK/home"
+is "the event sink is off for a session's koto" "$(cat "$REC.sink" 2>/dev/null)" off
+right "the session's own anchor" KOTO_ANCHOR="anchor-$SESSION_ID" KOTO_DISPATCHER_ANCHOR="anchor-$SESSION_ID"
+EMPTIED=()
+for name in $CALLERS_NAMES; do
+  case "$name" in KOTO_HOME | KOTO_SESSIONS_BASE | KOTO_SESSION_BACKEND) continue ;; esac
+  EMPTIED+=("$name=")
+done
+right "the other names set to empty" "${EMPTIED[@]}"
+right "the right home through a link" KOTO_HOME="$WORK/link-home"
+# koto passes a gate's command and a background action these names and no event
+# sink setting.
+right "a gate's command" KOTO_TICK_SESSION=a-session
+is "the event sink is off for a gate's koto" "$(cat "$REC.sink" 2>/dev/null)" off
+right "a background action" KOTO_BACKGROUND_OF=a-session
+is "the event sink is off for a background action's koto" "$(cat "$REC.sink" 2>/dev/null)" off
+
+# RIGHT is the environment a call needs, for the calls koto_with can't make.
+RIGHT=(PATH="$SESSION_PATH" KOTO_HOME="$KHOME" KOTO_SESSIONS_BASE="$KHOME/sessions" KOTO_SESSION_BACKEND=local)
+: >"$CALLS"
+rm -f "$REC".*
+NEWLINE=$'new\nline'
+printf 'typed in\nand more' | env -i "${RIGHT[@]}" koto next 'a b' "it's" '"q" $x' "$NEWLINE" '' >/dev/null 2>&1
+is "koto's exit code comes back" "$?" 7
+is "koto gets its arguments unchanged" "$(cat "$REC.args" 2>/dev/null)" "[next][a b][it's][\"q\" \$x][$NEWLINE][]"
+is "koto gets its input unchanged" "$(cat "$REC.stdin" 2>/dev/null)" "typed in
+and more"
+is "the call is logged without its arguments" "$(cat "$CALLS")" right
+
+: >"$CALLS"
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40; do
+  env -i "${RIGHT[@]}" koto probe >/dev/null 2>&1 </dev/null &
+done
+wait
+is "40 calls at once leave 40 whole lines" "$(sort "$CALLS" | uniq -c | tr -s ' ' | sed 's/^ //')" "40 right"
+rm -rf "$SCRATCH"
+
+# Without a koto on the caller's PATH the session has none either.
+mkdir "$WORK/no-koto"
+cp "$WORK/bin/claude" "$WORK/no-koto/claude"
+ln -s "$(command -v python3)" "$WORK/no-koto/python3"
+cat >"$WORK/none.sh" <<NONE
+koto probe >"$WORK/none.out" 2>&1 </dev/null
+echo "exit \$?" >>"$WORK/none.out"
+NONE
+: >"$STUB_LOG"
+STUB_RUN="$WORK/none.sh" HOME="$WORK/home" PATH="$WORK/no-koto:/usr/bin:/bin" "$REPO/scripts/run-evals.sh" skill-a >/dev/null 2>&1
+if grep -q "not found" "$WORK/none.out" && grep -q "^exit 127$" "$WORK/none.out"; then ok "without a koto installed, koto isn't found"
+else not_ok "without a koto installed, koto isn't found" "$(cat "$WORK/none.out")"; fi
+
 # --- a checkout under ~/.claude -------------------------------------------
 fake_home="$WORK/claude-home"
 mkdir -p "$fake_home/.claude/jobs/x/checkout/scripts"
-cp "$SCRIPT_DIR/run-evals.sh" "$SCRIPT_DIR/classify-eval-session.py" "$fake_home/.claude/jobs/x/checkout/scripts/"
+cp "$SCRIPT_DIR/run-evals.sh" "$SCRIPT_DIR/classify-eval-session.py" "$SCRIPT_DIR/without-session-env.sh" \
+  "$fake_home/.claude/jobs/x/checkout/scripts/"
 for args in "skill-a" "--all"; do
   : >"$STUB_LOG"
   # shellcheck disable=SC2086
