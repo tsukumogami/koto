@@ -7956,6 +7956,40 @@ impl CloudBackend {
         self.get_keyed(session, key, false)
     }
 
+    /// Whether the bucket answered for `session`'s context keys, so a read can
+    /// tell a key that isn't there from one it couldn't ask about: `false`
+    /// when this host's copy may stand in, because no request is sent for the
+    /// session, it has no home, or its listing failed. A listing that shows a
+    /// manifest which can't be read is an error. For a session of another
+    /// workspace the read of its log before this has already failed when the
+    /// bucket can't be asked.
+    ///
+    /// It asks what [`ContextStore::list_keys`] asks. When the bucket answered,
+    /// the answers are kept and a `list_keys` right after it sends nothing
+    /// more; after a failed listing it still asks for the manifest.
+    pub(crate) fn keys_answered(&self, session: &str) -> anyhow::Result<bool> {
+        self.check_not_migrated(session)?;
+        if offline(session) || self.home_prefix(session).is_err() {
+            return Ok(false);
+        }
+        self.prime_manifest(session);
+        // An empty manifest is kept when the listing shows none.
+        if self.manifest_cache.get(session).is_some() {
+            return Ok(true);
+        }
+        if self.probe(session).is_err() {
+            return Ok(false);
+        }
+        let key = self.manifest_key(session);
+        anyhow::ensure!(
+            sync::fetch_remote_manifest(&self.bucket, &key, session, &self.manifest_cache)
+                .is_some(),
+            "cloud sync: the bucket lists a context manifest for session '{session}' but reading \
+             it failed, so links it holds may be missing here; run the command again"
+        );
+        Ok(true)
+    }
+
     /// The body of [`ContextStore::get`]; `push_kept` says whether a key
     /// this host holds a newer copy of, or the bucket lacks, is pushed.
     fn get_keyed(&self, session: &str, key: &str, push_kept: bool) -> anyhow::Result<Vec<u8>> {

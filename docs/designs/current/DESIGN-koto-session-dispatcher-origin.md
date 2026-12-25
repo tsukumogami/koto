@@ -241,6 +241,99 @@ as a root.
   directory, so on a host using the cloud store it answers the wrong question,
   and its output is far larger than one state.
 
+**Added later: `ties`** ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).
+`origin` names the present dispatcher only. A reader that weighs an answer by
+who gave it also needs to know whether a session above is the dispatcher or an
+earlier anchor of the same agent session, since when, and who stood there
+before. The verb therefore always prints a `ties` list, taken from what the
+anchor's log already records; Key Interfaces has its shape.
+
+- *One entry per tie, oldest first.* A change of dispatcher adds an entry and
+  leaves the earlier ones, so a succession can't be hidden by a later
+  correction. The exception is an `unknown` entry that the change settles. A
+  link of unknown kind, or an adoption whose event was lost, is no longer listed
+  once a change names its peer as the new dispatcher. A dispatch whose link
+  wasn't found reads as `dispatch` once a change names its peer as the
+  dispatcher before.
+- *What koto doesn't know is `unknown`.* A link written by hand, a log from
+  before koto recorded origin and a change event koto can't read each give an
+  `unknown` entry with a fixed reason, never a `dispatch` inferred from a
+  link. An `unknown` entry with no peer says a tie may be missing.
+- *A bucket that wasn't read is never an empty list.* When the bucket shows a
+  list of the session's links, or of its anchor's, and reading it fails, the
+  command exits 3, as it does for a log it can't read. When the bucket can't be
+  asked at all, the command answers from this machine's copy, so a machine
+  without network still gets one, and an `unknown` entry says `bucket not read`.
+  `origin` then reads as that copy has it. A session whose recorded home is
+  another workspace is the exception: koto never answers for one from a copy it
+  couldn't check, so the command exits 3 there.
+- *No predecessor against one not known.* The creating event records how the
+  session started. An anchor that began with `startup` and names no predecessor
+  shows nothing. One that began any other way, or that was opened again after
+  the first of its name was removed, shows `predecessor not recorded`.
+
+**A skipped anchor.** Before this change, a `/clear` was linked to the anchor of
+its process whose log was written to last. A resume or a correction of an older
+anchor writes to its log, so the next `/clear` named that one and passed over a
+newer one. A `/clear` now follows the anchor created last, by the time in its
+creating event, and names nobody when two were created at the same time or a
+candidate's log can't be read.
+
+An event names one predecessor at most, so an agent session can still have an
+earlier anchor that no event leads to:
+
+- one passed over in a store an older koto wrote
+- the one a process had before it resumed another process's conversation in
+  place, which adds a `continued` event and no predecessor
+- that resumed conversation, after the next `/clear`
+- one opened by hand with `--source startup` in a process that already had one
+- one passed over by a resume under a new id, which follows the anchor of the
+  conversation written to last
+
+The read finds these. The anchors one agent process opens or resumes carry the
+same process digest, and those of one conversation the same transcript digest.
+For each time an anchor joined a session, when it was created or when another
+process resumed it, the read looks for anchors that joined the same session
+earlier and that following recorded predecessors doesn't reach. Each is listed
+as a `succession` with the reason `skipped`, since that time, on the first
+anchor that joined after it. When a conversation was resumed in each of two
+processes, two anchors can name each other, so a reader that follows
+successions has to remember where it has been.
+
+The read compares logs on the machine that created the anchor, where the
+process ran. It holds the list to be short unless it can show otherwise, and
+then an `unknown` entry says `skipped anchors not checked`. For the list to be
+complete, all of these must hold:
+
+- the start says which process it was in
+- every anchor log on the machine was read whole; stderr names one that wasn't
+- no other anchor joined the session in the same instant
+- the read is on the machine that created the anchor, or the anchor was created
+  at `startup` on a machine it names
+
+These cover what the logs show. An open that never reached a log meets all of
+them, so a list with no `unknown` entry isn't proof that no anchor is missing;
+Negative, under Consequences, names the cases where one can be.
+
+The last one lets another machine believe `startup`, which says that the process
+had just begun; without it, every worker's answer from another machine would
+hold an `unknown` entry. That machine still reads the logs of the dispatchers
+such an anchor has had, so one opened by hand under its own earlier anchor is
+recognised there too, and a dispatcher whose log can't be read leaves the list
+unknown. A dispatcher that is no longer in the store is taken as removed.
+
+A last line with no newline is an append in progress, not damage. An anchor
+opened again with the source `other` and no process gains nothing: a program
+opened it for a session that runs already.
+
+The comparison reads every anchor's log on the machine, as a `/clear` does for
+those changed since its process started, so the verb's time grows with the
+number of anchors kept.
+
+*Alternative: keep choosing by the last write, and record the anchors passed
+over.* It needs a new field in the event and leaves every reader to put the
+order right.
+
 ### Decision 4: Retiring the manual link step
 
 Resolved inline.
@@ -355,11 +448,42 @@ reader: koto session origin <workflow session | anchor>  -> JSON
 
 with `origin` being `{"state": "none"}` or
 `{"state": "unrecorded", "named": "<preview>", "reason": "<text>"}` in the
-other states. In the dispatched state `dispatcher_kind` says what
+other states, and with `ties` beside it, below. In the dispatched state `dispatcher_kind` says what
 `dispatcher` names: `anchor` when the answer came through an anchor, or
 `workflow` when it came from a link on the workflow session itself, as the
-older manual step wrote. The verb's reference documents the `origin` field (AC6). The
-anchor open's output gains `origin=<state>`; the hook doesn't need to read it.
+older manual step wrote. The verb's reference documents the `origin` field (AC6).
+
+`ties` is always there, and an empty list means koto knows of none above it.
+A koto from before the field prints no `ties`, which is how a reader tells the
+two apart.
+
+```json
+{"session": "anchor-manager-2", "via": "anchor-manager-2",
+ "origin": {"state": "dispatched", "dispatcher": "anchor-other",
+            "dispatcher_kind": "anchor", "changed_by": "continues"},
+ "ties": [
+  {"peer": "anchor-manager-1", "kind": "succession", "reason": "clear",
+   "since": "2026-01-01T10:00:00.000Z"},
+  {"peer": "anchor-lead", "kind": "dispatch",
+   "since": "2026-01-01T10:00:00.000Z"},
+  {"peer": "anchor-other", "kind": "continues",
+   "since": "2026-01-01T10:20:00.000Z", "replaced": "anchor-lead"}]}
+```
+
+| Field | Value |
+|-------|-------|
+| `peer` | the session above, or `null` when no name is known |
+| `kind` | `dispatch`, `succession`, `continues`, `correction`, `adopted` or `unknown` |
+| `reason` | on a succession, `clear`, `resume`, `closed`, `migrated` or `skipped`; on an unknown tie, what isn't known |
+| `since` | since when it has held; left out when that isn't known |
+| `replaced` | on the three changes, the dispatcher before, `null` when there was none |
+
+The ties are those of the session `via` names. With `via` null they are the
+session's own dispatched-by links: a `dispatch` when `koto init
+--dispatched-by` or a request leg wrote the link, else `unknown`. A list with
+no change and no `unknown` in it says the dispatcher never changed.
+
+The anchor open's output gains `origin=<state>`; the hook doesn't need to read it.
 
 ### Data Flow
 
@@ -433,8 +557,12 @@ Five rules keep the record from carrying more than it should:
   which can carry endpoints or fragments of credentials: `malformed: not an
   anchor name`, `self: names this anchor`, `link write failed: store error`,
   `link not found`, `anchor not found`, and `recorded before koto tracked
-  origin`. A test feeds a store error carrying a marker string through the
-  link writer and checks the marker never reaches the record or the verb.
+  origin`. The ties add `clear`, `resume`, `closed`, `migrated` and `skipped`
+  on a succession, and `predecessor not recorded`, `skipped anchors not
+  checked`, `link of unknown kind`, `dispatcher change not readable` and
+  `bucket not read` on an unknown tie. A test feeds a store error carrying a
+  marker string through the link writer and checks the marker never reaches the
+  record or the verb.
 - The hook cuts the value to 256 bytes, and koto records a longer one as
   `unrecorded` with `malformed: not an anchor name`. The `named`
   preview is bounded, and control characters and newlines in it are
@@ -484,6 +612,67 @@ environment trust the hook already extends.
 - When a timed-out open would have opened a successor, the shells name the
   family's first anchor instead, and held-by links point at it rather than
   at the live successor.
+- The ties can't show an open that never reached the log. When a conversation
+  is resumed inside a process that already had an anchor, and the start hook's
+  open fails or is cut off before it writes, the resumed anchor's ties don't
+  show the process's earlier anchor, and nothing says one is missing. The next
+  `/clear` in that process doesn't show the resumed anchor either. A later
+  compaction that names its process adds the missing entry; one that doesn't
+  leaves the list as it was.
+- Anchors are compared by transcript only when the new one was opened with the
+  source `resume`. One opened with any other source on a transcript that another
+  anchor already has can miss that anchor and still read as complete. A later
+  resume of the conversation under a new id can then miss it too. This is mostly
+  done by hand; with `compact` it takes a close recorded while the process still
+  runs.
+- When a closed conversation is resumed under a new id, and then under its old
+  id without a transcript path, the last anchor's ties read as complete and
+  don't show the one opened under the new id.
+- When two machines with separate sessions folders use the same transcript path
+  and each holds an anchor of the conversation, a resume under a new id reads as
+  complete on the machine that made it, though the other machine's anchor is
+  missing.
+- A link written by hand to a session that later becomes the dispatcher is no
+  longer listed after that change, so the ties show that session only since the
+  change.
+- When an earlier dispatcher adopts the anchor again with `--adopted-by`, and
+  the link is written but the event after it isn't, the ties don't show the
+  lost adoption, because the dispatcher's older entry accounts for the link. The
+  command itself reports the failure, and the record still names the dispatcher
+  from before it.
+- A skipped anchor that was since removed leaves nothing to find it by, so its
+  successor's ties read as complete.
+- From another machine, an anchor opened by hand with `--source startup` whose
+  own earlier anchor was never its dispatcher, or is no longer in the store,
+  reads as having none before it. So does one opened by hand with `startup`
+  under an old conversation's id while the store that holds the old anchor
+  can't be reached.
+- A resume in place on a machine other than the one that created the anchor
+  isn't told apart from one on that machine, so an earlier anchor there is
+  missed when the ties are read where the anchor was created.
+- Two machines with the same name, or one machine reading another sessions
+  folder, count as the machine that created the anchor, so an earlier anchor
+  the other one holds is missed.
+- A workflow session's dispatched-by link that couldn't be written isn't
+  mentioned: the ties are empty and `origin` is `none`, or, for a session an
+  anchor holds, both are that anchor's. Nothing in the answer shows it, since
+  the session's log isn't consulted. When `koto init` can't write the link on
+  its own machine it says so on stderr; `koto session link <name>
+  --dispatched-by <dispatcher>` writes it, and the tie then reads
+  `link of unknown kind`. When only the upload to the
+  bucket fails, `koto init` exits 3 with `push_owed`, and other machines miss the
+  link until this one next writes to the session, as `koto next` does.
+- Under the cloud backend, on a machine that didn't create the anchor, a copy
+  of a dispatcher's log that the machine already holds is compared as it is,
+  without asking the bucket. When that dispatcher joined the anchor's process
+  after the copy was made, and the anchor was opened by hand with
+  `--source startup`, the `skipped` succession is missing and the ties don't
+  say so.
+- A listing of the bucket another koto process on the machine made within the
+  last seconds counts as asked, so a link another machine wrote since then is
+  missing until the next read.
+- One damaged anchor log adds an `unknown` entry to every anchor's ties read on
+  that machine until it's repaired or removed.
 - After the shirabe step retires, the dispatcher a decision record reads
   names the coordinator's anchor rather than its workflow run, until a reader
   walks from that anchor to its sessions.

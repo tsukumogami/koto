@@ -281,11 +281,12 @@ and one session's reap can't close another live session's anchor.
 to its predecessor; two conversations never share an anchor, which keeps
 R1 when someone resumes the pre-clear conversation while the post-clear one
 runs. koto finds the predecessor itself: it lists `anchor-*` sessions whose
-log changed since the process start in the token, reads them newest first,
-and takes the first whose `anchor_started` event carries the same token. On
-a match it writes the link and copies the predecessor's observed marker. The
-scan runs only on `/clear`, and a test bounds it under 250 ms on a store of
-2,000 sessions plus 400 anchors.
+log changed since the process start in the token, reads them all, and of
+those with an `anchor_started` event that carries the same token takes the
+one created last. Two created at the same time, or a log it can't read, give
+no match. On a match it writes the link and copies the predecessor's observed
+marker. The scan runs only on `/clear`, and a test bounds it under 250 ms on a
+store of 2,000 sessions plus 400 anchors.
 
 **Kind.** The anchor's one-state template is embedded in koto with
 `include_str!` and compiled into the session directory the way
