@@ -346,6 +346,27 @@ fn a_crash_before_the_reads_are_taken_out_repeats_them_as_late_only() {
     assert_eq!(shown, [(3, false), (3, true), (1, false)]);
 }
 
+/// A read made after the event that ends a visit isn't that visit's, though
+/// it reached the file before koto took the visit's reads out. It stays there
+/// for the visit it was made in.
+#[test]
+fn a_read_made_after_the_visits_end_stays_for_the_next_visit() {
+    let env = Env::new();
+    env.read_note();
+    append(
+        &env.spool(),
+        &line("2999-01-01T00:00:00.000Z", "b", "note", None),
+    );
+    env.go();
+    let shown: Vec<_> = env
+        .journaled()
+        .iter()
+        .map(|r| (r["koto.state"].as_str().unwrap().to_string(), count(r)))
+        .collect();
+    assert_eq!(shown, [("a".to_string(), 1)]);
+    assert_eq!(held(&env.spool()), 1, "the later read stays");
+}
+
 /// Once an append takes the file past 8 MB, its lines are summed. The
 /// visit's record says what it would have said without that, and so does the
 /// late one.

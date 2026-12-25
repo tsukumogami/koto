@@ -74,7 +74,8 @@
 //! fold needs to write the record it would have written from the single
 //! lines ([`ReadSum`]). Reads from before the last event that opened or
 //! closed a visit are summed apart from the later ones, so a sum never holds
-//! reads of both. An older koto passes over a sum line.
+//! reads of both, unless this host's copy of the log doesn't have that event
+//! yet. An older koto passes over a sum line.
 //!
 //! # What guards it
 //!
@@ -93,13 +94,17 @@
 //! write and the rename, when the rename fails, and when the journal took
 //! only part of the batch or its flush to disk failed, which counts as not
 //! written. The next visit's end then writes them again, as late. That is why
-//! a late count is an upper limit and a visit's own never is.
+//! a late count is an upper limit. A visit's own is not: a read made from the
+//! closing event on is left for the next visit, so as long as the clock isn't
+//! set back no read is in two visits' own counts.
 //!
-//! An older koto appends without a lock. What it wrote to the replaced file
-//! by the time of the swap is carried over; a line it writes to that file
-//! later, having opened it before, is lost.
+//! An older koto appends without a lock, and so does an append that couldn't
+//! get it. What they wrote to the replaced file by the time of the swap is
+//! carried over; a line written to that file later is lost.
 //!
-//! Without `flock` (not unix) lines are neither summed nor taken out.
+//! Where the session directory can't be locked (not unix, or a network file
+//! system that refuses it) lines are neither summed nor taken out. A visit's
+//! end still counts its own reads there, and writes none as late.
 
 use std::borrow::Cow;
 use std::fs::File;
@@ -416,8 +421,10 @@ fn flock(file: &File, op: libc::c_int, wait: std::time::Duration) -> std::io::Re
 pub(crate) struct Taken {
     /// The reads in the order of their lines.
     pub reads: Vec<Timed>,
+    /// The file they are in and the lines of the later reads, which stay.
+    /// `None` when the session directory can't be locked.
     #[cfg(unix)]
-    held: Held,
+    held: Option<(Held, String)>,
 }
 
 /// The file as a [`take`] read it, with the session directory locked.
@@ -430,34 +437,63 @@ struct Held {
     _dir: File,
 }
 
-/// Every read the spool of the session at `session_dir` holds, of whatever
-/// visit. `None` when it holds no line, or when another process that takes
-/// lines out of it held on for a second.
-pub(crate) fn take(session_dir: &Path) -> Option<Taken> {
+/// Every read the spool of the session at `session_dir` holds from before
+/// `until`, of whatever visit. `None` when it holds no line that can go, or
+/// when another process that takes lines out of it held on for a second.
+///
+/// Where the directory can't be locked at all (a network file system, say),
+/// the reads are returned all the same, and their lines stay.
+pub(crate) fn take(session_dir: &Path, until: &str) -> Option<Taken> {
     #[cfg(unix)]
-    {
-        let (held, text) = hold(session_dir, LOCK_WAIT).ok().flatten()?;
-        Some(Taken {
-            reads: text.lines().filter_map(reads_of).collect(),
-            held,
-        })
+    if let Ok(held) = hold(session_dir, LOCK_WAIT) {
+        let (held, text) = held?;
+        let (reads, later) = split(&text, until);
+        // Nothing to take out, so the file isn't written anew.
+        if later.len() == text.len() {
+            return None;
+        }
+        return Some(Taken {
+            reads,
+            held: Some((held, later)),
+        });
     }
-    #[cfg(not(unix))]
-    {
-        let text = std::fs::read_to_string(session_dir.join(SPOOL_FILE)).ok()?;
-        Some(Taken {
-            reads: text.lines().filter_map(reads_of).collect(),
-        })
+    let text = std::fs::read_to_string(session_dir.join(SPOOL_FILE)).ok()?;
+    Some(Taken {
+        reads: split(&text, until).0,
+        #[cfg(unix)]
+        held: None,
+    })
+}
+
+/// The reads of `text` made before `until`, and the lines of the others.
+fn split(text: &str, until: &str) -> (Vec<Timed>, String) {
+    let (mut reads, mut later) = (Vec::new(), String::new());
+    for line in text.split_inclusive('\n') {
+        match reads_of(line) {
+            Some((at, _)) if at.as_str() >= until => later.push_str(line),
+            Some(read) => reads.push(read),
+            None => {}
+        }
     }
+    (reads, later)
 }
 
 impl Taken {
+    /// Whether [`clear`](Taken::clear) can take the lines out.
+    pub(crate) fn goes(&self) -> bool {
+        #[cfg(unix)]
+        return self.held.is_some();
+        #[cfg(not(unix))]
+        false
+    }
+
     /// Take the lines that were read out of the file, those that count no
-    /// read included. Lines appended since stay.
+    /// read included. The later reads stay, and so do lines appended since.
     pub(crate) fn clear(self) -> std::io::Result<()> {
         #[cfg(unix)]
-        return self.held.replace(&[]);
-        #[cfg(not(unix))]
+        if let Some((held, later)) = self.held {
+            return held.replace(later.as_bytes());
+        }
         Ok(())
     }
 }
@@ -502,7 +538,10 @@ impl Held {
     /// appended since. An error leaves the file as it was.
     fn replace(mut self, lines: &[u8]) -> std::io::Result<()> {
         self.swap(lines)?;
-        self.carry_over()
+        // The lines that were read are out by now. A line that can't be
+        // carried over is lost, like one written to the old file later on.
+        let _ = self.carry_over();
+        Ok(())
     }
 
     /// The one step of [`replace`](Held::replace) that changes the file. What
@@ -641,6 +680,9 @@ pub fn read(session_dir: &Path, since: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Later than every read of these tests.
+    const END: &str = "9999";
+
     /// A process of an older koto that had the file open when it was
     /// replaced writes to the old file, without a lock. Its line is in the new
     /// one afterwards.
@@ -683,7 +725,7 @@ mod tests {
     fn a_replacement_that_fails_leaves_only_the_old_file() {
         let dir = tempfile::TempDir::new().unwrap();
         append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
-        let taken = take(dir.path()).unwrap();
+        let taken = take(dir.path(), END).unwrap();
         append(dir.path(), "2026-10-23T10:00:01.000Z", &read_payload("b")).unwrap();
         // Writing through this link fails: its target's directory is missing.
         let replacement = dir.path().join(REPLACEMENT_FILE);
@@ -702,9 +744,33 @@ mod tests {
         append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
         let replacement = dir.path().join(REPLACEMENT_FILE);
         std::fs::write(&replacement, "half a li").unwrap();
-        take(dir.path()).unwrap().clear().unwrap();
+        take(dir.path(), END).unwrap().clear().unwrap();
         assert!(!replacement.exists(), "left");
         assert!(!dir.path().join(SPOOL_FILE).exists());
+    }
+
+    /// Where the directory can't be locked, a visit's end still gets the reads
+    /// and the file stays as it is.
+    #[cfg(unix)]
+    #[test]
+    fn reads_are_counted_where_the_directory_cant_be_locked() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions. Root opens any directory.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
+        let mode = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
+        // Its files can be reached, but the directory itself can't be opened.
+        mode(0o300);
+        let taken = take(dir.path(), END);
+        mode(0o700);
+        let taken = taken.expect("the reads are there");
+        assert_eq!(taken.reads.len(), 1);
+        assert!(!taken.goes());
+        taken.clear().unwrap();
+        assert_eq!(read(dir.path(), "").len(), 1);
     }
 
     /// Lines appended after the reads were taken stay in the file, and so
@@ -714,18 +780,18 @@ mod tests {
     fn only_the_lines_that_were_taken_go() {
         let dir = tempfile::TempDir::new().unwrap();
         append(dir.path(), "2026-10-23T10:00:00.000Z", &read_payload("a")).unwrap();
-        drop(take(dir.path()).unwrap());
+        drop(take(dir.path(), END).unwrap());
         assert_eq!(read(dir.path(), "").len(), 1);
-        let taken = take(dir.path()).unwrap();
+        let taken = take(dir.path(), END).unwrap();
         assert_eq!(taken.reads.len(), 1);
         append(dir.path(), "2026-10-23T10:00:01.000Z", &read_payload("b")).unwrap();
         taken.clear().unwrap();
         let left = read(dir.path(), "");
         assert_eq!(left.len(), 1);
         assert!(left[0].contains("\"key\":\"b\""));
-        take(dir.path()).unwrap().clear().unwrap();
+        take(dir.path(), END).unwrap().clear().unwrap();
         assert!(!dir.path().join(SPOOL_FILE).exists());
-        assert!(take(dir.path()).is_none());
+        assert!(take(dir.path(), END).is_none());
     }
 
     /// An append that waited for the file while it was replaced writes to the
@@ -796,7 +862,7 @@ mod tests {
             let taker = s.spawn(|| {
                 let mut n = 0;
                 while !done.load(Ordering::Relaxed) {
-                    if let Some(t) = take(dir) {
+                    if let Some(t) = take(dir, END) {
                         let reads = count(&t);
                         t.clear().unwrap();
                         n += reads;
@@ -812,7 +878,7 @@ mod tests {
             taken = taker.join().unwrap();
         });
         assert!(sums.into_inner() > 0, "the file was summed on the way");
-        let left = take(dir).map_or(0, |t| count(&t));
+        let left = take(dir, END).map_or(0, |t| count(&t));
         assert_eq!(taken + left, WRITERS * EACH, "{taken} taken, {left} left");
     }
 
@@ -842,7 +908,7 @@ mod tests {
         sum_lines(&dir).unwrap();
         append(&dir, &at(7), &read_payload("a")).unwrap();
         sum_lines(&dir).unwrap();
-        let reads = take(&dir).unwrap().reads;
+        let reads = take(&dir, END).unwrap().reads;
         let shown: Vec<_> = reads
             .iter()
             .map(|(first, sum)| {

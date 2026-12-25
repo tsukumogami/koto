@@ -934,8 +934,9 @@ when the log's last entry is more than two minutes old, or when the session is
 kept in a bucket and the command's settings name no bucket or another one. A
 visit's sum reads the
 session's log and its spool together, merged by timestamp: a spooled read
-made at or after the event the visit's window starts from counts in that
-visit, in first-read order with the log's reads. The spool is never sent
+made at or after the event the visit's window starts from, and before the one
+that ends the visit, counts in that visit, in first-read order with the log's
+reads. The spool is never sent
 anywhere and holds only reads made on this host, so when a visit's ticks run
 on two hosts, the host that closes the visit doesn't count the reads the
 other host spooled. That host writes them as [late reads](#late-reads). A
@@ -946,16 +947,26 @@ spooled reads made before it.
 A log holds some of its scripts' reads itself, and one koto 0.61 or earlier
 wrote all of them; each read is in one place only, and the sum takes it from
 there. Because a spooled read is
-placed by its time, two cases aren't exact: a clock set back
-during a visit can make its reads late, and a read made after a visit
-ended but before koto took that visit's reads out of the spool goes with
-them: it counts in the visit that ended, or in none when that visit's reads
-had been written before.
+placed by its time, two cases aren't exact. A clock set back during a visit
+can make its reads late or leave them for the next visit. And a read made
+just before a visit ended can reach the spool after koto took that visit's
+reads out; it is then written as late.
 
-Once a visit's records are written, koto takes its reads out of the spool, so
-the file starts empty at the next visit. Within one visit it is held down
-too: each time it passes 8 MB, koto sums its lines in place, into one line per
-state, key, reader and access. The records come out the same.
+Once a visit's records are written, koto takes its reads out of the spool.
+With the run journal turned off (`run_journal.enabled = false`) it takes them
+out too, and they are recorded nowhere. Within one visit the file is held down
+as well: each time it passes a multiple of 8 MB, koto sums its lines in place,
+into one line per state, key, reader and access. So it grows with the number
+of different keys read, and not with the number of reads. The records come out
+the same, with two exceptions. An older koto on the same host passes over the
+summed lines, so a visit it ends counts fewer reads. And when another host
+ended a visit and this host's copy of the log doesn't show that yet, a sum can
+hold reads from both sides of that end. All of them are then late, and the
+later visit's own count is too low.
+
+Where the session's directory can't be locked, as on some network file systems,
+koto neither sums lines nor takes them out. Each visit still counts its own
+reads, but the file keeps growing and late reads aren't written.
 
 A `koto context get` or `koto context exists` run from another agent
 session (one whose `KOTO_ANCHOR` names an anchor that doesn't hold the
@@ -1003,7 +1014,8 @@ before that rewind's `state_entered`.
 When a visit ends, the spool can hold reads older than the visit. No visit's
 end on this host took them out: another host ended their visit, the journal
 couldn't be written then, another process held the spool for more than a
-second, or an older koto ended it and left them there. koto writes them with
+second, an older koto ended it and left them there, or the read reached the
+spool only after koto had taken the others out. koto writes them with
 the visit's records, right before the visit's own, and takes them out.
 
 A record of late reads has `koto.context.late` set to `true`, and no
@@ -1022,7 +1034,7 @@ already counted, so never add it to a visit's numbers. That happens when:
   couldn't be flushed to disk after them. koto then treats the records as not
   written, and the next visit's end writes the reads again.
 
-No read is in two visits' own counts.
+As long as the clock isn't set back, no read is in two visits' own counts.
 
 ### `context_reads`
 
@@ -1050,8 +1062,10 @@ No read is in two visits' own counts.
 - The reads in a log carried in by `koto session import`. An imported
   session's open visit counts only the reads made after the import.
 - Reads still in the spool when the session's local directory is removed.
-- A read an older koto on this host adds to the spool just after a newer one
-  has replaced the file, when it had opened the file before. That read is lost.
+- A read added to the spool just after koto replaced the file, by a command
+  that had opened the old one without a lock: an older koto's always does, and
+  a current one's when the lock didn't come within a second or can't be had.
+  That read is lost.
 - A visit still open when the session is removed without a `terminal` or
   `cancelled` record.
 - Reads logged by a koto that predates context-read records, in a visit

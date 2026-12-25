@@ -1742,8 +1742,9 @@ decider's. A `koto context get` or `exists` made by another agent session is in
 that session's anchor. Every other one, a gate script's included, is in the
 host-local read spool beside the session (see the table below). When a visit
 ends, the run journal's `context_reads` records fold them in and koto takes
-them out of the spool, so `koto::session::read_spool::read` returns only the
-reads since then. The exception is a read the
+them out of the spool, and it sums them there when the file passes 8 MB.
+`koto::session::read_spool::read` returns only the single reads the file still
+holds, so it isn't a count of a visit's reads. The exception is a read the
 session's own tick makes when the log's last entry is more than two minutes
 old, or when the session is kept in a bucket and the script's settings name no
 bucket or another one: it is logged in the session, as a `reader: "cli"` event,
@@ -3430,7 +3431,9 @@ them. Join a spooled read by time and hash instead: the latest write of
 K at or before the read's `timestamp` whose hash equals H. That is weaker
 than an order by `seq`: when a write and a read carry the same millisecond,
 or the host's clock was set back between them, the order isn't certain and
-the join can name the wrong write or none.
+the join can name the wrong write or none. It also works only while the spool
+holds the single read, until its visit ends or the file is summed. After that
+the run journal has the counts and the first and last hash, not each read.
 
 ### Worst-case sizes
 

@@ -2124,7 +2124,12 @@ pub(crate) fn after_commit(
         .then(|| commit.prior_visit_seq())
         .flatten()
         .map(|visit| {
-            let reads = context_reads::take_visit(&commit.prior_log, visit, &session_dir);
+            let reads = context_reads::take_visit(
+                &commit.prior_log,
+                visit,
+                &commit.timestamp,
+                &session_dir,
+            );
             (visit, reads)
         });
     let (visit_seq, folds, taken) = match reads {

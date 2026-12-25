@@ -177,15 +177,15 @@ to `0.9.x`).
   session, as an anchorless read already was. The spool stays on the host that
   wrote it and is never uploaded, so other machines don't see those reads. A
   tool that joined such a read to a write by `seq` can join the spooled one by
-  timestamp and hash, whose order isn't certain within one millisecond or after
-  a clock change. The run journal's `context_reads` still count all these
-  reads, with these differences: when a visit's ticks run on two hosts, the
+  timestamp and hash until the visit ends or the file is summed (see the entry
+  on `context-reads.jsonl` below). That order isn't certain within one
+  millisecond or after a clock change. The run journal's `context_reads` still
+  count all these reads, with these differences: when a visit's ticks run on two hosts, the
   host that closes it doesn't count the reads the other host spooled; a
   successor built from a session's log doesn't get its spool, so a visit open
   at that moment loses the earlier ones; and since a spooled read is placed by
-  its time, a clock set back can leave one out, and one in the same millisecond
-  as the next visit's start can count twice. While a script only
-  reads, the log can go without an entry for two minutes plus the time to its
+  its time, a clock set back can count one as late or in the next visit. While
+  a script only reads, the log can go without an entry for two minutes plus the time to its
   next read. A requester can be woken again while such a script runs when
   `request_store.stale_dispatch_timeout_seconds` (600 by default) is shorter
   than that. And while the bucket can't be read, `koto session hierarchy` can
@@ -206,8 +206,10 @@ to `0.9.x`).
 - **A visit's end takes its context reads out of `context-reads.jsonl`
   ([koto#1240](https://github.com/tsukumogami/koto/issues/1240)).** The file
   beside a session on this host had no limit and was read whole at every
-  visit's end. Now the reads leave it once they are in the run journal, and
-  past 8 MB within one visit its lines are summed in place. Reads older than
+  visit's end. Now the reads leave it once they are in the run journal (or
+  unrecorded, when the journal is turned off), and past 8 MB within one visit
+  its lines are summed in place, one per state, key, reader and access. Reads
+  older than
   the visit that ends (another host ended theirs, or the journal couldn't be
   written) are written once as `context_reads` records with the new field
   `koto.context.late`, without `koto.seq` or `koto.visit.seq`. Their count is

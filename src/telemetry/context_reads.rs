@@ -22,9 +22,9 @@
 //! late. A crash between the two steps leaves journaled lines behind, so a
 //! late count can hold reads that were already counted.
 //!
-//! The fold holds at most [`MAX_TUPLES`] tuples and one overflow counter,
-//! however long the visit is, and parses only the lines whose type word is
-//! `context_read`.
+//! A visit writes at most [`MAX_TUPLES`] records and one for the overflow,
+//! however long it is. Of the log only the lines whose type word is
+//! `context_read` are parsed.
 //!
 //! A read from another agent session is logged in the reader's anchor, not
 //! in the session it read, with a `session` field naming that session
@@ -109,16 +109,18 @@ pub(super) struct VisitReads {
 /// reads).
 ///
 /// A spooled read belongs to the visit when it was made at or after the event
-/// the window starts from, and is late when it is older. Log and spool reads
+/// the window starts from and before `until`, the time of the event that ends
+/// the visit. It is late when it is older, and stays in the spool when it is
+/// newer: the next visit starts at `until`. Log and spool reads
 /// are folded in time order, so first-read order holds across both. When the
 /// visit's reads were already written, those made since the event that closed
 /// it belong to no visit and get no record.
 ///
 /// Where the spool can't be locked its lines never go, so none of them is
 /// late: it would be written again at every visit's end.
-pub(super) fn take_visit(log: &str, visit_seq: u64, session_dir: &Path) -> VisitReads {
+pub(super) fn take_visit(log: &str, visit_seq: u64, until: &str, session_dir: &Path) -> VisitReads {
     let window = window_from(log, visit_seq);
-    let mut taken = crate::session::read_spool::take(session_dir);
+    let mut taken = crate::session::read_spool::take(session_dir, until);
     let since = match &window {
         Some(Window::Open(line, _) | Window::Closed(line)) => {
             line_timestamp(line).unwrap_or_default()
@@ -139,17 +141,18 @@ pub(super) fn take_visit(log: &str, visit_seq: u64, session_dir: &Path) -> Visit
         }
         _ => None,
     };
+    let goes = taken.as_ref().is_some_and(Taken::goes);
     VisitReads {
         own,
-        late: fold_sums(late, true).filter(|_| cfg!(unix)),
+        late: fold_sums(late, true).filter(|_| goes),
         taken,
     }
 }
 
 /// The visit's own reads of [`take_visit`], leaving the spool as it is.
 #[cfg(test)]
-fn fold_with_spool(log: &str, visit_seq: u64, session_dir: &Path) -> Option<Fold> {
-    take_visit(log, visit_seq, session_dir).own
+fn fold_with_spool(log: &str, visit_seq: u64, until: &str, session_dir: &Path) -> Option<Fold> {
+    take_visit(log, visit_seq, until, session_dir).own
 }
 
 /// The read a log line holds, with its time. `None` for any other event, and
@@ -647,7 +650,8 @@ mod tests {
     }
 
     /// A visit's reads this host spooled count with its logged ones, in time
-    /// order; a read spooled before the visit opened belongs to no part of it.
+    /// order; a read spooled before the visit opened or from its end on belongs
+    /// to no part of it, and the next visit counts the latter.
     #[test]
     fn the_fold_counts_the_visits_spooled_reads_in_time_order() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -666,9 +670,11 @@ mod tests {
         };
         spool("2026-10-10T23:59:59.000Z", "before-the-visit");
         spool("2026-10-11T00:00:01.000Z", "spooled");
+        let end = "2026-10-11T00:00:02.000Z";
+        spool(end, "at-the-end");
         let log = [entry(1, moved("x", "a")), read(2, "logged", true)].join("\n") + "\n";
 
-        let fold = fold_with_spool(&log, 1, dir.path()).expect("the visit has reads");
+        let fold = fold_with_spool(&log, 1, end, dir.path()).expect("the visit has reads");
         let keys: Vec<&str> = fold.tuples.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["logged", "spooled"]);
         assert!(fold.tuples.iter().all(|t| t.counts
@@ -679,9 +685,24 @@ mod tests {
 
         // With nothing logged, the spooled read alone makes the visit's fold.
         let log = entry(1, moved("x", "a")) + "\n";
-        let fold = fold_with_spool(&log, 1, dir.path()).expect("the spooled read counts");
+        let fold = fold_with_spool(&log, 1, end, dir.path()).expect("the spooled read counts");
         assert_eq!(fold.tuples.len(), 1);
         assert_eq!(fold.tuples[0].key, "spooled");
+
+        // The next visit, whether or not the first one's reads were taken out.
+        let next = entry(1, moved("a", "b")).replace("2026-10-11T00:00:00.000Z", end) + "\n";
+        let later = "2026-10-11T00:00:03.000Z";
+        let fold = fold_with_spool(&next, 1, later, dir.path()).expect("the later read counts");
+        assert_eq!(fold.tuples.len(), 1);
+        assert_eq!(fold.tuples[0].key, "at-the-end");
+        take_visit(&log, 1, end, dir.path())
+            .taken
+            .unwrap()
+            .clear()
+            .unwrap();
+        let reads = take_visit(&next, 1, later, dir.path());
+        assert!(reads.late.is_none());
+        assert_eq!(reads.own.unwrap().tuples[0].key, "at-the-end");
     }
 
     fn moved(from: &str, to: &str) -> EventPayload {
