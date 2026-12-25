@@ -2371,6 +2371,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // the marker and this session's lock, and the loser of a race with the
     // route (or with a typed answer) reads it closed. A typed answer already
     // holds the marker.
+    //
+    // A prompt answer to a need with no recorded options takes the marker
+    // too, with no re-check: it replaces a program's answer rather than being
+    // refused as closed. Without the marker it could be published between the
+    // program route's last open check and its write, and the program's answer,
+    // stamped later, would then stand over the person's own. Under it, a
+    // program that comes second reads the need closed, and one that came
+    // first is the earlier of the two.
     let recheck = match outcome.as_str() {
         "settled" => Some("a settle"),
         "withdrawn" => Some("a withdrawal"),
@@ -2379,7 +2387,9 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }
         _ => None,
     };
-    let need_marker = recheck.map(|_| wait_question_marker(COMMAND, &question));
+    let replaces = outcome == "answered" && pointer.is_some() && need_options.is_none();
+    let need_marker =
+        (recheck.is_some() || replaces).then(|| wait_question_marker(COMMAND, &question));
     // This host checked the prompt: note it outside the synced files,
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
@@ -2694,8 +2704,8 @@ fn choose_content_option(
 }
 
 /// How long the program route, the raiser's settle and withdrawal, and a
-/// typed answer wait for a need's `typed-question` marker that another
-/// writer holds.
+/// person's typed or prompt answer wait for a need's `typed-question` marker
+/// that another writer holds.
 const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A debug-build seam naming a directory: a writer about to wait on a

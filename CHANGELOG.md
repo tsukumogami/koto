@@ -231,7 +231,10 @@ to `0.9.x`).
   question was raised with. The answer carries the option and no `meaning`.
   When the content is missing, unreadable, changed or offers no options, the
   refusal says which. A need with recorded options is still answered by those
-  only.
+  only. A prompt answer to a question without recorded options now waits its
+  turn with a program's answer to it, as one to a need with options does: if
+  another answer is still being recorded after ten seconds, it's refused with
+  `decision_write_failed`, nothing is written, and the command can be run again.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the
