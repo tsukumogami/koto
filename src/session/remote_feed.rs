@@ -368,7 +368,7 @@ fn fan_out<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 enum Fetched {
     /// The whole body, no longer than the cap.
     Body(Vec<u8>),
-    /// The body ran past the cap and was read no further.
+    /// The body ran past the cap and was dropped.
     Oversized,
     /// The GET failed, or answered neither 200 nor 206.
     Failed,

@@ -1,7 +1,8 @@
 //! The bucket handle every cloud write goes through.
 //!
-//! [`GatedBucket`] wraps the rust-s3 [`Bucket`] koto talks to. Its reads
-//! pass straight through. Its writes, the only ones koto sends, first pass
+//! [`GatedBucket`] wraps the rust-s3 [`Bucket`] koto talks to. An object it
+//! reads has to come whole ([`whole`]); one that broke off is a failed read.
+//! Its writes, the only ones koto sends, first pass
 //! [`GatedBucket::admit`], so a refusal that must hold for every write in a
 //! process is made in one place instead of at each call site. No other
 //! module holds a raw `Bucket` it could write with: [`GatedBucket::new`]
