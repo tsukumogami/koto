@@ -1007,12 +1007,13 @@ fn an_answer_in_a_half_removed_session_doesnt_release_the_path() {
 }
 
 /// `bystander`'s replace stopped before its successor was in place, so what
-/// it recorded can't be read under either. koto refuses to replace a session
-/// holding a person's answer, so the answer is put back after the seal.
+/// it recorded is read there: its later answer opens the question again. koto
+/// refuses to replace a session holding a person's answer, so the answer is
+/// put back after the seal.
 #[test]
 fn a_later_answer_in_a_stopped_replace_doesnt_release_the_path() {
     let env = Env::new();
-    settled_on_an_answer_since_replaced(&env);
+    let q = settled_on_an_answer_since_replaced(&env);
     let answer = later_answer(&env);
     let bytes = std::fs::read(&answer).unwrap();
     std::fs::remove_dir_all(answer.parent().unwrap()).unwrap();
@@ -1023,7 +1024,11 @@ fn a_later_answer_in_a_stopped_replace_doesnt_release_the_path() {
     assert_eq!(out.code, 86, "{}", out.all());
     std::fs::create_dir_all(answer.parent().unwrap()).unwrap();
     std::fs::write(&answer, bytes).unwrap();
-    assert_undecided(&env, "bystander");
+    let want = format!(
+        "needed: session worker has undecided question {} for lead",
+        q.identity()
+    );
+    assert_eq!(needed(&env, "worker"), (1, want));
 }
 
 /// A finished replace isn't damage: the successor holds what the session
