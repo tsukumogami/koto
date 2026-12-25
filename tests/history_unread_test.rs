@@ -443,11 +443,7 @@ fn a_record_in_the_bucket_that_cant_be_read_is_named() {
         let odd = format!("record {id} in {holder} aimed at question {}", s.question);
         for (bytes, part, why) in [
             (b"{".to_vec(), &record, "doesn't parse"),
-            (
-                serde_json::to_vec(&words).unwrap(),
-                &record,
-                "doesn't parse",
-            ),
+            (serde_json::to_vec(&words).unwrap(), &odd, "doesn't parse"),
             (
                 [&whole[..], &[b' '; 17 * 1024]].concat(),
                 &record,
