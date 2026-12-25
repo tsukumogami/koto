@@ -445,7 +445,10 @@ fn a_held_workflow_is_read_from_disk_until_another_machine_goes_on() {
     h.assert_read_from_disk();
     assert_eq!(h.gate().0, Some(0));
     let asked = h.a.ask(&h.child, "here", "person:owner");
-    assert_eq!(identities(&h.assert_read_from_disk()), [asked.clone()]);
+    assert_eq!(
+        identities(&h.assert_read_from_disk()),
+        std::slice::from_ref(&asked)
+    );
 
     let theirs = h.elsewhere(|h| h.a.ask(&h.child, "elsewhere", "person:owner"));
     let mut listed = identities(&h.a.fleet_read(&h.top));
