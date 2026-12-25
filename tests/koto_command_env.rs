@@ -8,9 +8,12 @@
 //! builds a koto command any other way. The second runs this test binary
 //! again with a cloud backend in its environment, aimed at an in-process
 //! endpoint, and checks that the koto runs the helper built sent it nothing.
-//! The last checks that the helpers also remove every `HOST_SESSION_ENV`
+//! Another checks that the helpers also remove every `HOST_SESSION_ENV`
 //! name, so a crate that only runs the binary can't hand the calling Claude
-//! Code session's identity to koto.
+//! Code session's identity to koto. The last runs this binary again in a
+//! temporary directory of its own and checks that the stand-in account home
+//! lasts until the process ends and is gone after it, also when a test
+//! panics.
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
@@ -331,4 +334,109 @@ fn the_helpers_remove_every_host_session_variable() {
     let mut sh = std::process::Command::new("sh");
     let kept = host_names_kept(koto_command::scrub(&mut sh));
     assert!(kept.is_empty(), "scrub() leaves {kept:?} to be inherited");
+}
+
+/// Set on a re-run of this binary to `pass`, `panic` or `child`: how the
+/// account-home probes end. `child` leaves a process running.
+const HOME_PROBE: &str = "KOTO_ACCOUNT_HOME_PROBE";
+
+/// The start of the stand-in account home's folder name.
+const ACCOUNT_HOME_PREFIX: &str = "koto-test-account-home-";
+
+/// The file a child that outlives the probes makes in the temporary
+/// directory when it still finds the account home.
+const LATE_LOOK: &str = "late-look";
+
+/// The first of two probes [`the_account_home_lasts_as_long_as_its_process`]
+/// runs in one child of this binary. Elsewhere it does nothing.
+#[test]
+fn account_home_probe_1_makes_the_home() {
+    let Some(end) = std::env::var_os(HOME_PROBE) else {
+        return;
+    };
+    koto_command::koto().arg("version").assert().success();
+    let home = koto_command::test_account_home();
+    std::fs::write(home.join(".claude/projects/record"), "x").unwrap();
+    println!("made {}", home.display());
+    if end == "panic" {
+        panic!("the probe panics on purpose");
+    }
+}
+
+/// The second probe: the home the first one made is still there.
+#[cfg(unix)]
+#[test]
+fn account_home_probe_2_finds_the_home() {
+    let Some(end) = std::env::var_os(HOME_PROBE) else {
+        return;
+    };
+    let home = koto_command::test_account_home();
+    assert!(
+        home.join(".claude/projects/record").is_file(),
+        "the first test to end took the account home with it"
+    );
+    println!("kept {}", home.display());
+    if end != "child" {
+        return;
+    }
+    // Left running on purpose, as a test that panics can leave a koto: it
+    // looks for the home after this process has ended.
+    let seen = std::env::temp_dir().join(LATE_LOOK);
+    #[allow(clippy::zombie_processes)]
+    koto_command::scrub(&mut std::process::Command::new("sh"))
+        .args([
+            "-c",
+            r#"sleep 1; test -d "$KOTO_TEST_ACCOUNT_HOME" && : > "$0""#,
+        ])
+        .arg(seen)
+        .spawn()
+        .unwrap();
+}
+
+/// Tests of one binary share the home, so it must outlast each of them, and
+/// the process must remove it at its end, unless a process a test started
+/// still runs: a koto whose stand-in home is gone reads the real one. The
+/// child has a temporary directory of its own, so homes other processes
+/// have open don't count.
+#[cfg(unix)]
+#[test]
+fn the_account_home_lasts_as_long_as_its_process() {
+    for end in ["pass", "panic", "child"] {
+        let scratch = tempfile::tempdir().unwrap();
+        // `output` returns once the process left running has closed the
+        // pipes too, so its look is done by then.
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(HOME_PROBE, end)
+            .env("TMPDIR", scratch.path())
+            .args(["account_home_probe_", "--test-threads=1", "--nocapture"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let home = scratch.path().join(ACCOUNT_HOME_PREFIX);
+        for step in ["made", "kept"] {
+            assert!(
+                stdout.contains(&format!("{step} {}", home.display())),
+                "{end}: no probe {step} a home in the child's own TMPDIR:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_eq!(out.status.success(), end != "panic", "{end}:\n{stdout}");
+        if end == "child" {
+            assert!(
+                scratch.path().join(LATE_LOOK).is_file(),
+                "the account home was removed while a process a test started \
+                 still ran; a koto would now read the real one"
+            );
+            continue;
+        }
+        let left: Vec<_> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(ACCOUNT_HOME_PREFIX))
+            .collect();
+        assert!(
+            left.is_empty(),
+            "{end}: test_account_home() left its folder behind: {left:?}"
+        );
+    }
 }
