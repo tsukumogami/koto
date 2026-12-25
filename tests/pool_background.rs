@@ -207,11 +207,11 @@ fn held(path: &Path) -> bool {
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
 }
 
-fn wait_until_free(lock: &Path, limit: Duration) {
+fn wait_until_free(lock: &Path) {
     let started = Instant::now();
     while held(lock) {
         assert!(
-            started.elapsed() < limit,
+            started.elapsed() < HANG,
             "a process still holds {}",
             lock.display()
         );
@@ -229,7 +229,7 @@ fn wait_until_free(lock: &Path, limit: Duration) {
 /// | Run directory | runner.lock | result.json | run.lock | Reads as |
 /// | present | held | any | any | running |
 fn wait_for_runner_exit(run_dir: &Path) {
-    wait_until_free(&run_dir.join("runner.lock"), HANG);
+    wait_until_free(&run_dir.join("runner.lock"));
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +333,7 @@ fn a_finished_run_delivers_its_capture_evaluates_gates_and_advances() {
     );
     running(&host.next(&ws, "c"), 30);
     let run_dir = host.runs(&ws, "c")[0].clone();
-    wait_for(&run_dir.join("result.json"), Duration::from_secs(20));
+    wait_for(&run_dir.join("result.json"), HANG);
     wait_for_runner_exit(&run_dir);
 
     let resp = host.next(&ws, "c");
@@ -363,7 +363,7 @@ fn a_nonzero_exit_fails_the_action_and_the_next_tick_starts_a_new_run() {
     let first = host.next(&ws, "d");
     let run_id = running(&first, 30)["run_id"].as_str().unwrap().to_string();
     let run_dir = host.runs(&ws, "d")[0].clone();
-    wait_for(&run_dir.join("result.json"), Duration::from_secs(20));
+    wait_for(&run_dir.join("result.json"), HANG);
     wait_for_runner_exit(&run_dir);
 
     let failed = host.next(&ws, "d");
@@ -404,8 +404,9 @@ fn a_command_outliving_its_timeout_is_killed_and_reported_timed_out() {
     let result = run_dir.join("result.json");
     wait_for(&result, HANG);
     // Every process of the run inherits `run.lock`, so it is free only once
-    // the command and all it started are gone.
-    wait_until_free(&run_dir.join("run.lock"), HANG);
+    // the command and all it started are gone. Still held means the command
+    // outlived its timeout.
+    wait_until_free(&run_dir.join("run.lock"));
     let result: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&result).unwrap()).unwrap();
     let ran_ms = result["duration_ms"].as_u64().unwrap();
@@ -434,7 +435,7 @@ fn a_background_action_without_a_pool_runs_without_a_slot() {
     let out = running(&first, 30);
     assert!(out.get("pool").is_none(), "got {out}");
     let run_dir = host.runs(&ws, "f")[0].clone();
-    wait_for(&run_dir.join("result.json"), Duration::from_secs(20));
+    wait_for(&run_dir.join("result.json"), HANG);
     wait_for_runner_exit(&run_dir);
     let resp = host.next(&ws, "f");
     assert_eq!(resp["state"], "done", "got {resp}");
