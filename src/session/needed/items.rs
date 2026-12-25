@@ -292,15 +292,17 @@ fn refused_among(entries: &[Entry], found: &[Found]) -> Vec<Refused> {
 /// keeps a question open could be passed over without this check. It is the
 /// store's own, made as if `decider` held the record, and the name must be
 /// the decider's too, as the copy reader asks.
-fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, Refused> {
-    let refused = |reason: String, file: Option<&Found>| Refused {
-        id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
-        reason,
-        about: file.and_then(named).map(|n| vec![n]),
-        names: file.and_then(asked::may_name),
-        recorders: file.and_then(asked::recorder_of).into_iter().collect(),
-        newer: file.is_some_and(newer_format),
-        copied: true,
+fn copied_record(part: &RecordPart, decider: &Decider) -> Result<DecisionBody, Box<Refused>> {
+    let refused = |reason: String, file: Option<&Found>| {
+        Box::new(Refused {
+            id: Some(part.id.clone()).filter(|id| is_decision_id(id)),
+            reason,
+            about: file.and_then(named).map(|n| vec![n]),
+            names: file.and_then(asked::may_name),
+            recorders: file.and_then(asked::recorder_of).into_iter().collect(),
+            newer: file.is_some_and(newer_format),
+            copied: true,
+        })
     };
     let Some(area) = children::area_of_root(&part.area) else {
         return Err(refused("its area isn't one koto knows".to_string(), None));
@@ -481,7 +483,7 @@ impl CopySource for Copied<'_> {
                         }
                         self.records.borrow_mut().push(body);
                     }
-                    Err(refused) => self.refused.borrow_mut().push(refused),
+                    Err(refused) => self.refused.borrow_mut().push(*refused),
                 }
             }
         }

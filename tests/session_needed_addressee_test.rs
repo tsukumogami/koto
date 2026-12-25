@@ -848,6 +848,48 @@ fn passed_up_from_a_replaced_session_with_a_damaged_log() {
     }
 }
 
+/// Seal `session` by a replace that stops before its successor is in place.
+fn stopped_replace(env: &Env, session: &str) {
+    let fault = [("KOTO_TEST_REPLACE_FAULT", "after-seal")];
+    let out = env.run_env(&fault, &["session", "replace", session]);
+    assert_eq!(out.code, 86, "{}", out.all());
+}
+
+/// The replace of the session holding what closes the question stopped
+/// halfway, so a question that rests on that record isn't known to be
+/// closed. Here it is the asked session's answer. koto replaces no session
+/// holding such an answer, so the answer is put back after the seal, and a
+/// withdrawal closes the question until then.
+#[test]
+fn an_answer_in_a_stopped_replace_doesnt_release_the_path() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    let answer = env.aimed("target", &q, &env.say_ok(&q, "target", "yes"));
+    finish(&env, "asker");
+    assert_not_needed(&env, "asker");
+    let bytes = std::fs::read(&answer).unwrap();
+    std::fs::remove_dir_all(answer.parent().unwrap()).unwrap();
+    let withdrawal = env.withdraw(&q, "asker", "no longer needed");
+    stopped_replace(&env, "target");
+    std::fs::remove_file(env.aimed("asker", &q, &withdrawal)).unwrap();
+    std::fs::create_dir_all(answer.parent().unwrap()).unwrap();
+    std::fs::write(&answer, bytes).unwrap();
+    let why = "session target was replaced by one that isn't here";
+    assert_undecided(&env, "asker", why);
+}
+
+/// The same for the asking session's own withdrawal.
+#[test]
+fn a_withdrawal_in_a_stopped_replace_doesnt_release_the_path() {
+    let env = strangers();
+    let q = env.raise("asker", "q1", "session:target", &[]);
+    env.withdraw(&q, "asker", "no longer needed");
+    assert_not_needed(&env, "target");
+    stopped_replace(&env, "asker");
+    let why = "session asker was replaced by one that isn't here";
+    assert_undecided(&env, "target", why);
+}
+
 // A replaced session with its successor here, in every state of three things:
 // the replaced session's log, what it recorded, and whether the successor
 // holds that too. No state may end in a wrong "not needed".
@@ -882,24 +924,26 @@ fn damage(env: &Env, session: &str, log: Log) {
     }
 }
 
-/// Replace `session`, with the flags in `new`, by a finished `successor`
-/// anchored in `next`, a directory of its own. Its open question was answered
-/// by `answerer`, since koto replaces no session with one, and the answer is
-/// deleted again.
+/// Replace `session`, with the flags in `new`, by a successor anchored in
+/// `next`, a directory of its own. `unfinished` names it unless `session` had
+/// finished. Its open question was answered by `answerer`, since koto replaces
+/// no session with one, and the answer is deleted again.
 fn replaced_with_an_open_question(
     env: &Env,
     session: &str,
     q: &Q,
     answerer: &str,
     new: &[&str],
-    successor: &str,
+    unfinished: Option<&str>,
 ) {
     let answer = env.say_ok(q, answerer, "yes");
     std::fs::create_dir_all(dir(env, "next")).unwrap();
     let mut args = vec!["session", "replace", session];
     args.extend_from_slice(new);
     at(env, "next", &args);
-    finish_in(env, successor, "next");
+    if let Some(successor) = unfinished {
+        finish_in(env, successor, "next");
+    }
     std::fs::remove_file(env.aimed(answerer, q, &answer)).unwrap();
 }
 
@@ -925,7 +969,7 @@ fn every_state_of_a_replaced_sessions_own_question() {
     for cell in CELLS {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
-        replaced_with_an_open_question(&env, "asker", &q, "target", &[], "asker");
+        replaced_with_an_open_question(&env, "asker", &q, "target", &[], Some("asker"));
         if !cell.1 {
             std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
         }
@@ -944,7 +988,7 @@ fn every_state_of_a_question_whose_successor_has_another_name() {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
         let new = ["--as", "heir"];
-        replaced_with_an_open_question(&env, "asker", &q, "target", &new, "heir");
+        replaced_with_an_open_question(&env, "asker", &q, "target", &new, Some("heir"));
         if !cell.1 {
             std::fs::remove_file(own(&env, "heir").join(&q.id)).unwrap();
         }
@@ -964,7 +1008,7 @@ fn every_state_of_a_question_whose_successor_has_another_name() {
 fn every_state_of_a_replaced_sessions_question_that_was_passed_on() {
     for cell in CELLS {
         let (env, q) = passed_up(None);
-        replaced_with_an_open_question(&env, "worker", &q, "director", &[], "worker");
+        replaced_with_an_open_question(&env, "worker", &q, "director", &[], None);
         if !cell.1 {
             std::fs::remove_file(own(&env, "worker").join(&q.id)).unwrap();
         }
