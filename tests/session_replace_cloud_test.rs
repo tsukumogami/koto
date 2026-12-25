@@ -3774,12 +3774,13 @@ fn a_sound_record_that_arrives_after_a_damaged_copy_takes_its_place() {
     let at = |rel: &str| format!("{}/worker/ctx/koto/copies/{rel}", synthetic(&sid));
     assert!(
         said.contains(&format!(
-            "{} and {}; koto uses the first",
+            "both are kept: {} and {}. The second is listed as unreadable",
             at(&format!("{old}/{record}")),
             at(&format!("{old}/{}", beside(&record, b"damaged")))
         )),
         "{said}"
     );
+    assert!(!said.contains("uses the first"), "{said}");
     assert_eq!(shown(&h, 1), (1, 1));
 
     // Pushed from the first host, read and moved on by the second.

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::copies::{self, Filed, Note, Recorder};
+use super::copies::{self, Filed, Note, Notes, Recorder};
 use super::{ReplaceError, ReplaceErrorCode};
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
 use crate::session::cloud::CloudBackend;
@@ -308,7 +308,7 @@ pub struct Contents {
     /// (`koto/imported-from`), as `(from_session, from_session_id)`.
     pub imported_from: Option<(String, String)>,
     /// What to say of the other sessions' entries.
-    pub(super) notes: Vec<Note>,
+    pub(super) notes: Notes,
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<(String, u64, Vec<u8>)> {
@@ -435,17 +435,25 @@ pub fn gather(
         .cloned()
         .chain(contents.imported_from.iter().map(|(_, id)| id.clone()))
         .collect();
-    let mut notes = Vec::new();
+    let mut notes = Notes::default();
+    // That a record couldn't be checked is true whatever comes of this run,
+    // so it is said at once: a run that finishes this one won't look at the
+    // earlier ids again.
+    let unchecked = |notes: &mut Notes, again: bool, note: Note| {
+        if again {
+            notes.present.push(note);
+        } else {
+            note.say("");
+        }
+    };
     for recorder in others {
         if recorder.id.is_empty() {
             continue;
         }
-        notes.extend(
-            recorder
-                .missed
-                .iter()
-                .map(|at| Note::unchecked(&recorder.name, at)),
-        );
+        for (id, at) in &recorder.missed {
+            let again = own_ids.first() == Some(id);
+            unchecked(&mut notes, again, Note::unchecked(&recorder.name, at));
+        }
         let at_of = |path: &Path| {
             let rel = path.strip_prefix(&recorder.dir).unwrap_or(path);
             rel.display().to_string()
@@ -462,7 +470,7 @@ pub fn gather(
                 ReplaceError::new(ReplaceErrorCode::Unreadable, e.to_string()).stage("copying")
             })?;
             // Records aimed at the source's present id are gone through
-            // again after the seal, and named then.
+            // again after the seal.
             let again = own_ids.first() == Some(id);
             let mut files = Vec::new();
             let mut odd = Vec::new();
@@ -498,8 +506,17 @@ pub fn gather(
                         )
                         .stage("copying")
                     })?;
-                copies::moved(&mut notes, &place.rel(), &filed);
-                notes.extend(note.filter(|_| !again));
+                copies::moved(&mut notes.earlier, &place.rel(), &filed);
+                copies::moved(&mut notes.present, &place.rel(), &filed);
+                if let Some(note) = note {
+                    if note.is_unchecked() {
+                        unchecked(&mut notes, again, note);
+                    } else if again {
+                        notes.present.push(note);
+                    } else {
+                        notes.earlier.push(note);
+                    }
+                }
                 let rel = match filed {
                     Filed::Held => continue,
                     Filed::At(rel) => rel,
@@ -521,11 +538,9 @@ pub fn gather(
                     },
                 );
             }
-            if !again {
-                notes.extend(
-                    odd.iter()
-                        .map(|path| Note::unchecked(&recorder.name, &at_of(path))),
-                );
+            for path in odd {
+                let note = Note::unchecked(&recorder.name, &at_of(&path));
+                unchecked(&mut notes, again, note);
             }
         }
     }

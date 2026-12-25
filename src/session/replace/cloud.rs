@@ -70,7 +70,7 @@ use koto_session_reader::decisions::entry::OwnIds;
 use crate::session::object_names;
 
 use super::children::{refused_name, Found, Gone};
-use super::copies::{self, Filed, Note, Recorder};
+use super::copies::{self, Filed, Note, Notes, Recorder};
 use super::local::{
     build, busy, io_failed, list_rel, lock_name, now, sealed_refusal, staging_name, write, Attempt,
     BuildFrom, Context,
@@ -591,7 +591,7 @@ pub fn replace(
                     "koto session replace: finishing the replace of '{name}' an earlier run sealed"
                 );
                 let staging = base.join(staging_name(&name, &rec.sid));
-                let outcome = finish(&run, &rec, None, &staging, None)?;
+                let outcome = finish(&run, &rec, None, &staging, None, Vec::new())?;
                 return Ok(ReplaceOutcome {
                     resumed: true,
                     swept,
@@ -745,8 +745,19 @@ pub fn replace(
         &run, &mut rec, &cut, &listing, &pulled, opts, ctx, &gone, &staging,
     );
     match result {
-        Ok(Sealed::Ours { etag, template }) => {
-            let outcome = finish(&run, &rec, etag.as_deref(), &staging, Some(&template))?;
+        Ok(Sealed::Ours {
+            etag,
+            template,
+            notes,
+        }) => {
+            let outcome = finish(
+                &run,
+                &rec,
+                etag.as_deref(),
+                &staging,
+                Some(&template),
+                notes,
+            )?;
             Ok(ReplaceOutcome {
                 resumed: false,
                 swept,
@@ -910,6 +921,9 @@ enum Sealed {
     Ours {
         etag: Option<String>,
         template: String,
+        /// What the build has to say of records the step after the seal
+        /// goes through again.
+        notes: Vec<Note>,
     },
     /// Another run sealed the same cut with the same package.
     Winner(Box<SupersedeFence>),
@@ -2083,9 +2097,17 @@ fn place_and_seal(
     })?;
     sealed.extend_from_slice(line.as_bytes());
     sealed.push(b'\n');
+    let known = |notes: Vec<Note>| -> Vec<Note> {
+        let known = notes.into_iter();
+        known
+            .map(|n| n.unless(|rel| unwritten.contains(rel)))
+            .collect()
+    };
+    let Notes { earlier, present } = built.notes;
+    let (earlier, notes) = (known(earlier), known(present));
     let say_notes = || {
-        for note in &built.notes {
-            note.say(place.trim_end_matches('/'), |rel| unwritten.contains(rel));
+        for note in &earlier {
+            note.say_in_bucket(place.trim_end_matches('/'));
         }
     };
     let failed = match cloud.replace_put_if(&run.src_log_key(), &sealed, Some(pulled.etag())) {
@@ -2095,6 +2117,7 @@ fn place_and_seal(
             return Ok(Sealed::Ours {
                 etag,
                 template: built.template,
+                notes,
             });
         }
         PutIf::Unsupported => return Err(keep(unsupported_conditional().stage("sealing"))),
@@ -2124,6 +2147,7 @@ fn place_and_seal(
             Ok(Sealed::Ours {
                 etag: Some(now.etag().to_string()),
                 template: built.template,
+                notes,
             })
         }
         (Some(f), _) if f.is_replace_seal() => {
@@ -2324,13 +2348,11 @@ fn aimed_copies(
                 name: holder.name,
                 id: holder.id,
                 own: Some(holder.own),
-                // Records aimed at the source's present id are gone through
-                // again after the seal, and named then.
-                missed: if *id == ids[0] {
-                    Vec::new()
-                } else {
-                    holder.missed
-                },
+                missed: holder
+                    .missed
+                    .into_iter()
+                    .map(|at| (id.clone(), at))
+                    .collect(),
             };
             placed.push((recorder, files));
         }
@@ -2417,13 +2439,15 @@ fn aimed_records(run: &Run<'_>, id: &str) -> Vec<Holder> {
 }
 
 /// Step 9: everything after the seal. Each step checks what is already
-/// done, so a re-run after a kill anywhere here finishes the rest.
+/// done, so a re-run after a kill anywhere here finishes the rest. `notes`
+/// is what the build had to say of the records gone through again here.
 fn finish(
     run: &Run<'_>,
     rec: &Record,
     sealed_etag: Option<&str>,
     staging: &Path,
     template: Option<&str>,
+    mut notes: Vec<Note>,
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let cloud = run.cloud;
     let sealed_err = |e: ReplaceError| e.sealed().run_again();
@@ -2521,14 +2545,11 @@ fn finish(
         });
         copies::held_ids(&log.unwrap_or_default())
     };
-    let mut notes = Vec::new();
     for holder in aimed {
-        notes.extend(
-            holder
-                .missed
-                .iter()
-                .map(|at| Note::unchecked(&holder.name, at)),
-        );
+        for at in &holder.missed {
+            copies::looked_at(&mut notes, &holder.name, at);
+            notes.push(Note::unchecked(&holder.name, at));
+        }
         for (record, bytes) in holder.records {
             let at = copies::place(
                 &holder.id,
@@ -2555,6 +2576,7 @@ fn finish(
             let from = format!("ctx/koto/aimed/{}/{record}", rec.source_id);
             let (filed, note) = copies::file(&holder.name, &from, &at, &bytes, &held, held_at)
                 .map_err(|e| sealed_err(e.stage("carrying")))?;
+            copies::looked_at(&mut notes, &holder.name, &from);
             copies::moved(&mut notes, &at.rel(), &filed);
             notes.extend(note);
             match filed {
@@ -2593,7 +2615,7 @@ fn finish(
         }
     }
     for note in notes {
-        note.say(place.trim_end_matches('/'), |_| false);
+        note.say_in_bucket(place.trim_end_matches('/'));
     }
     fault("after-carry");
 

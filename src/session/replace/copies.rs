@@ -42,9 +42,9 @@ pub struct Recorder {
     /// The ids it holds as its own; `None` reads them from the log in
     /// `dir` when a record needs them.
     pub own: Option<OwnIds>,
-    /// Records of it that `dir` lacks because they couldn't be read, each
-    /// by its path under the session directory.
-    pub missed: Vec<String>,
+    /// Records of it that `dir` lacks because they couldn't be read: the
+    /// id each is aimed at, and its path under the session directory.
+    pub missed: Vec<(String, String)>,
 }
 
 /// What a replace has to say about a record of another session. It is
@@ -75,6 +75,17 @@ enum Said {
     },
 }
 
+/// The notes of a build, whose records are filed before the seal.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Notes {
+    /// About records aimed at an id the source held earlier. No later step
+    /// goes through these.
+    pub(super) earlier: Vec<Note>,
+    /// About records aimed at the source's present id, which the step after
+    /// the seal goes through again and brings up to date.
+    pub(super) present: Vec<Note>,
+}
+
 impl Note {
     pub(super) fn unchecked(recorder: &str, at: &str) -> Self {
         Note {
@@ -84,15 +95,41 @@ impl Note {
         }
     }
 
-    /// Say it on stderr. `succ` is where the successor lives, and `unsure`
-    /// answers whether this run doesn't know what is at a path there.
-    ///
-    /// No command settles two copies that differ: a record in
+    pub(super) fn is_unchecked(&self) -> bool {
+        self.said == Said::Unchecked
+    }
+
+    /// This note when the run doesn't know what the successor holds at the
+    /// paths `unsure` answers for: one that names such a path claims nothing.
+    pub(super) fn unless(mut self, unsure: impl Fn(&str) -> bool) -> Self {
+        let doubt = match &self.said {
+            Said::Unchecked => false,
+            Said::Unreadable { rel, .. } => unsure(rel),
+            Said::Two { first, second, .. } => unsure(first) || unsure(second),
+        };
+        if doubt {
+            self.said = Said::Unchecked;
+        }
+        self
+    }
+
+    /// Say it on stderr, of a successor at `succ` in the local store.
+    pub(super) fn say(&self, succ: &str) {
+        say(self.line(succ, "; koto uses the first"));
+    }
+
+    /// Say it on stderr, of a successor at `succ` in a bucket. Which of two
+    /// copies koto uses is said of the local store alone.
+    pub(super) fn say_in_bucket(&self, succ: &str) {
+        say(self.line(succ, ""));
+    }
+
+    /// The line. No command settles two copies that differ: a record in
     /// `koto/copies/` is write-once.
-    pub(super) fn say(&self, succ: &str, unsure: impl Fn(&str) -> bool) {
+    fn line(&self, succ: &str, uses_first: &str) -> String {
         let Note { recorder, at, .. } = self;
-        say(match &self.said {
-            Said::Unreadable { record, rel } if !unsure(rel) => format!(
+        match &self.said {
+            Said::Unreadable { record, rel } => format!(
                 "koto session replace: record {record} of session '{recorder}' can't be read; it \
                  is carried over unchanged and stays listed as unreadable ({succ}/{rel})"
             ),
@@ -102,33 +139,36 @@ impl Note {
                 first,
                 second,
                 first_used,
-            } if !unsure(first) && !unsure(second) => {
+            } => {
                 let (used, listed) = if *first_used {
-                    (
-                        "koto uses the first",
-                        "The second is listed as unreadable, and",
-                    )
+                    (uses_first, "The second is listed as unreadable, and")
                 } else {
                     (
-                        "koto can read neither",
+                        "; koto can read neither",
                         "Both are listed as unreadable, and",
                     )
                 };
                 format!(
                     "koto session replace: two copies of record {record} of session id {folder} \
-                     differ, and both are kept: {succ}/{first} and {succ}/{second}; {used}. \
+                     differ, and both are kept: {succ}/{first} and {succ}/{second}{used}. \
                      {listed} checks that read this session, such as `koto session needed`, may \
                      say they can't decide. koto can refuse to replace the session again while \
                      both are there, and koto has no command that settles it: a person has to \
                      compare the two copies"
                 )
             }
-            _ => format!(
+            Said::Unchecked => format!(
                 "koto session replace: {at} in session '{recorder}' couldn't be checked by this \
                  replace. Look at it there before you remove anything."
             ),
-        });
+        }
     }
+}
+
+/// Drop from `notes` that `at` in the session `recorder` couldn't be
+/// checked: a later look at it says what there is to say.
+pub(super) fn looked_at(notes: &mut Vec<Note>, recorder: &str, at: &str) {
+    notes.retain(|n| n.said != Said::Unchecked || n.recorder != recorder || n.at != at);
 }
 
 /// Bring `notes` up to date with a record filed at `rel`: what was there
@@ -405,6 +445,38 @@ mod tests {
         assert!(known(&own, &["held".to_string()]));
         assert!(!known(&own, &[]));
         assert!(!known(&OwnIds::default(), &["held".to_string()]));
+    }
+
+    /// A note that names a path the run isn't sure of claims nothing, and a
+    /// later look at a record drops only that it couldn't be checked.
+    #[test]
+    fn a_note_claims_only_what_the_run_knows() {
+        let rel = "ctx/koto/copies/id/000000000001";
+        let unchecked = Note::unchecked("m", "at");
+        let one = noted(b"one", &[], true).1.unwrap();
+        let two = noted(b"two", &[(rel, b"one")], true).1.unwrap();
+        for note in [&one, &two] {
+            assert_eq!(note.clone().unless(|r| r == rel), unchecked);
+            assert_eq!(&note.clone().unless(|_| false), note);
+        }
+        let mut notes = vec![one.clone(), unchecked];
+        looked_at(&mut notes, "m", "another");
+        assert_eq!(notes.len(), 2);
+        looked_at(&mut notes, "m", "at");
+        assert_eq!(notes, [one]);
+    }
+
+    /// Which copy koto uses is said of the local store alone.
+    #[test]
+    fn which_copy_koto_uses_is_said_of_the_local_store_alone() {
+        let rel = "ctx/koto/copies/id/000000000001";
+        let mut notes = vec![noted(b"two", &[(rel, b"one")], true).1.unwrap()];
+        moved(&mut notes, rel, &Filed::Swap("beside".to_string()));
+        let local = notes[0].line("s", "; koto uses the first");
+        assert!(local.contains("; koto uses the first. The second is listed"));
+        let bucket = notes[0].line("s", "");
+        assert!(bucket.contains("both are kept: s/"), "{bucket}");
+        assert!(bucket.contains(". The second is listed"), "{bucket}");
     }
 
     /// A line about a copy that a later record moved gives its new path.

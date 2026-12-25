@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::children::Gone;
-use super::copies::{self, Filed, Note, Recorder};
+use super::copies::{self, Filed, Note, Notes, Recorder};
 use super::package::{self, Contents, Cut};
 use super::{
     fault, mint_session_id, pause, progress, ReplaceError, ReplaceErrorCode, ReplaceOutcome,
@@ -443,7 +443,12 @@ pub fn replace(
         // finish_sealed writes the packs marker first, so a kill between
         // the fence and the marker is repaired by the re-run.
         fault("after-fence");
-        Ok(finish_sealed(local, &staging, &attempt, &built.notes))
+        Ok(finish_sealed(
+            local,
+            &staging,
+            &attempt,
+            built.notes.clone(),
+        ))
     });
     drop(locks);
     let outcome = match done {
@@ -759,7 +764,7 @@ fn finish_attempt(
         "koto session replace: finishing the replace of '{}' an earlier run sealed",
         attempt.source
     );
-    let outcome = finish_sealed(local, staging, attempt, &[])?;
+    let outcome = finish_sealed(local, staging, attempt, Notes::default())?;
     Ok(Some(ReplaceOutcome {
         resumed: true,
         restart: attempt.restart,
@@ -771,13 +776,13 @@ fn finish_attempt(
 /// Everything after the seal: swap the successor in (or move it to the
 /// `--as` name), move the sealed source aside, carry late entries, release
 /// the successor and remove the staging directory. Each step checks what is
-/// already done, so a re-run after a kill at any point finishes the rest. `notes`
-/// is what the build has to say once the successor is at its name.
+/// already done, so a re-run after a kill at any point finishes the rest.
+/// `notes` is what the build has to say once the successor is at its name.
 fn finish_sealed(
     local: &LocalBackend,
     staging: &Path,
     attempt: &Attempt,
-    notes: &[Note],
+    notes: Notes,
 ) -> Result<ReplaceOutcome, ReplaceError> {
     let base = local.base_dir().to_path_buf();
     let name = attempt.source.as_str();
@@ -923,14 +928,21 @@ fn finish_sealed(
         ));
     }
 
-    for note in notes {
-        note.say(&at_target.display().to_string(), |_| false);
+    for note in &notes.earlier {
+        note.say(&at_target.display().to_string());
     }
 
     // Late entries: anything recorded aimed at N's ids since the cut.
     progress("carrying");
-    carry_late(local, name, target, &attempt.source_id, &sealed_at)
-        .map_err(|e| e.sealed().successor(target))?;
+    carry_late(
+        local,
+        name,
+        target,
+        &attempt.source_id,
+        &sealed_at,
+        notes.present,
+    )
+    .map_err(|e| e.sealed().successor(target))?;
 
     progress("releasing");
     release(&log_of(&at_target, target))?;
@@ -978,13 +990,15 @@ fn sealed_source_name(base: &Path, name: &str, sid: &str) -> Option<String> {
 /// recorded aimed at the source's id that it doesn't hold yet, under the
 /// session id the entry names ([`copies::place`]). A recorder
 /// whose log gives it an id that can't be a folder's name is an error, and
-/// the attempt stays for a run after that is settled.
+/// the attempt stays for a run after that is settled. `notes` is what the
+/// build had to say of the same records.
 fn carry_late(
     local: &LocalBackend,
     source: &str,
     target: &str,
     source_id: &str,
     sealed_at: &str,
+    mut notes: Vec<Note>,
 ) -> Result<(), ReplaceError> {
     if source_id.is_empty() {
         return Ok(());
@@ -1004,7 +1018,6 @@ fn carry_late(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     };
-    let mut notes = Vec::new();
     for recorder in recorders(local, &[source, target, sealed_at]) {
         let aimed = recorded(source, &recorder.dir.join("ctx/koto/aimed"), source_id)?;
         let folder = format!("ctx/koto/aimed/{source_id}");
@@ -1016,6 +1029,7 @@ fn carry_late(
                 continue;
             }
         };
+        copies::looked_at(&mut notes, &recorder.name, &folder);
         let mut own = None;
         for entry in entries {
             let Ok(entry) = entry else {
@@ -1053,7 +1067,9 @@ fn carry_late(
                 }
                 Some((place.rel(), filed, note))
             };
-            match carry() {
+            let carried = carry();
+            copies::looked_at(&mut notes, &recorder.name, &at);
+            match carried {
                 Some((rel, filed, note)) => {
                     copies::moved(&mut notes, &rel, &filed);
                     notes.extend(note);
@@ -1063,7 +1079,7 @@ fn carry_late(
         }
     }
     for note in notes {
-        note.say(&shown, |_| false);
+        note.say(&shown);
     }
     Ok(())
 }
@@ -1135,7 +1151,7 @@ pub(super) struct Built {
     pub(super) log_bytes: Vec<u8>,
     /// What to say of the records it filed, once they are at the
     /// successor's place.
-    pub(super) notes: Vec<Note>,
+    pub(super) notes: Notes,
 }
 
 /// Where [`build`] reads the source from and what it records about the

@@ -2073,6 +2073,62 @@ fn a_record_or_folder_that_cant_be_opened_is_named_and_the_replace_goes_on() {
     }
 }
 
+/// A record under an id the worker held earlier is looked at once, before
+/// the seal. One that can't be opened is named then, so a run that stops
+/// after the seal has said it.
+#[cfg(unix)]
+#[test]
+fn a_record_that_cant_be_opened_is_named_by_a_run_that_stops_after_the_seal() {
+    let env = Env::new();
+    let (worker, _) = passed_up(&env, Closed::ByRaiser);
+    env.replaced(&["worker"]);
+    let file = aimed_file(&env, "manager", &worker);
+    let record = file_name(&file);
+    let away = env.root.join("away");
+    std::fs::rename(&file, &away).unwrap();
+    std::os::unix::fs::symlink(&away, &file).unwrap();
+    let out = env
+        .cmd()
+        .args(["session", "replace", "worker"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let line = unchecked(&format!("ctx/koto/aimed/{worker}/{record}"));
+    says_only(&said, &line, "stopped after the seal");
+    assert_eq!(env.replaced(&["worker"])["resumed"], true);
+}
+
+/// A damaged record the build carried is named when the step after the seal
+/// can no longer read the session that holds it.
+#[test]
+fn a_damaged_record_is_named_when_its_session_cant_be_read_after_the_seal() {
+    let env = Env::new();
+    let (worker, manager) = passed_up(&env, Closed::ByRaiser);
+    let file = aimed_file(&env, "manager", &worker);
+    let record = file_name(&file);
+    std::fs::write(&file, "damaged").unwrap();
+    let (child, go) = paused_at(&env, "sealed", &["worker"]);
+    std::fs::write(env.log("manager"), "damaged").unwrap();
+    std::fs::remove_file(&go).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let rel = format!("{manager}/{record}");
+    let at = env.dir("worker").join("ctx/koto/copies").join(&rel);
+    let line = format!(
+        "record {record} of session 'manager' can't be read; it is carried over unchanged and \
+         stays listed as unreadable ({})\n",
+        at.display()
+    );
+    says_only(&said, &line, "session unreadable after the seal");
+    assert_eq!(
+        copies(&env.dir("worker")).get(&rel).map(Vec::as_slice),
+        Some(&b"damaged"[..])
+    );
+}
+
 /// Two copies koto can read that differ are both kept, and a replace
 /// stopped after its seal and run again adds no third.
 #[test]
