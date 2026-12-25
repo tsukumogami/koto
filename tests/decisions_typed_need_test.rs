@@ -1026,6 +1026,32 @@ fn a_typed_reply_racing_a_program_answer_loses_as_closed_20_times() {
     }
 }
 
+/// A typed reply answers only an open question, so it is refused once a
+/// program answered by a label only the question's content offers.
+#[test]
+fn a_typed_reply_after_a_programs_answer_by_the_contents_option_is_refused() {
+    let env = Env::new();
+    let id = env.raise_plain("person:owner", &["yes", "no"]);
+    let args = program_args(&id, "yes");
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    env.ok(&args);
+
+    install_reply(&env.header(&id), "no");
+    let before = env.store();
+    let out = env.typed(&id, "P2", &digest("no"), &["--option", "no"]);
+    assert_eq!(out.code, 2, "{}", out.all());
+    let refusal = out.json();
+    assert_eq!(refusal["field"], "id", "{refusal}");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("already closed"),
+        "{refusal}"
+    );
+    assert_eq!(env.store(), before, "a refusal wrote something");
+}
+
 #[test]
 fn a_typed_reply_racing_the_raisers_settle_loses_as_closed_20_times() {
     let env = Env::new();

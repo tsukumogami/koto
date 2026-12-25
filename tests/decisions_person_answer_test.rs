@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use assert_fs::TempDir;
 use prompt_fixture as fx;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const CLEARED_ENV: [&str; 6] = [
     "CLAUDE_CODE_SESSION_ID",
@@ -363,6 +363,47 @@ fn a_matching_call_is_accepted_and_the_entry_shows_the_pointer() {
     let entry = &listed["decisions"][0];
     assert_eq!(entry["reading"], "verified");
     assert_eq!(entry["decision"]["prompt"]["mark"]["value"], "verified");
+}
+
+/// A question with no options in its record keeps the replacement rule
+/// after a program answered it by a label of its content: the person's
+/// later prompt answer is taken, cites the program's and is the one in
+/// effect.
+#[test]
+fn a_prompt_answer_replaces_a_programs_answer_by_the_contents_option() {
+    let env = Env::new();
+    let lines = fx::lines("accepted");
+    let q = env.raise_shown(&lines, 1);
+    let (_, labels) = fx::shown(&lines, 1);
+    let program = env
+        .ok(&[
+            "decisions",
+            "answer",
+            RAISER,
+            &q.id,
+            "--by",
+            "person:owner",
+            "--program",
+            "owner-app",
+            "--option",
+            &labels[0],
+        ])
+        .json();
+    assert_eq!(program["settled_by"], "person-program", "{program}");
+
+    let out = answer_with(&env, &q, &lines);
+    assert_eq!(out.code, 0, "{}", out.all());
+    let later = out.json();
+    assert_eq!(
+        later["decision"]["basis"],
+        json!([{"session": RAISER, "id": program["id"]}]),
+        "{later}"
+    );
+    let question = program["question"].as_str().unwrap();
+    let history = env.ok(&["decisions", "history", question]).json();
+    assert_eq!(history["open"], false, "{history}");
+    assert_eq!(history["answer"]["id"], later["id"], "{history}");
+    assert_eq!(history["answer"]["settled_by"], "person", "{history}");
 }
 
 #[test]

@@ -223,6 +223,15 @@ to `0.9.x`).
   object will notice it. Under the cloud backend the command now exits 3 when
   the bucket's list of links can't be read, and a `bucket not read` entry says
   when the bucket couldn't be asked.
+- **A program can answer a question whose options are only in its content
+  ([koto#1286](https://github.com/tsukumogami/koto/issues/1286)).**
+  `koto decisions answer --program <name> --option <label>` used to refuse a
+  question raised without recorded options. It now takes a label the
+  question's stored content offers, when that content matches the digest the
+  question was raised with. The answer carries the option and no `meaning`.
+  When the content is missing, unreadable, changed or offers no options, the
+  refusal says which. A need with recorded options is still answered by those
+  only.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the

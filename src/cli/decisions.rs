@@ -1641,10 +1641,11 @@ pub struct AnswerArgs {
         required_unless_present = "program"
     )]
     pub in_session: Option<String>,
-    /// The program a person used to answer a need with options, with --by
-    /// person:<handle> and --option: the person's answer, recorded in the
-    /// raiser (or the newest session continuing it). Refused for a caller
-    /// koto reads as an agent session
+    /// The program a person used to answer a need by one of its options, with
+    /// --by person:<handle> and --option: the person's answer, recorded in
+    /// the raiser (or the newest session continuing it). The options are the
+    /// need's own or, when it was raised without any, the ones its stored
+    /// content offers. Refused for a caller koto reads as an agent session
     #[arg(
         long,
         value_name = "NAME",
@@ -2058,7 +2059,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                              option only, so {how} isn't taken: a person picks one of {} through \
                              --prompt or --typed with --option, and its raiser settles it with \
                              --outcome settled --option",
-                            option_labels(options)
+                            option_labels(options.iter().map(|o| o.label.as_str()))
                         ),
                     ),
                 );
@@ -2566,20 +2567,55 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     Ok(())
 }
 
-/// The labels of `options`, quoted, for a refusal's message.
-fn option_labels(options: &[crate::decisions::questions::NeedOption]) -> String {
-    options
-        .iter()
-        .map(|o| format!("'{}'", o.label))
+/// `labels`, quoted, for a refusal's message. A character a reader can't
+/// see is spelled out (`\u{200b}`): a need's own labels never hold one, but
+/// koto stores a question's content without checking its labels.
+fn option_labels<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let shown = |l: &str| {
+        l.chars()
+            .map(|c| {
+                if body::hidden_char(c) {
+                    c.escape_unicode().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect::<String>()
+    };
+    labels
+        .map(|l| format!("'{}'", shown(l)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// The one option check every route that picks an option runs: a person's
-/// prompt or typed answer, the program route, and the raiser's settle by
-/// option. `label` must be one of need `question`'s `options` byte for
-/// byte (a label in another case or with a trailing space is not the
-/// option the need offers), or the answer is refused on field `option`.
+/// The refusal, on field `option`, of a `label` that isn't one of the
+/// `labels` question `question` offers.
+fn unoffered<'a>(
+    question: &DecisionBody,
+    labels: impl Iterator<Item = &'a str>,
+    label: &str,
+) -> DecisionError {
+    DecisionError::invalid(
+        "option",
+        format!(
+            "decision {} in '{}' offers no option '{}'; it offers {}",
+            question.id,
+            question.session.name,
+            label
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>(),
+            option_labels(labels)
+        ),
+    )
+}
+
+/// The one check every route runs that picks one of a need's own options: a
+/// person's prompt or typed answer, the program route, and the raiser's
+/// settle by option. `label` must be one of need `question`'s `options`
+/// byte for byte (a label in another case or with a trailing space is not
+/// the option the need offers), or the answer is refused on field `option`.
 /// The option and the meaning the need gives it are copied onto `subject`:
 /// no flag sets the meaning.
 fn choose_option(
@@ -2589,19 +2625,10 @@ fn choose_option(
     label: &str,
 ) -> Result<crate::decisions::questions::NeedOption, DecisionError> {
     let Some(o) = options.iter().find(|o| o.label == label) else {
-        return Err(DecisionError::invalid(
-            "option",
-            format!(
-                "decision {} in '{}' offers no option '{}'; it offers {}",
-                question.id,
-                question.session.name,
-                label
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(64)
-                    .collect::<String>(),
-                option_labels(options)
-            ),
+        return Err(unoffered(
+            question,
+            options.iter().map(|o| o.label.as_str()),
+            label,
         ));
     };
     subject.insert(
@@ -2613,6 +2640,57 @@ fn choose_option(
         serde_json::Value::String(o.meaning.clone()),
     );
     Ok(o.clone())
+}
+
+/// The program route's check for a need whose record has no `options`:
+/// `label` must be one of the labels its stored content offers, byte for
+/// byte, or the answer is refused on field `option`. The option is copied
+/// onto `subject` without a meaning, since koto knows none for it.
+fn choose_content_option(
+    backend: &Backend,
+    subject: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    question: &DecisionBody,
+    label: &str,
+) -> Result<(), DecisionError> {
+    let labels = content_labels(backend, question).map_err(|fault| {
+        DecisionError::invalid(
+            "option",
+            format!(
+                "decision {} in '{}' is a need with no options of its own, and a program answers \
+                 a need only by one of its options: {}",
+                question.id,
+                question.session.name,
+                fault.reason()
+            ),
+        )
+    })?;
+    if !labels.iter().any(|l| l == label) {
+        return Err(unoffered(
+            question,
+            labels.iter().map(String::as_str),
+            label,
+        ));
+    }
+    // koto checks a need's own labels when it is raised, and these never
+    // were: the label becomes the answer's text, held to what a typed
+    // reply's text is.
+    if label.trim().is_empty() || label.len() > body::MAX_REASON_BYTES {
+        return Err(DecisionError::invalid(
+            "option",
+            format!(
+                "decision {} in '{}' offers that option, but its label is blank or larger than \
+                 {} bytes, so it can't be an answer's text",
+                question.id,
+                question.session.name,
+                body::MAX_REASON_BYTES
+            ),
+        ));
+    }
+    subject.insert(
+        "option".to_string(),
+        serde_json::Value::String(label.to_string()),
+    );
+    Ok(())
 }
 
 /// How long the program route, the raiser's settle and withdrawal, and a
@@ -2691,12 +2769,15 @@ fn agent_caller_refusal(signal: &str) -> DecisionError {
 /// The order is fixed: the agent-caller test first, before anything is
 /// read from the store; then the name; then `--by`, the id and the raiser;
 /// then the need (open, waiting on that person, its options, the label
-/// byte for byte). The write takes the need's `typed-question` marker, then
-/// the holder's lock, re-checks under them that nothing closed the need,
-/// and appends this host's note line before it publishes the answer: an
-/// unnoted program answer never counts. Nothing is read from the caller's
-/// environment past the agent test, so the record is the same whoever
-/// raised the need and whatever the program's process carries.
+/// byte for byte). The options are the record's; only a need whose record
+/// has none is answered by the labels of its stored content, which has to
+/// match the digest the record carries. The write takes the need's
+/// `typed-question` marker, then the holder's lock, re-checks under them
+/// that nothing closed the need, and appends this host's note line before
+/// it publishes the answer: an unnoted program answer never counts. Nothing
+/// is read from the caller's environment past the agent test, so the record
+/// is the same whoever raised the need and whatever the program's process
+/// carries.
 pub fn handle_program_answer(
     backend: &Backend,
     name: &str,
@@ -2810,24 +2891,35 @@ pub fn handle_program_answer(
     };
     check_open().unwrap_or_else(|e| refuse(COMMAND, &e));
 
-    // 6. Its options, and the label among them.
-    let Some(options) = questions::options_of(&question) else {
-        refuse(
+    // 6. Its options, and the label among them byte for byte; the option,
+    // and the meaning the need gives it, join the answer's subject below.
+    // Options in the record are the only ones that count, so options there
+    // that this version can't read refuse instead of falling back to the
+    // content. The labels can't change before the write: the content has
+    // to match the digest in the record, which is written once.
+    let mut picked = std::collections::BTreeMap::new();
+    let meaning = match questions::options_of(&question) {
+        Some(options) => {
+            let chosen = choose_option(&mut picked, &question, &options, &label)
+                .unwrap_or_else(|e| refuse(COMMAND, &e));
+            Some(chosen.meaning)
+        }
+        None if question.subject.contains_key("options") => refuse(
             COMMAND,
             &DecisionError::invalid(
                 "option",
                 format!(
-                    "decision {id} in '{name}' is a need with no options, and a program answers \
-                     a need only by one of its options"
+                    "decision {id} in '{name}' carries options this version of koto can't read, \
+                     and a program answers a need only by one of its options"
                 ),
             ),
-        );
+        ),
+        None => {
+            choose_content_option(backend, &mut picked, &question, &label)
+                .unwrap_or_else(|e| refuse(COMMAND, &e));
+            None
+        }
     };
-    // Byte for byte, through the one option check every route runs; the
-    // option and its meaning join the answer's subject below.
-    let mut picked = std::collections::BTreeMap::new();
-    let chosen = choose_option(&mut picked, &question, &options, &label)
-        .unwrap_or_else(|e| refuse(COMMAND, &e));
 
     // 7. The answer. Its text is the label, as the prompt and typed routes
     // store it, so an older reader sees the label.
@@ -2961,9 +3053,11 @@ pub fn handle_program_answer(
         "id": written.id,
         "status": "in-effect",
         "question": questions::identity(&question),
-        "option": chosen.label,
-        "meaning": chosen.meaning,
+        "option": label,
     });
+    if let Some(meaning) = meaning {
+        out["meaning"] = serde_json::Value::String(meaning);
+    }
     attest::add_settled(&mut out, &index, backend, &written);
     out["decision"] = serde_json::to_value(&written)?;
     super::write_contract::emit_value(&out);
@@ -4020,25 +4114,82 @@ pub fn handle_raised(backend: &Backend, name: &str, format: Option<&str>) -> Res
     Ok(())
 }
 
+/// Why a question's stored content gives a program no option to answer by.
+#[derive(Debug)]
+enum ContentFault {
+    /// None is stored on this host, or the question was raised without any.
+    Missing,
+    /// It is there but can't be read, or not as a question with options.
+    Unreadable(String),
+    /// Its bytes don't hash to the digest the question's record carries.
+    Mismatch,
+    /// It reads as a question, and offers no options.
+    NoOptions,
+}
+
+impl ContentFault {
+    fn reason(&self) -> String {
+        match self {
+            ContentFault::Missing => "no content is stored for it on this host".to_string(),
+            ContentFault::Unreadable(why) => format!("its stored content can't be read: {why}"),
+            ContentFault::Mismatch => {
+                "its stored content doesn't match the digest it was raised with".to_string()
+            }
+            ContentFault::NoOptions => "its stored content offers no options either".to_string(),
+        }
+    }
+}
+
 /// The content stored for `question`: its `packet` subject's bytes from
 /// the raiser's `koto/packets/`, which must hash to that subject. The
 /// raiser is found by session id, since it may have been moved aside.
-fn question_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, prompt::Check> {
+fn stored_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, ContentFault> {
     let packet = question
         .subject
         .get("packet")
         .and_then(serde_json::Value::as_str)
-        .ok_or(prompt::Check::Content)?;
+        .ok_or(ContentFault::Missing)?;
     let raiser =
         crate::decisions::read::holder_now(backend, &question.session.name, &question.session.id);
     let bytes = packets::read(backend, &raiser, &question.id)
-        .ok()
-        .flatten()
-        .ok_or(prompt::Check::Content)?;
+        .map_err(ContentFault::Unreadable)?
+        .ok_or(ContentFault::Missing)?;
     if packets::hash(&bytes) != packet {
-        return Err(prompt::Check::Content);
+        return Err(ContentFault::Mismatch);
     }
     Ok(bytes)
+}
+
+/// [`stored_content`] for a check of a prompt or a typed reply, whose one
+/// refusal covers every fault.
+fn question_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, prompt::Check> {
+    stored_content(backend, question).map_err(|_| prompt::Check::Content)
+}
+
+/// The option labels `question`'s stored content offers, at least one,
+/// read as the prompt check reads them ([`prompt::Expected::from_content`]).
+fn content_labels(backend: &Backend, question: &DecisionBody) -> Result<Vec<String>, ContentFault> {
+    let bytes = stored_content(backend, question)?;
+    let identity = crate::decisions::questions::identity(question);
+    match prompt::Expected::from_content(&bytes, &identity, &question.time) {
+        Ok(e) if e.labels.is_empty() => Err(ContentFault::NoOptions),
+        Ok(e) => Ok(e.labels),
+        // That read has one refusal; content that is a question and only
+        // lacks its options is told apart here.
+        Err(_) => {
+            let no_options = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|v| v["question"].is_string() && v.get("options").is_none());
+            Err(if no_options {
+                ContentFault::NoOptions
+            } else {
+                ContentFault::Unreadable(
+                    "it isn't a JSON object with a 'question' string and an 'options' array \
+                     whose every element has a 'label' string"
+                        .to_string(),
+                )
+            })
+        }
+    }
 }
 
 /// Whether `session` already holds an answer citing `prompt`'s call

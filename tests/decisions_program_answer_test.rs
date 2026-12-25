@@ -1962,3 +1962,375 @@ fn a_withdrawal_races_a_program_answer_20_times() {
         one_winner(&env, &q, a, b, round);
     }
 }
+
+// ===== Options only in the stored content =====
+
+/// The content of a question that offers `labels`.
+fn content_of(labels: &[&str]) -> Vec<u8> {
+    let options: Vec<Value> = labels
+        .iter()
+        .map(|l| json!({"label": l, "reason": "r"}))
+        .collect();
+    serde_json::to_vec(&json!({
+        "context": "The cache sits in front of the build store.",
+        "problem": "Two stores fit and neither is clearly better.",
+        "question": "Which store backs the cache?",
+        "options": options,
+    }))
+    .unwrap()
+}
+
+fn digest_of(content: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sha256:{}", hex::encode(Sha256::digest(content)))
+}
+
+impl Env {
+    /// Raise in `name` to `person:owner` a question whose record has no
+    /// options, carrying `content`'s digest; nothing is stored as its
+    /// content yet.
+    fn raise_with_digest(&self, name: &str, attempt: &str, content: &[u8]) -> Rec {
+        let packet = format!("packet={}", digest_of(content));
+        let basis = format!("{name}:{attempt}");
+        let args = [
+            "decisions",
+            "record",
+            name,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=Which store backs the cache?",
+            "--subject",
+            "text=which store?",
+            "--subject",
+            "recipient=person:owner",
+            "--by",
+            "session",
+            "--basis",
+            &basis,
+            "--subject",
+            &packet,
+        ];
+        Self::rec(name, &self.ok(&args).json())
+    }
+
+    /// Where `q`'s content sits in its raiser.
+    fn content_path(&self, q: &Rec) -> PathBuf {
+        self.sessions()
+            .join(&q.session)
+            .join("ctx/koto/packets")
+            .join(&q.id)
+    }
+
+    /// Raise a question with `content`, stored through `decisions content
+    /// write`.
+    fn raise_content(&self, name: &str, attempt: &str, content: &[u8]) -> Rec {
+        let q = self.raise_with_digest(name, attempt, content);
+        let file = self.root.join("question-content.json");
+        std::fs::write(&file, content).unwrap();
+        self.ok(&[
+            "decisions",
+            "content",
+            "write",
+            name,
+            &q.id,
+            "--file",
+            file.to_str().unwrap(),
+        ]);
+        std::fs::remove_file(&file).unwrap();
+        q
+    }
+
+    /// Rewrite `q`'s stored record with `change` applied to its subject.
+    fn edit_record(&self, q: &Rec, change: impl FnOnce(&mut Value)) {
+        let p = self
+            .sessions()
+            .join(&q.session)
+            .join("ctx/koto/decisions")
+            .join(&q.id);
+        let mut v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        change(&mut v["subject"]);
+        std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
+    }
+}
+
+/// Refused on field `option` with the store unchanged; the message.
+fn refused_option(env: &Env, q: &Rec, label: &str, case: &str) -> String {
+    let before = env.snapshot();
+    let out = env.program(q, label);
+    assert_refused(env, &before, &out, "option", case);
+    out.refusal()["error"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_program_answers_by_a_label_only_the_stored_content_offers() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let q = env.raise_content(RAISER, &attempt, &content_of(&["SQLite", "Postgres"]));
+
+    let out = env.program(&q, "SQLite");
+    assert_eq!(out.code, 0, "{}", out.all());
+    let v = out.json();
+    assert_eq!(v["option"], "SQLite", "{v}");
+    assert!(v.get("meaning").is_none(), "{v}");
+    assert_eq!(v["settled_by"], "person-program", "{v}");
+    assert_eq!(v["reading"], "program", "{v}");
+    assert_eq!(v["program"], PROGRAM, "{v}");
+    let aid = v["id"].as_str().unwrap().to_string();
+
+    // The stored answer: the label as its text and option, no meaning, by
+    // the person through the program, with no evidence of a prompt.
+    let stored = env.stored(RAISER, &q, &aid);
+    assert_eq!(stored["subject"]["option"], "SQLite", "{stored}");
+    assert_eq!(stored["subject"]["text"], "SQLite", "{stored}");
+    assert!(stored["subject"].get("meaning").is_none(), "{stored}");
+    assert_eq!(stored["decider"]["kind"], "person", "{stored}");
+    assert_eq!(stored["decider"]["handle"]["value"], "owner", "{stored}");
+    assert_eq!(stored["decider"]["surface"], "program", "{stored}");
+    assert_eq!(stored["decider"]["program"], PROGRAM, "{stored}");
+    assert!(stored.get("prompt").is_none(), "{stored}");
+    assert!(stored.get("attestation").is_none(), "{stored}");
+
+    // Every read says a program's answer, never a verified one, and closes
+    // the question.
+    let shown = env.show(RAISER, &aid);
+    assert_eq!(shown["counted"], true, "{shown}");
+    assert_eq!(shown["settled_by"], "person-program", "{shown}");
+    assert_eq!(shown["reading"], "program", "{shown}");
+    assert_eq!(shown["option"], "SQLite", "{shown}");
+    assert!(shown.get("meaning").is_none(), "{shown}");
+    let h = env.history(&q);
+    assert_eq!(h["open"], false, "{h}");
+    assert_eq!(h["answer"]["id"], aid.as_str(), "{h}");
+    let raised = env.raised(RAISER);
+    let e = need(&raised, &q);
+    assert_eq!(e["state"], "settled", "{e}");
+    assert_eq!(e["settled_by"], "person-program", "{e}");
+    let next = env.ok(&["next", RAISER]).json();
+    let reported = next["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["identity"] == q.identity().as_str())
+        .unwrap_or_else(|| panic!("{next}"))
+        .clone();
+    assert_eq!(reported["answer"]["text"], "SQLite", "{reported}");
+    assert_eq!(
+        reported["answer"]["settled_by"], "person-program",
+        "{reported}"
+    );
+
+    // A release without this route reads the answer as it reads any
+    // program's: it parses and never counts as verified.
+    previous_release_reads_open(&serde_json::to_vec(&stored).unwrap());
+
+    // Closed: a second program answer is refused.
+    let before = env.snapshot();
+    let again = env.program(&q, "Postgres");
+    assert_refused(&env, &before, &again, "id", "a second answer");
+}
+
+#[test]
+fn a_label_the_content_does_not_offer_is_refused_naming_the_labels() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let q = env.raise_content(
+        RAISER,
+        &attempt,
+        &content_of(&["SQLite", "Postgres", "zero\u{200b}width"]),
+    );
+    for label in ["MySQL", "sqlite", "SQLite ", "zerowidth", ""] {
+        let message = refused_option(&env, &q, label, label);
+        assert!(
+            message.contains("it offers 'SQLite', 'Postgres', 'zero\\u{200b}width'"),
+            "{label:?}: {message}"
+        );
+    }
+    assert_eq!(need(&env.raised(RAISER), &q)["state"], "open");
+}
+
+#[test]
+fn content_that_gives_no_options_is_refused_saying_why() {
+    const MISSING: &str = "no content is stored for it on this host";
+    const UNREADABLE: &str = "its stored content can't be read";
+    const MISMATCH: &str = "its stored content doesn't match the digest";
+    const NO_OPTIONS: &str = "its stored content offers no options";
+
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let good = content_of(&["SQLite", "Postgres"]);
+    // koto refuses to raise a person's question without a digest today; a
+    // record that has none is made by hand.
+    let bare = env.raise_with_digest(RAISER, &attempt, &good);
+    env.edit_record(&bare, |s| {
+        s.as_object_mut().unwrap().remove("packet").unwrap();
+    });
+    let mut cases: Vec<(&str, Rec, &str)> = vec![
+        ("raised without content", bare, MISSING),
+        (
+            "content never written",
+            env.raise_with_digest(RAISER, &attempt, &good),
+            MISSING,
+        ),
+    ];
+
+    let folder = env.raise_with_digest(RAISER, &attempt, &good);
+    std::fs::create_dir_all(env.content_path(&folder)).unwrap();
+    cases.push(("a folder in the content's place", folder, UNREADABLE));
+
+    // The label asked for is offered by the bytes that don't match.
+    let swapped = env.raise_content(RAISER, &attempt, &content_of(&["Postgres", "MySQL"]));
+    std::fs::write(env.content_path(&swapped), &good).unwrap();
+    cases.push(("other content than it was raised with", swapped, MISMATCH));
+
+    // Content whose bytes match the digest and don't read as options.
+    for (case, content, why) in [
+        ("not JSON", b"SQLite".to_vec(), UNREADABLE),
+        (
+            "an option with no label",
+            serde_json::to_vec(&json!({
+                "question": "q", "options": [{"label": "SQLite"}, {"reason": "r"}],
+            }))
+            .unwrap(),
+            UNREADABLE,
+        ),
+        (
+            "options that aren't a list",
+            serde_json::to_vec(&json!({"question": "q", "options": "SQLite"})).unwrap(),
+            UNREADABLE,
+        ),
+        (
+            "no question",
+            serde_json::to_vec(&json!({"options": [{"label": "SQLite"}]})).unwrap(),
+            UNREADABLE,
+        ),
+        (
+            "no options",
+            serde_json::to_vec(&json!({"question": "q"})).unwrap(),
+            NO_OPTIONS,
+        ),
+        ("an empty list of options", content_of(&[]), NO_OPTIONS),
+    ] {
+        let q = env.raise_with_digest(RAISER, &attempt, &content);
+        let path = env.content_path(&q);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, &content).unwrap();
+        cases.push((case, q, why));
+    }
+
+    for (case, q, why) in cases {
+        let message = refused_option(&env, &q, "SQLite", case);
+        assert!(message.contains(why), "{case}: {message}");
+        for other in [MISSING, UNREADABLE, MISMATCH, NO_OPTIONS] {
+            assert_eq!(message.contains(other), other == why, "{case}: {message}");
+        }
+        assert_eq!(need(&env.raised(RAISER), &q)["state"], "open", "{case}");
+    }
+}
+
+#[test]
+fn a_blank_or_oversized_label_the_content_offers_is_refused() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let long = "x".repeat(4 * 1024 + 1);
+    let q = env.raise_content(RAISER, &attempt, &content_of(&["SQLite", " ", &long]));
+    for label in [" ", long.as_str()] {
+        let message = refused_option(&env, &q, label, "a blank or oversized label");
+        assert!(message.contains("blank or larger than"), "{message}");
+    }
+    assert_eq!(env.program(&q, "SQLite").code, 0);
+}
+
+#[test]
+fn options_in_the_record_are_the_only_ones_a_program_answers_by() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let other = content_of(&["SQLite", "yes"]);
+
+    // The record's options win over content that matches its digest and
+    // offers another label.
+    let q = env.raise(RAISER, "Ship it?", "ship", &attempt);
+    env.edit_record(&q, |s| s["packet"] = json!(digest_of(&other)));
+    std::fs::write(env.content_path(&q), &other).unwrap();
+    let message = refused_option(&env, &q, "SQLite", "a label only the content offers");
+    assert!(message.contains("it offers 'yes', 'no'"), "{message}");
+    let out = env.program(&q, "yes");
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(out.json()["meaning"], "confirmed", "{}", out.all());
+
+    // Options in the record that this koto can't read don't fall back to
+    // the content.
+    let q = env.raise_content(RAISER, &attempt, &other);
+    env.edit_record(&q, |s| s["options"] = json!([{"label": "SQLite"}]));
+    let message = refused_option(&env, &q, "SQLite", "unreadable options in the record");
+    assert!(
+        message.contains("options this version of koto can't read"),
+        "{message}"
+    );
+}
+
+#[test]
+fn the_other_checks_hold_for_a_question_with_options_only_in_its_content() {
+    let env = Env::new();
+    env.init(ANSWERER);
+    let attempt = env.attempt(RAISER);
+    let content = content_of(&["SQLite", "Postgres"]);
+    let q = env.raise_content(RAISER, &attempt, &content);
+    let withdrawn = env.raise_content(RAISER, &attempt, &content);
+    env.run_strings(&Env::withdraw_args(&withdrawn));
+    let lead = env.anchor(HARNESS_ID);
+    let before = env.snapshot();
+
+    // An agent session is refused before anything is read: a question that
+    // doesn't exist gets the same refusal.
+    let nowhere = Rec {
+        session: "no-such-session".to_string(),
+        ..q.clone()
+    };
+    for (envs, field) in [
+        ([("CLAUDE_CODE_SESSION_ID", HARNESS_ID)], "harness"),
+        ([("KOTO_ANCHOR", lead.as_str())], "anchor"),
+    ] {
+        for target in [&q, &nowhere] {
+            let out = env.program_env(&envs, target, PROGRAM, "SQLite");
+            assert_refused(&env, &before, &out, field, field);
+        }
+    }
+    let out = env.program(&withdrawn, "SQLite");
+    assert_refused(&env, &before, &out, "id", "a withdrawn question");
+    let out = env.run(&Env::program_args(&q, "person:someone", PROGRAM, "SQLite"));
+    assert_refused(&env, &before, &out, "by", "another person");
+    assert_eq!(need(&env.raised(RAISER), &q)["state"], "open");
+}
+
+#[test]
+fn a_successor_holds_the_answer_to_a_question_whose_content_its_raiser_holds() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let q = env.raise_content(RAISER, &attempt, &content_of(&["SQLite", "Postgres"]));
+    env.init_env("succ", &[], &["--continues", RAISER, "--supersede"]);
+
+    let out = env.program(&q, "Postgres");
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(out.json()["session"], "succ", "{}", out.all());
+    assert_eq!(env.history(&q)["open"], false);
+}
+
+#[test]
+fn two_program_answers_by_content_options_race() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    for round in 0..5 {
+        let q = env.raise_content(RAISER, &attempt, &content_of(&["SQLite", "Postgres"]));
+        let (a, b) = race_at_marker(
+            &env,
+            &q,
+            &Env::program_strings(&q, "SQLite"),
+            &Env::program_strings(&q, "Postgres"),
+            round,
+        );
+        one_winner(&env, &q, a, b, round);
+    }
+}
