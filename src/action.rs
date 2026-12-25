@@ -1334,6 +1334,14 @@ mod tests {
         // The reader wakes for these bytes, finds nothing to add them to
         // and ends, though the stream is still open.
         feed.write_all(b" after").unwrap();
+        let limit = std::time::Instant::now() + Duration::from_secs(10);
+        while !reader.thread.is_finished() {
+            assert!(
+                std::time::Instant::now() < limit,
+                "the reader still has its slot and waits for more"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
         reader.thread.join().unwrap();
         assert!(lock_slot(&reader.slot).is_none());
         assert_eq!(text.as_str(), "before");
