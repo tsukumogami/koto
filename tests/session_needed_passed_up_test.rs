@@ -2241,7 +2241,7 @@ fn an_open_item_beside_an_unchecked_answer_keeps_the_path() {
     gone(&env, "other");
     let open = open.unwrap();
     assert_eq!(needed(&env, "worker"), kept(&open));
-    env.person(&open, "worker");
+    dismiss(&env, &open, "worker");
     assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
 
     // A run in `worker`'s directory that nobody finished.
