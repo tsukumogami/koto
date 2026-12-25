@@ -2141,34 +2141,8 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // is readable, whatever the two answers' times.
     let mut basis = basis;
     if person && outcome == "answered" {
-        if let Some(prev) =
-            crate::decisions::questions::person_in_effect(&index, backend, &question.session.id, id)
-        {
-            let cited = basis
-                .iter()
-                .any(|c| c.session == prev.session.name && c.id == prev.id);
-            if !cited {
-                if basis.len() >= body::MAX_LIST_ENTRIES {
-                    refuse(
-                        COMMAND,
-                        &DecisionError::invalid(
-                            "basis",
-                            format!(
-                                "this answer replaces {}:{} and cites it, so it takes at most {} \
-                                 more --basis entries",
-                                prev.session.name,
-                                prev.id,
-                                body::MAX_LIST_ENTRIES - 1
-                            ),
-                        ),
-                    );
-                }
-                basis.push(BasisRef {
-                    session: prev.session.name.clone(),
-                    id: prev.id.clone(),
-                });
-            }
-        }
+        cite_replaced(backend, &index, &question, &mut basis)
+            .unwrap_or_else(|e| refuse(COMMAND, &e));
     }
     let target = Target {
         name: name.to_string(),
@@ -2462,6 +2436,13 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             if let Some(e) = closed_now(backend, &index, &question, what) {
                 return Err(e);
             }
+        }
+        // On a question with no options on its record, a person's own answer
+        // at a prompt replaces one given through a program.
+        let mut basis = basis;
+        if replaces {
+            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            cite_replaced(backend, &index, &question, &mut basis)?;
         }
         let time = crate::engine::types::now_iso8601();
         let (attestation, unsigned) = match (&signing, &verified) {
@@ -3336,6 +3317,48 @@ fn check_closing(
             refuse(COMMAND, &DecisionError::invalid("basis", m));
         }
     }
+}
+
+/// Add to `basis` the person answer in effect on `question` as `index` reads
+/// it, which the answer being written replaces. Nothing to add when there is
+/// none or `basis` already names it; refused when `basis` has no room for it.
+fn cite_replaced(
+    backend: &Backend,
+    index: &Index,
+    question: &DecisionBody,
+    basis: &mut Vec<BasisRef>,
+) -> Result<(), DecisionError> {
+    let Some(prev) = crate::decisions::questions::person_in_effect(
+        index,
+        backend,
+        &question.session.id,
+        &question.id,
+    ) else {
+        return Ok(());
+    };
+    if basis
+        .iter()
+        .any(|c| c.session == prev.session.name && c.id == prev.id)
+    {
+        return Ok(());
+    }
+    if basis.len() >= body::MAX_LIST_ENTRIES {
+        return Err(DecisionError::invalid(
+            "basis",
+            format!(
+                "this answer replaces {}:{} and cites it, so it takes at most {} more --basis \
+                 entries",
+                prev.session.name,
+                prev.id,
+                body::MAX_LIST_ENTRIES - 1
+            ),
+        ));
+    }
+    basis.push(BasisRef {
+        session: prev.session.name.clone(),
+        id: prev.id.clone(),
+    });
+    Ok(())
 }
 
 /// The closed-need refusal, on field `id`, when `question` has an entry in
