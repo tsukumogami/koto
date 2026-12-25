@@ -796,6 +796,9 @@ Run them:
 # One skill
 scripts/run-evals.sh your-new-skill
 
+# Only the evals you name
+scripts/run-evals.sh your-new-skill init-with-the-right-template
+
 # Every skill that has evals
 scripts/run-evals.sh --all
 

@@ -98,6 +98,9 @@ Run evals after modifying any skill content (`SKILL.md`, reference files, or eva
 # Run evals for one skill
 scripts/run-evals.sh koto-user
 
+# Run only the named evals of a skill
+scripts/run-evals.sh koto-user session-init-first-cycle hierarchy-temporal-blocking
+
 # Run evals for all skills
 scripts/run-evals.sh --all
 
@@ -110,7 +113,15 @@ scripts/run-evals.sh --validate koto-user
 
 The script spawns a single `claude -p` session per skill that runs with-skill and without-skill agents for each eval, then grades against assertions.
 
-Every eval named in `evals.json` must come back graded: a run where any eval has no grade exits 2 (or 1, listing the ungraded evals, when an assertion also failed), a suite with no evals is refused with exit 3, and `--all` names each skill under its cause and exits with the most severe one. The nested session runs from the repo root with `--permission-mode acceptEdits --allowedTools Bash` and a per-run scratch directory, whatever the host's default mode, and on the model `EVAL_MODEL` names (sonnet when unset), passed as `--model` and printed in the run header, never the host's default model; its transcript is kept as `runner_session.jsonl` in the iteration directory. A session that stopped in plan mode or had every command denied exits 4 with the mode in effect. The script refuses (exit 5) to start a session from a checkout under `~/.claude`, where Claude Code denies writes; run it from a checkout elsewhere. `scripts/run-evals_test.sh` tests the runner against a stub `claude`.
+An eval is chosen by its name in `evals.json`, or `eval-<id>` when it has none; a name the skill doesn't have is refused before a session starts. The iteration directory keeps the chosen list, and `--validate` checks against that list.
+
+At most four agents work at once; `EVAL_MAX_AGENTS=<n>` sets another limit, a whole number of 1 or more. The script sets it as `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`, past which Claude Code refuses to start another agent, and tells the session the number too. The limit isn't enforced everywhere: Claude Code before 2.1.217 doesn't know the variable, so there the session is only asked; a settings file that sets the variable to another value wins; forks and resumed agents count but are never refused; and a `claude` that a shell command starts isn't counted.
+
+`EVAL_EXTRA_INSTRUCTIONS=<file>` names a text file with extra instructions for every agent of the run, such as which folders to stay in. The script puts the text into the session's prompt and asks the session to put it, word for word, at the top of every agent's prompt. That is a request, not a guarantee: the session writes those prompts, and nothing enforces or checks that the text is in them. The session is told to follow the text too. The script refuses to start a session when the variable is set but names no file, or the file is missing, unreadable or empty.
+
+Before the session starts, the script prints a run header with the model, the commit, the folder, the chosen evals, the limit, whether extra instructions are used, and whether tracked files have uncommitted changes (untracked files aren't looked at). It's kept as `run_header.txt` in the iteration directory, and `--validate` prints it again.
+
+Every chosen eval must come back graded: a run where any of them has no grade exits 2 (or 1, listing the ungraded evals, when an assertion also failed), a suite with no evals is refused with exit 3, and `--all` names each skill under its cause and exits with the most severe one. The nested session runs from the repo root with `--permission-mode acceptEdits --allowedTools Bash` and a per-run scratch directory, whatever the host's default mode, and on the model `EVAL_MODEL` names (sonnet when unset), passed as `--model` and printed in the run header, never the host's default model; its transcript is kept as `runner_session.jsonl` in the iteration directory. A session that stopped in plan mode or had every command denied exits 4 with the mode in effect. The script refuses (exit 5) to start a session from a checkout under `~/.claude`, where Claude Code denies writes; run it from a checkout elsewhere. `scripts/run-evals_test.sh` tests the runner against a stub `claude`.
 
 **Include eval results in the PR description** when submitting skill changes. Use this format:
 

@@ -23,9 +23,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-# The runner's default model is under test, so a caller's EVAL_MODEL must not
-# leak in; the cases that set one do it themselves.
-unset EVAL_MODEL
+# The runner's defaults are under test, so a caller's settings must not leak in;
+# the cases that set one do it themselves.
+unset EVAL_MODEL EVAL_MAX_AGENTS EVAL_EXTRA_INSTRUCTIONS CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS
 
 pass=0
 fail=0
@@ -48,6 +48,7 @@ mode = modes.get(skill, "pass")
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write(json.dumps({"skill": skill, "argv": args, "cwd": os.getcwd(),
                           "tmpdir": os.environ.get("TMPDIR"),
+                          "max_agents": os.environ.get("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"),
                           "koto_home": os.environ.get("KOTO_HOME"),
                           "koto_home_exists": os.path.isdir(os.environ.get("KOTO_HOME", "")),
                           "koto_session_names": sorted(n for n in os.environ if n.startswith("KOTO_SESSION")),
@@ -318,6 +319,253 @@ else not_ok "--prep-only starts no session" "$OUT"; fi
 run_runner "" --validate skill-a
 if [ ! -s "$STUB_LOG" ] && [ "$RC" -eq 2 ]; then ok "--validate starts no session and fails an ungraded iteration"
 else not_ok "--validate starts no session and fails an ungraded iteration (exit $RC)" "$OUT"; fi
+
+# --- choosing evals by name --------------------------------------------------
+SKILL_A_WORK="$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace"
+# latest <workspace>: its newest iteration directory.
+latest() {
+  local n=1
+  while [ -d "$1/iteration-$((n + 1))" ]; do n=$((n + 1)); done
+  echo "$1/iteration-$n"
+}
+# evals_in <iteration>: the evals it has a directory for, on one line.
+evals_in() { (cd "$1" && for d in */; do printf '%s ' "${d%/}"; done); }
+# last_logged <key>: what the stub recorded under that key for the last session.
+last_logged() { python3 -c 'import json,sys
+print(json.loads(open(sys.argv[1]).readlines()[-1])[sys.argv[2]])' "$STUB_LOG" "$1"; }
+# prompt: what the last session was asked.
+prompt() { python3 -c 'import json,sys
+a = json.loads(open(sys.argv[1]).readlines()[-1])["argv"]
+print(a[a.index("-p") + 1])' "$STUB_LOG"; }
+prompt_has() { grep -q -- "$1" <<<"$(prompt)"; } # pattern
+no_session() { # name
+  if [ ! -s "$STUB_LOG" ]; then ok "$1 starts no session"
+  else not_ok "$1 starts no session"; fi
+}
+
+run_runner "skill-a:pass" skill-a second
+expect_rc "a run with one chosen eval passes" 0
+PREPARED=$(evals_in "$(latest "$SKILL_A_WORK")")
+if [ "$PREPARED" = "second " ]; then ok "only the chosen eval is prepared"
+else not_ok "the runner runs every eval of a skill or none: 'second' was chosen, prepared: $PREPARED"; fi
+if prompt_has '^- second: TIER' && ! prompt_has '^- first: TIER'; then
+  ok "the session is given the chosen eval alone"
+else not_ok "the session is given the chosen eval alone"; fi
+LISTED=$(python3 -c 'import json,sys; print(*[e["name"] for e in json.load(open(sys.argv[1]))["evals"]])' \
+  "$(latest "$SKILL_A_WORK")/evals.json" 2>/dev/null)
+if [ "$LISTED" = second ] && prompt_has "The evals to run are at: $(latest "$SKILL_A_WORK")/evals.json"; then
+  ok "the list the session reads holds the chosen eval alone"
+else not_ok "the list the session reads holds the chosen eval alone: '$LISTED'"; fi
+expect_out "the chosen eval is all that was expected" "Evals expected: 1$"
+
+run_runner "" --validate skill-a
+expect_rc "--validate after a run with chosen evals passes" 0
+expect_out "--validate expects the chosen evals" "Evals expected: 1$"
+
+# An iteration from before the list was kept is checked against the suite.
+rm -f "$(latest "$SKILL_A_WORK")/evals.json"
+run_runner "" --validate skill-a
+expect_rc "--validate of an iteration without a list wants the whole suite" 2
+expect_out "the whole suite is expected there" "Evals expected: 2$"
+
+run_runner "skill-a:partial" skill-a second first second
+expect_rc "an ungraded chosen eval fails" 2
+expect_out "a repeated name counts once" "Evals expected: 2$"
+run_runner "" --validate skill-a
+expect_rc "--validate fails an ungraded chosen eval" 2
+
+BEFORE=$(latest "$SKILL_A_WORK")
+run_runner "skill-a:pass" skill-a second nope
+expect_rc "an unknown eval is refused" 1
+expect_out "the unknown eval is named" "skill-a has no eval named 'nope'"
+expect_out "the skill's evals are listed" "^  first$"
+no_session "an unknown eval"
+run_runner "" --prep-only skill-a nope
+expect_rc "--prep-only refuses an unknown eval" 1
+if [ "$(latest "$SKILL_A_WORK")" = "$BEFORE" ]; then ok "an unknown eval leaves no iteration behind"
+else not_ok "an unknown eval leaves no iteration behind"; fi
+
+run_runner "" --prep-only skill-a first
+if [ "$RC" -eq 0 ] && [ "$(evals_in "$(latest "$SKILL_A_WORK")")" = "first " ]; then ok "--prep-only takes names"
+else not_ok "--prep-only takes names (exit $RC)"; fi
+
+run_runner "skill-a:pass,skill-b:pass" --all first
+expect_rc "--all with an eval name is a usage error" 1
+no_session "--all with an eval name"
+run_runner "" --validate skill-a first
+expect_rc "--validate with an eval name is a usage error" 1
+expect_out "--validate says where its evals come from" "checks the evals its run chose"
+
+# An eval with no name goes by eval-<id>, as its directory does.
+make_skill skill-unnamed
+echo '{"evals": [{"id": 7, "prompt": "do it"}, {"id": 8, "prompt": "do it"}]}' \
+  >"$WORK/plugins/stub-plugin/skills/skill-unnamed/evals/evals.json"
+run_runner "" skill-unnamed eval-8
+expect_rc "an eval without a name is chosen as eval-<id>" 0
+expect_out "only that one is expected" "Evals expected: 1$"
+rm -rf "$WORK/plugins/stub-plugin/skills/skill-unnamed"
+
+# bash 3.2, which macOS ships, looks for quotes in a heredoc inside $(...), so
+# one apostrophe in the prompt's text would keep the script from parsing there.
+APOSTROPHES=$(awk '/<<PROMPT$/{f=1} f && /\047/{print FNR": "$0} /^PROMPT$/{f=0; seen=1}
+  END{if (!seen) print "no prompt found"}' "$SCRIPT_DIR/run-evals.sh")
+if [ -z "$APOSTROPHES" ]; then ok "the prompt's text has no apostrophe"
+else not_ok "the prompt's text has no apostrophe" "$APOSTROPHES"; fi
+
+# --- the limit on agents ------------------------------------------------------
+run_runner "skill-a:pass" skill-a
+if [ "$(last_logged max_agents)" = 4 ]; then ok "with no EVAL_MAX_AGENTS, the session's limit is 4"
+else not_ok "with no EVAL_MAX_AGENTS, the session's limit is 4" "got $(last_logged max_agents)"; fi
+if prompt_has "at most 4 agents at once"; then ok "the session is told the default limit"
+else not_ok "the session is told the default limit"; fi
+expect_out "the header names the default limit" "^  Agents at once: 4$"
+
+export EVAL_MAX_AGENTS=2
+run_runner "skill-a:pass" skill-a
+if [ "$RC" -eq 0 ] && [ "$(last_logged max_agents)" = 2 ]; then ok "EVAL_MAX_AGENTS reaches the session"
+else not_ok "EVAL_MAX_AGENTS reaches the session (exit $RC)" "got $(last_logged max_agents)"; fi
+if prompt_has "at most 2 agents at once"; then ok "the session is told the given limit"
+else not_ok "the session is told the given limit"; fi
+expect_out "the header names the given limit" "^  Agents at once: 2$"
+
+for bad in 0 -1 two 2.5 "4 x" 007; do
+  export EVAL_MAX_AGENTS="$bad"
+  run_runner "skill-a:pass" skill-a
+  expect_rc "EVAL_MAX_AGENTS='$bad' is refused" 1
+  expect_out "EVAL_MAX_AGENTS='$bad' is explained" "EVAL_MAX_AGENTS must be a whole number"
+  no_session "EVAL_MAX_AGENTS='$bad'"
+done
+# In a locale like this one, a range such as 0-9 also covers a fullwidth 4.
+# Without the locale bash falls back to C, and the check holds there anyway.
+export EVAL_MAX_AGENTS="４"
+OUT=$(export LC_ALL=en_US.UTF-8; run_runner "skill-a:pass" skill-a; echo "exit $RC") 2>/dev/null
+expect_out "a digit that isn't ASCII is refused" "^exit 1$"
+no_session "EVAL_MAX_AGENTS with a digit that isn't ASCII"
+export EVAL_MAX_AGENTS=007
+run_runner "skill-a:pass" --all
+expect_rc "--all refuses a bad EVAL_MAX_AGENTS" 1
+no_session "--all with a bad EVAL_MAX_AGENTS"
+unset EVAL_MAX_AGENTS
+
+# --- extra instructions for the agents ----------------------------------------
+EXTRA="$WORK/extra.txt"
+# Characters a shell or a heredoc would change, to show the text goes unchanged.
+printf '%s\n' 'Stay in $HOME/`pwd`, "always".' '' '  - Use a \n as typed.' >"$EXTRA"
+
+run_runner "skill-a:pass" skill-a
+expect_out "the header says when there are no extra instructions" "^  Extra instructions: none$"
+if ! prompt_has "EXTRA INSTRUCTIONS"; then ok "a run without them doesn't mention them to the session"
+else not_ok "a run without them doesn't mention them to the session"; fi
+
+export EVAL_EXTRA_INSTRUCTIONS="$EXTRA"
+run_runner "skill-a:pass" skill-a
+expect_rc "a run with extra instructions passes" 0
+if python3 -c 'import sys
+sys.exit(open(sys.argv[2]).read() not in sys.argv[1])' "$(prompt)" "$EXTRA"; then
+  ok "the text reaches the session word for word"
+else not_ok "the text reaches the session word for word"; fi
+if prompt_has "Put that text, word for word, at the top of the prompt of every agent"; then
+  ok "the session is told to pass it to every agent"
+else not_ok "the session is told to pass it to every agent"; fi
+expect_out "the header names the file" "^  Extra instructions: $EXTRA"
+expect_out "the header says they aren't enforced" "^  Extra instructions: .*asked to pass them on.*not enforced"
+
+run_runner "skill-a:pass,skill-b:pass" --all
+if [ "$(grep -c 'Put that text, word for word' "$STUB_LOG")" -eq 2 ]; then
+  ok "--all gives them to every skill's session"
+else not_ok "--all gives them to every skill's session"; fi
+
+# A file named relative to the caller's folder is found, though the session
+# itself starts in the repo root.
+OUT=$(cd "$WORK" && export STUB_LOG && : >"$STUB_LOG" && EVAL_EXTRA_INSTRUCTIONS=extra.txt HOME="$WORK/home" \
+  PATH="$WORK/bin:$PATH" RUN_EVALS_PLUGINS_DIR="$WORK/plugins" "$SCRIPT_DIR/run-evals.sh" skill-a 2>&1)
+if prompt_has "Use a .n as typed"; then ok "a relative path is taken from the caller's folder"
+else not_ok "a relative path is taken from the caller's folder" "$OUT"; fi
+
+refused_extra() { # name file reason
+  local before
+  before=$(latest "$SKILL_A_WORK")
+  for target in skill-a --all; do
+    export EVAL_EXTRA_INSTRUCTIONS="$2"
+    run_runner "skill-a:pass" "$target"
+    expect_rc "$1 is refused ($target)" 1
+    expect_out "$1 is explained ($target)" "EVAL_EXTRA_INSTRUCTIONS.*$3"
+    no_session "$1 ($target)"
+  done
+  if [ "$(latest "$SKILL_A_WORK")" = "$before" ]; then ok "$1 leaves no iteration behind"
+  else not_ok "$1 leaves no iteration behind"; fi
+}
+: >"$WORK/empty.txt"
+printf ' \n\t\n' >"$WORK/blank.txt"
+printf 'not for you\n' >"$WORK/unreadable.txt"
+chmod 000 "$WORK/unreadable.txt"
+refused_extra "a missing file" "$WORK/no-such.txt" "no such file"
+refused_extra "a folder" "$WORK/home" "no such file"
+refused_extra "an empty file" "$WORK/empty.txt" "is empty"
+refused_extra "a blank file" "$WORK/blank.txt" "is empty"
+# A variable meant to name a file, but set to nothing, must not run without it.
+refused_extra "an empty EVAL_EXTRA_INSTRUCTIONS" "" "names no file"
+if [ -r "$WORK/unreadable.txt" ]; then echo "skip an unreadable file: this user can read any file"
+else refused_extra "an unreadable file" "$WORK/unreadable.txt" "can't be read"; fi
+unset EVAL_EXTRA_INSTRUCTIONS
+
+run_runner "" --help
+expect_out "usage names EVAL_EXTRA_INSTRUCTIONS" "^  EVAL_EXTRA_INSTRUCTIONS"
+expect_out "usage says they aren't enforced" "nothing enforces"
+
+# --- the run header -----------------------------------------------------------
+# A repository of the test's own, so the test can change a tracked file.
+REPO="$WORK/repo"
+mkdir -p "$REPO/scripts" "$REPO/plugins"
+REPO=$(cd "$REPO" && pwd)
+cp "$SCRIPT_DIR/run-evals.sh" "$SCRIPT_DIR/classify-eval-session.py" "$REPO/scripts/"
+cp -R "$WORK/plugins/stub-plugin" "$REPO/plugins/"
+rm -rf "$REPO"/plugins/stub-plugin/skills/*/evals/workspace
+echo 'workspace/' >"$REPO/.gitignore"
+repo_git() {
+  HOME="$WORK/home" GIT_CONFIG_NOSYSTEM=1 git -C "$REPO" -c user.name=t -c user.email=t@example.invalid "$@"
+}
+repo_git init -q
+repo_git add -A
+repo_git commit -q -m suite
+REPO_HEAD=$(repo_git rev-parse HEAD)
+run_in_repo() { # args...: like run_runner, with the runner and suite in $REPO
+  export STUB_LOG="$WORK/stub.log"
+  : >"$STUB_LOG"
+  OUT=$(HOME="$WORK/home" GIT_CONFIG_NOSYSTEM=1 PATH="$WORK/bin:$PATH" "$REPO/scripts/run-evals.sh" "$@" 2>&1)
+  RC=$?
+}
+
+run_in_repo skill-a second
+expect_out "the header names the commit" "^  Commit: $REPO_HEAD$"
+expect_out "the header names the folder" "^  Folder: $REPO$"
+expect_out "a clean checkout is called clean" "^  Uncommitted changes: none in tracked files$"
+expect_out "the header names the chosen evals" "^  Evals: 1 of 2 \(second\)$"
+
+echo "changed" >>"$REPO/plugins/stub-plugin/skills/skill-a/SKILL.md"
+run_in_repo skill-a
+expect_out "uncommitted changes are reported" "^  Uncommitted changes: yes, in 1 tracked file"
+expect_out "a run of every eval says so" "^  Evals: all 2$"
+HEADER_AT=$(printf '%s\n' "$OUT" | grep -n '^  Commit: ' | head -n1 | cut -d: -f1)
+SESSION_AT=$(printf '%s\n' "$OUT" | grep -n 'stub session for' | head -n1 | cut -d: -f1)
+if [ -n "$HEADER_AT" ] && [ -n "$SESSION_AT" ] && [ "$HEADER_AT" -lt "$SESSION_AT" ]; then
+  ok "the header comes before the session"
+else not_ok "the header comes before the session"; fi
+
+# A result is kept, so what it measured is kept with it.
+run_in_repo --validate skill-a
+expect_out "--validate names the commit the run measured" "^  Commit: $REPO_HEAD$"
+expect_out "--validate says the checkout was changed" "^  Uncommitted changes: yes"
+
+mv "$REPO/.git" "$REPO/not-git"
+run_in_repo skill-a
+expect_out "a commit that can't be read is called unknown" "^  Commit: unknown"
+expect_out "changes that can't be read are not called clean" "^  Uncommitted changes: unknown"
+mv "$REPO/not-git" "$REPO/.git"
+
+run_runner "" --help
+expect_out "usage names the evals" "<skill-name> \[<eval>\.\.\.\]"
+expect_out "usage names EVAL_MAX_AGENTS and its default" "EVAL_MAX_AGENTS .*default: 4"
 
 # --- a checkout under ~/.claude -------------------------------------------
 fake_home="$WORK/claude-home"
