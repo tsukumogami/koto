@@ -190,6 +190,12 @@ to `0.9.x`).
   `request_store.stale_dispatch_timeout_seconds` (600 by default) is shorter
   than that. And while the bucket can't be read, `koto session hierarchy` can
   show an import's source as migrated for that long.
+  `koto session import` on another host can now accept a session while a tick
+  that submitted no evidence is running a script that has only read context:
+  such a read no longer counts as a write waiting to be pushed. That tick then
+  ends in `session_migrated`, and the importing host evaluates the gate again,
+  so the script can run on both. The import was already accepted when the
+  script read nothing.
   The spool isn't pruned and is read whole when a visit ends. Reads koto makes
   itself (gates, result maps, deciders) stay in the log, logs already written
   read as before, and the feed's `schema_version` stays 1, since no field or
