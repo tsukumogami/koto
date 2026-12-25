@@ -138,7 +138,10 @@ const REPLACEMENT_FILE: &str = "context-reads.jsonl.tmp";
 const SUM_AT: u64 = 8 * 1024 * 1024;
 
 /// How long an append waits for the file, and a visit's end for the
-/// directory. Both are held for milliseconds, unless their holder stopped.
+/// directory. The file is held for milliseconds, unless its holder stopped. A
+/// visit's end holds the directory until its records are in the run journal,
+/// which can take seconds when the journal is locked; another visit's end that
+/// gives up meanwhile leaves its reads to be written as late.
 #[cfg(unix)]
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -337,10 +340,12 @@ pub fn append(session_dir: &Path, timestamp: &str, payload: &EventPayload) -> an
     file.write_all(line.as_bytes())?;
     #[cfg(unix)]
     {
-        let size = file.metadata().map_or(0, |m| m.len());
+        // Where this line ends, not the file: appends run side by side, and
+        // exactly one of them is the one that passes the multiple.
+        let end = std::io::Seek::stream_position(&mut file).unwrap_or(0);
         // The lock goes with the file, before the sum asks for it.
         drop(file);
-        if size.saturating_sub(line.len() as u64) / SUM_AT != size / SUM_AT {
+        if end.saturating_sub(line.len() as u64) / SUM_AT != end / SUM_AT {
             // The read is recorded: a sum that fails is tried again at the
             // next multiple.
             let _ = sum_lines(session_dir);

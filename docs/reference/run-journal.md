@@ -1034,13 +1034,17 @@ already counted, so never add it to a visit's numbers. That happens when:
   couldn't be flushed to disk after them. koto then treats the records as not
   written, and the next visit's end writes the reads again.
 
-As long as the clock isn't set back, no read is in two visits' own counts.
+When koto of this version ends every visit, on hosts whose clocks agree and
+aren't set back, no read is in two visits' own counts. Otherwise a read made
+right at a visit's end can be in both: an older koto counts it in the visit
+that ended and leaves it for the next one, and so can a host whose clock is
+ahead when it couldn't take the reads out.
 
 ### `context_reads`
 
 | Field | Type | Present | Description |
 |-------|------|---------|-------------|
-| `koto.state` | string | except on the overflow record of late reads | The state of the visit, as its reads name it. On a record of late reads, the state they were made in. |
+| `koto.state` | string | except on the overflow record of late reads | The state of the visit, as its first read names it. A read that began just before the visit did can name the state before. On a record of late reads, the state they were made in. |
 | `koto.context.key` | string | except on the overflow record | The key's name, verbatim, when it has the name shape; otherwise (any key outside the name shape, such as one longer than 128 bytes or one with a space or a non-ASCII character) its digest, computed as for [Rule ids](#rule-ids). |
 | `koto.context.reader` | string | except on the overflow record | Who read it: `gate`, `cli`, `result` or `decider`. A value outside the name shape is written as its digest. |
 | `koto.context.access` | string | except on the overflow record | `content` for a read that fetched the content, `presence` for one that asked only whether the key exists. A value outside the name shape is written as its digest. |

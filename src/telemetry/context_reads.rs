@@ -23,7 +23,7 @@
 //! late count can hold reads that were already counted.
 //!
 //! A visit writes at most [`MAX_TUPLES`] records and one for the overflow,
-//! however long it is. Of the log only the lines whose type word is
+//! however long it is, and its end at most as many again for late reads. Of the log only the lines whose type word is
 //! `context_read` are parsed.
 //!
 //! A read from another agent session is logged in the reader's anchor, not
