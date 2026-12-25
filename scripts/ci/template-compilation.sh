@@ -14,6 +14,10 @@
 # is no koto binary to compile with.
 set -euo pipefail
 
+# The caller's koto settings win over a scratch HOME and could point koto at
+# a real bucket. tests/script_koto_env.rs keeps this before the first koto run.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
+
 koto="${CARGO_TARGET_DIR:-target}/release/koto"
 if [ ! -x "$koto" ]; then
   echo "::error::no koto binary at $koto; run cargo build --release first"

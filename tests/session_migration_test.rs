@@ -846,6 +846,24 @@ fn import_refuses_a_manifest_key_that_is_not_a_valid_context_key() {
     src.assert_refused_naming("../escape");
 }
 
+/// koto keeps the display folder's key on one machine, and a disk that
+/// ignores letter case would take this one for it.
+#[test]
+fn import_refuses_a_manifest_key_that_respells_a_display_key() {
+    let mut src = TamperedSource::new();
+    let bytes = b"/some/folder".to_vec();
+    src.manifest["keys"]["Workflows/Publish-Location"] = serde_json::json!({
+        "created_at": "2026-01-01T00:00:00Z",
+        "size": bytes.len(),
+        "hash": sha256_hex(&bytes),
+    });
+    src.put_manifest();
+    src.s3
+        .put(&src.source_key("ctx/Workflows/Publish-Location"), &bytes);
+
+    src.assert_refused_naming("Workflows/Publish-Location");
+}
+
 /// A key whose bytes were changed after its manifest entry was written,
 /// keeping the size, fails the SHA-256 check.
 #[test]
@@ -1990,6 +2008,22 @@ fn relocate_leaves_the_marker_where_it_is() {
 /// `init_state_file` pushes the compiled template its
 /// `workflow_initialized` event records, absolute or relative to the
 /// session directory, and pushes none when it records none.
+/// The bytes of a small compiled template named `name`, and a header for
+/// session `id` that records their hash.
+fn template_and_header(name: &str, id: &str) -> (Vec<u8>, koto::engine::types::StateFileHeader) {
+    let template = serde_json::json!({
+        "format_version": 1,
+        "name": name,
+        "version": "1.0",
+        "initial_state": "done",
+        "states": {"done": {"directive": "Done.", "terminal": true}},
+    });
+    let bytes = template.to_string().into_bytes();
+    let mut header = header_of(id);
+    header.template_hash = sha256_hex(&bytes);
+    (bytes, header)
+}
+
 #[test]
 fn init_pushes_the_compiled_template_it_records() {
     let s3 = FakeS3::start(BUCKET);
@@ -1997,28 +2031,36 @@ fn init_pushes_the_compiled_template_it_records() {
     let base = tmp.path().join("sessions");
     let backend = backend_on(&s3, &base, "pfx");
 
-    let compiled = tmp.path().join("compiled.json");
-    std::fs::write(&compiled, b"top template").unwrap();
+    // Each session has its template under a content-hash name of its own.
+    let own = format!("{}.json", "a".repeat(64));
+    let (top, header) = template_and_header("top", "top");
+    for name in ["top", "other"] {
+        std::fs::create_dir_all(base.join(name)).unwrap();
+        std::fs::write(base.join(name).join(&own), &top).unwrap();
+    }
+    let events = vec![initialized(&own)];
     backend
-        .init_state_file(
-            "top",
-            header_of("top"),
-            vec![initialized(compiled.to_str().unwrap())],
-        )
+        .init_state_file("top", header, events.clone())
         .unwrap();
     assert_eq!(
         s3.object("pfx/top/template.json").as_deref(),
-        Some(&b"top template"[..])
+        Some(&top[..])
     );
+    // The same file under a header that records another hash isn't sent.
+    backend
+        .init_state_file("other", header_of("other"), events)
+        .unwrap();
+    assert!(s3.object("pfx/other/template.json").is_none());
 
     std::fs::create_dir_all(base.join("kid")).unwrap();
-    std::fs::write(base.join("kid").join("own.json"), b"kid template").unwrap();
+    let (kid, header) = template_and_header("kid", "kid");
+    std::fs::write(base.join("kid").join(&own), &kid).unwrap();
     backend
-        .init_state_file("kid", header_of("kid"), vec![initialized("own.json")])
+        .init_state_file("kid", header, vec![initialized(&own)])
         .unwrap();
     assert_eq!(
         s3.object("pfx/kid/template.json").as_deref(),
-        Some(&b"kid template"[..])
+        Some(&kid[..])
     );
 
     backend

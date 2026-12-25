@@ -954,6 +954,36 @@ fn session_needed_clears_an_older_kotos_fence_whose_successor_exists() {
     assert!(!said.contains("supersede"), "{said}");
 }
 
+/// A fence whose successor's name isn't one koto gives a session is
+/// undecided, and nothing is looked up under that name: the answer is the
+/// same whether or not a folder is there, and suggests no command.
+#[test]
+fn session_needed_looks_nothing_up_under_a_fence_name_that_isnt_a_sessions() {
+    let env = Env::new();
+    a_settled_handover(&env);
+    std::fs::remove_file(env.record("coord")).unwrap();
+    std::fs::remove_file(env.sessions().join("coord/ctx/koto/superseded-by")).unwrap();
+    let path = env.sessions().join("coord/koto-coord.state.jsonl");
+    let log = std::fs::read_to_string(&path).unwrap();
+    let named = log.replace(r#""by":"coord-s2""#, r#""by":"../../outside""#);
+    assert_ne!(named, log, "the fence names coord-s2");
+    std::fs::write(&path, named).unwrap();
+
+    let absent = env.needed();
+    std::fs::create_dir_all(env.sessions().join("../../outside")).unwrap();
+    let present = env.needed();
+    for out in [&absent, &present] {
+        assert_eq!(out.code, 2, "{}\n{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("isn't a name koto gives a session"),
+            "{}",
+            out.stderr
+        );
+        assert!(!out.stderr.contains("koto init"), "{}", out.stderr);
+    }
+    assert_eq!(absent.stderr, present.stderr);
+}
+
 /// The `copies` ties `koto session replace coord-s2` refuses with, by area.
 fn copies_ties(out: &Out) -> Vec<String> {
     let refusal: Value = serde_json::from_str(out.stdout.trim())

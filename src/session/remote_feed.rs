@@ -55,7 +55,6 @@ use s3::serde_types::ListBucketResult;
 
 use crate::engine::types::{iso8601_at, parse_timestamp_to_systemtime};
 use crate::session::cloud::{is_workspace_prefix, marker_target_str, MIGRATED_MARKER};
-use crate::session::state_file_name;
 use crate::session::summary::{is_internal_name, SessionSummary, MAX_SUMMARY_BYTES, SUMMARY_FILE};
 use crate::session::sync_stamp::normalize_etag;
 use crate::session_view::sanitize_capped;
@@ -369,14 +368,13 @@ fn fan_out<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
 enum Fetched {
     /// The whole body, no longer than the cap.
     Body(Vec<u8>),
-    /// The body ran past the cap and was read no further.
+    /// The body ran past the cap and was dropped.
     Oversized,
     /// The GET failed, or answered neither 200 nor 206.
     Failed,
 }
 
-/// A writer that keeps at most `limit` bytes and refuses any past them, so
-/// a body streamed into it is read no further than that.
+/// A writer that keeps at most `limit` bytes and refuses any past them.
 pub(crate) struct BoundedSink {
     pub(crate) bytes: Vec<u8>,
     pub(crate) limit: usize,
@@ -418,9 +416,11 @@ pub struct SessionListing {
 }
 
 impl SessionListing {
-    /// The state file of session `name`, when the listing holds one.
+    /// The state file of session `name`, when the listing holds one. The
+    /// name is taken as listed, whatever it holds, so a folder koto wouldn't
+    /// have named still gets a row: this only looks in the listing.
     pub fn state(&self, name: &str) -> Option<&ListedObject> {
-        self.objects.get(&state_file_name(name))
+        self.objects.get(&format!("koto-{name}.state.jsonl"))
     }
 }
 
@@ -1205,11 +1205,11 @@ impl RemoteReader {
         Ok((sessions, truncated))
     }
 
-    /// GET `<workspace>/<name>/<file>`, reading no more than `cap` bytes
+    /// GET `<workspace>/<name>/<file>`, keeping no more than `cap` bytes
     /// and one past them. The request asks for that range
-    /// (`bytes=0-<cap>`), and a body that runs past `cap` anyway (the
-    /// endpoint ignored the range) stops being read there, so an object
-    /// replaced by a huge one after it was listed costs no more than that.
+    /// (`bytes=0-<cap>`), so an object replaced by a huge one after it was
+    /// listed costs no more than that. An endpoint that ignores the range
+    /// sends the whole object, which is read to its end and then dropped.
     fn get(&self, workspace: &str, name: &str, file: &str, cap: usize) -> Fetched {
         let mut sink = BoundedSink {
             bytes: Vec::new(),
@@ -1615,6 +1615,7 @@ impl Drop for RemoteFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::state_file_name;
 
     const WS: &str = "0123456789abcdef";
     const OTHER: &str = "fedcba9876543210";

@@ -88,11 +88,11 @@ All `koto next` error codes, their exit codes, and what to do:
 | `integration_unavailable` | 1 | Yes | Integration runner is not configured | Report to user; cannot be resolved by the agent alone |
 | `concurrent_access` | 1 | Yes | Another koto command (a move or an import of the session) held the session's `tick.lock` for the whole of the tick's 30-second wait. Nothing was written. Two `koto next` calls on one session share the lock and don't refuse each other | Wait briefly, then retry |
 | `invalid_submission` | 2 | No | Evidence failed schema validation | Check `error.details` for per-field reasons; fix the `--with-data` payload |
-| `precondition_failed` | 2 | No | Caller violated a precondition | Read the error message; the workflow state must change before retrying |
+| `precondition_failed` | 2 | No | Caller violated a precondition, or the session's recorded execution directory, its environment, or a variable's value in a gate's or action's command points inside a folder koto keeps session data or compiled templates in, or the parent or a registered child its log names isn't a session name | Read the error message; the workflow state must change before retrying. For the recorded directory, run the `koto session update <name> --execution-dir <dir>` the message gives only if you chose that folder, and otherwise start a new session; for the environment or a variable, nothing ran: start a new session, and give it a file outside those folders if you passed one with `--var` |
 | `terminal_state` | 2 | No | Workflow is already in a terminal state (done or cancelled) | Stop; start a new workflow if needed |
 | `workflow_not_initialized` | 2 | No | Named workflow does not exist | Run `koto init` first, or check the workflow name |
 | `execution_anchor_mismatch` | 2 | No | The tick ran from a directory that is neither the session's execution anchor nor beneath it. The message names the bound directory | `cd` to that directory (or a subdirectory of it) and re-run. Nothing ran on the refused tick |
-| `template_error` | 3 | No | Template parse failure, hash mismatch, or cycle detected | Report to user; this requires human intervention |
+| `template_error` | 3 | No | Template parse failure, hash mismatch, cycle detected, or a compiled template recorded at a path that is neither in the template cache nor the session's own copy | Report to user; this requires human intervention |
 | `persistence_error` | 3 | No | State file I/O failure or corruption | Report to user; this is an infrastructure problem |
 | `execution_anchor_unresolvable` | 3 | No | The session's recorded execution anchor names nothing on this machine — the checkout was deleted, or the session moved machines | If the checkout was deleted, restore it at the path the message names. If the session belongs on this machine now, it has to come over by `koto session import` from its source workspace, not by changing the directory of the copy here; see the cloud sync guide's "Moving a session to another host". Otherwise escalate |
 | `capture_unset` | 3 | No | A state reads a `capture_stdout_as` name that no state delivered on this run — in its instruction text, in its `default_action`'s `command` or `working_dir`, or in any field of one of its gates. The message names which, the gate where one is involved, the value, and the state that produces it. Nothing is spawned, read or compiled on either path | A template routing problem: the run never entered the producing state. Report it; re-ticking won't help |
@@ -109,7 +109,7 @@ All `koto next` error codes, their exit codes, and what to do:
 | `version_floor_unmet` | 3 | No | The cloud bucket has a minimum koto version (`koto-floor.v1.<X.Y.Z>` keys) and this koto is older. Refused before any write: a top-level object with `running`, `floor`, `bucket` and `upgrade` (the install command). `applied: true` instead means the floor rose while the command ran: this host kept its writes and the bucket got none. Reads still work | Report to the user that koto needs upgrading, with the `upgrade` command. Running it again with the same koto meets the same refusal |
 | `version_floor_unreadable` | 3 | No | The bucket holds a key under `koto-floor.` this koto can't read, so it writes nothing there (`key`, `bucket`) | Report to the user; a newer koto may read the key, or the bucket's operator removes it |
 | `version_floor_denied` | 3 | No | The bucket refused these credentials the listing of `koto-floor.`, so koto can't tell whether it may write and writes nothing there (`bucket`) | Report to the user: the credentials need ListBucket on `koto-floor.` and GetObject on its keys |
-| `push_owed` | 3 | Yes, after `koto session flush` | Under the cloud backend, the bucket didn't confirm a write. A top-level object, not the `error` envelope. See [push_owed and session_conflict](#push_owed-and-session_conflict) | Don't resubmit the evidence when `applied` is true. Run `push_command`, then `koto next <name>` with no evidence |
+| `push_owed` | 3 | For `unreachable`/`credentials_rejected`, after `koto session flush`; never for `refused` | Under the cloud backend, the bucket didn't confirm a write (`reason`: `unreachable`, `credentials_rejected` or `refused`). A top-level object, not the `error` envelope. See [push_owed and session_conflict](#push_owed-and-session_conflict) | Don't resubmit the evidence when `applied` is true. Run `push_command`, then `koto next <name>` with no evidence. For `refused`, `push_command` is null and a flush can't help: leave the session and start a new one |
 | `session_conflict` | 3 | No | Under the cloud backend, another host wrote the bucket's copy since this host read it; this host's write stays here. A top-level object | Escalate: `resolve_command` (`koto session resolve <name> --keep local` or `--keep remote`) decides which history stays |
 | `session conflict` | non-zero | No | Under the cloud backend, this host's state log and the bucket's copy each hold an event the other lacks, so a pull or a push refused instead of overwriting either. The message gives both sides' event counts, byte lengths and last seqs. A refused push leaves the write in this host's log | Escalate: someone decides which history to keep with `koto session resolve <name> --keep local` or `--keep remote`. Don't resolve it yourself unless you were told to |
 | `background_run_in_flight` | 2 | Yes, once the run ends | `koto session update --execution-dir`, `koto session import` or a relocation found a `background: true` run of the session still in flight on this machine; changing its directory or moving it would leave the run behind. Nothing was written | Keep ticking the session until the run's result is delivered, or `koto cancel` it if the run should stop, then run the command again. See the koto-user skill's "When a pool or a background run holds the tick" |
@@ -148,11 +148,11 @@ closure exists. A refusal therefore means nothing ran, nothing was evaluated, an
 moved — you can retry from the right directory without worrying about a half-applied tick.
 
 ```json
-{"error":{"code":"execution_anchor_mismatch","message":"workflow 'my-workflow' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_mismatch","message":"workflow 'my-workflow' is bound to \"/home/dev/repo\"; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 ```json
-{"error":{"code":"execution_anchor_unresolvable","message":"workflow 'my-workflow' is bound to /home/dev/repo, which does not resolve on this machine (host-7); run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_unresolvable","message":"workflow 'my-workflow' is bound to \"/home/dev/repo\", which does not resolve on this machine (host-7); run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 The two codes differ because the repair differs: change directory for the first, put the
@@ -307,7 +307,7 @@ Under the cloud backend every command that writes a session pushes the write bef
 {"error":"the write to session 'review' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed","code":"push_owed","reason":"unreachable","applied":true,"session":"review","state":"implement","owed":[{"object":"state_log"},{"object":"version_record"}],"push_command":"koto session flush review"}
 ```
 
-`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx) or `credentials_rejected` (a 401 or 403). The cause goes to stderr; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`.
+`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx) or `credentials_rejected` (a 401 or 403). The cause goes to stderr; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`. A third `reason`, `refused`, is not the bucket being out of reach: the compiled template the log names on this host doesn't match the session's record, so koto sent nothing, `push_command` is null and a flush can't clear it.
 
 What to do:
 
@@ -316,6 +316,7 @@ What to do:
 3. Run `koto next <name>` with no evidence to get the directive of `state`, and carry on.
 4. When `applied` is `false`, this command changed nothing: every writing command first pushes what an earlier command left owed, and that push failed again. Flush, then run the command again.
 5. If the flush keeps failing, tell the user (`credentials_rejected` needs new credentials, not a retry).
+6. When `reason` is `refused`, none of the above applies: don't flush and don't retry. The template the log names doesn't match the record, so nothing was sent and nothing on this host can fix it. Leave the session as it is, start a new one for the work, and check who can write to the store.
 
 `code: "session_conflict"` means another host wrote the bucket's copy since this host read it. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`. A conflict found before the write landed comes with `applied: false`: nothing of the command happened.
 
@@ -533,7 +534,7 @@ exists or the failure looks like a missing command (exit code 127, or the shell'
 found` or `command not found` on stderr), `directive` opens with:
 
 ```
-[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH /home/dev/.nvm/versions/node/v20.1.0/bin. To record this shell's values instead, run `koto session update demo --refresh-environment`.
+[koto] gate 'tests' failed in session 'demo', and recorded values no longer exist: PATH "/home/dev/.nvm/versions/node/v20.1.0/bin". To record this shell's values instead, run `koto session update demo --refresh-environment`.
 ```
 
 When nothing is missing it says instead that the command ran under the session's recorded

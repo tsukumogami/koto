@@ -48,6 +48,9 @@ mode = modes.get(skill, "pass")
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write(json.dumps({"skill": skill, "argv": args, "cwd": os.getcwd(),
                           "tmpdir": os.environ.get("TMPDIR"),
+                          "koto_home": os.environ.get("KOTO_HOME"),
+                          "koto_home_exists": os.path.isdir(os.environ.get("KOTO_HOME", "")),
+                          "koto_session_names": sorted(n for n in os.environ if n.startswith("KOTO_SESSION")),
                           "tmpdir_exists": os.path.isdir(os.environ.get("TMPDIR", ""))}) + "\n")
 
 def emit(event):
@@ -222,12 +225,26 @@ else not_ok "--add-dir is the session's TMPDIR" "$LOG"; fi
 if [ "$(logged tmpdir_exists)" = True ] && [ ! -e "$(logged tmpdir)" ]; then
   ok "scratch dir exists during the session and is removed after"
 else not_ok "scratch dir exists during the session and is removed after" "$LOG"; fi
+if [ "$(logged koto_home)" = "$(logged tmpdir)/koto-home" ] && [ "$(logged koto_home_exists)" = True ]; then
+  ok "koto's root is in the scratch dir"
+else not_ok "koto's root is in the scratch dir" "$LOG"; fi
 if [ "$(logged cwd)" = "$(cd "$SCRIPT_DIR/.." && pwd -P)" ]; then
   ok "session runs from the repo root"
 else not_ok "session runs from the repo root" "$LOG"; fi
 if [ -s "$(find "$WORK/plugins/stub-plugin/skills/skill-a/evals/workspace" -name runner_session.jsonl | sort | tail -n1)" ]; then
   ok "transcript is kept in the iteration directory"
 else not_ok "transcript is kept in the iteration directory"; fi
+
+# The stub is the only thing started here, so no koto reads these values.
+export KOTO_HOME="$WORK/callers-koto" KOTO_SESSIONS_BASE="$WORK/callers-sessions" KOTO_SESSION_TEST_MARKER=1
+run_runner "skill-a:pass" skill-a
+unset KOTO_HOME KOTO_SESSIONS_BASE KOTO_SESSION_TEST_MARKER
+CALLERS=$(head -n1 "$STUB_LOG")
+if python3 -c 'import json,sys
+e = json.loads(sys.argv[1])
+sys.exit(e["koto_home"] != e["tmpdir"] + "/koto-home" or e["koto_session_names"] != [])' "$CALLERS"; then
+  ok "the caller's koto settings don't reach the session"
+else not_ok "the caller's koto settings don't reach the session" "$CALLERS"; fi
 
 # --- the model ----------------------------------------------------------------
 # With no EVAL_MODEL the runner's named default reaches the nested session, so

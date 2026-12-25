@@ -226,10 +226,10 @@ The `details` array is empty when the error isn't field-specific. The fourteen e
 | `integration_unavailable` | 1 | The state declares an integration but no runner is available. Transient. |
 | `concurrent_access` | 1 | Another koto command holds the session's `tick.lock` exclusive (a directory change, a move or an import of the session), and still held it when the tick's 30-second wait ran out. Nothing was written. Transient -- wait and retry. Two `koto next` calls on one session share the lock and don't refuse each other. |
 | `invalid_submission` | 2 | The `--with-data` payload is malformed, too large, or fails schema validation. Caller must fix the payload. |
-| `precondition_failed` | 2 | A logical precondition wasn't met: `--with-data` and `--to` used together, `--to` targets an invalid state, or the state has no `accepts` block. |
+| `precondition_failed` | 2 | A logical precondition wasn't met: `--with-data` and `--to` used together, `--to` targets an invalid state, the state has no `accepts` block, or a session's recorded execution directory or recorded `PATH`, `HOME` or `XDG_CONFIG_HOME` points inside a folder koto keeps session data or compiled templates in. No command runs. |
 | `terminal_state` | 2 | Evidence was submitted to a terminal state. The workflow is already done. |
 | `workflow_not_initialized` | 2 | No state file found for the given workflow name. |
-| `template_error` | 3 | A structural template problem: cycle detected, chain limit reached, ambiguous transition, dead-end state, unresolvable transition, or unknown state. |
+| `template_error` | 3 | A structural template problem: cycle detected, chain limit reached, ambiguous transition, dead-end state, unresolvable transition, or unknown state. Also a session whose log records its compiled template at a path that is neither in the template cache nor the session's own copy; the message names the path. |
 | `persistence_error` | 3 | A disk I/O failure while reading or writing the state file. |
 | `execution_anchor_mismatch` | 2 | The tick ran from a directory that is neither the session's execution anchor nor beneath it. The message names the bound directory. Run `koto next` from there, or, if the checkout moved, `koto session update <name> --execution-dir <dir>`. |
 | `execution_anchor_unresolvable` | 3 | The session's recorded execution anchor names nothing on this machine -- the checkout was deleted or the session moved machines. Point the session at where the tree is now with `koto session update <name> --execution-dir <dir>`. |
@@ -254,7 +254,7 @@ A session records the directory it was created in and every tick is checked agai
 **Wrong tree (exit code 2)** -- the tick ran from a directory that is neither the anchor nor beneath it:
 
 ```json
-{"error":{"code":"execution_anchor_mismatch","message":"workflow 'my-workflow' is bound to /home/dev/repo; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_mismatch","message":"workflow 'my-workflow' is bound to \"/home/dev/repo\"; `koto next` must run from that directory or one beneath it, not /tmp/elsewhere. Run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 Standing in a subdirectory of the anchor is fine -- the tick is accepted and its commands still run at the anchor itself, so a command means the same thing from anywhere in the tree.
@@ -262,7 +262,7 @@ Standing in a subdirectory of the anchor is fine -- the tick is accepted and its
 **Anchor does not resolve (exit code 3)** -- the recorded directory names nothing on this machine:
 
 ```json
-{"error":{"code":"execution_anchor_unresolvable","message":"workflow 'my-workflow' is bound to /home/dev/repo, which does not resolve on this machine (host-7); run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
+{"error":{"code":"execution_anchor_unresolvable","message":"workflow 'my-workflow' is bound to \"/home/dev/repo\", which does not resolve on this machine (host-7); run `koto session update my-workflow --execution-dir <dir>` if the checkout moved","details":[]}}
 ```
 
 The two codes are separate because the repairs differ: change directory for the first, point the session at the tree's new location for the second.
@@ -1013,7 +1013,7 @@ Batch-scoped ticks (parents with `materialize_children`, or `retry_failed` submi
 | `concurrent_tick` | 1 | Another `koto next` invocation holds the advisory flock on this batch parent. Retryable after backoff. Carries `holder_pid` (may be `null`). |
 | `invalid_batch_definition` | 2 | A pre-append structural rule rejected the submission. Carries a nested `InvalidBatchReason` (`empty_task_list`, `cycle`, `dangling_refs`, `duplicate_names`, `spawned_task_mutated`, `invalid_name`, `reserved_name_collision`). |
 | `limit_exceeded` | 2 | A pre-append hard limit (R6) was violated. Carries `which` (`tasks`, `waits_on`, `depth`, `payload_bytes`), `limit`, `actual`, and optional `task`. |
-| `template_not_found` | 2 | A task's child template path did not resolve against any configured search base. Carries `task`, `path`, `paths_tried`. |
+| `template_not_found` | 2 | A task's child template path did not resolve against any configured search base, or is inside a session's folder. Carries `task`, `path`, `paths_tried`. |
 | `template_compile_failed` | 2 | A task's child template was found but failed to compile. Carries `task`, `path`, typed `compile_error`. |
 | `backend_error` | 1 or 3 | Backend list/read failed during classification. Exit code 1 when `retryable: true`, else 3. Tick-wide. |
 | `spawn_failed` | 3 | Per-task spawn failure after validation passed (`init_state_file` I/O, collision, compile). Carries `task`, `spawn_kind`, `message`. |

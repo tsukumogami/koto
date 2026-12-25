@@ -17,6 +17,10 @@ use koto::session::local::LocalBackend;
 use koto::session::SessionBackend;
 use koto::workflows_surface::{publish_location, workflow_filename, CONTRACT_VERSION};
 
+/// The name an inline session's log records for the compiled template in
+/// its own directory.
+const OWN_TEMPLATE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json";
+
 const WORKFLOW: &str = "impl-feature";
 const SESSION_UUID: &str = "blocked-uuid";
 
@@ -80,16 +84,12 @@ fn session_at_verify(base: &std::path::Path, wf_dir: &std::path::Path) -> LocalB
     let init = event(
         1,
         "workflow_initialized",
-        serde_json::json!({"template_path": "template.json", "variables": {}}),
+        serde_json::json!({"template_path": OWN_TEMPLATE, "variables": {}}),
     );
     backend
         .init_state_file(WORKFLOW, header(), vec![init])
         .unwrap();
-    std::fs::write(
-        backend.session_dir(WORKFLOW).join("template.json"),
-        TEMPLATE,
-    )
-    .unwrap();
+    std::fs::write(backend.session_dir(WORKFLOW).join(OWN_TEMPLATE), TEMPLATE).unwrap();
     publish_location(&backend, &backend, WORKFLOW, wf_dir.to_str().unwrap()).unwrap();
     for to in ["implement", "verify"] {
         backend
@@ -368,7 +368,7 @@ fn a_blocked_session_without_a_readable_template_still_reads_blocked() {
     let base = tempfile::TempDir::new().unwrap();
     let wf_dir = tempfile::TempDir::new().unwrap();
     let backend = session_at_verify(base.path(), wf_dir.path());
-    std::fs::remove_file(backend.session_dir(WORKFLOW).join("template.json")).unwrap();
+    std::fs::remove_file(backend.session_dir(WORKFLOW).join(OWN_TEMPLATE)).unwrap();
 
     evaluate_gate(&backend, "tests-pass", "failed");
 
@@ -425,16 +425,12 @@ fn a_failed_session_with_no_current_state_writes_no_empty_state_name() {
     let init = event(
         1,
         "workflow_initialized",
-        serde_json::json!({"template_path": "template.json", "variables": {}}),
+        serde_json::json!({"template_path": OWN_TEMPLATE, "variables": {}}),
     );
     backend
         .init_state_file(WORKFLOW, header(), vec![init])
         .unwrap();
-    std::fs::write(
-        backend.session_dir(WORKFLOW).join("template.json"),
-        TEMPLATE,
-    )
-    .unwrap();
+    std::fs::write(backend.session_dir(WORKFLOW).join(OWN_TEMPLATE), TEMPLATE).unwrap();
     publish_location(
         &backend,
         &backend,
@@ -587,13 +583,13 @@ fn template_and_log_strings_reach_every_field_escaped() {
     let init = event(
         1,
         "workflow_initialized",
-        serde_json::json!({"template_path": "template.json", "variables": {}}),
+        serde_json::json!({"template_path": OWN_TEMPLATE, "variables": {}}),
     );
     backend
         .init_state_file(WORKFLOW, header(), vec![init])
         .unwrap();
     std::fs::write(
-        backend.session_dir(WORKFLOW).join("template.json"),
+        backend.session_dir(WORKFLOW).join(OWN_TEMPLATE),
         HOSTILE_TEMPLATE,
     )
     .unwrap();

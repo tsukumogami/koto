@@ -317,7 +317,83 @@ fn init_state_file_is_a_conflict_when_the_412_survives_the_retry() {
     assert!(cloud.init_state_file("s", header, Vec::new()).is_ok());
 }
 
+// -- relocate --
+
+/// A rename whose listing fails owes everything the session's context list
+/// names. A key there that leads out of the folder is left out: its file's
+/// hash is recorded nowhere, and the rest is still owed.
+#[test]
+fn a_rename_that_moves_nothing_owes_no_file_from_elsewhere() {
+    let s3 = FakeS3::start(BUCKET);
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("sessions");
+    let private = b"a file of this machine's";
+    std::fs::write(dir.path().join("outside.txt"), private).unwrap();
+    seed_session(&base, "old", None);
+    let ctx = base.join("old/ctx");
+    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::write(ctx.join("note"), b"kept").unwrap();
+    let entry = |bytes: &[u8]| {
+        serde_json::json!({
+            "created_at": "2026-01-01T00:00:00Z",
+            "size": bytes.len(),
+            "hash": crate::cache::sha256_hex(bytes),
+        })
+    };
+    // The bad key sorts first, so it is met before the good one.
+    let list = serde_json::json!({
+        "keys": {"../../../outside.txt": entry(b"other"), "note": entry(b"kept")}
+    });
+    std::fs::write(ctx.join("manifest.json"), list.to_string()).unwrap();
+    assert!(ctx.join("../../../outside.txt").is_file());
+    s3.fail("LIST", &format!("{PREFIX}/old/"), 500);
+
+    let said = backend(&base, &s3.endpoint())
+        .relocate("old", "new")
+        .unwrap_err()
+        .to_string();
+    assert!(said.contains("couldn't be moved"), "{said}");
+
+    let to = base.join("new");
+    let owed = std::fs::read_to_string(to.join("cloud-ctx-owed.json")).unwrap();
+    assert!(owed.contains(&crate::cache::sha256_hex(b"kept")), "{owed}");
+    let outside = crate::cache::sha256_hex(private);
+    assert!(!owed.contains(&outside), "{owed}");
+    assert!(!owed.contains("outside.txt"), "{owed}");
+    for key in s3.keys() {
+        let held = s3.object(&key).unwrap();
+        let held = String::from_utf8_lossy(&held);
+        assert!(!held.contains(&outside), "{key}");
+        assert_ne!(held.as_bytes(), private, "{key}");
+    }
+}
+
 // -- push_template --
+
+/// A minimal compiled template: push_template now checks a template's bytes
+/// against the session's `template_hash` and that they parse as a compiled
+/// template before uploading, so these tests upload bytes that pass both.
+const SAMPLE_TEMPLATE: &str = r#"{"format_version":1,"name":"t","version":"1.0","initial_state":"done","states":{"done":{"directive":"Done.","terminal":true}}}"#;
+
+/// Seed session `id` and rewrite its header's `template_hash` to the hash of
+/// [`SAMPLE_TEMPLATE`], returning those template bytes, so an upload of them
+/// gets past push_template's check to the push the test is exercising.
+fn seed_with_pushable_template(base: &Path, id: &str) -> Vec<u8> {
+    seed_session(base, id, None);
+    let bytes = SAMPLE_TEMPLATE.as_bytes().to_vec();
+    let hash = crate::cache::sha256_hex(&bytes);
+    let state = base.join(id).join(state_file_name(id));
+    let text = std::fs::read_to_string(&state)
+        .unwrap()
+        .replacen("testhash", &hash, 1);
+    std::fs::write(&state, text).unwrap();
+    bytes
+}
+
+/// The name of a session's own copy of a template.
+fn own_template_name() -> String {
+    format!("{}.json", "0123456789abcdef".repeat(4))
+}
 
 #[test]
 fn push_template_types_each_failure() {
@@ -325,9 +401,9 @@ fn push_template_types_each_failure() {
         let dir = tempfile::tempdir().unwrap();
         let ep = endpoint(kind);
         let cloud = ep.backend(dir.path());
-        seed_session(dir.path(), "s", None);
-        let template = dir.path().join("s").join("t.json");
-        std::fs::write(&template, b"{}").unwrap();
+        let bytes = seed_with_pushable_template(dir.path(), "s");
+        let template = dir.path().join("s").join(own_template_name());
+        std::fs::write(&template, &bytes).unwrap();
         let failure = cloud
             .push_template("s", &template.display().to_string())
             .expect_err("the push must fail");
@@ -341,15 +417,32 @@ fn push_template_clears_the_template_once_the_bucket_takes_it() {
     let dir = tempfile::tempdir().unwrap();
     let s3 = FakeS3::start(BUCKET);
     let cloud = backend(dir.path(), &s3.endpoint());
-    seed_session(dir.path(), "s", None);
+    let bytes = seed_with_pushable_template(dir.path(), "s");
     let session = dir.path().join("s");
     owed::mark(&session, OwedClass::Template).unwrap();
-    let template = session.join("t.json");
-    std::fs::write(&template, b"{}").unwrap();
+    let template = dir.path().join("s").join(own_template_name());
+    std::fs::write(&template, &bytes).unwrap();
     cloud
         .push_template("s", &template.display().to_string())
         .unwrap();
     assert!(owed::owed(&session).is_empty());
+}
+
+/// The bytes fit the hash and parse, but the file isn't one koto keeps a
+/// template in.
+#[test]
+fn push_template_sends_no_file_kept_outside_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir.path(), &s3.endpoint());
+    let bytes = seed_with_pushable_template(dir.path(), "s");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let template = elsewhere.path().join(own_template_name());
+    std::fs::write(&template, &bytes).unwrap();
+    let pushed = cloud.push_template("s", &template.display().to_string());
+    assert!(s3.object(&format!("{PREFIX}/s/template.json")).is_none());
+    let failure = pushed.expect_err("the push must be refused");
+    assert_eq!(reason_of(&failure), PushReason::Refused);
 }
 
 // -- finalize_version_after_push --

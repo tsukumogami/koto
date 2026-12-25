@@ -1734,9 +1734,17 @@ pub fn observe<S: ContextStore + SessionBackend>(
     }
     let key = match what {
         Observe::Key(key) => Some(key.clone()),
-        Observe::Inherit => recorded_predecessor(store, anchor)
-            .and_then(|(pred, _)| read_marker(store, &pred))
-            .map(|m| m.key),
+        Observe::Inherit => match recorded_predecessor(store, anchor) {
+            Some((pred, _)) => {
+                crate::session::local::recorded_session_name(
+                    anchor,
+                    "anchor_started.predecessor",
+                    &pred,
+                )?;
+                read_marker(store, &pred).map(|m| m.key)
+            }
+            None => None,
+        },
     };
     match key {
         Some(key) => {

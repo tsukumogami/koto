@@ -312,6 +312,12 @@ fn default_native() -> bool {
 pub struct RequestStoreConfig {
     #[serde(default = "default_stale_claim_timeout_seconds")]
     pub stale_claim_timeout_seconds: u64,
+    /// How long after waking a requester a coordinator's tick wakes it
+    /// again, when the requester's log has had no write since. Keep it above
+    /// two minutes plus the time between two reads of a requester's script:
+    /// a script that only reads context can leave the log without a write
+    /// for that long (`crate::cli::context`), and a shorter time can wake
+    /// the requester again while the script runs.
     #[serde(default = "default_stale_dispatch_timeout_seconds")]
     pub stale_dispatch_timeout_seconds: u64,
     #[serde(default = "default_redelegation_cap")]

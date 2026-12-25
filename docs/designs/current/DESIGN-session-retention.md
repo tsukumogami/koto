@@ -968,7 +968,19 @@ the reading host's spool (`context-reads.jsonl` beside the read session,
 read only through `session::read_spool::read`, which the run journal's fold
 also uses), never in the read session, on both backends; spooled reads
 never leave the host and count as no session's activity. That closes the
-cross-session writer koto#412 tracked.
+cross-session writer koto#412 tracked. Since koto#1240 the reads a session's
+own tick's scripts make go to the spool as well, so its log doesn't grow with
+them. A script whose settings name no bucket, or another one, while its session
+is kept in a bucket is an exception: the spool drops such a read and the log
+takes it, as before koto#1240, so it is logged.
+And one read is logged when the log's last entry is more than two
+minutes old: a requester's second wake, an import's source and a session's
+shown liveness are judged by the log's last entry, and a script that only reads
+would look idle to them. The spool's own last write can't stand in for that,
+since a look from a shell writes there too. The alternative, one counted
+line per key, value and visit in the log,
+would have kept them in the feed and in sight of other hosts, but it needs a
+count kept between processes and an event shape every log reader has to learn.
 
 #### Alternatives Considered
 
@@ -1217,7 +1229,7 @@ its children at its own tick); `koto context add` naming any session
 downloads it logs a `context_added` by `sync` into the read session's log
 and pushes that session's state (koto#431); and a `koto context get` or `exists` that finds a transition's store write was lost restores the assigned value into the read session (koto#436). Retention
 counts only an anchor's own log, so neither the sync write nor the restore
-counts as activity. A read by the anchor that holds the read session (through `koto/links/held-by/<anchor>`) is that agent session's own read and is still logged in the read session (`append_own_read`); that is by design, not a cross-session write. A read with
+counts as activity. A read by the anchor that holds the read session (through `koto/links/held-by/<anchor>`) is that agent session's own read, not a cross-session write; it goes to the read spool too. A read with
 no reader anchor no longer logs into the read session: it goes to the
 reading host's spool (koto#412 closed). Under the cloud
 backend a migrated source refuses the first two. Nothing in this design treats
@@ -1462,9 +1474,12 @@ timeout = "10s"
    `anchor_activity` events in the agent's own anchor; dispatches add
    dispatched-by links in the dispatched session; nothing is written
    elsewhere.
-3. **Read.** `context get/exists` log in the read session only for the
-   session's own agent session; other readers' records go into their own
-   anchors.
+3. **Read.** `context get/exists` log in the read session only for a script
+   its own tick runs, and only when the log's last entry is more than two
+   minutes old or in the future, or the session is kept in a bucket and the
+   script's settings name no bucket or another one; a read from an agent session that doesn't hold the read session
+   goes into the reader's anchor, and every other read into this host's read
+   spool.
 4. **Terminal.** The tick keeps a session that raised an open question
    (`open_question`), one holding a person's verified answer
    (`person_answer`) and any session with an edge (`hierarchy`), an aimed

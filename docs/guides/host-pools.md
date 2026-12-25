@@ -254,9 +254,11 @@ there either, so a template that names a pool still runs where pools don't. (kot
 actions at all on non-Unix platforms, so the compile-time refusal is the only part that applies
 there.)
 
-On macOS there is no child subreaper, so a process that escapes the runner (a daemon a command
-leaves behind) is not killed when the run ends. It keeps the run's slot until it exits, and
-`koto pool status` shows the slot held.
+On macOS there is no child subreaper and no `/proc`, so when a run ends koto signals only the
+command's process group. A process that left the group with `setsid` (a daemon a command leaves
+behind, say) is not killed. The run's result is still delivered, but the process keeps the run's slot
+until it exits or closes the descriptors it inherited: `koto pool status` shows the slot held, and
+other sessions stay queued. The slot frees when the process exits.
 
 ## Older koto releases
 

@@ -877,7 +877,7 @@ mod tests {
     use crate::engine::advance::{
         advance_until_stop_with_decider, ActionResult, AdvanceResult, IntegrationError, StopReason,
     };
-    use crate::engine::substitute::{GateCaptureRefusal, VariableOverlay};
+    use crate::engine::substitute::{GateRefusal, VariableOverlay};
     use crate::gate::{GateOutcome, StructuredGateResult};
     use crate::template::types::{ActionDecl, Gate};
     use std::cell::{Cell, RefCell};
@@ -1060,7 +1060,7 @@ mod tests {
         };
         let gates = |g: &BTreeMap<String, Gate>| -> Result<
             BTreeMap<String, StructuredGateResult>,
-            GateCaptureRefusal,
+            GateRefusal,
         > {
             Ok(g.keys()
                 .map(|k| {
@@ -1130,7 +1130,7 @@ mod tests {
         };
         let gates = |_: &BTreeMap<String, Gate>| -> Result<
             BTreeMap<String, StructuredGateResult>,
-            GateCaptureRefusal,
+            GateRefusal,
         > { Ok(BTreeMap::new()) };
         let integration =
             |_: &str| -> Result<Value, IntegrationError> { Err(IntegrationError::Unavailable) };

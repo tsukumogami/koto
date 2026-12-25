@@ -354,12 +354,36 @@ fn remove_flag(id: &str) {
     }
 }
 
-/// Remove the flag file for harness id `id` when the id is valid: for the
-/// engine, which ends waits inside a tick and drops their flags after it.
-pub(crate) fn drop_flag(id: &str) {
-    if anchor::valid_token(id) {
+/// Remove the flag file for harness id `id` when it stands for `session`'s
+/// wait recorded at `seq`, which has ended.
+///
+/// The id comes from the session's log, and a log can come from another
+/// machine, so it can be a harness session that waits on something else. The
+/// pointer on that harness session's anchor, written just before the flag,
+/// says whose wait the flag stands for; a flag whose pointer names another
+/// session or another wait is left, and so is one with no pointer that can be
+/// read. A flag left behind goes with the harness session's next tool call,
+/// which takes it whatever it stands for ([`take_touch_flag`]).
+pub(crate) fn drop_flag(backend: &dyn SessionBackend, session: &str, id: &str, seq: u64) {
+    if anchor::valid_token(id)
+        && local_pointer(backend, id).is_some_and(|p| p.session == session && p.seq == seq)
+    {
         remove_flag(id);
     }
+}
+
+/// The pointer on `anchor-<id>` as this machine's store holds it, with no
+/// request sent. `None` when there is none, or it can't be read.
+fn local_pointer(backend: &dyn SessionBackend, id: &str) -> Option<Pointer> {
+    let root = anchor::anchor_name(id);
+    if !anchor::is_anchor(backend, &root) {
+        return None;
+    }
+    let base = backend.session_dir(&root).parent()?.to_path_buf();
+    let bytes = crate::session::local::LocalBackend::with_base_dir(base)
+        .get(&root, POINTER_KEY)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// Write the pointer on `anchor-<id>` naming `session`'s wait record at
@@ -805,7 +829,7 @@ pub(crate) fn record(
         )?;
     }
     let harness = harness_from_env();
-    let previous_harness = current.and_then(|c| c.record.harness_session.clone());
+    let previous = current.and_then(|c| Some((c.record.harness_session.clone()?, c.seq)));
     let now = now_iso8601();
     let wait_id = new_wait_id(name, events, &now);
     let record = WaitRecorded {
@@ -824,10 +848,8 @@ pub(crate) fn record(
     write_waited_by(backend, name, &named);
     // A replaced wait recorded in another harness session no longer has
     // anything for that session's hook to end.
-    if let Some(old) = previous_harness.filter(|old| Some(old) != harness.as_ref()) {
-        if anchor::valid_token(&old) {
-            remove_flag(&old);
-        }
+    if let Some((old, seq)) = previous.filter(|(old, _)| Some(old) != harness.as_ref()) {
+        drop_flag(backend, name, &old, seq);
     }
     let Some(id) = harness else {
         return Ok(());
@@ -969,15 +991,15 @@ fn names_session(events: &[Event], session: &str) -> bool {
         .is_some_and(|c| named_sessions(&c.record.items).iter().any(|n| n == session))
 }
 
-/// End `name`'s wait `wait_id`, recorded in harness session `harness`, with
-/// `reason`: append `wait_ended` and remove the harness session's flag
-/// file. Shared by `koto wait clear` and the engine's transition and
-/// terminal ends.
+/// End `name`'s wait `wait_id` with `reason`: append `wait_ended` and remove
+/// the wait's flag file ([`drop_flag`]). `recorded` is the harness session it
+/// was recorded in and the sequence number of its record. Shared by `koto wait
+/// clear` and the engine's transition and terminal ends.
 pub(crate) fn end(
     backend: &dyn SessionBackend,
     name: &str,
     wait_id: &str,
-    harness: Option<&str>,
+    recorded: (Option<&str>, u64),
     reason: WaitEndReason,
 ) -> anyhow::Result<()> {
     backend.append_event(
@@ -988,8 +1010,8 @@ pub(crate) fn end(
         }),
         &now_iso8601(),
     )?;
-    if let Some(id) = harness.filter(|id| anchor::valid_token(id)) {
-        remove_flag(id);
+    if let (Some(id), seq) = recorded {
+        drop_flag(backend, name, id, seq);
     }
     Ok(())
 }
@@ -1003,7 +1025,7 @@ fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result
         backend,
         name,
         &current.record.wait_id,
-        current.record.harness_session.as_deref(),
+        (current.record.harness_session.as_deref(), current.seq),
         WaitEndReason::Cleared,
     ) {
         write_failed(&e.to_string());

@@ -36,6 +36,18 @@ use koto::template::types::CompiledTemplate;
 /// template compile cache out of the home directory.
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// `call`, with this process on the koto root [`koto_cmd`] gives a command
+/// on `backend`'s store, so it finds the templates those commands cached.
+fn under_root<T>(backend: &dyn SessionBackend, call: impl FnOnce() -> T) -> T {
+    let sessions = backend.session_dir("parent");
+    let dir = sessions.ancestors().nth(2).unwrap();
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("KOTO_HOME", dir.join("koto-home"));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call));
+    std::env::remove_var("KOTO_HOME");
+    out.unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
 fn koto_cmd(dir: &Path) -> Command {
     let mut cmd = koto_command::koto();
     cmd.env_remove("CLAUDE_CODE_SESSION_ID");
@@ -217,9 +229,11 @@ fn parent_template(events: &[Event]) -> CompiledTemplate {
 fn gate_output(backend: &dyn SessionBackend) -> serde_json::Value {
     let (_, events) = backend.read_events("parent").unwrap();
     let template = parent_template(&events);
-    let (_, output) = koto::cli::batch::build_children_complete_output(
-        backend, "parent", &events, &template, "plan", None,
-    );
+    let (_, output) = under_root(backend, || {
+        koto::cli::batch::build_children_complete_output(
+            backend, "parent", &events, &template, "plan", None,
+        )
+    });
     output
 }
 
@@ -969,19 +983,23 @@ fn a_collected_child_is_not_read_again() {
     let (_, events) = backend.read_events("parent").unwrap();
     let template = parent_template(&events);
     backend.reset();
-    let collection = koto::cli::child_list::collect(&backend, "parent", &events, || Some(()));
+    let collection = under_root(&backend, || {
+        koto::cli::child_list::collect(&backend, "parent", &events, || Some(()))
+    });
     assert!(collection.completions.is_empty());
     koto::cli::batch::run_batch_scheduler(&backend, &template, "plan", "parent", &events)
         .expect("scheduler run");
-    let output = koto::cli::batch::build_children_complete_output_with(
-        &backend,
-        "parent",
-        &events,
-        &template,
-        "plan",
-        None,
-        Some(collection.reads),
-    )
+    let output = under_root(&backend, || {
+        koto::cli::batch::build_children_complete_output_with(
+            &backend,
+            "parent",
+            &events,
+            &template,
+            "plan",
+            None,
+            Some(collection.reads),
+        )
+    })
     .1;
     let calls = backend.calls();
     assert!(
@@ -1976,18 +1994,22 @@ fn counted_advance(
 ) {
     let (_, events) = backend.read_events("parent").unwrap();
     backend.reset();
-    let collection = koto::cli::child_list::collect(backend, "parent", &events, || Some(()));
+    let collection = under_root(backend, || {
+        koto::cli::child_list::collect(backend, "parent", &events, || Some(()))
+    });
     let reads = collection.reads.clone();
     let (_, events) = backend.read_events("parent").unwrap();
-    let output = koto::cli::batch::build_children_complete_output_with(
-        backend,
-        "parent",
-        &events,
-        template,
-        "plan",
-        None,
-        Some(reads.clone()),
-    )
+    let output = under_root(backend, || {
+        koto::cli::batch::build_children_complete_output_with(
+            backend,
+            "parent",
+            &events,
+            template,
+            "plan",
+            None,
+            Some(reads.clone()),
+        )
+    })
     .1;
     let (_, post_events) = backend.read_events("parent").unwrap();
     {
@@ -2065,7 +2087,9 @@ fn an_advance_of_a_large_batch_reads_only_its_open_children() {
     // The first 150 are collected: t000 finishes and is collected as an
     // advance would, and its record stands in for the other 149.
     finish_child(dir, "parent.t000", "done");
-    let first = koto::cli::child_list::collect(&backend, "parent", &events, || Some(()));
+    let first = under_root(&backend, || {
+        koto::cli::child_list::collect(&backend, "parent", &events, || Some(()))
+    });
     assert!(first.appended);
     let model = first
         .completions

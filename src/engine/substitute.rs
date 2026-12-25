@@ -521,6 +521,15 @@ pub struct GateCaptureRefusal {
     pub producer: String,
 }
 
+/// Why a tick's gates were not evaluated. Either way nothing ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateRefusal {
+    /// A field names a capture no state has delivered.
+    Capture(GateCaptureRefusal),
+    /// A command can't run with a variable's value.
+    Value(crate::engine::value_check::ValueRefusal),
+}
+
 /// Validate a variable value against the allowlist regex.
 /// Exported for reuse by `koto init` validation (Issue 2).
 pub fn validate_value(key: &str, value: &str) -> Result<(), SubstitutionError> {

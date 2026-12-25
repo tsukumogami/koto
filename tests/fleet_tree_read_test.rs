@@ -902,3 +902,213 @@ fn the_family_read_of_a_thousand_sessions_takes_under_half_a_second() {
         "took {best:?}"
     );
 }
+
+/// The unread parts of `read` by reason, for a failure's message.
+fn unread_reasons(parts: &[Value]) -> std::collections::BTreeMap<String, usize> {
+    let mut by = std::collections::BTreeMap::new();
+    for u in parts {
+        *by.entry(u["reason"].as_str().unwrap_or_default().to_string())
+            .or_default() += 1;
+    }
+    by
+}
+
+#[test]
+fn a_large_deadline_reads_every_child_of_a_wide_tree() {
+    let p = pair();
+    p.b.ask(&p.child, "which-region", "person:owner");
+    widen(&p, 150);
+    p.s3.set_latency(std::time::Duration::from_millis(300));
+    let read = p.a.ok(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        &p.top,
+        "--format",
+        "v1",
+        "--deadline-secs",
+        "300",
+    ]);
+    let unread = unread(&read);
+    assert!(
+        unread.is_empty(),
+        "{} of 150 children listed, {} parts unread: {:#?}",
+        identities(&read).len(),
+        unread.len(),
+        unread_reasons(unread)
+    );
+    let listed: std::collections::BTreeSet<String> = identities(&read).into_iter().collect();
+    assert_eq!(listed.len(), 150);
+}
+
+/// `koto decisions open --person owner --at <at>` with `extra` after it.
+fn owner_read<'a>(at: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["decisions", "open", "--person", "owner", "--at", at];
+    args.extend(extra);
+    args
+}
+
+#[test]
+fn a_child_that_never_answers_doesnt_hold_a_long_read() {
+    let p = pair();
+    p.b.ask(&p.child, "which-region", "person:owner");
+    widen(&p, 150);
+    let hung = format!("{}-077", p.child);
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    p.s3.stall(
+        "GET",
+        &format!("{bp}/{hung}/koto-{hung}.state.jsonl"),
+        std::time::Duration::from_secs(600),
+    );
+    let started = std::time::Instant::now();
+    let read = p.a.ok(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "65"],
+    ));
+    let took = started.elapsed();
+    let unread = unread(&read);
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert_eq!(unread[0]["part"], format!("{bp}/{hung}"));
+    assert_eq!(identities(&read).len(), 149);
+    // The listing would end at 51 s; the hung request ends at 7.7.
+    assert!(took.as_secs() < 40, "took {took:?}");
+}
+
+#[test]
+fn the_gate_passes_only_once_every_child_is_read() {
+    // Nothing waits on the owner anywhere, so only what went unread can
+    // keep the gate from passing.
+    let p = pair();
+    widen(&p, 150);
+    p.s3.set_latency(std::time::Duration::from_millis(600));
+    let cut = p.a.run(&owner_read(&p.top, &["--gate"]));
+    assert_eq!(cut.code, Some(1), "{}{}", cut.stdout, cut.stderr);
+    let verdict = cut.json();
+    assert_eq!(verdict["pass"], false);
+    assert_eq!(verdict["open"], serde_json::json!([]));
+    let unknown = verdict["unknown"].as_array().unwrap();
+    assert!(!unknown.is_empty(), "the default deadlines read it all");
+    for u in unknown {
+        assert!(
+            u["part"].as_str().is_some_and(|s| s.contains(&p.child)),
+            "{u}"
+        );
+        // Queued reads are cut by the listing's deadline, never by a
+        // subtree's that ran while they waited.
+        assert_eq!(
+            u["reason"], "the listing passed its 20 s deadline before this was read",
+            "{u}"
+        );
+    }
+
+    let whole =
+        p.a.run(&owner_read(&p.top, &["--gate", "--deadline-secs", "300"]));
+    let verdict = whole.json();
+    assert_eq!(verdict["unknown"], serde_json::json!([]));
+    assert_eq!(verdict["pass"], true, "{verdict}");
+    assert_eq!(whole.code, Some(0));
+}
+
+#[test]
+fn a_small_deadline_still_ends_a_tree_read_on_time() {
+    let p = pair();
+    widen(&p, 150);
+    p.s3.set_latency(std::time::Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    let out = p.a.run(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "5"],
+    ));
+    let took = started.elapsed();
+    assert_eq!(out.code, Some(4), "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["code"], "read_deadline");
+    assert!(took.as_secs() < 10, "took {took:?}");
+}
+
+#[test]
+fn raisers_looked_up_past_a_passed_deadline_are_named_not_waited_for() {
+    // An entry about a question sends the read looking for where its
+    // raiser stands, one raiser after another, once the walk is over. With
+    // enough of them on another machine that outlasts the command's
+    // deadline, which used to end the read with nothing.
+    let p = pair();
+    let identity = p.b.ask(&p.child, "which-region", "person:owner");
+    let id = identity.split_once('/').unwrap().1;
+    p.b.ok(&[
+        "decisions",
+        "settle-on-intent",
+        &p.child,
+        id,
+        "--in",
+        &p.child,
+        "--by",
+        "session",
+        "--words",
+        "go with the nearest",
+        "--source-link",
+        "https://example.invalid/m/1",
+    ]);
+    widen(&p, 40);
+    // A session read under way when they stop is waited for. At 200 ms a
+    // request one takes about 2 s, with a second's retry of what isn't there,
+    // and 40 s leaves 4 s for it.
+    p.s3.set_latency(std::time::Duration::from_millis(200));
+    let read = p.a.ok(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "40"],
+    ));
+    assert_eq!(identities(&read).len(), 40);
+    let late: Vec<&Value> = unread(&read)
+        .iter()
+        .filter(|u| u["part"].as_str().unwrap().starts_with("place of "))
+        .collect();
+    assert!(!late.is_empty(), "every raiser was looked up in time");
+    let bp = prefix_of(&p.s3, &p.b, &p.child);
+    for u in late {
+        let part = u["part"].as_str().unwrap();
+        assert!(
+            part.starts_with(&format!("place of {bp}/{}", p.child)),
+            "{u}"
+        );
+        assert_eq!(u["machine"], "machine-b", "{u}");
+    }
+}
+
+#[test]
+fn a_raiser_is_looked_up_where_the_walk_found_it_however_many_prefixes_there_are() {
+    // Children dispatched into a clone each have a prefix each. Trying one
+    // prefix after another for a raiser costs over a second for every
+    // child before it, so a single lookup could outlast the deadline and
+    // end the read with nothing.
+    let p = pair();
+    let identity = p.b.ask(&p.child, "which-region", "person:owner");
+    let id = identity.split_once('/').unwrap().1;
+    widen_apart(&p, 60);
+    let settled = format!("{}-059", p.child);
+    p.a.ok(&[
+        "decisions",
+        "settle-on-intent",
+        &settled,
+        id,
+        "--in",
+        &p.top,
+        "--by",
+        "session",
+        "--words",
+        "go with the nearest",
+        "--source-link",
+        "https://example.invalid/m/1",
+    ]);
+    p.s3.set_latency(std::time::Duration::from_millis(100));
+    let read = p.a.ok(&owner_read(
+        &p.top,
+        &["--format", "v1", "--deadline-secs", "60"],
+    ));
+    assert_eq!(unread(&read), &Vec::<Value>::new());
+    assert_eq!(identities(&read).len(), 60);
+    let items = read["items"].as_array().unwrap();
+    let item = items.iter().find(|i| i["raised_by"] == settled.as_str());
+    assert_eq!(item.unwrap()["kind"], "settled-on-intent", "{item:?}");
+}

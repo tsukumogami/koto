@@ -992,8 +992,13 @@ fn secret_field(bundle: &Bundle) -> Option<String> {
     None
 }
 
-/// The question content of `id` in `session`'s store, as text.
+/// The question content of `id` in `session`'s store, as text. An `id` that
+/// isn't a decision id has none: it can come from a record's `basis`, and
+/// it becomes a file's name here.
 fn stored_packet(local: &LocalBackend, session: &str, id: &str) -> Option<String> {
+    if !is_decision_id(id) {
+        return None;
+    }
     let path = key_path(&local.ctx_path(session), &super::packets::key(id));
     let bytes = read_bounded(&path, super::packets::MAX_PACKET_BYTES as u64).ok()?;
     String::from_utf8(bytes).ok()
@@ -1166,6 +1171,8 @@ pub(crate) fn spool_prepared(
 ) -> Result<(), DecisionError> {
     let local = local_of(backend);
     let failed = |m: String| DecisionError::new(codes::COPY_SPOOL_FAILED, m);
+    may_spool(local, session, &prepared.decider_session_id)
+        .map_err(|e| failed(format!("nothing was written: {e}")))?;
     remember(
         local,
         session,
@@ -1213,7 +1220,9 @@ pub(crate) fn spool_all_prepared(
     let Some(first) = prepared.first() else {
         return Vec::new();
     };
-    if let Err(e) = remember(local, session, &first.owner_chain, &first.first_copy_at) {
+    if let Err(e) = may_spool(local, session, &first.decider_session_id)
+        .and_then(|()| remember(local, session, &first.owner_chain, &first.first_copy_at))
+    {
         return prepared
             .iter()
             .map(|_| Err(failed(format!("nothing was written: {e}"))))
@@ -1312,6 +1321,26 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
         .is_ok_and(|held| held == bundle.record.body.as_bytes())
 }
 
+/// Whether the owed copy `bytes`, kept under `session`'s id `id`, is
+/// `session`'s to send or remove ([`crate::session::same_id`]).
+fn may_settle(local: &LocalBackend, session: &str, id: &str, bytes: &[u8]) -> Result<(), String> {
+    let named = parse_bundle(bytes)?.decider.name;
+    crate::session::same_id::may_change(|name| local.session_dir(name), session, id, &named)
+}
+
+/// Whether `session` may add to the copies owed under its id `id`: not when
+/// one there is another session's. One that can't be read says nothing
+/// here; the retry reports it.
+fn may_spool(local: &LocalBackend, session: &str, id: &str) -> Result<(), String> {
+    for record in spool::list(local, id) {
+        if let Ok(Some(held)) = spool::read(local, id, &record) {
+            may_settle(local, session, id, &held.bytes)
+                .map_err(|why| format!("{}: {why}", spool::path(local, id, &record).display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Retry `session`'s spooled copies, under its lock and after repair:
 /// a spool whose record was committed with its bytes is put (to the
 /// session now responsible for it, when that changed) and removed;
@@ -1319,7 +1348,8 @@ fn record_matches(local: &LocalBackend, session: &str, bundle: &Bundle) -> bool 
 /// a later record committed with other bytes: that spool came from a
 /// failed attempt, and the record now at the id was written with its own
 /// copy. A spool that can't be read stays owed rather than being deleted,
-/// so nothing is put from, or silently dropped with, a tampered file; one
+/// so nothing is put from, or silently dropped with, a tampered file, and so
+/// does one that is another session's ([`may_settle`]); one
 /// gone by the time it is read was removed by a command that settled its
 /// copy, and isn't owed. A
 /// copy the receiving session refuses is recorded ([`refuse_copy`]), said on
@@ -1391,6 +1421,15 @@ pub(crate) fn retry_spooled_with(
                 continue;
             }
         };
+        if let Err(why) = may_settle(local, session, decider_session_id, &spooled.bytes) {
+            owed.push((
+                spool::path(local, decider_session_id, &record)
+                    .display()
+                    .to_string(),
+                format!("the spool is left as it is: {why}"),
+            ));
+            continue;
+        }
         if spooled.target.kind() == Kind::Bundle {
             let committed = parse_bundle(&spooled.bytes)
                 .is_ok_and(|bundle| record_matches(local, session, &bundle));
