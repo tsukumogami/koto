@@ -1557,3 +1557,507 @@ fn a_logged_key_that_leads_outside_the_session_is_refused_unread() {
     assert!(said.contains("'own'") && said.contains("'note'"), "{said}");
     assert!(!said.contains("bytes") && !said.contains("SHA"), "{said}");
 }
+
+/// How a passed-up question was closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closed {
+    /// By `director`, which it was passed up to. A successor of `worker`
+    /// holds the answer in effect, so it can't be replaced in turn, and
+    /// `worker` can't be once its pass-up can't be read.
+    Answered,
+    /// By `worker` itself, which needs nobody else's record for it.
+    ByRaiser,
+}
+
+/// Three sessions sharing one question: `worker` asked `manager`, which
+/// passed it up to `director`, and it was closed. `manager` and `worker` can
+/// then each be replaced. Returns `worker`'s and `manager`'s ids.
+fn passed_up(env: &Env, closed: Closed) -> (String, String) {
+    env.init("director");
+    env.ok(&[
+        "init",
+        "manager",
+        "--template",
+        env.template.to_str().unwrap(),
+        "--dispatched-by",
+        "director",
+    ]);
+    env.init("worker");
+    let q = env.ask("worker", "manager");
+    env.ok(&[
+        "decisions",
+        "readdress",
+        "worker",
+        &q,
+        "--in",
+        "manager",
+        "--to",
+        "session:director",
+        "--by",
+        "session",
+        "--reason",
+        "up",
+    ]);
+    let close: &[&str] = match closed {
+        Closed::Answered => &["answer", "worker", &q, "--in", "director", "--text", "a"],
+        Closed::ByRaiser => &["moot", "worker", &q, "--in", "worker"],
+    };
+    let mut args = vec!["decisions"];
+    args.extend(close);
+    args.extend(["--by", "session", "--reason", "r"]);
+    env.ok(&args);
+    (env.id("worker"), env.id("manager"))
+}
+
+/// The one record `session` holds aimed at the session id `target`.
+fn aimed_file(env: &Env, session: &str, target: &str) -> PathBuf {
+    let dir = env.dir(session).join("ctx/koto/aimed").join(target);
+    let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| !p.to_string_lossy().ends_with(".lock"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    files[0].clone()
+}
+
+/// The files under `session`'s `koto/copies/`, as `<folder>/<name>`, with
+/// their bytes.
+fn copies(session_dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let root = session_dir.join("ctx/koto/copies");
+    let mut out = Vec::new();
+    if root.is_dir() {
+        walk(&root, &root, &mut out);
+    }
+    out.retain(|(rel, _)| !rel.ends_with(".lock"));
+    out.into_iter().collect()
+}
+
+fn unreadable(env: &Env, name: &str) -> Vec<Value> {
+    let mut found = env.listed(name);
+    found.retain(|d| d["status"] == "unreadable");
+    found
+}
+
+/// How many pass-ups `name` lists.
+fn pass_ups(env: &Env, name: &str) -> usize {
+    env.listed(name)
+        .iter()
+        .filter(|d| d["decision"]["kind"] == "readdress")
+        .count()
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// `<record>.<the start of its bytes' SHA-256>`, where a copy goes whose
+/// place another has.
+fn beside(record: &str, bytes: &[u8]) -> String {
+    let hex = koto::session::sync_stamp::sha256_hex(bytes);
+    format!("{record}.{}", &hex[..12])
+}
+
+/// `worker` holds an entry koto can't read, so the next replace refuses it
+/// and changes nothing.
+fn refuses_the_next(env: &Env) {
+    let before = copies(&env.dir("worker"));
+    let out = env.replace(&["worker"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(text(&out).contains("replace_not_alone"), "{}", text(&out));
+    assert_eq!(copies(&env.dir("worker")), before);
+}
+
+/// Two sessions that share a question can both be replaced, in either
+/// order: the pass-up is listed once and nothing is unreadable (koto#1234).
+#[test]
+fn replacing_two_sessions_that_share_a_question_keeps_its_pass_up_readable() {
+    for (closed, order) in [
+        (Closed::Answered, vec!["manager", "worker"]),
+        (Closed::Answered, vec!["worker", "manager"]),
+        // The worker's second replace meets the manager's successor.
+        (Closed::ByRaiser, vec!["manager", "worker", "worker"]),
+        (Closed::ByRaiser, vec!["worker", "manager", "worker"]),
+    ] {
+        let env = Env::new();
+        let (_, manager) = passed_up(&env, closed);
+        for name in &order {
+            env.replaced(&[name]);
+        }
+        let case = format!("{closed:?} {order:?}");
+        assert_eq!(unreadable(&env, "worker"), Vec::<Value>::new(), "{case}");
+        assert_eq!(pass_ups(&env, "worker"), 1, "{case}");
+        let held = copies(&env.dir("worker"));
+        assert!(
+            held.keys().any(|k| k.starts_with(&format!("{manager}/"))),
+            "{case}: {:?}",
+            held.keys()
+        );
+    }
+}
+
+/// The manager's sealed source is gone, so only its successor still holds
+/// the pass-up, which names the earlier id.
+#[test]
+fn a_record_only_the_recorders_successor_holds_is_filed_under_the_id_it_names() {
+    let env = Env::new();
+    let (worker, manager) = passed_up(&env, Closed::Answered);
+    env.replaced(&["manager"]);
+    std::fs::remove_dir_all(env.dir("manager_r1")).unwrap();
+    let record = file_name(&aimed_file(&env, "manager", &worker));
+    env.replaced(&["worker"]);
+    assert_eq!(unreadable(&env, "worker"), Vec::<Value>::new());
+    assert_eq!(pass_ups(&env, "worker"), 1);
+    assert!(copies(&env.dir("worker")).contains_key(&format!("{manager}/{record}")));
+}
+
+/// Stop a replace of `worker` just after the seal, change what its staged
+/// successor holds with `change`, given its directory, and finish it.
+fn late(env: &Env, change: impl Fn(&Path)) -> std::process::Output {
+    let out = env
+        .cmd()
+        .args(["session", "replace", "worker"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let staging = staged(env, "worker");
+    assert_eq!(staging.len(), 1, "{staging:?}");
+    change(&staging[0].join("worker"));
+    let out = env.replace(&["worker"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    out
+}
+
+/// Records the successor didn't have at the seal are filed the same way.
+#[test]
+fn a_record_that_arrives_after_the_seal_is_filed_under_the_id_it_names() {
+    let env = Env::new();
+    let (_, manager) = passed_up(&env, Closed::Answered);
+    env.replaced(&["manager"]);
+    late(&env, |succ| {
+        std::fs::remove_dir_all(succ.join("ctx/koto/copies")).unwrap()
+    });
+    assert_eq!(unreadable(&env, "worker"), Vec::<Value>::new());
+    assert_eq!(pass_ups(&env, "worker"), 1);
+    assert!(copies(&env.dir("worker"))
+        .keys()
+        .any(|k| k.starts_with(&format!("{manager}/"))));
+}
+
+/// A record koto can't read is carried over unchanged, stays listed as
+/// unreadable at the successor, and the command's output names it: damaged
+/// bytes, and a record naming a session its recorder never was.
+#[test]
+fn a_record_that_cant_be_read_is_carried_unchanged_listed_and_named() {
+    for damage in ["not a record", "another session"] {
+        let env = Env::new();
+        let (worker, _) = passed_up(&env, Closed::ByRaiser);
+        env.replaced(&["manager"]);
+        std::fs::remove_dir_all(env.dir("manager_r1")).unwrap();
+        let file = aimed_file(&env, "manager", &worker);
+        let record = file_name(&file);
+        let bytes = if damage == "not a record" {
+            damage.as_bytes().to_vec()
+        } else {
+            let mut body: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            body["session"]["id"] = json!("other-session-id");
+            serde_json::to_vec(&body).unwrap()
+        };
+        std::fs::write(&file, &bytes).unwrap();
+        let now = env.id("manager");
+        let out = env.replace(&["worker"]);
+        assert_eq!(out.status.code(), Some(0), "{damage}: {}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let named = format!("record {record} of session 'manager' can't be read");
+        assert_eq!(said.matches(&named).count(), 1, "{damage}: {said}");
+        let held = copies(&env.dir("worker"));
+        assert_eq!(
+            held.get(&format!("{now}/{record}")),
+            Some(&bytes),
+            "{damage}: {:?}",
+            held.keys()
+        );
+        assert_eq!(unreadable(&env, "worker").len(), 1, "{damage}");
+        refuses_the_next(&env);
+    }
+}
+
+/// One of the manager's two sessions holds a damaged copy of the pass-up
+/// and the other a sound one. The pass-up stays readable, and the damaged
+/// copy stays listed, whichever it is. A replace stopped after its seal and
+/// run again files them under the same names.
+#[test]
+fn a_damaged_and_a_sound_copy_of_one_record_are_both_kept() {
+    for (damaged, stopped) in [
+        ("manager_r1", false),
+        ("manager_r1", true),
+        ("manager", false),
+        ("manager", true),
+    ] {
+        let env = Env::new();
+        let (worker, old) = passed_up(&env, Closed::ByRaiser);
+        env.replaced(&["manager"]);
+        let file = aimed_file(&env, damaged, &worker);
+        let record = file_name(&file);
+        let sound = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "damaged").unwrap();
+        let kept = if damaged == "manager_r1" {
+            format!("{old}/{}", beside(&record, b"damaged"))
+        } else {
+            format!("{}/{record}", env.id("manager"))
+        };
+        let expected: std::collections::BTreeMap<String, Vec<u8>> = [
+            (format!("{old}/{record}"), sound),
+            (kept.clone(), b"damaged".to_vec()),
+        ]
+        .into();
+        let out = if stopped {
+            late(&env, |_| {})
+        } else {
+            env.replace(&["worker"])
+        };
+        assert_eq!(out.status.code(), Some(0), "{damaged}: {}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let at = |rel: &str| format!("{}/ctx/koto/copies/{rel}", env.dir("worker").display());
+        assert!(said.contains(&at(&kept)), "{damaged}: {said}");
+        if damaged == "manager_r1" {
+            assert!(
+                said.contains(&format!(
+                    "{} and {}; koto uses the first",
+                    at(&format!("{old}/{record}")),
+                    at(&kept)
+                )),
+                "{said}"
+            );
+            assert!(said.contains("may say they can't decide"), "{said}");
+            assert!(
+                said.contains("can refuse to replace the session again while both are there"),
+                "{said}"
+            );
+        }
+        assert_eq!(copies(&env.dir("worker")), expected, "{damaged} {stopped}");
+        assert_eq!(pass_ups(&env, "worker"), 1, "{damaged}");
+        assert_eq!(unreadable(&env, "worker").len(), 1, "{damaged}");
+        refuses_the_next(&env);
+    }
+}
+
+/// The successor holds the damaged copy at the seal and the sound one comes
+/// after it: the sound one takes the place and the damaged one moves beside.
+#[test]
+fn a_sound_record_that_arrives_after_a_damaged_copy_takes_its_place() {
+    let env = Env::new();
+    let (worker, old) = passed_up(&env, Closed::ByRaiser);
+    env.replaced(&["manager"]);
+    let file = aimed_file(&env, "manager", &worker);
+    let record = file_name(&file);
+    let sound = std::fs::read(&file).unwrap();
+    late(&env, |succ| {
+        let place = succ.join("ctx/koto/copies").join(&old).join(&record);
+        assert_eq!(std::fs::read(&place).unwrap(), sound);
+        std::fs::write(&place, "damaged").unwrap();
+    });
+    let expected: std::collections::BTreeMap<String, Vec<u8>> = [
+        (format!("{old}/{record}"), sound),
+        (
+            format!("{old}/{}", beside(&record, b"damaged")),
+            b"damaged".to_vec(),
+        ),
+    ]
+    .into();
+    assert_eq!(copies(&env.dir("worker")), expected);
+    assert_eq!(pass_ups(&env, "worker"), 1);
+    assert_eq!(unreadable(&env, "worker").len(), 1);
+}
+
+/// After the seal, a record that can't be compared with what the successor
+/// holds isn't carried. The replace finishes, and its output names it.
+#[test]
+fn a_record_that_cant_be_carried_after_the_seal_is_named() {
+    let env = Env::new();
+    let (worker, old) = passed_up(&env, Closed::ByRaiser);
+    let record = file_name(&aimed_file(&env, "manager", &worker));
+    let out = late(&env, |succ| {
+        let place = succ.join("ctx/koto/copies").join(&old).join(&record);
+        std::fs::remove_file(&place).unwrap();
+        std::fs::create_dir(&place).unwrap();
+    });
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let named = format!("record {record} of session 'manager' couldn't be carried into");
+    assert_eq!(said.matches(&named).count(), 1, "{said}");
+    assert!(said.contains("it stays in 'manager'"), "{said}");
+    assert!(said.contains("the replace goes on"), "{said}");
+}
+
+/// A record filed under one of the worker's ids and aimed at another is
+/// unreadable at its recorder, and stays so at the worker's successor,
+/// whether or not the recorder was replaced.
+#[test]
+fn a_record_filed_under_an_id_it_isnt_aimed_at_stays_unreadable() {
+    for replaced in [false, true] {
+        let env = Env::new();
+        let (first, _) = passed_up(&env, Closed::ByRaiser);
+        if replaced {
+            env.replaced(&["manager"]);
+            std::fs::remove_dir_all(env.dir("manager_r1")).unwrap();
+        }
+        env.replaced(&["worker"]);
+        // Only the misfiled record is left for the next successor.
+        std::fs::remove_dir_all(env.dir("worker").join("ctx/koto/copies")).unwrap();
+        let file = aimed_file(&env, "manager", &first);
+        let record = file_name(&file);
+        let bytes = std::fs::read(&file).unwrap();
+        let under = env
+            .dir("manager")
+            .join("ctx/koto/aimed")
+            .join(env.id("worker"));
+        std::fs::create_dir_all(&under).unwrap();
+        std::fs::rename(&file, under.join(&record)).unwrap();
+
+        let out = env.replace(&["worker"]);
+        assert_eq!(out.status.code(), Some(0), "{replaced}: {}", text(&out));
+        let counts = |name: &str| (pass_ups(&env, name), unreadable(&env, name).len());
+        assert_eq!(counts("manager"), (0, 1), "{replaced}");
+        assert_eq!(counts("worker"), counts("manager"), "{replaced}");
+        let held: Vec<Vec<u8>> = copies(&env.dir("worker")).into_values().collect();
+        assert_eq!(held, [bytes], "{replaced}");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let named = format!("record {record} of session 'manager' can't be read");
+        assert_eq!(said.matches(&named).count(), 1, "{replaced}: {said}");
+    }
+}
+
+/// When the successor holds a copy from an earlier replace, a record that
+/// can't be opened now isn't called missing: the output says the two weren't
+/// compared.
+#[cfg(unix)]
+#[test]
+fn a_record_that_cant_be_opened_but_was_copied_before_isnt_called_missing() {
+    for earlier in [false, true] {
+        let env = Env::new();
+        let (worker, _) = passed_up(&env, Closed::ByRaiser);
+        let file = aimed_file(&env, "manager", &worker);
+        let record = file_name(&file);
+        let link = || {
+            let away = env.root.join("away");
+            std::fs::rename(&file, &away).unwrap();
+            std::os::unix::fs::symlink(&away, &file).unwrap();
+        };
+        let out = if earlier {
+            env.replaced(&["worker"]);
+            link();
+            env.replace(&["worker"])
+        } else {
+            late(&env, |_| link())
+        };
+        assert_eq!(out.status.code(), Some(0), "{earlier}: {}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let named = format!("holds a copy of record {record} of session 'manager'");
+        assert_eq!(said.matches(&named).count(), 1, "{earlier}: {said}");
+        assert!(
+            !said.contains("couldn't be carried into"),
+            "{earlier}: {said}"
+        );
+        assert_eq!(pass_ups(&env, "worker"), 1, "{earlier}");
+        assert_eq!(copies(&env.dir("worker")).len(), 1, "{earlier}");
+    }
+}
+
+/// A symbolic link in a record's place isn't followed, and a record with no
+/// read permission or a folder that can't be listed holds up nothing. Each is named once with where it is,
+/// whichever of the worker's ids it is filed under.
+#[cfg(unix)]
+#[test]
+fn a_record_or_folder_that_cant_be_opened_is_named_and_the_replace_goes_on() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let allow = |file: &Path, mode: u32| {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for (what, earlier) in [
+        ("link", false),
+        ("link", true),
+        ("no permission", false),
+        ("no permission", true),
+        ("folder", false),
+        ("folder", true),
+    ] {
+        let case = format!("{what}, earlier id: {earlier}");
+        let env = Env::new();
+        let (worker, _) = passed_up(&env, Closed::ByRaiser);
+        if earlier {
+            env.replaced(&["worker"]);
+            std::fs::remove_dir_all(env.dir("worker").join("ctx/koto/copies")).unwrap();
+        }
+        let file = aimed_file(&env, "manager", &worker);
+        let folder = file.parent().unwrap().to_path_buf();
+        let away = env.root.join("away");
+        let (at, named) = if what != "folder" {
+            if what == "link" {
+                std::fs::rename(&file, &away).unwrap();
+                symlink(&away, &file).unwrap();
+            } else {
+                allow(&file, 0o000);
+                if std::fs::read(&file).is_ok() {
+                    eprintln!("skipped ({case}): this user, root say, reads the file anyway");
+                    continue;
+                }
+            }
+            let record = file_name(&file);
+            (
+                file.clone(),
+                format!("record {record} of session 'manager' couldn't be carried into"),
+            )
+        } else {
+            // A file where the folder was, so it can't be listed.
+            std::fs::rename(&folder, &away).unwrap();
+            std::fs::write(&folder, "").unwrap();
+            (
+                folder.clone(),
+                "a folder of records of session 'manager' couldn't be listed".to_string(),
+            )
+        };
+        let out = env.replace(&["worker"]);
+        if what == "no permission" {
+            allow(&file, 0o600);
+        }
+        assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(said.matches(&named).count(), 1, "{case}: {said}");
+        assert!(
+            said.contains(&format!("({}), and the replace goes on", at.display())),
+            "{case}: {said}"
+        );
+        assert!(copies(&env.dir("worker")).is_empty(), "{case}");
+    }
+}
+
+/// Two copies koto can read that differ are both kept, and a replace
+/// stopped after its seal and run again adds no third.
+#[test]
+fn two_sound_copies_that_differ_are_both_kept() {
+    let env = Env::new();
+    let (worker, old) = passed_up(&env, Closed::ByRaiser);
+    env.replaced(&["manager"]);
+    let file = aimed_file(&env, "manager_r1", &worker);
+    let record = file_name(&file);
+    let mut body: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    body["reason"] = json!("another reason");
+    std::fs::write(&file, serde_json::to_vec(&body).unwrap()).unwrap();
+    let out = late(&env, |_| {});
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        said.contains(&format!(
+            "two copies of record {record} of session id {old} differ"
+        )),
+        "{said}"
+    );
+    let held = copies(&env.dir("worker"));
+    assert_eq!(held.len(), 2, "{:?}", held.keys());
+    assert!(held.contains_key(&format!("{old}/{record}")));
+    assert_eq!(pass_ups(&env, "worker"), 1);
+    assert_eq!(unreadable(&env, "worker").len(), 1);
+    refuses_the_next(&env);
+}

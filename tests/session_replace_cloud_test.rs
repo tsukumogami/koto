@@ -25,6 +25,7 @@ mod fake_s3;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -3510,4 +3511,400 @@ fn a_parent_name_that_isnt_a_sessions_gives_no_display_folder() {
         said.contains("session 'n'") && said.contains("parent_workflow"),
         "{said}"
     );
+}
+
+/// How a passed-up question was closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Closed {
+    /// By `director`, which it was passed up to. A successor of `worker`
+    /// holds the answer in effect, so it can't be replaced in turn, and
+    /// `worker` can't be once its pass-up can't be read.
+    Answered,
+    /// By `worker` itself, which needs nobody else's record for it.
+    ByRaiser,
+}
+
+/// Three sessions sharing one question: `worker` asked `manager`, which
+/// passed it up to `director`, and it was closed. Returns `worker`'s and
+/// `manager`'s ids.
+fn passed_up(h: &Hosts, closed: Closed) -> (String, String) {
+    h.init("director");
+    h.ok(
+        1,
+        &h.w1,
+        &[
+            "init",
+            "manager",
+            "--template",
+            h.template.to_str().unwrap(),
+            "--dispatched-by",
+            "director",
+        ],
+    );
+    h.init("worker");
+    let v = h.json(
+        1,
+        &h.w1,
+        &[
+            "decisions",
+            "record",
+            "worker",
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            "question=which one",
+            "--subject",
+            "text=which one",
+            "--subject",
+            "recipient=session:manager",
+            "--by",
+            "session",
+            "--reason",
+            "r",
+        ],
+    );
+    let q = v["decision"]["id"].as_str().unwrap().to_string();
+    let close: (&str, &str, &[&str]) = match closed {
+        Closed::Answered => ("answer", "director", &["--text", "a", "--reason", "r"]),
+        Closed::ByRaiser => ("moot", "worker", &["--reason", "r"]),
+    };
+    let up: &[&str] = &["--to", "session:director", "--reason", "up"];
+    for (verb, recorder, more) in [("readdress", "manager", up), close] {
+        let mut args = vec![
+            "decisions",
+            verb,
+            "worker",
+            &q,
+            "--in",
+            recorder,
+            "--by",
+            "session",
+        ];
+        args.extend(more);
+        h.ok(1, &h.w1, &args);
+    }
+    (h.id("worker"), h.id("manager"))
+}
+
+/// The key of the one record `manager`, at the place `prefix`, holds aimed
+/// at `target`.
+fn aimed_key(h: &Hosts, prefix: &str, target: &str) -> String {
+    let keys =
+        h.s3.keys_under(&format!("{prefix}/manager/ctx/koto/aimed/{target}/"));
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    keys[0].clone()
+}
+
+/// What the bucket holds under `worker`'s `koto/copies/` at the place of the
+/// session `sid`, by `<folder>/<name>`.
+fn copies(h: &Hosts, sid: &str) -> BTreeMap<String, Vec<u8>> {
+    let area = format!("{}/worker/ctx/koto/copies/", synthetic(sid));
+    h.s3.keys_under(&area)
+        .into_iter()
+        .map(|k| (k[area.len()..].to_string(), h.s3.object(&k).unwrap()))
+        .collect()
+}
+
+/// How many pass-ups, and how many unreadable entries, `host` lists for
+/// `worker`, once it has followed the name to the live session: a list on
+/// a host that hasn't answers that the session was replaced.
+fn shown(h: &Hosts, host: u8) -> (usize, usize) {
+    h.state(host, "worker");
+    let listed = h.listed(host, "worker");
+    assert!(
+        listed.iter().all(|d| d["reason"] != "replaced"),
+        "{listed:#?}"
+    );
+    let count = |f: &dyn Fn(&Value) -> bool| listed.iter().filter(|d| f(d)).count();
+    (
+        count(&|d| d["decision"]["kind"] == "readdress"),
+        count(&|d| d["status"] == "unreadable"),
+    )
+}
+
+fn sid_of(v: &Value) -> String {
+    v["successor"]["id"].as_str().unwrap().to_string()
+}
+
+fn beside(record: &str, bytes: &[u8]) -> String {
+    format!("{record}.{}", &hex::encode(Sha256::digest(bytes))[..12])
+}
+
+/// Two sessions that share a question can both be replaced, in either
+/// order: the pass-up is listed once and nothing is unreadable, on the host
+/// that replaced them and on another (koto#1234).
+#[test]
+fn replacing_two_sessions_that_share_a_question_keeps_its_pass_up_readable() {
+    for (closed, order) in [
+        (Closed::Answered, vec!["manager", "worker"]),
+        (Closed::Answered, vec!["worker", "manager"]),
+        // The worker is replaced again once the manager has been.
+        (Closed::ByRaiser, vec!["worker", "manager", "worker"]),
+    ] {
+        let h = Hosts::new();
+        let (_, manager) = passed_up(&h, closed);
+        let mut worker = String::new();
+        for name in &order {
+            let v = h.replaced(&[name]);
+            if *name == "worker" {
+                worker = sid_of(&v);
+            }
+        }
+        let case = format!("{closed:?} {order:?}");
+        assert_eq!(shown(&h, 1), (1, 0), "{case}");
+        assert_eq!(shown(&h, 2), (1, 0), "{case}");
+        let held = copies(&h, &worker);
+        assert!(
+            held.keys().any(|k| k.starts_with(&format!("{manager}/"))),
+            "{case}: {:?}",
+            held.keys()
+        );
+    }
+}
+
+/// Stop a replace of `worker` just after the seal, change what its successor
+/// holds in the bucket with `change`, given its id, and finish it. Returns
+/// its id and what the finishing run said.
+fn late(h: &Hosts, change: impl Fn(&str)) -> (String, String) {
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "worker"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let sid = successor_on_stderr(&out);
+    change(&sid);
+    let out = h.replace(&["worker"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(sid_of(&parse(&out)), sid);
+    (sid, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn a_record_that_arrives_after_the_seal_is_filed_under_the_id_it_names() {
+    let h = Hosts::new();
+    let (_, manager) = passed_up(&h, Closed::Answered);
+    h.replaced(&["manager"]);
+    let (sid, _) = late(&h, |sid| {
+        let area = format!("{}/worker/ctx/koto/copies/", synthetic(sid));
+        for key in h.s3.keys_under(&area) {
+            h.s3.remove(&key);
+        }
+    });
+    assert!(copies(&h, &sid)
+        .keys()
+        .any(|k| k.starts_with(&format!("{manager}/"))));
+    assert_eq!(shown(&h, 2), (1, 0));
+}
+
+/// A record koto can't read is carried over unchanged, stays listed as
+/// unreadable at the successor, and the command's output names it.
+#[test]
+fn a_record_that_cant_be_read_is_carried_unchanged_listed_and_named() {
+    let h = Hosts::new();
+    let (worker, manager) = passed_up(&h, Closed::ByRaiser);
+    let key = aimed_key(&h, &h.p(), &worker);
+    let record = key.rsplit('/').next().unwrap().to_string();
+    h.s3.put(&key, b"damaged");
+    let out = h.replace(&["worker"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    let named = format!("record {record} of session 'manager' can't be read");
+    assert_eq!(said.matches(&named).count(), 1, "{said}");
+    let held = copies(&h, &sid_of(&parse(&out)));
+    assert_eq!(
+        held.get(&format!("{manager}/{record}")).map(Vec::as_slice),
+        Some(&b"damaged"[..]),
+        "{:?}",
+        held.keys()
+    );
+    assert_eq!(shown(&h, 1).1, 1);
+    assert_eq!(shown(&h, 2).1, 1);
+}
+
+/// The successor holds the damaged copy at the seal and the sound one comes
+/// after it: the sound one takes the place and the damaged one moves beside.
+/// Both are named, and the successor is read and written on a second host.
+#[test]
+fn a_sound_record_that_arrives_after_a_damaged_copy_takes_its_place() {
+    let h = Hosts::new();
+    let (worker, old) = passed_up(&h, Closed::ByRaiser);
+    let manager = sid_of(&h.replaced(&["manager"]));
+    let key = aimed_key(&h, &synthetic(&manager), &worker);
+    let record = key.rsplit('/').next().unwrap().to_string();
+    let sound = h.s3.object(&key).unwrap();
+    let (sid, said) = late(&h, |sid| {
+        let place = format!("{}/worker/ctx/koto/copies/{old}/{record}", synthetic(sid));
+        assert_eq!(h.s3.object(&place).as_ref(), Some(&sound));
+        h.s3.put(&place, b"damaged");
+    });
+    let expected: BTreeMap<String, Vec<u8>> = [
+        (format!("{old}/{record}"), sound.clone()),
+        (
+            format!("{old}/{}", beside(&record, b"damaged")),
+            b"damaged".to_vec(),
+        ),
+    ]
+    .into();
+    assert_eq!(copies(&h, &sid), expected);
+    let at = |rel: &str| format!("{}/worker/ctx/koto/copies/{rel}", synthetic(&sid));
+    assert!(
+        said.contains(&format!(
+            "{} and {}; koto uses the first",
+            at(&format!("{old}/{record}")),
+            at(&format!("{old}/{}", beside(&record, b"damaged")))
+        )),
+        "{said}"
+    );
+    assert_eq!(shown(&h, 1), (1, 1));
+
+    // Pushed from the first host, read and moved on by the second.
+    h.advance(1, "worker");
+    assert_eq!(shown(&h, 2), (1, 1));
+    assert_eq!(h.state(2, "worker"), "middle");
+    h.add("worker", "notes/after", "still written");
+    assert_eq!(h.get(2, "worker", "notes/after"), "still written");
+
+    // An entry koto can't read refuses the next replace, which changes
+    // nothing.
+    let out = h.replace(&["worker"]);
+    refusal(&out, "replace_not_alone", 2);
+    assert_eq!(copies(&h, &sid), expected);
+}
+
+/// A record of the manager's that can't be read is named once, and the
+/// replace goes on, whichever of the worker's ids it is filed under. The line
+/// says whether the successor holds a copy of it, from before.
+#[test]
+fn a_record_that_cant_be_opened_is_named_and_the_replace_goes_on() {
+    for (earlier, held, status) in [
+        (false, false, 500),
+        (true, true, 500),
+        (true, false, 500),
+        (false, false, 404),
+    ] {
+        let case = format!("earlier id: {earlier}, copied before: {held}, {status}");
+        let h = Hosts::new();
+        let (worker, manager) = passed_up(&h, Closed::ByRaiser);
+        let key = aimed_key(&h, &h.p(), &worker);
+        let record = key.rsplit('/').next().unwrap().to_string();
+        if earlier {
+            let sid = sid_of(&h.replaced(&["worker"]));
+            if !held {
+                let copy = format!("ctx/koto/copies/{manager}/{record}");
+                h.s3.remove(&format!("{}/worker/{copy}", synthetic(&sid)));
+                let _ = std::fs::remove_file(h.sessions(1).join("worker").join(&copy));
+            }
+        }
+        h.s3.fail("GET", &key, status);
+        let out = h.replace(&["worker"]);
+        assert_eq!(out.status.code(), Some(0), "{case}: {}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        let missing = format!("record {record} of session 'manager' couldn't be carried into");
+        let unchecked = format!("holds a copy of record {record} of session 'manager'");
+        let count = |line: &str| said.matches(line).count();
+        assert_eq!(
+            (count(&missing), count(&unchecked)),
+            (usize::from(!held), usize::from(held)),
+            "{case}: {said}"
+        );
+        assert!(said.contains(&format!("({key})")), "{case}: {said}");
+        assert!(said.contains("the replace goes on"), "{case}: {said}");
+        assert_eq!(
+            said.contains("it stays in 'manager'"),
+            !held && status == 500,
+            "{case}: {said}"
+        );
+        let copies = copies(&h, &sid_of(&parse(&out)));
+        assert_eq!(copies.len(), usize::from(held), "{case}");
+    }
+}
+
+/// A record read before the seal and not after it was carried: the output
+/// says only that the two weren't compared.
+#[test]
+fn a_record_carried_before_the_seal_isnt_called_missing_after_it() {
+    let h = Hosts::new();
+    let (worker, _) = passed_up(&h, Closed::ByRaiser);
+    let key = aimed_key(&h, &h.p(), &worker);
+    let record = key.rsplit('/').next().unwrap().to_string();
+    let (sid, said) = late(&h, |_| h.s3.fail("GET", &key, 500));
+    let named = format!("holds a copy of record {record} of session 'manager'");
+    assert_eq!(said.matches(&named).count(), 1, "{said}");
+    assert!(!said.contains("couldn't be carried into"), "{said}");
+    assert_eq!(copies(&h, &sid).len(), 1);
+}
+
+/// A record that can't be read before the seal and can after it is carried,
+/// and no line says otherwise.
+#[test]
+fn a_record_read_only_after_the_seal_is_carried_and_not_named() {
+    let h = Hosts::new();
+    let (worker, manager) = passed_up(&h, Closed::ByRaiser);
+    let key = aimed_key(&h, &h.p(), &worker);
+    let record = key.rsplit('/').next().unwrap().to_string();
+    h.s3.fail("GET", &key, 500);
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "worker"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let sid = successor_on_stderr(&out);
+    assert!(copies(&h, &sid).is_empty());
+    h.s3.clear_faults();
+    let done = h.replace(&["worker"]);
+    assert_eq!(done.status.code(), Some(0), "{}", text(&done));
+    for said in [&out, &done] {
+        assert!(
+            !text(said).contains("couldn't be carried"),
+            "{}",
+            text(said)
+        );
+    }
+    assert!(copies(&h, &sid).contains_key(&format!("{manager}/{record}")));
+    assert_eq!(shown(&h, 1), (1, 0));
+}
+
+/// After the seal, a record the successor holds already is read to compare
+/// it. When that read fails the replace stops, and the next run finishes it
+/// with no second copy.
+#[test]
+fn a_held_record_that_cant_be_read_after_the_seal_stops_and_a_rerun_finishes() {
+    let h = Hosts::new();
+    let (worker, old) = passed_up(&h, Closed::ByRaiser);
+    let manager = sid_of(&h.replaced(&["manager"]));
+    let key = aimed_key(&h, &synthetic(&manager), &worker);
+    let record = key.rsplit('/').next().unwrap().to_string();
+    let sound = h.s3.object(&key).unwrap();
+    let out = h
+        .cmd(1, &h.w1)
+        .args(["session", "replace", "worker"])
+        .env("KOTO_TEST_REPLACE_FAULT", "after-seal")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{}", text(&out));
+    let sid = successor_on_stderr(&out);
+    let held = format!("{}/worker/ctx/koto/copies/{old}/{record}", synthetic(&sid));
+    h.s3.fail("GET", &held, 500);
+    let v = refusal(&h.replace(&["worker"]), "replace_unreadable", 1);
+    assert_eq!(v["error"]["sealed"], true, "{v:#}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains(&format!(
+            "the successor's ctx/koto/copies/{old}/{record} can't be read"
+        )),
+        "{v:#}"
+    );
+
+    h.s3.clear_faults();
+    let v = h.replaced(&["worker"]);
+    assert_eq!(v["resumed"], true, "{v:#}");
+    assert_eq!(sid_of(&v), sid, "{v:#}");
+    let expected: BTreeMap<String, Vec<u8>> = [(format!("{old}/{record}"), sound)].into();
+    assert_eq!(copies(&h, &sid), expected);
+    assert_eq!(shown(&h, 1), (1, 0));
 }
