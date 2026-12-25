@@ -932,17 +932,25 @@ fn every_name_koto_states_resolves() {
 // supplied verb set, so nothing here depends on koto's real command surface
 // except the one test that says it does.
 
-fn tmp() -> PathBuf {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    static N: AtomicUsize = AtomicUsize::new(0);
-    let base = std::env::temp_dir().join(format!(
-        "koto-doc-names-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&base).unwrap();
-    base
+/// A case's own tree. Dropping it removes the folder, and a panic unwinds
+/// through the drop, so a failing case leaves nothing behind either.
+struct Fixture(tempfile::TempDir);
+
+impl std::ops::Deref for Fixture {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+fn tmp() -> Fixture {
+    Fixture(
+        tempfile::Builder::new()
+            .prefix("koto-doc-names-")
+            .tempdir()
+            .unwrap(),
+    )
 }
 
 fn write(root: &Path, rel: &str, body: &str) {

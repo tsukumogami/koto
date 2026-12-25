@@ -132,23 +132,81 @@ pub fn scrub(cmd: &mut std::process::Command) -> &mut std::process::Command {
 /// clears its environment sets it again.
 pub const TEST_ACCOUNT_HOME: &str = "KOTO_TEST_ACCOUNT_HOME";
 
+/// The stand-in account home this process made, and the process that made
+/// it.
+static ACCOUNT_HOME: std::sync::OnceLock<(u32, PathBuf)> = std::sync::OnceLock::new();
+
 /// This test process's stand-in account home: a temporary directory, made
 /// on first use, that every debug koto the tests run reads harness records
 /// under, so no test writes into the real `~/.claude/projects`. A release
 /// koto ignores it; see `prompt_fixture::records_root`.
+///
+/// It is removed when this process exits, not when a test ends: under
+/// `cargo test` every test of a binary shares it, and a debug koto given a
+/// folder that is gone reads the real account home instead. The exit
+/// handler runs after a failed or panicked test too, since the harness
+/// catches the panic and then exits. A killed or aborted process leaves
+/// the folder, and so does one whose child still runs.
 pub fn test_account_home() -> PathBuf {
-    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    HOME.get_or_init(|| {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "koto-test-account-home-{}-{nanos:x}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(dir.join(".claude/projects")).unwrap();
-        dir
-    })
-    .clone()
+    ACCOUNT_HOME
+        .get_or_init(|| {
+            let dir = tempfile::Builder::new()
+                .prefix("koto-test-account-home-")
+                .tempdir()
+                .unwrap()
+                .keep();
+            std::fs::create_dir_all(dir.join(".claude/projects")).unwrap();
+            // SAFETY: registers a plain `extern "C"` function with no
+            // arguments.
+            #[cfg(unix)]
+            unsafe {
+                libc::atexit(remove_account_home);
+            }
+            (std::process::id(), dir)
+        })
+        .1
+        .clone()
+}
+
+/// Removes the stand-in home at exit. A forked child inherits the handler,
+/// so the process id decides whether the folder is this process's own.
+///
+/// A test that panics can leave a koto it started running, and that koto
+/// would read the real account home once the folder is gone. So the folder
+/// stays, with a message, while a child of this process still runs: a
+/// folder left behind is better than a test in the real home.
+#[cfg(unix)]
+extern "C" fn remove_account_home() {
+    let Some((pid, dir)) = ACCOUNT_HOME.get() else {
+        return;
+    };
+    if *pid != std::process::id() {
+        return;
+    }
+    if has_running_child() {
+        // `eprintln!` panics on a closed stderr, which aborts here.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "koto_command: a process a test started is still running; leaving {}",
+            dir.display()
+        );
+        return;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether a child of this process is still running, after reaping those
+/// that ended.
+#[cfg(unix)]
+fn has_running_child() -> bool {
+    loop {
+        // SAFETY: a null status pointer is allowed, and at exit no other
+        // code waits for a child.
+        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } {
+            0 => return true,
+            reaped if reaped > 0 => {}
+            _ => return false,
+        }
+    }
 }
