@@ -834,9 +834,12 @@ fn once_on(s3: &FakeS3, b: &Machine, args: &[&str]) -> Out {
     out
 }
 
+/// The rescan interval [`drive_tui`] gives the feed.
+const FEED_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Draw B's interactive dashboard in process, its feed rescanning every
 /// 200 ms, and call `step` with each frame's lines until it returns true.
-/// Panics after 60 s.
+/// Panics after 60 s, a limit that only catches a hang.
 fn drive_tui(
     s3: &FakeS3,
     b: &Machine,
@@ -855,7 +858,7 @@ fn drive_tui_at(
     let feed = RemoteFeed::spawn(
         &bucket_at(endpoint),
         dashboard_data::local_view(&tree),
-        Duration::from_millis(200),
+        FEED_INTERVAL,
     )
     .unwrap();
     let mut state = DashboardAppState::new(500);
@@ -1767,35 +1770,178 @@ fn remote_feed_once_reads_every_summary_on_every_run() {
     }
 }
 
-/// B's TUI, its feed rescanning every 200 ms, shows A's new state within
-/// one interval of the tick that PUT the summary, plus one scan's time.
+/// Where [`remote_feed_tui_shows_a_change_within_one_interval`] stands.
+enum ChangeStep {
+    /// B's first scan hasn't shown A's session yet.
+    FirstScan,
+    /// The next listing of A's workspace waits, already answered, until the
+    /// test lists [`RELEASE`].
+    HoldingScan,
+    /// A's change is in the bucket and the held scan was let go. `scans` is
+    /// how many had started by then, the held one included, and `at` the
+    /// clock's count; `next_ended` says an earlier frame saw the scan after
+    /// it over.
+    Changed {
+        scans: usize,
+        at: usize,
+        next_ended: bool,
+    },
+}
+
+/// A prefix nothing is under and koto never lists.
+const RELEASE: &str = "release/";
+
+/// A clock that is held up when this process is: a thread that sleeps
+/// [`StallClock::STEP`] over and over and counts. A stopped or starved
+/// process delays its sleeps as it delays the dashboard's, so the count says
+/// how late the dashboard is beside an equally slow thread, where the time
+/// of day would blame it for the machine. A step is never shorter than its
+/// sleep, so `n` steps are at least `n - 1` sleeps of real time.
+struct StallClock {
+    steps: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+}
+
+impl StallClock {
+    const STEP: Duration = Duration::from_millis(20);
+
+    fn start() -> Self {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (count, stopped) = (Arc::clone(&steps), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(Self::STEP);
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        StallClock { steps, stop }
+    }
+
+    fn steps(&self) -> usize {
+        self.steps.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for StallClock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How many clock steps the change may take to show: 800 ms of sleeps. A
+/// 200 ms interval, one scan and a frame take 10 to 14, on loaded cores too,
+/// so only a dashboard late by itself, not the machine, gets here.
+const LATE_STEPS: usize = 40;
+
+/// How many clock steps may pass with no new scan before the test says
+/// nothing rescans: 20 s of sleeps. It only catches a hang.
+const HUNG_STEPS: usize = 1000;
+
+/// B's TUI, its feed rescanning every 200 ms, shows A's new state with the
+/// first rescan after the summary's PUT, and waits the interval out between
+/// scans, no less and not much more. Nothing here is held to the time of
+/// day, so a slow or busy machine can't change the answer:
+///
+/// - The change is made while a scan is under way that has already listed
+///   A's workspace, so that scan can't show it and the next one must. The
+///   one after that is held at its first listing. The feed hands a scan
+///   over before it waits, so once that listing is in the log the next frame
+///   has all the first rescan found.
+/// - A rescan that comes late is judged by a [`StallClock`].
+/// - One that comes early is judged by the time between two requests: a
+///   delay makes that longer, never shorter.
 #[test]
 fn remote_feed_tui_shows_a_change_within_one_interval() {
     let (s3, a, b) = two_machines();
-    let remote = dashboard_data::remote_key(WF, &a.workspace());
-    let mut ticked: Option<Instant> = None;
-    let mut elapsed = Duration::ZERO;
+    let ws = a.workspace();
+    let remote = dashboard_data::remote_key(WF, &ws);
+    let listing = format!("{ws}/");
+    s3.clear_requests();
+    let clock = StallClock::start();
+    let mut step = ChangeStep::FirstScan;
+    let mut last_scan = (0, 0);
+    let mut took = 0;
     drive_tui(&s3, &b, &mut |_, state| {
+        let started = top_level_listings(&s3);
+        if started > last_scan.0 {
+            last_scan = (started, clock.steps());
+        }
+        let quiet = clock.steps() - last_scan.1;
+        assert!(
+            quiet < HUNG_STEPS,
+            "nothing rescans: no new scan in {quiet} steps of {:?}, after {started} in all",
+            StallClock::STEP
+        );
         let current = state
             .tree
             .sessions
             .get(&remote)
-            .and_then(|s| s.current_state.clone());
-        match ticked {
-            None if current.as_deref() == Some("check") => {
-                advance(&a, WF);
-                ticked = Some(Instant::now());
+            .and_then(|s| s.current_state.as_deref());
+        match &mut step {
+            ChangeStep::FirstScan => {
+                if current == Some("check") {
+                    s3.gather("LIST", &[listing.clone(), RELEASE.to_string()]);
+                    step = ChangeStep::HoldingScan;
+                }
                 false
             }
-            Some(at) if current.as_deref() == Some("done") => {
-                elapsed = at.elapsed();
-                true
+            ChangeStep::HoldingScan => {
+                if s3.not_gathered() == [[RELEASE.to_string()]] {
+                    // A hold takes one listing: the next scan's goes
+                    // straight through, the one after it stays.
+                    s3.hold("LIST", "", Duration::ZERO);
+                    s3.hold("LIST", "", Duration::from_secs(60));
+                    advance(&a, WF);
+                    step = ChangeStep::Changed {
+                        scans: top_level_listings(&s3),
+                        at: clock.steps(),
+                        next_ended: false,
+                    };
+                    bucket_at(&s3.endpoint())
+                        .list(RELEASE.to_string(), None)
+                        .unwrap();
+                }
+                false
             }
-            _ => false,
+            ChangeStep::Changed {
+                scans,
+                at,
+                next_ended,
+            } => {
+                let shown = current == Some("done");
+                assert!(
+                    shown || !*next_ended,
+                    "the first rescan after the change ended and B still shows {current:?}"
+                );
+                *next_ended = started >= *scans + 2;
+                took = clock.steps() - *at;
+                assert!(
+                    took < LATE_STEPS,
+                    "the rescan is late: {took} steps of {:?} after the change B shows {current:?}",
+                    StallClock::STEP
+                );
+                shown
+            }
         }
     });
-    println!("A's change showed on B {elapsed:?} after its summary PUT");
-    assert!(elapsed < Duration::from_millis(200 + 1000), "{elapsed:?}");
+    println!(
+        "A's change showed on B {took} steps of {:?} after its summary PUT",
+        StallClock::STEP
+    );
+
+    // Each scan's first listing, and the request before it: the scan before
+    // still had that one's answer to read, and the interval to wait.
+    for pair in s3.requests().windows(2) {
+        if pair[1].list_prefix.as_deref() == Some("") {
+            let gap = pair[1].at.duration_since(pair[0].at);
+            assert!(
+                gap >= FEED_INTERVAL,
+                "rescans too often: a scan started {gap:?} after the request before it, \
+                 under the {FEED_INTERVAL:?} interval"
+            );
+        }
+    }
 }
 
 /// With 200 prefixes holding 2,000 sessions and every request answered
