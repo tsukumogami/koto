@@ -971,6 +971,24 @@ to `0.9.x`).
 
 ### Fixed
 
+- **`koto session needed` says when it can't read a record it needs
+  ([koto#1233](https://github.com/tsukumogami/koto/issues/1233)).** It skipped
+  a damaged decision record and could answer "not needed" for the directory of
+  the session that asked, while the question in it was open. For that directory
+  it now answers "can't decide" (exit 2) unless something else keeps it, so a
+  removal that went through before can be refused. The line names the record,
+  and the CLI guide says what to do. An answer recorded after its session was
+  superseded no longer closes a question. When a question looks closed but a
+  signed answer was passed over because the question it answers isn't on this
+  machine, the answer is "can't decide" too, as a rule unless the question was
+  dismissed or inherited. Where the path index led to "needed" (exit 1) for
+  such a question before, a script now sees exit 2, unless something else there
+  is open; the directory stays either way. In a few of these cases koto can
+  release the directory only with `koto session cleanup --force`, which also
+  discards every answer from a person that the session holds. An answer
+  recorded further up, after the question was passed up, now closes
+  it from the path index too
+  ([koto#1185](https://github.com/tsukumogami/koto/issues/1185)).
 - **An answer from the bucket that breaks off is now a failed read
   ([koto#1246](https://github.com/tsukumogami/koto/issues/1246)).** koto
   compares what arrived with the length the bucket announced, and a shorter
