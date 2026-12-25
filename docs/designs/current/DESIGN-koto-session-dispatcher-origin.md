@@ -259,6 +259,12 @@ anchor's log already records; Key Interfaces has its shape.
   before koto recorded origin and a change event koto can't read each give an
   `unknown` entry with a fixed reason, never a `dispatch` inferred from a
   link. An `unknown` entry with no peer says a tie may be missing.
+- *A bucket that wasn't read is never an empty list.* When the bucket shows a
+  list of the session's links, or of its anchor's, and reading it fails, the
+  command exits 3, as it does for a log it can't read. When the bucket can't be
+  asked at all, the command answers from this machine's copy, so a machine
+  without network still gets one, and an `unknown` entry says `bucket not read`.
+  `origin` then reads as that copy has it.
 - *No predecessor against one not known.* The creating event records how the
   session started. An anchor that began with `startup` and names no predecessor
   shows nothing. One that began any other way, or that was opened again after
@@ -636,6 +642,12 @@ environment trust the hook already extends.
 - Two machines with the same name, or one machine reading another sessions
   folder, count as the machine that created the anchor, so an earlier anchor
   the other one holds is missed.
+- Under the cloud backend, when only the listing of an anchor's dispatcher
+  fails, an older copy of that dispatcher's log can stand in, and the ties
+  don't say so.
+- A listing of the bucket another koto process on the machine made within the
+  last seconds counts as asked, so a link another machine wrote since then is
+  missing until the next read.
 - One damaged anchor log adds an `unknown` entry to every anchor's ties read on
   that machine until it's repaired or removed.
 - After the shirabe step retires, the dispatcher a decision record reads

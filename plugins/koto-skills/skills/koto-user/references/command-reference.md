@@ -1392,11 +1392,13 @@ Says which session dispatched `<name>`, a workflow session or an anchor. Read-on
 
 - `peer`: the session above, `null` when no name is known.
 - `kind`: `dispatch` (named when the session was opened), `succession` (an earlier anchor of the same agent session), `continues`, `correction` or `adopted` (a later change of dispatcher), or `unknown`.
-- `reason`: on a succession, `clear`, `resume`, `closed` or `migrated`, or `skipped` for an earlier anchor that no recorded predecessor leads to. Two anchors can name each other when both conversations were resumed in turn, so remember where you have been when you follow them. On an unknown tie, what isn't known: `predecessor not recorded`, `skipped anchors not checked`, `link of unknown kind`, `dispatcher change not readable`, or one of `origin`'s reasons.
+- `reason`: on a succession, `clear`, `resume`, `closed` or `migrated`, or `skipped` for an earlier anchor that no recorded predecessor leads to. Two anchors can name each other when both conversations were resumed in turn, so remember where you have been when you follow them. On an unknown tie, what isn't known: `predecessor not recorded`, `skipped anchors not checked`, `link of unknown kind`, `dispatcher change not readable`, `bucket not read`, or one of `origin`'s reasons.
 - `since`: since when it has held. Left out when that isn't known.
 - `replaced`: on the three changes, the dispatcher before, `null` when there was none.
 
 A change adds an entry and rewrites none. No change and no `unknown` entry means the dispatcher never changed. `skipped anchors not checked` also appears when a start gave no `--process`, when you read on a machine the anchor wasn't created on (unless it began at `startup`), and when an anchor's log on this machine is damaged; stderr names that log.
+
+Under the cloud backend, `bucket not read` means the bucket couldn't be asked, so `origin` and `ties` are what this machine's copy shows and may be out of date. When the bucket answers but its list of links can't be read, the command exits 3 instead; run it again.
 
 A `koto session link --dispatched-by` written after an anchor was created changes neither its origin nor the fleet walk; only the three record changes above do.
 

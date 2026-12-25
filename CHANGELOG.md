@@ -220,7 +220,9 @@ to `0.9.x`).
   dispatcher, an earlier anchor of the same agent session, or a later change,
   since when, and what it replaced. What koto doesn't know reads as
   `unknown`. The field is always printed, so a reader that compares the whole
-  object will notice it.
+  object will notice it. Under the cloud backend the command now exits 3 when
+  the bucket's list of links can't be read, and a `bucket not read` entry says
+  when the bucket couldn't be asked.
 - **A superseding run starts with its predecessor's decision copies
   ([koto#1052](https://github.com/tsukumogami/koto/issues/1052)).**
   `koto init --supersede` copies the predecessor's reserved area into the

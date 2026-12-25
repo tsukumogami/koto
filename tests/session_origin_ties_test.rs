@@ -1557,4 +1557,176 @@ mod second_machine {
         assert_eq!(out.code, Some(3), "{}\n{}", out.stdout, out.stderr);
         assert!(!out.stdout.contains("ties"), "{}", out.stdout);
     }
+
+    // ===== When the bucket's answers fail =====
+
+    const NOT_READ: &str = "unknown null bucket not read -";
+
+    /// Start workflow `name` on `home`, under `anchor` when given.
+    fn init(home: &Home, name: &str, anchor: Option<&str>, extra: &[&str]) {
+        let template = super::template(&home.ws);
+        let mut args = vec!["init", name, "--template", template.to_str().unwrap()];
+        args.extend(extra);
+        let env: Vec<(&str, &str)> = anchor.iter().map(|a| ("KOTO_ANCHOR", *a)).collect();
+        let out = home.run_env(&env, &args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+
+    /// The one object whose key ends with `end`.
+    fn key(s3: &FakeS3, end: &str) -> String {
+        let keys = s3.keys();
+        let mut found = keys.iter().filter(|k| k.ends_with(end));
+        let key = found.next().unwrap_or_else(|| panic!("{end}: {keys:?}"));
+        assert_eq!(found.next(), None, "{end}");
+        key.clone()
+    }
+
+    fn manifest(s3: &FakeS3, session: &str) -> String {
+        key(s3, &format!("/{session}/ctx/manifest.json"))
+    }
+
+    /// The bucket shows the manifest that lists a session's links, and the
+    /// read of it breaks off: a failed command, never a list without them.
+    #[test]
+    fn a_list_of_links_that_breaks_off_is_an_error() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", None);
+        let linked = a.run(&[
+            "session",
+            "link",
+            "anchor-manager-1",
+            "--dispatched-by",
+            "hand",
+        ]);
+        assert_eq!(linked.code, Some(0), "{}", linked.stderr);
+        init(&a, "child", None, &["--dispatched-by", "coordinator"]);
+        init(&a, "held", Some("anchor-manager-1"), &[]);
+
+        let by_hand = "unknown hand link of unknown kind -";
+        // The session asked about, the one whose manifest is cut, and the
+        // ties the bucket holds.
+        for (asked, cut, whole) in [
+            ("child", "child", "dispatch coordinator - -"),
+            ("held", "held", by_hand),
+            ("held", "anchor-manager-1", by_hand),
+            ("anchor-manager-1", "anchor-manager-1", by_hand),
+        ] {
+            // A machine that never read them.
+            let mut fresh = Home::new(&s3, "machine-fresh");
+            fresh.ws = b.ws.clone();
+            s3.cut_body(&manifest(&s3, cut), 0, 10);
+            let out = origin(&fresh, asked);
+            let said = format!("{asked}, {cut} cut: {}\n{}", out.stdout, out.stderr);
+            assert_eq!(out.code, Some(3), "{said}");
+            assert!(!out.stdout.contains("ties"), "{said}");
+            assert!(out.stdout.contains("run the command again"), "{said}");
+
+            s3.clear_faults();
+            assert_eq!(shown(&ties(&fresh, asked)), [whole], "{asked}");
+        }
+    }
+
+    /// A log cut where a line ends reads as a whole, shorter one. It's a
+    /// failed command, not a list without the change the last line holds.
+    #[test]
+    fn a_log_that_breaks_off_is_an_error() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "other", "startup", None);
+        open(&a, "manager-1", "startup", Some("anchor-lead"));
+        let corrected = a.run(&[
+            "session",
+            "anchor",
+            "correct",
+            "--anchor=anchor-manager-1",
+            "--old=anchor-lead",
+            "--new=anchor-other",
+        ]);
+        assert_eq!(corrected.code, Some(0), "{}", corrected.stderr);
+        let log = key(&s3, "/koto-anchor-manager-1.state.jsonl");
+        let text = String::from_utf8(s3.object(&log).unwrap()).unwrap();
+        let last = text.lines().last().unwrap();
+        assert!(last.contains("dispatcher_corrected"), "{last}");
+        s3.cut_body(&log, 0, text.len() - last.len() - 1);
+        let out = origin(&b, "anchor-manager-1");
+        assert_eq!(out.code, Some(3), "{}\n{}", out.stdout, out.stderr);
+        assert!(!out.stdout.contains("ties"), "{}", out.stdout);
+    }
+
+    /// With no answer from the bucket the ties are those of this machine's
+    /// copy, and say so, also where that copy shows none.
+    #[test]
+    fn a_bucket_that_doesnt_answer_leaves_the_list_unknown() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, _) = homes(&s3);
+        open(&a, "manager-1", "startup", Some("anchor-lead"));
+        init(&a, "plain", None, &[]);
+        init(&a, "child", None, &["--dispatched-by", "coordinator"]);
+        init(&a, "held", Some("anchor-manager-1"), &[]);
+        s3.fail_all(503);
+        for (name, known) in [
+            ("plain", None),
+            ("child", Some("dispatch coordinator - -")),
+            ("held", Some("dispatch lead - -")),
+            ("anchor-manager-1", Some("dispatch lead - -")),
+        ] {
+            // No listing another command made a moment ago stands in.
+            let out = a.run_env(
+                &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")],
+                &["session", "origin", name],
+            );
+            assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+            let mut want: Vec<&str> = known.into_iter().collect();
+            want.push(NOT_READ);
+            let got = out.json();
+            assert_eq!(shown(got["ties"].as_array().unwrap()), want, "{name}");
+            let state = if known.is_some() {
+                "dispatched"
+            } else {
+                "none"
+            };
+            assert_eq!(got["origin"]["state"], state, "{name}");
+        }
+    }
+
+    /// `--offline` is for verbs that write, so it gives no list at all.
+    #[test]
+    fn offline_is_refused_rather_than_answered_with_an_empty_list() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, _) = homes(&s3);
+        init(&a, "plain", None, &[]);
+        let out = a.run(&["--offline", "session", "origin", "plain"]);
+        assert_eq!(out.code, Some(2), "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.json()["code"], "invalid_usage");
+        assert!(!out.stdout.contains("ties"), "{}", out.stdout);
+    }
+
+    /// A bucket that answers and shows no link leaves the list empty. Asking
+    /// whether it answered adds no request: these are the numbers from before
+    /// the command asked.
+    #[test]
+    fn a_bucket_that_answers_gets_no_further_request() {
+        let s3 = FakeS3::start(BUCKET);
+        let (a, b) = homes(&s3);
+        open(&a, "manager-1", "startup", Some("anchor-lead"));
+        init(&a, "plain", None, &[]);
+        init(&a, "child", None, &["--dispatched-by", "coordinator"]);
+        init(&a, "held", Some("anchor-manager-1"), &[]);
+        for (name, want, count) in [
+            ("plain", None, 3),
+            ("child", Some("dispatch coordinator - -"), 6),
+            ("anchor-manager-1", Some("dispatch lead - -"), 6),
+            ("held", Some("dispatch lead - -"), 10),
+        ] {
+            // A machine that never read them.
+            let mut fresh = Home::new(&s3, "machine-fresh");
+            fresh.ws = b.ws.clone();
+            s3.clear_requests();
+            let got = ties(&fresh, name);
+            assert_eq!(shown(&got), Vec::from_iter(want), "{name}");
+            let asked = s3.requests();
+            assert_eq!(asked.len(), count, "{name}: {asked:#?}");
+        }
+    }
 }

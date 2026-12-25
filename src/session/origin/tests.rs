@@ -683,6 +683,9 @@ impl OriginStore for LinkFails {
     fn read_key(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
         self.inner.get(session, key)
     }
+    fn keys_answered(&self, _session: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
 }
 
 impl ContextStore for LinkFails {
@@ -872,6 +875,9 @@ impl Remote {
 impl OriginStore for Remote {
     fn read_key(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
         self.peek(session, key)
+    }
+    fn keys_answered(&self, _session: &str) -> anyhow::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -1071,6 +1077,9 @@ impl SessionBackend for Counted {
 impl OriginStore for Counted {
     fn read_key(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
         self.inner.get(session, key)
+    }
+    fn keys_answered(&self, _session: &str) -> anyhow::Result<bool> {
+        Ok(true)
     }
 }
 

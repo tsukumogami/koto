@@ -24,7 +24,7 @@
 //! an older copy of.
 
 use serde::Serialize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::SystemTime;
@@ -49,12 +49,21 @@ pub trait OriginStore: SessionBackend + ContextStore {
     /// (the cloud backend's pushes) must say how it reads without writing,
     /// so a new implementor can't inherit a read that writes.
     fn read_key(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>>;
+
+    /// Whether what the store lists for `session` is all there is: `false`
+    /// when its bucket couldn't be asked and this machine's copy stands in,
+    /// and an error when the bucket answered but its list of keys can't be
+    /// read. It has no default either, for the same reason.
+    fn keys_answered(&self, session: &str) -> anyhow::Result<bool>;
 }
 
 /// A local store keeps no copy elsewhere, so its `get` writes nothing.
 impl OriginStore for LocalBackend {
     fn read_key(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
         self.get(session, key)
+    }
+    fn keys_answered(&self, _session: &str) -> anyhow::Result<bool> {
+        Ok(true)
     }
 }
 
@@ -63,6 +72,12 @@ impl OriginStore for Backend {
         match self {
             Backend::Local(b) => b.get(session, key),
             Backend::Cloud(b) => b.get_without_push(session, key),
+        }
+    }
+    fn keys_answered(&self, session: &str) -> anyhow::Result<bool> {
+        match self {
+            Backend::Local(b) => b.keys_answered(session),
+            Backend::Cloud(b) => b.keys_answered(session),
         }
     }
 }
@@ -102,6 +117,9 @@ pub const REASON_LINK_UNEXPLAINED: &str = "link of unknown kind";
 /// A change of dispatcher koto can't read: its event is malformed, or an
 /// adopted-by link has no event beside it.
 pub const REASON_CHANGE_UNREADABLE: &str = "dispatcher change not readable";
+/// The bucket couldn't be asked about the session or its anchor, so the list
+/// is what this machine's copy shows and may be short or out of date.
+pub const REASON_BUCKET_NOT_READ: &str = "bucket not read";
 
 /// What `dispatcher` names in a `dispatched` answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -267,16 +285,20 @@ impl std::error::Error for OriginRefusal {}
 pub fn origin_of<S: OriginStore>(store: &S, name: &str) -> anyhow::Result<OriginReport> {
     let reads = Reads {
         logs: Some(RefCell::new(HashMap::new())),
+        answered: Some(Cell::new(true)),
         ..Reads::new(store)
     };
     let Found { via, origin } = origin_in(&reads, name)?;
-    let ties = match &via {
+    let mut ties = match &via {
         None => own_ties(store, name)?,
         Some(anchor) => match reads.take_log(anchor) {
             Some(events) => anchor_ties(store, anchor, &events)?,
             None => vec![Tie::new(TieKind::Unknown, None, None).because(REASON_ANCHOR_NOT_FOUND)],
         },
     };
+    if reads.answered.as_ref().is_some_and(|a| !a.get()) {
+        ties.push(Tie::new(TieKind::Unknown, None, None).because(REASON_BUCKET_NOT_READ));
+    }
     Ok(OriginReport {
         session: name.to_string(),
         via,
@@ -304,6 +326,10 @@ struct Reads<'s, S> {
     /// The logs behind `anchors`, kept for [`origin_of`] alone, whose ties
     /// come from the same read as its origin.
     logs: Option<RefCell<HashMap<String, Vec<Event>>>>,
+    /// Whether the bucket answered for every session read, for [`origin_of`]
+    /// alone. `None` for [`above`] and [`below`], which take a listing as
+    /// the store gives it.
+    answered: Option<Cell<bool>>,
 }
 
 /// A read [`Reads`] keeps: its answer, or the message of its failure.
@@ -319,7 +345,17 @@ impl<'s, S: OriginStore> Reads<'s, S> {
             links: RefCell::new(HashMap::new()),
             anchors: RefCell::new(HashMap::new()),
             logs: None,
+            answered: None,
         }
+    }
+
+    /// Before `session`'s links are listed: note a bucket that couldn't be
+    /// asked, and fail when it answered with a list that can't be read.
+    fn ask(&self, session: &str) -> anyhow::Result<()> {
+        if let Some(answered) = &self.answered {
+            answered.set(self.store.keys_answered(session)? && answered.get());
+        }
+        Ok(())
     }
 
     /// Takes `anchor`'s log out, when this reader keeps logs and has read it.
@@ -333,7 +369,9 @@ impl<'s, S: OriginStore> Reads<'s, S> {
         if let Some(kept) = self.links.borrow().get(&key) {
             return kept.clone().map_err(anyhow::Error::msg);
         }
-        let read = links_of(self.store, session, kind);
+        let read = self
+            .ask(session)
+            .and_then(|()| links_of(self.store, session, kind));
         let kept = match &read {
             Ok(links) => Ok(links.clone()),
             Err(e) => Err(format!("{e:#}")),
@@ -347,6 +385,7 @@ impl<'s, S: OriginStore> Reads<'s, S> {
             return kept.clone().map_err(anyhow::Error::msg);
         }
         let read = self.store.read_events(anchor).and_then(|(_, events)| {
+            self.ask(anchor)?;
             let read = anchor_read(self.store, anchor, &events)?;
             if let Some(logs) = &self.logs {
                 logs.borrow_mut().insert(anchor.to_string(), events);
