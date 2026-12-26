@@ -190,9 +190,10 @@ the verdict passes, fails or holds a check.
   `experimental`.
 - **R25.** For a criterion, the exported record holds the classifier's verdict, or
   that there was none and why, with what identifies the visit it was made on, so
-  that a reader can find what came next on that visit. koto records no agent answer for an experimental
-  criterion, because none was asked. The documentation says the verdict is compared with what happened next
-  in the run, not with an agent's decision, and that this is weaker evidence.
+  that a reader can find what came next on that visit. koto records no agent
+  answer for an experimental criterion, because none was asked. The documentation
+  says the verdict is compared with what happened next in the run, not with an
+  agent's decision, and that this is weaker evidence.
 - **R26.** Existing attributes and stored records keep their names and meanings,
   and records written before this change can still be read.
 - **R27.** `koto decider report` still reads the evidence of every use. Its
