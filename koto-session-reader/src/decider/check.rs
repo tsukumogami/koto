@@ -11,12 +11,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::template::decider::Stability;
 use crate::template::decider_check::{
     CheckCriterion, CheckMode, ESCAPE_VALUE, FAIL_VALUE, PASS_VALUE,
 };
 
 use super::record::round_recorded;
+use super::stability::{use_policy, ClassifierSetting, UsePolicy};
 use super::types::{
     check_choice_probabilities, Answer, AnswerOption, DecisionRequest, DecisionResponse,
     ErrorClass, GlobalMode, LabelledInput, Question, QuestionKind, SettingOrigin,
@@ -220,8 +220,10 @@ pub fn effective_check_mode(template: CheckMode, effective_global: GlobalMode) -
 /// none follows [`effective_check_mode`].
 pub fn criterion_mode(criterion: &CheckCriterion, effective_global: GlobalMode) -> CheckMode {
     match criterion.stability {
-        Some(Stability::Stable) => CheckMode::Veto,
-        Some(Stability::Experimental) => CheckMode::Shadow,
+        Some(level) => match use_policy(ClassifierSetting::Experimental, level) {
+            UsePolicy::Act => CheckMode::Veto,
+            UsePolicy::Record | UsePolicy::NotAsked => CheckMode::Shadow,
+        },
         None => effective_check_mode(
             criterion.mode.unwrap_or(CheckMode::DEFAULT),
             effective_global,

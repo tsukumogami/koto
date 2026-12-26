@@ -688,6 +688,43 @@ fn a_level_that_is_not_one_of_the_two_does_not_compile() {
 }
 
 #[test]
+fn a_mode_beside_a_level_does_not_compile() {
+    let moded = criterion("tone", Some("stable")) + "            mode: veto\n";
+    let work = check_state("work", ("", ""), &moded);
+    let question = one_state(&verdict_field(Some("stable"), ", mode: auto"));
+    for (place, tpl) in [
+        ("question", question),
+        ("criterion", template("work", &work, &["work"])),
+    ] {
+        let err = compile(&tpl).expect_err(&format!("a mode beside a {place}'s level compiled"));
+        assert!(err.contains("E-CLASSIFIER-STABILITY"), "{place}: {err}");
+        assert!(err.contains("beside a stability"), "{place}: {err}");
+    }
+}
+
+#[test]
+fn a_stable_answer_that_reaches_a_terminal_state_compiles_only_when_it_may_not_act() {
+    // `verdict` goes straight to the terminal state with `answer`.
+    let direct = |level: &str, answer: &str| {
+        let fields = verdict_field(Some(level), "");
+        let states = format!(
+            r#"  review:
+    accepts:
+{fields}    transitions:
+      - target: finished
+        when: {{verdict: {answer}}}
+"#
+        );
+        compile(&template("review", &states, &["review"]))
+    };
+    let err = direct("stable", "proceed").expect_err("a stable answer reached a terminal state");
+    assert!(err.contains("E-DECIDER-FLOOR"), "{err}");
+    assert!(err.contains("proceed") && err.contains("finished"), "{err}");
+    direct("stable", "stop").expect("an answer marked never can't act");
+    direct("experimental", "proceed").expect("an experimental answer can't act");
+}
+
+#[test]
 fn a_stable_question_shares_its_state_with_no_other_kind_of_question() {
     for (size, mode) in [(Some("experimental"), ""), (None, ", mode: auto")] {
         let fields = verdict_field(Some("stable"), "") + &size_field(size, mode);
@@ -784,15 +821,16 @@ fn a_fixture_run_judges_a_question_that_names_a_level_with_only_a_key() {
             .collect();
         assert_eq!(modes, [("proceed", act), ("stop", "never")], "{level}");
     }
-    for (level, named) in [
-        (None, "KOTO_DECIDER"),
-        (Some("stable"), "KOTO_CLASSIFIER_STABILITY"),
-    ] {
-        let mode = level.map_or(", mode: auto", |_| "");
-        let (out, requests) = match level {
-            None => run(level, mode, |h| h.koto_key()),
-            Some(_) => run(level, mode, |h| koto_setting(h, "none")),
-        };
+    // Refused: no older mode for a question without a level, and a setting
+    // of `none` for one with a level, also when an older mode made it so.
+    let refused: [(Option<&str>, &str, Settings); 4] = [
+        (None, "KOTO_DECIDER", |h| h.koto_key()),
+        (Some("stable"), SETTING, |h| koto_setting(h, "none")),
+        (Some("stable"), "KOTO_DECIDER", |h| h.koto_mode("shadow")),
+        (Some("stable"), "KOTO_DECIDER", |h| h.koto_mode("off")),
+    ];
+    for (level, named, cmd) in refused {
+        let (out, requests) = run(level, level.map_or(", mode: auto", |_| ""), cmd);
         assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
         assert!(stderr(&out).contains(named), "{}", describe(&out));
         assert_eq!(requests, 0);

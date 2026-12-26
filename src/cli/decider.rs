@@ -26,7 +26,7 @@ use crate::decider::report::{
     JudgeInput, LedgerRead, Report, ReportOptions,
 };
 use crate::decider::request::{declared_fields, DeclaredField};
-use crate::decider::{build_decider, declared_mode, EffectiveModes, GlobalMode};
+use crate::decider::{build_decider, declared_mode, ClassifierSetting, EffectiveModes, GlobalMode};
 use crate::engine::decider::DeciderPolicy;
 use crate::template::decider::declaration_hash;
 
@@ -202,12 +202,19 @@ fn fixture_run(
     for w in &warnings {
         eprintln!("warning: {}", w);
     }
-    // A question that names a level is judged whatever the level: the run is
-    // the user's own request. One that names none needs the older mode.
-    let allowed = field.decider.stability.is_some() || settings.mode() != GlobalMode::Off;
+    // A question that names a level is judged whatever the level, since the
+    // run is the user's own request, but not when the user's setting is
+    // `none`. One that names no level needs the older mode.
+    let allowed = match field.decider.stability {
+        Some(_) => settings.classifier() != ClassifierSetting::None,
+        None => settings.mode() != GlobalMode::Off,
+    };
     let Some(decider) = build_decider(&settings).filter(|_| allowed) else {
         let setting = match field.decider.stability {
-            Some(_) => "set KOTO_CLASSIFIER_STABILITY to stable or experimental",
+            Some(_) => {
+                "set KOTO_CLASSIFIER_STABILITY to stable or experimental, remove an off or shadow \
+                 from KOTO_DECIDER and decider.mode"
+            }
             None => "set KOTO_DECIDER (or decider.mode in ~/.koto/config.toml) to shadow or auto",
         };
         fail(

@@ -1187,6 +1187,9 @@ pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
     });
     // An older mode someone set never lets a use that names a level go
     // further than that mode's own word did, and `none` stops every use.
+    // This is stricter than the design's rule, where the new variable wins
+    // over an older mode in the user's file: until each source is weighed on
+    // its own, the lower word always holds.
     let limit = |mode: GlobalMode| match mode {
         GlobalMode::Auto => ClassifierSetting::Stable,
         GlobalMode::Shadow | GlobalMode::Off => ClassifierSetting::None,
