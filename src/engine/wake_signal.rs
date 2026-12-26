@@ -352,7 +352,7 @@ fn is_token(s: &str) -> bool {
 }
 
 /// A fresh token for this process's next ring.
-fn next_token() -> String {
+pub(crate) fn next_token() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -367,7 +367,7 @@ fn token_for(nanos: u128, pid: u32) -> String {
 }
 
 #[cfg(unix)]
-fn open_for_ring(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_for_ring(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .append(true)
@@ -378,7 +378,7 @@ fn open_for_ring(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(not(unix))]
-fn open_for_ring(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_for_ring(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)

@@ -780,6 +780,13 @@ pub trait SessionBackend: Send + Sync {
     /// Check if a session exists (state file present, not just directory).
     fn exists(&self, id: &str) -> bool;
 
+    /// How this store tells a program following it of its changes, for a
+    /// caller that changes the store without going through this trait, such
+    /// as one that renames a finished folder into place. Silent by default.
+    fn home_wake(&self) -> crate::engine::home_wake::HomeWake {
+        crate::engine::home_wake::HomeWake::silent()
+    }
+
     /// [`SessionBackend::exists`] for a command that creates a session
     /// under `id` when it is absent (`koto init`, `koto session start`): a
     /// check that couldn't finish is an error ([`LookupFailed`] under the
@@ -1541,6 +1548,13 @@ fn refuse_store_mismatch(backend: &Backend, id: &str) -> anyhow::Result<()> {
 }
 
 impl SessionBackend for Backend {
+    fn home_wake(&self) -> crate::engine::home_wake::HomeWake {
+        match self {
+            Backend::Local(b) => b.home_wake(),
+            Backend::Cloud(b) => b.home_wake(),
+        }
+    }
+
     fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
         match self {
             Backend::Local(b) => b.create(id),

@@ -6925,6 +6925,10 @@ fn placeholder_session_info(id: String) -> SessionInfo {
 }
 
 impl SessionBackend for CloudBackend {
+    fn home_wake(&self) -> crate::engine::home_wake::HomeWake {
+        self.local.home_wake()
+    }
+
     fn create(&self, id: &str) -> anyhow::Result<PathBuf> {
         let path = self.local.create(id)?;
         Ok(path)
