@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Accepted
+status: In Progress
 problem: |
   koto lets a workflow hand a routing question or a pass-or-fail check to a
   classifier, and gives the user one switch for all of them. Nothing says which
@@ -19,7 +19,7 @@ absorbed:
 
 ## Status
 
-Accepted
+In Progress
 
 Absorbed [BRIEF-usage-stability-levels](docs/briefs/BRIEF-usage-stability-levels.md); carried in Absorbed Brief.
 
