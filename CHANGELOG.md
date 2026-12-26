@@ -1051,6 +1051,18 @@ to `0.9.x`).
   program's ([koto#1305](https://github.com/tsukumogami/koto/issues/1305)).**
   On a question with no options on its record, a person's own answer at a
   prompt replaces one given through a program.
+- **A pick on a question that was handed on is refused once the replacement is
+  answered ([koto#1311](https://github.com/tsukumogami/koto/issues/1311)).**
+  The refusal is `invalid_decision` with the reason `replacement_answered`, and
+  it names the replacement and its answer. Until the replacement is answered,
+  a pick on a question taken over with `koto decisions inherit` counts for the
+  replacement too, as long as both ask the same thing with the same options.
+  Otherwise it is refused with the reason `question_replaced`, which names the
+  question to answer. When the older question was answered first, an answer the
+  replacement gets later cites it in its `basis`. A replacement that can't be
+  read on this machine is refused with the new code `replacement_unreadable`
+  (exit 3). An answer to a withdrawn question is refused, whether or not the
+  question has options on its record.
 - **A `/clear` follows the anchor opened last
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
   linked to the one written to last, so resuming or correcting an older
