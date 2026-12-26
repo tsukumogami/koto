@@ -817,6 +817,9 @@ fn create(
 
     // ---- writes from here on ----
 
+    // Before the session, whose version record takes the id.
+    crate::home_id::ensure();
+
     let replaced = replacing.map(|old| {
         let result = replaced_result(backend, name, &old);
         (old.current_state.clone(), old.terminal.clone(), result)

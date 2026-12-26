@@ -674,6 +674,106 @@ fn diverge(h: &Host, s3: &FakeS3) {
     s3.put(&h.version_key("s"), remote.to_string().as_bytes());
 }
 
+/// Every form of `koto init` that creates a session makes the id of a home
+/// that has none, and the session's version record names it. Most forms
+/// leave that record on this machine until the session's next write; where
+/// the bucket has one already, it names the id too.
+#[test]
+fn every_init_that_creates_a_session_makes_the_id() {
+    let forms = [
+        "plain",
+        "--parent",
+        "--supersede",
+        "--from-stdin",
+        "--vars-file",
+        "--attach-live",
+        "--replace-terminal",
+        "--koto-leg",
+    ];
+    let mut without = Vec::new();
+    for form in forms {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3, "a");
+        let template = h.template();
+        let vars = h.home.ws.join("vars.json");
+        std::fs::write(&vars, "[]").unwrap();
+        let mut leg = String::new();
+        match form {
+            "--parent" | "--supersede" => {
+                h.init("old");
+            }
+            "--replace-terminal" => {
+                h.init("new");
+                let go = r#"{"choice":"go"}"#;
+                h.ok(&["next", "new", "--with-data", go, "--no-cleanup"]);
+            }
+            "--koto-leg" => {
+                let legs = r#"{"legs":[{"name":"run","role":"run","template":"work.md"}]}"#;
+                let mut args = vec!["request", "create", "--with-data", legs];
+                args.extend(["--requested-by", "c", "--coordinator-of-record", "c"]);
+                let request = h.ok(&args).json();
+                leg = format!("{}:run", request["request_id"].as_str().unwrap());
+            }
+            _ => {}
+        }
+        // What the setup made is not what's asked about.
+        if h.stored().is_some() {
+            std::fs::remove_file(h.file()).unwrap();
+        }
+
+        let mut args = vec!["init", "new"];
+        if form != "--from-stdin" {
+            args.extend(["--template", template.as_str()]);
+        }
+        match form {
+            "plain" => {}
+            "--parent" => args.extend([form, "old"]),
+            "--supersede" => args.extend(["--continues", "old", form]),
+            "--vars-file" => args.extend([form, vars.to_str().unwrap()]),
+            "--koto-leg" => args.extend([form, leg.as_str()]),
+            _ => args.push(form),
+        }
+        let mut command = h
+            .home
+            .command_env(&[("KOTO_TEST_SYSTEM_ID", h.system.as_str())], &args);
+        // The definition `--from-stdin` reads; the other forms read none.
+        command.stdin(std::fs::File::open(&template).unwrap());
+        let out = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{form}: {out:?}\n{stderr}");
+
+        let mut records = vec![h.local_version("new")];
+        if s3.object(&h.version_key("new")).is_some() {
+            records.push(h.bucket_version(&s3, "new"));
+        }
+        let id = h.stored().map(|_| json!(h.id()));
+        if id.is_none() || records.iter().any(|r| r.get("home_id") != id.as_ref()) {
+            without.push(form);
+        }
+    }
+    assert!(without.is_empty(), "no id made or named by: {without:?}");
+}
+
+/// An `init` koto refuses creates nothing, the id included.
+#[test]
+fn a_refused_init_makes_no_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    std::fs::remove_file(h.file()).unwrap();
+    let template = h.template();
+    let vars = h.home.ws.join("vars.json");
+    std::fs::write(&vars, "[]").unwrap();
+    let with_vars = ["--vars-file", vars.to_str().unwrap()];
+    for extra in [&[][..], &with_vars, &["--replace-terminal"]] {
+        let mut args = vec!["init", "s", "--template", template.as_str()];
+        args.extend(extra);
+        let out = h.run(&args);
+        assert_ne!(out.code, Some(0), "{extra:?}\n{}", out.stdout);
+        assert_eq!(h.stored(), None, "{extra:?}");
+    }
+}
+
 /// `init --attach-live` on a session the local store started moves it into
 /// the bucket, and makes the id for its version record when there is none.
 #[test]
