@@ -5262,30 +5262,21 @@ impl CloudBackend {
     }
 
     /// The `home_id` that `id`'s version record takes with a write of this
-    /// process: the ticking home's when this is the `koto next` on `id` or a
-    /// command it runs, `Some(None)` when that home has none to write, and
-    /// `None` when the record keeps what it has, as it does for every other
-    /// command.
+    /// process: the one [`crate::home_id::carry`] read when this is the
+    /// `koto next` on `id`, `Some(None)` when that home has none to write or
+    /// this is a command of such a tick, and `None` when the record keeps
+    /// what it has, as it does for every other command.
     ///
-    /// The tick's id is the one [`crate::home_id::carry`] read. A command it
-    /// runs is another process and often the first to write, so it reads the
-    /// id itself; it makes none and says nothing, which the tick has done.
-    /// Its `HOME` is the one recorded when the session was created. Where
-    /// that isn't the tick's, the command writes another store than the tick
-    /// (`KOTO_SESSIONS_BASE` names the tick's), and the home of that store
-    /// didn't run the session, so its record names none.
+    /// A command can't tell whether its tick still runs: one that detached
+    /// carries the marker for as long as it lives, and another home may have
+    /// ticked `id` since. So it only takes the id out. The record goes to
+    /// the bucket with the tick's own flush, which puts the ticking home's
+    /// in.
     fn ticking_home_id(&self, id: &str) -> Option<Option<String>> {
         if let Some(home_id) = crate::home_id::carried(id) {
             return Some(home_id);
         }
-        if reentrancy::is_tick_process() || !self.is_own_tick(id) {
-            return None;
-        }
-        let tick_store = std::env::var_os("KOTO_SESSIONS_BASE");
-        if tick_store.is_some_and(|dir| Path::new(&dir) != self.local_base_dir()) {
-            return Some(None);
-        }
-        Some(crate::home_id::here().usable().map(str::to_string))
+        (!reentrancy::is_tick_process() && self.is_own_tick(id)).then_some(None)
     }
 
     /// Treat what `id`'s bucket holds as unknown for the rest of this

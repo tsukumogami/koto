@@ -15,10 +15,15 @@
 //! a command that only reads doesn't either ([`here`]). An id that can't be
 //! made or read never fails a command: what it writes carries no id.
 //!
-//! In a session's version record the id may be missing, but it is never
-//! that of a home other than the last one to run the session. So only a
-//! `koto next`, with the commands it runs, puts it into an existing record;
-//! `koto session resolve` keeps the winning side's.
+//! A session's version record names the home that last created, imported or
+//! ticked the session, or moved it from the local store into the bucket. The
+//! id may be missing there, but it never names a home when another one has
+//! ticked that copy of the session since. So on a session in the bucket only
+//! the `koto next` process puts its home's id in: a command it runs, which
+//! may outlive it, only takes the id out, and `koto session resolve` keeps
+//! the winning side's. Only a `koto next` on the session itself counts:
+//! `koto rewind`, and the retry of a failed child by its parent's `next`,
+//! leave the id as it is.
 //!
 //! The id proves nothing. Anyone who can write the file can write any value
 //! into it, a copy of a whole disk brings the system's identifier along and
@@ -181,8 +186,9 @@ pub fn ensure() -> Option<String> {
 static CARRIED: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 
 /// Mark `session` as the one this command ticks, making the home's id when
-/// it has none. The commands the tick runs are processes of their own and
-/// read the id themselves; every other command that counts a write in a
+/// it has none. The commands the tick runs are processes of their own: a
+/// write of theirs takes the id out of the record, and the tick puts it in
+/// when it sends the writes. Every other command that counts a write in a
 /// session's version record leaves the id there as it is.
 pub fn carry(session: &str) {
     let home_id = ensure();
