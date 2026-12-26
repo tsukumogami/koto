@@ -583,6 +583,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "time": q.time,
     });
     questions::add_need_fields(&mut question, q);
+    questions::add_raised_in(&mut question, q);
     if let Some(from) = questions::subject_str(q, "adopted_from") {
         question["adopted_from"] = json!(from);
         question["adopted_history"] = json!(questions::subject_str(q, "adopted_history"));

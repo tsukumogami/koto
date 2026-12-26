@@ -69,6 +69,7 @@ fn answer_with(att: &Attestation) -> (DecisionBody, DecisionBody) {
         prompt: None,
         attestation: None,
         unsigned: None,
+        raised_in: None,
         written_by: None,
     };
     answer.target = Some(Target {

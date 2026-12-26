@@ -759,10 +759,31 @@ pub enum SessionCommand {
         name: Option<String>,
 
         /// With no name: print `root`, `backend`, `backend_source`, `bucket`
-        /// (cloud only) and `backend_ignored` (when `KOTO_HOME` kept the run
-        /// off a cloud backend another layer asked for) as JSON
+        /// (cloud only), `backend_ignored` (when `KOTO_HOME` kept the run
+        /// off a cloud backend another layer asked for), `home_id` (when the
+        /// koto home has one koto can use) and `home_id_state` as JSON
         #[arg(long, conflicts_with = "name")]
         json: bool,
+    },
+    /// Give a copied koto home an id of its own
+    ///
+    /// For a person to run, on the copy, after a koto root was copied to
+    /// another machine or its id file was damaged: koto says so when it
+    /// happens and never runs this itself. Don't run it on a koto home that
+    /// two machines share: each would take the other's id for a copy.
+    ///
+    /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
+    /// JSON. Refused when the id file is in order or koto can't open it,
+    /// unless `--replace` is given, and always when the home has no id yet:
+    /// the next question raised in it makes one. Questions already raised
+    /// keep the id they were raised with.
+    NewHomeId {
+        /// Also replace an id whose file is in order or can't be opened:
+        /// for a copy koto can't notice, such as one made on the same
+        /// machine. Use it only on the copy, never on the original: the
+        /// original's questions would then read as raised in another home
+        #[arg(long)]
+        replace: bool,
     },
     /// List all sessions as JSON
     ///
@@ -2638,9 +2659,10 @@ fn build_backend() -> Result<Backend> {
 
 /// What `koto session dir --json` prints: the koto root, the backend the
 /// config resolved and where that came from, the sessions directory that
-/// backend keeps on this host, the bucket for the cloud backend, and the
-/// setting `KOTO_HOME` ignored, if any. Built from the loaded config and the
-/// environment alone: no backend, no request, nothing opened or written.
+/// backend keeps on this host, the bucket for the cloud backend, the
+/// setting `KOTO_HOME` ignored, if any, and the home's id. Built from the
+/// loaded config, the environment and the id's file alone: no backend, no
+/// request, nothing written.
 fn session_dir_report(
     root: &std::path::Path,
     config: &crate::config::KotoConfig,
@@ -2672,6 +2694,11 @@ fn session_dir_report(
     if let Some(ignored) = &config.session_env.backend_ignored {
         out["backend_ignored"] = serde_json::json!(ignored);
     }
+    let home_id = crate::home_id::read(root);
+    if let Some(id) = home_id.usable() {
+        out["home_id"] = serde_json::json!(id);
+    }
+    out["home_id_state"] = serde_json::json!(home_id.state());
     out["project_config"] = config.project_config.to_json();
     out
 }
@@ -3738,6 +3765,9 @@ fn run_command(app: App) -> Result<()> {
             Ok(())
         }
         Command::Session {
+            subcommand: SessionCommand::NewHomeId { replace },
+        } => session::handle_new_home_id(replace),
+        Command::Session {
             subcommand: SessionCommand::Needed { path, owner_ended },
         } => session::handle_needed(&path, owner_ended),
         Command::Session {
@@ -3882,6 +3912,7 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Dir { name: None, .. } => {
                     unreachable!("handled before the backend")
                 }
+                SessionCommand::NewHomeId { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Ensure { path, owner_ended } => {
                     session::handle_ensure(&backend, &path, owner_ended)

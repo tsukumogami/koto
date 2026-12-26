@@ -407,6 +407,7 @@ fn run(
                 prompt: None,
                 attestation: None,
                 unsigned: None,
+                raised_in: None,
                 written_by: Some(written_by_r.clone()),
             }
         };
@@ -489,7 +490,13 @@ fn run(
                 );
             }
             item_bytes = content;
-            let item = skeleton("escalate", subject, None);
+            // A question of its own, raised here and now.
+            let raised_in = crate::decisions::questions::raised_in_now();
+            let raise = skeleton("escalate", subject, None);
+            let item = move |id: &str| DecisionBody {
+                raised_in: Some(raised_in),
+                ..raise(id)
+            };
             let mut extras: Vec<store::Extra> =
                 vec![(Box::new(adopted_key), history_bytes.clone())];
             if let Some(c) = &item_bytes {

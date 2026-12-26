@@ -228,6 +228,19 @@ to `0.9.x`).
 
 ### Added
 
+- **A question says which koto home it was raised in
+  ([koto#1314](https://github.com/tsukumogami/koto/issues/1314)).** Each koto
+  root now gets a random id in `home-id.json`, made when the first question is
+  raised in it. A question records it with the machine's name in `raised_in`,
+  and `koto decisions open`, `show`, `history` and the `questions` on
+  `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
+  reason. `koto session dir --json` prints `home_id` and `home_id_state`. A
+  root copied to another machine is noticed and writes no id until a person
+  runs the new `koto session new-home-id` there. A copy on the same machine
+  isn't noticed; `koto session new-home-id --replace`, run on the copy, gives
+  it an id of its own. No command decides anything
+  by the id, and it proves nothing about who wrote it. Questions raised by an
+  older koto have no `raised_in`.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the
