@@ -1,0 +1,927 @@
+//! The koto home's id: who makes `home-id.json`, who writes the id into a
+//! session's version record, what a question says about where it was raised,
+//! and `koto session new-home-id`.
+//!
+//! Every test runs scratch homes against one in-process endpoint from
+//! `support/fake_s3.rs`. `KOTO_TEST_SYSTEM_ID`, which only a debug build
+//! reads, stands in for the operating system's identifier, so a home copied
+//! to another machine is the same root under another value.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::path::PathBuf;
+
+use fake_s3::FakeS3;
+use fleet_home::{workspace_prefix, Home, Out, BUCKET};
+use serde_json::{json, Value};
+
+/// `start` stays on `stay` and moves to `done` on `go`.
+const WORK: &str = r#"---
+name: home-id-demo
+version: "1.0"
+initial_state: start
+states:
+  start:
+    accepts:
+      choice:
+        type: enum
+        required: true
+        values: [go, stay]
+    transitions:
+      - target: done
+        when:
+          choice: go
+      - target: start
+        when:
+          choice: stay
+  done:
+    terminal: true
+---
+
+## start
+
+Start here.
+
+## done
+
+Done.
+"#;
+
+/// One koto home on a machine of its own.
+struct Host {
+    home: Home,
+    system: String,
+}
+
+impl Host {
+    fn new(s3: &FakeS3, machine: &str) -> Self {
+        Host {
+            home: Home::new(s3, machine),
+            system: format!("system of {machine}"),
+        }
+    }
+
+    /// Another home on another machine that works in this one's workspace,
+    /// and so on the same sessions in the bucket.
+    fn beside(&self, s3: &FakeS3, machine: &str) -> Self {
+        let mut other = Host::new(s3, machine);
+        other.home.ws = self.home.ws.clone();
+        // The session names its compiled template by path.
+        other.home.cache = self.home.cache.clone();
+        other
+    }
+
+    fn run_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
+        let mut all = vec![("KOTO_TEST_SYSTEM_ID", self.system.as_str())];
+        all.extend_from_slice(env);
+        self.home.run_env(&all, args)
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        self.run_env(&[], args)
+    }
+
+    fn ok(&self, args: &[&str]) -> Out {
+        let out = self.run(args);
+        assert_eq!(
+            out.code,
+            Some(0),
+            "{args:?}\n{}\n{}",
+            out.stdout,
+            out.stderr
+        );
+        out
+    }
+
+    fn template(&self) -> String {
+        let path = self.home.ws.join("work.md");
+        std::fs::write(&path, WORK).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn init(&self, name: &str) -> Out {
+        self.ok(&["init", name, "--template", &self.template()])
+    }
+
+    fn next(&self, name: &str) -> Out {
+        self.ok(&["next", name, "--with-data", r#"{"choice":"stay"}"#])
+    }
+
+    fn root(&self) -> PathBuf {
+        self.home.home.join(".koto")
+    }
+
+    fn file(&self) -> PathBuf {
+        self.root().join("home-id.json")
+    }
+
+    /// The id file's bytes, or `None` when there is none.
+    fn stored(&self) -> Option<String> {
+        std::fs::read_to_string(self.file()).ok()
+    }
+
+    /// The id the file names, whatever its state.
+    fn id(&self) -> String {
+        let stored: Value = serde_json::from_str(&self.stored().expect("no id file")).unwrap();
+        stored["home_id"].as_str().unwrap().to_string()
+    }
+
+    /// `home_id_state` and `home_id` as `koto session dir --json` prints
+    /// them.
+    fn says(&self) -> (String, Option<String>) {
+        let dir = self.ok(&["session", "dir", "--json"]).json();
+        (
+            dir["home_id_state"].as_str().unwrap().to_string(),
+            dir.get("home_id").map(|v| v.as_str().unwrap().to_string()),
+        )
+    }
+
+    fn version_path(&self, name: &str) -> PathBuf {
+        self.root().join("sessions").join(name).join("version.json")
+    }
+
+    fn local_version(&self, name: &str) -> Value {
+        let path = self.version_path(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()));
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn version_key(&self, name: &str) -> String {
+        format!("{}/{name}/version.json", workspace_prefix(&self.home.ws))
+    }
+
+    fn bucket_version(&self, s3: &FakeS3, name: &str) -> Value {
+        let bytes = s3
+            .object(&self.version_key(name))
+            .unwrap_or_else(|| panic!("{name} has no version record in the bucket"));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Raise question `question` in `session`; the record as printed.
+    fn raise_with(&self, session: &str, question: &str, extra: &[&str]) -> Out {
+        let q = format!("question={question}");
+        let text = format!("text={question}?");
+        let mut args = vec![
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--subject",
+            &q,
+            "--subject",
+            &text,
+            "--by",
+            "session",
+        ];
+        args.extend_from_slice(extra);
+        self.run(&args)
+    }
+
+    /// Raise a question in `session`, an anchor's child, to its parent.
+    fn raise_up(&self, session: &str, question: &str) -> Value {
+        let out = self.raise_with(session, question, &[]);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        out.json()["decision"].clone()
+    }
+
+    /// Raise a question in `session` to the owner.
+    fn raise(&self, session: &str, question: &str) -> Value {
+        let out = self.ask_owner(session, question, &[]);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        out.json()["decision"].clone()
+    }
+
+    fn ask_owner(&self, session: &str, question: &str, extra: &[&str]) -> Out {
+        let need = json!({
+            "need_kind": "action",
+            "context": "The release is cut tonight.",
+            "problem": "The new default changes every user's cache path.",
+            "options": [
+                {"label": "yes", "meaning": "done", "reason": "The note covers it."},
+                {"label": "no", "meaning": "declined", "reason": "Users lose their caches."}
+            ]
+        });
+        let file = self.home.ws.join("need.json");
+        std::fs::write(&file, need.to_string()).unwrap();
+        let mut args = vec![
+            "--subject",
+            "recipient=person:owner",
+            "--need-file",
+            file.to_str().unwrap(),
+        ];
+        args.extend_from_slice(extra);
+        self.raise_with(session, question, &args)
+    }
+
+    /// Question `q` as `koto decisions history` reads it here.
+    fn history_question(&self, q: &Value) -> Value {
+        let history = self.ok(&["decisions", "history", &identity(q)]).json();
+        find_question(&history, q["id"].as_str().unwrap())
+            .unwrap_or_else(|| panic!("no question element: {history}"))
+            .clone()
+    }
+
+    /// The anchor `parent` dispatches, holding the new session `name`.
+    fn child(&self, name: &str, parent: &str) {
+        let harness = format!("--harness-session=h-{name}");
+        let prefix = workspace_prefix(&self.home.ws);
+        let out = self.run_env(
+            &[
+                ("KOTO_DISPATCHER_ANCHOR", parent),
+                ("KOTO_DISPATCHER_PREFIX", &prefix),
+            ],
+            &["session", "anchor", "open", &harness, "--source=startup"],
+        );
+        let anchor = out
+            .stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("anchor="))
+            .unwrap_or_else(|| panic!("no anchor: {}\n{}", out.stdout, out.stderr))
+            .to_string();
+        let out = self.run_env(
+            &[("KOTO_ANCHOR", &anchor)],
+            &["init", name, "--template", &self.template()],
+        );
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+}
+
+fn identity(q: &Value) -> String {
+    format!(
+        "{}/{}",
+        q["session"]["id"].as_str().unwrap(),
+        q["id"].as_str().unwrap()
+    )
+}
+
+/// The first object below `v` that reads question `id` and says where it
+/// was raised.
+fn find_question<'v>(v: &'v Value, id: &str) -> Option<&'v Value> {
+    match v {
+        Value::Object(map) => {
+            let is_it = map.contains_key("raised_in_this_home")
+                && (map.get("id").is_some_and(|i| i == id)
+                    || map
+                        .get("identity")
+                        .and_then(Value::as_str)
+                        .is_some_and(|i| i.ends_with(id)));
+            if is_it {
+                return Some(v);
+            }
+            map.values().find_map(|v| find_question(v, id))
+        }
+        Value::Array(list) => list.iter().find_map(|v| find_question(v, id)),
+        _ => None,
+    }
+}
+
+/// `q` reads as raised in this home or another, or as something koto can't
+/// tell for `reason`.
+fn assert_here(q: &Value, here: Result<bool, &str>) {
+    match here {
+        Ok(here) => {
+            assert_eq!(q["raised_in_this_home"], here, "{q}");
+            assert!(q.get("raised_in_this_home_reason").is_none(), "{q}");
+        }
+        Err(reason) => {
+            assert_eq!(q["raised_in_this_home"], Value::Null, "{q}");
+            assert_eq!(q["raised_in_this_home_reason"], reason, "{q}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------
+
+/// The first `init` makes the id, and every later command keeps it.
+#[test]
+fn a_new_home_gets_one_id_and_keeps_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    assert_eq!(h.says(), ("none".into(), None));
+    h.init("s");
+    let stored = h.stored().unwrap();
+    let id = h.id();
+    assert_eq!(id.len(), 32, "{stored}");
+    assert_eq!(h.says(), ("ok".into(), Some(id)));
+    h.next("s");
+    h.init("t");
+    h.raise("t", "q1");
+    assert_eq!(h.stored().unwrap(), stored);
+    // The system's identifier itself is nowhere in the file.
+    assert!(!stored.contains(&h.system), "{stored}");
+}
+
+/// Two first commands at once leave one id, and both write that one.
+#[test]
+fn two_first_commands_at_once_share_one_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    let template = h.template();
+    let names = ["s0", "s1", "s2", "s3"];
+    std::thread::scope(|threads| {
+        for name in names {
+            let (h, template) = (&h, &template);
+            threads.spawn(move || h.ok(&["init", name, "--template", template]));
+        }
+    });
+    let id = h.id();
+    for name in names {
+        assert_eq!(h.local_version(name)["home_id"], id, "{name}");
+    }
+}
+
+/// A `next` on a home whose sessions are older than the id makes it too.
+#[test]
+fn next_makes_the_id_of_a_home_that_has_none_yet() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    std::fs::remove_file(h.file()).unwrap();
+    h.next("s");
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+}
+
+/// Commands that only read make no id.
+#[test]
+fn reading_commands_make_no_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    let q = identity(&h.raise("s", "q1"));
+    std::fs::remove_file(h.file()).unwrap();
+    for args in [
+        &["session", "dir"][..],
+        &["session", "dir", "--json"],
+        &["session", "dir", "s"],
+        &["session", "list"],
+        &["workflows"],
+        &["status", "s"],
+        &["decisions", "open", "--at", "s"],
+        &["decisions", "history", &q],
+    ] {
+        h.ok(args);
+        assert_eq!(h.stored(), None, "{args:?} made an id");
+    }
+}
+
+/// A home whose root can't be written goes on without an id, says so on one
+/// line, and works as before.
+#[test]
+fn a_root_that_cant_be_written_is_no_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &PathBuf, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    std::fs::remove_file(h.file()).unwrap();
+    mode(&h.root(), 0o555);
+    let writable = std::fs::write(h.root().join("probe"), "").is_ok();
+    let out = h.run(&["next", "s", "--with-data", r#"{"choice":"stay"}"#]);
+    mode(&h.root(), 0o755);
+    if writable {
+        eprintln!("skipped: this user writes into a directory with mode 0555");
+        return;
+    }
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let said = out
+        .stderr
+        .lines()
+        .filter(|l| l.contains("couldn't make an id for this koto home"))
+        .count();
+    assert_eq!(said, 1, "{}", out.stderr);
+    assert_eq!(h.stored(), None);
+    assert!(h.local_version("s").get("home_id").is_none());
+}
+
+/// A file with no `check` can't be read; one whose check says the system
+/// had no identifier can, and stays as it is on a system that has one now.
+#[test]
+fn a_file_with_no_check_isnt_a_home_with_no_identifier() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.system = String::new();
+    h.init("s");
+    let (id, stored) = (h.id(), h.stored().unwrap());
+    let none = ("no_system_identifier".to_string(), Some(id.clone()));
+    assert_eq!(h.says(), none);
+
+    h.system = "the system has one now".into();
+    h.next("s");
+    assert_eq!(h.says(), none);
+    assert_eq!(h.stored().unwrap(), stored);
+    assert_eq!(h.local_version("s")["home_id"], id);
+
+    let bare = json!({ "home_id": id }).to_string();
+    std::fs::write(h.file(), &bare).unwrap();
+    assert_eq!(h.says(), ("unreadable".into(), None));
+    let out = h.next("s");
+    assert!(out.stderr.contains("new-home-id"), "{}", out.stderr);
+    assert_eq!(h.stored().unwrap(), bare);
+    assert!(h.local_version("s").get("home_id").is_none());
+}
+
+// ---------------------------------------------------------------------
+// A copied home
+// ---------------------------------------------------------------------
+
+/// A copied home writes no id: its `next` takes the original's id out of
+/// the version record, and its questions name the machine alone. The
+/// command gives it an id of its own, once.
+#[test]
+fn a_copied_home_writes_no_id_until_a_person_gives_it_one() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    h.next("s");
+    let original = h.id();
+    let before = h.raise("s", "before");
+    assert_eq!(before["raised_in"]["home_id"], original);
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], original);
+
+    h.system = "another machine".into();
+    assert_eq!(h.says(), ("copied".into(), None));
+    let out = h.next("s");
+    assert!(out.stderr.contains("new-home-id"), "{}", out.stderr);
+    assert!(h.local_version("s").get("home_id").is_none());
+    assert!(h.bucket_version(&s3, "s").get("home_id").is_none());
+    let copied = h.raise("s", "copied");
+    assert_eq!(copied["raised_in"], json!({ "machine": "a" }));
+    assert_here(&h.history_question(&before), Err("this_home_copied"));
+
+    let new = h.ok(&["session", "new-home-id"]).json();
+    assert_eq!(new["old_home_id"], original);
+    let id = h.id();
+    assert_eq!(new["home_id"], id);
+    assert_ne!(id, original);
+    assert_eq!(h.says(), ("ok".into(), Some(id.clone())));
+    h.next("s");
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], id);
+    assert_here(&h.history_question(&before), Ok(false));
+
+    let stored = h.stored();
+    let again = h.run(&["session", "new-home-id"]);
+    assert_eq!(again.code, Some(2), "{}\n{}", again.stdout, again.stderr);
+    let refusal = again.json();
+    assert_eq!(refusal["code"], "new_home_id_not_needed", "{refusal}");
+    assert_eq!(refusal["home_id_state"], "ok", "{refusal}");
+    assert_eq!(h.stored(), stored);
+}
+
+/// With no id yet the command refuses and makes none; over a damaged file
+/// it makes one and has no old id to name.
+#[test]
+fn new_home_id_at_the_other_states() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    let refusal = h.run(&["session", "new-home-id"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    assert_eq!(refusal.json()["home_id_state"], "none");
+    assert_eq!(h.stored(), None);
+
+    h.init("s");
+    std::fs::write(h.file(), "{").unwrap();
+    let new = h.ok(&["session", "new-home-id"]).json();
+    assert_eq!(new["old_home_id"], Value::Null);
+    assert_eq!(new["home_id"], h.id());
+
+    std::fs::remove_file(h.file()).unwrap();
+    h.system = String::new();
+    h.next("s");
+    let refusal = h.run(&["session", "new-home-id"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    assert_eq!(refusal.json()["home_id_state"], "no_system_identifier");
+}
+
+// ---------------------------------------------------------------------
+// The version record
+// ---------------------------------------------------------------------
+
+/// A record an older koto wrote has no id and gets one at the next `next`.
+#[test]
+fn a_record_without_an_id_gets_one_at_the_next_next() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+    h.next("s");
+    for version in [h.local_version("s"), h.bucket_version(&s3, "s")] {
+        let mut old = version;
+        assert!(old.as_object_mut().unwrap().remove("home_id").is_some());
+        std::fs::write(h.version_path("s"), old.to_string()).unwrap();
+        s3.put(&h.version_key("s"), old.to_string().as_bytes());
+    }
+    h.ok(&["status", "s"]);
+    h.next("s");
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id());
+}
+
+/// Commands of another home that only read a session or change its context
+/// leave the id of the home that ticked it last, also where that home had
+/// no record of the session. The other home's own `next` writes its id.
+#[test]
+fn only_a_next_moves_the_id_to_another_home() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    a.init("s");
+    a.next("s");
+    let b = a.beside(&s3, "b");
+    let note = b.home.ws.join("note.txt");
+    std::fs::write(&note, "note").unwrap();
+    let note = note.to_str().unwrap();
+
+    b.ok(&["status", "s"]);
+    assert_eq!(b.stored(), None);
+    b.ok(&["context", "add", "s", "note.txt", "--from-file", note]);
+    assert_eq!(b.stored(), None);
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], a.id());
+    b.ok(&["context", "add", "s", "more.txt", "--from-file", note]);
+    assert_eq!(b.local_version("s")["home_id"], a.id());
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], a.id());
+
+    b.next("s");
+    assert_ne!(b.id(), a.id());
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], b.id());
+    assert_eq!(b.local_version("s")["home_id"], b.id());
+}
+
+/// A record that names another home changes nothing any command answers.
+#[test]
+fn a_record_that_names_another_home_has_no_effect() {
+    let run = |other: bool| -> Vec<(Option<i32>, bool)> {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3, "a");
+        h.init("s");
+        h.next("s");
+        let name_another = || {
+            if !other {
+                return;
+            }
+            for version in [h.local_version("s"), h.bucket_version(&s3, "s")] {
+                let mut version = version;
+                version["home_id"] = json!("ffffffffffffffffffffffffffffffff");
+                std::fs::write(h.version_path("s"), version.to_string()).unwrap();
+                s3.put(&h.version_key("s"), version.to_string().as_bytes());
+            }
+        };
+        let note = h.home.ws.join("note.txt");
+        std::fs::write(&note, "note").unwrap();
+        let note = note.to_str().unwrap();
+        [
+            &["status", "s"][..],
+            &["session", "list"],
+            &["context", "add", "s", "note.txt", "--from-file", note],
+            &["context", "get", "s", "note.txt"],
+            &["next", "s", "--with-data", r#"{"choice":"stay"}"#],
+            &["rewind", "s"],
+            &["next", "s", "--with-data", r#"{"choice":"go"}"#],
+        ]
+        .iter()
+        .map(|args| {
+            name_another();
+            let out = h.run(args);
+            (out.code, out.stderr.contains("home"))
+        })
+        .collect()
+    };
+    let as_usual = run(false);
+    assert_eq!(run(true), as_usual);
+    assert!(as_usual.iter().all(|(_, said)| !said), "{as_usual:?}");
+}
+
+/// `rewind` leaves the id in the record; the `next` after it writes this
+/// home's.
+#[test]
+fn rewind_leaves_the_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    a.init("s");
+    a.next("s");
+    let b = a.beside(&s3, "b");
+    b.ok(&["rewind", "s"]);
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], a.id());
+    assert_eq!(b.stored(), None);
+}
+
+/// Leave `h`'s session `s` in conflict: both sides moved on from one base.
+fn diverge(h: &Host, s3: &FakeS3) {
+    let mut local = h.local_version("s");
+    let version = local["version"].as_u64().unwrap();
+    let mut remote = local.clone();
+    local["version"] = json!(version + 1);
+    local["last_sync_base"] = json!(version);
+    remote["version"] = json!(version + 2);
+    remote["last_sync_base"] = json!(version + 2);
+    for record in [&mut local, &mut remote] {
+        record["home_id"] = json!("ffffffffffffffffffffffffffffffff");
+    }
+    std::fs::write(h.version_path("s"), local.to_string()).unwrap();
+    s3.put(&h.version_key("s"), remote.to_string().as_bytes());
+}
+
+/// Both `--keep` forms of `resolve` write this home's id, or none when the
+/// home has none: they never make one.
+#[test]
+fn resolve_writes_the_id_there_is() {
+    for keep in ["local", "remote"] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3, "a");
+        h.init("s");
+        h.next("s");
+        diverge(&h, &s3);
+        h.ok(&["session", "resolve", "s", "--keep", keep]);
+        assert_eq!(h.local_version("s")["home_id"], h.id(), "{keep}");
+        assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id(), "{keep}");
+
+        std::fs::remove_file(h.file()).unwrap();
+        diverge(&h, &s3);
+        h.ok(&["session", "resolve", "s", "--keep", keep]);
+        assert!(
+            h.bucket_version(&s3, "s").get("home_id").is_none(),
+            "{keep}"
+        );
+        assert_eq!(h.stored(), None, "{keep}");
+    }
+}
+
+/// `resolve --children` leaves a child's record as it is, the id included.
+#[test]
+fn resolve_leaves_a_childs_record() {
+    for children in ["auto", "skip", "accept-local", "accept-remote"] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3, "a");
+        h.init("s");
+        h.ok(&["init", "c", "--template", &h.template(), "--parent", "s"]);
+        h.next("c");
+        h.next("s");
+        let mut child = h.local_version("c");
+        child["home_id"] = json!("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+        std::fs::write(h.version_path("c"), child.to_string()).unwrap();
+        s3.put(&h.version_key("c"), child.to_string().as_bytes());
+        diverge(&h, &s3);
+        h.ok(&[
+            "session",
+            "resolve",
+            "s",
+            "--keep",
+            "local",
+            "--children",
+            children,
+        ]);
+        assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id(), "{children}");
+        assert_eq!(h.local_version("c"), child, "{children}");
+        assert_eq!(h.bucket_version(&s3, "c"), child, "{children}");
+    }
+}
+
+/// An import makes the id when it is the home's first command, writes it
+/// into the copy's record, and leaves the question saying where it was
+/// raised.
+#[test]
+fn an_import_writes_the_id_and_keeps_where_a_question_was_raised() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    let q = h.raise("s", "q1");
+    let raised = h.id();
+    std::fs::remove_file(h.file()).unwrap();
+
+    let from = h.home.ws.clone();
+    let to = fleet_home::mk(from.parent().unwrap().join("ws-other"));
+    h.home.ws = to;
+    h.ok(&["session", "import", "s", "--from", from.to_str().unwrap()]);
+    assert_ne!(h.id(), raised);
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+
+    let open = h.ok(&["decisions", "open", "--at", "s"]).json();
+    let read = find_question(&open, q["id"].as_str().unwrap())
+        .unwrap_or_else(|| panic!("no question: {open}"));
+    assert_eq!(
+        read["raised_in"],
+        json!({ "home_id": raised, "machine": "a" })
+    );
+    assert_here(read, Ok(false));
+}
+
+// ---------------------------------------------------------------------
+// Questions
+// ---------------------------------------------------------------------
+
+/// `open`, `history`, `show` and the answered questions of `next` all say
+/// where a question was raised.
+#[test]
+fn every_question_read_says_where_it_was_raised() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("p");
+    h.child("c", "p");
+    let q = h.raise_up("c", "q1");
+    let id = q["id"].as_str().unwrap();
+    let raised = json!({ "home_id": h.id(), "machine": "a" });
+    assert_eq!(q["raised_in"], raised);
+    let check = |what: &str, out: Value| {
+        let read = find_question(&out, id).unwrap_or_else(|| panic!("{what}: {out}"));
+        assert_eq!(read["raised_in"], raised, "{what}");
+        assert_here(read, Ok(true));
+    };
+    check("open", h.ok(&["decisions", "open", "--at", "p"]).json());
+    check(
+        "history",
+        h.ok(&["decisions", "history", &identity(&q)]).json(),
+    );
+    check("show", h.ok(&["decisions", "show", "c", id]).json());
+
+    // The parent's copy of it keeps the field.
+    let copies = h.ok(&["decisions", "copies", "--in", "p", "--json"]).json();
+    assert_eq!(copies["accepted"][0]["record"]["raised_in"], raised);
+
+    h.ok(&[
+        "decisions",
+        "answer",
+        "c",
+        id,
+        "--in",
+        "p",
+        "--text",
+        "yes",
+        "--by",
+        "session",
+    ]);
+    let next = h.next("c").json();
+    let answered = &next["questions"][0];
+    assert_eq!(answered["raised_in"], raised, "{next}");
+    assert_here(answered, Ok(true));
+}
+
+/// Put `raised_in` (or none) into question `q`'s stored record.
+fn rewrite_raised_in(h: &Host, session: &str, q: &Value, raised_in: Option<Value>) {
+    let id = q["id"].as_str().unwrap();
+    let mut changed = 0;
+    let mut dirs = vec![h.root().join("sessions").join(session)];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(mut body) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if body["id"] != id || body["kind"] != "escalate" {
+                continue;
+            }
+            match &raised_in {
+                Some(r) => body["raised_in"] = r.clone(),
+                None => {
+                    body.as_object_mut().unwrap().remove("raised_in");
+                }
+            }
+            std::fs::write(&path, body.to_string()).unwrap();
+            changed += 1;
+        }
+    }
+    assert!(changed > 0, "no record of {id} below {session}");
+}
+
+/// Each reason koto can't tell, in the order it checks them.
+#[test]
+fn each_reason_koto_cant_tell_where_a_question_was_raised() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    let q = h.raise("s", "q1");
+    let own = h.system.clone();
+    assert_here(&h.history_question(&q), Ok(true));
+
+    h.system = "another machine".into();
+    assert_here(&h.history_question(&q), Err("this_home_copied"));
+    // The system gives no identifier now: not a copy, and not in order.
+    h.system = String::new();
+    assert_here(&h.history_question(&q), Err("this_home_id_unreadable"));
+    h.system = own;
+    std::fs::remove_file(h.file()).unwrap();
+    assert_here(&h.history_question(&q), Err("this_home_has_no_id"));
+
+    // A question raised before koto kept this comes first of all.
+    rewrite_raised_in(&h, "s", &q, None);
+    let read = h.history_question(&q);
+    assert_here(&read, Err("question_has_no_home_id"));
+    assert!(read.get("raised_in").is_none(), "{read}");
+}
+
+/// A question that names this machine and no home isn't one raised here,
+/// whatever this home's id says.
+#[test]
+fn a_question_with_a_machine_and_no_home_isnt_raised_here() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    let q = h.raise("s", "q1");
+    rewrite_raised_in(&h, "s", &q, Some(json!({ "machine": "a" })));
+    let read = h.history_question(&q);
+    assert_eq!(read["raised_in"], json!({ "machine": "a" }));
+    assert_here(&read, Err("question_has_no_home_id"));
+
+    std::fs::remove_file(h.file()).unwrap();
+    let read = h.history_question(&q);
+    assert_here(&read, Err("question_has_no_home_id"));
+}
+
+/// A caller can't say where a question was raised.
+#[test]
+fn a_caller_cant_set_where_a_question_was_raised() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    let out = h.ask_owner("s", "q1", &["--subject", "raised_in=elsewhere"]);
+    assert_eq!(out.code, Some(2), "{}", out.stdout);
+    assert!(out.stdout.contains("raised_in"), "{}", out.stdout);
+}
+
+/// A decision that isn't a question says nothing about a home.
+#[test]
+fn only_a_question_says_where_it_was_raised() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    let out = h
+        .ok(&[
+            "decisions",
+            "record",
+            "s",
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            "what=which way",
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ])
+        .json();
+    assert!(out["decision"].get("raised_in").is_none(), "{out}");
+}
+
+/// An inherited question is raised anew where it is inherited; the original
+/// keeps its own home.
+#[test]
+fn an_inherited_question_names_the_home_that_inherited_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("p");
+    h.child("c", "p");
+    let q = h.raise_up("c", "q1");
+    let first = h.id();
+    h.ok(&[
+        "next",
+        "c",
+        "--with-data",
+        r#"{"choice":"go"}"#,
+        "--no-cleanup",
+    ]);
+    std::fs::remove_file(h.file()).unwrap();
+    let out = h
+        .ok(&[
+            "decisions",
+            "inherit",
+            &identity(&q),
+            "--in",
+            "p",
+            "--by",
+            "session",
+        ])
+        .json();
+    let item = &out["item"];
+    assert_ne!(h.id(), first);
+    assert_eq!(
+        item["raised_in"],
+        json!({ "home_id": h.id(), "machine": "a" }),
+        "{out}"
+    );
+    let original = h.ok(&["decisions", "show", "c", q["id"].as_str().unwrap()]);
+    let original = original.json();
+    let read =
+        find_question(&original, q["id"].as_str().unwrap()).unwrap_or_else(|| panic!("{original}"));
+    assert_eq!(read["raised_in"]["home_id"], first);
+}

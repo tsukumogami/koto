@@ -181,6 +181,22 @@ pub struct DecisionBody {
     /// attestations has neither field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsigned: Option<String>,
+    /// Where a question was raised, as koto wrote it then. Never taken
+    /// from the caller. A question raised before koto wrote it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raised_in: Option<RaisedIn>,
+}
+
+/// The koto home a question was raised in and its machine's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaisedIn {
+    /// The koto home's random id, or absent when that home had none koto
+    /// could write. It proves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<String>,
+    /// The machine's name when the question was raised, for a person to
+    /// read: names change, and two machines can share one.
+    pub machine: String,
 }
 
 /// The decision a reversal is aimed at.

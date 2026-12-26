@@ -1495,6 +1495,52 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
     Ok(())
 }
 
+/// `koto session new-home-id`: give a copied koto home an id of its own.
+/// Runs before the backend, and writes the id's file alone.
+pub fn handle_new_home_id() -> Result<()> {
+    use crate::home_id::{HomeId, RenewError};
+    const COMMAND: &str = "session new-home-id";
+
+    let root = crate::koto_home::koto_home_or_err()?;
+    match crate::home_id::renew(&root) {
+        Ok(renewed) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "old_home_id": renewed.old_home_id,
+                    "home_id": renewed.home_id,
+                })
+            );
+            Ok(())
+        }
+        Err(RenewError::NotNeeded(state)) => {
+            let why = match &state {
+                HomeId::None => {
+                    "this koto home has no id yet; the next `koto init` or `koto next` makes one"
+                }
+                HomeId::NoSystemIdentifier(_) => {
+                    "this koto home has an id, and it was made on a system with no identifier, so \
+                     koto can't tell whether the home is a copy"
+                }
+                _ => "this koto home's id is in order",
+            };
+            super::exit_with_error_code(
+                serde_json::json!({
+                    "error": format!("{why}; nothing was changed"),
+                    "code": "new_home_id_not_needed",
+                    "home_id_state": state.state(),
+                    "command": COMMAND,
+                }),
+                super::EXIT_CALLER_ERROR,
+            )
+        }
+        Err(RenewError::Failed(e)) => super::exit_with_error(serde_json::json!({
+            "error": format!("{e:#}"),
+            "command": COMMAND,
+        })),
+    }
+}
+
 /// Handle `koto session needed <path>`: print one line and exit 0 (not
 /// needed), 1 (needed) or 2 (can't decide), as
 /// [`crate::session::needed`] judges `path`.

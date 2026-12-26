@@ -5173,6 +5173,7 @@ impl CloudBackend {
                 if let Some(remote) = &remote {
                     local.version = remote.version;
                     local.last_sync_base = remote.version;
+                    local.home_id = remote.home_id.clone();
                 }
                 local
             }
@@ -5209,6 +5210,11 @@ impl CloudBackend {
             // Nothing of this write is sent: the record that counts it is
             // owed with it, for the settle that pushes the write.
             owed::mark(&self.local.session_dir(id), OwedClass::VersionRecord)?;
+        }
+        // Only the session a `koto next` ticks takes this home's id, or
+        // loses the one it had when this home has none to write.
+        if let Some(home_id) = crate::home_id::carried(id) {
+            local.home_id = home_id;
         }
         local.version += 1;
         local.save(&path)?;
@@ -6133,7 +6139,8 @@ impl CloudBackend {
         .unwrap_or_else(|| SessionVersion::new("unknown".to_string()));
 
         let machine_id = get_or_create_machine_id()?;
-        let new_version = resolved_version(&local, &remote, &machine_id);
+        let mut new_version = resolved_version(&local, &remote, &machine_id);
+        new_version.home_id = crate::home_id::here().usable().map(str::to_string);
 
         match keep {
             "local" => {
@@ -7600,7 +7607,9 @@ impl CloudBackend {
         // from, a conflict, rather than one a host with no record adopts.
         if fresh && !self.local_version_path(id).exists() {
             if let Err(e) = crate::session::version::get_or_create_machine_id().and_then(|m| {
-                crate::session::version::SessionVersion::new(m).save(&self.local_version_path(id))
+                let mut version = crate::session::version::SessionVersion::new(m);
+                version.home_id = crate::home_id::here().usable().map(str::to_string);
+                version.save(&self.local_version_path(id))
             }) {
                 eprintln!("warning: cloud sync: writing the version record of '{id}': {e:#}");
             }
@@ -9853,9 +9862,10 @@ impl CloudBackend {
         std::fs::write(&path, template).map_err(|e| write_failed(&path, &e))?;
 
         let path = dir.join("version.json");
-        crate::session::version::SessionVersion::new(machine_id.to_string())
-            .save(&path)
-            .map_err(|e| write_failed(&path, &e))?;
+        let mut version = crate::session::version::SessionVersion::new(machine_id.to_string());
+        // An import can be a new home's first command.
+        version.home_id = crate::home_id::ensure();
+        version.save(&path).map_err(|e| write_failed(&path, &e))?;
 
         // The header is the source's, renamed, re-identified and
         // re-anchored here, with a command environment taken on this host.

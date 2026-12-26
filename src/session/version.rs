@@ -29,6 +29,11 @@ pub struct SessionVersion {
     pub last_sync_base: u64,
     /// Identifier for the machine that last modified this version file.
     pub machine_id: String,
+    /// The id of the koto home that last ticked, imported or resolved the
+    /// session ([`crate::home_id`]). Absent when that home had none to
+    /// write; an older koto drops it. Nothing is decided by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_id: Option<String>,
 }
 
 impl SessionVersion {
@@ -38,6 +43,7 @@ impl SessionVersion {
             version: 0,
             last_sync_base: 0,
             machine_id,
+            home_id: None,
         }
     }
 
@@ -280,6 +286,7 @@ pub fn conflict_message(
 
 /// Compute the resolved version after conflict resolution.
 /// Sets version to `max(local, remote) + 1` with `last_sync_base` equal to the new version.
+/// It names no koto home: the caller adds its own.
 pub fn resolved_version(
     local: &SessionVersion,
     remote: &SessionVersion,
@@ -290,6 +297,7 @@ pub fn resolved_version(
         version: max_version + 1,
         last_sync_base: max_version + 1,
         machine_id: machine_id.to_string(),
+        home_id: None,
     }
 }
 
@@ -533,6 +541,7 @@ mod tests {
             version: 5,
             last_sync_base: 3,
             machine_id: "abc123".to_string(),
+            home_id: None,
         };
         v.save(&path).unwrap();
 
@@ -568,11 +577,13 @@ mod tests {
             version: 5,
             last_sync_base: 3,
             machine_id: "m1".to_string(),
+            home_id: None,
         };
         let remote = SessionVersion {
             version: 3,
             last_sync_base: 3,
             machine_id: "m2".to_string(),
+            home_id: None,
         };
         assert_eq!(check_sync(&local, Some(&remote)), SyncCheck::Safe);
     }
@@ -583,11 +594,13 @@ mod tests {
             version: 5,
             last_sync_base: 4,
             machine_id: "m1".to_string(),
+            home_id: None,
         };
         let remote = SessionVersion {
             version: 2,
             last_sync_base: 2,
             machine_id: "m2".to_string(),
+            home_id: None,
         };
         assert_eq!(check_sync(&local, Some(&remote)), SyncCheck::Safe);
     }
@@ -598,11 +611,13 @@ mod tests {
             version: 3,
             last_sync_base: 3,
             machine_id: "m1".to_string(),
+            home_id: None,
         };
         let remote = SessionVersion {
             version: 5,
             last_sync_base: 5,
             machine_id: "m2".to_string(),
+            home_id: None,
         };
         assert_eq!(check_sync(&local, Some(&remote)), SyncCheck::RemoteNewer);
     }
@@ -613,11 +628,13 @@ mod tests {
             version: 5,
             last_sync_base: 3,
             machine_id: "m1".to_string(),
+            home_id: None,
         };
         let remote = SessionVersion {
             version: 6,
             last_sync_base: 6,
             machine_id: "m2".to_string(),
+            home_id: None,
         };
         assert_eq!(
             check_sync(&local, Some(&remote)),
@@ -638,11 +655,13 @@ mod tests {
             version: 7,
             last_sync_base: 5,
             machine_id: "m1".to_string(),
+            home_id: None,
         };
         let remote = SessionVersion {
             version: 6,
             last_sync_base: 6,
             machine_id: "m2".to_string(),
+            home_id: None,
         };
         let resolved = resolved_version(&local, &remote, "m1");
         assert_eq!(resolved.version, 8);
@@ -656,11 +675,13 @@ mod tests {
             version: 3,
             last_sync_base: 2,
             machine_id: "m1".to_string(),
+            home_id: None,
         };
         let remote = SessionVersion {
             version: 10,
             last_sync_base: 10,
             machine_id: "m2".to_string(),
+            home_id: None,
         };
         let resolved = resolved_version(&local, &remote, "m1");
         assert_eq!(resolved.version, 11);

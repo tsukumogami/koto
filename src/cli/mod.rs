@@ -759,11 +759,24 @@ pub enum SessionCommand {
         name: Option<String>,
 
         /// With no name: print `root`, `backend`, `backend_source`, `bucket`
-        /// (cloud only) and `backend_ignored` (when `KOTO_HOME` kept the run
-        /// off a cloud backend another layer asked for) as JSON
+        /// (cloud only), `backend_ignored` (when `KOTO_HOME` kept the run
+        /// off a cloud backend another layer asked for), `home_id` (when the
+        /// koto home has one koto can use) and `home_id_state` as JSON
         #[arg(long, conflicts_with = "name")]
         json: bool,
     },
+    /// Give a copied koto home an id of its own
+    ///
+    /// For a person to run, on the copy, after a koto root was copied to
+    /// another machine or its id file was damaged: koto says so when it
+    /// happens and never runs this itself. Don't run it on a koto home that
+    /// two machines share: each would take the other's id for a copy.
+    ///
+    /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
+    /// JSON. Refused when the home's id is in order, or when it has none
+    /// yet: the next `koto init` or `koto next` makes one. Questions already
+    /// raised keep the id they were raised with.
+    NewHomeId,
     /// List all sessions as JSON
     ///
     /// Each row carries the session's execution directory and session id.
@@ -2637,9 +2650,10 @@ fn build_backend() -> Result<Backend> {
 
 /// What `koto session dir --json` prints: the koto root, the backend the
 /// config resolved and where that came from, the sessions directory that
-/// backend keeps on this host, the bucket for the cloud backend, and the
-/// setting `KOTO_HOME` ignored, if any. Built from the loaded config and the
-/// environment alone: no backend, no request, nothing opened or written.
+/// backend keeps on this host, the bucket for the cloud backend, the
+/// setting `KOTO_HOME` ignored, if any, and the home's id. Built from the
+/// loaded config, the environment and the id's file alone: no backend, no
+/// request, nothing written.
 fn session_dir_report(
     root: &std::path::Path,
     config: &crate::config::KotoConfig,
@@ -2671,6 +2685,11 @@ fn session_dir_report(
     if let Some(ignored) = &config.session_env.backend_ignored {
         out["backend_ignored"] = serde_json::json!(ignored);
     }
+    let home_id = crate::home_id::read(root);
+    if let Some(id) = home_id.usable() {
+        out["home_id"] = serde_json::json!(id);
+    }
+    out["home_id_state"] = serde_json::json!(home_id.state());
     out["project_config"] = config.project_config.to_json();
     out
 }
@@ -3737,6 +3756,9 @@ fn run_command(app: App) -> Result<()> {
             Ok(())
         }
         Command::Session {
+            subcommand: SessionCommand::NewHomeId,
+        } => session::handle_new_home_id(),
+        Command::Session {
             subcommand: SessionCommand::Needed { path, owner_ended },
         } => session::handle_needed(&path, owner_ended),
         Command::Session {
@@ -3881,6 +3903,7 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Dir { name: None, .. } => {
                     unreachable!("handled before the backend")
                 }
+                SessionCommand::NewHomeId => unreachable!("handled before the backend"),
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Ensure { path, owner_ended } => {
                     session::handle_ensure(&backend, &path, owner_ended)
@@ -5155,6 +5178,10 @@ pub(crate) fn create_session(
         }));
     }
 
+    // A new home's first session is what makes its id, before the session's
+    // version record takes it.
+    crate::home_id::ensure();
+
     // Delegate to the shared helper. We allocate a fresh cache for
     // this one call since the CLI path never spawns siblings — the
     // scheduler is the only caller that benefits from reusing a cache
@@ -5366,6 +5393,7 @@ fn handle_init_inline(
         }));
     }
 
+    crate::home_id::ensure();
     let environment_report = match init_child::init_inline_from_stdin_bytes(
         backend,
         name,
@@ -8077,6 +8105,7 @@ fn handle_next(
     // `KOTO_ANCHOR`, when that names an anchor (`anchor::hold` writes
     // nothing into an anchor or close session, which were refused above).
     // With `KOTO_ANCHOR` unset this reads nothing at all.
+    crate::home_id::carry(&name);
     session_anchor::hold_from_env(backend, &name, "next");
     // The id minted for this tick, written for its commands.
     backend.begin_tick(&name);

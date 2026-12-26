@@ -40,12 +40,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
-use super::body::{DecisionBody, Recipient, Target};
+use super::body::{DecisionBody, RaisedIn, Recipient, Target};
 use super::chain;
 use super::children::orphaned::{self, HeldCopies};
 use super::read::{self, Entry};
 use super::standing::{self, Index, QuestionIndex};
 use super::FORMAT_VERSION;
+use crate::home_id::HomeId;
 use crate::session::Backend;
 
 /// Set in a test to have `report` say on stderr when it scans the store.
@@ -609,6 +610,7 @@ fn element(b: &DecisionBody, history: &[Recipient]) -> Value {
         e["state"] = json!(state);
     }
     add_need_fields(&mut e, b);
+    add_raised_in(&mut e, b);
     e
 }
 
@@ -627,6 +629,46 @@ pub(crate) fn add_need_fields(e: &mut Value, b: &DecisionBody) {
             Some(list) => list.push(anomaly),
             None => e["anomalies"] = Value::Array(vec![anomaly]),
         }
+    }
+}
+
+/// Where a question raised now is raised: this koto home's id, made when
+/// the home has none yet, and the machine's name.
+pub(crate) fn raised_in_now() -> RaisedIn {
+    RaisedIn {
+        home_id: crate::home_id::ensure(),
+        machine: crate::session::version::machine_name(),
+    }
+}
+
+/// Add where question `b` was raised to a read's element for it: the
+/// `raised_in` it carries, and whether that is this koto home in
+/// `raised_in_this_home`. That is `null` when koto can't tell, with why in
+/// `raised_in_this_home_reason`; a question that names a machine and no
+/// home is never one raised here.
+pub(crate) fn add_raised_in(e: &mut Value, b: &DecisionBody) {
+    if let Some(raised_in) = &b.raised_in {
+        e["raised_in"] = json!(raised_in);
+    }
+    let raised = b.raised_in.as_ref().and_then(|r| r.home_id.as_deref());
+    match raised_here(raised, &crate::home_id::here()) {
+        Ok(here) => e["raised_in_this_home"] = json!(here),
+        Err(reason) => {
+            e["raised_in_this_home"] = Value::Null;
+            e["raised_in_this_home_reason"] = json!(reason);
+        }
+    }
+}
+
+/// Whether a question raised in the home `raised` was raised in `here`, or
+/// why koto can't tell.
+fn raised_here(raised: Option<&str>, here: &HomeId) -> Result<bool, &'static str> {
+    let raised = raised.ok_or("question_has_no_home_id")?;
+    match here {
+        HomeId::Ok(id) | HomeId::NoSystemIdentifier(id) => Ok(raised == id),
+        HomeId::None => Err("this_home_has_no_id"),
+        HomeId::Unreadable(_) => Err("this_home_id_unreadable"),
+        HomeId::Copied(_) => Err("this_home_copied"),
     }
 }
 
@@ -832,6 +874,7 @@ pub fn report(backend: &Backend, session: &str) -> Option<Value> {
             "answer": answer_json,
             "need_kind": need_kind_of(q),
         });
+        add_raised_in(&mut element, q);
         add_choice(&mut element, q, answer);
         out.push(element);
     }

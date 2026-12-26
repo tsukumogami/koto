@@ -435,6 +435,14 @@ Under the cloud backend, a session an older koto created that koto can't locate 
 
 ---
 
+### session new-home-id
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `new_home_id_not_needed` | 2 | The koto home's id is in order, was made on a system with no identifier, or doesn't exist yet. Nothing was changed. | `home_id_state` (`ok`, `no_system_identifier` or `none`) | Nothing to do. At `none`, the next `koto init` or `koto next` makes the id. |
+
+When the new file can't be written, the command exits 1 with the flat `error` and `command` shape, and the old file stays as it was.
+
 ### context add and context remove
 
 **Workflow not found (exit code 2)** -- the session has no state log, so there is nothing to append the event to. That covers a name that was never initialized, a session removed by terminal cleanup, a child moved by its parent's `koto rewind`, and a batch child that is still `pending` or `blocked`. Nothing is written, not even the context content:

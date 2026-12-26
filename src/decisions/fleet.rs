@@ -3586,6 +3586,7 @@ fn item(
     // `recipient` are the `--at` form's: what the question asks for and
     // the recipient it was raised with.
     crate::decisions::questions::add_need_fields(&mut item, b);
+    crate::decisions::questions::add_raised_in(&mut item, b);
     item
 }
 

@@ -30,10 +30,10 @@ The bucket, endpoint and credentials still come from the environment or the othe
 `koto session dir --json`, with no session name, reports what koto resolved without building a backend, making a request or writing anything:
 
 ```json
-{"root": "/tmp/tmp.x1/koto", "backend": "local", "backend_source": "default", "backend_ignored": "KOTO_SESSION_BACKEND", "sessions": "/tmp/tmp.x1/koto/sessions"}
+{"root": "/tmp/tmp.x1/koto", "backend": "local", "backend_source": "default", "backend_ignored": "KOTO_SESSION_BACKEND", "sessions": "/tmp/tmp.x1/koto/sessions", "home_id_state": "none"}
 ```
 
-`root` is the koto root. `backend` is `local` or `cloud`. `backend_source` says where the backend came from: `default`, `user-config` (the root's `config.toml`), `project-config` or `env`. `sessions` is the sessions directory that backend keeps on this host: `<root>/sessions`, or `KOTO_SESSIONS_BASE` when that is set on the local backend. It is what a program reading koto's store with `koto-session-reader` gets from `sessions_dir`, and computing it creates nothing. `bucket` appears for the cloud backend. `backend_ignored` appears when `KOTO_HOME` kept the run off a cloud backend another layer asked for, and names that layer. A test harness can check `root` and `backend` before running anything else. Bare `koto session dir` still prints the root alone. `KOTO_SESSIONS_BASE` still moves only the local session directory, and wins over `<root>/sessions` when both are set. The compiled-template cache moves to `$KOTO_HOME/cache` when `KOTO_HOME` is set; unset, it stays at `$XDG_CACHE_HOME/koto` (or `~/.cache/koto`).
+`root` is the koto root. `backend` is `local` or `cloud`. `backend_source` says where the backend came from: `default`, `user-config` (the root's `config.toml`), `project-config` or `env`. `sessions` is the sessions directory that backend keeps on this host: `<root>/sessions`, or `KOTO_SESSIONS_BASE` when that is set on the local backend. It is what a program reading koto's store with `koto-session-reader` gets from `sessions_dir`, and computing it creates nothing. `bucket` appears for the cloud backend. `backend_ignored` appears when `KOTO_HOME` kept the run off a cloud backend another layer asked for, and names that layer. `home_id` and `home_id_state` are the [koto home's id](#the-koto-homes-id) and what koto can say about it. A test harness can check `root` and `backend` before running anything else. Bare `koto session dir` still prints the root alone. `KOTO_SESSIONS_BASE` still moves only the local session directory, and wins over `<root>/sessions` when both are set. The compiled-template cache moves to `$KOTO_HOME/cache` when `KOTO_HOME` is set; unset, it stays at `$XDG_CACHE_HOME/koto` (or `~/.cache/koto`).
 
 Older koto versions namespaced sessions by repository (`~/.koto/sessions/<repo-id>/<name>/`). koto migrates that layout on first use. A name that was reused across repositories has several old-layout sources and one flat destination, so only one of them can keep the name; the rest are moved aside into `~/.koto/sessions/.migration-conflicts/<repo-id>/<name>/` and are not listed. [`koto session recover`](#session-recover) reports them without moving anything.
 
@@ -50,6 +50,29 @@ The current state is derived by replaying the log -- it's the `to` field of the 
 ```
 
 There are no `--state` or `--state-dir` flags. All commands take the workflow name as a positional argument and resolve the session directory automatically.
+
+### The koto home's id
+
+Each koto root has a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. `koto init`, `koto next`, `koto session import` and raising a question make the id when the root has none; a command that only reads never does.
+
+`koto session dir --json` prints it. `home_id` is there when koto can use the id, and `home_id_state` always is:
+
+| `home_id_state` | Meaning |
+|-----------------|---------|
+| `ok` | The id is in order: the check fits this system |
+| `no_system_identifier` | The id was made on a system that had no identifier, so koto can't tell whether the home was copied. It stays that way when the system gets one later |
+| `none` | No id has been made yet |
+| `unreadable` | The file is damaged or can't be read, or the system gives no identifier now to compare the check with |
+| `copied` | The check belongs to another system: the root was copied here from another machine |
+
+In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before and write no id; those that would have written it say so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
+
+The id shows up in two places:
+
+- A question carries `raised_in`, see [decisions open](#decisions-open).
+- Under the cloud backend, a session's version record, `version.json`, has a `home_id`: the home that last created, ticked, imported or resolved the session. Any other command leaves it as it is, and so does `koto session resolve --children` for the children. When one of those four runs in a home that has no id to write, the field is removed. An older koto drops it at its next `koto next`. koto decides nothing by it: a record that names another home changes no command's result.
+
+The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a disk cloned whole, since the copy has the same system identifier, nor a root copied between containers whose image carries the same `/etc/machine-id`.
 
 ### Writing without the bucket
 
@@ -269,7 +292,7 @@ The `--with-data` and `--to` flags are mutually exclusive. Passing both produces
 "questions":[{"identity":"58eabc99-.../000000000001","session":"A","id":"000000000001","question":"q1","state":"answered","answer":{"session":"B","id":"000000000001","text":"SQLite","decider":{"kind":"session",...},"run_mode":{"source":"observed","value":"unknown"},"time":"2026-11-26T14:35:45.667Z"}}]
 ```
 
-`identity` is the asking session's id and the question's decision id; `answer` is the entry [decisions answer](#decisions-answer) recorded. The array repeats on every call, a terminal workflow's included, until a decision in the run names the answer in its `basis` (`--basis B:<answer id>`), recorded after the answer. Reading it writes nothing, makes no network call and never blocks or changes the exit code. A response with nothing to report has no `questions` key. A recorded answer also rings the raiser's wake file, so a harness watching it with `koto request watch` knows to tick; the wake carries nothing, and this array is where the answer is read. While a question is still unanswered, its raiser's terminal tick keeps the session with reason `open_question` (below).
+`identity` is the asking session's id and the question's decision id; `answer` is the entry [decisions answer](#decisions-answer) recorded. `raised_in`, `raised_in_this_home` and `raised_in_this_home_reason` say where the question was raised, as [decisions open](#decisions-open) describes. The array repeats on every call, a terminal workflow's included, until a decision in the run names the answer in its `basis` (`--basis B:<answer id>`), recorded after the answer. Reading it writes nothing, makes no network call and never blocks or changes the exit code. A response with nothing to report has no `questions` key. A recorded answer also rings the raiser's wake file, so a harness watching it with `koto request watch` knows to tick; the wake carries nothing, and this array is where the answer is read. While a question is still unanswered, its raiser's terminal tick keeps the session with reason `open_question` (below).
 
 **Advisories.** A check that passes while printing `warning` findings doesn't block, but its warnings still reach you: the response carries a top-level `advisories` list with one entry per such check this call evaluated, as `{"state": ..., "gate": ..., "findings": [...]}` (`gate` is `__action__` for a default action), at most 100 findings in all; when that cap leaves warnings out, the response also carries `advisories_truncated: true` (absent otherwise). A response with none has no `advisories` key. `--to` and `koto status` never carry it. To say a warning is wrong, use [`koto disputes record`](#disputes-record).
 
@@ -765,6 +788,24 @@ With no name, it prints the koto root instead: `KOTO_HOME` when it's set, otherw
 ```bash
 koto session dir
 ```
+
+#### session new-home-id
+
+Gives a koto home a new id when the one it has was copied along from another machine or can't be read. See [The koto home's id](#the-koto-homes-id).
+
+```bash
+koto session new-home-id
+```
+
+```json
+{"old_home_id": "5f0c...", "home_id": "a91e..."}
+```
+
+`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with, and each session's version record gets the new one at the session's next `koto next`.
+
+This command is for a person who knows the home was copied; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
+
+It changes nothing and exits 2 with `new_home_id_not_needed` when `home_id_state` is `ok`, `no_system_identifier` or `none`, so running it twice does no harm. A home at `none` gets its id from the next `koto init` or `koto next`.
 
 #### session list
 
@@ -2213,6 +2254,14 @@ koto decisions open --person <handle> --at <session-or-anchor> [--format v1]
 ```
 
 Every element carries `need` (see [needs and labels](#needs-and-labels)), `recipient`, the recipient the question was raised with; `addressee`, the one it waits on now; and `addressees`, every recipient it has had in order, starting with the one it was raised with. The last two change only through [decisions readdress](#decisions-readdress). An element adds `state` when the question's `escalate` was raised with `--subject state=<state name>:<visit>` (see [decisions attempts](#decisions-attempts)) and omits it otherwise.
+
+Every element, in the fleet read below too, also says where the question was raised:
+
+- `raised_in`, `{"home_id", "machine"}`: the [id of the koto home](#the-koto-homes-id) it was raised in, and that machine's name for a person to read. koto writes it when the question is raised and takes no value for it from the caller. `home_id` is missing when that home had none to write, and the whole field on a question an older koto raised. A question raised again with `koto decisions inherit` names the home it was inherited in.
+- `raised_in_this_home`: `true` or `false`, or `null` when koto can't tell.
+- `raised_in_this_home_reason`, only beside `null`: `question_has_no_home_id`, `this_home_has_no_id`, `this_home_id_unreadable` or `this_home_copied`, the first that applies. A question that names a machine and no home always reads `null`, even when the machine's name is this one's: names change, and two machines can share one.
+
+The same three fields are on the question in `decisions show`, `decisions history` and the `questions` on `koto next`.
 
 `--person` lists the questions whose `addressee` is `person:<handle>`, so a question shows for a person only while it waits on that person. It follows no link: a question is listed whatever its session's parent, anchor or chain.
 
