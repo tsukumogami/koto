@@ -1036,18 +1036,38 @@ pub fn same_ask(a: &DecisionBody, b: &DecisionBody) -> bool {
         .all(|f| a.subject.get(*f) == b.subject.get(*f))
 }
 
-/// The question `id` of session id `sid` among the sessions `index` has
-/// read, without asking a lazy index for the rest; `None` when two claims to
-/// the session id can't be told apart.
+/// The question `id` of session id `sid`; `None` when it isn't in the store
+/// or two claims to the session id can't be told apart.
+///
+/// A lazy index is asked for the session the question was raised in, by the
+/// name an entry aimed at the question gives it. One no longer in the store
+/// under that name isn't searched for under another. Every session is asked
+/// for only when no entry names one, or when the one named holds no such
+/// question.
 fn held_question<'i>(index: &'i Index, sid: &str, id: &str) -> Option<&'i DecisionBody> {
-    if let Some(super::claims::IdClaim::Ambiguous(_)) = index.maps().claims.get(sid) {
-        return None;
-    }
-    let mut entries = index.maps().sessions.values().flatten();
-    entries.find_map(|e| match e {
+    use super::claims::IdClaim;
+    let maps = index.maps();
+    let holder = match maps.claims.get(sid) {
+        Some(IdClaim::Ambiguous(_)) => return None,
+        Some(IdClaim::Held(holder)) => Some(holder.as_str()),
+        None => None,
+    };
+    let held = maps.sessions.values().flatten().find_map(|e| match e {
         Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&**b),
         _ => None,
-    })
+    });
+    // Until every entry aimed at it is read, one may still name its session.
+    if held.is_some() || !index.need_target(sid) {
+        return held;
+    }
+    let named = index.lifecycle_of(sid, id).into_iter();
+    let named = named.filter_map(|e| Some(e.target.as_ref()?.name.as_str()));
+    let names: BTreeSet<&str> = holder.into_iter().chain(named).collect();
+    let mut read = names.iter().filter(|n| index.need_session(n));
+    if names.is_empty() || read.any(|n| maps.sessions.contains_key(*n)) {
+        index.need_all();
+    }
+    None
 }
 
 /// Whether `by` names `p` in its `basis`.
@@ -1527,8 +1547,12 @@ mod tests {
         fn maps(&self) -> &super::super::index::Maps {
             &self.0
         }
-        fn need_session(&self, _: &str) {}
-        fn need_target(&self, _: &str) {}
+        fn need_session(&self, _: &str) -> bool {
+            true
+        }
+        fn need_target(&self, _: &str) -> bool {
+            true
+        }
         fn need_all(&self) {}
     }
 

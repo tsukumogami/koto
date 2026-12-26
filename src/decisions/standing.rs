@@ -579,24 +579,26 @@ impl QuestionIndex for Index {
     }
 
     /// Note that a lookup needed `session` read from the bucket in full.
-    fn need_session(&self, session: &str) {
-        if let Some(l) = &self.lazy {
-            if !l.full.contains(session) {
-                l.asked.borrow_mut().sessions.insert(session.to_string());
-            }
+    fn need_session(&self, session: &str) -> bool {
+        let Some(l) = &self.lazy else { return true };
+        let read = l.full.contains(session);
+        if !read {
+            l.asked.borrow_mut().sessions.insert(session.to_string());
         }
+        read
     }
 
     /// Note that a lookup needed every record aimed at `target` (a session
     /// id), wherever it is held.
-    fn need_target(&self, target: &str) {
-        if let Some(l) = &self.lazy {
-            // No area is kept for an id koto doesn't give a session.
-            let kept = koto_session_reader::decisions::entry::is_target_id(target);
-            if kept && !l.all && !l.swept && !l.indexed.contains(target) {
-                l.asked.borrow_mut().targets.insert(target.to_string());
-            }
+    fn need_target(&self, target: &str) -> bool {
+        let Some(l) = &self.lazy else { return true };
+        // No area is kept for an id koto doesn't give a session.
+        let kept = koto_session_reader::decisions::entry::is_target_id(target);
+        let read = !kept || l.all || l.swept || l.indexed.contains(target);
+        if !read {
+            l.asked.borrow_mut().targets.insert(target.to_string());
         }
+        read
     }
 
     /// Note that a lookup needed every local session read in full.

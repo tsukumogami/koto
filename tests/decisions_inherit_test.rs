@@ -2108,8 +2108,8 @@ fn inherited_twice(env: &Env) -> [String; 3] {
 
 /// What each read says of the question `identity`, which `session` raised:
 /// koto's read of every session, the session reader's of one session, and
-/// the one the session removal check makes, which reads only the sessions
-/// it needs.
+/// the one `koto session hierarchy` makes, which reads only the sessions it
+/// needs.
 fn readers(env: &Env, session: &str, identity: &str) -> String {
     use koto::decisions::questions::{open_among, open_by_session};
     use koto_session_reader::session_questions::{read, QuestionsRead, Status};
@@ -2210,6 +2210,51 @@ fn an_answer_two_steps_back_doesnt_count_for_a_question_that_asks_something_else
     assert_eq!(env.history(&same.identity)["open"], false);
     assert_eq!(env.history(&changed.identity)["open"], true);
     assert_eq!(open_to_owner(&env), [changed.identity]);
+}
+
+/// The open questions `koto session hierarchy` keeps `session` for.
+fn kept_for(env: &Env, session: &str) -> Vec<String> {
+    let v = env.ok(&["session", "hierarchy", session, "--json"]).json();
+    let keepers = v["keepers"].as_array().unwrap();
+    let own = keepers.iter().find(|k| k["name"] == session).unwrap();
+    let open = own["open_questions"].as_array();
+    let open = open.into_iter().flatten();
+    open.map(|q| q.as_str().unwrap().to_string()).collect()
+}
+
+/// `koto session hierarchy` stops keeping a session for a question inherited
+/// twice once the owner answered the oldest.
+#[test]
+fn a_hierarchy_is_not_kept_for_a_question_answered_through_the_oldest() {
+    let env = Env::new();
+    let [old, _, new] = inherited_twice(&env);
+    assert_eq!(kept_for(&env, "top"), [new]);
+    ok_json(pick(&env, "cpw", &old, "twice"));
+    assert!(kept_for(&env, "top").is_empty());
+}
+
+/// An inherit stopped before its moot leaves nothing that names the session
+/// the older question was raised in. The read of one session then says it
+/// can't tell, never open; the one that may read every session does.
+#[test]
+fn a_read_that_cant_find_the_older_question_never_says_open() {
+    let env = Env::read_in_process();
+    env.init("cp");
+    env.init("desk");
+    env.child("cp", "cpw");
+    let old = ask_in_child(&env, &fixture_need(), "which way?", None);
+    env.finish("cpw");
+    let fault = [("KOTO_TEST_DECISION_FAULT", "sequence-after-step")];
+    let mut inherit = vec!["decisions", "inherit", &old.identity];
+    inherit.extend(["--in", "cp", "--by", "session"]);
+    assert_eq!(env.run_env(&fault, &inherit).code, 86);
+    let open = open_to_owner(&env);
+    let item = open.iter().find(|i| **i != old.identity).unwrap();
+    assert_eq!(
+        readers(&env, "cp", item),
+        "every session: open, one session: missing (unbounded), only those needed: open"
+    );
+    assert!(kept_for(&env, "cp").contains(item));
 }
 
 /// The identities of the questions waiting on the owner.
