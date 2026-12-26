@@ -307,7 +307,7 @@ Under the cloud backend every command that writes a session pushes the write bef
 {"error":"the write to session 'review' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed","code":"push_owed","reason":"unreachable","applied":true,"session":"review","state":"implement","owed":[{"object":"state_log"},{"object":"version_record"}],"push_command":"koto session flush review"}
 ```
 
-`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx, or a bucket whose copy of the state log kept changing while koto pushed, which stderr says and another flush usually clears) or `credentials_rejected` (a 401 or 403). The cause goes to stderr; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`. A third `reason`, `refused`, is not the bucket being out of reach: the compiled template the log names on this host doesn't match the session's record, so koto sent nothing, `push_command` is null and a flush can't clear it.
+`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx, or a bucket whose copy of the state log kept changing while koto pushed, which another flush usually clears) or `credentials_rejected` (a 401 or 403). The cause goes to stderr; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`. A third `reason`, `refused`, is not the bucket being out of reach: the compiled template the log names on this host doesn't match the session's record, so koto sent nothing, `push_command` is null and a flush can't clear it.
 
 What to do:
 
