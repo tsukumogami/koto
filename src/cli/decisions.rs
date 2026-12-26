@@ -182,7 +182,8 @@ impl ListArgs {
 }
 
 /// Print a decision refusal for `command` and exit: 3 for a write that
-/// failed, 2 for anything the caller has to change.
+/// failed or a replacement that can't be read, 2 for anything the caller has
+/// to change.
 pub(crate) fn refuse(command: &str, err: &DecisionError) -> ! {
     let mut out = serde_json::json!({
         "error": err.message,
@@ -192,7 +193,13 @@ pub(crate) fn refuse(command: &str, err: &DecisionError) -> ! {
     if let Some(field) = &err.field {
         out["field"] = serde_json::json!(field);
     }
-    let code = if err.code == "decision_write_failed" || err.code == codes::STORE_LOCK_HELD {
+    for (key, value) in &err.details {
+        out[*key] = value.clone();
+    }
+    let code = if matches!(
+        err.code,
+        "decision_write_failed" | codes::STORE_LOCK_HELD | codes::REPLACEMENT_UNREADABLE
+    ) {
         EXIT_INFRASTRUCTURE
     } else {
         EXIT_CALLER_ERROR
@@ -320,6 +327,7 @@ fn check_link(backend: &Backend, raiser: &str, link: &str, command: &str) {
                 "links_to '{link}' resolves to no question in {looked}{note}; nothing was written"
             ),
             lock_held: None,
+            details: Vec::new(),
         },
     );
 }
@@ -546,6 +554,7 @@ fn check_person_boundary(
                     field: Some("basis".to_string()),
                     message,
                     lock_held: None,
+                    details: Vec::new(),
                 },
             );
         }
@@ -2094,7 +2103,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             serde_json::Value::String(l.to_string()),
         );
     }
-    let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+    let index = answer_index(backend, name, &question, &answerer, &basis);
     let status = index.status(&question);
     if status != "in-effect" {
         refuse(
@@ -2111,8 +2120,12 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // One read of the run chains and takeovers serves the checks and the
     // stamp, so an answer for a taken-over anchor lists the store once.
     let runs = crate::decisions::questions::Runs::new(backend);
+    let by_person = person.then_some(match typed {
+        Some(_) => "a typed reply",
+        None => LATER_ANSWER,
+    });
     check_closing(
-        backend, &runs, &index, &question, &answerer, &outcome, person, &basis, &evidence,
+        backend, &runs, &index, &question, &answerer, &outcome, by_person, &basis, &evidence,
     );
     // A session's answer it may give because its run took over the anchor
     // the question waits on says so, so it keeps counting whatever the
@@ -2161,7 +2174,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         let expected = question_content(backend, &question)
             .and_then(|bytes| prompt::Expected::from_content(&bytes, &identity, &question.time))
             .unwrap_or_else(|c| fail(c));
-        let reused = answer_index(backend, name, &question.session.id, &answerer, &[])
+        let reused = answer_index(backend, name, &question, &answerer, &[])
             .answers_of(&question.session.id, id)
             .iter()
             .any(|a| a.prompt.as_ref().is_some_and(|p| pointer.cites(p)));
@@ -2201,7 +2214,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let verified = verified.or_else(|| {
         let t = typed.as_ref()?;
         let fail = |c: typed::Check| -> ! { refuse(COMMAND, &c.error(&t.display())) };
-        let reused = answer_index(backend, name, &question.session.id, &answerer, &[])
+        let reused = answer_index(backend, name, &question, &answerer, &[])
             .answers_of(&question.session.id, id)
             .iter()
             .any(|a| a.prompt.as_ref().is_some_and(|p| t.cites(p)));
@@ -2301,7 +2314,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // answer on this host cites the position.
     let mut marker = pointer.as_ref().map(|p| {
         let cited = || {
-            answer_index(backend, name, &question.session.id, &answerer, &[])
+            answer_index(backend, name, &question, &answerer, &[])
                 .answers_of(&question.session.id, id)
                 .iter()
                 .any(|a| a.prompt.as_ref().is_some_and(|q| p.cites(q)))
@@ -2328,6 +2341,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
                         p.display()
                     ),
                     lock_held: None,
+                    details: Vec::new(),
                 },
             ),
         }
@@ -2340,18 +2354,25 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // settle or a program's answer is then refused as closed, never told
     // that another answer is being recorded. The marker is freed once the
     // write is done.
-    let typed_marker = typed
-        .as_ref()
-        .map(|_| wait_question_marker(COMMAND, &question));
-    // A settle, a withdrawal, and a prompt answer to a need with options,
-    // take the same marker the same way, so each re-checks the need under
-    // the marker and this session's lock, and the loser of a race with the
-    // route (or with a typed answer) reads it closed. A typed answer already
-    // holds the marker.
     //
-    // A prompt answer to a need with no recorded options takes the marker
-    // too, with no re-check: it replaces a program's answer rather than being
-    // refused as closed. Without the marker it could be published between the
+    // A person's answer to a question that was handed on takes the marker of
+    // each question that replaced it too, so an answer to one of them and an
+    // answer to an older one are written one after the other.
+    let markers = || {
+        let line = crate::decisions::replaced::chain(&index, &runs, &question);
+        wait_question_markers(COMMAND, &line)
+    };
+    let typed_marker = typed.as_ref().map(|_| markers());
+    // A settle, a withdrawal and a prompt answer take the same marker the
+    // same way, so each re-checks the need under the marker and this
+    // session's lock, and the loser of a race with the route (or with a
+    // typed answer) reads it closed. A typed answer already holds the marker.
+    //
+    // A prompt answer to a need with no recorded options isn't refused because
+    // the need has an answer: it replaces a program's answer. Only the need's
+    // withdrawal, or a question that replaced it and that the answer wouldn't
+    // count for or koto can't read, keeps it out ([`closed_now`]).
+    // Without the marker it could be published between the
     // program route's last open check and its write, and the program's answer,
     // stamped later, would then stand over the person's own. Under it, a
     // program that comes second reads the need closed, and one that came
@@ -2359,14 +2380,17 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let recheck = match outcome.as_str() {
         "settled" => Some("a settle"),
         "withdrawn" => Some("a withdrawal"),
-        "answered" if pointer.is_some() && need_options.is_some() => {
-            Some("a person's later answer")
-        }
+        "answered" if pointer.is_some() => Some(LATER_ANSWER),
         _ => None,
     };
     let replaces = outcome == "answered" && pointer.is_some() && need_options.is_none();
-    let need_marker =
-        (recheck.is_some() || replaces).then(|| wait_question_marker(COMMAND, &question));
+    let need_marker = recheck.map(|what| {
+        if what == LATER_ANSWER {
+            markers()
+        } else {
+            wait_question_markers(COMMAND, &[crate::decisions::questions::identity(&question)])
+        }
+    });
     // This host checked the prompt: note it outside the synced files,
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
@@ -2417,7 +2441,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             }
         }
         if let Some(t) = &typed {
-            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            let index = answer_index(backend, name, &question, &answerer, &basis);
             let cited = index
                 .answers_of(&question.session.id, id)
                 .iter()
@@ -2435,7 +2459,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             )?;
         }
         if let Some(what) = recheck {
-            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            let index = answer_index(backend, name, &question, &answerer, &basis);
             if let Some(e) = closed_now(backend, &index, &question, what) {
                 return Err(e);
             }
@@ -2444,7 +2468,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         // at a prompt replaces one given through a program.
         let mut basis = basis;
         if replaces {
-            let index = answer_index(backend, name, &question.session.id, &answerer, &basis);
+            let index = answer_index(backend, name, &question, &answerer, &basis);
             cite_replaced(backend, &index, &question, &mut basis)?;
         }
         let time = crate::engine::types::now_iso8601();
@@ -2452,7 +2476,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             (Some(Ok(key)), Some(p)) => {
                 // One more than every answer to the question this machine
                 // reads, attested or not, so a later answer outranks each.
-                let index = answer_index(backend, name, &question.session.id, &answerer, &[]);
+                let index = answer_index(backend, name, &question, &answerer, &[]);
                 let earlier = index.answers_of(&question.session.id, id);
                 let sequence = earlier
                     .iter()
@@ -2701,13 +2725,12 @@ const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// the loser. A release build never reads it.
 const MARKER_ARRIVED_ENV: &str = "KOTO_TEST_MARKER_ARRIVED";
 
-/// Take need `question`'s `typed-question <identity>` marker, waiting for
-/// one another writer holds ([`prompt::wait_marker`]). A wait that runs out,
-/// or a marker that can't be taken, refuses with `decision_write_failed`
-/// (exit 3): never as closed, since the need wasn't read under it.
-fn wait_question_marker(command: &str, question: &DecisionBody) -> prompt::UseMarker {
-    let identity = crate::decisions::questions::identity(question);
-    let key = format!("typed-question {identity}");
+/// Take the `typed-question <identity>` marker of each question in
+/// `identities`, in that order, waiting [`MARKER_WAIT`] in all for those
+/// another writer holds ([`prompt::wait_marker`]). A wait that runs out, or a
+/// marker that can't be taken, refuses with `decision_write_failed` (exit
+/// 3): never as closed, since the need wasn't read under it.
+fn wait_question_markers(command: &str, identities: &[String]) -> Vec<prompt::UseMarker> {
     if cfg!(debug_assertions) {
         if let Some(dir) = std::env::var_os(MARKER_ARRIVED_ENV) {
             let _ = std::fs::write(
@@ -2716,9 +2739,24 @@ fn wait_question_marker(command: &str, question: &DecisionBody) -> prompt::UseMa
             );
         }
     }
+    let deadline = std::time::Instant::now() + MARKER_WAIT;
+    identities
+        .iter()
+        .map(|i| wait_question_marker(command, i, deadline))
+        .collect()
+}
+
+/// One marker of [`wait_question_markers`], waited for until `deadline`.
+fn wait_question_marker(
+    command: &str,
+    identity: &str,
+    deadline: std::time::Instant,
+) -> prompt::UseMarker {
+    let key = format!("typed-question {identity}");
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
     let taken = crate::koto_home::koto_home()
         .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
-        .and_then(|home| prompt::wait_marker(&home, &key, MARKER_WAIT));
+        .and_then(|home| prompt::wait_marker(&home, &key, left));
     let why = match taken {
         Ok(Some(m)) => return m,
         Ok(None) => format!(
@@ -2871,7 +2909,7 @@ pub fn handle_program_answer(
     super::refuse_if_superseded(backend, &holder, COMMAND);
     let sid = question.session.id.clone();
     let check_open = || -> Result<(), DecisionError> {
-        let index = answer_index(backend, name, &sid, &holder, &[]);
+        let index = answer_index(backend, name, &question, &holder, &[]);
         let status = index.status(&question);
         if status != "in-effect" {
             return Err(DecisionError::invalid(
@@ -2984,7 +3022,8 @@ pub fn handle_program_answer(
     // both. The note goes in before the answer is published, and a note
     // that fails publishes nothing: an unnoted program answer would never
     // count here, and would stand in the way of the retry.
-    let marker = wait_question_marker(COMMAND, &question);
+    let marker =
+        wait_question_markers(COMMAND, &[crate::decisions::questions::identity(&question)]);
     let holder_dir = backend.session_dir(&holder);
     let mut note = |b: &DecisionBody| -> Result<(), DecisionError> {
         prompt::note_verified_here(&koto_home, &holder_dir, &holder, b).map_err(|e| {
@@ -3042,7 +3081,7 @@ pub fn handle_program_answer(
     ring_asker(backend, name);
 
     // 10. The success shape, settled-by from the shared read.
-    let index = answer_index(backend, name, &sid, &holder, &[]);
+    let index = answer_index(backend, name, &question, &holder, &[]);
     let mut out = serde_json::json!({
         "v": FORMAT_VERSION,
         "session": holder,
@@ -3060,20 +3099,23 @@ pub fn handle_program_answer(
     Ok(())
 }
 
-/// The index an answer to the question raised in `name` (session id `sid`)
-/// reads: the raiser, the answerer, the sessions its `basis` cites, and the
-/// holders of every record aimed at the raiser or at the raiser of a
-/// question a cited answer answers ([`Index::bounded`]). Never every
-/// session in the store.
+/// The index an answer to `question`, raised in `name`, reads: the raiser,
+/// the answerer, the sessions its `basis` cites, and the holders of every
+/// record aimed at the raiser or at the raiser of a question a cited answer
+/// answers ([`Index::bounded`]); the same again for the raisers of the
+/// questions it replaced or was replaced by
+/// ([`crate::decisions::replaced::linked`]). It never reads every session's
+/// decisions, but finding who holds a linked question raised in another
+/// session reads the header of every session in the store.
 fn answer_index(
     backend: &Backend,
     name: &str,
-    sid: &str,
+    question: &DecisionBody,
     answerer: &str,
     basis: &[BasisRef],
 ) -> Index {
     let mut sessions = vec![name.to_string(), answerer.to_string()];
-    let mut targets = vec![sid.to_string()];
+    let mut targets = vec![question.session.id.clone()];
     for c in basis {
         if sessions.contains(&c.session) {
             continue;
@@ -3090,7 +3132,20 @@ fn answer_index(
             }
         }
     }
-    Index::bounded(backend, &sessions, &targets)
+    let mut by_id = None;
+    loop {
+        let index = Index::bounded(backend, &sessions, &targets);
+        let mut unread = crate::decisions::replaced::linked(&index, question);
+        unread.retain(|sid| !targets.contains(sid));
+        if unread.is_empty() {
+            return index;
+        }
+        let by_id = by_id.get_or_insert_with(|| crate::session::needed::items::by_id(backend));
+        for sid in unread {
+            sessions.extend(by_id.get(&sid).into_iter().flatten().cloned());
+            targets.push(sid);
+        }
+    }
 }
 
 /// Ring the wake file of `asker`, a question's raiser, after an answer to
@@ -3197,7 +3252,8 @@ fn stood_for(
 /// The checks `answer` makes against the question's resolution before
 /// anything is written: the same rule every read applies, so nothing is
 /// written that would read as not counted. A person's `answered` answer is
-/// taken whenever the question is in effect, since it outranks every
+/// taken unless [`closed_now`] refuses it (`by_person` is its name for the
+/// answer, `None` for a session's), since it outranks every
 /// session's entry; a session's needs the question open, waiting on a
 /// session or anchor, and the answerer to be that addressee or continue
 /// it; a settle or a withdrawal needs the question open and the answerer
@@ -3211,7 +3267,7 @@ fn check_closing(
     question: &DecisionBody,
     answerer: &str,
     outcome: &str,
-    person: bool,
+    by_person: Option<&str>,
     basis: &[crate::decisions::body::BasisRef],
     evidence: &[serde_json::Value],
 ) {
@@ -3220,14 +3276,9 @@ fn check_closing(
     const COMMAND: &str = "decisions answer";
     let (name, id) = (&question.session.name, &question.id);
     let closing_own = outcome != "answered";
-    if !closing_own && person {
-        // One settlement per need with options: once one counts here, a
-        // person's later prompt or typed answer is refused as closed. A
-        // plain question keeps the replacement rule (`person_in_effect`).
-        if questions::options_of(question).is_some() {
-            if let Some(e) = closed_now(backend, index, question, "a person's later answer") {
-                refuse(COMMAND, &e);
-            }
+    if let Some(what) = by_person.filter(|_| !closing_own) {
+        if let Some(e) = closed_now(backend, index, question, what) {
+            refuse(COMMAND, &e);
         }
         return;
     }
@@ -3325,20 +3376,19 @@ fn check_closing(
 }
 
 /// Add to `basis` the person answer in effect on `question` as `index` reads
-/// it, which the answer being written replaces. Nothing to add when there is
-/// none or `basis` already names it; refused when `basis` has no room for it.
+/// it, which the answer being written replaces: its own, or else the one that
+/// closes it through a question it was adopted from. Nothing to add when there
+/// is none or `basis` already names it; refused when `basis` has no room for
+/// it.
 fn cite_replaced(
     backend: &Backend,
     index: &Index,
     question: &DecisionBody,
     basis: &mut Vec<BasisRef>,
 ) -> Result<(), DecisionError> {
-    let Some(prev) = crate::decisions::questions::person_in_effect(
-        index,
-        backend,
-        &question.session.id,
-        &question.id,
-    ) else {
+    use crate::decisions::questions;
+    let own = questions::person_in_effect(index, backend, &question.session.id, &question.id);
+    let Some(prev) = own.or_else(|| questions::adopted_closed(index, backend, question)) else {
         return Ok(());
     };
     if basis
@@ -3366,8 +3416,20 @@ fn cite_replaced(
     Ok(())
 }
 
-/// The closed-need refusal, on field `id`, when `question` has an entry in
-/// effect as `index` reads it: `what` (for the message) can't answer it.
+/// What [`closed_now`] calls a person's answer read from a question prompt.
+const LATER_ANSWER: &str = "a person's later answer";
+
+/// Why `what` can't answer or close `question` as `index` reads it, or
+/// `None` when it can. A closed need is refused on field `id`.
+///
+/// `what` goes into the message and also picks the rules. For a person's own
+/// answer ("a typed reply" or [`LATER_ANSWER`]) a question that replaced this
+/// one can be the reason, with the refusals of
+/// [`crate::decisions::replaced::refusal`] (`replacement_unreadable` exits 3
+/// and names no field), while a session's moot alone is none. For
+/// [`LATER_ANSWER`] a need with no recorded options is closed only by its
+/// withdrawal.
+///
 /// Its one owner: [`check_person_open`], the re-checks made under a need's
 /// marker and the later-answer check all refuse a closed need through it.
 fn closed_now(
@@ -3378,13 +3440,29 @@ fn closed_now(
 ) -> Option<DecisionError> {
     use crate::decisions::questions;
     let runs = questions::Runs::new(backend);
-    let c = questions::resolve(index, &runs, question).in_effect?;
+    let resolution = questions::resolve(index, &runs, question);
+    let c = resolution.in_effect?;
     // A verified person's answer counts wherever it falls in order: a
     // session's moot (an inherit, a dismissal or a plain moot) doesn't keep
     // the person's prompt or typed answer out, and reads as overtaken by
-    // it. A program's answer isn't a verified one, and gets no such pass.
-    let by_person = matches!(what, "a typed reply" | "a person's later answer");
-    if by_person && c.kind == "moot" {
+    // it, unless a question that replaced this one keeps it out. A
+    // program's answer isn't a verified one, and gets no such pass.
+    if matches!(what, "a typed reply" | LATER_ANSWER) {
+        let typed = what != LATER_ANSWER;
+        let replaced = crate::decisions::replaced::refusal(index, &runs, question, what, typed);
+        if replaced.is_some() || c.kind == "moot" {
+            return replaced;
+        }
+    }
+    // A withdrawal closes the question also where a person's answer reads in
+    // effect on it, such as one given to the question it was adopted from.
+    let withdrawal = resolution.first_close.filter(|e| e.outcome == "withdrawn");
+    let c = withdrawal.unwrap_or(c);
+    // One settlement per need with options: once one counts here, a person's
+    // later prompt answer is refused as closed. A plain question keeps the
+    // replacement rule (`person_in_effect`), so only a withdrawal closes it.
+    if what == LATER_ANSWER && questions::options_of(question).is_none() && c.outcome != "withdrawn"
+    {
         return None;
     }
     Some(DecisionError::invalid(

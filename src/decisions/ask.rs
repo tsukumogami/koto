@@ -38,6 +38,7 @@ fn incomplete(part: &str, message: impl Into<String>) -> DecisionError {
         field: Some(part.to_string()),
         message: message.into(),
         lock_held: None,
+        details: Vec::new(),
     }
 }
 

@@ -96,18 +96,23 @@ impl QuestionIndex for Index {
         &self.maps
     }
 
-    fn need_session(&self, session: &str) {
-        if !self.loaded.full.contains(session) {
+    fn need_session(&self, session: &str) -> bool {
+        let read = self.loaded.full.contains(session);
+        if !read {
             self.asked.borrow_mut().sessions.insert(session.to_string());
         }
+        read
     }
 
-    fn need_target(&self, target: &str) {
+    fn need_target(&self, target: &str) -> bool {
         // An entry's own record names it, and no area is kept for an id
         // koto doesn't give a session, so there is nothing to look up.
-        if crate::decisions::entry::is_target_id(target) && !self.loaded.targets.contains(target) {
+        let read =
+            !crate::decisions::entry::is_target_id(target) || self.loaded.targets.contains(target);
+        if !read {
             self.asked.borrow_mut().targets.insert(target.to_string());
         }
+        read
     }
 
     /// A lookup no key bounds. The read never answers it: once it is all

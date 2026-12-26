@@ -361,6 +361,22 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 
 ---
 
+## Answering a replaced question: replacement_answered, question_replaced, replacement_unreadable
+
+A person's prompt or typed answer (`koto decisions answer`) to a question that `koto decisions inherit` or `koto decisions moot --superseded-by` replaced is refused, with nothing written, when it can't count for the replacement. Unless its row says otherwise, the refusal carries `question` and `replacement`, both identities. An answer to a withdrawn question is refused too. Every `invalid_decision` here is on field `id`. koto learns of a replacement from the session that made it. When that session isn't on this machine, koto can't tell that the question was replaced.
+
+When more than one row holds, koto follows the replacements from the oldest to the newest, and the first that has the owner's answer (`replacement_answered`) or can't be read (`replacement_unreadable`) decides. When there is none, a replacement that was withdrawn, reversed or closed by a session's answer as described below comes before `question_replaced`.
+
+| Code | `reason` | Exit | Cause | What to do |
+|------|----------|------|-------|------------|
+| `invalid_decision` | `replacement_answered` | 2 | A replacement has the owner's answer, named in `answer` by `session` and `id`, also when that replacement was reversed later | Read that answer; don't ask again. If `koto decisions history <replacement>` says it was reversed since, raise a new question if one is still needed |
+| `invalid_decision` | `question_replaced` | 2 | No replacement has the owner's answer, and one asks something else or doesn't link back to the question it replaced (`koto decisions inherit` writes that link); `replacement` names the newest | Look first whether the question `replacement` names is still open: `koto decisions history <replacement>` says so in `open`. If it is, put it to the owner. If it isn't, the history says what closed it; raise a new question only if one is still needed |
+| `invalid_decision` | none | 2 | No replacement has the owner's answer, and one was withdrawn or reversed, or a session's answer with outcome `answered` or `settled` closed it and it doesn't take this one; the message names it, and the refusal has no `question` or `replacement` | Run `koto decisions history` on the question the message names: when it was replaced too, `closed_by.superseded_by` is the newer question. If the newest one is still open, put that one to the owner. If a session's `answered` or `settled` answer closed the replacement, the replacement has no options and only a typed reply was refused, a pick at a prompt that shows the replacement still counts. Otherwise raise a new question if one is still needed |
+| `invalid_decision` | none | 2 | The question itself was withdrawn, whether or not it has options on its record; the refusal has no `question` or `replacement` | Raise a new question if one is still needed |
+| `replacement_unreadable` | none | 3 | A session on this machine names a replacement that isn't here, the replacement's answer can't be verified here, or the replacements lead back to one another (the message says which) | Answer on the machine that holds the replacement; if no machine holds it any more, run `koto decisions list <session> --format v1 --kind answer --decider person` for the session that recorded the owner's answers, and look for one whose `decision.target` is the replacement (its `id` and `decision` are the two parts of `replacement`). If one with outcome `answered` is there, the owner has answered: don't ask again. It can read `counted: false`, because its question is gone. Only if you know the replacement was reversed, or there is no such answer, raise the question anew; read an answer that can't be verified here on the machine that recorded it; when the replacements lead back to one another, raise the question anew |
+
+---
+
 ## Asking a person: attempt_required, ask_incomplete
 
 A raise to `person:<handle>`, or a pass-up with `--to person:<handle>`, is refused before anything is written when the question skipped the attempt or arrived half-formed (command-reference.md, "Asking a person").

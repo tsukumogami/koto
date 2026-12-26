@@ -323,12 +323,21 @@ holder; once that session is gone the copy reads as open again.
 first-written order decides; each command re-judges after writing, a losing dismiss leaves an inert
 moot, and a losing inherit withdraws its own new item.
 
-*Late answers.* A verified person answer to the original always counts, wherever it falls in order.
+*Late answers.* A verified person answer to the original that is on record always counts, wherever it
+falls in order. koto refuses to record one once a person has answered the item that replaced it, or
+when that item was withdrawn or reversed, was closed by a session's `answered` or `settled` answer
+and would refuse the person's answer itself, doesn't ask the same thing, or can't be read. koto
+learns of that item from the session that made it. When that session isn't on this machine, koto
+can't tell that the original was replaced.
 When an inherit, a dismissal or a plain moot closed the original first, `resolve` puts the person's
 answer in effect, and history shows the session's close as `overtaken` by it. A late session-made
 close never beats a verified answer. An adopted item reads closed through its `adopted_from` link
-once its original holds such an answer, and history shows that as `through_original`. The read
-lives in the reader library, so the removal check's keep rule and every other reader get it.
+once its original, or one further back along those links that asks the same thing, holds such an
+answer, and history shows that as `through_original`. The read lives in the reader library, so the
+removal check's keep rule and every other reader get it, with one exception. A read that lists
+open questions from only some of the sessions doesn't search for a session under another name than
+the one on record. When an older question's session is no longer in the store under that name, such
+a read can list the newest question as open where koto's read of every session finds the answer.
 Against everything else a session writes, an inherit or dismissal in effect is final: `resolve`
 stops counting a session-made closing entry ordered after it, and history shows that entry with
 `late: true` and the successor or disposition. The answer is never moved into the new item. The
