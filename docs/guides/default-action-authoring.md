@@ -553,9 +553,9 @@ streams, then delivers what it has read and marks the one that didn't end, even 
 short. Such text may stop anywhere. When it ends in the first 8 or more bytes of a known
 credential, with or without line breaks after them, koto masks those bytes, as it does for a
 command it stopped at its timeout. A shorter piece, or one followed by anything other than line
-breaks, stays as it is, and in a stream over 64KB koto may not see the end. `capture_stdout_as`
-refuses a stream cut off this way. To avoid the wait and the mark, send the output of anything you
-leave running to a file or `/dev/null`.
+breaks, stays as it is. In a stream over 64KB koto may not see the end, and then the piece stays
+too. `capture_stdout_as` refuses a stream koto stopped waiting for. To avoid the wait and the mark,
+send the output of anything you leave running to a file or `/dev/null`.
 
 On a **successful** run with no `capture_stdout_as`, that log entry is where the output ends. The
 agent never sees it, and no state can read it. If the point of running the command was its

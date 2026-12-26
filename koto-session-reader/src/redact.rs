@@ -827,7 +827,8 @@ mod tests {
     }
 
     /// Redact the whole stream with an independent search, then cut in raw
-    /// coordinates: the definition `redact_capture` must match. Without
+    /// coordinates: the definition `redact_capture` must match, except when
+    /// closing line breaks run past what the reader kept. Without
     /// `before_breaks`, only the end of the stream counts as a place where a
     /// value may have been cut, so a test can tell what the other place adds.
     fn reference(

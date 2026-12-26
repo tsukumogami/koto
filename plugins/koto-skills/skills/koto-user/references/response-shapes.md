@@ -898,9 +898,9 @@ it only when you need the rule's full text and the link is one you'd follow anyw
 
 koto replaces each credential it knows about, of 8 bytes or more, with
 `[REDACTED:<source>]` before the response is built, where `source` names the variable or
-setting it came from. In the output of a check koto stopped, it also replaces the start of
-one at the end of the text, as for `output.stdout` above. The marker isn't the failure;
-don't try to recover the value.
+setting it came from. In the output of a command koto stopped, or of a stream it stopped
+waiting for, it also replaces the start of one at the end of the text, as for
+`output.stdout` above. The marker isn't the failure; don't try to recover the value.
 
 ### A decider check's `units` and `rules`
 
