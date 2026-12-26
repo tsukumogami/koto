@@ -702,8 +702,10 @@ fn a_record_made_when_the_tick_sends_its_writes_names_its_home() {
 }
 
 /// A tick whose push failed, or that was killed before it, leaves its writes
-/// to the next command. That one sends the ticking home's id on, whatever
-/// the tick began with.
+/// to the next command, which sends on what the record holds: the ticking
+/// home's id, whatever the tick began with. Only a tick killed after its
+/// command wrote first had no chance to put the id in, so there it is
+/// missing until the next `next`, and never the previous home's.
 #[test]
 fn a_push_made_up_later_names_the_home_that_ticked() {
     for first_write in FIRST_WRITES {
@@ -719,18 +721,90 @@ fn a_push_made_up_later_names_the_home_that_ticked() {
             };
             assert_ne!(out.code, Some(0), "{case}\n{}", out.stdout);
             s3.clear_faults();
+            let left = if killed && first_write == "the state's command" {
+                Value::Null
+            } else {
+                json!(h.id())
+            };
             assert_eq!(h.bucket_version(&s3, "s")["home_id"], json!(a), "{case}");
-            assert_eq!(h.local_version("s")["home_id"], h.id(), "{case}");
+            assert_eq!(h.local_version("s")["home_id"], left, "{case}");
 
             let note = h.home.ws.join("note.txt");
             std::fs::write(&note, "note").unwrap();
             let note = note.to_str().unwrap();
             h.ok(&["context", "add", "s", "note.txt", "--from-file", note]);
             assert_ne!(h.id(), a, "{case}");
+            assert_eq!(h.bucket_version(&s3, "s")["home_id"], left, "{case}");
+            assert_eq!(h.local_version("s")["home_id"], left, "{case}");
+
+            h.ok(&["next", "s"]);
             assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id(), "{case}");
             assert_eq!(h.local_version("s")["home_id"], h.id(), "{case}");
         }
     }
+}
+
+/// A command that outlives the tick that started it still reads as that
+/// tick's. Another home ticks the session meanwhile, and `resolve` levels
+/// the first home's record with the bucket's, so the command's write is
+/// accepted. It takes the id out and never puts its own home's back.
+#[test]
+fn a_command_that_outlives_its_tick_never_names_its_home() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let file = |name: &str| a.home.ws.join(name);
+    // The command leaves its process group, so koto's end of the tick
+    // doesn't stop it. macOS has no setsid(1), so perl makes the call.
+    let start = "if [ -e detach ]; then\n  rm detach\n  \
+                 perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' \
+                 sh ./late.sh < /dev/null > /dev/null 2>&1 &\nfi\n";
+    std::fs::write(file("start.sh"), start).unwrap();
+    // It waits for the file `write`, and ends when the workspace is gone.
+    let late = format!(
+        "while [ ! -e write ]; do [ -e late.sh ] || exit 1; sleep 0.1; done\n\
+         KOTO_TEST_SYSTEM_ID='{}' koto context add s late.txt --from-file late.sh\n\
+         echo \"$KOTO_TICK_SESSION $?\" > ended.new\nmv ended.new ended\n",
+        a.system
+    );
+    std::fs::write(file("late.sh"), late).unwrap();
+    let runs = "  start:\n    default_action:\n      command: \"sh ./start.sh\"\n";
+    std::fs::write(file("leaving.md"), WORK.replacen("  start:\n", runs, 1)).unwrap();
+    a.ok(&[
+        "init",
+        "s",
+        "--template",
+        file("leaving.md").to_str().unwrap(),
+    ]);
+    std::fs::write(file("detach"), "").unwrap();
+    a.ok(&["next", "s"]);
+    assert!(!file("detach").exists());
+
+    let b = a.beside(&s3, "b");
+    b.ok(&["next", "s"]);
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], b.id());
+    a.ok(&["session", "resolve", "s", "--keep", "remote"]);
+    assert_eq!(a.local_version("s")["home_id"], b.id());
+
+    assert!(!file("ended").exists());
+    std::fs::write(file("write"), "").unwrap();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !file("ended").exists() {
+        assert!(std::time::Instant::now() < limit, "the command never ended");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // It wrote, and as a command of the session's tick.
+    assert_eq!(std::fs::read_to_string(file("ended")).unwrap(), "s 0\n");
+    assert_ne!(a.id(), b.id());
+    assert_ne!(a.bucket_version(&s3, "s")["home_id"], a.id());
+    assert_eq!(a.local_version("s")["home_id"], Value::Null);
+
+    let note = file("late.sh");
+    let note = note.to_str().unwrap();
+    a.ok(&["context", "add", "s", "note.txt", "--from-file", note]);
+    let key = format!("{}/s/ctx/late.txt", workspace_prefix(&a.home.ws));
+    assert!(s3.object(&key).is_some());
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], Value::Null);
+    assert_eq!(a.local_version("s")["home_id"], Value::Null);
 }
 
 /// A session's command runs with the `HOME` recorded when it was created.
