@@ -754,9 +754,10 @@ fn every_init_that_creates_a_session_makes_the_id() {
     assert!(without.is_empty(), "no id made or named by: {without:?}");
 }
 
-/// An `init` koto refuses creates nothing, the id included.
+/// An `init` refused because its name is taken makes no id. One refused
+/// later, for a template that doesn't compile say, can leave an id behind.
 #[test]
-fn a_refused_init_makes_no_id() {
+fn an_init_on_a_taken_name_makes_no_id() {
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3, "a");
     h.init("s");

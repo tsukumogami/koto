@@ -5179,7 +5179,8 @@ pub(crate) fn create_session(
     }
 
     // A new home's first session is what makes its id, before the session's
-    // version record takes it.
+    // version record takes it. An init refused after this, for a template
+    // that doesn't compile say, leaves the id behind.
     crate::home_id::ensure();
 
     // Delegate to the shared helper. We allocate a fresh cache for
