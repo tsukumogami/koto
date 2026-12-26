@@ -192,6 +192,12 @@ impl HomeWake {
         }
     }
 
+    /// Whether removing the key `key` writes a line, so that whoever removes
+    /// it has to read what it holds first, for [`HomeWake::removed`].
+    pub fn tells_of_removing(&self, key: &str) -> bool {
+        self.store.is_some() && (key == PARENT_KEY || tree_link_peer(key).is_some())
+    }
+
     /// The key `key` holding `content` was removed from `session`: a line
     /// when it was a link.
     pub fn removed(&self, session: &str, key: &str, content: &[u8]) {
@@ -211,11 +217,7 @@ impl HomeWake {
             let body = body();
             (body["session"].as_str()?.to_string(), body)
         } else {
-            let (kind, peer) = key.strip_prefix(LINKS_PREFIX)?.split_once('/')?;
-            if LINKS_WITHOUT_A_LINE.iter().any(|k| k.as_str() == kind) {
-                return None;
-            }
-            (peer.to_string(), body())
+            (tree_link_peer(key)?.to_string(), body())
         };
         match body["session_id"].as_str().filter(|id| !id.is_empty()) {
             Some(id) => Some(Named {
@@ -266,6 +268,13 @@ impl HomeWake {
             }
         }
     }
+}
+
+/// Who the link key `key` names, or `None` for a key that is no link in the
+/// tree.
+fn tree_link_peer(key: &str) -> Option<&str> {
+    let (kind, peer) = key.strip_prefix(LINKS_PREFIX)?.split_once('/')?;
+    (!LINKS_WITHOUT_A_LINE.iter().any(|k| k.as_str() == kind)).then_some(peer)
 }
 
 /// Append `line` to the file at `path`, creating it private to its owner and
@@ -373,6 +382,26 @@ mod tests {
         let before = lines(tmp.path()).len();
         wake.stored("a", "koto/links/later/peer", b"{}", Some(WRITER_KOTO));
         assert_eq!(lines(tmp.path()).len(), before + 1);
+    }
+
+    #[test]
+    fn a_removed_key_is_read_first_only_when_it_writes_a_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wake = store(tmp.path());
+        let content = br#"{"session":"peer"}"#;
+        let mut keys: Vec<String> = LinkKind::ALL
+            .map(|kind| crate::session::links::link_key(kind, "peer"))
+            .to_vec();
+        keys.extend([PARENT_KEY, "plan.md", "koto/decisions/000000000001"].map(String::from));
+        for key in keys {
+            let before = lines(tmp.path()).len();
+            wake.removed("a", &key, content);
+            let wrote = lines(tmp.path()).len() > before;
+            assert_eq!(wake.tells_of_removing(&key), wrote, "{key}");
+            assert!(!HomeWake::silent().tells_of_removing(&key), "{key}");
+        }
+        assert!(wake.tells_of_removing(PARENT_KEY));
+        assert!(!wake.tells_of_removing("plan.md"));
     }
 
     #[cfg(unix)]

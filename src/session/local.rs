@@ -1330,7 +1330,9 @@ impl ContextStore for LocalBackend {
         self.with_manifest_lock(session, || {
             crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             if content_path.exists() {
-                held = fs::read(&content_path).ok();
+                if self.home_wake.tells_of_removing(key) {
+                    held = fs::read(&content_path).ok();
+                }
                 fs::remove_file(&content_path).with_context(|| {
                     format!("failed to remove content file: {}", content_path.display())
                 })?;
