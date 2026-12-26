@@ -1027,10 +1027,11 @@ to `0.9.x`).
   stored value can end in line breaks, spaces or tabs, for example when it was
   read from a file, and commands usually print it without them. koto masks it
   in the output of an action, a gate or a check with or without them, if 8 or
-  more bytes are left, and white space after it stays in the text. The same
-  search decides whether koto leaves `PATH`, `HOME` or `XDG_CONFIG_HOME` out of
-  a session's recorded environment because it holds a credential. White space at
-  the start of a value counts as part of it.
+  more bytes are left, and white space after it stays in the text. koto also
+  looks for a token or the value of a proxy variable this way when it decides
+  whether to leave `PATH`, `HOME` or `XDG_CONFIG_HOME` out of a session's
+  recorded environment. White space at the start of a value counts as part of
+  it.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now

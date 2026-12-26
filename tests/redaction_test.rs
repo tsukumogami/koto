@@ -457,6 +457,8 @@ fn a_credential_stored_with_closing_white_space_is_redacted_in_a_gates_output() 
 }
 
 /// The runner is a process of its own and gets the known values from the tick.
+/// The tick masks what it reads from the run's files again, so the files are
+/// what shows that the runner masked them.
 #[test]
 fn a_credential_stored_with_closing_white_space_is_redacted_in_a_background_actions_output() {
     let mut env = Env::new();
@@ -468,6 +470,11 @@ fn a_credential_stored_with_closing_white_space_is_redacted_in_a_background_acti
     );
     env.init(&template, &[]);
 
+    let (_, first) = env.next();
+    assert_eq!(
+        first["blocking_conditions"][0]["status"], "running",
+        "{first}"
+    );
     let limit = Instant::now() + Duration::from_secs(30);
     let (out, resp) = loop {
         let (out, resp) = env.next();
@@ -477,6 +484,18 @@ fn a_credential_stored_with_closing_white_space_is_redacted_in_a_background_acti
         assert!(Instant::now() < limit, "the run never ended: {resp}");
         std::thread::sleep(Duration::from_millis(200));
     };
+
+    let runs: Vec<PathBuf> = std::fs::read_dir(env.path().join("sessions/wf/runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let values: Vec<&str> = bare.iter().map(String::as_str).collect();
+    for stream in ["stdout", "stderr"] {
+        let text = std::fs::read_to_string(runs[0].join(stream)).unwrap();
+        assert_absent(&text, &values, "the run's file");
+        assert!(text.contains(BARE_MASKED), "{stream}: {text}");
+    }
 
     assert_bare_values_absent(&env, &out, &bare);
     let output = action_output(&resp);

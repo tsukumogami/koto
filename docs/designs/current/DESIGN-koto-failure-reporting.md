@@ -453,10 +453,10 @@ closing white space (line breaks, spaces and tabs), if 8 or more bytes are
 left; otherwise it looks for the value as it is stored. So a token stored with
 a line break at its end is found where a command prints it without one, and
 white space after it stays in the text. White space at the start of a value
-counts as part of it. Each value is also added in its JSON string spelling (as
-`serde_json` escapes it, and again with `/` written as `\/`) when that differs
-from the raw value, so a finding line can't carry an escaped copy through the
-captured text.
+counts as part of it. Each value, shortened this way, is also added in its
+JSON string spelling (as `serde_json` escapes it, and again with `/` written as
+`\/`) when that differs from the shortened value, so a finding line can't carry
+an escaped copy through the captured text.
 
 The marker is `[REDACTED:<source>]`, where the source is a variable name,
 or a configuration setting name (which always contains a dot) for a key read
@@ -467,7 +467,7 @@ the variable-value pattern, so a capture that would store one is refused with a
 new `redacted` case instead of being substituted into later commands.
 
 The algorithm, per stream: the reader keeps `limit + L - 1` bytes (L is the
-longest known value; exactly `limit` when the set is empty) and counts every
+longest searched spelling; exactly `limit` when the set is empty) and counts every
 byte read; an Aho-Corasick automaton finds all overlapping matches, which merge
 into spans; each span becomes one marker; output is emitted by raw offset up to
 `limit`, with a span that starts before `limit` emitted whole; a final cut at

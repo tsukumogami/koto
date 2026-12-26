@@ -335,7 +335,9 @@ Recording cleans the values up first:
 - **A value that holds a credential is recorded unset.** If one of the three contains the value
   of `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` or a proxy
   variable (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, in either case), and that value is 8 or more
-  characters long, koto records the variable unset rather than write the credential down.
+  bytes long, koto records the variable unset rather than write the credential down. koto looks
+  for the value without its closing white space (line breaks, spaces and tabs), if 8 or more bytes
+  are left.
 - **Directories that don't exist yet stay.** A `PATH` entry that isn't a directory at recording
   stays in `PATH`, so a tool installed there later is found, and is listed in the record's
   `path_absent`, so the stale check below doesn't report it. A `HOME` or `XDG_CONFIG_HOME` that
@@ -845,9 +847,9 @@ After the command exits zero, koto trims the output and then checks it, in this 
    from the environment, a `pass_env:` value, or koto's own decider or cloud key -- and koto
    replaced it with a `[REDACTED:<source>]` marker before anything read the output. koto looks
    for a credential without its closing white space (line breaks, spaces and tabs), if 8 or
-   more bytes are left. A marker is never stored as a variable, so the capture is refused, and
-   `capture_error` carries a `source` naming the variable or setting the credential came from,
-   never its value.
+   more bytes are left; otherwise it looks for the value as it is stored. A marker is never
+   stored as a variable, so the capture is refused, and `capture_error` carries a `source`
+   naming the variable or setting the credential came from, never its value.
 3. **Too large.** The trimmed value exceeds 4096 bytes.
 4. **A character the allowlist forbids.** The same allowlist every declared variable passes:
    `^[a-zA-Z0-9._/:@+ \-]*$`. It forbids newlines, which is why a multi-line capture isn't

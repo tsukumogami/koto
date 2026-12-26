@@ -79,7 +79,8 @@ pub const DEFAULT_LIVE_NAMES: &[&str] = &[
 
 /// Default live names whose values can carry a credential: the tokens, and
 /// the proxy URLs, which may embed a user and password. A fixed value that
-/// contains one of these values is recorded unset rather than written.
+/// contains one of these values, as [`crate::redact::searched_value`] gives
+/// it, is recorded unset rather than written.
 const CREDENTIAL_CARRIERS: &[&str] = &[
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -193,7 +194,8 @@ pub enum UnsetReason {
     /// The value was not an absolute path (every `PATH` entry was dropped,
     /// or `HOME` or `XDG_CONFIG_HOME` was relative).
     NotAbsolute,
-    /// The value contained the value of a credential-carrying variable.
+    /// The value contained the value of a credential-carrying variable, as
+    /// [`crate::redact::searched_value`] gives it.
     Credential,
 }
 
@@ -643,7 +645,8 @@ fn proxy_passwords(url: &str) -> Vec<String> {
 /// default list other than the carriers hold no secret and aren't searched
 /// for. The redactor drops values shorter than
 /// [`crate::redact::MIN_VALUE_LEN`] bytes and searches for the others without
-/// their closing white space ([`crate::redact::searched_value`]).
+/// their closing white space if that leaves as many bytes
+/// ([`crate::redact::searched_value`]).
 pub fn known_credentials<F>(
     record: &CommandEnvironment,
     pass_env: &[String],

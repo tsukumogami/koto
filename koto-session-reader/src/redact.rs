@@ -11,10 +11,11 @@
 //! through this module, so code outside it can't reach raw capture.
 //!
 //! Values shorter than [`MIN_VALUE_LEN`] bytes are never searched for: they
-//! match ordinary text too easily. A longer one is searched for without its
-//! closing white space ([`searched_value`]), since a command that prints it
-//! often leaves that out. With an empty known set every step is skipped and
-//! the output is byte-identical to a plain capture.
+//! match ordinary text too easily. Every other one is searched for without
+//! its closing white space if that leaves [`MIN_VALUE_LEN`] or more bytes
+//! ([`searched_value`]), since a command that prints it often leaves the white
+//! space out. With an empty known set every step is skipped and the output is
+//! byte-identical to a plain capture.
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
@@ -354,9 +355,13 @@ impl Redactor {
 
     /// Every searched spelling with its source, in the order [`Redactor::new`]
     /// takes them. Passing these back to [`Redactor::new`] builds a redactor
-    /// that replaces at least what this one does: it is how a background
-    /// action's runner, a separate process, gets the tick's known set without
-    /// it being written anywhere.
+    /// that finds at least the credentials this one does: it is how a
+    /// background action's runner, a separate process, gets the tick's known
+    /// set without it being written anywhere. A value kept as it is stored,
+    /// with fewer than [`MIN_VALUE_LEN`] bytes before its closing white space,
+    /// can have a JSON spelling with that many; the second redactor searches
+    /// for that spelling without the white space, and leaves the white space
+    /// in the text.
     pub fn entries(&self) -> Vec<(String, String)> {
         self.values
             .iter()
@@ -776,6 +781,10 @@ mod tests {
         ];
         let first = r(&pairs);
         let second = Redactor::new(first.entries());
+        assert_eq!(
+            redact_str("<ghp_0123456789> <pa\"ss/word-1> <abcdefg\n>", &second),
+            "<[REDACTED:GH_TOKEN]> <[REDACTED:GH_DB]> <[REDACTED:SHORT]>"
+        );
         for (_, value) in pairs {
             for text in [value.to_string(), serde_json::to_string(value).unwrap()] {
                 assert_eq!(
