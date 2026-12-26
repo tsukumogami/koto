@@ -68,6 +68,8 @@ const HARNESS_A: &str = "3f1e2a9c-0b7d-4e55-a1b2-c3d4e5f60711";
 struct Env {
     _tmp: TempDir,
     root: PathBuf,
+    /// The `KOTO_HOME` every command gets.
+    koto_home: PathBuf,
 }
 
 struct Out {
@@ -101,7 +103,24 @@ impl Env {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
         std::fs::write(root.join("work.md"), TEMPLATE).unwrap();
-        Env { _tmp: tmp, root }
+        let koto_home = root.join("home");
+        Env {
+            _tmp: tmp,
+            root,
+            koto_home,
+        }
+    }
+
+    /// [`Env::new`], its commands sharing this test process's own koto root,
+    /// so a read made in this process checks a person's answer as they do.
+    fn read_in_process() -> Self {
+        let koto_home = koto_session_reader::koto_root::koto_root().unwrap();
+        assert!(koto_home.starts_with(std::env::temp_dir()), "a real home");
+        std::fs::create_dir_all(&koto_home).unwrap();
+        Env {
+            koto_home,
+            ..Env::new()
+        }
     }
 
     fn sessions(&self) -> PathBuf {
@@ -119,7 +138,7 @@ impl Env {
         }
         cmd.current_dir(self.root.join("ws"));
         cmd.env("HOME", self.root.join("home"));
-        cmd.env("KOTO_HOME", self.root.join("home"));
+        cmd.env("KOTO_HOME", &self.koto_home);
         cmd.env("KOTO_SESSIONS_BASE", self.sessions());
         cmd.env("KOTO_TEST_ACCOUNT_HOME", self.root.join("account"));
         for (k, v) in envs {
@@ -2058,22 +2077,121 @@ fn a_pick_on_either_older_question_is_refused_once_the_newest_is_answered() {
 #[test]
 fn a_pick_on_the_oldest_question_closes_one_inherited_twice() {
     let env = Env::new();
+    let [old, _, new] = inherited_twice(&env);
+    assert_eq!(open_to_owner(&env), [new.as_str()]);
+    let answer = ok_json(pick(&env, "cpw", &old, "twice"));
+    let h = env.history(&new);
+    assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+    assert!(open_to_owner(&env).is_empty());
+}
+
+/// A question raised in `cpw`, inherited by `cp`; both identities, oldest
+/// first. `cp` is a child of `top`.
+fn inherited_once(env: &Env) -> [String; 2] {
     env.init("top");
     env.child("top", "cp");
     env.child_under("5d1c0a3e-7f1b-4a52-9c64-1f0e2b7a9d10", "cp", "cpw");
     env.init("desk");
-    let old = ask_in_child(&env, &fixture_need(), "which way?", None);
+    let old = ask_in_child(env, &fixture_need(), "which way?", None);
     env.finish("cpw");
-    let middle = ok_json(env.inherit(&old.identity, "cp", &[]));
+    let item = ok_json(env.inherit(&old.identity, "cp", &[]));
+    [old.identity, item["item_identity"].as_str().unwrap().into()]
+}
+
+/// [`inherited_once`], and inherited again by `top`.
+fn inherited_twice(env: &Env) -> [String; 3] {
+    let [old, middle] = inherited_once(env);
     env.finish("cp");
-    let middle = middle["item_identity"].as_str().unwrap();
-    let new = ok_json(env.inherit(middle, "top", &[]));
-    let new = new["item_identity"].as_str().unwrap();
-    assert_eq!(open_to_owner(&env), [new]);
-    let answer = ok_json(pick(&env, "cpw", &old.identity, "twice"));
-    let h = env.history(new);
-    assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
-    assert!(open_to_owner(&env).is_empty());
+    let item = ok_json(env.inherit(&middle, "top", &[]));
+    [old, middle, item["item_identity"].as_str().unwrap().into()]
+}
+
+/// What each read says of the question `identity`, which `session` raised:
+/// koto's read of every session, the session reader's of one session, and
+/// the one the session removal check makes, which reads only the sessions
+/// it needs.
+fn readers(env: &Env, session: &str, identity: &str) -> String {
+    use koto::decisions::questions::{open_among, open_by_session};
+    use koto_session_reader::session_questions::{read, QuestionsRead, Status};
+
+    let base = env.sessions();
+    let backend = koto::session::Backend::Local(koto::session::local::LocalBackend::with_base_dir(
+        base.clone(),
+    ));
+    let listed = |open: BTreeMap<String, Vec<String>>| {
+        let open = open
+            .get(session)
+            .is_some_and(|q| q.iter().any(|i| i == identity));
+        if open {
+            "open"
+        } else {
+            "closed"
+        }
+    };
+    let every = listed(open_by_session(&backend));
+    let one = match read(&base, session) {
+        QuestionsRead::Missing { reason } => format!("missing ({})", reason.as_str()),
+        QuestionsRead::Read { questions, .. } => {
+            let q = questions.iter().find(|q| q.identity == identity);
+            match q.unwrap_or_else(|| panic!("no {identity}")).status {
+                Status::Open => "open".to_string(),
+                Status::Closed(_) => "closed".to_string(),
+                Status::NotOpen => "not a question".to_string(),
+            }
+        }
+    };
+    let holders_of = |target: &str| -> Vec<String> {
+        let holds = |s: &String| base.join(s).join("ctx/koto/aimed").join(target).is_dir();
+        let names = std::fs::read_dir(&base).unwrap();
+        names
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(holds)
+            .collect()
+    };
+    let wanted = std::collections::BTreeSet::from([session.to_string()]);
+    let needed = listed(open_among(&backend, &wanted, holders_of, |_| true).0);
+    format!("every session: {every}, one session: {one}, only those needed: {needed}")
+}
+
+/// Every read gives the same answer for a question inherited once or twice,
+/// whichever of the older ones the owner answered. With the session between
+/// them gone, nothing leads back to the oldest, and each says open.
+#[test]
+fn every_read_agrees_on_a_question_inherited_once_or_twice() {
+    let all = |s: &str| format!("every session: {s}, one session: {s}, only those needed: {s}");
+    // How often it was inherited, the session whose question the owner
+    // answered, the session removed, and what every read says.
+    let cases = [
+        (1, None, None, "open"),
+        (1, Some("cpw"), None, "closed"),
+        (1, None, Some("cpw"), "open"),
+        (2, None, None, "open"),
+        (2, Some("cp"), None, "closed"),
+        (2, Some("cpw"), None, "closed"),
+        (2, None, Some("cp"), "open"),
+        (2, Some("cpw"), Some("cp"), "open"),
+    ];
+    let mut said = Vec::new();
+    let mut expected = Vec::new();
+    for (n, (times, answered, gone, want)) in cases.into_iter().enumerate() {
+        let env = Env::read_in_process();
+        let (line, newest) = match times {
+            1 => (inherited_once(&env).to_vec(), "cp"),
+            _ => (inherited_twice(&env).to_vec(), "top"),
+        };
+        if let Some(raiser) = answered {
+            let q = &line[usize::from(raiser == "cp")];
+            ok_json(pick(&env, raiser, q, &format!("read{n}")));
+        }
+        if let Some(session) = gone {
+            env.remove(session);
+        }
+        let case = format!("inherited {times}, answered {answered:?}, gone {gone:?}");
+        let got = readers(&env, newest, line.last().unwrap());
+        said.push(format!("{case}: {got}"));
+        expected.push(format!("{case}: {}", all(want)));
+    }
+    assert_eq!(said, expected, "\n{}", said.join("\n"));
 }
 
 /// An answer counts for a question two steps on only while all three ask the
@@ -2155,6 +2273,21 @@ fn a_pick_on_a_question_is_refused_when_its_replacement_was_withdrawn_or_reverse
             "{refusal}"
         );
     }
+}
+
+/// A replacement that was answered and then reversed still holds the owner's
+/// answer, and the refusal names it.
+#[test]
+fn a_pick_on_a_question_is_refused_when_its_replacement_was_answered_then_reversed() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let new = ask_in_child(&env, &fixture_content(), "which way?", Some(&old.identity));
+    replace(&env, &old, &new.identity);
+    let answer = ok_json(pick(&env, "cpw", &new.identity, "new"));
+    take_back(&env, &new, "reversed");
+    let word = Some("replacement_answered");
+    let refusal = pick_refused(&env, &old, "old", INVALID, word, &new.identity);
+    assert_eq!(refusal["answer"]["id"], answer["id"], "{refusal}");
 }
 
 /// A replacement with options on its record that its raiser settled takes no
