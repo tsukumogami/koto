@@ -1468,7 +1468,8 @@ pub fn open_fleet(
 /// One position's own records and the tree below it.
 struct PositionRead {
     /// The part the position is named by and what its own areas gave;
-    /// `None` when they're read from this host's store alone.
+    /// `None` when its place isn't known, so that they're read from this
+    /// host's store alone, or when that store doesn't list the position.
     own: Option<(String, SessionRead)>,
     tree: Tree,
 }
@@ -1838,9 +1839,11 @@ fn open_positions_with(
                 // for any place.
                 let prefix = match place_within(cloud, clock, p, Duration::MAX) {
                     Ok((prefix, _)) => prefix,
-                    // Named without a prefix, read from this host's store
-                    // alone, and not walked, as a linked session whose place
-                    // isn't known.
+                    // Named without a prefix and read from this host's store
+                    // alone, as a linked session whose place isn't known.
+                    // It isn't walked: each request would go under a prefix
+                    // that may not be its own. The failed lookup is kept, so
+                    // reading its header asks the bucket for nothing either.
                     Err(reason) => {
                         let tree = Tree {
                             nodes: vec![position_node(backend, p, &cloud.home(p), this)],

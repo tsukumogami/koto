@@ -1485,7 +1485,9 @@ fn two_copies_are_settled_by_a_read_from_the_folder_the_session_was_opened_in() 
 
 /// A position opened from another folder, whose log records no store prefix,
 /// so that koto looks its own place up in the bucket. `write` ran in that
-/// folder, and what it returned comes with the position.
+/// folder, and what it returned comes with the position. Both `top` and
+/// `child` are the position, so each helper that acts on the child acts on
+/// it.
 fn unplaced_position<T>(write: impl FnOnce(&Here) -> T) -> (Here, T) {
     let mut h = here();
     let ws = h.a.ws.clone();
@@ -1580,6 +1582,16 @@ fn a_position_whose_place_is_found_is_read_from_the_bucket() {
     assert_whole(&h);
     let took = started.elapsed();
     assert!(took >= Duration::from_secs(5), "nothing was looked up");
+}
+
+#[test]
+fn a_position_whose_place_is_found_is_looked_up_once() {
+    let (h, asked) = unplaced_position(ask_here);
+    h.s3.clear_requests();
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked], "{read}");
+    let requests = h.s3.requests();
+    assert_eq!(requests.len(), 11, "{requests:?}");
 }
 
 #[test]
