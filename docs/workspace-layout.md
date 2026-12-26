@@ -54,6 +54,7 @@ of authority for this document).
 ├── _run_journal.jsonl                         # host-local record for external readers (see below)
 ├── _run_journal.NNNNNNNNNN.jsonl              # rotated journal files, when rotation is on
 ├── _run_journal.readers/                      # reader positions, written by readers (see below)
+├── _changes.jsonl                             # host-local hint for programs following the store (see below)
 ├── _old_forms.jsonl                           # host-local record of old command forms run (see below)
 ├── _terminal_index.jsonl                      # derived (request-store skip-list)
 └── _terminal_index.compact.lock               # derived (request-store compaction lease)
@@ -391,6 +392,16 @@ over it is skipped with a warning.
 - **Failure:** a ledger that can't be written (read-only, or a
   `~/.koto` that can't be created) costs one warning on stderr per
   record. The `koto next` response and exit code don't change.
+
+## Home wake file: `~/.koto/_changes.jsonl`
+
+One line after each change to a step or a session on this host, for a program
+that follows many sessions. With `KOTO_SESSIONS_BASE` set on the local backend
+the file is in that directory instead; `koto session dir --json` prints its
+path. koto never reads it back and cuts it in place at 256 KiB, so deleting it
+loses nothing but the hints in it. The file is 0600. "Home wake file" in
+[`docs/STABILITY.md`](STABILITY.md#home-wake-file) says what a reader may
+rely on.
 
 ## Run journal: `~/.koto/_run_journal.jsonl`
 

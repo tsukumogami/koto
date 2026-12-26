@@ -2637,9 +2637,10 @@ fn build_backend() -> Result<Backend> {
 
 /// What `koto session dir --json` prints: the koto root, the backend the
 /// config resolved and where that came from, the sessions directory that
-/// backend keeps on this host, the bucket for the cloud backend, and the
-/// setting `KOTO_HOME` ignored, if any. Built from the loaded config and the
-/// environment alone: no backend, no request, nothing opened or written.
+/// backend keeps on this host, the home wake file with its format and kinds,
+/// the bucket for the cloud backend, and the setting `KOTO_HOME` ignored, if
+/// any. Built from the loaded config and the environment alone: no backend,
+/// no request, nothing opened or written.
 fn session_dir_report(
     root: &std::path::Path,
     config: &crate::config::KotoConfig,
@@ -2664,6 +2665,9 @@ fn session_dir_report(
     };
     if let Ok(sessions) = koto_session_reader::source::sessions_dir(Some(kind)) {
         out["sessions"] = serde_json::json!(sessions.display().to_string());
+    }
+    if let Ok(located) = koto_session_reader::source::locate_sessions_dir(Some(kind)) {
+        out["changes"] = crate::engine::home_wake::describe(&located);
     }
     if config.session.backend == "cloud" {
         out["bucket"] = serde_json::json!(config.session.cloud.bucket);
@@ -2722,8 +2726,12 @@ fn handle_workflows_action(action: WorkflowsAction) -> Result<()> {
 /// writes the real home's journal (see `crate::telemetry`).
 pub(crate) fn build_local_backend() -> Result<LocalBackend> {
     use koto_session_reader::source::{locate_sessions_dir, BackendKind, SessionsDir};
-    match locate_sessions_dir(Some(BackendKind::Local))? {
-        SessionsDir::SessionsBase(base) => Ok(LocalBackend::with_base_dir(base)),
+    let located = locate_sessions_dir(Some(BackendKind::Local))?;
+    let home_wake = crate::engine::home_wake::HomeWake::of_store(&located);
+    match located {
+        SessionsDir::SessionsBase(base) => {
+            Ok(LocalBackend::with_base_dir(base).with_home_wake(home_wake))
+        }
         SessionsDir::UnderRoot { .. } => LocalBackend::new(),
     }
 }

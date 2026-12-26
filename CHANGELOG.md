@@ -228,6 +228,17 @@ to `0.9.x`).
 
 ### Added
 
+- **A file that tells a program what changed in the store
+  ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
+  session is made, linked, unlinked or moved in the tree, takes a step or is
+  cancelled, and after an anchor closes, koto adds one line to
+  `_changes.jsonl` in the koto root, or in the directory `KOTO_SESSIONS_BASE`
+  names. A line names the session and never says what changed, so a program
+  following many sessions can watch one file and ask koto when it grows.
+  `koto session dir --json` has a new `changes` field with the file's path, the
+  format's version and the kinds of line. A line that can't be written is one
+  warning and never changes a command's result. `docs/STABILITY.md` says what a
+  reader may rely on.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the

@@ -18,6 +18,7 @@ the durable record of what they can rely on.
 4. [`EventPayload` additive variants](#eventpayload-additive-variants)
 5. [Session store read surface](#session-store-read-surface), with
    [Reading a succession chain and a session's reports](#reading-a-succession-chain-and-a-sessions-reports)
+6. [Home wake file](#home-wake-file)
 
 ---
 
@@ -567,6 +568,81 @@ objects opened, found or not, shared by every stretch of one read) and
 `bytes` (1 GiB). The costliest hop opens eight objects, so a chain koto
 wrote stops at `hop_cap` before it runs out of `requests`; a read cut by
 the budget stops with `request_budget`.
+
+---
+
+## Home wake file
+
+koto appends one line to `_changes.jsonl` after each change to a step or a
+session on this host. A program that follows many sessions can watch that one
+file instead of running koto's reads on a timer. A line only says where to
+look again: it never says what the change was, and every answer still comes
+from koto's own reads.
+
+### Finding the file
+
+The file is `_changes.jsonl` in the koto root, or in the directory
+`KOTO_SESSIONS_BASE` names when that moves the store. A program asks koto for
+it rather than computing it: `koto session dir --json` has a `changes` object
+with the file's `path`, the line format's version in `format`, and in `kinds`
+every kind this koto writes. A koto without the file has no `changes`.
+
+koto creates the file with its first line, private to its owner (0600), so a
+missing file means nothing was written yet.
+
+### A line
+
+One JSON object, ended by a newline:
+
+```json
+{"kind":"session","session":{"name":"child","id":"4f9c..."},"parent":{"name":"lead","id":"81aa..."},"token":"1766700000000000000.4242.0"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | `step`: the session took a step forward, by `--to` or back, or was cancelled. `session`: it was made, linked, unlinked or moved in the tree, or it's an anchor that closed |
+| `session` | The session the change happened in, by `name` and `id` |
+| `parent` | On a `session` line, the session it was linked to or moved under |
+| `old_parent` | On a `session` line, the session it was unlinked from or moved away from |
+| `token` | Makes every line different from every other. It has no other meaning |
+
+`parent` and `old_parent` always have a `name`. A missing `id` means the id
+isn't known on this host, not that the session doesn't exist.
+
+Any link counts except the ones that record a wait or a close
+(`koto/links/waited-by/`, `koto/links/closes/`), and so does the parent
+recorded when a child session is made. One command can write several lines.
+
+### What a reader may rely on
+
+- The line is written once the change is on this host's disk, before any
+  upload to the bucket, and while the command may still be running.
+- Two commands writing at once leave two whole lines. Read up to the last
+  newline.
+- New fields and new kinds can appear without `format` going up. Accept both,
+  and treat an unknown kind as "look again". `format` goes up only when a
+  reader of the version before would break.
+- koto cuts the file to nothing, in place, once it holds 256 KiB. The file can
+  grow past a reader's old place before the reader looks, so its size alone
+  doesn't show a cut. Keep the last line you read together with its place;
+  when that line is no longer exactly there, start again from the beginning
+  of the file and read the sessions from koto in full.
+
+### What a reader may not rely on
+
+A line is a hint and can be missing. koto writes it without retrying, a line
+that can't be written is one warning on stderr and never changes the command's
+result, and a cut drops the lines before it. Keep a slow full read as the
+fallback.
+
+These changes write no line:
+
+- a session removed, by cleanup, prune or a finished run
+- questions and answers, and `koto session replace`
+- a session or link this host pulled from the bucket or imported
+
+Neither does anything that isn't a change to a step or a session: a context
+write or read, a check's result, or koto's own staging folders.
 
 ---
 
