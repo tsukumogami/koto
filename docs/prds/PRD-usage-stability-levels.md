@@ -60,6 +60,9 @@ for the agent when the classifier gives no verdict.
 - As a workflow maintainer, I want my own runs to record what the classifier
   would have said next to what the agent decided, so that I can judge a new use
   without risking a run.
+- As a maintainer who has decided that a use is proven, I want to mark it stable
+  in one place and be told at once if an answer in it could never act, so that the
+  promotion does what I meant.
 - As a template author, I want a use I say nothing about to count as a trial, so
   that I can't steer other people's runs by accident.
 - As an existing user, I want my old setting to keep holding back at least what
@@ -101,14 +104,14 @@ the verdict passes, fails or holds a check.
   `auto` answer today: the confidence threshold, and the ban on routing to a
   terminal state, a transition needing confirmation, or one that depends on a
   gate. They hold when the template compiles and again when it runs.
-- **R8.** An author whose stable use holds an answer that could never act is
-  told so by the compiler, with the reason, unless the answer is marked `never`.
-  That covers every route R7 bans, an answer no transition accepts, and a
-  question whose every answer is `never`. The advice fits a use that names a
-  level: mark the answer `never`, or call the use experimental.
+- **R8.** A stable question holding an answer that could never act is a compile
+  error that gives the reason. That covers an answer whose route R7 bans and an
+  answer no transition accepts; the advice is to mark that answer `never` or call
+  the use experimental. A stable question whose every answer is `never` is also an
+  error, and there the advice is to call the use experimental.
 - **R9.** All routing questions on one state have the same level. A state that
-  mixes stable with experimental or unnamed is a compile error. Criteria of one
-  check may differ.
+  mixes stable with experimental or unnamed is a compile error; experimental and
+  unnamed together are not. Criteria of one check may differ.
 
 **The setting**
 
@@ -131,30 +134,33 @@ the verdict passes, fails or holds a check.
   set, with a warning that names the place and the allowed values. An empty
   environment variable counts as unset.
 - **R14.** `koto config set`, `unset`, `get` and `list` handle
-  `classifier.stability` in user and repository configuration. `get` prints the
-  setting in effect after every place has been counted, `stable` when nothing
-  sets it.
+  `classifier.stability` in user and repository configuration. `get` and `list`
+  both print the setting in effect after every place has been counted, `stable`
+  when nothing sets it.
 
 **Old settings**
 
 - **R15.** `decider.mode` and `KOTO_DECIDER` keep working with these meanings:
   `off` and `shadow` mean `none`, and `auto` means `stable`. In a repository's
   configuration `off` and `shadow` cap the result at `none` and `auto` caps
-  nothing.
+  nothing. An unrecognized old value counts as `off` wherever it was set, with a
+  warning, and an empty `KOTO_DECIDER` counts as unset, both as today.
 - **R16.** An old setting never lets more through than it did before. When old
   and new settings meet:
   - A new setting wins over an old one in the same place or a lower one. The
     environment is above the user's file.
   - An old setting in a higher place can only lower a new one below it.
+  - Between two old settings, the environment's replaces the user's, as today.
   - `KOTO_DECIDER=off` always gives `none`, even beside a new setting in the
     environment, because it's documented as the way to turn the classifier off
     for one command.
   - A repository's value, old or new, is then a cap on the result.
 - **R17.** When the result is `none` and a classifier key is set, koto prints one
-  line saying the key isn't being used. If an old setting produced the `none`,
+  line on standard error saying the key isn't being used. If an old setting produced the `none`,
   the same line says so and names the new setting. The line is printed at most
   once per command, and only by a command that reaches a state holding a use.
-  No other combination of valid values adds a warning.
+  No other combination of valid values adds a warning. A misspelled value keeps
+  its own warning beside this line.
 
 **What an experimental use may do to a run**
 
@@ -162,28 +168,35 @@ the verdict passes, fails or holds a check.
   agent gets the same response, as if the use hadn't been asked. The one
   difference is time.
 - **R19.** An experimental criterion that gets no verdict, for any reason, is
-  recorded as having no answer and is passed over. It never holds the state and
+  recorded with that reason and is passed over. It never holds the state and
   never asks the agent for an answer. A stable criterion keeps today's handover
   to the agent.
 - **R20.** All the experimental uses one `koto next` reaches share one hard time
   limit of 2,000 ms. It covers everything they add: waiting for another koto
   process, running a check's extraction command, the calls, and any retry. When
   it runs out the run goes on. An extraction command still running then is ended
-  together with the processes it started. Stable uses keep today's limits.
+  together with the processes it started. Stable uses keep today's limits, and so
+  does an extraction command that a stable criterion of the same check needs. That
+  one runs before the experimental criteria and its time isn't counted.
 - **R21.** An experimental use that wasn't asked because the time or the number
-  of calls ran out leaves a record saying it wasn't asked and why. That is
-  different from no answer, which means it was asked and nothing usable came
-  back. A new value of an attribute that already exists says so.
-- **R22.** Experimental uses never take away from stable ones. The limits on how
-  many calls one command makes are counted separately, so a stable use is asked
-  exactly when it would be on the `stable` setting.
+  of calls ran out leaves a record saying it wasn't asked and which of the two ran
+  out. That is told apart from every other reason for having no answer, by a new
+  value of an attribute that already exists. A later `koto next` on the same visit
+  doesn't ask such a question again. It may ask a criterion again, and the later
+  record then stands for the visit.
+- **R22.** Experimental uses never take away from stable ones. Experimental calls
+  have a limit of their own, the same size as today's, and a stable use is asked
+  exactly when it would be on the `stable` setting. That holds when another
+  process is busy with an experimental use too.
 
 **The records**
 
 - **R23.** For a question whose answer didn't act, the exported record of the
   agent's decision also holds the classifier's answer, in the existing attribute
   `koto.decider.answer` with its existing meaning. When the classifier gave none
-  it holds `no_answer`, and when the classifier wasn't asked it says that instead.
+  it holds `no_answer`, and when the time or the number of calls ran out first
+  (R21) it says that instead. A question the setting, a missing key or a refused
+  endpoint left out adds nothing to the agent's record.
 - **R24.** Every exported record of a classifier consultation, and every record
   of what followed it, carries the level the use had, in a new attribute
   `koto.classifier.stability`. A use that names no level is recorded as
@@ -253,19 +266,20 @@ The level:
   marked `never` in a stable question leaves the question to the agent. (R5)
 - [ ] For each of `off`, `shadow` and `auto` beside each level, the compiler
   refuses the template and the message says what to write instead. The same
-  holds for `shadow` and `veto` on a criterion beside each level. `never` beside
-  each level compiles. (R6)
+  holds for `shadow` and `veto` on a criterion beside each level. An answer
+  marked `never` beside each level compiles. (R6)
 - [ ] A stable question with an answer that can route to a terminal state, a
   transition needing confirmation or a transition that also tests a gate doesn't
   compile unless that answer is `never`. The message names the rule that was
-  broken and says to mark the answer `never`. An answer below its threshold
+  broken and says to mark the answer `never` or call the use experimental. An answer below its threshold
   doesn't act. A stable answer whose target breaks one of
   those rules only at run time doesn't act. (R7)
 - [ ] A stable question doesn't compile when one of its answers is accepted by no
   transition, or when every answer is `never`, and the message gives the reason.
   The design lists what the compiler already refused before this change. (R8)
 - [ ] A state with one stable and one experimental question doesn't compile, nor
-  does one with a stable question and one naming no level. A check with a stable
+  does one with a stable question and one naming no level. One with an
+  experimental question and one naming no level does. A check with a stable
   and an experimental criterion compiles, and only the stable one can block. (R9)
 
 The setting:
@@ -285,14 +299,16 @@ The setting:
   user's file, the result is the value given; with both, the environment's
   wins. (R10)
 - [ ] For every pair of a user's setting and a repository's setting, the result is
-  the lower of the two. A key, endpoint or time limit in the repository's file is
+  the lower of the two. With no user setting and a repository's `experimental` it
+  is `stable`. A key, endpoint or time limit in the repository's file is
   ignored with today's warning. (R12)
-- [ ] A misspelled value in each place gives `none` and one warning naming the
+- [ ] A misspelled value as the only setting, in each place, gives `none` and one warning naming the
   place; `KOTO_CLASSIFIER_STABILITY=` changes nothing. (R13)
-- [ ] `koto config set`, `get`, `list` and `unset` round-trip the setting in the
-  user's and the repository's file, and refuse other values. `get` prints
-  `stable` with nothing set, and `none` when only an old `decider.mode = shadow`
-  is set. (R14)
+- [ ] `koto config set` writes the setting to the chosen file and refuses other
+  values, and `unset` removes it, checked by reading the file. `get` and `list`
+  print `stable` with nothing set, `none` when only an old `decider.mode = shadow`
+  is set, and `stable` when only the repository's file has a value and it is
+  `experimental`. (R14)
 
 Old settings:
 
@@ -322,6 +338,14 @@ Old settings:
   | 18 | new `experimental` | nothing | new `stable` | `stable` |
   | 19 | nothing | new `none` | new `experimental` | `none` |
   | 20 | nothing | new `experimental` | old `off`, new `experimental` | `experimental` |
+  | 21 | nothing | nothing | new `experimental` | `stable` |
+  | 22 | old, misspelled | nothing | nothing | `none` |
+  | 23 | old, misspelled, and new `experimental` | nothing | nothing | `none` |
+  | 24 | nothing | old, misspelled | nothing | `none` |
+  | 25 | nothing | new `experimental` | old, misspelled | `none` |
+  | 26 | old, empty | nothing | nothing | `stable` |
+  | 27 | old `shadow` | new `stable` | nothing | `none` |
+  | 28 | old `auto` | old `off`, new `experimental` | nothing | `stable` |
 
 - [ ] A test that fails on the code before this change shows that with an old
   `shadow` set and a key present, nothing is asked and no answer acts, for a use
@@ -336,34 +360,49 @@ Experimental uses in a run:
 
 - [ ] For a workflow holding experimental questions and checks, the states
   visited and the responses the agent gets are the same on `stable` and
-  `experimental`, for a pass, a fail, a low-confidence answer, a timeout and an
-  error from the stand-in. (R18)
+  `experimental`, for a confident answer that differs from the agent's, a pass, a
+  fail, a low-confidence answer, a timeout and an error from the stand-in. (R18)
 - [ ] For every reason a criterion can go without a verdict, an experimental one
   leaves the state free to go on and leaves a record holding the reason, and a
   stable one still waits for the agent. (R19)
 - [ ] One `koto next` that reaches several experimental uses adds at most 2,500 ms
   to the time the same command takes on `stable`, and the run goes on, in each of
-  three cases: the stand-in never replies; another process holds the lock an
-  experimental use needs; and a check's extraction command sleeps for a minute.
+  four cases: the stand-in never replies; another process holds the lock an
+  experimental use needs; a check's extraction command sleeps for a minute; and
+  one command meets a lock freed after 800 ms, an extraction that takes 800 ms and
+  a stand-in that never replies.
   The 500 ms above the limit is the test's allowance for ending processes. (R20)
+- [ ] An answer the stand-in gives after 1,500 ms to the only experimental use a
+  command reaches is recorded. (R20)
+- [ ] In a check with a stable and an experimental criterion whose extraction takes
+  three seconds, the stable criterion is graded. (R20)
 - [ ] After the slow extraction case, no process the extraction command started is
   still running. (R20)
 - [ ] An experimental question and an experimental criterion that weren't asked in
-  time each leave a record that says so, for a held lock and for a limit already
-  used up. A use that was asked and timed out leaves a record that says it has no
+  time each leave a record that says so, for a held lock, for a time limit already
+  used up and for a call limit already used up. A use that was asked and timed out leaves a record that says it has no
   answer. The two are told apart by a documented value of an existing
   attribute. (R21)
 - [ ] A stable check whose first call fails is retried, and one that finds the lock
   held waits, as before this change, on both settings. (R20, R22)
 - [ ] A command that reaches more experimental uses than today's call limit, and
-  then a stable one, asks the stable one. (R22)
+  then a stable one, asks the stable one. So does a command whose experimental uses
+  spent the whole time limit, and one that reaches a stable question while another
+  process waits on an experimental call. (R22)
 
 Records:
 
 - [ ] After an experimental question, the exported record of the agent's
   submission holds the agent's answer, the classifier's answer and
-  `koto.classifier.stability` set to `experimental`. When the call timed out, the
-  classifier's answer in it is `no_answer`. (R23, R24)
+  `koto.classifier.stability` set to `experimental`, for a question that names the
+  level and for one that names none. When the call timed out, the classifier's
+  answer in it is `no_answer`, and when it wasn't asked in time the record says
+  that. For a stable question whose answer was `never`, the record holds that
+  answer, and for one below its threshold it holds the attribute's existing value
+  for that, both with the level `stable`. (R23, R24)
+- [ ] On `stable` an experimental question the agent answers exports no classifier
+  record and adds no classifier attribute to the agent's, and on `none` no
+  question does. (R23)
 - [ ] Every exported record type that describes a consultation, a check's verdict,
   a handover to the agent or an agent's answer to one carries the level, `stable`
   or `experimental`, and the journal's reference page documents it. (R24)
@@ -376,7 +415,9 @@ Records:
   read without error. (R26)
 - [ ] `koto decider report --fixtures` runs on `stable` and on `experimental`, and
   on `none` exits as it does today for a user who hasn't opted in, naming the new
-  setting. Its text doesn't tell the reader to change a mode to `auto`. (R27)
+  setting. Its text doesn't tell the reader to change a mode to `auto`. A report over a
+  ledger holding stable, experimental, unnamed and not-asked records counts the
+  first three as it does today and leaves the last out of its comparison. (R27)
 
 Compatibility and documentation:
 
@@ -390,7 +431,8 @@ Compatibility and documentation:
   `auto`. Neither sends a request, neither lets an answer act, and the run goes
   on. (R29)
 - [ ] Both older versions continue a session whose log holds a record of a use that
-  wasn't asked in time. (R29)
+  wasn't asked in time. A use that names no level is asked by them as their own
+  setting says. (R29)
 - [ ] A search of the change's added names finds none containing "decider" and one
   new exported attribute, `koto.classifier.stability`. A search of the shipped
   templates finds none naming `stability: stable`. (R30, R31)
@@ -398,7 +440,8 @@ Compatibility and documentation:
   ships and its existing fixtures cause no request. (R31)
 - [ ] The guide pages, reference pages and skills listed in the plan are updated,
   the documentation tests pass, the evals that described promotion by mode are
-  rewritten, and the guide and the changelog entry each cover all four points in
+  rewritten, a search of the documentation and skills finds no statement that a
+  mode decides whether an answer acts, and the guide and the changelog entry each cover all four points in
   R32. (R32)
 
 ## Out of Scope
@@ -423,6 +466,8 @@ Compatibility and documentation:
 - A template that names a level needs a koto that knows levels. A project that
   adds one has to raise the lowest koto version it supports first, which its
   users on older versions pay for.
+- A question that wasn't asked in time isn't asked again on that visit, so the
+  agent's answer there has nothing to be compared with.
 - When the agent leaves a visit with `koto next --to`, the exported records don't
   say so. The question's record shows the classifier's answer with no decision
   beside it, which looks the same as a run that stopped there. The local ledger
