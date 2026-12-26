@@ -1136,3 +1136,31 @@ fn a_run_past_twenty_open_needs_gets_one_limits_entry() {
         .iter()
         .any(|i| i["identity"] == planted.identity().as_str()));
 }
+
+#[test]
+fn a_local_store_lists_every_session_under_this_machine() {
+    let env = Env::new();
+    let open = |harness: &str, dispatcher: Option<&str>| {
+        let mut envs = vec![("KOTO_MACHINE_NAME", "machine-b")];
+        envs.extend(dispatcher.map(|d| ("KOTO_DISPATCHER_ANCHOR", d)));
+        let harness = format!("--harness-session={harness}");
+        let args = ["session", "anchor", "open", &harness, "--source=startup"];
+        let out = env.run_env(&envs, &args);
+        assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+        let name = out.stdout.lines().find_map(|l| l.strip_prefix("anchor="));
+        name.unwrap().to_string()
+    };
+    let top = open("top", None);
+    let below = open("below", Some(&top));
+    let log = env.sessions().join(&below);
+    let log = std::fs::read_to_string(log.join(format!("koto-{below}.state.jsonl"))).unwrap();
+    assert!(log.contains("machine-b"), "the log names no machine: {log}");
+    let asked = env.escalate(&below, "whose", "person:owner");
+
+    let args = ["decisions", "open", "--person", "owner", "--at", &top];
+    let out = env.run_env(&[("KOTO_MACHINE_NAME", "machine-a")], &args);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let read = out.json();
+    let items = read["items"].as_array().unwrap();
+    assert_eq!(by_identity(items, &asked)["machine"], "machine-a", "{read}");
+}
