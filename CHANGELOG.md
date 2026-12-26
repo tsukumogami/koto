@@ -1068,8 +1068,8 @@ to `0.9.x`).
   it. A linked session's questions are listed under the machine its log names,
   or `machine not known`. The local backend still lists everything under this
   machine.
-- **`koto decisions open --gate` doesn't pass when the position's place in
-  the bucket isn't known
+- **`koto decisions open --gate` doesn't pass when looking up the position's
+  place in the bucket fails or finds two copies
   ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** `koto
   decisions open --person <person> --at <position>` looks up where the bucket
   keeps the position itself when its log doesn't say. When that lookup failed
