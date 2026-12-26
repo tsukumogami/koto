@@ -370,13 +370,22 @@ Such an event follows in every tick that succeeds. If the run moves on, it is th
 transition, so the trial's record stays in its visit. If the run stops for the
 agent, it is the record that the directive was shown, which every such response
 appends. The remaining case is a command that ends in an error or is interrupted
-after a trial. The held records are then dropped with a warning, and the next
-`koto next` may ask again and send the same text again. The same happens today to
-a call whose command is killed.
+after a trial. The held records are then lost, and the next `koto next` may ask
+again and send the same text again. An error that comes back every time, such as a
+directive that reads a capture nobody set, repeats that on each run. Today only a
+command that is killed loses such a record. This is an exception to R21, which
+wants every trial that wasn't asked recorded: R20 and the rule that a trial can't
+change the run come first. The same goes for a delivery record that can't be
+appended, which is only a warning today.
+
+The held records belong to `handle_next`, not to the port, because the port is
+gone before the delivery record is written. An exit hook prints one warning when a
+command ends with records still held; a killed command can't.
 
 The process keeps the trial lock until the held records are written, so another
-process doesn't ask the same thing meanwhile. Only trials wait for that lock, each
-within its own limit.
+process doesn't ask the same thing meanwhile. A later trial in the same command
+uses the hold it already has and doesn't take the lock again, which would be
+waiting for itself. Only trials wait for that lock, each within its own limit.
 
 A state with many trials or a slow provider leaves some of them recorded as not
 asked.
@@ -391,14 +400,15 @@ To end a command, koto needs to find processes that have left its group. On Linu
 it makes itself a child subreaper while the command runs, as the background runner
 already does, and notes its descendants by process id and start time before it
 starts the command. When time runs out it signals the group and every descendant
-that is neither on that list nor below a process on it. If a process on the list
-is still running, an orphan that koto adopts meanwhile could be that one's
-offspring, so koto leaves it alone. SIGTERM goes out at once and SIGKILL from 50
-ms on. It reads the list again and repeats until nothing is left or 100 ms have
-passed. No wait for a child blocks beyond that. Then it reaps what it adopted and
-restores the subreaper setting. SIGTERM comes first so that a command can remove
-its own lock files. On macOS koto can only signal the group, which is also today's
-limit there and falls short of the PRD.
+that is neither on that list nor below a process on it. If the list wasn't empty
+when the command started, an orphan that koto adopts could come from a process on
+it, even from one that has exited since, so koto then leaves every orphan it
+adopts alone. SIGTERM goes out at once and SIGKILL from 50 ms on. It reads the
+list again and repeats until nothing is left or 100 ms have passed. No wait for a
+child blocks beyond that. Then it reaps what it adopted and restores the subreaper
+setting. SIGTERM comes first so that a command can remove its own lock files. On
+macOS koto can only signal the group, which is also today's limit there and falls
+short of the PRD.
 
 **What each setting costs.**
 
@@ -618,7 +628,11 @@ setting asks nothing.
   list. Without this the agent couldn't answer for a stable one. An experimental
   criterion is refused as today, because none was handed to the agent.
 - `src/cli/next_types.rs`: descriptions come from the accessor.
-- `src/cli/trial.rs` (new): `TrialAccount` and its spans, and the trial lock.
+- `src/cli/trial.rs` (new): `TrialAccount` and its spans, the trial lock, and the
+  held records.
+- `src/cli/mod.rs`: `handle_next` owns the account and the held records and shares
+  them with the port, the evaluator and every append of the tick, and registers
+  the exit hook for the warning.
 - `src/cli/decider_port.rs`: a trial consultation waits for the trial lock, reads
   context from the local copy and uses the account.
 - `src/engine/decider.rs`: the mode of each answer comes from `use_policy`; the
@@ -635,9 +649,10 @@ setting asks nothing.
   this machine's copy, as `read_events_local` does for the log.
 - `src/session/mod.rs`, `src/session/local.rs` and `src/session/cloud.rs`:
   `append_event_with(held, event)`, today's append of `event` with the held trial
-  events written before it under the same locks. If they can't be written, `event`
-  still is. The tick's ordinary appends go through it while records are held, both
-  in the engine's loop and after it.
+  events written before it under the same locks. If they can't be written, no part
+  of a line is left behind and `event` still is written. The tick's ordinary
+  appends go through it while records are held, both in the engine's loop and
+  after it.
 
 **Records**
 
@@ -775,9 +790,9 @@ One `koto next` on the `experimental` setting:
    recorded only as not asked is tried again. The port holds the records.
 4. If the state would stop for the agent and declares a question,
    `consult_at_stop` asks. For a stable question that is today's path. For an
-   experimental one the port opens a span and waits for the trial lock, the result
-   is held by the port, and the engine stops as it would have. Held records go
-   into the log with the tick's next event.
+   experimental one the port opens a span, waits for the trial lock unless this
+   command holds it, the result is held by the port, and the engine stops as it
+   would have. Held records go into the log with the tick's next event.
 5. A trial that finds the account empty reads the log and, if the visit has no
    real result for it, is recorded as not asked, without taking the lock.
 6. When the agent answers, `decider_answered` is written from the visit's
@@ -826,11 +841,14 @@ Depends on phase 2. Deliverables:
   consultation beside it
 - tests that compare the visited states and responses on both settings, for a slow
   provider, a held trial lock, a slow command and all three together
-- a test that a trial's records are in the log directly before the transition or
-  the delivery record; one that a tick in a cloud-backed session sends the bucket
-  the same number of requests on both settings; and one that a tick that ends in
-  an error drops them with a warning and gives the same error as on `stable`
-- a test that no process and no lock is left behind
+- a test that a trial's records are in the log directly before the tick's next
+  event; one that a tick in a cloud-backed session sends the bucket the same
+  number of requests on both settings; and one that a tick that ends in an error
+  loses them with a warning and gives the same error as on `stable`
+- a test with an experimental check and an experimental question in one state,
+  where both are asked
+- a test that no process and no lock is left behind, and that a server started by
+  a script that began before `koto next` and ended during the trial is left alone
 - the test for the zero case, named in Decision 4
 
 ### Phase 4: Records and the report
@@ -859,12 +877,13 @@ Depends on phases 1 to 4. Deliverables:
 - in the guide, next to the advice to raise the minimum version: "A stable check
   passes without asking on an older koto that continues a session a newer one
   started, as it does when the setting is `none`."
-- in the guide, on what a check that wasn't asked is worth: "When a check isn't
-  asked, the run goes on as if it had passed, and that proves nothing. With the
-  setting at `none`, or without a key, koto leaves the check out and doesn't run
-  its command. An older koto may run the command, but it doesn't look at the
-  result, not even when the command fails. If a check must hold, don't rely on the
-  classifier alone: add a command gate, or have a person confirm."
+- in the guide, on what a check is worth when the classifier is off: "With the
+  setting at `none`, or without a key, koto leaves a check out and doesn't run its
+  command. An older koto that continues a newer session may run the command of a
+  check that names a level, but it doesn't look at the result, not even when the
+  command fails. In all these cases the run goes on, and that proves nothing about
+  what the check asks. If a check must hold, don't rely on the classifier alone:
+  add a command gate, or have a person confirm."
 
 ### Phase 6: Older versions and the sample run
 
@@ -958,9 +977,9 @@ git remove its lock file. The guide says that these commands must only read.
 that never ends costs at most the shared limit and 200 ms for ending the command.
 A trial makes no bucket request and waits for no other writer's lock but another
 trial's, because its records go in with an event the tick writes anyway. If the
-command ends in an error first, they are lost and the text may be sent once more.
-The trial lock is created with mode 0600 in the session directory, like the
-existing one.
+command ends in an error first, they are lost, and the text may be sent again on
+every run that ends the same way. The trial lock is created with mode 0600 in the
+session directory, like the existing one.
 
 **What the records reveal.** The new attribute holds one of two fixed words. The
 agent's record now also has a declared answer or a fixed word for its absence. No
@@ -1005,7 +1024,8 @@ evidence, is outside this change.
 - A command that takes close to two seconds can't be tried this way, and a check
   that grades many units records about the first five. The figures lean towards
   small and fast checks.
-- A command that ends in an error after a trial loses the trial's record.
+- A command that ends in an error after a trial loses the trial's record, also one
+  that says the use wasn't asked.
 - A trial reads only what this machine has, so a context key that is only in the
   bucket is recorded as `unset`. The guide says so.
 - The compiled template keeps levelled and unnamed uses in two places.
