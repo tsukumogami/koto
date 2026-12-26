@@ -108,9 +108,14 @@ pub fn read(root: &Path) -> HomeId {
 }
 
 fn read_beside(root: &Path, system: Option<&str>) -> HomeId {
-    let bytes = match std::fs::read(root.join(HOME_ID_FILE)) {
+    let path = root.join(HOME_ID_FILE);
+    let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HomeId::None,
+        // A link whose target is missing isn't a home with no id: its place
+        // is taken, so `create` could never make one there.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return HomeId::None
+        }
         Err(_) => return HomeId::Unreadable(None),
     };
     let stored = match serde_json::from_slice::<Stored>(&bytes) {

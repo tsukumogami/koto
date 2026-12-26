@@ -683,6 +683,55 @@ fn a_file_koto_cant_open_is_replaced_only_when_asked_for() {
     assert_eq!(h.says(), ("ok".into(), Some(h.id())));
 }
 
+/// A link whose target is missing is a file koto can't open, not a home
+/// with no id: no question makes an id in its place, and a person can.
+#[test]
+fn a_link_to_a_missing_file_isnt_a_home_with_no_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    let target = h.root().join("not-there.json");
+    std::os::unix::fs::symlink(&target, h.file()).unwrap();
+    let is_link = || h.file().symlink_metadata().unwrap().is_symlink();
+    assert_eq!(h.says(), ("unreadable".into(), None));
+    let out = h.ask_owner("s", "q1", &[]);
+    assert_raised_in(&out, None);
+    assert!(out.stderr.contains("can't open"), "{}", out.stderr);
+
+    let refusal = h.run(&["session", "new-home-id"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    let refusal = refusal.json();
+    assert_eq!(refusal["home_id_state"], "unreadable", "{refusal}");
+    let why = refusal["error"].as_str().unwrap();
+    assert!(why.contains("mend the access"), "{why}");
+    assert!(is_link());
+
+    let new = h.ok(&["session", "new-home-id", "--replace"]).json();
+    assert_eq!(new, json!({ "old_home_id": null, "home_id": h.id() }));
+    assert_eq!(h.says(), ("ok".into(), Some(h.id())));
+    assert!(!is_link());
+    assert!(!target.exists());
+    let q = h.raise("s", "q2");
+    assert_eq!(q["raised_in"]["home_id"], json!(h.id()), "{q}");
+}
+
+/// A link to a file that is there reads as the file does, and stays a link.
+#[test]
+fn a_link_to_an_id_file_reads_as_the_file() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    h.raise("s", "q1");
+    let id = h.id();
+    let target = h.root().join("elsewhere.json");
+    std::fs::rename(h.file(), &target).unwrap();
+    std::os::unix::fs::symlink(&target, h.file()).unwrap();
+    assert_eq!(h.says(), ("ok".into(), Some(id.clone())));
+    let q = h.raise("s", "q2");
+    assert_eq!(q["raised_in"]["home_id"], json!(id), "{q}");
+    assert!(h.file().symlink_metadata().unwrap().is_symlink());
+}
+
 // ---------------------------------------------------------------------
 // Questions
 // ---------------------------------------------------------------------
