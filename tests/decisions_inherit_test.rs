@@ -1835,7 +1835,11 @@ fn pick_refused(
 ) -> Value {
     let before = decision_files(env, "desk");
     let out = pick(env, "cpw", &old.identity, call);
-    assert_eq!(out.code, exit, "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(
+        out.code, exit,
+        "the pick is refused: {}\n{}",
+        out.stdout, out.stderr
+    );
     let refusal = out.json();
     assert_eq!(refusal["code"], code, "{refusal}");
     assert_eq!(
