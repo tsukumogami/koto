@@ -63,14 +63,16 @@ Each koto root has a random id, so a question can say which koto home it was rai
 | `no_system_identifier` | The id was made on a system that had no identifier, so koto can't tell whether the home was copied. It stays that way when the system gets one later |
 | `none` | No id has been made yet |
 | `unreadable` | The file is damaged or can't be read, or the system gives no identifier now to compare the check with |
-| `copied` | The check belongs to another system: the root was copied here from another machine |
+| `copied` | The check belongs to another system: the root was copied here from another machine, or this machine's identifier changed |
 
-In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before and write no id; those that would have written it say so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
+In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before and write no id; those that would have written it say so in one line on stderr, except `koto session resolve`, which leaves it out silently. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
+
+A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`.
 
 The id shows up in two places:
 
 - A question carries `raised_in`, see [decisions open](#decisions-open).
-- Under the cloud backend, a session's version record, `version.json`, has a `home_id`: the home that last created, ticked, imported or resolved the session. Any other command leaves it as it is, and so does `koto session resolve --children` for the children. When one of those four runs in a home that has no id to write, the field is removed. An older koto drops it at its next `koto next`. koto decides nothing by it: a record that names another home changes no command's result.
+- Under the cloud backend, a session's version record, `version.json`, has a `home_id`: the home that last created, ticked, imported or resolved the session. It lets a person see which home that was even when two machines share a name. Any other command leaves it as it is, and so does `koto session resolve --children` for the children. When one of those four runs in a home that has no id to write, the field is removed. An older koto drops it at its next `koto next`. koto decides nothing by it: a record that names another home changes no command's result.
 
 The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a disk cloned whole, since the copy has the same system identifier, nor a root copied between containers whose image carries the same `/etc/machine-id`.
 
@@ -803,7 +805,7 @@ koto session new-home-id
 
 `old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with, and each session's version record gets the new one at the session's next `koto next`.
 
-This command is for a person who knows the home was copied; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
+This command is for a person who knows the home was copied, or that its machine's identifier changed; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
 
 It changes nothing and exits 2 with `new_home_id_not_needed` when `home_id_state` is `ok`, `no_system_identifier` or `none`, so running it twice does no harm. A home at `none` gets its id from the next `koto init` or `koto next`.
 

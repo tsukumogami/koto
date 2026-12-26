@@ -29,9 +29,10 @@ pub struct SessionVersion {
     pub last_sync_base: u64,
     /// Identifier for the machine that last modified this version file.
     pub machine_id: String,
-    /// The id of the koto home that last ticked, imported or resolved the
-    /// session ([`crate::home_id`]). Absent when that home had none to
-    /// write; an older koto drops it. Nothing is decided by it.
+    /// The id of the koto home that last created, ticked, imported or
+    /// resolved the session ([`crate::home_id`]), so a person can see which
+    /// one that was. Absent when that home had none to write; an older koto
+    /// drops it. Nothing is decided by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_id: Option<String>,
 }

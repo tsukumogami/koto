@@ -153,8 +153,14 @@ pub fn ensure() -> Option<String> {
              the home; a person can give it an id of its own with `koto session new-home-id`",
             root.display()
         ),
-        HomeId::None | HomeId::Unreadable(_) => eprintln!(
-            "warning: koto can't read or check {}, so nothing it writes names the koto home; a \
+        // The file is in order, and a new id would cost the good one.
+        HomeId::Unreadable(Some(_)) => eprintln!(
+            "warning: this system gives no identifier to check {} against, so nothing koto \
+             writes names the koto home; it does again once the identifier is back",
+            root.join(HOME_ID_FILE).display()
+        ),
+        HomeId::None | HomeId::Unreadable(None) => eprintln!(
+            "warning: koto can't read {}, so nothing it writes names the koto home; a \
              person can give the home a new id with `koto session new-home-id`",
             root.join(HOME_ID_FILE).display()
         ),

@@ -435,6 +435,26 @@ fn a_file_with_no_check_isnt_a_home_with_no_identifier() {
     assert!(h.local_version("s").get("home_id").is_none());
 }
 
+/// A file in order on a system that gives no identifier now: the warning
+/// doesn't send a person to replace the good id, which is back with the
+/// identifier.
+#[test]
+fn a_good_id_isnt_given_up_while_the_system_gives_no_identifier() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    let (id, stored) = (h.id(), h.stored().unwrap());
+    let own = std::mem::take(&mut h.system);
+    assert_eq!(h.says(), ("unreadable".into(), None));
+    let out = h.next("s");
+    assert!(out.stderr.contains("gives no identifier"), "{}", out.stderr);
+    assert!(!out.stderr.contains("new-home-id"), "{}", out.stderr);
+    assert_eq!(h.stored().unwrap(), stored);
+
+    h.system = own;
+    assert_eq!(h.says(), ("ok".into(), Some(id)));
+}
+
 // ---------------------------------------------------------------------
 // A copied home
 // ---------------------------------------------------------------------
@@ -766,6 +786,32 @@ fn every_question_read_says_where_it_was_raised() {
     let answered = &next["questions"][0];
     assert_eq!(answered["raised_in"], raised, "{next}");
     assert_here(answered, Ok(true));
+}
+
+/// The read across machines says it too, for a question raised here and,
+/// from another machine's home, for the same one.
+#[test]
+fn the_fleet_read_says_where_a_question_was_raised() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    a.init("p");
+    a.child("c", "p");
+    let out = a.ask_owner("c", "q1", &[]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let raised = json!({ "home_id": a.id(), "machine": "a" });
+    let args = ["decisions", "open", "--person", "owner", "--at", "p"];
+    let item = |h: &Host| {
+        let read = h.ok(&args).json();
+        let items = read["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{read}");
+        assert_eq!(items[0]["raised_in"], raised, "{read}");
+        items[0].clone()
+    };
+    assert_here(&item(&a), Ok(true));
+
+    let b = a.beside(&s3, "b");
+    b.next("p");
+    assert_here(&item(&b), Ok(false));
 }
 
 /// Put `raised_in` (or none) into question `q`'s stored record.
