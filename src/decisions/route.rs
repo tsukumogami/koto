@@ -776,12 +776,12 @@ impl<'a> StoreReads<'a> {
             seen.record = fleet::current(&events)
                 .map(|r| Place::new(r.prefix_or(&place.prefix).to_string(), r.name));
             let marker = fleet::closed_key(&place.prefix, &place.name);
-            seen.ended = get(cloud, &marker, fleet::MAX_CLOSED_BYTES)?
+            seen.ended = get_if_listed(cloud, &marker, fleet::MAX_CLOSED_BYTES)?
                 .is_some_and(|b| fleet::closes_session(&b, &header.session_id));
             if !seen.ended {
                 let closed = crate::session::anchor::close_name(&place.name);
                 let key = format!("{}/{closed}/{}", place.prefix, state_file_name(&closed));
-                seen.ended = get(cloud, &key, 1)?.is_some();
+                seen.ended = is_listed(cloud, &key)?;
             }
             return Ok(Some(seen));
         }
@@ -1063,20 +1063,25 @@ fn get<B: FleetBucket>(bucket: &B, key: &str, max: usize) -> Result<Option<Vec<u
         .map_err(|e| format!("reading {key} from the bucket failed: {e}"))
 }
 
-/// GET `key`, an object that is usually absent (a supersede marker, a
-/// start-copy completion marker), asking for it by listing its exact key
-/// first: rust-s3 retries a 404 GET after a one-second sleep, so an absent
-/// object costs one listing instead of two GETs and a second. `Ok(None)`
-/// when it isn't listed, or was removed between the two.
+/// Whether the bucket holds an object at exactly `key`, from one listing.
+fn is_listed<B: FleetBucket + ?Sized>(bucket: &B, key: &str) -> Result<bool, String> {
+    let listed = bucket
+        .fleet_list_within(key, REQUEST_WAIT)
+        .map_err(|e| format!("listing {key} in the bucket failed: {e}"))?;
+    Ok(listed.iter().any(|l| l.key == key))
+}
+
+/// GET `key`, an object that is usually absent (a supersede marker, an
+/// anchor's close marker, a start-copy completion marker), asking for it by
+/// listing its exact key first: rust-s3 retries a 404 GET after a one-second
+/// sleep, so an absent object costs one listing instead of two GETs and a
+/// second. `Ok(None)` when it isn't listed, or was removed between the two.
 pub(crate) fn get_if_listed<B: FleetBucket + ?Sized>(
     bucket: &B,
     key: &str,
     max: usize,
 ) -> Result<Option<Vec<u8>>, String> {
-    let listed = bucket
-        .fleet_list_within(key, REQUEST_WAIT)
-        .map_err(|e| format!("listing {key} in the bucket failed: {e}"))?;
-    if !listed.iter().any(|l| l.key == key) {
+    if !is_listed(bucket, key)? {
         return Ok(None);
     }
     bucket
