@@ -1,6 +1,6 @@
 ---
 schema: prd/v1
-status: Draft
+status: Accepted
 problem: |
   koto lets a workflow hand a routing question or a pass-or-fail check to a
   classifier, and gives the user one switch for all of them. Nothing says which
@@ -18,7 +18,7 @@ upstream: docs/briefs/BRIEF-usage-stability-levels.md
 
 ## Status
 
-Draft
+Accepted
 
 ## Problem Statement
 
