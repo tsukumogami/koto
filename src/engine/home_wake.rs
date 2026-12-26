@@ -325,6 +325,19 @@ mod tests {
         std::fs::write(root.join(FILE_NAME), line.repeat(n as usize)).unwrap();
     }
 
+    /// Ring until a file [`fill`] left just short of the cut is due for one.
+    /// It lacks less than one filler line, so a few rings do; a ring that
+    /// writes nothing fails here rather than running on.
+    fn ring_until_due(wake: &HomeWake, root: &Path) {
+        for _ in 0..10 {
+            if std::fs::metadata(root.join(FILE_NAME)).unwrap().len() >= CUT_AT {
+                return;
+            }
+            wake.session_changed("a");
+        }
+        panic!("ten rings didn't bring the file to {CUT_AT} bytes");
+    }
+
     #[test]
     fn a_silent_store_writes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
@@ -378,9 +391,7 @@ mod tests {
         assert!(below < 256 * 1024);
         wake.session_changed("a");
         assert!(std::fs::metadata(&path).unwrap().len() > below, "cut early");
-        while std::fs::metadata(&path).unwrap().len() < 256 * 1024 {
-            wake.session_changed("a");
-        }
+        ring_until_due(&wake, tmp.path());
         wake.session_changed("last");
         let all = lines(tmp.path());
         assert_eq!(all.len(), 1, "cut to the new line alone");
@@ -419,9 +430,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let wake = store(tmp.path());
         fill(tmp.path(), CUT_AT);
-        while std::fs::metadata(tmp.path().join(FILE_NAME)).unwrap().len() < CUT_AT {
-            wake.session_changed("a");
-        }
+        ring_until_due(&wake, tmp.path());
         let reader = Reader::at_end(tmp.path());
         assert!(reader.keeps_its_place(tmp.path()));
 
@@ -436,9 +445,7 @@ mod tests {
         }
         let reader = Reader::at_end(tmp.path());
         fill(tmp.path(), CUT_AT);
-        while std::fs::metadata(tmp.path().join(FILE_NAME)).unwrap().len() < CUT_AT {
-            wake.session_changed("a");
-        }
+        ring_until_due(&wake, tmp.path());
         for _ in 0..40 {
             wake.session_changed("a");
         }
