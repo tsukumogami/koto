@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Proposed
+status: Accepted
 problem: |
   koto decides whether a classifier answer may steer a run by taking the lowest
   of the user's mode, the repository's mode and the mode an author wrote on each
@@ -31,7 +31,7 @@ decision_provenance: inline-resolved
 
 ## Status
 
-Proposed
+Accepted
 
 ## Context and Problem Statement
 
