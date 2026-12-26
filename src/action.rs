@@ -1034,6 +1034,28 @@ mod tests {
         assert!(out.stderr.contains("timed out"));
     }
 
+    #[test]
+    fn timeout_masks_the_head_of_a_value_before_the_closing_line_break() {
+        let dir = tmp_dir();
+        let env = CommandEnv::inherited(
+            Vec::new(),
+            Redactor::new([("API_KEY".to_string(), "made-up-value-0123".to_string())]),
+        );
+        let out = run_shell_command(
+            "echo 'half made-up-value'; echo 'half made-up-value' >&2; sleep 60",
+            dir.path(),
+            1,
+            &env,
+        );
+        assert_eq!(out.failure_kind, Some(FailureKind::TimedOut));
+        assert_eq!(out.stdout.as_str(), "half [REDACTED:API_KEY]\n");
+        assert!(
+            out.stderr.starts_with("half [REDACTED:API_KEY]\n"),
+            "{:?}",
+            out.stderr
+        );
+    }
+
     /// koto#419: a timed-out command's background children are in its
     /// process group, and none of them is left running, or writing, once
     /// the runner returns. The command records its process group id, starts
