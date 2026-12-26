@@ -1,0 +1,674 @@
+//! Look-ups in a store kept in memory, which counts the requests made of it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use super::*;
+use crate::home_id::HomeId;
+use crate::session::sync_stamp::sha256_hex;
+
+const PREFIX: &str = "00000000000000aa";
+const OTHER_PREFIX: &str = "00000000000000bb";
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+#[derive(Default)]
+struct Bucket {
+    objects: RefCell<BTreeMap<String, Vec<u8>>>,
+    asked: RefCell<Vec<String>>,
+    failure: Cell<Option<FailureClass>>,
+}
+
+impl Bucket {
+    fn put(&self, key: &str, bytes: impl Into<Vec<u8>>) {
+        self.objects
+            .borrow_mut()
+            .insert(key.to_string(), bytes.into());
+    }
+
+    fn etag(&self, key: &str) -> Option<String> {
+        self.objects.borrow().get(key).map(|b| sha256_hex(b))
+    }
+
+    fn ask(&self, request: String) -> Result<(), FailureClass> {
+        self.asked.borrow_mut().push(request);
+        self.failure.get().map_or(Ok(()), Err)
+    }
+
+    /// The requests since the last call.
+    fn asked(&self) -> Vec<String> {
+        self.asked.take()
+    }
+}
+
+impl Store for Bucket {
+    fn list(&self, under: &str) -> Result<Vec<Listed>, FailureClass> {
+        self.ask(format!("list {under}"))?;
+        let mut listed: Vec<Listed> = Vec::new();
+        for (key, bytes) in self.objects.borrow().iter() {
+            let Some(rest) = key.strip_prefix(under) else {
+                continue;
+            };
+            let folder = rest.find('/').map(|at| format!("{under}{}", &rest[..=at]));
+            if folder.is_some() && listed.last().map(|l| &l.key) == folder.as_ref() {
+                continue;
+            }
+            listed.push(match folder {
+                Some(key) => Listed {
+                    key,
+                    etag: String::new(),
+                    size: 0,
+                },
+                None => Listed {
+                    key: key.clone(),
+                    etag: sha256_hex(bytes),
+                    size: bytes.len() as u64,
+                },
+            });
+        }
+        Ok(listed)
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FailureClass> {
+        self.ask(format!("get {key}"))?;
+        Ok(self.objects.borrow().get(key).cloned())
+    }
+
+    fn range(&self, key: &str, start: u64, end: Option<u64>) -> Result<Vec<u8>, FailureClass> {
+        self.ask(format!("range {key}"))?;
+        let objects = self.objects.borrow();
+        let bytes = objects.get(key).ok_or(FailureClass::Unreachable)?;
+        let end = end.map_or(bytes.len(), |end| bytes.len().min(end as usize + 1));
+        Ok(bytes[start as usize..end].to_vec())
+    }
+}
+
+/// A koto home with its copies of sessions.
+struct Home {
+    dir: TempDir,
+    this: ThisHome,
+}
+
+impl Home {
+    fn new(id: &str, machine: &str) -> Self {
+        Home {
+            dir: TempDir::new().unwrap(),
+            this: ThisHome {
+                id: HomeId::Ok(id.to_string()),
+                machine_id: format!("id-of-{machine}"),
+                name: machine.to_string(),
+                other_names: Vec::new(),
+            },
+        }
+    }
+
+    fn look(&self, bucket: &Bucket, session: &str) -> Found {
+        let candidates = |name: &str| {
+            let copy = self.folder(name).join(state_file_name(name));
+            Vec::from_iter(copy.exists().then(|| PREFIX.to_string()))
+        };
+        Reader {
+            store: bucket,
+            here: &self.this,
+            sessions: self.dir.path(),
+            own_prefix: PREFIX,
+            candidates: &candidates,
+        }
+        .look(session)
+    }
+
+    fn outcome(&self, bucket: &Bucket) -> Outcome {
+        self.look(bucket, "s").outcome
+    }
+
+    fn folder(&self, session: &str) -> PathBuf {
+        self.dir.path().join(session)
+    }
+
+    fn write(&self, session: &str, file: &str, bytes: &[u8]) {
+        std::fs::create_dir_all(self.folder(session)).unwrap();
+        std::fs::write(self.folder(session).join(file), bytes).unwrap();
+    }
+
+    /// Give this home a copy of `s` as it is in the store now, synced.
+    fn sync(&self, bucket: &Bucket) {
+        let key = log_key("s");
+        let log = bucket.objects.borrow()[&key].clone();
+        self.write("s", &state_file_name("s"), &log);
+        let mut stamp = Stamp::for_bytes(None, &key, &bucket.etag(&key).unwrap(), &log);
+        stamp.manifest_etag = bucket.etag(&session_key("s", MANIFEST));
+        stamp.save(&self.folder("s"));
+        self.write("s", VERSION_FILE, &version("any", 3, 3));
+    }
+
+    /// Add `lines` to this home's copy of `s` alone.
+    fn append(&self, lines: &[String]) {
+        let path = self.folder("s").join(state_file_name("s"));
+        let mut log = std::fs::read(&path).unwrap();
+        log.extend(lines.iter().flat_map(|l| format!("{l}\n").into_bytes()));
+        std::fs::write(path, log).unwrap();
+    }
+}
+
+fn session_key(session: &str, object: &str) -> String {
+    format!("{PREFIX}/{session}/{object}")
+}
+
+fn log_key(session: &str) -> String {
+    session_key(session, &state_file_name(session))
+}
+
+fn event(kind: &str, payload: Value) -> Value {
+    json!({"seq": 1, "timestamp": "2025-01-01T00:00:00Z", "type": kind, "payload": payload})
+}
+
+fn start(machine: Option<&str>) -> String {
+    event(
+        "workflow_initialized",
+        json!({"template_path": "t", "variables": {}, "machine": machine}),
+    )
+    .to_string()
+}
+
+/// A tick's step, taken in the home `(id, machine)`, or in one without an id.
+fn step(home: Option<(&str, &str)>) -> String {
+    let mut step = event(
+        "transitioned",
+        json!({"from": "x", "to": "y", "condition_type": "gate"}),
+    );
+    if let Some((id, machine)) = home {
+        step["home_id"] = id.into();
+        step["home_machine"] = machine.into();
+    }
+    step.to_string()
+}
+
+/// An event that isn't a step, `size` bytes and a little long.
+fn other(size: usize) -> String {
+    event("context_added", json!({"key": "k".repeat(size)})).to_string()
+}
+
+fn fence(by: &str, replaced: bool) -> String {
+    event(
+        "session_superseded",
+        json!({
+            "by": by, "by_session_id": format!("id-{by}"), "replaced": replaced,
+            "actor": {"kind": "agent"}, "at": "2025-01-01T00:00:00Z",
+        }),
+    )
+    .to_string()
+}
+
+fn log(session: &str, lines: &[String]) -> Vec<u8> {
+    let header =
+        json!({"schema_version": 1, "workflow": session, "session_id": format!("id-{session}")});
+    format!("{header}\n{}\n", lines.join("\n")).into_bytes()
+}
+
+fn version(machine: &str, version: u64, base: u64) -> Vec<u8> {
+    json!({"version": version, "last_sync_base": base, "machine_id": machine})
+        .to_string()
+        .into_bytes()
+}
+
+fn summary(session: &str, machine: Option<&str>, ended: bool) -> Vec<u8> {
+    json!({
+        "schema": 1, "session_id": format!("id-{session}"), "name": session, "home": PREFIX,
+        "kind": null, "parent": null, "created_at": "2025-01-01T00:00:00Z",
+        "template_name": null, "current_state": null, "is_terminal": ended,
+        "is_blocked": false, "failed": false, "intent": null, "salient_var": null,
+        "is_batch_task": false, "is_request_leg": false, "last_event_at": null,
+        "last_seq": 1, "state_etag": "e", "machine": machine, "sources": [],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// A store that holds session `s` with `lines`, and the homes A and B.
+fn world(lines: &[String]) -> (Bucket, Home, Home) {
+    let bucket = Bucket::default();
+    bucket.put(&log_key("s"), log("s", lines));
+    (bucket, Home::new(A, "a"), Home::new(B, "b"))
+}
+
+fn elsewhere(machine: Option<&str>, log_names: Option<&str>) -> Outcome {
+    Outcome::Elsewhere {
+        machine: machine.map(str::to_string),
+        log_names: log_names.map(str::to_string),
+        may_tick_here: false,
+    }
+}
+
+fn requests(bucket: &Bucket) -> Vec<String> {
+    let kinds = |request: String| {
+        let (kind, key) = request.split_once(' ').unwrap();
+        let object = key.rsplit('/').next().unwrap();
+        match object {
+            "" => kind.to_string(),
+            _ if object.ends_with(".jsonl") => format!("{kind} log"),
+            _ => format!("{kind} {object}"),
+        }
+    };
+    bucket.asked().into_iter().map(kinds).collect()
+}
+
+/// Nothing changed in the store since this home synced: its own copy is the
+/// whole log, and the last step is found in it however far back.
+#[test]
+fn an_unchanged_store_takes_one_request_whatever_the_log_s_size() {
+    let (bucket, a, _) = world(&[start(Some("a")), step(Some((A, "a"))), other(5 << 20)]);
+    a.sync(&bucket);
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+    assert_eq!(requests(&bucket), ["list"]);
+}
+
+/// A step taken here that hasn't reached the store counts, as long as nothing
+/// else has.
+#[test]
+fn a_step_here_that_isnt_pushed_yet_counts() {
+    let (bucket, a, _) = world(&[start(Some("b")), step(Some((B, "b")))]);
+    a.sync(&bucket);
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("b")));
+    a.append(&[step(Some((A, "a")))]);
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+}
+
+/// The home that took the last step records, and the one the session came
+/// from refuses, with or without a copy.
+#[test]
+fn the_home_of_the_store_s_last_step_records_and_the_others_refuse() {
+    let before = [start(Some("a")), step(Some((A, "a")))];
+    let (bucket, a, b) = world(&before);
+    a.sync(&bucket);
+    let mut lines = before.to_vec();
+    lines.extend([step(Some((B, "b"))), other(1)]);
+    bucket.put(&log_key("s"), log("s", &lines));
+    b.sync(&bucket);
+    bucket.asked();
+
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+    assert_eq!(requests(&bucket), ["list", "range log"]);
+    assert_eq!(b.outcome(&bucket), Outcome::Record);
+    let c = Home::new("cccccccccccccccccccccccccccccccc", "c");
+    assert_eq!(c.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+    assert_eq!(requests(&bucket), ["list", "list", "range log"]);
+}
+
+/// The first read ends inside the step's line, and the second one completes
+/// it.
+#[test]
+fn a_step_further_back_takes_one_more_read() {
+    let after = other(FIRST_READ as usize - 200);
+    for step_size in [0, 100] {
+        let mut long = step(Some((B, "b")));
+        long.insert_str(1, &format!("\"pad\":\"{}\",", "p".repeat(step_size)));
+        let (bucket, a, _) = world(&[start(None), long, after.clone(), other(20)]);
+        assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
+        assert_eq!(requests(&bucket), ["list", "range log", "range log"]);
+    }
+}
+
+#[test]
+fn a_step_too_far_back_leaves_it_open_and_says_how_the_session_goes_on() {
+    let far = [step(Some((B, "b"))), other(FURTHEST_READ as usize)];
+    let too_far = |course| Outcome::Unread(Unread::TooFarBack { course });
+
+    let (bucket, a, _) = world(&far);
+    assert_eq!(a.outcome(&bucket), too_far(Course::Ticks));
+    assert_eq!(requests(&bucket), ["list", "range log", "range log"]);
+
+    bucket.put(&session_key("s", SUMMARY_FILE), summary("s", None, true));
+    assert_eq!(a.outcome(&bucket), too_far(Course::Ended));
+
+    bucket.put(&log_key("anchor-1"), log("anchor-1", &far));
+    assert_eq!(a.look(&bucket, "anchor-1").outcome, too_far(Course::Anchor));
+}
+
+/// The two signs, once the last step names no home. An id on an earlier step
+/// is out of date.
+#[test]
+fn a_last_step_without_an_id_goes_by_the_version_record_and_the_name() {
+    let record = |machine: &str| Some(version(machine, 1, 1));
+    let doubt = |doubt| {
+        Outcome::Unread(Unread::Doubt {
+            doubt,
+            course: Course::Ticks,
+            nothing_missing: true,
+            as_last_synced: false,
+        })
+    };
+    for (named, record, expected) in [
+        (Some("a"), record("id-of-a"), Outcome::Record),
+        (Some("b"), record("id-of-b"), elsewhere(None, Some("b"))),
+        (Some("a"), record("id-of-b"), doubt(Doubt::AnotherWroteLast)),
+        (
+            Some("b"),
+            record("id-of-a"),
+            doubt(Doubt::LogNamesAnother { name: "b".into() }),
+        ),
+        (None, record("id-of-a"), Outcome::Record),
+        (None, record("id-of-b"), elsewhere(None, None)),
+        (Some("a"), None, Outcome::Record),
+        (Some("b"), None, elsewhere(None, Some("b"))),
+        (None, None, Outcome::Record),
+        (Some("a"), Some(b"{".to_vec()), doubt(Doubt::VersionRecord)),
+    ] {
+        let (bucket, a, _) = world(&[start(named), step(Some((A, "a"))), step(None)]);
+        let mut expected_requests = vec!["list", "range log"];
+        if let Some(record) = &record {
+            bucket.put(&session_key("s", VERSION_FILE), record.clone());
+            expected_requests.push("get version.json");
+        }
+        assert_eq!(a.outcome(&bucket), expected, "{named:?} {record:?}");
+        assert_eq!(
+            requests(&bucket)[..expected_requests.len()],
+            expected_requests
+        );
+    }
+}
+
+/// The name stands at the log's start, which the read of its end misses.
+#[test]
+fn the_name_comes_from_the_summary_or_else_from_the_log_s_start() {
+    let far = other(FIRST_READ as usize);
+    let (bucket, a, _) = world(&[start(Some("b")), far, step(None)]);
+    assert_eq!(a.outcome(&bucket), elsewhere(None, Some("b")));
+    assert_eq!(requests(&bucket), ["list", "range log", "range log"]);
+
+    bucket.put(
+        &session_key("s", SUMMARY_FILE),
+        summary("s", Some("a"), false),
+    );
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+    assert_eq!(requests(&bucket), ["list", "range log", "get summary.json"]);
+}
+
+/// Both sides went on: a step here isn't in the store's log.
+#[test]
+fn a_step_the_changed_store_lacks_leaves_it_open() {
+    let before = [start(Some("a")), step(Some((A, "a")))];
+    let (bucket, a, _) = world(&before);
+    a.sync(&bucket);
+    let mut lines = before.to_vec();
+    lines.push(step(Some((B, "b"))));
+    bucket.put(&log_key("s"), log("s", &lines));
+
+    // What isn't a step makes no difference.
+    a.append(&[other(1)]);
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+    a.append(&[step(Some((A, "here-only")))]);
+    assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::BothChanged));
+    // Without a stamp the store's log has to show the step.
+    std::fs::remove_file(a.folder("s").join("cloud-sync.json")).unwrap();
+    assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::BothChanged));
+    a.write("s", &state_file_name("s"), &log("s", &before));
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+}
+
+/// The newest session that carries this one on counts, and is the one named.
+#[test]
+fn a_session_carried_on_by_a_newer_one_goes_by_that_one() {
+    let (bucket, a, b) = world(&[step(Some((A, "a"))), fence("s-r2", false)]);
+    bucket.put(
+        &log_key("s-r2"),
+        log("s-r2", &[start(None), step(Some((B, "b")))]),
+    );
+    let found = a.look(&bucket, "s");
+    assert_eq!(found.session, "s-r2");
+    assert_eq!(found.outcome, elsewhere(Some("b"), None));
+    // Two requests more for each newer session.
+    assert_eq!(
+        requests(&bucket),
+        ["list", "range log", "list", "range log"]
+    );
+    assert_eq!(b.look(&bucket, "s").outcome, Outcome::Record);
+}
+
+/// The copies here show the way to the newest session among them, which
+/// alone is asked for.
+#[test]
+fn a_chain_this_host_has_copies_of_takes_no_request_more() {
+    let (bucket, a, _) = world(&[]);
+    for (session, last) in [
+        ("s", fence("s-r2", false)),
+        ("s-r2", fence("s-r3", false)),
+        ("s-r3", step(Some((B, "b")))),
+    ] {
+        let log = log(session, &[start(None), last]);
+        bucket.put(&log_key(session), log.clone());
+        a.write(session, &state_file_name(session), &log);
+        let etag = bucket.etag(&log_key(session)).unwrap();
+        Stamp::for_bytes(None, &log_key(session), &etag, &log).save(&a.folder(session));
+    }
+    let found = a.look(&bucket, "s");
+    assert_eq!(found.session, "s-r3");
+    assert_eq!(found.outcome, elsewhere(Some("b"), None));
+    assert_eq!(requests(&bucket), ["list"]);
+}
+
+/// The start of a newer session's log confirms its id and names its machine.
+#[test]
+fn a_log_s_start_is_read_once() {
+    let (bucket, a, _) = world(&[step(None), fence("s-r2", false)]);
+    let long = [start(Some("b")), other(FIRST_READ as usize), step(None)];
+    bucket.put(&log_key("s-r2"), log("s-r2", &long));
+    bucket.put(&session_key("s-r2", VERSION_FILE), version("id-of-b", 1, 1));
+    assert_eq!(a.look(&bucket, "s").outcome, elsewhere(None, Some("b")));
+    let of_the_newer = &requests(&bucket)[2..];
+    let once = ["list", "range log", "range log", "get version.json"];
+    assert_eq!(of_the_newer, once);
+}
+
+#[test]
+fn a_fence_that_leads_nowhere_leaves_the_session_itself() {
+    let world_with = |fence: String| world(&[step(Some((A, "a"))), fence]);
+    let b_s = |session: &str| log(session, &[step(Some((B, "b")))]);
+    let stays = |bucket: &Bucket, a: &Home| {
+        let found = a.look(bucket, "s");
+        assert_eq!(
+            (found.session.as_str(), found.outcome),
+            ("s", Outcome::Record)
+        );
+    };
+    // The successor isn't in the store yet.
+    let (bucket, a, _) = world_with(fence("s-r2", false));
+    stays(&bucket, &a);
+    // Another session has its name.
+    bucket.put(&log_key("s-r2"), b_s("another"));
+    stays(&bucket, &a);
+    // It replaced this one, and took on none of its questions.
+    let (bucket, a, _) = world_with(fence("s-r2", true));
+    bucket.put(&log_key("s-r2"), b_s("s-r2"));
+    stays(&bucket, &a);
+    // A name no session can have.
+    let (bucket, a, _) = world_with(fence("../s", false));
+    stays(&bucket, &a);
+    // Two that name each other: the walk ends.
+    let (bucket, a, _) = world_with(fence("s-r2", false));
+    bucket.put(
+        &log_key("s-r2"),
+        log("s-r2", &[step(Some((A, "a"))), fence("s", false)]),
+    );
+    assert_eq!(a.look(&bucket, "s").outcome, Outcome::Record);
+}
+
+#[test]
+fn an_imported_session_goes_by_the_import() {
+    let marker = |prefix: &str, id: &str| {
+        json!({"target": {"prefix": prefix, "session": "t", "session_id": id}}).to_string()
+    };
+    let (bucket, a, b) = world(&[step(Some((A, "a")))]);
+    bucket.put(
+        &format!("{OTHER_PREFIX}/t/{}", state_file_name("t")),
+        log("t", &[step(Some((A, "a"))), step(Some((B, "b")))]),
+    );
+    let key = session_key("s", MIGRATED_MARKER);
+
+    bucket.put(&key, marker(OTHER_PREFIX, "id-t"));
+    let found = a.look(&bucket, "s");
+    assert_eq!(found.session, "t");
+    assert_eq!(found.outcome, elsewhere(Some("b"), None));
+    assert_eq!(b.look(&bucket, "s").outcome, Outcome::Record);
+
+    // A marker that doesn't lead to the session it names moves nothing.
+    for marker in [
+        marker(OTHER_PREFIX, "another-id"),
+        marker("../elsewhere", "id-t"),
+        "{".to_string(),
+    ] {
+        bucket.put(&key, marker.clone());
+        assert_eq!(a.look(&bucket, "s").session, "s", "{marker}");
+    }
+}
+
+/// Under this directory's prefix there's only a pointer to the session.
+#[test]
+fn a_session_of_another_workspace_is_found_by_its_pointer() {
+    let bucket = Bucket::default();
+    let b = Home::new(B, "b");
+    assert_eq!(b.outcome(&bucket), Outcome::NotFound);
+    let pointer = |id: &str| json!({"home": OTHER_PREFIX, "session_id": id}).to_string();
+    bucket.put(
+        &format!("{OTHER_PREFIX}/s/{}", state_file_name("s")),
+        log("s", &[step(Some((A, "a")))]),
+    );
+    bucket.put(&session_key("s", HOME_POINTER), pointer("id-s"));
+    bucket.asked();
+    assert_eq!(b.outcome(&bucket), elsewhere(Some("a"), None));
+    assert_eq!(requests(&bucket), ["list", "get home", "list", "range log"]);
+    bucket.put(&session_key("s", HOME_POINTER), pointer("another-id"));
+    assert_eq!(b.outcome(&bucket), Outcome::NotFound);
+}
+
+/// A copy the store never got is all there is.
+#[test]
+fn a_session_the_store_doesnt_hold_goes_by_the_copy_here() {
+    let (_, a, b) = world(&[]);
+    let bucket = Bucket::default();
+    for home in [&a, &b] {
+        let name = state_file_name("s");
+        home.write("s", &name, &log("s", &[step(Some((A, "a")))]));
+    }
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+    assert_eq!(b.outcome(&bucket), elsewhere(Some("a"), None));
+    // Without an id, the copy's own version record is the first sign.
+    a.write("s", &state_file_name("s"), &log("s", &[step(None)]));
+    a.write("s", VERSION_FILE, &version("id-of-b", 1, 0));
+    assert_eq!(a.outcome(&bucket), elsewhere(None, None));
+}
+
+#[test]
+fn a_log_with_a_damaged_end_cant_be_read() {
+    let (bucket, a, _) = world(&[step(Some((A, "a"))), "{".to_string(), other(1)]);
+    let outcome = a.outcome(&bucket);
+    assert_eq!(outcome, Outcome::Unread(Unread::Log));
+}
+
+#[test]
+fn a_store_that_fails_is_named_by_how_it_failed() {
+    let (bucket, a, _) = world(&[step(Some((A, "a")))]);
+    for (class, reason) in [
+        (FailureClass::Unreachable, "unreachable"),
+        (FailureClass::Timeout, "timeout"),
+        (FailureClass::Throttled, "throttled"),
+        (FailureClass::Denied, "denied"),
+    ] {
+        bucket.failure.set(Some(class));
+        match a.outcome(&bucket) {
+            Outcome::Unread(unread) => assert_eq!(unread.reason(), reason),
+            other => panic!("{reason}: {other:?}"),
+        }
+        // The first failure ends the look-up.
+        assert_eq!(requests(&bucket), ["list"], "{reason}");
+    }
+}
+
+/// Two homes with one id, one of them a copy.
+#[test]
+fn a_copied_home_has_a_reason_of_its_own() {
+    let (bucket, mut a, _) = world(&[step(Some((A, "a")))]);
+    a.this.id = HomeId::Copied(A.to_string());
+    match a.outcome(&bucket) {
+        Outcome::Unread(unread) => assert_eq!(unread.reason(), "copied_home"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The step names this machine with another id. One tick here would tell, but
+/// not in a session that has ended.
+#[test]
+fn a_tick_here_is_only_suggested_for_this_machine_s_name() {
+    for (machine, ended, suggested) in [("a", false, true), ("a", true, false), ("b", false, false)]
+    {
+        let (bucket, a, _) = world(&[step(Some((B, machine)))]);
+        bucket.put(&session_key("s", SUMMARY_FILE), summary("s", None, ended));
+        match a.outcome(&bucket) {
+            Outcome::Elsewhere { may_tick_here, .. } => assert_eq!(may_tick_here, suggested),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// What this home would lose by taking the store's copy, told by its own
+/// files: a doubt says whether that is nothing.
+#[test]
+fn nothing_is_missing_only_when_every_local_sign_says_so() {
+    let says = |change: &dyn Fn(&Home)| {
+        let (bucket, a, _) = world(&[start(Some("a")), step(None)]);
+        bucket.put(&session_key("s", VERSION_FILE), version("id-of-b", 4, 4));
+        a.sync(&bucket);
+        change(&a);
+        match a.outcome(&bucket) {
+            Outcome::Unread(Unread::Doubt {
+                doubt: Doubt::AnotherWroteLast,
+                nothing_missing,
+                ..
+            }) => nothing_missing,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(says(&|_| {}));
+    assert!(!says(&|a| a.append(&[other(1)])));
+    assert!(!says(&|a| a.write(
+        "s",
+        VERSION_FILE,
+        &version("id-of-a", 4, 3)
+    )));
+    assert!(!says(&|a| a.write("s", VERSION_FILE, b"{")));
+    assert!(!says(&|a| {
+        owed::mark(&a.folder("s"), owed::OwedClass::ContextManifest).unwrap();
+    }));
+}
+
+/// An unreadable version record: whether the store still has what this home
+/// last synced, by both ETags.
+#[test]
+fn an_unreadable_version_record_says_whether_the_store_changed() {
+    let (bucket, a, _) = world(&[start(Some("a")), step(None)]);
+    let says = |bucket: &Bucket| match a.outcome(bucket) {
+        Outcome::Unread(Unread::Doubt {
+            doubt: Doubt::VersionRecord,
+            as_last_synced,
+            ..
+        }) => as_last_synced,
+        other => panic!("{other:?}"),
+    };
+    bucket.put(&session_key("s", VERSION_FILE), "{");
+    bucket.put(&session_key("s", MANIFEST), "{}");
+    a.sync(&bucket);
+    assert!(says(&bucket));
+    assert_eq!(
+        requests(&bucket),
+        ["list", "get version.json", "list manifest.json"]
+    );
+    bucket.put(&session_key("s", MANIFEST), "{\"k\":1}");
+    assert!(!says(&bucket));
+    a.sync(&bucket);
+    assert!(says(&bucket));
+    let longer = log("s", &[start(Some("a")), step(None), other(1)]);
+    bucket.put(&log_key("s"), longer);
+    assert!(!says(&bucket));
+}

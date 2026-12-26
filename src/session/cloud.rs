@@ -1781,10 +1781,24 @@ impl CloudBackend {
             return Ok(home);
         }
         let anchor = field("/execution_dir").or_else(|| field("/origin/anchor"));
-        let anchored = anchor
-            .as_deref()
-            .and_then(|a| crate::session::local::prefix_for_workspace(Path::new(a)).ok());
-        let stamped = Stamp::load(&dir).and_then(|s| {
+        match self.unrecorded_candidates(&dir, anchor.as_deref()) {
+            Some(candidates) => self.locate(id, anchor, candidates, cached, limits),
+            None => Ok(Home {
+                prefix: self.prefix.clone(),
+                own_workspace: true,
+                via: HomeSource::Caller,
+            }),
+        }
+    }
+
+    /// The prefixes that may be the home of a session whose header records
+    /// none, in the order they are asked: its `anchor` directory's, then the
+    /// one the sync stamp in `dir` names. `None` when its home is this
+    /// directory's prefix, with nothing to ask.
+    fn unrecorded_candidates(&self, dir: &Path, anchor: Option<&str>) -> Option<Vec<String>> {
+        let anchored =
+            anchor.and_then(|a| crate::session::local::prefix_for_workspace(Path::new(a)).ok());
+        let stamped = Stamp::load(dir).and_then(|s| {
             s.state_key
                 .split('/')
                 .next()
@@ -1796,20 +1810,32 @@ impl CloudBackend {
         } else {
             stamped.clone()
         };
-        match own {
-            Some(own) if own != self.prefix => {
-                let mut candidates: Vec<String> = anchored.into_iter().collect();
-                if let Some(stamped) = stamped.filter(|s| !candidates.contains(s)) {
-                    candidates.push(stamped);
-                }
-                self.locate(id, anchor, candidates, cached, limits)
-            }
-            _ => Ok(Home {
-                prefix: self.prefix.clone(),
-                own_workspace: true,
-                via: HomeSource::Caller,
-            }),
+        if own? == self.prefix {
+            return None;
         }
+        let mut candidates: Vec<String> = anchored.into_iter().collect();
+        if let Some(stamped) = stamped.filter(|s| !candidates.contains(s)) {
+            candidates.push(stamped);
+        }
+        Some(candidates)
+    }
+
+    /// The prefixes this host's copy of `id` may have its home under, by the
+    /// rule of [`CloudBackend::home_prefix`] and with no request: one, or the
+    /// candidates a listing has to choose between. Empty with no local copy.
+    pub(crate) fn local_home_candidates(&self, id: &str) -> Vec<String> {
+        let dir = self.local.session_dir(id);
+        let Some(line) = first_line(&dir.join(state_file_name(id))) else {
+            return Vec::new();
+        };
+        let header: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
+        let field = |pointer: &str| header.as_ref()?.pointer(pointer)?.as_str();
+        if let Some(prefix) = field("/origin/store/prefix").filter(|p| is_workspace_prefix(p)) {
+            return vec![prefix.to_string()];
+        }
+        let anchor = field("/execution_dir").or_else(|| field("/origin/anchor"));
+        self.unrecorded_candidates(&dir, anchor)
+            .unwrap_or_else(|| vec![self.prefix.clone()])
     }
 
     /// The home of `id`, a session that records no prefix, named from
@@ -3075,6 +3101,11 @@ impl CloudBackend {
             return Ok(None);
         }
         self.fetch_object(key)
+    }
+
+    /// The workspace prefix of the directory this backend was made for.
+    pub(crate) fn own_prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// The local directory sessions are stored under. Reached through
@@ -10400,7 +10431,7 @@ fn lookup_bucket(bucket: &GatedBucket) -> anyhow::Result<GatedBucket> {
 }
 
 /// Whether an S3 error is a 404: the object (or bucket) isn't there.
-fn is_not_found(e: &S3Error) -> bool {
+pub(crate) fn is_not_found(e: &S3Error) -> bool {
     matches!(e, S3Error::HttpFailWithBody(404, _))
 }
 
@@ -11603,9 +11634,9 @@ fn home_pointer_key(prefix: &str, id: &str) -> String {
 /// What a home pointer holds: the prefix of the session's own copy and the
 /// session's id, which the copy there must carry to be taken.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct HomePointer {
-    home: String,
-    session_id: String,
+pub(crate) struct HomePointer {
+    pub(crate) home: String,
+    pub(crate) session_id: String,
 }
 
 /// One GET of a lookup's, of `key`, or of its first `upto` bytes: each ask
@@ -15231,6 +15262,48 @@ mod may_be_home_here_tests {
         );
         stamp(&b, &prefix);
         assert!(b.may_be_home_here(ID));
+    }
+
+    /// `local_home_candidates` names the prefix `home_prefix` takes without
+    /// a request, and otherwise the ones it lists.
+    #[test]
+    fn the_local_candidates_follow_the_rule_of_home_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (dir, prefix) = foreign_dir(&tmp);
+        let third = "00000000000000cc";
+        assert!(b.local_home_candidates(ID).is_empty());
+
+        for (header, expected) in [
+            (serde_json::json!({"session_id": "s"}), PREFIX),
+            (
+                serde_json::json!({"session_id": "s", "execution_dir": "relative/dir"}),
+                PREFIX,
+            ),
+            (
+                serde_json::json!({"session_id": "s", "execution_dir": dir,
+                    "origin": {"store": {"prefix": third}}}),
+                third,
+            ),
+        ] {
+            write_header(&b, header.clone());
+            assert_eq!(b.local_home_candidates(ID), [expected], "{header}");
+            assert_eq!(b.home_prefix(ID).unwrap().prefix, expected, "{header}");
+        }
+
+        // The directory the session records comes before the stamp's prefix.
+        for recorded in [
+            serde_json::json!({"session_id": "s", "execution_dir": dir}),
+            serde_json::json!({"session_id": "s", "origin": {"anchor": dir}}),
+        ] {
+            std::fs::remove_dir_all(b.local.session_dir(ID)).unwrap();
+            write_header(&b, recorded);
+            assert_eq!(b.local_home_candidates(ID), [prefix.as_str()]);
+            stamp(&b, &prefix);
+            assert_eq!(b.local_home_candidates(ID), [prefix.as_str()]);
+            stamp(&b, third);
+            assert_eq!(b.local_home_candidates(ID), [prefix.as_str(), third]);
+        }
     }
 
     #[test]

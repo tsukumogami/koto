@@ -10,13 +10,14 @@
 //! is out of date and two older signs decide: the id of the machine that wrote
 //! the session's version record last, and the machine name in the log.
 //!
-//! This module only decides. It reads no file and asks no store.
+//! This module only decides: it asks no store, and reads no file but for what
+//! this home is known by ([`ThisHome::now`]).
 
 use serde_json::Value;
 
 use crate::engine::step_home::{is_step, HOME_ID, HOME_MACHINE};
 use crate::home_id::HomeId;
-use crate::session::version::validate_machine_name;
+use crate::session::version::{self, validate_machine_name};
 
 /// The koto home a step names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,8 +46,28 @@ pub enum LastStep {
 /// log: a last line that isn't an event was never finished and doesn't count,
 /// and several events on the last line are those events.
 pub fn last_step(part: &[u8]) -> LastStep {
+    match find_last_step(part) {
+        Ok(Some((_, home))) => LastStep::Found(home),
+        Ok(None) => LastStep::NotInPart,
+        Err(DamagedLine) => LastStep::Damaged,
+    }
+}
+
+/// The line in `part` that holds its last step, as [`last_step`] finds it.
+/// `None` when it finds none.
+pub fn last_step_line(part: &[u8]) -> Option<&[u8]> {
+    find_last_step(part).ok().flatten().map(|(line, _)| line)
+}
+
+/// A line that isn't an event, where one that is was needed.
+struct DamagedLine;
+
+/// The last step's line and the home it names.
+type StepLine<'a> = (&'a [u8], Option<StepHome>);
+
+fn find_last_step(part: &[u8]) -> Result<Option<StepLine<'_>>, DamagedLine> {
     let Some(start) = part.iter().position(|&b| b == b'\n') else {
-        return LastStep::NotInPart;
+        return Ok(None);
     };
     let lines = part[start + 1..]
         .rsplit(|&b| b == b'\n')
@@ -56,16 +77,43 @@ pub fn last_step(part: &[u8]) -> LastStep {
         let events = match events_on(line) {
             Some(events) if from_end == 0 || events.len() == 1 => events,
             None if from_end == 0 => continue,
-            _ => return LastStep::Damaged,
+            _ => return Err(DamagedLine),
         };
         if let Some(step) = events.iter().rev().find(|event| is_step_line(event)) {
-            return LastStep::Found(home_of(step));
+            return Ok(Some((line, home_of(step))));
         }
     }
-    LastStep::NotInPart
+    Ok(None)
 }
 
-/// The events on `line`, or `None` when something on it isn't one.
+/// The machine name in a session's log, as far as `part` tells: the one its
+/// latest import records, else the one its start does, by the rule of
+/// [`crate::engine::types::producing_machine`]. The outer `None` is a part
+/// that holds neither event, the inner one an event without a usable name.
+/// The part's first line isn't looked at, as in [`last_step`].
+pub fn machine_named(part: &[u8]) -> Option<Option<String>> {
+    const IMPORTED: (&str, &str) = ("session_imported", "machine_name");
+    const STARTED: (&str, &str) = ("workflow_initialized", "machine");
+    let part = String::from_utf8_lossy(part);
+    let recorded = |(kind, field): (&str, &str)| {
+        part.lines()
+            .skip(1)
+            .filter(|line| line.contains(kind))
+            .filter_map(|line| events_on(line.as_bytes()))
+            .flatten()
+            .filter(|event| event["type"] == kind)
+            .last()
+            .map(|event| {
+                event["payload"][field]
+                    .as_str()
+                    .filter(|name| validate_machine_name(name).is_ok())
+                    .map(str::to_string)
+            })
+    };
+    recorded(IMPORTED).or_else(|| recorded(STARTED))
+}
+
+/// The events on `line`, a log's line without its newline, or `None` when something on it isn't one.
 fn events_on(line: &[u8]) -> Option<Vec<Value>> {
     serde_json::Deserializer::from_slice(line)
         .into_iter::<Value>()
@@ -106,6 +154,28 @@ pub struct ThisHome {
 }
 
 impl ThisHome {
+    /// This process's. Reads only: a machine id that isn't configured yet is
+    /// the one koto would write.
+    pub fn now() -> Self {
+        let hostname = version::get_hostname();
+        let configured = version::user_config_machine_name();
+        let other_names = [
+            std::env::var("KOTO_MACHINE_NAME").ok(),
+            configured.and_then(|name| name.as_str().map(str::to_string)),
+            Some(version::coerce_machine_name(&hostname)),
+        ];
+        ThisHome {
+            id: crate::home_id::here(),
+            machine_id: version::machine_id_quietly(),
+            name: version::machine_name_quietly(),
+            other_names: other_names
+                .into_iter()
+                .flatten()
+                .filter(|name| validate_machine_name(name).is_ok())
+                .collect(),
+        }
+    }
+
     fn is_named(&self, name: &str) -> bool {
         self.name == name || self.other_names.iter().any(|other| other == name)
     }
@@ -274,6 +344,31 @@ mod tests {
             line("transitioned", None),
         ]);
         assert_eq!(last_step(&log), LastStep::Found(None));
+    }
+
+    #[test]
+    fn the_name_in_the_log_is_the_last_import_s_else_the_start_s() {
+        let named = |kind: &str, field: &str, name: Value| {
+            serde_json::json!({"seq": 1, "type": kind, "payload": {field: name}}).to_string()
+        };
+        let start = named("workflow_initialized", "machine", "a".into());
+        let imported = |name: Value| named("session_imported", "machine_name", name);
+        let of = |lines: &[String]| machine_named(&log(lines));
+        let some = |name: &str| Some(Some(name.to_string()));
+
+        assert_eq!(of(std::slice::from_ref(&start)), some("a"));
+        assert_eq!(
+            of(&[start.clone(), imported("b".into()), imported("c".into())]),
+            some("c")
+        );
+        // The latest import decides, also when it has no usable name.
+        assert_eq!(of(&[start.clone(), imported(Value::Null)]), Some(None));
+        assert_eq!(of(&[start, imported("no name".into())]), Some(None));
+        // The words of an event in another one's payload name nothing.
+        let quoted = serde_json::json!({
+            "seq": 1, "type": "context_added", "payload": {"key": "session_imported"},
+        });
+        assert_eq!(of(&[quoted.to_string()]), None);
     }
 
     #[test]

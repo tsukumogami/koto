@@ -1,0 +1,745 @@
+//! Finding out where a session of a shared store runs: what is read before
+//! a person's answer is recorded, in as few requests as the store allows.
+//! [`crate::decisions::place`] decides by it.
+//!
+//! One listing of the session's place in the store comes first. When it
+//! shows the log this host last synced, and the copy here still begins with
+//! those bytes, the copy here is the whole log and nothing more is read,
+//! however large it is. Otherwise the end of the store's log is read, and
+//! more of it when that end holds no step. A last step that names no koto
+//! home takes the version record too.
+//!
+//! A session that was carried on by a newer one, or imported under another
+//! workspace, is looked up there, in the same way.
+//!
+//! Nothing is written, here or in the store, and no listing covers more than
+//! one session.
+
+use std::cell::OnceCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::config::CloudConfig;
+use crate::decisions::place::{
+    by_home, by_two_signs, last_step, last_step_line, machine_named, Doubt, LastStep, Place,
+    ThisHome, VersionRecord,
+};
+use crate::engine::persistence::{superseded_by_in_log, SupersedeFence};
+use crate::engine::supersede_chain::{newest_member, MAX_CHAIN_HOPS};
+use crate::session::anchor::ANCHOR_PREFIX;
+use crate::session::cloud::{
+    floor_bucket, is_not_found, is_workspace_prefix, marker_target_str, CloudBackend, HomePointer,
+    HOME_POINTER, MIGRATED_MARKER,
+};
+use crate::session::gated::GatedBucket;
+use crate::session::owed;
+use crate::session::remote_feed::{failure_class, FailureClass};
+use crate::session::state_file_name;
+use crate::session::summary::SessionSummary;
+use crate::session::sync_stamp::{normalize_etag, Stamp};
+use crate::session::validate::{session_folder, session_part, validate_session_id};
+use crate::session::version::SessionVersion;
+
+/// How much of the end of a log is read first.
+pub const FIRST_READ: u64 = 256 * 1024;
+
+/// How far back from its end a log is read when the first read holds no
+/// step.
+pub const FURTHEST_READ: u64 = 2 * 1024 * 1024;
+
+/// How much of a log's start is read for its header or its first event.
+const START_READ: u64 = 256 * 1024;
+
+/// The largest of a session's small objects that is read. koto writes none
+/// near it.
+const MAX_SMALL_OBJECT: u64 = 64 * 1024;
+
+const VERSION_FILE: &str = "version.json";
+const SUMMARY_FILE: &str = "summary.json";
+const MANIFEST: &str = "ctx/manifest.json";
+
+/// An object as a listing shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub key: String,
+    /// Without its quotes; empty when the listing gave none.
+    pub etag: String,
+    pub size: u64,
+}
+
+/// The requests the look-up makes, each one answered or failed for good.
+pub trait Store {
+    /// The objects whose key starts with `under` and has no further `/`, and
+    /// the prefixes that do, each ending in `/`.
+    fn list(&self, under: &str) -> Result<Vec<Listed>, FailureClass>;
+    /// The object at `key`, or `None` when there is none.
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FailureClass>;
+    /// Bytes `start..=end` of the object at `key`, or to its end.
+    fn range(&self, key: &str, start: u64, end: Option<u64>) -> Result<Vec<u8>, FailureClass>;
+}
+
+impl Store for GatedBucket {
+    fn list(&self, under: &str) -> Result<Vec<Listed>, FailureClass> {
+        let pages = GatedBucket::list(self, under.to_string(), Some("/".to_string()))
+            .map_err(|e| failure_class(&e))?;
+        let mut listed = Vec::new();
+        for page in pages {
+            listed.extend(page.contents.into_iter().map(|object| {
+                Listed {
+                    etag: object
+                        .e_tag
+                        .as_deref()
+                        .map(normalize_etag)
+                        .unwrap_or_default(),
+                    key: object.key,
+                    size: object.size,
+                }
+            }));
+            let folders = page.common_prefixes.into_iter().flatten();
+            listed.extend(folders.map(|folder| Listed {
+                key: folder.prefix,
+                etag: String::new(),
+                size: 0,
+            }));
+        }
+        Ok(listed)
+    }
+
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FailureClass> {
+        match self.get_object(key) {
+            Ok(object) => Ok(Some(object.bytes().to_vec())),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(failure_class(&e)),
+        }
+    }
+
+    fn range(&self, key: &str, start: u64, end: Option<u64>) -> Result<Vec<u8>, FailureClass> {
+        self.get_object_range(key, start, end)
+            .map(|part| part.bytes().to_vec())
+            .map_err(|e| failure_class(&e))
+    }
+}
+
+/// What the look-up found for a question's session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The session that counts: the one asked for, or the newest one that
+    /// carries it on.
+    pub session: String,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// It runs in this koto home, or nothing says where it runs.
+    Record,
+    /// Neither this host nor the store's place for it holds it, or two places
+    /// do. The command's own checks refuse that.
+    NotFound,
+    Elsewhere {
+        /// As in [`Place::Elsewhere`].
+        machine: Option<String>,
+        /// The machine the log says it was started on or last imported to.
+        log_names: Option<String>,
+        /// Whether one `koto next` here would settle it, if this is the home
+        /// the last step was taken in and it got another id since: the step
+        /// names this very machine, and the session can still be ticked.
+        may_tick_here: bool,
+    },
+    Unread(Unread),
+}
+
+/// Why koto can't tell where the session runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    /// The store wasn't reached, or didn't answer.
+    Store(FailureClass),
+    /// What was read leaves it open.
+    Doubt {
+        doubt: Doubt,
+        course: Course,
+        /// Whether the store has everything the copy here has, so taking
+        /// over the store's copy loses nothing.
+        nothing_missing: bool,
+        /// Whether the store still holds the log and the list of context keys
+        /// this host last synced.
+        as_last_synced: bool,
+    },
+    /// The part of the log that was read holds no step.
+    TooFarBack { course: Course },
+    /// The log can't be read.
+    Log,
+    /// The store's log has changed, and the copy here has a step koto didn't
+    /// find in it.
+    BothChanged,
+}
+
+impl Unread {
+    /// The refusal's `reason`.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Unread::Store(class) => class.name(),
+            Unread::Doubt {
+                doubt: Doubt::CopiedHome,
+                ..
+            } => "copied_home",
+            Unread::Doubt { .. }
+            | Unread::TooFarBack { .. }
+            | Unread::Log
+            | Unread::BothChanged => "unreadable",
+        }
+    }
+}
+
+impl From<FailureClass> for Unread {
+    fn from(class: FailureClass) -> Self {
+        Unread::Store(class)
+    }
+}
+
+/// How a session goes on, which decides what a refusal suggests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Course {
+    /// By `koto next`.
+    Ticks,
+    /// Not any more: it has ended.
+    Ended,
+    /// It is an agent session's own record, which no `koto next` runs.
+    Anchor,
+}
+
+/// Look up where `session` runs, seen from this koto home, in the shared
+/// store `config` names. No request is waited for past `until`.
+///
+/// The look-up has a handle of the bucket for itself, since an end time once
+/// set cuts every later request of the handle, the command's own writes
+/// among them. `Err` is a store that isn't configured to be asked at all.
+pub fn look_up(
+    backend: &CloudBackend,
+    config: &CloudConfig,
+    session: &str,
+    until: Instant,
+) -> anyhow::Result<Found> {
+    let bucket = floor_bucket(config)?;
+    bucket.end_requests_at(until);
+    let reader = Reader {
+        store: &bucket,
+        here: &ThisHome::now(),
+        sessions: backend.local_base_dir(),
+        own_prefix: backend.own_prefix(),
+        candidates: &|name| backend.local_home_candidates(name),
+    };
+    Ok(reader.look(session))
+}
+
+/// Look-ups from one koto home in one store.
+pub struct Reader<'a, S: Store> {
+    pub store: &'a S,
+    pub here: &'a ThisHome,
+    /// The folder of this host's copies.
+    pub sessions: &'a Path,
+    /// The workspace prefix of the directory the command runs in.
+    pub own_prefix: &'a str,
+    /// The prefixes this host's copy of a session may have its place under,
+    /// told without a request; none when there is no copy.
+    pub candidates: &'a dyn Fn(&str) -> Vec<String>,
+}
+
+/// One session at its place in the store.
+struct Member {
+    prefix: String,
+    name: String,
+    /// What the store lists for it.
+    objects: Vec<Listed>,
+    local: Option<Copy>,
+    /// The summary in the store, once it was asked for.
+    summary: OnceCell<Option<SessionSummary>>,
+    /// The start of the store's log, once it was asked for.
+    start: OnceCell<Vec<u8>>,
+}
+
+/// This host's copy of a session.
+struct Copy {
+    dir: PathBuf,
+    log: Vec<u8>,
+    stamp: Option<Stamp>,
+}
+
+/// The end of a log, or all of it.
+struct Part {
+    bytes: Vec<u8>,
+    whole: bool,
+}
+
+impl Member {
+    fn key(&self, object: &str) -> String {
+        format!("{}/{}/{object}", self.prefix, session_part(&self.name))
+    }
+
+    fn listed(&self, object: &str) -> Option<&Listed> {
+        let key = self.key(object);
+        self.objects.iter().find(|listed| listed.key == key)
+    }
+
+    fn log(&self) -> Option<&Listed> {
+        self.listed(&state_file_name(&self.name))
+    }
+}
+
+impl Copy {
+    /// The stamp, when it is for the log at `key`.
+    fn stamp_for(&self, key: &str) -> Option<&Stamp> {
+        self.stamp.as_ref().filter(|stamp| stamp.state_key == key)
+    }
+
+    /// Whether the store still holds the log this copy was last synced with
+    /// and the copy only adds to it.
+    fn extends(&self, stored: &Listed) -> bool {
+        self.stamp_for(&stored.key).is_some_and(|stamp| {
+            !stored.etag.is_empty()
+                && stamp.state_etag.as_deref() == Some(stored.etag.as_str())
+                && (stamp.matches(&self.log) || stamp.extended_by(&self.log))
+        })
+    }
+
+    /// Whether the last step of this copy is known to be in the store's log,
+    /// whose end is `part`: this host synced it, or it is there to see.
+    fn last_step_is_in(&self, key: &str, part: &Part) -> bool {
+        let synced = self.stamp_for(key).is_some_and(|stamp| {
+            stamp.matches(&self.log)
+                || stamp.extended_by(&self.log)
+                    // The byte before the added lines ends the last synced
+                    // one, and takes the first line's part, which isn't read.
+                    && matches!(
+                        last_step(&self.log[(stamp.state_len as usize).saturating_sub(1)..]),
+                        LastStep::NotInPart
+                    )
+        });
+        synced
+            || match last_step(&self.log) {
+                LastStep::NotInPart => true,
+                LastStep::Damaged => false,
+                LastStep::Found(_) => last_step_line(&self.log)
+                    .is_some_and(|step| part.bytes.split(|&b| b == b'\n').any(|l| l == step)),
+            }
+    }
+}
+
+impl<S: Store> Reader<'_, S> {
+    /// Look up where `session` runs.
+    pub fn look(&self, session: &str) -> Found {
+        // A fence stands once it's written, so the copies here show the way to
+        // the newest session among them without a request.
+        let mut asked =
+            newest_member(self.sessions, session).unwrap_or_else(|| session.to_string());
+        let outcome = self.follow(&mut asked).unwrap_or_else(Outcome::Unread);
+        Found {
+            session: asked,
+            outcome,
+        }
+    }
+
+    /// [`Reader::look`], with `session` moved on to each newer one.
+    fn follow(&self, session: &mut String) -> Result<Outcome, Unread> {
+        let Some((mut member, mut part)) = self.find(session, self.own_prefix)? else {
+            return Ok(Outcome::NotFound);
+        };
+        let mut seen = HashSet::from([(member.prefix.clone(), member.name.clone())]);
+        for _ in 0..MAX_CHAIN_HOPS {
+            let next = match self.imported_to(&member)? {
+                Some(target) => Some(target),
+                None => self.carried_on_by(&member, &part)?,
+            };
+            let Some((next, next_part)) =
+                next.filter(|(next, _)| seen.insert((next.prefix.clone(), next.name.clone())))
+            else {
+                break;
+            };
+            *session = next.name.clone();
+            (member, part) = (next, next_part);
+        }
+        self.decide(&member, &part)
+    }
+
+    /// The session `name` and the end of its log, wherever this host's copy
+    /// says its place is, else under `prefix`. `None` when it is neither there
+    /// nor here, and when two places hold it.
+    fn find(&self, name: &str, prefix: &str) -> Result<Option<(Member, Part)>, Unread> {
+        let mut prefixes = (self.candidates)(name);
+        let has_copy = !prefixes.is_empty();
+        if !has_copy {
+            prefixes.push(prefix.to_string());
+        }
+        let mut members = Vec::new();
+        for prefix in &prefixes {
+            members.push(self.member(prefix, name)?);
+        }
+        let holding = members.iter().filter(|m| m.log().is_some()).count();
+        if holding > 1 {
+            return Ok(None);
+        }
+        let at = members.iter().position(|m| m.log().is_some()).unwrap_or(0);
+        let member = members.swap_remove(at);
+        if holding == 0 && !has_copy {
+            return self.pointed_to(&member);
+        }
+        if holding == 0 && member.local.is_none() {
+            return Ok(None);
+        }
+        let part = self.read_log(&member)?;
+        Ok(Some((member, part)))
+    }
+
+    /// The session's own place, when `member` is only a pointer to it.
+    fn pointed_to(&self, member: &Member) -> Result<Option<(Member, Part)>, Unread> {
+        if member.listed("koto/").is_none() {
+            return Ok(None);
+        }
+        let Some(pointer) = self
+            .store
+            .get(&member.key(HOME_POINTER))?
+            .and_then(|bytes| serde_json::from_slice::<HomePointer>(&bytes).ok())
+            .filter(|pointer| is_workspace_prefix(&pointer.home) && !pointer.session_id.is_empty())
+        else {
+            return Ok(None);
+        };
+        self.at(&pointer.home, &member.name, &pointer.session_id)
+    }
+
+    /// The session `name` as the store lists it under `prefix`, with this
+    /// host's copy when that is its place.
+    fn member(&self, prefix: &str, name: &str) -> Result<Member, Unread> {
+        let objects = self
+            .store
+            .list(&format!("{prefix}/{}/", session_part(name)))?;
+        let local = if (self.candidates)(name).iter().any(|p| p == prefix) {
+            let dir = session_folder(self.sessions, name);
+            match std::fs::read(dir.join(state_file_name(name))) {
+                Ok(log) => Some(Copy {
+                    stamp: Stamp::load(&dir),
+                    dir,
+                    log,
+                }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return Err(Unread::Log),
+            }
+        } else {
+            None
+        };
+        Ok(Member {
+            prefix: prefix.to_string(),
+            name: name.to_string(),
+            objects,
+            local,
+            summary: OnceCell::new(),
+            start: OnceCell::new(),
+        })
+    }
+
+    /// The session `name` under `prefix` and the end of its log, when it is
+    /// there and has the id `session_id`.
+    fn at(
+        &self,
+        prefix: &str,
+        name: &str,
+        session_id: &str,
+    ) -> Result<Option<(Member, Part)>, Unread> {
+        let member = self.member(prefix, name)?;
+        if member.log().is_none() && member.local.is_none() {
+            return Ok(None);
+        }
+        let part = self.read_log(&member)?;
+        Ok(self
+            .has_id(&member, &part, session_id)?
+            .then_some((member, part)))
+    }
+
+    /// Whether the member's header has the id `session_id`.
+    fn has_id(&self, member: &Member, part: &Part, session_id: &str) -> Result<bool, Unread> {
+        let start = match &member.local {
+            _ if part.whole => &part.bytes,
+            Some(copy) => &copy.log,
+            None => self.start(member)?,
+        };
+        let id = header_session_id(start);
+        Ok(id.as_deref() == Some(session_id))
+    }
+
+    /// The end of the member's log: this host's copy when the store has no
+    /// newer one, else what the store holds.
+    fn read_log(&self, member: &Member) -> Result<Part, Unread> {
+        let here = |copy: &Copy| Part {
+            bytes: copy.log.clone(),
+            whole: true,
+        };
+        let stored = match (member.log(), &member.local) {
+            (None, Some(copy)) => return Ok(here(copy)),
+            // Neither holds it, which every caller has looked at before.
+            (None, None) => return Err(Unread::Log),
+            (Some(stored), Some(copy)) if copy.extends(stored) => return Ok(here(copy)),
+            (Some(stored), _) => stored,
+        };
+        let from = stored.size.saturating_sub(FIRST_READ);
+        let mut part = Part {
+            bytes: self.store.range(&stored.key, from, None)?,
+            whole: from == 0,
+        };
+        if !part.whole && last_step(&part.bytes) == LastStep::NotInPart {
+            let further = stored.size.saturating_sub(FURTHEST_READ);
+            let mut bytes = self.store.range(&stored.key, further, Some(from - 1))?;
+            bytes.append(&mut part.bytes);
+            part = Part {
+                bytes,
+                whole: further == 0,
+            };
+        }
+        match &member.local {
+            Some(copy) if !copy.last_step_is_in(&stored.key, &part) => Err(Unread::BothChanged),
+            _ => Ok(part),
+        }
+    }
+
+    /// Where `koto session import` took the session, when it did and the
+    /// session it made is there. The marker comes from the store, so it is
+    /// checked before a key is built from it.
+    fn imported_to(&self, member: &Member) -> Result<Option<(Member, Part)>, Unread> {
+        let Some(marker) = self.small(member, MIGRATED_MARKER)? else {
+            return Ok(None);
+        };
+        let target = |field| marker_target_str(&marker, field).filter(|v| !v.is_empty());
+        match (target("prefix"), target("session"), target("session_id")) {
+            (Some(prefix), Some(name), Some(id))
+                if is_workspace_prefix(&prefix) && validate_session_id(&name).is_ok() =>
+            {
+                self.at(&prefix, &name, &id)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The session that carries this one on, by the fence in its log. One
+    /// that replaced it took on none of its questions, and one that isn't
+    /// there yet is passed over: the walk ends before either.
+    fn carried_on_by(
+        &self,
+        member: &Member,
+        part: &Part,
+    ) -> Result<Option<(Member, Part)>, Unread> {
+        let fence = fence_in(&part.bytes)
+            .or_else(|| fence_in(&member.local.as_ref()?.log))
+            .filter(|fence| !fence.replaced && usable_name(&fence.by));
+        let Some(fence) = fence else {
+            return Ok(None);
+        };
+        let Some((next, part)) = self.find(&fence.by, &member.prefix)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .has_id(&next, &part, &fence.by_session_id)?
+            .then_some((next, part)))
+    }
+
+    fn decide(&self, member: &Member, part: &Part) -> Result<Outcome, Unread> {
+        let place = match last_step(&part.bytes) {
+            LastStep::Damaged => return Err(Unread::Log),
+            LastStep::NotInPart if !part.whole => {
+                return Err(Unread::TooFarBack {
+                    course: self.course(member, part),
+                })
+            }
+            LastStep::Found(Some(home)) => by_home(&home, self.here),
+            LastStep::Found(None) | LastStep::NotInPart => by_two_signs(
+                &self.version_record(member)?,
+                self.name_in_log(member, part)?.as_deref(),
+                self.here,
+            ),
+        };
+        match place {
+            Place::Here | Place::Unsaid => Ok(Outcome::Record),
+            Place::Elsewhere {
+                machine,
+                maybe_before_a_new_id,
+            } => Ok(Outcome::Elsewhere {
+                machine,
+                log_names: self.name_already_read(member, part).flatten(),
+                may_tick_here: maybe_before_a_new_id && self.course(member, part) == Course::Ticks,
+            }),
+            Place::Unknown(doubt) => Err(Unread::Doubt {
+                course: self.course(member, part),
+                nothing_missing: nothing_missing(member),
+                as_last_synced: doubt == Doubt::VersionRecord && self.as_last_synced(member),
+                doubt,
+            }),
+        }
+    }
+
+    /// The store's version record, or this host's for a session the store
+    /// doesn't hold.
+    fn version_record(&self, member: &Member) -> Result<VersionRecord, Unread> {
+        if member.log().is_none() {
+            let record = member
+                .local
+                .as_ref()
+                .map(|copy| SessionVersion::load(&copy.dir.join(VERSION_FILE)));
+            return Ok(match record {
+                None | Some(Ok(None)) => VersionRecord::Absent,
+                Some(Ok(Some(record))) => VersionRecord::By(record.machine_id),
+                Some(Err(_)) => VersionRecord::Unreadable,
+            });
+        }
+        if member.listed(VERSION_FILE).is_none() {
+            return Ok(VersionRecord::Absent);
+        }
+        Ok(self
+            .small(member, VERSION_FILE)?
+            .and_then(|bytes| serde_json::from_slice::<SessionVersion>(&bytes).ok())
+            .filter(|record| !record.machine_id.is_empty())
+            .map_or(VersionRecord::Unreadable, |record| {
+                VersionRecord::By(record.machine_id)
+            }))
+    }
+
+    /// The machine name in the member's log, by the cheapest read that tells
+    /// it: what was read already, the summary, then the log's start.
+    fn name_in_log(&self, member: &Member, part: &Part) -> Result<Option<String>, Unread> {
+        if let Some(name) = self.name_already_read(member, part) {
+            return Ok(name);
+        }
+        if let Some(summary) = self.summary(member)? {
+            return Ok(summary
+                .machine
+                .filter(|name| crate::session::version::validate_machine_name(name).is_ok()));
+        }
+        if part.whole {
+            return Ok(None);
+        }
+        self.start(member)?;
+        Ok(name_at_start(member).flatten())
+    }
+
+    /// The start of the store's log, asked for once.
+    fn start<'m>(&self, member: &'m Member) -> Result<&'m Vec<u8>, Unread> {
+        if let Some(start) = member.start.get() {
+            return Ok(start);
+        }
+        let key = member.key(&state_file_name(&member.name));
+        let start = self.store.range(&key, 0, Some(START_READ - 1))?;
+        Ok(member.start.get_or_init(|| start))
+    }
+
+    fn name_already_read(&self, member: &Member, part: &Part) -> Option<Option<String>> {
+        machine_named(&part.bytes)
+            .or_else(|| machine_named(&member.local.as_ref()?.log))
+            .or_else(|| name_at_start(member))
+    }
+
+    /// The member's summary in the store, asked for once.
+    fn summary(&self, member: &Member) -> Result<Option<SessionSummary>, Unread> {
+        if let Some(summary) = member.summary.get() {
+            return Ok(summary.clone());
+        }
+        let summary = self
+            .small(member, SUMMARY_FILE)?
+            .and_then(|bytes| SessionSummary::parse(&bytes, &member.prefix, &member.name).ok());
+        Ok(member.summary.get_or_init(|| summary).clone())
+    }
+
+    /// How the member goes on. Only a refusal's text needs it, so a store
+    /// that can't tell leaves it at `koto next`.
+    fn course(&self, member: &Member, part: &Part) -> Course {
+        if member.name.starts_with(ANCHOR_PREFIX) {
+            return Course::Anchor;
+        }
+        let ended = match &member.local {
+            Some(copy) if part.whole && part.bytes == copy.log => {
+                SessionSummary::build(&member.name, &member.prefix, &copy.log, &copy.dir, "")
+                    .is_some_and(|summary| summary.is_terminal)
+            }
+            _ => self
+                .summary(member)
+                .ok()
+                .flatten()
+                .is_some_and(|summary| summary.is_terminal),
+        };
+        if ended {
+            Course::Ended
+        } else {
+            Course::Ticks
+        }
+    }
+
+    /// Whether the store holds the log and the context manifest this host
+    /// last synced, by their ETags. A store that can't be asked doesn't.
+    fn as_last_synced(&self, member: &Member) -> bool {
+        let Some((stored, stamp)) = member.log().and_then(|stored| {
+            let stamp = member.local.as_ref()?.stamp_for(&stored.key)?;
+            Some((stored, stamp))
+        }) else {
+            return false;
+        };
+        if stored.etag.is_empty() || stamp.state_etag.as_deref() != Some(stored.etag.as_str()) {
+            return false;
+        }
+        let key = member.key(MANIFEST);
+        self.store.list(&key).is_ok_and(|listed| {
+            let manifest = listed.into_iter().find(|object| object.key == key);
+            manifest.map(|object| object.etag) == stamp.manifest_etag
+        })
+    }
+
+    /// One of the member's small objects, `None` when the listing doesn't
+    /// show it or shows one too large to be koto's.
+    fn small(&self, member: &Member, object: &str) -> Result<Option<Vec<u8>>, Unread> {
+        match member.listed(object) {
+            Some(listed) if listed.size <= MAX_SMALL_OBJECT => Ok(self.store.get(&listed.key)?),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Whether this host's copy, if there is one, holds nothing the store lacks,
+/// by this host's files alone: the log is the one last synced, no later write
+/// is numbered, and nothing required is owed.
+fn nothing_missing(member: &Member) -> bool {
+    let Some(copy) = &member.local else {
+        return true;
+    };
+    let key = member.key(&state_file_name(&member.name));
+    copy.stamp_for(&key)
+        .is_some_and(|stamp| stamp.matches(&copy.log))
+        && matches!(
+            SessionVersion::load(&copy.dir.join(VERSION_FILE)),
+            Ok(Some(record)) if record.version == record.last_sync_base
+        )
+        && !owed::any_required(&owed::owed(&copy.dir))
+}
+
+/// The machine name in the start of the member's log, if that was read.
+fn name_at_start(member: &Member) -> Option<Option<String>> {
+    let start = member.start.get()?;
+    // The read ends inside a line, which names nothing.
+    let end = start.iter().rposition(|&b| b == b'\n')?;
+    machine_named(&start[..end])
+}
+
+fn fence_in(part: &[u8]) -> Option<SupersedeFence> {
+    superseded_by_in_log(&String::from_utf8_lossy(part))
+}
+
+/// A name from a fence that a key and a path may be built from.
+fn usable_name(name: &str) -> bool {
+    validate_session_id(name).is_ok() && crate::discover::validate_workflow_name(name).is_ok()
+}
+
+fn header_session_id(log: &[u8]) -> Option<String> {
+    let header = log.split(|&b| b == b'\n').next()?;
+    serde_json::from_slice::<serde_json::Value>(header)
+        .ok()?
+        .get("session_id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests;

@@ -29,6 +29,8 @@
 //!   events they append, and the gate-pass decider rules.
 //! - [`place`]: where a session runs, seen from this koto home, which decides
 //!   whether a person's answer is recorded here.
+//! - [`place_read`]: what is read of a session, here and in the store, to
+//!   tell its place.
 //! - [`read`]: the pure read path behind `list` and `show`.
 //! - [`replaced`]: the questions that replaced one handed on, and whether a
 //!   person's answer to it still counts.
@@ -49,6 +51,7 @@ pub mod marker;
 pub mod owner_chain;
 pub mod packets;
 pub mod place;
+pub mod place_read;
 pub mod precedent;
 pub mod prompt;
 pub mod questions;
