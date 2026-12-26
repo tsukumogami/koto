@@ -9938,7 +9938,10 @@ impl CloudBackend {
             log.push_str(line);
             log.push('\n');
         }
-        log.push_str(&serde_json::to_string(&imported).expect("Event serialize is infallible"));
+        log.push_str(
+            &crate::engine::step_home::event_line(&imported)
+                .expect("Event serialize is infallible"),
+        );
         log.push('\n');
         let path = dir.join(state_file_name(target));
         std::fs::write(&path, log).map_err(|e| write_failed(&path, &e))?;

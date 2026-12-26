@@ -29,6 +29,7 @@ pub mod request_store;
 #[cfg(unix)]
 pub mod respawn;
 pub mod scheduler_warning;
+pub(crate) mod step_home;
 pub mod substitute;
 pub mod supersede_chain;
 pub mod template_source_status;

@@ -256,7 +256,7 @@ fn write_event_line(path: &Path, event: &Event, unterminated: bool) -> anyhow::R
 /// written to `w` as one line, in one `write_all` of one buffer. Separate
 /// from the open so a test can count the writes.
 fn write_event_to(w: &mut impl Write, event: &Event, unterminated: bool) -> anyhow::Result<()> {
-    let line = serde_json::to_string(event)
+    let line = crate::engine::step_home::event_line(event)
         .map_err(|e| anyhow::anyhow!("failed to serialize event: {}", e))?;
     let mut buf = String::with_capacity(line.len() + 2);
     if unterminated {

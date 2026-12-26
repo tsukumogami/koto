@@ -230,8 +230,9 @@ to `0.9.x`).
 
 - **A question says which koto home it was raised in
   ([koto#1314](https://github.com/tsukumogami/koto/issues/1314)).** Each koto
-  root now gets a random id in `home-id.json`, made when the first question is
-  raised in it. A question records it with the machine's name in `raised_in`,
+  root now gets a random id in `home-id.json`, made by the first `koto init`,
+  `koto next`, `koto rewind`, `koto session import` or question raised in it.
+  A question records it with the machine's name in `raised_in`,
   and `koto decisions open`, `show`, `history` and the `questions` on
   `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
   reason. `koto session dir --json` prints `home_id` and `home_id_state`. A

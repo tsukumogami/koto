@@ -445,6 +445,18 @@ pub fn machine_name() -> String {
     .clone()
 }
 
+/// [`machine_name`] without its warnings, for a caller whose command isn't
+/// about the name.
+pub fn machine_name_quietly() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let env = std::env::var("KOTO_MACHINE_NAME").ok();
+        let config = user_config_machine_name();
+        resolve_machine_name(env.as_deref(), config.as_ref(), &get_hostname()).0
+    })
+    .clone()
+}
+
 /// A hostname as a machine name: the part before the first `.`, with every
 /// character outside `[A-Za-z0-9._-]` replaced by `-`, cut to
 /// [`MACHINE_NAME_MAX`] characters. `unknown` is reserved for sessions that

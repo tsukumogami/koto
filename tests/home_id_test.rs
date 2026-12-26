@@ -298,14 +298,16 @@ fn assert_here(q: &Value, here: Result<bool, &str>) {
 // The file
 // ---------------------------------------------------------------------
 
-/// The first question raised makes the id, and every later command keeps it.
+/// A home's first session makes the id, and every later command keeps it.
 #[test]
 fn a_new_home_gets_one_id_and_keeps_it() {
     let s3 = FakeS3::start(BUCKET);
     let h = Host::new(&s3, "a");
-    h.init("s");
     assert_eq!(h.says(), ("none".into(), None));
+    h.init("s");
+    let made = h.stored();
     let first = h.raise("s", "q1");
+    assert_eq!(h.stored(), made);
     let stored = h.stored().unwrap();
     let id = h.id();
     assert_eq!(id.len(), 32, "{stored}");
@@ -330,7 +332,7 @@ fn two_first_questions_at_once_share_one_id() {
     for name in names {
         h.init(name);
     }
-    assert_eq!(h.stored(), None);
+    std::fs::remove_file(h.file()).unwrap();
     let start = std::sync::Barrier::new(names.len());
     let raised: Vec<Value> = std::thread::scope(|threads| {
         let raising: Vec<_> = names
@@ -351,8 +353,10 @@ fn two_first_questions_at_once_share_one_id() {
     }
 }
 
-/// Every command but one that raises a question leaves a home without an id:
-/// those that write to a session, and those that only read.
+/// Apart from raising a question, only starting, importing or carrying on a
+/// session makes an id (`step_home_test.rs`). A command that writes
+/// something else to a session makes none, and neither does one that only
+/// reads.
 #[test]
 fn a_command_that_raises_no_question_makes_no_id() {
     let s3 = FakeS3::start(BUCKET);
@@ -365,11 +369,26 @@ fn a_command_that_raises_no_question_makes_no_id() {
     std::fs::write(&note, "note").unwrap();
     let note = note.to_str().unwrap();
     for args in [
-        &["init", "t", "--template", &template][..],
-        &["init", "t", "--template", &template, "--attach-live"],
-        &["next", "t", "--with-data", r#"{"choice":"stay"}"#],
-        &["rewind", "t"],
-        &["context", "add", "t", "note.txt", "--from-file", note],
+        &["context", "add", "s", "note.txt", "--from-file", note][..],
+        &["session", "update", "s", "--intent", "what it is for"],
+        &[
+            "session",
+            "start",
+            "r",
+            "--parent=s",
+            "--needs-agent",
+            "--role=worker",
+            "--template",
+            &template,
+            "--inputs={}",
+        ],
+        &[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session=h",
+            "--source=startup",
+        ],
         &["session", "dir"],
         &["session", "dir", "--json"],
         &["session", "dir", "s"],
@@ -687,8 +706,8 @@ fn a_file_koto_cant_open_is_replaced_only_when_asked_for() {
 // Questions
 // ---------------------------------------------------------------------
 
-/// An import leaves a question saying where it was raised, and makes no id
-/// for the home it runs in.
+/// An import leaves a question saying where it was raised, whatever id the
+/// home it runs in has.
 #[test]
 fn an_import_keeps_where_a_question_was_raised() {
     let s3 = FakeS3::start(BUCKET);
@@ -702,7 +721,7 @@ fn an_import_keeps_where_a_question_was_raised() {
     let to = fleet_home::mk(from.parent().unwrap().join("ws-other"));
     h.home.ws = to;
     h.ok(&["session", "import", "s", "--from", from.to_str().unwrap()]);
-    assert_eq!(h.stored(), None);
+    assert_ne!(h.id(), raised);
 
     let read = |here| {
         let open = h.ok(&["decisions", "open", "--at", "s"]).json();
@@ -714,11 +733,9 @@ fn an_import_keeps_where_a_question_was_raised() {
         );
         assert_here(read, here);
     };
-    read(Err("this_home_has_no_id"));
-    h.init("t");
-    h.raise("t", "q2");
-    assert_ne!(h.id(), raised);
     read(Ok(false));
+    std::fs::remove_file(h.file()).unwrap();
+    read(Err("this_home_has_no_id"));
 }
 
 /// `open`, `history`, `show`, `list` and the answered questions of `next`
@@ -792,14 +809,13 @@ fn the_fleet_read_says_where_a_question_was_raised() {
     };
     assert_here(&item(&a), Ok(true));
 
-    // The tick brings `p` to b's store, and b has no id after it.
+    // The tick brings `p` to b's store and makes b's id.
     let b = a.beside(&s3, "b");
     b.next("p");
-    assert_here(&item(&b), Err("this_home_has_no_id"));
-    b.init("elsewhere");
-    b.raise("elsewhere", "q2");
     assert_ne!(b.id(), a.id());
     assert_here(&item(&b), Ok(false));
+    std::fs::remove_file(b.file()).unwrap();
+    assert_here(&item(&b), Err("this_home_has_no_id"));
 }
 
 /// Put `raised_in` (or none) into question `q`'s stored record.

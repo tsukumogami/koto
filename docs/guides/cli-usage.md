@@ -53,7 +53,9 @@ There are no `--state` or `--state-dir` flags. All commands take the workflow na
 
 ### The koto home's id
 
-Each koto root gets a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. The first question raised in the root makes the id, with `koto decisions record --kind escalate` or `koto decisions inherit`; no other command does. The question carries it in `raised_in`, see [decisions open](#decisions-open), and that is the only place koto writes it to besides its file.
+Each koto root gets a random id, so a question can say which koto home it was raised in, and a session's log in which one the session was started, imported or carried on. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. When the root has no id yet, `koto init`, `koto next`, `koto rewind` and `koto session import` make it with the first event they write, and so does raising a question, with `koto decisions record --kind escalate` or `koto decisions inherit`. No other command does.
+
+Besides its file, koto writes the id to two places. A question carries it in `raised_in`, see [decisions open](#decisions-open). In a session's log, the lines that start, import or carry on the session have it as `home_id`, with the machine's name as `home_machine`, beside `payload`. When the id can't be made or used, the question or the line goes without it. Raising a question then says so on stderr; the other commands don't.
 
 `koto session dir --json` prints it. `home_id` is there when koto can use the id, and `home_id_state` always is:
 
@@ -798,7 +800,7 @@ koto session new-home-id [--replace]
 {"old_home_id": "5f0c...", "home_id": "a91e..."}
 ```
 
-`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with.
+`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with, and so do the lines already in a session's log.
 
 This command is for a person who knows the home was copied, or that its machine's identifier changed; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
 
@@ -806,7 +808,7 @@ Without `--replace` it changes nothing and exits 2 with `new_home_id_not_needed`
 
 `--replace` replaces the id in those cases too. It's for a copy koto can't notice, such as one made on the same machine. Use it only on the copy, never on the original: the original's own questions would then read as raised in another home.
 
-At `none` the command refuses the same way, with the option too. The next question raised in the home makes its id.
+At `none` the command refuses the same way, with the option too. The next `koto init`, `koto next`, `koto rewind` or `koto session import` in the home makes its id, and so does the next question raised there.
 
 #### session list
 
