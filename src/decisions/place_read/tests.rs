@@ -406,6 +406,17 @@ fn a_step_the_changed_store_lacks_leaves_it_open() {
     assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::BothChanged));
     a.write("s", &state_file_name("s"), &log("s", &before));
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+
+    // The step here is too far back to be in what is read of the store's log,
+    // and the stamp still says that it was synced.
+    let (bucket, a, _) = world(&before);
+    a.sync(&bucket);
+    let far = other(FIRST_READ as usize);
+    let lines = [&before[..], &[far, step(Some((B, "b")))]].concat();
+    bucket.put(&log_key("s"), log("s", &lines));
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+    a.append(&[other(1)]);
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
 }
 
 /// The newest session that carries this one on counts, and is the one named.
@@ -460,6 +471,12 @@ fn a_log_s_start_is_read_once() {
     let of_the_newer = &requests(&bucket)[2..];
     let once = ["list", "range log", "range log", "get version.json"];
     assert_eq!(of_the_newer, once);
+
+    // Nor again when it names no machine.
+    let nameless = [other(1), other(FIRST_READ as usize), step(None)];
+    bucket.put(&log_key("s-r2"), log("s-r2", &nameless));
+    assert_eq!(a.look(&bucket, "s").outcome, elsewhere(None, None));
+    assert_eq!(&requests(&bucket)[2..], once);
 }
 
 #[test]
@@ -486,6 +503,7 @@ fn a_fence_that_leads_nowhere_leaves_the_session_itself() {
     // A name no session can have.
     let (bucket, a, _) = world_with(fence("../s", false));
     stays(&bucket, &a);
+    assert_eq!(requests(&bucket), ["list", "range log"]);
     // Two that name each other: the walk ends.
     let (bucket, a, _) = world_with(fence("s-r2", false));
     bucket.put(
@@ -493,6 +511,7 @@ fn a_fence_that_leads_nowhere_leaves_the_session_itself() {
         log("s-r2", &[step(Some((A, "a"))), fence("s", false)]),
     );
     assert_eq!(a.look(&bucket, "s").outcome, Outcome::Record);
+    assert_eq!(requests(&bucket), ["list", "range log"].repeat(3));
 }
 
 #[test]
@@ -501,10 +520,13 @@ fn an_imported_session_goes_by_the_import() {
         json!({"target": {"prefix": prefix, "session": "t", "session_id": id}}).to_string()
     };
     let (bucket, a, b) = world(&[step(Some((A, "a")))]);
-    bucket.put(
-        &format!("{OTHER_PREFIX}/t/{}", state_file_name("t")),
-        log("t", &[step(Some((A, "a"))), step(Some((B, "b")))]),
-    );
+    // The second is no workspace's prefix, so nothing may be read there.
+    for prefix in [OTHER_PREFIX, "../elsewhere"] {
+        bucket.put(
+            &format!("{prefix}/t/{}", state_file_name("t")),
+            log("t", &[step(Some((A, "a"))), step(Some((B, "b")))]),
+        );
+    }
     let key = session_key("s", MIGRATED_MARKER);
 
     bucket.put(&key, marker(OTHER_PREFIX, "id-t"));

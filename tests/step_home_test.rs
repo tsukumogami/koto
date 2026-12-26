@@ -496,6 +496,36 @@ fn a_log_that_moves_keeps_its_lines() {
     assert!(added.contains("session_imported"), "{added:?}");
 }
 
+/// Steps that were taken without an id stay without one when another home
+/// imports them: only the import's own line names that home.
+#[test]
+fn an_import_gives_old_steps_no_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    // A home whose id file is damaged writes no id.
+    fleet_home::mk(a.home.home.join(".koto"));
+    std::fs::write(a.file(), "{").unwrap();
+    a.init("s");
+    a.choose("s", "stay");
+    let taken = a.lines("s");
+    let old: Vec<String> = steps_in(&a.events("s"), None).into_iter().collect();
+    assert!(old.contains(&"evidence_submitted".to_string()), "{old:?}");
+
+    let mut b = a.beside(&s3, "b");
+    let from = b.home.ws.clone();
+    b.home.ws = fleet_home::mk(b.home.home.join("ws-import"));
+    let from = from.to_str().unwrap();
+    b.ok(&["session", "import", "s", "--as", "i", "--from", from]);
+
+    assert_eq!(b.lines("i")[..taken.len()], taken);
+    let events = b.events("i");
+    let id = b.id().unwrap();
+    let named: Vec<_> = events.iter().filter(|e| home_of(e).is_some()).collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0]["type"], "session_imported");
+    assert_eq!(home_of(named[0]), Some((id.as_str(), "b")));
+}
+
 /// The two fields are on the line alone: koto reads the same events from the
 /// log as from one without them.
 #[test]

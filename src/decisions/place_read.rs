@@ -717,10 +717,7 @@ fn nothing_missing(member: &Member) -> bool {
 
 /// The machine name in the start of the member's log, if that was read.
 fn name_at_start(member: &Member) -> Option<Option<String>> {
-    let start = member.start.get()?;
-    // The read ends inside a line, which names nothing.
-    let end = start.iter().rposition(|&b| b == b'\n')?;
-    machine_named(&start[..end])
+    machine_named(member.start.get()?)
 }
 
 fn fence_in(part: &[u8]) -> Option<SupersedeFence> {
