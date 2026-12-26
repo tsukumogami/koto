@@ -246,12 +246,14 @@ When a state's gates have been evaluated, and before the engine decides whether
 they block, it calls a new method on the decider port, `trial_checks`. Calling it
 there means a trial beside a failing gate is recorded too; otherwise the figures
 would lean towards runs whose gates pass. The port grades the state's experimental
-criteria and returns only `decider_checked` payloads, which the engine appends.
-There is no gate result, no finding, no `gate_evaluated` event, no attempt and no
-handover to the agent, because the method has no way to return one. Before it
-returns, it reads the log again and drops its records if another process has ended
-the visit meanwhile, as a question does today. A check the user has overridden on
-this visit is skipped, as it is today.
+criteria and writes their `decider_checked` records itself. The method returns
+nothing, so there is no gate result, no finding, no `gate_evaluated` event, no
+attempt and no handover to the agent. Before it writes, it reads the log again and
+drops the records if another process has ended the visit meanwhile. A question's
+late record is kept today, but an exported record takes its visit from its place
+in the log, and a verdict filed under the wrong visit would be compared with the
+wrong outcome. A line goes into the local ledger only after its event is in the
+log. A check the user has overridden on this visit is skipped, as it is today.
 
 A check with both kinds of criteria runs its extraction command once. The stable
 criteria are graded first, inside the gate, and the evaluator keeps the output for
@@ -319,23 +321,47 @@ Inside a span, every wait is given the time left:
 |---|---|---|
 | Waiting for the lock | questions don't wait; checks up to 17 s at the default timeout, 60 s at most | up to the time left |
 | Extraction command | the check's `timeout`, 30 s by default | the shorter of `timeout` and the time left |
-| Ending the command | up to 5 s for its group, then no bound on reading its output | SIGTERM, then SIGKILL within 100 ms, then 100 ms for the output |
+| Ending the command | up to 5 s for its group, then no bound on reading its output | SIGTERM, SIGKILL after 50 ms, done by 100 ms; then 100 ms for the output |
 | One call | `decider.timeout_ms`, 2 s by default | the shorter of `timeout_ms` and the time left |
 | Retry | checks retry once, with a full timeout | once, only if time is left |
 | Reading context keys | may fetch from cloud storage | this machine's copy only |
 | Sending queued run records | before a command, a call or a wait | not done during trial work |
-| Waiting to append a record | no bound on the log's lock | 100 ms for the whole command, then the record is dropped with a warning |
+| Waiting to append a record | no bound on the log's lock, nor on the batch lock of a cloud-backed session; 5 s for the run journal's lock | 100 ms for the whole command and all of these locks; the text below says what is given up |
 
 A step isn't started with less than 50 ms left. The worst case for one `koto next`
 is then 2,300 ms: the limit, 200 ms for ending a command and 100 ms for appending.
 Local writes come on top, one short line for each record. It is the same for one
 trial or twenty, in one state or several.
 
+That holds only if every event a trial writes goes through one bounded append: the
+check records, a trial question's `decider_consulted`, and the `context_read`
+events for the inputs it read. The engine's own append waits for as long as it
+takes, so the engine doesn't use it for a trial. It hands the event to the port,
+which has the session's store and appends within what is left of the 100 ms. On a
+cloud-backed session the append also takes the batch's lock, before the line and
+again after it, and another process may hold that lock while it talks to the
+bucket.
+
+The same 100 ms cover every one of these waits. What happens when they run out
+depends on whether the event is in the log yet:
+
+- Before it is, the record is dropped with a warning.
+- After it is, the append has succeeded. A run journal whose lock isn't free loses
+  that line, with today's warning. A batch lock that isn't free leaves the log
+  marked as owed to the bucket, and a later command pushes it.
+
+Two things keep this from touching anything else. Today a journal write that gives
+up makes the later writes of the same command try the lock only once. A trial's
+short wait doesn't set that, or it could cost a stable use its record. And a
+trial's append doesn't write the optional `/workflows` file, whose own append has
+no bound; the next ordinary append writes it.
+
 A cloud-backed session has one more cost. The first event a tick writes checks the
 bucket and marks a batch open, and later ones join it. Most ticks that reach a new
 state have already paid for that. When a trial's record is the first write, the
 trial brings those requests forward, and in a tick that writes nothing else it
-adds them. They have their own timeouts and are outside the limit.
+adds them. They have their own timeouts and are outside the limit. Waiting for
+another process that is making them isn't: that is the batch lock above.
 
 A state with many trials or a slow provider leaves some of them recorded as not
 asked.
@@ -349,11 +375,12 @@ To end a command, koto needs to find processes that have left its group. On Linu
 it makes itself a child subreaper while the command runs, as the background runner
 already does, and notes its descendants by process id and start time before it
 starts the command. When time runs out it signals the group and every descendant
-that is neither on that list nor below a process on it. It reads the list again
-and repeats until nothing is left or the 100 ms are up, reaps what it adopted and
-restores the subreaper setting. SIGTERM comes first so that a command can remove
-its own lock files. On macOS koto can only signal the group, which is also today's
-limit there and falls short of the PRD.
+that is neither on that list nor below a process on it. SIGTERM goes out at once
+and SIGKILL from 50 ms on. It reads the list again and repeats until nothing is
+left or 100 ms have passed. No wait for a child blocks beyond that. Then it reaps
+what it adopted and restores the subreaper setting. SIGTERM comes first so that a
+command can remove its own lock files. On macOS koto can only signal the group,
+which is also today's limit there and falls short of the PRD.
 
 #### Alternatives Considered
 
@@ -421,7 +448,10 @@ The log is read before any of these is written, so a use that already has a real
 result for the visit doesn't get a second record saying it wasn't asked. When both
 exist, because two processes ran at once, the real one counts.
 `prior_consultation` and the export's pairing code take the visit's first
-consultation today, and both change to the first that isn't `not_asked`.
+consultation today. Both change to the first one that isn't `not_asked` and, when
+there is none, the first `not_asked`. So a question recorded as not asked still
+counts as consulted on that visit, and the agent's record can say why there is no
+answer.
 
 A question recorded as not asked isn't asked again on that visit. A criterion may
 be, by a later `koto next`, and the later record stands. A trial criterion that
@@ -454,9 +484,9 @@ gate hold for it as they do for an `auto` answer now, both when the template
 compiles and when it runs.
 
 An experimental use takes a separate path. Experimental criteria are taken out of
-the gates the engine sees and graded beside them, through a method that can only
-return records. Experimental questions are asked at the same point as today and
-their answers can't act. All of it draws on one account per command: 2,000 ms,
+the gates the engine sees and graded beside them, through a method that returns
+nothing to the engine. Experimental questions are asked at the same point as today
+and their answers can't act. All of it draws on one account per command: 2,000 ms,
 four calls, and a lock file of its own. When the account is empty the remaining
 trials are recorded as not asked and the run goes on.
 
@@ -550,7 +580,9 @@ default setting asks nothing.
   context from the local copy and uses the account.
 - `src/engine/decider.rs`: the mode of each answer comes from `use_policy`; the
   port keeps the trials' counter; `DeciderPort` gains `trial_checks` and
-  `ConsultReply` gains `NotAsked`; `prior_consultation` passes over `not_asked`.
+  `ConsultReply` gains `NotAsked`; `prior_consultation` prefers a real
+  consultation to a `not_asked` one. The engine writes a trial question's events
+  through the port.
 - `src/engine/advance.rs`: calls `trial_checks` once per state per command, before
   the blocking decision, also in a state whose gates were all filtered out.
 - `src/action.rs`: `run_shell_command_within`, described below.
@@ -558,14 +590,18 @@ default setting asks nothing.
   The default method calls `decide`, so stand-ins keep working.
 - `src/session/context.rs`: `get_local`, which on a cloud-backed store reads only
   this machine's copy, as `read_events_local` does for the log.
-- `src/session/mod.rs`: an append that waits for the log's lock for a given time,
-  through the existing `hold_log_lock`.
+- `src/session/mod.rs`, `src/session/local.rs`, `src/session/cloud.rs` and
+  `src/session/batch.rs`: `append_event_within`, an append that waits at most a
+  given time for the log's lock (the existing `hold_log_lock`) and then for the
+  batch's lock, which gets a bounded way to be taken. What is left of the time
+  goes on to the steps after the line is in: the run journal's lock, through the
+  wait its writer already accepts, and the batch's lock again.
 
 **Records**
 
 - `src/telemetry/mod.rs`: the level on the six record kinds, and the classifier's
-  answer on `decider_answered`. `src/telemetry/pairing.rs` passes over
-  `not_asked`.
+  answer on `decider_answered`. `src/telemetry/pairing.rs` follows the same rule
+  as `prior_consultation`.
 - `src/decider/report.rs`: `ledger_column` gains `not_asked`, which the report
   leaves out of its paired counts. The fixture report reads `never` through the
   accessor. Its advice says "make the use stable" and that a maintainer decides.
@@ -621,8 +657,8 @@ then doesn't act and the agent decides.
 
 ```rust
 /// Run `command` for at most `limit`. When the limit passes, end its process
-/// group and, on Linux, every process started for it since, with SIGTERM and then
-/// SIGKILL, and return within 200 ms.
+/// group and, on Linux, every process started for it since, with SIGTERM and, 50 ms
+/// later, SIGKILL, and return within 200 ms.
 pub fn run_shell_command_within(
     command: &str, working_dir: &Path, limit: Duration, env: &CommandEnv,
 ) -> CommandOutput
@@ -634,13 +670,21 @@ holding its output open is treated as one that ran out of time.
 **Grading trial checks from the engine**
 
 ```rust
-/// Grade the experimental criteria of `state` and return what to record. The
-/// default returns nothing.
-fn trial_checks(&mut self, state: &str) -> Vec<DeciderCheck> { Vec::new() }
+/// Grade the experimental criteria of `state` and record the verdicts. The
+/// default does nothing.
+fn trial_checks(&mut self, state: &str) {}
+
+/// Append an event of a trial question within the time left for appending.
+/// `false` means it was dropped, with a warning.
+fn append_trial(&mut self, event: &EventPayload) -> bool { false }
 
 /// A question's reply when time or calls ran out: recorded, never routed.
-ConsultReply::NotAsked { visit_seq: u64, reason: UnavailableReason }
+ConsultReply::NotAsked(Box<DeciderConsultation>)
 ```
+
+The consultation in `NotAsked` is complete: the provider's name and the endpoint's
+origin come from the settings and the directive's size is computed as for any
+consultation, while the model is `unknown` and the latency 0.
 
 The port is given the criteria that `for_setting` set aside. It substitutes the
 command and takes the declaration hashes as the gate closure does today, and reads
@@ -687,11 +731,11 @@ One `koto next` on the `experimental` setting:
    uses the output the stable criteria already produced or runs the command, waits
    for the trial lock and reads the log. It grades each experimental criterion
    that has no verdict and no failed attempt for this input on this visit. One
-   recorded only as not asked is tried again. The engine appends the records.
+   recorded only as not asked is tried again. The port writes the records.
 4. If the state would stop for the agent and declares a question,
    `consult_at_stop` asks. For a stable question that is today's path. For an
-   experimental one the port opens a span and waits for the trial lock, and the
-   engine records the result and stops as it would have.
+   experimental one the port opens a span and waits for the trial lock, the result
+   is recorded through the port, and the engine stops as it would have.
 5. A trial that finds the account empty reads the log and, if the visit has no
    real result for it, is recorded as not asked, without taking the lock.
 6. When the agent answers, `decider_answered` is written from the visit's
@@ -732,12 +776,16 @@ Depends on phase 1. It starts with a test that fails on today's code: with an ol
 
 Depends on phase 2. Deliverables:
 
-- `TrialAccount`, the trial lock, `run_shell_command_within`, `decide_within` and
-  `get_local`
+- `TrialAccount`, the trial lock, `run_shell_command_within`, `decide_within`,
+  `get_local` and `append_event_within`
 - `trial_checks`, and trial consultations in the port
-- the outcome `not_asked` and the new reasons
+- the outcome `not_asked` and the new reasons, with a test that a question
+  recorded as not asked isn't asked again on the visit, and one for a real
+  consultation beside it
 - tests that compare the visited states and responses on both settings, for a slow
-  provider, a held lock, a slow command and all three together, and that no
+  provider, a held trial lock, a slow command and all three together; the time a
+  held log lock, batch lock and run journal lock can each add, and that a stable
+  use's record still waits for the journal after a trial gave up; and that no
   process and no lock file is left behind
 
 ### Phase 4: Records and the report
@@ -871,8 +919,8 @@ evidence, is outside this change.
 - A user with a key and no setup gets proven answers only, and can tell what
   opting in to trials costs: about two seconds at most for a command.
 - That koto does nothing with a trial's answer follows from the structure. The
-  engine gets the same gates on both settings, and the trial path can only return
-  records.
+  engine gets the same gates on both settings, and the trial path has nothing to
+  hand back to it.
 - An author who says nothing can't steer anyone's run, and one who promotes a use
   is told at once if an answer in it couldn't act.
 - A maintainer reads the classifier's answer and the agent's on one record.
