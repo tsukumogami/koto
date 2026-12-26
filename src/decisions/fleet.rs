@@ -46,8 +46,9 @@ use crate::session::fleet::{
 use crate::session::{state_file_name, Backend, SessionBackend};
 use koto_session_reader::decisions::entry::{read_listed_owned, OwnIds};
 
-/// The deepest level the walk reads below its position; the children of a
-/// node at this depth are named unread.
+/// The deepest level the walk reads below the node it starts from: the
+/// position, or a session only this host's links lead to, wherever that one
+/// stands. The children of a node at this depth are named unread.
 pub const MAX_DEPTH: usize = 32;
 
 /// The most pointers the walk takes under one node, and the most holds
@@ -169,8 +170,9 @@ pub struct Node {
     pub machine: String,
     /// The session id its header carries, when known.
     pub session_id: Option<String>,
-    /// How many pointers below the position it sits. A held workflow sits
-    /// at its anchor's depth.
+    /// How many pointers it sits below the node its walk started from: the
+    /// position, or a session only this host's links lead to. A held
+    /// workflow sits at its anchor's depth.
     pub depth: usize,
     /// What its header says it is.
     pub kind: SessionKind,
