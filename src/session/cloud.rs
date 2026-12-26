@@ -423,6 +423,20 @@ pub(crate) const REPLACE_RECORD_AREA: &str = "replace/";
 /// `session_id`: a header line is far shorter.
 const DELETE_HEADER_BYTES: u64 = 64 * 1024;
 
+/// How many conditional PUTs one push of a state file
+/// ([`CloudBackend::put_state_stamped`]) sends, the first included, before a
+/// copy that changes under every one of them leaves the push owed.
+///
+/// A judgment, not a measured figure. A process on this host that reads the
+/// log after this push did holds all of its events, so when that process
+/// wins the race this push is done; only a push that read the log earlier
+/// can cost it another try, and few of those are ever under way at once.
+/// Each lost try is a refused PUT, rust-s3's own repeat of it a second
+/// later and a GET, so four lost tries take about four seconds and twelve
+/// round trips. A flush of a batch holds the session's batch and version
+/// locks for that long.
+const STATE_PUT_TRIES: usize = 4;
+
 /// How many times a forced push of a state file
 /// ([`CloudBackend::put_state_over`]) reads the bucket's copy and PUTs on
 /// its ETag, the first included, before it refuses a copy that keeps
@@ -2657,12 +2671,26 @@ impl CloudBackend {
     ///
     /// The PUT carries `If-Match` on the stamp's ETag when the stamp is for
     /// this key, else `If-None-Match: *`, so a copy that moved underneath the
-    /// push is never overwritten. When the precondition fails, the bucket's
-    /// copy is fetched: if `data` holds every event it has
-    /// ([`state_log::compare`]), or the copy is another session's under the
-    /// same name, the PUT is sent once more on that copy's ETag; otherwise
-    /// the push refuses with a `session conflict`. A copy that already holds
-    /// every event of `data` and more needs nothing, and the push is done.
+    /// push is never overwritten. Each time the precondition fails, the
+    /// bucket's copy is fetched and compared with `data`
+    /// ([`state_log::compare`]):
+    ///
+    /// - A copy that holds every event of `data` and more needs nothing, and
+    ///   the push is done.
+    /// - A copy whose every event `data` holds, or another session's under
+    ///   the same name, is replaced: the PUT is sent again on that copy's
+    ///   ETag.
+    /// - When the copy is gone, the PUT is sent again, only where no object
+    ///   is.
+    /// - When each side holds an event the other lacks, the push refuses
+    ///   with a `session conflict`.
+    /// - A copy that can't be fetched fails the push with an error that says
+    ///   so, since nothing is known about how the two logs stand.
+    ///
+    /// After [`STATE_PUT_TRIES`] refused PUTs whose copies never diverged, a
+    /// last copy with the same header and events as `data` ends the push as
+    /// done; otherwise it fails as [`PushReason::Unreachable`] and stays
+    /// owed.
     ///
     /// `stamped` is the state ETag this host had recorded synced. A caller
     /// that reads the local log reads the stamp first: read after the bytes, a stamp another process on this host
@@ -2699,26 +2727,32 @@ impl CloudBackend {
             );
             sent = self.bucket.put_object(&key, data);
         }
-        if sent.as_ref().is_err_and(is_precondition_failed) {
-            // The copy moved, or appeared, since this host synced it.
+        let mut tries = 1;
+        while sent.as_ref().is_err_and(is_precondition_failed) {
+            // The copy moved, or appeared, since this host last saw it.
             let current = self.fetch_state_with_etag(&key)?;
+            let last = tries == STATE_PUT_TRIES;
             if let Some((remote, _)) = &current {
                 // The push holds every event the copy has: more of them, or
                 // the same under a header this host rewrote. Another
                 // session's copy under the name (a re-created session) is
-                // replaced too, as every push did before, but only under
-                // this directory's own prefix: a home found any other way
-                // never has another workspace's session written over.
+                // replaced too, but only under this directory's own prefix:
+                // a home found any other way never has another workspace's
+                // session written over.
                 let order = state_log::compare(data, remote);
-                if order == state_log::LogOrder::RemoteExtends {
-                    // The bucket already holds every event of this push and
-                    // more: another process pushed a longer log first, most
-                    // often one on this host settling what a concurrent
-                    // write left owed. Nothing of this push is missing from
-                    // the bucket, so it is done, and writing it would drop
-                    // the events the bucket has beyond it. This host's
-                    // stamp still names its older copy, so the next push
-                    // reads the bucket again before it writes.
+                if order == state_log::LogOrder::RemoteExtends
+                    || (last && order == state_log::LogOrder::Same)
+                {
+                    // The bucket already holds every event of this push,
+                    // most often with more after them: another process
+                    // pushed a longer log first, often one on this host
+                    // settling what a concurrent write left owed. Nothing
+                    // of this push is missing from the bucket, so it is
+                    // done, and writing it would drop the events the bucket
+                    // has beyond it. This host's stamp still names its
+                    // older copy, so the next push reads the bucket again
+                    // before it writes. A copy equal to the push is PUT
+                    // again while there is a try left, which stamps it.
                     return Ok(());
                 }
                 let replaces = match order {
@@ -2732,15 +2766,22 @@ impl CloudBackend {
                     return Err(refused(remote));
                 }
             }
+            if last {
+                // Nothing diverged: the log is owed, and the next push of
+                // the session carries it.
+                return Err(BucketRequestFailed::with_reason(
+                    PushReason::Unreachable,
+                    format!(
+                        "the bucket's copy at {key} kept changing: {STATE_PUT_TRIES} tries to \
+                         push the state log of session '{id}' each found that the copy had \
+                         changed or was gone. The log is kept on this host and still owed to \
+                         the bucket"
+                    ),
+                ));
+            }
+            tries += 1;
             let etag = current.as_ref().map(|(_, etag)| etag.as_str());
             sent = self.put_state_if(&key, data, etag);
-            if sent.as_ref().is_err_and(is_precondition_failed) {
-                let remote = self
-                    .fetch_state_with_etag(&key)?
-                    .map(|(remote, _)| remote)
-                    .unwrap_or_default();
-                return Err(refused(&remote));
-            }
         }
         let response = sent.with_context(|| format!("S3 PUT failed for key: {}", key))?;
         self.forget_probe(id);
@@ -11297,7 +11338,9 @@ impl std::error::Error for VersionUnparseable {}
 #[serde(rename_all = "snake_case")]
 pub enum PushReason {
     /// No answer, a refused connection or a failed TLS handshake, a
-    /// timeout, throttling or a 5xx.
+    /// timeout, throttling or a 5xx; or a bucket that answered while its
+    /// copy of the state log changed under every try of the push
+    /// ([`STATE_PUT_TRIES`]).
     Unreachable,
     /// A 401 or 403: the credentials were refused.
     CredentialsRejected,
@@ -11338,8 +11381,9 @@ impl PushReason {
 }
 
 /// Whether `e` is a bucket request that got no usable answer (no
-/// connection, a timeout, a throttle or a 5xx), which a retry can clear,
-/// rather than refused credentials or an object that was read and is wrong.
+/// connection, a timeout, a throttle or a 5xx), or a push whose copy in the
+/// bucket changed under every try, which a retry can clear, rather than
+/// refused credentials or an object that was read and is wrong.
 pub(crate) fn is_network_failure(e: &anyhow::Error) -> bool {
     use crate::session::remote_feed::FailureClass;
     match e.chain().find_map(|c| c.downcast_ref::<BucketReadFailed>()) {
@@ -11354,14 +11398,15 @@ pub(crate) fn is_network_failure(e: &anyhow::Error) -> bool {
 /// push stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushFailure {
-    /// The bucket couldn't be reached, or refused the credentials.
+    /// The bucket couldn't be reached, refused the credentials, or held a
+    /// copy of the state log that kept changing under the push.
     Owed {
         reason: PushReason,
         owed: Vec<crate::session::owed::OwedObject>,
     },
-    /// The bucket holds a copy another host wrote that this one lacks: a
-    /// conditional state-log PUT that still failed with 412 after the
-    /// fetch-compare-retry, or a version record ahead of this host's.
+    /// This host's copy can't be pushed over the bucket's: the two state
+    /// logs diverged, each with an event the other lacks, or the bucket's
+    /// version record has moved past the one this host last synced.
     Conflict {
         owed: Vec<crate::session::owed::OwedObject>,
     },

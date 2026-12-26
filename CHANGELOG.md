@@ -1019,6 +1019,16 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A push that keeps losing races is owed, not a conflict
+  ([koto#1325](https://github.com/tsukumogami/koto/issues/1325)).** When the
+  bucket's copy of the state log moved twice under one push, koto reported a
+  `session conflict` without comparing the two logs, and advised
+  `koto session resolve --keep` although the logs hadn't diverged. It now
+  compares every copy it meets, up to four tries in all. A copy that holds
+  the whole push ends it as done, and one the push extends is replaced. When
+  the copy keeps changing under every try, the log stays owed as `push_owed`
+  with `reason: unreachable`, and the next push carries it. Logs that
+  diverged are still refused as a conflict, at any try.
 - **A background action keeps its output when a leftover process holds the
   pipe open ([koto#1201](https://github.com/tsukumogami/koto/issues/1201)).**
   When the command left behind a process koto couldn't stop, such as one that
