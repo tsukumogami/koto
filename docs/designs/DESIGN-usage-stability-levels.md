@@ -702,7 +702,67 @@ Deliverables, with their output shown in the pull request:
 
 ## Security Considerations
 
-Not written yet: a later /design phase replaces this line.
+The change alters when workflow text leaves the user's machine and when an answer
+from outside steers a run. It adds no dependency, no new kind of data and no new
+place to send it.
+
+**A key alone now turns stable uses on.** Until now a key did nothing without a
+mode. After this change a user with a key, and no other setting, sends the
+declared inputs of stable uses to the provider and lets the answers act. No
+template has a stable use on the day this ships, so the first request comes with
+a later template update, not with the upgrade. That delay is a risk of its own,
+because the user isn't told at that moment. The release note and the guide say it
+plainly and give the way out: `classifier.stability = "none"` for good, or
+`KOTO_CLASSIFIER_STABILITY=none` or `KOTO_DECIDER=off` for one command.
+
+**The level is the author's claim.** koto checks that a stable use can do what it
+says, not that anyone has shown it works. A careless or hostile template can call
+its uses stable. Such a template can already run any shell command as the user, so
+this gives it no new way to reach the machine or the network. What it gains is the
+user's key, for requests the template shapes, up to today's caps per command. The
+advice stays the same: run only workflows you trust, and set `none` for one you
+don't.
+
+**What an answer can do is limited.** Text that a classifier reads may be written
+to sway it. For questions, the ban on terminal states, confirmations and gates
+holds for every stable use, as does the threshold, and an experimental answer
+never acts. A stable check can be talked into passing. It then blocks nothing,
+which is what happens with the classifier off, so a check shouldn't be the only
+thing between a run and a step that can't be undone. The guide says that.
+
+**A repository can only lower the setting.** `classifier.stability` in a
+repository file can turn uses off or limit them to stable ones. The key and the
+endpoint still can't come from there, and a key still goes only to an endpoint set
+in the same place or to the default. An unrecognized value means `none`. Warnings
+name the setting and where it was set, never the key. An unrecognized value isn't
+repeated in the warning, since it may hold anything.
+
+**An older koto must not ask.** A session can be continued by a version that
+doesn't know levels, for a user whose old setting is `auto`. The compiled form
+shows it an unasked use, so nothing is sent and nothing acts. Uses without a level
+behave on those versions as they do today.
+
+**Ending processes.** When a trial's time runs out, koto kills processes with
+SIGKILL. It must hit only those the extraction command started. The list is read
+again at the moment of the kill and holds only descendants of this koto process
+that weren't there when the command started. koto starts nothing else while the
+command runs. A process id could be reused between the reading and the kill. The
+window is very short, and the kill can only reach processes the user may already
+signal. On macOS a process that leaves its group survives, as it does today.
+
+**A hanging trial can't hold a run.** A slow provider, a held lock or a command
+that never ends costs at most the shared limit and the time to end the command.
+The trial lock is created with mode 0600 in the session directory, like the
+existing one.
+
+**What the records reveal.** The new attribute holds one of two fixed words. The
+agent's record now also has a declared answer or a fixed word for its absence. No
+input, prompt or free text is added to an exported record.
+
+**Remaining risk.** Two things are accepted rather than solved: a user who has
+only set a key isn't told when a template first turns one of its uses stable, and
+nobody but the author vouches for a level. A record of who promoted a use, and on
+what evidence, is outside this change.
 
 ## Consequences
 
