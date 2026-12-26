@@ -363,7 +363,7 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 
 ## Answering a replaced question: replacement_answered, question_replaced, replacement_unreadable
 
-A person's prompt or typed answer (`koto decisions answer`) to a question that `koto decisions inherit` or `koto decisions moot --superseded-by` replaced is refused, with nothing written, when it can't count for the replacement. The refusal carries `question` and `replacement`, both identities. An answer to a withdrawn question is refused too. Every `invalid_decision` here is on field `id`.
+A person's prompt or typed answer (`koto decisions answer`) to a question that `koto decisions inherit` or `koto decisions moot --superseded-by` replaced is refused, with nothing written, when it can't count for the replacement. The refusal carries `question` and `replacement`, both identities. An answer to a withdrawn question is refused too. Every `invalid_decision` here is on field `id`. koto learns of a replacement from the session that made it. When that session isn't on this machine, koto can't tell that the question was replaced.
 
 | Code | `reason` | Exit | Cause | What to do |
 |------|----------|------|-------|------------|
@@ -371,7 +371,7 @@ A person's prompt or typed answer (`koto decisions answer`) to a question that `
 | `invalid_decision` | `question_replaced` | 2 | The replacement asks something else, or doesn't link back to the question it replaced (`koto decisions inherit` writes that link) | Put the question `replacement` names to the owner |
 | `invalid_decision` | none | 2 | The replacement was withdrawn or reversed, or a session answered or settled it and it takes no other answer; the message names it, and the refusal has no `question` or `replacement` | Raise a new question if one is still needed |
 | `invalid_decision` | none | 2 | The question itself was withdrawn, whether or not it has options on its record; the refusal has no `question` or `replacement` | Raise a new question if one is still needed |
-| `replacement_unreadable` | none | 3 | The session holding the replacement isn't on this machine, its answer can't be verified here, or the replacements lead back to one another (the message says which) | Answer on the machine that holds the replacement; read an answer that can't be verified here on the machine that recorded it; when the replacements lead back to one another, raise the question anew |
+| `replacement_unreadable` | none | 3 | A session on this machine names a replacement that isn't here, the replacement's answer can't be verified here, or the replacements lead back to one another (the message says which) | Answer on the machine that holds the replacement; read an answer that can't be verified here on the machine that recorded it; when the replacements lead back to one another, raise the question anew |
 
 ---
 

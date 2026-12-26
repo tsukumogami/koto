@@ -795,7 +795,10 @@ to an id-shaped value, and both say so.
   `--superseded-by`) is refused once a replacement has a person's answer, and when the replacement
   was withdrawn or reversed, was answered or settled by a session and would refuse the answer
   itself, asks something else or doesn't name the question it replaced. Each refusal exits 2,
-  except that a replacement koto can't read exits 3 with `replacement_unreadable`.
+  except that one for a replacement koto can't read exits 3 with `replacement_unreadable`:
+  a session on this machine names it, but it isn't here or its answer can't be verified
+  here. koto learns of a replacement from the session that made it. When that session isn't
+  on this machine, koto can't tell that the question was replaced.
 - **R77.** A question's raiser closes it itself with `koto decisions answer --outcome withdrawn`
   or `--outcome settled`, recorded `--in` the raising session, matched by session id, or a session
   continuing it, with a session decider. A withdrawal needs a reason and takes no evidence. A
