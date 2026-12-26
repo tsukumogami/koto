@@ -1046,6 +1046,19 @@ fn an_untyped_questions_item_keeps_every_field_it_carried_before() {
     env.escalate("lead", "old", "person:owner");
     let mut item = env.scoped("owner", "lead")["items"][0].clone();
     let mut element = env.open_at("lead")[0].clone();
+    // `raised_in` differs per machine and per home, so its shape is checked
+    // here and the value taken out: the machine's name and a home id.
+    let machine = item["machine"].clone();
+    assert!(machine.is_string(), "{item}");
+    for read in [&mut item, &mut element] {
+        let raised_in = read.as_object_mut().unwrap().remove("raised_in").unwrap();
+        let home_id = raised_in["home_id"].as_str().unwrap().to_string();
+        assert!(
+            home_id.len() == 32 && home_id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{raised_in}"
+        );
+        assert_eq!(raised_in, json!({"home_id": home_id, "machine": machine}));
+    }
     for volatile in ["identity", "age_seconds", "machine"] {
         item.as_object_mut().unwrap().remove(volatile);
     }
@@ -1053,8 +1066,10 @@ fn an_untyped_questions_item_keeps_every_field_it_carried_before() {
         element.as_object_mut().unwrap().remove(volatile);
     }
     let owner = json!({"typed": true, "kind": "person", "handle": "owner"});
-    // Recorded from the read before this change, volatile fields aside;
-    // the item adds `need` and `recipient` and nothing else.
+    // Recorded from the read before typed needs, volatile fields aside. The
+    // only additions are the item's `need` and `recipient`, and where the
+    // question was raised, on both: `raised_in`, checked above, and
+    // `raised_in_this_home`.
     let mut recorded_item = json!({
         "anomalies": [], "key": null, "kind": "open", "links": [],
         "need_kind": "ask", "question": "what about old?", "raised_by": "lead",
@@ -1063,11 +1078,13 @@ fn an_untyped_questions_item_keeps_every_field_it_carried_before() {
     });
     recorded_item["need"] = json!("decision");
     recorded_item["recipient"] = owner.clone();
+    recorded_item["raised_in_this_home"] = json!(true);
     assert_eq!(item, recorded_item);
     let recorded_element = json!({
         "addressee": owner, "addressees": [owner], "need": "decision",
         "need_kind": "ask", "question": "old", "recipient": owner,
         "relation": "raised", "text": "what about old?",
+        "raised_in_this_home": true,
     });
     assert_eq!(element, recorded_element);
 }
