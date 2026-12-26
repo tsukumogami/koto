@@ -5271,7 +5271,8 @@ impl CloudBackend {
     /// carries the marker for as long as it lives, and another home may have
     /// ticked `id` since. So it only takes the id out. The record goes to
     /// the bucket with the tick's own flush, which puts the ticking home's
-    /// in.
+    /// in. When another command sends the batch before that, it goes up
+    /// without one, until the tick next writes and sends that.
     fn ticking_home_id(&self, id: &str) -> Option<Option<String>> {
         if let Some(home_id) = crate::home_id::carried(id) {
             return Some(home_id);
