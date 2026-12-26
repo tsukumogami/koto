@@ -5076,7 +5076,8 @@ impl CloudBackend {
         self.local.session_dir(id).join("version.json")
     }
 
-    /// Read the local SessionVersion, creating it if it doesn't exist.
+    /// Read the local SessionVersion, creating it if it doesn't exist. A
+    /// new one names no home: nothing here says which one ran the session.
     fn load_or_create_local_version(
         &self,
         id: &str,
@@ -5252,14 +5253,39 @@ impl CloudBackend {
             // owed with it, for the settle that pushes the write.
             owed::mark(&self.local.session_dir(id), OwedClass::VersionRecord)?;
         }
-        // Only the session a `koto next` ticks takes this home's id, or
-        // loses the one it had when this home has none to write.
-        if let Some(home_id) = crate::home_id::carried(id) {
+        if let Some(home_id) = self.ticking_home_id(id) {
             local.home_id = home_id;
         }
         local.version += 1;
         local.save(&path)?;
         Ok(())
+    }
+
+    /// The `home_id` that `id`'s version record takes with a write of this
+    /// process: the ticking home's when this is the `koto next` on `id` or a
+    /// command it runs, `Some(None)` when that home has none to write, and
+    /// `None` when the record keeps what it has, as it does for every other
+    /// command.
+    ///
+    /// The tick's id is the one [`crate::home_id::carry`] read. A command it
+    /// runs is another process and often the first to write, so it reads the
+    /// id itself; it makes none and says nothing, which the tick has done.
+    /// Its `HOME` is the one recorded when the session was created. Where
+    /// that isn't the tick's, the command writes another store than the tick
+    /// (`KOTO_SESSIONS_BASE` names the tick's), and the home of that store
+    /// didn't run the session, so its record names none.
+    fn ticking_home_id(&self, id: &str) -> Option<Option<String>> {
+        if let Some(home_id) = crate::home_id::carried(id) {
+            return Some(home_id);
+        }
+        if reentrancy::is_tick_process() || !self.is_own_tick(id) {
+            return None;
+        }
+        let tick_store = std::env::var_os("KOTO_SESSIONS_BASE");
+        if tick_store.is_some_and(|dir| Path::new(&dir) != self.local_base_dir()) {
+            return Some(None);
+        }
+        Some(crate::home_id::here().usable().map(str::to_string))
     }
 
     /// Treat what `id`'s bucket holds as unknown for the rest of this
@@ -5956,6 +5982,17 @@ impl CloudBackend {
         let _version_lock = self.lock_version(id)?;
         let version_path = self.local_version_path(id);
         let mut local = self.load_or_create_local_version(id)?;
+        // The tick's own flush names its home whatever wrote the record
+        // before. Any later command that sends the batch passes on what the
+        // record holds: its home needn't be the one that ticked. Saved before
+        // the bucket is asked, so a flush that fails leaves it for that
+        // command.
+        if let Some(home_id) = crate::home_id::carried(id) {
+            if local.home_id != home_id {
+                local.home_id = home_id;
+                local.save(&version_path)?;
+            }
+        }
         // An open batch holds writes the bucket lacks, so this side moved
         // past its base whether or not the batch's first write got its
         // increment to disk (reading or saving the local version can fail
@@ -6132,7 +6169,22 @@ impl CloudBackend {
     /// session's location without pulling it
     /// ([`CloudBackend::check_located_to_replace`]): a pull would flush an
     /// open batch first, and meet the very conflict this settles.
+    ///
+    /// The version record keeps the `home_id` of the side that wins: that
+    /// home ran the copy that stays. Without one there, or with a record
+    /// that can't be read, it names none.
     pub fn resolve_conflict(&self, id: &str, keep: &str) -> anyhow::Result<()> {
+        self.keep_side(id, keep, None)
+    }
+
+    /// [`CloudBackend::resolve_conflict`], with the `home_id` the version
+    /// record takes instead of the winning side's when `home_id` is given.
+    fn keep_side(
+        &self,
+        id: &str,
+        keep: &str,
+        home_id: Option<Option<String>>,
+    ) -> anyhow::Result<()> {
         use crate::session::version::{get_or_create_machine_id, resolved_version, SessionVersion};
 
         // Not the bucket's marker: `--keep local` is how a source pushes its
@@ -6181,10 +6233,8 @@ impl CloudBackend {
 
         let machine_id = get_or_create_machine_id()?;
         let mut new_version = resolved_version(&local, &remote, &machine_id);
-        // `here`, not `ensure`: `koto session resolve` settles a conflict and
-        // makes no id for the home. With none to write the field goes, and
-        // nothing is said about it.
-        new_version.home_id = crate::home_id::here().usable().map(str::to_string);
+        let winner = if keep == "local" { local } else { remote };
+        new_version.home_id = home_id.unwrap_or(winner.home_id);
 
         match keep {
             "local" => {
@@ -6221,9 +6271,13 @@ impl CloudBackend {
     /// another host imported is refused. The whole-session push fails on a
     /// failed or refused state upload, and this checks once more that the
     /// bucket ends up with the local state file byte for byte.
+    ///
+    /// The version record names this home: the session was only in its own
+    /// store. The caller made the id when there was none.
     pub fn adopt_local_copy(&self, id: &str) -> anyhow::Result<()> {
         self.check_not_migrated_to_write(id)?;
-        self.resolve_conflict(id, "local")?;
+        let home_id = crate::home_id::here().usable().map(str::to_string);
+        self.keep_side(id, "local", Some(home_id))?;
         let local = self
             .read_local_state_bytes(id)
             .ok_or_else(|| anyhow::anyhow!("session '{id}' has no local state file"))?;
@@ -7649,6 +7703,9 @@ impl CloudBackend {
         // The session starts here with a record at version 0, so a bucket
         // record ahead of it later is one this host's copy doesn't derive
         // from, a conflict, rather than one a host with no record adopts.
+        //
+        // It names this home, by the id there is: the command that starts a
+        // session made one before it came here.
         if fresh && !self.local_version_path(id).exists() {
             if let Err(e) = crate::session::version::get_or_create_machine_id().and_then(|m| {
                 let mut version = crate::session::version::SessionVersion::new(m);

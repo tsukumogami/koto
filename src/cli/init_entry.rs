@@ -1097,7 +1097,7 @@ fn adopt_into_cloud(
     let Backend::Cloud(cloud) = backend else {
         unreachable!("only a cloud caller adopts a local session")
     };
-    // The upload writes the version record, and takes the id there is.
+    // The upload names this home in the version record, by the id there is.
     crate::home_id::ensure();
     if let Err(e) = cloud.adopt_local_copy(name) {
         fail(e);

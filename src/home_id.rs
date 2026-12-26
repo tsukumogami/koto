@@ -10,11 +10,15 @@
 //! of its own.
 //!
 //! `koto init`, `koto next`, `koto session import` and raising a question
-//! make the id when there is none ([`ensure`]). `koto session resolve`,
-//! `koto session start` and `koto session anchor open` write the one there
-//! is and never make it, and a command that only reads doesn't either
-//! ([`here`]). An id that can't be made or read never fails a command: what
-//! it writes carries no id.
+//! make the id when there is none ([`ensure`]). `koto session start` and
+//! `koto session anchor open` write the one there is and never make it, and
+//! a command that only reads doesn't either ([`here`]). An id that can't be
+//! made or read never fails a command: what it writes carries no id.
+//!
+//! In a session's version record the id may be missing, but it is never
+//! that of a home other than the last one to run the session. So only a
+//! `koto next`, with the commands it runs, puts it into an existing record;
+//! `koto session resolve` keeps the winning side's.
 //!
 //! The id proves nothing. Anyone who can write the file can write any value
 //! into it, a copy of a whole disk brings the system's identifier along and
@@ -177,8 +181,9 @@ pub fn ensure() -> Option<String> {
 static CARRIED: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 
 /// Mark `session` as the one this command ticks, making the home's id when
-/// it has none. Every other command that counts a write in a session's
-/// version record leaves the id there as it is.
+/// it has none. The commands the tick runs are processes of their own and
+/// read the id themselves; every other command that counts a write in a
+/// session's version record leaves the id there as it is.
 pub fn carry(session: &str) {
     let home_id = ensure();
     *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((session.to_string(), home_id));
