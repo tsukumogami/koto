@@ -114,6 +114,56 @@ impl Host {
         self.ok(&["next", name, "--with-data", r#"{"choice":"stay"}"#])
     }
 
+    /// Put a new, empty home on machine `machine` where this one was, as on
+    /// two machines whose homes have the same path: a session's commands
+    /// run with the `HOME` recorded at its creation, which is then the
+    /// ticking home on either. The id of the home that was here.
+    fn replaced_by(&mut self, machine: &str) -> String {
+        let id = self.id();
+        let home = &self.home.home;
+        std::fs::rename(home, home.with_file_name("home-before")).unwrap();
+        std::fs::create_dir(home).unwrap();
+        self.home.machine = machine.to_string();
+        id
+    }
+
+    /// Start `name` from a template whose first state runs a command that
+    /// writes into the session.
+    fn init_writing(&self, name: &str) {
+        // A command gets none of the test's variables from the tick.
+        let writes = format!(
+            "  start:\n    default_action:\n      command: \"date +%s%N > made.txt; \
+             KOTO_TEST_SYSTEM_ID='{}' koto context add {name} made.txt --from-file made.txt\"\n",
+            self.system
+        );
+        let path = self.home.ws.join("writing.md");
+        std::fs::write(&path, WORK.replacen("  start:\n", &writes, 1)).unwrap();
+        self.ok(&["init", name, "--template", path.to_str().unwrap()]);
+    }
+
+    fn state_key(&self, name: &str) -> String {
+        let prefix = workspace_prefix(&self.home.ws);
+        format!("{prefix}/{name}/koto-{name}.state.jsonl")
+    }
+
+    /// Take `execution_dir` out of the header of `name`'s log, here and in
+    /// the bucket: a session from before koto recorded it.
+    fn forget_execution_dir(&self, s3: &FakeS3, name: &str) {
+        let key = self.state_key(name);
+        let log = String::from_utf8(s3.object(&key).expect("no log in the bucket")).unwrap();
+        let (header, events) = log.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(header).unwrap();
+        assert!(header
+            .as_object_mut()
+            .unwrap()
+            .remove("execution_dir")
+            .is_some());
+        let log = format!("{header}\n{events}");
+        let session = self.root().join("sessions").join(name);
+        std::fs::write(session.join(format!("koto-{name}.state.jsonl")), &log).unwrap();
+        s3.put(&key, log.as_bytes());
+    }
+
     fn root(&self) -> PathBuf {
         self.home.home.join(".koto")
     }
@@ -580,6 +630,139 @@ fn only_a_next_moves_the_id_to_another_home() {
     assert_eq!(b.local_version("s")["home_id"], b.id());
 }
 
+/// How another home comes to tick a session of `a` with a write that isn't
+/// the tick's ordinary first one.
+const FIRST_WRITES: [&str; 2] = ["the state's command", "the folder adoption"];
+
+/// A session `s` that home `a` ticked last, now at a new home at the same
+/// path whose next tick begins with `first_write`. The host and `a`'s id.
+fn at_another_home(s3: &FakeS3, first_write: &str) -> (Host, String) {
+    let mut h = Host::new(s3, "a");
+    if first_write == "the state's command" {
+        h.init_writing("s");
+        h.ok(&["next", "s"]);
+    } else {
+        h.init("s");
+        h.next("s");
+        h.forget_execution_dir(s3, "s");
+    }
+    let a = h.replaced_by("b");
+    assert_eq!(h.bucket_version(s3, "s")["home_id"], json!(a));
+    (h, a)
+}
+
+/// A state's command that writes into its own session counts that write
+/// before the tick counts one. The record names the ticking home.
+#[test]
+fn a_tick_whose_command_writes_first_names_its_home() {
+    let s3 = FakeS3::start(BUCKET);
+    let (h, a) = at_another_home(&s3, "the state's command");
+    std::fs::remove_file(h.home.ws.join("made.txt")).unwrap();
+    h.ok(&["next", "s"]);
+    // The command ran, and its write went up.
+    let made = std::fs::read(h.home.ws.join("made.txt")).unwrap();
+    let key = format!("{}/s/ctx/made.txt", workspace_prefix(&h.home.ws));
+    assert_eq!(s3.object(&key), Some(made));
+    assert_ne!(h.id(), a);
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id());
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+}
+
+/// A session with no recorded folder takes the one it is ticked from, which
+/// is written before anything else of the tick. The record names the
+/// ticking home.
+#[test]
+fn a_tick_that_adopts_its_folder_names_its_home() {
+    let s3 = FakeS3::start(BUCKET);
+    let (h, a) = at_another_home(&s3, "the folder adoption");
+    h.ok(&["next", "s"]);
+    let log = String::from_utf8(s3.object(&h.state_key("s")).unwrap()).unwrap();
+    assert!(log.contains("execution_anchor_adopted"), "{log}");
+    assert_ne!(h.id(), a);
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id());
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+}
+
+/// A tick whose push failed, or that was killed before it, leaves its writes
+/// to the next command. That one sends the ticking home's id on, whatever
+/// the tick began with.
+#[test]
+fn a_push_made_up_later_names_the_home_that_ticked() {
+    for first_write in FIRST_WRITES {
+        for killed in [true, false] {
+            let case = format!("{first_write}, killed: {killed}");
+            let s3 = FakeS3::start(BUCKET);
+            let (h, a) = at_another_home(&s3, first_write);
+            let out = if killed {
+                h.run_env(&[("KOTO_TEST_PUSH_FAULT", "before_push")], &["next", "s"])
+            } else {
+                s3.fail("PUT", &h.version_key("s"), 500);
+                h.run(&["next", "s"])
+            };
+            assert_ne!(out.code, Some(0), "{case}\n{}", out.stdout);
+            s3.clear_faults();
+            assert_eq!(h.bucket_version(&s3, "s")["home_id"], json!(a), "{case}");
+            assert_eq!(h.local_version("s")["home_id"], h.id(), "{case}");
+
+            let note = h.home.ws.join("note.txt");
+            std::fs::write(&note, "note").unwrap();
+            let note = note.to_str().unwrap();
+            h.ok(&["context", "add", "s", "note.txt", "--from-file", note]);
+            assert_ne!(h.id(), a, "{case}");
+            assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id(), "{case}");
+            assert_eq!(h.local_version("s")["home_id"], h.id(), "{case}");
+        }
+    }
+}
+
+/// A session's command runs with the `HOME` recorded when it was created.
+/// Ticked under another one on the same machine, it writes into a store the
+/// tick doesn't use, and the record there names no home: its own didn't run
+/// the session.
+#[test]
+fn a_command_that_writes_another_store_than_its_tick_names_no_home() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    a.init_writing("s");
+    a.ok(&["next", "s"]);
+    assert_eq!(a.local_version("s")["home_id"], a.id());
+    let before = a.local_version("s")["version"].as_u64().unwrap();
+    let b = a.beside(&s3, "b");
+    b.ok(&["next", "s"]);
+    assert_eq!(b.local_version("s")["home_id"], b.id());
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], b.id());
+    let left = a.local_version("s");
+    assert!(left["version"].as_u64().unwrap() > before, "{left}");
+    assert!(left.get("home_id").is_none(), "{left}");
+}
+
+/// Nobody runs a finished session any more, so the home that finished it
+/// stays the one its record names. A `next` in another home answers `done`
+/// and sends no request that writes.
+#[test]
+fn a_finished_session_keeps_the_id_of_the_home_that_finished_it() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    let go = r#"{"choice":"go"}"#;
+    h.ok(&["next", "s", "--with-data", go, "--no-cleanup"]);
+    let a = h.replaced_by("b");
+    let record = h.bucket_version(&s3, "s");
+    assert_eq!(record["home_id"], json!(a));
+    s3.clear_requests();
+    for _ in 0..2 {
+        let out = h.ok(&["next", "s", "--no-cleanup"]).json();
+        assert_eq!(out["action"], "done", "{out}");
+    }
+    let wrote: Vec<_> = s3
+        .requests()
+        .into_iter()
+        .filter(|r| r.method != "GET" && r.method != "HEAD")
+        .collect();
+    assert!(wrote.is_empty(), "{wrote:?}");
+    assert_eq!(h.bucket_version(&s3, "s"), record);
+}
+
 /// `text` without what differs between two runs of the same commands: the
 /// scratch folder's path, the endpoint's address, the workspace's prefix,
 /// session ids and times. Version numbers stay in: they have to agree.
@@ -658,7 +841,12 @@ fn rewind_leaves_the_id() {
     assert_eq!(a.bucket_version(&s3, "s")["home_id"], b.id());
 }
 
-/// Leave `h`'s session `s` in conflict: both sides moved on from one base.
+/// The homes [`diverge`] has each side name.
+const LOCAL_SIDE: &str = "11111111111111111111111111111111";
+const REMOTE_SIDE: &str = "22222222222222222222222222222222";
+
+/// Leave `h`'s session `s` in conflict: both sides moved on from one base,
+/// each in a home of its own.
 fn diverge(h: &Host, s3: &FakeS3) {
     let mut local = h.local_version("s");
     let version = local["version"].as_u64().unwrap();
@@ -667,9 +855,8 @@ fn diverge(h: &Host, s3: &FakeS3) {
     local["last_sync_base"] = json!(version);
     remote["version"] = json!(version + 2);
     remote["last_sync_base"] = json!(version + 2);
-    for record in [&mut local, &mut remote] {
-        record["home_id"] = json!("ffffffffffffffffffffffffffffffff");
-    }
+    local["home_id"] = json!(LOCAL_SIDE);
+    remote["home_id"] = json!(REMOTE_SIDE);
     std::fs::write(h.version_path("s"), local.to_string()).unwrap();
     s3.put(&h.version_key("s"), remote.to_string().as_bytes());
 }
@@ -791,29 +978,42 @@ fn attaching_a_local_session_makes_the_id() {
     assert_eq!(h.local_version("s")["home_id"], h.id());
 }
 
-/// Both `--keep` forms of `resolve` write this home's id, or none when the
-/// home has none: they never make one.
+/// `resolve` keeps the id of the side that wins, not the one of the home it
+/// is run in, and makes none. A side with none, or with a record koto can't
+/// read, leaves the field out.
 #[test]
-fn resolve_writes_the_id_there_is() {
-    for keep in ["local", "remote"] {
-        let s3 = FakeS3::start(BUCKET);
-        let h = Host::new(&s3, "a");
-        h.init("s");
-        h.next("s");
-        diverge(&h, &s3);
+fn resolve_keeps_the_id_of_the_side_that_wins() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    h.next("s");
+    std::fs::remove_file(h.file()).unwrap();
+    let resolve = |keep: &str| {
         h.ok(&["session", "resolve", "s", "--keep", keep]);
-        assert_eq!(h.local_version("s")["home_id"], h.id(), "{keep}");
-        assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id(), "{keep}");
+        let kept = h.bucket_version(&s3, "s");
+        assert_eq!(h.local_version("s"), kept, "{keep}");
+        kept.get("home_id").cloned()
+    };
+    for (keep, id) in [("local", LOCAL_SIDE), ("remote", REMOTE_SIDE)] {
+        diverge(&h, &s3);
+        assert_eq!(resolve(keep), Some(json!(id)), "{keep}");
 
-        std::fs::remove_file(h.file()).unwrap();
         diverge(&h, &s3);
-        h.ok(&["session", "resolve", "s", "--keep", keep]);
-        assert!(
-            h.bucket_version(&s3, "s").get("home_id").is_none(),
-            "{keep}"
-        );
-        assert_eq!(h.stored(), None, "{keep}");
+        if keep == "local" {
+            let mut record = h.local_version("s");
+            record.as_object_mut().unwrap().remove("home_id");
+            std::fs::write(h.version_path("s"), record.to_string()).unwrap();
+        } else {
+            let mut record = h.bucket_version(&s3, "s");
+            record.as_object_mut().unwrap().remove("home_id");
+            s3.put(&h.version_key("s"), record.to_string().as_bytes());
+        }
+        assert_eq!(resolve(keep), None, "{keep}");
     }
+    diverge(&h, &s3);
+    s3.put(&h.version_key("s"), b"not a record");
+    assert_eq!(resolve("remote"), None);
+    assert_eq!(h.stored(), None);
 }
 
 /// `resolve --children` leaves a child's record as it is, the id included.
@@ -840,7 +1040,11 @@ fn resolve_leaves_a_childs_record() {
             "--children",
             children,
         ]);
-        assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id(), "{children}");
+        assert_eq!(
+            h.bucket_version(&s3, "s")["home_id"],
+            LOCAL_SIDE,
+            "{children}"
+        );
         assert_eq!(h.local_version("c"), child, "{children}");
         assert_eq!(h.bucket_version(&s3, "c"), child, "{children}");
     }
