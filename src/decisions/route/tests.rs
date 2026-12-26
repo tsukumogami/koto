@@ -884,6 +884,16 @@ impl Elsewhere {
         fleet::closed_key(PREFIX, &self.anchor.name)
     }
 
+    /// Plant the anchor's close marker, naming `session_id`.
+    fn put_marker(&self, session_id: &str) {
+        let marker = serde_json::json!({
+            "v": 1, "anchor_session_id": session_id, "machine": "far",
+            "at": "2026-12-01T00:00:00Z",
+        });
+        self.s3
+            .put(&self.marker_key(), marker.to_string().as_bytes());
+    }
+
     fn read(&self) -> Result<Option<Seen>, String> {
         StoreReads::new(&self.backend).read(&self.anchor)
     }
@@ -921,12 +931,17 @@ fn an_open_anchor_elsewhere_is_read_without_fetching_what_isnt_there() {
 #[test]
 fn an_anchor_elsewhere_has_ended_by_its_close_marker() {
     let far = Elsewhere::new();
-    let marker = serde_json::json!({
-        "v": 1, "anchor_session_id": "sid-far", "machine": "far",
-        "at": "2026-12-01T00:00:00Z",
-    });
-    far.s3.put(&far.marker_key(), marker.to_string().as_bytes());
+    far.put_marker("sid-far");
     assert!(far.ended());
+}
+
+/// A marker left by an earlier anchor of the same name says nothing about
+/// this one.
+#[test]
+fn an_anchor_elsewhere_isnt_ended_by_another_sessions_close_marker() {
+    let far = Elsewhere::new();
+    far.put_marker("sid-earlier");
+    assert!(!far.ended());
 }
 
 #[test]
