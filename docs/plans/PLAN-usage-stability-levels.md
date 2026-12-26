@@ -201,70 +201,76 @@ The PRD's sample workflow, run in a throwaway home with a key once with nothing 
 ## Implementation Sequence
 
 Steps 1 to 12 run in order and need nothing that isn't on `main` today. Steps 5, 6
-and 7 don't need each other, and step 7 needs no other step. Step 13 waits for other
-changes, described next, and step 14 can go before it. Step 15 is last.
+and 7 don't need each other, and step 7 needs no other step. Step 13 waits for
+other changes, described next, and step 14 can go before it. Step 15 is last.
 
-Step 3 and the later ones are one line each. The plan's owner details each when the
-step before it is done, from what that step showed, and takes its criteria from the
-PRD's list and from the deliverables of the design's phases. Three things can change
-a later step. If an older koto in step 5 behaves otherwise than the design says from
-reading its code, the compiled form of step 1 has to change. If the limit in step 10
-can't be held, the design is changed first. And a tick that succeeds without a
-further event after a trial would break the way steps 8 and 9 write their records.
+Step 3 and the later ones are one line each. The plan's owner details each when
+the step before it is done, from what that step showed, and takes its criteria
+from the PRD's list and from the deliverables of the design's phases. Three things
+can change a later step. If an older koto in step 5 behaves otherwise than the
+design says from reading its code, the compiled form of step 1 has to change. If
+the limit in step 10 can't be held, the design is changed first. And a tick that
+succeeds without a further event after a trial would break the way steps 8 and 9
+write their records.
 
-**What step 13 waits for.** koto#1325, koto#1199 and koto#1319 land on `main` before
-this change; the first is there already. If koto#1332, and then koto#1331 and
-koto#1334, are ready at the same time, they go first too. `main` is merged into the branch before step 13 starts and
-again before the pull request. The way records are appended is settled only against
-a `main` that holds koto#1199, because that one changes how koto counts a command's own
-writes and reports a push that is owed.
+**What step 13 waits for.** koto#1325, koto#1199 and koto#1319 land on `main`
+before this change; the first is there already. If koto#1332, and then koto#1331
+and koto#1334, are ready at the same time, they go first too. `main` is merged
+into the branch before step 13 starts and again before the pull request. The way
+records are appended is settled only against a `main` that holds koto#1199,
+because that one changes how koto counts a command's own writes and reports a push
+that is owed.
 
-**What the other steps use until then.** Step 8 adds `append_event_with(held, event)`
-to the session trait. Each held record comes with the visit it was made on and its
-own time. The method returns the event's own result and says for each held record
-whether it was written, dropped or failed. A held record is handed over once,
-whatever the result. The default body calls today's
-`append_event` for each held record and then for the event, never drops one, and goes
-on to the event when a held record fails. Steps 8 to 12 call only that method. Their
-callers handle all three results from the start: a line goes into the local ledger
-only for a record that was written, which a test shows with a store that answers
-"dropped" and "failed". With the default body the records are there and in the right
-order, but one after the other. Step 13 overrides
-the method in the local and the cloud store and changes no caller, so its commit can
-be redone on a new `main` without touching another one. The change doesn't merge
-with the default body in use for either store: the first named test below fails
-with it, for each store.
+**What the other steps use until then.** Step 8 adds `append_event_with(held,
+event)` to the session trait. Each held record comes with the visit it was made on
+and its own time. The method returns the event's own result and says for each held
+record whether it was written, dropped or failed. A held record is handed over
+once, whatever the result. The default body calls today's `append_event` for each
+held record and then for the event, never drops one, and goes on to the event when
+a held record fails. Steps 8 to 12 call only that method. Their callers handle all
+three results from the start: a line goes into the local ledger only for a record
+that was written, which a test shows with a store that answers "dropped" and
+"failed". With the default body the records are there and in the right order, but
+one after the other. Step 13 overrides the method in the local and the cloud store
+and changes no caller, so its commit can be redone on a new `main` without
+touching another one. The change doesn't merge with the default body in use for
+either store: the first named test below fails with it, for each store.
 
 **What koto#1199 asks of step 13.** With it, a command that fails answers
-`push_owed` when it may have written something itself, and with a conflict also when
-it hasn't. It counts an append as its own write once, before the line goes in, and
-takes that back when the append is refused. It also counts every command of the
-workflow it starts, and every write request to the bucket that isn't the push of an
-older write. So step 13 has three
-things to keep:
+`push_owed` when it may have written something itself, and with a conflict also
+when it hasn't. It counts an append as its own write once, before the line goes
+in, and takes that back when the append is refused. It also counts every command
+of the workflow it starts, and every write request to the bucket that isn't the
+push of an older write. So step 13 has three things to keep:
 
-- The held records and the event are one append: one count, one mark for the bucket
-  and one write of one buffer. When that write fails, the log is cut back to where it
-  was and the event is written alone, with the next free sequence number. When the log
-  can't be cut back, the event isn't written and the append fails as one does today.
-- The three checks that can refuse an append (the session was superseded, is another
-  one under the same name, or belongs to another store) run before the
-  buffer is written, for the event and for each held record. An event that is refused
-  takes the held records with it. A `context_read` isn't refused by them, so a held
-  record that is refused is dropped and that event is still written. A record written ahead of a refused event would be in
-  the log while the command says it wrote nothing.
+- The held records and the event are one append: one count, one mark for the
+  bucket and one write of one buffer. When that write fails, the log is cut back
+  to where it was and the event is written alone, with the next free sequence
+  number. When the log can't be cut back, the event isn't written and the append
+  fails as one does today. When the write succeeds and only the sync to disk
+  fails, nothing is cut back or written again: the lines stay in the log, the
+  append returns the sync's error as it does today, it still counts as this
+  command's own write, and the held records are reported as failed.
+- The three checks that can refuse an append (the session was superseded, is
+  another one under the same name, or belongs to another store) run before the
+  buffer is written, for the event and for each held record. An event that is
+  refused takes the held records with it. A `context_read` isn't refused by them,
+  so a held record that is refused is dropped and that event is still written. A
+  record written ahead of a refused event would be in the log while the command
+  says it wrote nothing.
 - A trial's extraction command isn't counted as a started command. On `stable` it
   doesn't run, so counting it would turn the command's own error into `push_owed`
-  whenever another writer owes a push. One that a stable criterion needs is counted
-  as on `stable`. What such a command writes by itself isn't answered for; the guide
-  says that these commands must only read.
+  whenever another writer owes a push. One that a stable criterion needs is
+  counted as on `stable`. What such a command writes by itself isn't answered for;
+  the guide says that these commands must only read.
 
-One difference stays and is accepted. An extraction command that runs `koto context
-get` can put a `context_read` into the session's log, as it does today for a check
-that acts. If `koto next` then fails and that read can't be pushed, the line about the
-owed push appears on `experimental` and not on `stable`, and a conflict met by that
-push is the answer instead of the command's own error. The guide says so and advises
-a plain file for the command of an experimental criterion.
+One difference stays and is accepted. An extraction command that runs `koto
+context get` can put a `context_read` into the session's log, as it does today for
+a check that acts. If `koto next` then fails and that read can't be pushed, the
+line about the owed push appears on `experimental` and not on `stable`, and a
+conflict met by that push is the answer instead of the command's own error. The
+guide says so and advises a plain file for the command of an experimental
+criterion.
 
 A record that is dropped was never counted or marked, so a command that ends in an
 error after a trial answers as on `stable`.
@@ -277,44 +283,48 @@ error after a trial answers as on `stable`.
   agent. The trial's record is directly before the tick's own event, which is the
   transition or the record that the directive was shown, and carries the visit it
   was made on. The store counts one write and one hold of the log's lock for both.
-  The bucket gets them in one upload and as many requests as on `stable`. The upload
-  is then left unconfirmed in two ways: the bucket stored it and the reply was lost,
-  and it stored nothing. Each time `koto next` gives the same exit code and the same
-  answer as on `stable`, apart from times. After the bucket answers again and `koto
-  next` has run once more, the log here and the one in the bucket hold that event,
-  with its sequence number, once and that trial's record once. A tick that stops
-  again adds a new record that the directive was shown, as on `stable`.
-- `append_with_nothing_held_is_unchanged` compares an append with nothing held to a
-  fixture recorded from the commit before step 13 and kept in step 13's own commit,
-  for both stores: the bytes in the
-  log, the marks for what the bucket is owed, the requests and the order of the
-  locks, with times and ids made equal. It covers a tick's first append, a later one
-  and one whose upload fails.
-- `trial_record_is_dropped_when_another_process_ends_the_visit`: the
-  visit ends after the trial's call, while the tick waits for the log's lock. The log
-  holds no record of the trial, and the tick answers as on `stable`.
-- `held_record_that_cannot_be_written_leaves_the_event_alone`: the write
-  fails when part of the buffer is in the file. The log then has no part of a line,
-  the tick's own event is there with the next free sequence number, and `koto next`
-  answers as on `stable`. A second `koto next` reads the log and goes on. A log whose
-  last line had no newline is covered too.
+  The bucket gets them in one upload and as many requests as on `stable`. The
+  upload is then left unconfirmed in two ways: the bucket stored it and the reply
+  was lost, and it stored nothing. Each time `koto next` gives the same exit code
+  and the same answer as on `stable`, apart from times. After the bucket answers
+  again and `koto next` has run once more, the log here and the one in the bucket
+  hold that event, with its sequence number, once and that trial's record once. A
+  tick that stops again adds a new record that the directive was shown, as on
+  `stable`.
+- `append_with_nothing_held_is_unchanged` compares an append with nothing held to
+  a fixture recorded from the commit before step 13 and kept in step 13's own
+  commit, for both stores: the bytes in the log, the marks for what the bucket is
+  owed, the requests and the order of the locks, with times and ids made equal. It
+  covers a tick's first append, a later one and one whose upload fails.
+- `trial_record_is_dropped_when_another_process_ends_the_visit`: the visit ends
+  after the trial's call, while the tick waits for the log's lock. The log holds
+  no record of the trial, and the tick answers as on `stable`.
+- `held_record_that_cannot_be_written_leaves_the_event_alone`: the write fails
+  when part of the buffer is in the file. The log then has no part of a line, the
+  tick's own event is there with the next free sequence number, and `koto next`
+  answers as on `stable`. A second `koto next` reads the log and goes on. A log
+  whose last line had no newline is covered too. In a second case only the sync
+  fails: record and event are in the log once each, no line goes into the local
+  ledger, and `koto next` answers as it does on `stable` when that sync fails.
 - `failed_tick_answers_the_same_with_and_without_a_trial` runs in a cloud-backed
-  session that owes the bucket another writer's push, with a trial whose extraction
-  command runs, on `experimental` and on `stable`. Exit code,
-  answer and the line about the owed push are the same on both settings in each of
-  these cases:
-  - The command ends in an error before its next event, and has written nothing and
-    started no other command before. Both settings give the command's own error and
-    not `push_owed`. A marker file shows that the extraction command ran on
-    `experimental` only, and the log holds no record of the trial.
+  session that owes the bucket another writer's push, with a trial whose
+  extraction command runs, on `experimental` and on `stable`. Exit code, answer
+  and the line about the owed push are the same on both settings in each of these
+  cases:
+  - The command ends in an error before its next event, and has written nothing
+    and started no other command before. Both settings give the command's own
+    error and not `push_owed`. A marker file shows that the extraction command ran
+    on `experimental` only, and the log holds no record of the trial.
   - The same, but the tick's next event is refused, once for each of the three
     checks. The answer is the refusal.
   - A stable and an experimental criterion share the extraction command, and the
-    command ends in an error before its next event. Both settings answer `push_owed`.
+    command ends in an error before its next event. Both settings answer
+    `push_owed`.
   - The tick's event can't be written.
 
 If the first one can't be met on a `main` with koto#1199, step 13 stops and the
-reason goes to the plan's owner. No other way of writing the records is tried first.
+reason goes to the plan's owner. No other way of writing the records is tried
+first.
 
 **Expected size of the two riskiest parts.** These are estimates from reading the
 code, without blank lines and comments:
@@ -329,8 +339,8 @@ number, or when it needs a source file that isn't listed. The plan's owner is to
 what grew and why, and the work goes on only after an answer. A smaller first
 version is then one of the choices.
 
-**How the release note opens.** The changelog entry and the release note start with
-this text, before anything about the new setting:
+**How the release note opens.** The changelog entry and the release note start
+with this text, before anything about the new setting:
 
 > After this upgrade, automatic answers that act today stop acting. If you turned the
 > classifier on with `KOTO_DECIDER=auto` or `decider.mode = "auto"`, koto no longer
