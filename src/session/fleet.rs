@@ -281,7 +281,7 @@ pub mod reasons {
     pub const OTHER_SESSION: &str =
         "it is another session of that name: sessions are told apart by their id";
     pub const ANOTHER_COPY: &str =
-        "koto already took a session of that name from another place, and this copy may hold \
+        "a session of that name was already taken from another place, and this copy may hold \
          records that one lacks";
     pub const SESSION_ID: &str =
         "the id of the session that holds it couldn't be told: sessions are told apart by \
