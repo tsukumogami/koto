@@ -53,7 +53,7 @@ There are no `--state` or `--state-dir` flags. All commands take the workflow na
 
 ### The koto home's id
 
-Each koto root has a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. `koto init`, `koto next`, `koto session import` and raising a question make the id when the root has none; a command that only reads never does.
+Each koto root has a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. `koto init`, `koto next`, `koto session import` and raising a question make the id when the root has none; no other command does.
 
 `koto session dir --json` prints it. `home_id` is there when koto can use the id, and `home_id_state` always is:
 
@@ -65,14 +65,14 @@ Each koto root has a random id, so a question can say which koto home it was rai
 | `unreadable` | The file is damaged or can't be read, or the system gives no identifier now to compare the check with |
 | `copied` | The check belongs to another system: the root was copied here from another machine, or this machine's identifier changed |
 
-In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before and write no id; those that would have written it say so in one line on stderr, except `koto session resolve`, which leaves it out silently. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
+In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before and write no id; the four commands that make an id say so in one line on stderr. `koto session resolve`, `koto session start` and `koto session anchor open` also write the id when there is one, and leave it out silently when there isn't. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
 
 A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`.
 
 The id shows up in two places:
 
 - A question carries `raised_in`, see [decisions open](#decisions-open).
-- Under the cloud backend, a session's version record, `version.json`, has a `home_id`: the home that last created, ticked, imported or resolved the session. It lets a person see which home that was even when two machines share a name. Any other command leaves it as it is, and so does `koto session resolve --children` for the children. When one of those four runs in a home that has no id to write, the field is removed. An older koto drops it at its next `koto next`. koto decides nothing by it: a record that names another home changes no command's result.
+- Under the cloud backend, a session's version record, `version.json`, has a `home_id`: the home that last created, ticked, imported or resolved the session, or moved it from the local store into the bucket with `koto init --attach-live`. It lets a person see which home that was even when two machines share a name. Any other command leaves it as it is, and so does `koto session resolve --children` for the children. When one of these runs in a home that has no id to write, the field is removed. An older koto drops it the next time it writes to the session, and the next `koto next` of a koto that knows the field puts it back. koto decides nothing by it: a record that names another home changes no command's result.
 
 The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a disk cloned whole, since the copy has the same system identifier, nor a root copied between containers whose image carries the same `/etc/machine-id`.
 

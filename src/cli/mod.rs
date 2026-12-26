@@ -8101,11 +8101,13 @@ fn handle_next(
     // The tick is past its refusals of where it runs: its startup writes
     // go here, so a tick refused above wrote none of them.
     //
+    // First, before anything counts a write in the session's version
+    // record: the home's id, made now when there is none, goes in with it.
+    crate::home_id::carry(&name);
     // The running agent session holds what it ticks: a held-by link to
     // `KOTO_ANCHOR`, when that names an anchor (`anchor::hold` writes
     // nothing into an anchor or close session, which were refused above).
     // With `KOTO_ANCHOR` unset this reads nothing at all.
-    crate::home_id::carry(&name);
     session_anchor::hold_from_env(backend, &name, "next");
     // The id minted for this tick, written for its commands.
     backend.begin_tick(&name);

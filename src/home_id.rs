@@ -9,9 +9,12 @@
 //! `koto session new-home-id`, a command for a person, gives the copy one
 //! of its own.
 //!
-//! The first command that has to write the id makes it ([`ensure`]); a
-//! command that only reads never does ([`here`]). An id that can't be made
-//! or read never fails a command: what it writes carries no id.
+//! `koto init`, `koto next`, `koto session import` and raising a question
+//! make the id when there is none ([`ensure`]). `koto session resolve`,
+//! `koto session start` and `koto session anchor open` write the one there
+//! is and never make it, and a command that only reads doesn't either
+//! ([`here`]). An id that can't be made or read never fails a command: what
+//! it writes carries no id.
 //!
 //! The id proves nothing. Anyone who can write the file can write any value
 //! into it, a copy of a whole disk brings the system's identifier along and

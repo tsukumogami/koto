@@ -580,10 +580,30 @@ fn only_a_next_moves_the_id_to_another_home() {
     assert_eq!(b.local_version("s")["home_id"], b.id());
 }
 
-/// A record that names another home changes nothing any command answers.
+/// `text` without what differs between two runs of the same commands: the
+/// scratch folder's path, the endpoint's address, the workspace's prefix,
+/// session ids and times. Version numbers stay in: they have to agree.
+fn settled(h: &Host, text: &str) -> String {
+    let root = h.home.home.parent().unwrap().to_str().unwrap();
+    let mut text = text
+        .replace(root, "ROOT")
+        .replace(&h.home.endpoint, "ENDPOINT")
+        .replace(&workspace_prefix(&h.home.ws), "PREFIX");
+    for (pattern, name) in [
+        (r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "ID"),
+        (r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", "TIME"),
+    ] {
+        let pattern = regex::Regex::new(pattern).unwrap();
+        text = pattern.replace_all(&text, name).into_owned();
+    }
+    text
+}
+
+/// A record that names another home changes nothing any command answers:
+/// not its exit code, and not a word it prints.
 #[test]
 fn a_record_that_names_another_home_has_no_effect() {
-    let run = |other: bool| -> Vec<(Option<i32>, bool)> {
+    let run = |other: bool| -> Vec<(Option<i32>, String, String)> {
         let s3 = FakeS3::start(BUCKET);
         let h = Host::new(&s3, "a");
         h.init("s");
@@ -615,13 +635,11 @@ fn a_record_that_names_another_home_has_no_effect() {
         .map(|args| {
             name_another();
             let out = h.run(args);
-            (out.code, out.stderr.contains("home"))
+            (out.code, settled(&h, &out.stdout), settled(&h, &out.stderr))
         })
         .collect()
     };
-    let as_usual = run(false);
-    assert_eq!(run(true), as_usual);
-    assert!(as_usual.iter().all(|(_, said)| !said), "{as_usual:?}");
+    assert_eq!(run(true), run(false));
 }
 
 /// `rewind` leaves the id in the record; the `next` after it writes this
@@ -636,6 +654,8 @@ fn rewind_leaves_the_id() {
     b.ok(&["rewind", "s"]);
     assert_eq!(a.bucket_version(&s3, "s")["home_id"], a.id());
     assert_eq!(b.stored(), None);
+    b.next("s");
+    assert_eq!(a.bucket_version(&s3, "s")["home_id"], b.id());
 }
 
 /// Leave `h`'s session `s` in conflict: both sides moved on from one base.
@@ -652,6 +672,22 @@ fn diverge(h: &Host, s3: &FakeS3) {
     }
     std::fs::write(h.version_path("s"), local.to_string()).unwrap();
     s3.put(&h.version_key("s"), remote.to_string().as_bytes());
+}
+
+/// `init --attach-live` on a session the local store started moves it into
+/// the bucket, and makes the id for its version record when there is none.
+#[test]
+fn attaching_a_local_session_makes_the_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    let template = h.template();
+    let local = [("KOTO_SESSION_BACKEND", "local")];
+    let out = h.run_env(&local, &["init", "s", "--template", &template]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    std::fs::remove_file(h.file()).unwrap();
+    h.ok(&["init", "s", "--template", &template, "--attach-live"]);
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id());
+    assert_eq!(h.local_version("s")["home_id"], h.id());
 }
 
 /// Both `--keep` forms of `resolve` write this home's id, or none when the

@@ -6140,6 +6140,9 @@ impl CloudBackend {
 
         let machine_id = get_or_create_machine_id()?;
         let mut new_version = resolved_version(&local, &remote, &machine_id);
+        // `here`, not `ensure`: `koto session resolve` settles a conflict and
+        // makes no id for the home. With none to write the field goes, and
+        // nothing is said about it.
         new_version.home_id = crate::home_id::here().usable().map(str::to_string);
 
         match keep {
