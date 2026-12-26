@@ -106,9 +106,15 @@ impl Home {
     }
 
     fn look(&self, bucket: &Bucket, session: &str) -> Found {
+        self.look_under(bucket, session, &[PREFIX])
+    }
+
+    /// [`Home::look`], with a copy's place in one of `places`.
+    fn look_under(&self, bucket: &Bucket, session: &str, places: &[&str]) -> Found {
         let candidates = |name: &str| {
             let copy = self.folder(name).join(state_file_name(name));
-            Vec::from_iter(copy.exists().then(|| PREFIX.to_string()))
+            let places = if copy.exists() { places } else { &[] };
+            places.iter().map(|place| place.to_string()).collect()
         };
         Reader {
             store: bucket,
@@ -458,6 +464,73 @@ fn a_chain_this_host_has_copies_of_takes_no_request_more() {
     assert_eq!(found.session, "s-r3");
     assert_eq!(found.outcome, elsewhere(Some("b"), None));
     assert_eq!(requests(&bucket), ["list"]);
+}
+
+/// Two places of the store hold the log, and only the session's folder tells
+/// which one is its own. With one of them empty the other is.
+#[test]
+fn a_log_in_two_places_leaves_it_open_and_names_the_folder() {
+    let (bucket, a, _) = world(&[]);
+    let with_folder = |folder: &Path, lines: &[String]| {
+        let header = json!({
+            "schema_version": 1, "workflow": "s", "session_id": "id-s",
+            "execution_dir": folder,
+        });
+        format!("{header}\n{}\n", lines.join("\n")).into_bytes()
+    };
+    let places = [PREFIX, OTHER_PREFIX];
+    let other_key = log_key("s").replacen(PREFIX, OTHER_PREFIX, 1);
+    let gone = a.dir.path().join("gone");
+    for (folder, folder_is_here) in [(a.dir.path(), true), (gone.as_path(), false)] {
+        let log = with_folder(folder, &[start(Some("a")), step(Some((A, "a")))]);
+        a.write("s", &state_file_name("s"), &log);
+        bucket.put(&log_key("s"), log.clone());
+        bucket.objects.borrow_mut().remove(&other_key);
+        assert_eq!(a.look_under(&bucket, "s", &places).outcome, Outcome::Record);
+        bucket.put(&other_key, log);
+        let two_places = Unread::TwoPlaces {
+            session: "s".to_string(),
+            folder: folder.to_path_buf(),
+            folder_is_here,
+            course: Course::Ticks,
+        };
+        let found = a.look_under(&bucket, "s", &places);
+        assert_eq!(found.outcome, Outcome::Unread(two_places));
+    }
+}
+
+/// A newer session in two places is the one that counts and is named. The
+/// older one, which runs here by its own log, never decides instead.
+#[test]
+fn a_newer_session_in_two_places_isnt_decided_by_the_older_one() {
+    let (bucket, a, _) = world(&[]);
+    let places = [PREFIX, OTHER_PREFIX];
+    let header = json!({
+        "schema_version": 1, "workflow": "s-r2", "session_id": "id-s-r2",
+        "origin": {"anchor": a.dir.path()},
+    });
+    let newer = format!("{header}\n{}\n", step(None)).into_bytes();
+    a.write("s-r2", &state_file_name("s-r2"), &newer);
+    bucket.put(&log_key("s-r2"), newer.clone());
+    let other_key = log_key("s-r2").replacen(PREFIX, OTHER_PREFIX, 1);
+    bucket.put(&other_key, newer);
+    let older = [step(Some((A, "a"))), fence("s-r2", false)];
+    bucket.put(&log_key("s"), log("s", &older));
+    // Told of the newer one by the store's log, then by a copy here.
+    for has_copy in [false, true] {
+        if has_copy {
+            a.write("s", &state_file_name("s"), &log("s", &older));
+        }
+        let found = a.look_under(&bucket, "s", &places);
+        assert_eq!(found.session, "s-r2");
+        let two_places = Unread::TwoPlaces {
+            session: "s-r2".to_string(),
+            folder: a.dir.path().to_path_buf(),
+            folder_is_here: true,
+            course: Course::Ticks,
+        };
+        assert_eq!(found.outcome, Outcome::Unread(two_places));
+    }
 }
 
 /// The start of a newer session's log confirms its id and names its machine.

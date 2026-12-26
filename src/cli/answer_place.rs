@@ -11,7 +11,7 @@
 //! An answer a session gives itself, a settle and a withdrawal aren't a
 //! person's, and a local store has only one koto home: neither is checked.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -68,7 +68,7 @@ pub(super) fn refuse_if_elsewhere(command: &Command, started: Instant) {
         return;
     }
     let until = started + LIMIT - AFTER_REQUESTS;
-    let Ok(found) = look_up(&backend, &config, name, until) else {
+    let Ok(found) = look_up(&backend, &config, name, id, until) else {
         return;
     };
     if let Some(refusal) = refusal(&found, &ThisId::now()) {
@@ -194,6 +194,26 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
                 .to_string(),
             format!("Both copies may have changed: see {GUIDE}"),
         ),
+        Unread::TwoPlaces {
+            folder,
+            folder_is_here,
+            course,
+            ..
+        } => (
+            "its log is in two places of the store".to_string(),
+            in_its_folder(session, folder, *folder_is_here, *course),
+        ),
+        Unread::NoLog { raised_on } => (
+            "the question is on this machine, but the session's log is neither here nor in the \
+             store under this folder"
+                .to_string(),
+            format!(
+                "Answer on the machine where it runs, from the session's own folder{}",
+                raised_on.as_ref().map_or(String::new(), |machine| format!(
+                    ". The question was raised on machine '{machine}'"
+                ))
+            ),
+        ),
         Unread::TooFarBack { course } => (
             "koto didn't find its last step in the part of its log it read".to_string(),
             where_it_runs(session, *course),
@@ -249,6 +269,34 @@ fn where_it_runs(session: &str, course: Course) -> String {
         }
         Course::Anchor => "Answer on the machine where this agent session runs".to_string(),
     }
+}
+
+/// How to answer from the session's own folder, where koto knows which of two
+/// places in the store is the session's. It knows by the folder's path, so one
+/// made again will do, and every command from elsewhere is refused before.
+fn in_its_folder(session: &str, folder: &Path, is_here: bool, course: Course) -> String {
+    let folder = folder.display();
+    if is_here {
+        let mut way = format!("On the machine where it runs, go to {folder} and answer there");
+        if course == Course::Ticks {
+            way.push_str(&format!(
+                ", or run `koto next {session}` there once and then answer from any folder"
+            ));
+        }
+        return way;
+    }
+    let mut way = format!(
+        "There is no folder {folder} on this machine. If this is the machine where it runs, make \
+         that folder again, even an empty one, and answer there"
+    );
+    if course == Course::Ticks {
+        way.push_str(&format!(
+            ", or run `koto session update {session} --execution-dir <new folder>` there once and \
+             then answer from any folder"
+        ));
+    }
+    way.push_str(". If it runs on another machine, answer there, in that folder");
+    way
 }
 
 /// What follows a repair of this home's id: the steps before it name another
@@ -424,12 +472,25 @@ mod tests {
         let store = |class| Outcome::Unread(Unread::Store(class));
         let far = |course| Outcome::Unread(Unread::TooFarBack { course });
         let named = || Doubt::LogNamesAnother { name: "b".into() };
+        let two_places = |folder_is_here, course| {
+            Outcome::Unread(Unread::TwoPlaces {
+                session: "s".to_string(),
+                folder: PathBuf::from("/work"),
+                folder_is_here,
+                course,
+            })
+        };
+        let no_log = |raised_on: Option<&str>| {
+            let raised_on = raised_on.map(str::to_string);
+            Outcome::Unread(Unread::NoLog { raised_on })
+        };
         let next = "`koto next s`";
         let new_id = "`koto session new-home-id`";
+        let update = "`koto session update s --execution-dir <new folder>`";
         let local = "`koto session resolve s --keep local`";
         let remote = "`koto session resolve s --keep remote`";
-        let commands = [next, new_id, local, remote];
-        let (only_next, only_new_id) = ([next], [new_id]);
+        let commands = [next, new_id, update, local, remote];
+        let (only_next, only_new_id, only_update) = ([next], [new_id], [update]);
         let (only_local, only_remote) = ([local], [remote]);
         let (next_and_new_id, next_and_remote) = ([next, new_id], [next, remote]);
         type Row<'a> = (Outcome, &'a ThisId, &'a str, &'a [&'a str], &'a str);
@@ -476,6 +537,62 @@ mod tests {
                 "unreadable",
                 &[],
                 GUIDE,
+            ),
+            (
+                two_places(true, Ticks),
+                &ok,
+                "unreadable",
+                &only_next,
+                "go to /work and answer there, or run `koto next s` there once and then",
+            ),
+            (
+                two_places(true, Ended),
+                &ok,
+                "unreadable",
+                &[],
+                "go to /work and answer there",
+            ),
+            (
+                two_places(true, Anchor),
+                &ok,
+                "unreadable",
+                &[],
+                "go to /work and answer there",
+            ),
+            (
+                two_places(false, Ticks),
+                &ok,
+                "unreadable",
+                &only_update,
+                "no folder /work on this machine. If this is the machine where it runs",
+            ),
+            (
+                two_places(false, Ended),
+                &ok,
+                "unreadable",
+                &[],
+                "even an empty one, and answer there. If it runs on another machine",
+            ),
+            (
+                two_places(false, Anchor),
+                &ok,
+                "unreadable",
+                &[],
+                "even an empty one, and answer there. If it runs on another machine",
+            ),
+            (
+                no_log(Some("b")),
+                &ok,
+                "unreadable",
+                &[],
+                "own folder. The question was raised on machine 'b'",
+            ),
+            (
+                no_log(None),
+                &ok,
+                "unreadable",
+                &[],
+                "from the session's own folder",
             ),
             (far(Ticks), &ok, "unreadable", &only_next, "answer there"),
             (

@@ -7,6 +7,8 @@
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
+#[path = "support/host_session.rs"]
+mod host_session;
 #[path = "support/test_home.rs"]
 mod test_home;
 
@@ -374,7 +376,7 @@ fn run(
         PREFIX.to_string(),
     );
     let began = Instant::now();
-    let found = look_up(&backend, &config, "s", began + limit).unwrap();
+    let found = look_up(&backend, &config, "s", "000000000001", began + limit).unwrap();
     let took = began.elapsed();
     let requests = s3.requests().into_iter().map(|request| {
         assert!(matches!(request.method.as_str(), "GET"), "{request:?}");

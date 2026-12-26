@@ -19,7 +19,7 @@ mod koto_command;
 mod prompt_fixture;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -1007,5 +1007,202 @@ fn a_broken_version_record_names_no_command_when_the_store_has_more() {
         let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
         assert!(!message.contains("koto session resolve"), "{message}");
         assert!(message.contains(guide), "{message}");
+    }
+}
+
+/// Run `run` with `host`'s commands in `folder` instead of its own.
+fn in_folder<T>(host: &mut Host, folder: &Path, run: impl FnOnce(&Host) -> T) -> T {
+    let own = std::mem::replace(&mut host.home.ws, folder.to_path_buf());
+    let result = run(host);
+    host.home.ws = own;
+    result
+}
+
+/// Make `host`'s copy of `session` and the store's one that an older koto
+/// wrote: its header records no place in the store, and its steps no home.
+fn as_an_older_koto_wrote_it(s3: &FakeS3, host: &Host, session: &str) {
+    let dir = host.home.home.join(".koto/sessions").join(session);
+    let file = format!("koto-{session}.state.jsonl");
+    let log = std::fs::read_to_string(dir.join(&file)).unwrap();
+    let mut lines: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let store = lines[0]["origin"]["store"].as_object_mut().unwrap();
+    store.remove("prefix").expect("a recorded place");
+    for line in &mut lines {
+        let line = line.as_object_mut().unwrap();
+        line.remove("home_id");
+        line.remove("home_machine");
+    }
+    let old: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(dir.join(&file), &old).unwrap();
+    let own = fleet_home::workspace_prefix(&host.home.ws);
+    s3.put(&format!("{own}/{session}/{file}"), old.as_bytes());
+    synced_at(s3, host, session, &own);
+}
+
+/// Leave the log of `session` in two places of the store, as an older koto
+/// did when it ran the session's commands from two folders: `host` synced it
+/// last from the other one.
+fn in_two_places(s3: &FakeS3, host: &Host, session: &str) {
+    as_an_older_koto_wrote_it(s3, host, session);
+    let own = fleet_home::workspace_prefix(&host.home.ws);
+    let other = "00000000000000aa";
+    for key in s3.keys_under(&format!("{own}/{session}/")) {
+        let bytes = s3.object(&key).unwrap();
+        s3.put(&key.replacen(&own, other, 1), &bytes);
+    }
+    synced_at(s3, host, session, other);
+}
+
+/// Have `host`'s sync stamp say that it last synced the log it has now with
+/// the one under `prefix`.
+fn synced_at(s3: &FakeS3, host: &Host, session: &str, prefix: &str) {
+    let dir = host.home.home.join(".koto/sessions").join(session);
+    let file = format!("koto-{session}.state.jsonl");
+    let log = std::fs::read(dir.join(&file)).unwrap();
+    let key = format!("{prefix}/{session}/{file}");
+    let path = dir.join("cloud-sync.json");
+    let mut stamp: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    stamp["state_etag"] = json!(s3.etag_of(&key).unwrap().trim_matches('"'));
+    stamp["state_key"] = json!(key);
+    stamp["state_len"] = json!(log.len());
+    stamp["state_sha256"] = json!(fx::packet(&log).trim_start_matches("sha256:"));
+    std::fs::write(&path, stamp.to_string()).unwrap();
+}
+
+/// A log in two places of the store leaves the place open from any folder but
+/// the session's own. The refusal names that folder, where the answer can be
+/// given at once, and the `koto next` there that settles it for every folder.
+#[test]
+fn a_log_in_two_places_is_refused_until_the_session_s_own_folder_settles_it() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    let later = WAYS.map(|way| s.a.raise(way));
+    let there = s.a.raise(Way::Prompt);
+    // The first look at the directive is a step of its own.
+    s.a.ok(&["next", RAISER]);
+    in_two_places(&s.s3, &s.a, RAISER);
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let (s3, own) = (&s.s3, s.a.home.ws.display().to_string());
+    let message = in_folder(&mut s.a, elsewhere.path(), |a| {
+        a.cant_tell(s3, &s.asks, "unreadable")
+    });
+    assert_eq!(
+        message,
+        format!(
+            "koto can't tell where 'raiser' runs: its log is in two places of the store. Nothing \
+             was recorded. On the machine where it runs, go to {own} and answer there, or run \
+             `koto next raiser` there once and then answer from any folder"
+        )
+    );
+    s.a.records(&there, Way::Prompt);
+    s.a.ok(&["next", RAISER]);
+    in_folder(&mut s.a, elsewhere.path(), |a| {
+        for (ask, way) in later.iter().zip(WAYS) {
+            a.records(ask, way);
+        }
+    });
+}
+
+/// The folder a refusal names may be gone, or on another machine. The message
+/// says so. Made again, even empty, it takes the answer, and from there the
+/// session gets another folder.
+#[test]
+fn a_log_in_two_places_whose_folder_is_gone_says_what_to_do() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    let there = s.a.raise(Way::Typed);
+    in_two_places(&s.s3, &s.a, RAISER);
+    let own = s.a.home.ws.clone();
+    std::fs::remove_dir_all(&own).unwrap();
+    let new = tempfile::TempDir::new().unwrap();
+    let s3 = &s.s3;
+    let message = in_folder(&mut s.a, new.path(), |a| {
+        a.cant_tell(s3, &s.asks, "unreadable")
+    });
+    assert_eq!(
+        message,
+        format!(
+            "koto can't tell where 'raiser' runs: its log is in two places of the store. Nothing \
+             was recorded. There is no folder {} on this machine. If this is the machine where it \
+             runs, make that folder again, even an empty one, and answer there, or run `koto \
+             session update raiser --execution-dir <new folder>` there once and then answer from \
+             any folder. If it runs on another machine, answer there, in that folder",
+            own.display()
+        )
+    );
+    std::fs::create_dir(&own).unwrap();
+    s.a.records(&there, Way::Typed);
+    let to = new.path().to_str().unwrap();
+    s.a.ok(&["session", "update", RAISER, "--execution-dir", to]);
+    std::fs::remove_dir(&own).unwrap();
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    in_folder(&mut s.a, elsewhere.path(), |a| {
+        for (ask, way) in s.asks.iter().zip(WAYS) {
+            a.records(ask, way);
+        }
+    });
+}
+
+/// A session that has ended takes no `koto next`, so none is suggested. Its
+/// own folder still takes the answer.
+#[test]
+fn a_log_of_an_ended_session_in_two_places_sends_to_its_folder_alone() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    for _ in 0..2 {
+        s.a.next(RAISER, "go");
+    }
+    in_two_places(&s.s3, &s.a, RAISER);
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let (s3, own) = (&s.s3, s.a.home.ws.display().to_string());
+    let message = in_folder(&mut s.a, elsewhere.path(), |a| {
+        a.cant_tell(s3, &s.asks, "unreadable")
+    });
+    let end = format!("On the machine where it runs, go to {own} and answer there");
+    assert!(message.ends_with(&end), "{message}");
+    s.record_all(&s.a);
+}
+
+/// A question can be on a machine that lacks its session's log. With no log
+/// in the store under this folder either, nothing says where it runs.
+#[test]
+fn a_question_whose_session_s_log_is_nowhere_is_refused() {
+    let mut s = scene();
+    let dir = s.b.home.home.join(".koto/sessions").join(RAISER);
+    std::fs::remove_file(dir.join("koto-raiser.state.jsonl")).unwrap();
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    let s3 = &s.s3;
+    let message = in_folder(&mut s.b, elsewhere.path(), |b| {
+        b.cant_tell(s3, &s.asks, "unreadable")
+    });
+    assert_eq!(
+        message,
+        "koto can't tell where 'raiser' runs: the question is on this machine, but the session's \
+         log is neither here nor in the store under this folder. Nothing was recorded. Answer on \
+         the machine where it runs, from the session's own folder. The question was raised on \
+         machine 'a'"
+    );
+}
+
+/// The usual session has one place in the store, which its header records, or
+/// its folder tells when an older koto started it. Its questions are answered
+/// from any folder of its machine with no `koto next` before.
+#[test]
+fn a_session_in_one_place_is_answered_from_any_folder() {
+    for older in [false, true] {
+        let mut s = scene();
+        s.a.take(RAISER);
+        if older {
+            as_an_older_koto_wrote_it(&s.s3, &s.a, RAISER);
+        }
+        let elsewhere = tempfile::TempDir::new().unwrap();
+        in_folder(&mut s.a, elsewhere.path(), |a| {
+            for (ask, way) in s.asks.iter().zip(WAYS) {
+                a.records(ask, way);
+            }
+        });
     }
 }

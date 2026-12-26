@@ -21,10 +21,12 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::config::CloudConfig;
+use crate::decisions::body::DecisionBody;
 use crate::decisions::place::{
     by_home, by_two_signs, last_step, last_step_line, machine_named, Doubt, LastStep, Place,
     ThisHome, VersionRecord,
 };
+use crate::decisions::store;
 use crate::engine::persistence::{superseded_by_in_log, SupersedeFence};
 use crate::engine::supersede_chain::{newest_member, MAX_CHAIN_HOPS};
 use crate::session::anchor::ANCHOR_PREFIX;
@@ -134,8 +136,8 @@ pub struct Found {
 pub enum Outcome {
     /// It runs in this koto home, or nothing says where it runs.
     Record,
-    /// Neither this host nor the store's place for it holds it, or two places
-    /// do. The command's own checks refuse that.
+    /// Neither this host nor the store's place for it holds it, and the
+    /// question isn't here either. The command's own checks refuse that.
     NotFound,
     Elsewhere {
         /// As in [`Place::Elsewhere`].
@@ -173,6 +175,24 @@ pub enum Unread {
     /// The store's log has changed, and the copy here has a step koto didn't
     /// find in it.
     BothChanged,
+    /// Two places in the store hold its log, and nothing on this host says
+    /// which one is the session's.
+    TwoPlaces {
+        /// The session whose log it is: the one asked for, or a newer one
+        /// that carries it on.
+        session: String,
+        /// The folder it runs in. From there its place is known.
+        folder: PathBuf,
+        /// Whether this machine has that folder.
+        folder_is_here: bool,
+        course: Course,
+    },
+    /// The question is on this host, and its session's log is neither here
+    /// nor in the store where this host would look for it.
+    NoLog {
+        /// The machine the question was raised on, by its record.
+        raised_on: Option<String>,
+    },
 }
 
 impl Unread {
@@ -187,7 +207,9 @@ impl Unread {
             Unread::Doubt { .. }
             | Unread::TooFarBack { .. }
             | Unread::Log
-            | Unread::BothChanged => "unreadable",
+            | Unread::BothChanged
+            | Unread::TwoPlaces { .. }
+            | Unread::NoLog { .. } => "unreadable",
         }
     }
 }
@@ -209,8 +231,9 @@ pub enum Course {
     Anchor,
 }
 
-/// Look up where `session` runs, seen from this koto home, in the shared
-/// store `config` names. No request is waited for past `until`.
+/// Look up where `session`, which raised `question`, runs, seen from this
+/// koto home, in the shared store `config` names. No request is waited for
+/// past `until`.
 ///
 /// The look-up has a handle of the bucket for itself, since an end time once
 /// set cuts every later request of the handle, the command's own writes
@@ -219,6 +242,7 @@ pub fn look_up(
     backend: &CloudBackend,
     config: &CloudConfig,
     session: &str,
+    question: &str,
     until: Instant,
 ) -> anyhow::Result<Found> {
     let bucket = floor_bucket(config)?;
@@ -230,7 +254,32 @@ pub fn look_up(
         own_prefix: backend.own_prefix(),
         candidates: &|name| backend.local_home_candidates(name),
     };
-    Ok(reader.look(session))
+    let mut found = reader.look(session);
+    if found.outcome == Outcome::NotFound {
+        let folder = session_folder(backend.local_base_dir(), session);
+        if let Some(raised_on) = question_in(&folder, question) {
+            found.outcome = Outcome::Unread(Unread::NoLog { raised_on });
+        }
+    }
+    Ok(found)
+}
+
+/// The machine the question `id` was raised on, as far as its record tells,
+/// when the session folder `folder` holds it.
+fn question_in(folder: &Path, id: &str) -> Option<Option<String>> {
+    let listing = store::list_local(&folder.join("ctx"));
+    let question = listing
+        .found
+        .into_iter()
+        .find(|found| found.area == store::Area::Decisions && found.name == id)?;
+    let raised_on = question
+        .bytes
+        .and_then(Result::ok)
+        .and_then(|bytes| serde_json::from_slice::<DecisionBody>(&bytes).ok())
+        .and_then(|body| body.raised_in())
+        .map(|raised_in| raised_in.machine)
+        .filter(|name| crate::session::version::validate_machine_name(name).is_ok());
+    Some(raised_on)
 }
 
 /// Look-ups from one koto home in one store.
@@ -334,6 +383,9 @@ impl<S: Store> Reader<'_, S> {
         let mut asked =
             newest_member(self.sessions, session).unwrap_or_else(|| session.to_string());
         let outcome = self.follow(&mut asked).unwrap_or_else(Outcome::Unread);
+        if let Outcome::Unread(Unread::TwoPlaces { session, .. }) = &outcome {
+            asked.clone_from(session);
+        }
         Found {
             session: asked,
             outcome,
@@ -364,7 +416,7 @@ impl<S: Store> Reader<'_, S> {
 
     /// The session `name` and the end of its log, wherever this host's copy
     /// says its place is, else under `prefix`. `None` when it is neither there
-    /// nor here, and when two places hold it.
+    /// nor here.
     fn find(&self, name: &str, prefix: &str) -> Result<Option<(Member, Part)>, Unread> {
         let mut prefixes = (self.candidates)(name);
         let has_copy = !prefixes.is_empty();
@@ -377,7 +429,7 @@ impl<S: Store> Reader<'_, S> {
         }
         let holding = members.iter().filter(|m| m.log().is_some()).count();
         if holding > 1 {
-            return Ok(None);
+            return Err(self.two_places(&members));
         }
         let at = members.iter().position(|m| m.log().is_some()).unwrap_or(0);
         let member = members.swap_remove(at);
@@ -389,6 +441,29 @@ impl<S: Store> Reader<'_, S> {
         }
         let part = self.read_log(&member)?;
         Ok(Some((member, part)))
+    }
+
+    /// Why koto can't tell when more than one of `members`, a session's
+    /// possible places, holds its log. Only a copy here whose header names a
+    /// folder has more than one.
+    fn two_places(&self, members: &[Member]) -> Unread {
+        let member_and_copy = members.iter().find_map(|m| Some((m, m.local.as_ref()?)));
+        let Some((member, copy)) = member_and_copy else {
+            return Unread::Log;
+        };
+        let Some(folder) = folder_in_header(&copy.log) else {
+            return Unread::Log;
+        };
+        let part = Part {
+            bytes: copy.log.clone(),
+            whole: true,
+        };
+        Unread::TwoPlaces {
+            session: member.name.clone(),
+            folder_is_here: folder.is_dir(),
+            folder,
+            course: self.course(member, &part),
+        }
     }
 
     /// The session's own place, when `member` is only a pointer to it.
@@ -742,13 +817,20 @@ fn usable_name(name: &str) -> bool {
     validate_session_id(name).is_ok() && crate::discover::validate_workflow_name(name).is_ok()
 }
 
+fn header_of(log: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(log.split(|&b| b == b'\n').next()?).ok()
+}
+
 fn header_session_id(log: &[u8]) -> Option<String> {
-    let header = log.split(|&b| b == b'\n').next()?;
-    serde_json::from_slice::<serde_json::Value>(header)
-        .ok()?
-        .get("session_id")?
-        .as_str()
-        .map(str::to_string)
+    Some(header_of(log)?.get("session_id")?.as_str()?.to_string())
+}
+
+/// The folder the session runs in, by the same fields its place in the store
+/// is told from.
+fn folder_in_header(log: &[u8]) -> Option<PathBuf> {
+    let header = header_of(log)?;
+    let field = |pointer: &str| header.pointer(pointer)?.as_str().map(PathBuf::from);
+    field("/execution_dir").or_else(|| field("/origin/anchor"))
 }
 
 #[cfg(test)]
