@@ -198,6 +198,8 @@ struct State {
     received: u64,
     faults: Vec<Fault>,
     triggers: Vec<Trigger>,
+    /// Changes that wait for a chosen request: see [`FakeS3::put_in_turn`].
+    turns: Vec<Turn>,
     holds: Vec<Hold>,
     /// Holds that are never used up: see [`FakeS3::stall`].
     stalls: Vec<Hold>,
@@ -542,6 +544,96 @@ impl FakeS3 {
     }
 }
 
+// -- a key that changes, or starts to fail, at a chosen request --
+
+/// What happens to a key once a chosen request for it has been handled.
+#[derive(Debug, Clone)]
+enum TurnAct {
+    /// Store these bytes under the key; `None` removes the object.
+    Put(Option<Vec<u8>>),
+    /// Answer every later request of the same method for the key with this
+    /// status.
+    Fail(u16),
+}
+
+/// See [`FakeS3::put_in_turn`] and [`FakeS3::fail_later`].
+#[derive(Debug, Clone)]
+struct Turn {
+    method: String,
+    key: String,
+    /// How many more matching requests are handled before `act` happens.
+    left: usize,
+    act: TurnAct,
+}
+
+impl FakeS3 {
+    /// Change the object under `key` once per request: when the first
+    /// `method` request for exactly `key` from now on has been handled and
+    /// before it is answered, store the first of `copies` there, after the
+    /// second the second, and so on. `None` in `copies` removes the object.
+    /// A writer that is faster than the command every time looks like this.
+    pub fn put_in_turn(&self, method: &str, key: &str, copies: &[Option<Vec<u8>>]) {
+        for (at, copy) in copies.iter().enumerate() {
+            self.push_turn(method, key, at + 1, TurnAct::Put(copy.clone()));
+        }
+    }
+
+    /// Answer the next `handled` `method` requests for exactly `key` as
+    /// usual, and every one after them with `status`.
+    pub fn fail_later(&self, method: &str, key: &str, status: u16, handled: usize) {
+        self.push_turn(method, key, handled, TurnAct::Fail(status));
+    }
+
+    fn push_turn(&self, method: &str, key: &str, left: usize, act: TurnAct) {
+        lock(&self.state).turns.push(Turn {
+            method: method.to_string(),
+            key: key.to_string(),
+            left,
+            act,
+        });
+    }
+}
+
+/// Count `req` for every [`Turn`] it matches, and run, and forget, the ones
+/// whose request it is.
+fn take_turns(req: &Incoming, bucket: &str, state: &Mutex<State>) {
+    let Some((method, key)) = target(req, bucket) else {
+        return;
+    };
+    let mut st = lock(state);
+    let mut due = Vec::new();
+    st.turns.retain_mut(|t| {
+        if t.method != method || t.key != key {
+            return true;
+        }
+        t.left = t.left.saturating_sub(1);
+        if t.left == 0 {
+            due.push(t.act.clone());
+        }
+        t.left > 0
+    });
+    for act in due {
+        match act {
+            TurnAct::Put(Some(bytes)) => {
+                st.modified.insert(key.to_string(), SystemTime::now());
+                st.objects.insert(key.to_string(), bytes);
+            }
+            TurnAct::Put(None) => {
+                st.modified.remove(&*key);
+                st.objects.remove(&*key);
+            }
+            TurnAct::Fail(status) => st.faults.push(Fault {
+                method: method.to_string(),
+                key: Some(key.to_string()),
+                status,
+                store: false,
+                garble: false,
+                remaining: None,
+            }),
+        }
+    }
+}
+
 impl Drop for FakeS3 {
     fn drop(&mut self) {
         lock(&self.state).shutdown = true;
@@ -745,6 +837,7 @@ fn serve(stream: TcpStream, id: &str, bucket: &str, state: &Mutex<State>) {
     // Before the reply goes out, so the client's next request already
     // sees what the trigger stored.
     fire_triggers(&req, bucket, state);
+    take_turns(&req, bucket, state);
     if let Some(hold) = take_hold(&req, bucket, state) {
         thread::sleep(hold);
     }
