@@ -96,6 +96,10 @@ const STAY: &str = r#"{"choice":"stay"}"#;
 /// copy after each refused PUT, so it's the number of reads too.
 const TRIES: usize = 4;
 
+/// The one more GET a look costs when no copy is there: rust-s3 sends a
+/// request that failed, a 404 included, a second time.
+const REPEATED: usize = 1;
+
 /// One host with a session `s` whose newest events are owed to the bucket.
 struct Race {
     _root: tempfile::TempDir,
@@ -340,7 +344,7 @@ fn a_copy_gone_at_the_second_look_is_written_anew() {
     let out = r.flush();
     assert_no_conflict(&out);
     assert!(out.status.success(), "{}", describe(&out));
-    assert_eq!(r.looks(), 2);
+    assert_eq!(r.looks(), 2 + REPEATED);
     assert_eq!(r.bucket_log(), Some(r.local_log()));
     assert!(!r.owes_log(), "{:?}", r.owed());
 }
@@ -430,7 +434,7 @@ fn a_copy_gone_at_the_last_look_leaves_the_push_owed() {
     assert_no_conflict(&out);
     assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
     assert_eq!(only_object(&out)["code"], "push_owed", "{}", describe(&out));
-    assert_eq!(r.looks(), TRIES);
+    assert_eq!(r.looks(), TRIES + REPEATED);
     assert!(r.owes_log(), "{:?}", r.owed());
 }
 
