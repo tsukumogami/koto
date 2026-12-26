@@ -1061,8 +1061,10 @@ to `0.9.x`).
   question to answer. When the older question was answered first, an answer the
   replacement gets later cites it in its `basis`. A replacement that can't be
   read on this machine, or whose answer can't be verified here, is refused with
-  the new code `replacement_unreadable` (exit 3). An answer to a withdrawn
-  question is refused, whether or not the question has options on its record.
+  the new code `replacement_unreadable` (exit 3). A question closed with
+  `koto decisions moot --superseded-by` is checked the same way. An answer to a
+  withdrawn question is refused, whether or not the question has options on its
+  record.
 - **A `/clear` follows the anchor opened last
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
   linked to the one written to last, so resuming or correcting an older

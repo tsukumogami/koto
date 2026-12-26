@@ -205,13 +205,17 @@ impl Env {
     /// Raise a question in `raiser` to `recipient` with stored content; a
     /// question to a person cites an undecided attempt recorded first.
     fn raise_in(&self, raiser: &str, recipient: &str) -> String {
+        let labels: Vec<String> = LABELS.iter().map(|l| l.to_string()).collect();
+        self.raise_content(raiser, recipient, &fx::content(QUESTION, &labels))
+    }
+
+    /// [`raise_in`](Self::raise_in) with `content` as what is stored.
+    fn raise_content(&self, raiser: &str, recipient: &str, content: &[u8]) -> String {
         let basis = recipient
             .starts_with("person:")
             .then(|| format!("{raiser}:{}", self.attempt(raiser, None)));
         let recipient = format!("recipient={recipient}");
-        let labels: Vec<String> = LABELS.iter().map(|l| l.to_string()).collect();
-        let content = fx::content(QUESTION, &labels);
-        let packet = format!("packet={}", fx::packet(&content));
+        let packet = format!("packet={}", fx::packet(content));
         let mut args = vec![
             "decisions",
             "record",
@@ -238,7 +242,7 @@ impl Env {
         }
         let id = self.ok(&args).json()["id"].as_str().unwrap().to_string();
         let file = self.root.join(format!("content-{id}"));
-        std::fs::write(&file, &content).unwrap();
+        std::fs::write(&file, content).unwrap();
         self.ok(&[
             "decisions",
             "content",
@@ -729,6 +733,38 @@ fn a_question_whose_replacement_a_session_answered_is_refused() {
         assert!(message.contains("already closed (answered)"), "{message}");
         assert_eq!(refusal.get("reason"), None, "{refusal}");
     }
+}
+
+/// A typed answer is refused when the replacement waits on the session that
+/// holds a person's answer this host can't verify.
+#[test]
+fn a_question_whose_replacements_answer_cant_be_verified_is_refused() {
+    let env = Env::new();
+    let old = env.raise();
+    let lines = fx::lines("accepted");
+    let (question, labels) = fx::shown(&lines, 1);
+    let content = fx::content(&question, &labels);
+    let new = env.raise_content(RAISER, "session:answerer", &content);
+    let identity = replace(&env, &old, &new);
+    let harness = fx::harness();
+    let shown = fx::render(&lines, &harness, &[&env.header(&new)]);
+    fx::install(&harness, &shown);
+    let prompt = format!("{harness}/{}/1", fx::CALL);
+    let mut pick = vec!["decisions", "answer", RAISER, &new, "--in", ANSWERER];
+    pick.extend(["--by", "person:owner", "--prompt", &prompt]);
+    let picked = env.run_h(Some(&harness), &pick);
+    assert_eq!(picked.code, 0, "{}", picked.all());
+    let note = env.root.join("sessions").join(ANSWERER);
+    std::fs::remove_file(note.join("koto-verified-here")).unwrap();
+
+    install(&[env.header(&old)], &[turn("P2", 2, REPLY, typed_labels())]);
+    let option = ["--option", "Defer it"];
+    let out = env.answer(&old, "person:owner", "P2", &digest(REPLY), &option);
+    assert_eq!(out.code, 3, "{}", out.all());
+    assert_eq!((env.entries(), env.notes()), (1, 0), "a refusal wrote");
+    let refusal = out.json();
+    assert_eq!(refusal["code"], "replacement_unreadable", "{refusal}");
+    assert_eq!(refusal["replacement"], identity, "{refusal}");
 }
 
 #[test]

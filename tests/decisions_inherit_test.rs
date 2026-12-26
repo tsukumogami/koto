@@ -2340,6 +2340,26 @@ fn a_pick_on_a_question_is_refused_when_its_replacements_answer_cant_be_verified
     }
 }
 
+/// The same for a replacement with options that was carried to the session
+/// holding the answer.
+#[test]
+fn a_pick_is_refused_when_a_carried_replacements_answer_cant_be_verified() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_need(), "which way?", None);
+    let new = ask_in_child(&env, &fixture_need(), "which way?", Some(&old.identity));
+    replace(&env, &old, &new.identity);
+    let mut carry = vec!["decisions", "carry", "cpw", &new.id, "--in", "cpw"];
+    carry.extend(["--to", "session:cp", "--reason", "cp takes it"]);
+    carry.extend(["--by", "session"]);
+    env.ok(&carry);
+    let on_new = pick_command(&env, "cp", "cpw", &new.identity, "new").output();
+    ok_json(Out::from(on_new.unwrap()));
+    forget_verified(&env, "cp");
+    let h = env.history(&new.identity);
+    assert_eq!(h["open"], false, "the answer counts as cp's own: {h}");
+    pick_refused(&env, &old, "old", UNREADABLE, None, &new.identity);
+}
+
 /// An answer a program entered for the owner on the replacement is the
 /// owner's answer where this host recorded it, and one it can't verify
 /// elsewhere.
@@ -2394,6 +2414,33 @@ fn a_pick_on_the_oldest_question_is_refused_when_a_later_one_was_withdrawn_or_re
             "{refusal}"
         );
     }
+}
+
+/// In a line of three, the newest takes no pick once it was withdrawn.
+#[test]
+fn a_pick_on_the_newest_question_is_refused_once_it_was_withdrawn() {
+    for (n, ask) in [fixture_content(), fixture_need()].iter().enumerate() {
+        let env = family();
+        let [_, _, new] = line_of(&env, ask, ["which way?"; 3]);
+        let withdrawal = format!("cpw:{}", take_back(&env, &new, "withdrawn"));
+        let refusal = pick_refused(&env, &new, &format!("new{n}"), INVALID, None, &withdrawal);
+        assert_eq!(refusal["field"], "id", "{refusal}");
+    }
+}
+
+/// In a line of three, a pick on the oldest is refused once the middle one
+/// is answered, also while the newest has no answer of its own.
+#[test]
+fn a_pick_on_the_oldest_question_is_refused_once_the_middle_one_is_answered() {
+    let env = family();
+    let [old, middle, new] = replaced_twice(&env);
+    let answer = ok_json(pick(&env, "cpw", &middle.identity, "middle"));
+    let h = env.history(&new.identity);
+    assert_eq!(h["through_original"]["id"], answer["id"], "{h}");
+    let word = Some("replacement_answered");
+    let refusal = pick_refused(&env, &old, "old", INVALID, word, &middle.identity);
+    assert_eq!(refusal["replacement"], middle.identity, "{refusal}");
+    assert_eq!(refusal["answer"]["id"], answer["id"], "{refusal}");
 }
 
 /// In a line of three, only the newest isn't here to read: a pick on the
