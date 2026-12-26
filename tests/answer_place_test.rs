@@ -725,7 +725,8 @@ fn an_answer_needs_the_settings_of_the_session_s_store() {
 }
 
 /// A session in a local store has only this home: nothing is asked, whatever
-/// its log names.
+/// its log names. It passes without the check too: it holds fast that the
+/// check never reaches a local store, which has to go on as before.
 #[test]
 fn a_local_store_is_never_asked() {
     let s3 = FakeS3::start(BUCKET);
@@ -822,7 +823,8 @@ fn a_local_store_is_never_asked() {
 }
 
 /// What a session does with its own question isn't a person's answer: it asks
-/// nothing about the place, and goes on as before.
+/// nothing about the place, and goes on as before. It passes without the
+/// check too: it holds fast that only a person's answer is checked.
 #[test]
 fn a_session_s_own_answer_settle_and_withdrawal_go_on() {
     let s = scene();

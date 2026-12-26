@@ -46,6 +46,9 @@ struct Session {
     version: Option<&'static str>,
     /// The session that carries this one on.
     newer: Option<&'static str>,
+    /// Whether it was replaced under its own name, in the other workspace's
+    /// place.
+    replaced: bool,
 }
 
 const S: Session = Session {
@@ -58,6 +61,7 @@ const S: Session = Session {
     summary: true,
     version: Some("another-machine"),
     newer: None,
+    replaced: false,
 };
 
 struct Case {
@@ -187,6 +191,39 @@ fn cases() -> Vec<Case> {
             requests: &["LIST", "log", "LIST", "log", "log", "log", "version.json"],
         },
         Case {
+            name: "replaced under the same name",
+            sessions: vec![
+                Session {
+                    replaced: true,
+                    ..S
+                },
+                Session {
+                    prefix: OTHER_PREFIX,
+                    ..S
+                },
+            ],
+            objects: vec![],
+            requests: &["LIST", "log", "LIST", "log"],
+        },
+        Case {
+            name: "the same, its last step far back and without an id",
+            sessions: vec![
+                Session {
+                    replaced: true,
+                    ..S
+                },
+                no_id(Session {
+                    prefix: OTHER_PREFIX,
+                    before: 8 << 20,
+                    after: FURTHEST_READ as usize - 9000,
+                    summary: false,
+                    ..S
+                }),
+            ],
+            objects: vec![],
+            requests: &["LIST", "log", "LIST", "log", "log", "log", "version.json"],
+        },
+        Case {
             name: "in another workspace, by the pointer to it",
             sessions: vec![Session {
                 prefix: OTHER_PREFIX,
@@ -232,6 +269,17 @@ fn log_of(session: &Session) -> Vec<u8> {
             }),
         );
         log.push_str(&format!("{fence}\n"));
+    }
+    if session.replaced {
+        let seal = event(
+            "session_superseded",
+            json!({
+                "by": name, "by_session_id": format!("id-{name}"), "replaced": true,
+                "place": {"prefix": OTHER_PREFIX, "name": name},
+                "actor": {"kind": "agent"}, "at": "2025-01-01T00:00:00Z",
+            }),
+        );
+        log.push_str(&format!("{seal}\n"));
     }
     pad(&mut log, session.after);
     log.into_bytes()
