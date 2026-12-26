@@ -395,6 +395,9 @@ fn a_tick_goes_on_while_the_root_cant_be_written() {
 /// Two first ticks at once in a home with no id, each on a session of its
 /// own: every step of both names the id the home keeps, never one that was
 /// made at the same moment and lost.
+///
+/// The two really have to race for a wrong id to show, so one green run is no
+/// proof: a step that used the id it had just made could get past all rounds.
 #[test]
 fn two_first_ticks_at_once_name_one_id() {
     let s3 = FakeS3::start(BUCKET);
