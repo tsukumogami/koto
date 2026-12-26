@@ -14,6 +14,12 @@
 //! `unread`, never an empty branch. A visited set stops a cycle, and caps on
 //! depth and fan-out name what they leave out.
 //!
+//! The sessions only this host's links lead to come after that walk: each
+//! one's place is looked up and its copy here checked against the bucket,
+//! and when all are checked, a second walk goes on below those the bucket
+//! holds. A session whose name the read already took from another place is
+//! then named unread, unless it is the source an import left behind.
+//!
 //! [`open_fleet`] reads every node's decisions, resolves each question
 //! with koto's one rule ([`super::questions::resolve`]) over an index
 //! holding what the walk read, this host's local store and the records
@@ -66,9 +72,11 @@ const LEVEL_WORKERS: usize = 16;
 pub struct Deadlines {
     /// The longest one request to the bucket is waited for.
     pub request: Duration,
-    /// The longest the reads below one child of the position take, counted
-    /// from the first of them and only while one of them is under way: time
-    /// they all wait their turn in the walk's queue isn't the subtree's.
+    /// The longest the reads below one child of the position take, or those
+    /// of one session only this host's links lead to (the lookup of its
+    /// place, its check and the walk below it), counted from the first of
+    /// them and only while one of them is under way: time they all wait
+    /// their turn in the walk's queue isn't the subtree's.
     pub subtree: Duration,
     /// The longest the whole listing takes, counted from the walk's start.
     /// One longer than [`DEADLINES`]' also says the caller asked for more
@@ -1439,9 +1447,10 @@ impl Combined {
 ///
 /// Under the cloud backend the position's tree is [`walk`]ed through the
 /// bucket, and the sessions below the position in this host's store join
-/// it as members on this machine. Under the local backend there is no bucket and so no tree
-/// across machines: the position and the sessions below it in this host's
-/// store ([`crate::session::origin::below`]) stand in for it, all on this
+/// it; one the walk didn't reach is listed under the machine its log names,
+/// if any. Under the local backend there is no bucket and so no tree across
+/// machines: the position and the sessions below it in this host's store
+/// ([`crate::session::origin::below`]) stand in for it, all on this
 /// machine. `position` must be a session or anchor in the local store;
 /// the caller has checked it.
 ///
@@ -3861,8 +3870,9 @@ fn standing_now(
 }
 
 /// Whether the session `node` names has ended: a workflow that was
-/// cancelled, or an anchor whose close session is there on this host for
-/// the position, and for every other node whose close marker naming its
+/// cancelled, or an anchor whose close session is there on this host for a
+/// node a walk starts from (the position, or a session only this host's
+/// links lead to), and for every other node whose close marker naming its
 /// session id (or close session) is in the bucket beside it. A miss when a
 /// read that would settle it didn't answer.
 fn raiser_ended(backend: &Backend, node: &Node, clock: &Clock) -> Result<bool, Miss> {
