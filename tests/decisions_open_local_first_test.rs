@@ -1513,6 +1513,7 @@ fn a_position_whose_place_cant_be_looked_up_is_named_unread() {
     assert_eq!(h.a.fleet_read(&h.top)["unread"], json!([]));
     assert_eq!(h.gate().0, Some(0));
     h.s3.fail("LIST", &h.root(), 500);
+    assert_eq!(h.gate().0, Some(1), "the gate passed");
     h.assert_place_unread(PLACE_READ);
 
     let (h, asked) = unplaced_position(ask_here);
@@ -1527,6 +1528,7 @@ fn a_position_whose_place_cant_be_looked_up_is_named_unread() {
 fn a_position_with_a_copy_in_two_places_is_named_unread() {
     let (h, ()) = unplaced_position(|_| ());
     h.copy_to_a_second_place();
+    assert_eq!(h.gate().0, Some(1), "the gate passed");
     h.assert_place_unread(TWO_PLACES);
 
     let (mut h, asked) = unplaced_position(ask_here);
