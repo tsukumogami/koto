@@ -30,8 +30,8 @@ they accept. koto calls the classifier the "decider" in its existing names.
 
 A koto workflow can let a classifier answer a question the agent would
 otherwise answer, or grade a check the workflow declares. Some of those uses
-have been measured against what agents actually decided. Others were added last
-week and nobody knows yet how often they're right.
+have been measured against what agents actually decided. Others are new, and
+nobody knows yet how often they're right.
 
 The person running the workflow can't tell the two apart. They have a single
 switch for the classifier, and it covers every use in every workflow they run.
@@ -48,8 +48,9 @@ looked at its record.
 
 Gathering that record is hard too. To judge a new use, someone has to compare
 the classifier's answer with what the agent decided at the same point. Today
-those two facts sit in separate records that have to be matched up afterwards,
-and an unproven check can stop a run to wait for an agent when the classifier
+those two facts leave a run as separate records. koto can match them on the
+machine that ran the workflow, but anyone reading records gathered from many
+machines has to do it themselves. And an unproven check can stop a run to wait for an agent when the classifier
 fails to answer.
 
 ## User Outcome
@@ -57,6 +58,8 @@ fails to answer.
 Someone who supplies a key and changes nothing else gets the classifier where
 it has proven itself. Those answers count and save the agent the work. Uses
 that are still on trial send nothing, cost nothing and don't touch the run.
+Being measured isn't enough to count as proven: a person has to say so for each
+use. On the day this ships nobody has, so at first a key alone asks nothing.
 
 Someone who wants to help prove new uses says so once. Their runs then ask the
 trial questions as well, keep the classifier's answer beside the agent's
@@ -144,7 +147,7 @@ so cloning a repository never turns a classifier on.
 - Holding back a share of proven answers to keep measuring them, a separate
   question about uses that already count
 - Dashboards or reports over the exported records, which belong to whoever
-  reads the log backend
+  collects them
 - Renaming existing settings, records or template wording that say "decider",
   because templates and stored records already depend on them
 - Changing the templates of any project that uses koto, which each project does
