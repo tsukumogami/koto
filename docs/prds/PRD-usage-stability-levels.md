@@ -11,7 +11,8 @@ goals: |
   stable uses only, both, or none. Only a stable use can change a run. An
   experimental one leaves a record of the classifier's answer that can be
   compared with what the agent did, and an upgrade lets nothing new through.
-upstream: docs/briefs/BRIEF-usage-stability-levels.md
+absorbed:
+  - docs/briefs/BRIEF-usage-stability-levels.md
 ---
 
 # PRD: Stability levels for classifier uses
@@ -19,6 +20,33 @@ upstream: docs/briefs/BRIEF-usage-stability-levels.md
 ## Status
 
 Accepted
+
+Absorbed [BRIEF-usage-stability-levels](docs/briefs/BRIEF-usage-stability-levels.md); carried in Absorbed Brief.
+
+## Absorbed Brief
+
+The brief named in Status is folded into this section and its file was removed.
+
+The feature was framed around trust. Some classifier uses have been measured
+against what agents decided, others are new, and one switch covers both. So a
+user either lets unproven answers steer a run or gives up the proven ones. The
+framed outcome: a key alone brings proven answers, trials cost and send nothing
+until a user opts in, and an opted-in run proceeds as it would have without them.
+Being measured doesn't make a use proven; a person has to say so for each use,
+and nobody has yet.
+
+Five journeys exercise it. A user adds a key and never learns that a trial was
+there. A maintainer opts in for a week and reads the classifier's answers beside
+the agent's. An author writes a question without a level and can't steer anyone's
+run. A user who was recording under the old setting upgrades, sees one line, and
+finds that nothing is sent behind their back. A team lowers what its repository
+accepts, and cloning a repository never turns a classifier on.
+
+The framing builds on three existing designs:
+`docs/designs/current/DESIGN-jev-decision-offload.md` for routing questions,
+`docs/designs/current/DESIGN-koto-decider-checks.md` for checks, and
+`docs/designs/current/DESIGN-decider-fallback.md` for what a run does when the
+classifier gives no verdict.
 
 ## Problem Statement
 
