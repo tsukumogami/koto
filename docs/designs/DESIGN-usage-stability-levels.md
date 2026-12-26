@@ -670,7 +670,8 @@ setting asks nothing.
   as a condition of its own. An answer that acted, in an old record without a level,
   isn't in the group. A trial that got no answer isn't in the group either, and isn't
   listed as a disagreement. Criteria keep their own table (`tally_checks`). The fixture
-  report reads `never` through the accessor. Its advice says "make the use stable" and that a maintainer decides.
+  report reads `never` through the accessor. Its advice says "make the use stable"
+  and that a maintainer decides.
 
 ### Key Interfaces
 
