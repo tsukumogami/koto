@@ -128,12 +128,14 @@ impl Host {
     }
 
     /// Start `name` from a template whose first state runs a command that
-    /// writes into the session.
+    /// writes into the session. With a file `drop` in the workspace the
+    /// command then removes the session's version record.
     fn init_writing(&self, name: &str) {
         // A command gets none of the test's variables from the tick.
         let writes = format!(
             "  start:\n    default_action:\n      command: \"date +%s%N > made.txt; \
-             KOTO_TEST_SYSTEM_ID='{}' koto context add {name} made.txt --from-file made.txt\"\n",
+             KOTO_TEST_SYSTEM_ID='{}' koto context add {name} made.txt --from-file made.txt; \
+             if [ -e drop ]; then rm ~/.koto/sessions/{name}/version.json; fi\"\n",
             self.system
         );
         let path = self.home.ws.join("writing.md");
@@ -679,6 +681,22 @@ fn a_tick_that_adopts_its_folder_names_its_home() {
     let log = String::from_utf8(s3.object(&h.state_key("s")).unwrap()).unwrap();
     assert!(log.contains("execution_anchor_adopted"), "{log}");
     assert_ne!(h.id(), a);
+    assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id());
+    assert_eq!(h.local_version("s")["home_id"], h.id());
+}
+
+/// A record that is gone when the tick sends its writes is made anew, and
+/// names the ticking home. The bucket has none either: one there would be
+/// ahead of the new record, a conflict.
+#[test]
+fn a_record_made_when_the_tick_sends_its_writes_names_its_home() {
+    let s3 = FakeS3::start(BUCKET);
+    let (h, _) = at_another_home(&s3, "the state's command");
+    std::fs::write(h.home.ws.join("drop"), "").unwrap();
+    s3.remove(&h.version_key("s"));
+    h.ok(&["next", "s"]);
+    // Counted from nothing again: the record is a new one.
+    assert_eq!(h.bucket_version(&s3, "s")["version"], 1);
     assert_eq!(h.bucket_version(&s3, "s")["home_id"], h.id());
     assert_eq!(h.local_version("s")["home_id"], h.id());
 }
