@@ -95,6 +95,7 @@ const KNOWN_KEYS: &[&str] = &[
     "run_journal.rotate_bytes",
     "run_journal.retain_days",
     "run_journal.reader_stale_days",
+    "run_journal.max_total_bytes",
     "retention.keep",
     "retention.idle_period",
     "retention.stale_after",

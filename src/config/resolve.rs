@@ -824,8 +824,8 @@ fn merge_check_window(target: &mut KotoConfig, source: &LoadedConfig) {
 
 /// Apply the `[run_journal]` keys a config file sets. Called for the user
 /// layer only: the journal lives beside the user's session store, so a
-/// project file in a cloned repository must not turn it off, turn rotation
-/// on or shorten retention for it (`koto config set` refuses these keys
+/// project file in a cloned repository must not turn it off, change its
+/// rotation or cap, or shorten retention for it (`koto config set` refuses these keys
 /// without `--user`).
 fn merge_run_journal(target: &mut KotoConfig, source: &LoadedConfig) {
     for key in &source.run_journal_keys {
@@ -841,6 +841,9 @@ fn merge_run_journal(target: &mut KotoConfig, source: &LoadedConfig) {
             }
             "reader_stale_days" => {
                 target.run_journal.reader_stale_days = source.config.run_journal.reader_stale_days;
+            }
+            "max_total_bytes" => {
+                target.run_journal.max_total_bytes = source.config.run_journal.max_total_bytes;
             }
             _ => {}
         }
@@ -1513,11 +1516,15 @@ mod tests {
         let user = tmp.path().join("user.toml");
         fs::write(
             &user,
-            "[run_journal]\nrotate_bytes = 4096\nretain_days = 3\n",
+            "[run_journal]\nrotate_bytes = 4096\nretain_days = 3\nmax_total_bytes = 16384\n",
         )
         .unwrap();
         let project = tmp.path().join("project.toml");
-        fs::write(&project, "[run_journal]\nretain_days = 5\n").unwrap();
+        fs::write(
+            &project,
+            "[run_journal]\nretain_days = 5\nmax_total_bytes = 1\n",
+        )
+        .unwrap();
 
         let mut config = KotoConfig::default();
         let user_layer = load_config_file(&user, "user config").unwrap();
@@ -1532,6 +1539,7 @@ mod tests {
         assert_eq!(config.run_journal.rotate_bytes, 4096);
         assert_eq!(config.run_journal.retain_days, 3);
         assert_eq!(config.run_journal.reader_stale_days, 90);
+        assert_eq!(config.run_journal.max_total_bytes, 16384);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Run journal rotation, driven through the real `koto` binary in a scratch
-//! HOME. Rotation is off until `run_journal.rotate_bytes` is set in user
-//! config; these tests set small bounds so ordinary commands cross them.
+//! HOME. Rotation is on by default at 64 MiB with a 256 MiB cap on the
+//! journal and its rotated files; these tests set small bounds in user
+//! config so ordinary commands cross them.
 
 #![cfg(unix)]
 
@@ -229,50 +230,70 @@ fn same_batch(prev: &str, line: &str) -> bool {
         || (!l["koto.seq"].is_null() && p["koto.seq"] == l["koto.seq"])
 }
 
-/// Every rotated file was moved only once it reached the bound, and nothing
-/// was written to it after: all of it but its last batch is under the
-/// bound. And no batch was split: the first line of each later file starts
-/// a batch of its own.
+/// The first batch of `lines`, in bytes.
+fn first_batch_bytes(lines: &[&str]) -> u64 {
+    let mut end = 1;
+    while end < lines.len() && same_batch(lines[end - 1], lines[end]) {
+        end += 1;
+    }
+    lines[..end].iter().map(|l| l.len() as u64 + 1).sum()
+}
+
+/// Every rotated file was moved before a write would take it past the bound,
+/// and nothing was written to it after: it is within the bound, or is one
+/// write larger than the bound on its own. And no batch was split: the first
+/// line of each later file starts a batch of its own. (Which write made a
+/// rotation can't be read from the files: another writer can take the fresh
+/// file's lock before the one that rotated.)
 fn assert_rotated_at_the_bound(files: &[PathBuf], bound: u64) {
-    let mut prev_last: Option<String> = None;
-    for f in files {
-        let text = std::fs::read_to_string(f).unwrap();
+    let texts: Vec<String> = files
+        .iter()
+        .map(|f| std::fs::read_to_string(f).unwrap())
+        .collect();
+    for (i, (f, text)) in files.iter().zip(&texts).enumerate() {
         let size = text.len() as u64;
         let lines: Vec<&str> = text.lines().collect();
-        if let Some(prev) = &prev_last {
+        if i > 0 {
+            let prev: Vec<&str> = texts[i - 1].lines().collect();
             assert!(
-                !same_batch(prev, lines[0]),
+                !same_batch(prev[prev.len() - 1], lines[0]),
                 "a batch was split across files at {}",
                 f.display()
             );
         }
-        let mut start = lines.len() - 1;
-        while start > 0 && same_batch(lines[start - 1], lines[start]) {
-            start -= 1;
-        }
-        let last_batch: u64 = lines[start..].iter().map(|l| l.len() as u64 + 1).sum();
-        let before_last = size - last_batch;
         assert!(
-            size >= bound,
-            "{} is {size} bytes, under {bound}",
+            size <= bound || first_batch_bytes(&lines) == size,
+            "{} is {size} bytes, past {bound}, and more than one write",
             f.display()
         );
-        assert!(
-            before_last < bound,
-            "{} grew past the bound before its last batch ({before_last} >= {bound})",
-            f.display()
-        );
-        prev_last = Some(lines[lines.len() - 1].to_string());
     }
 }
 
+/// The `koto.seq` of every `response` record kept, in file order, oldest
+/// file first: one per tick of the loop.
+fn response_seqs(lines: &[String]) -> Vec<u64> {
+    lines
+        .iter()
+        .filter_map(|l| {
+            let v: Value = serde_json::from_str(l).unwrap();
+            (v["kind"] == "response").then(|| v["koto.seq"].as_u64().unwrap())
+        })
+        .collect()
+}
+
 #[test]
-fn an_unconfigured_journal_never_rotates() {
+fn a_fresh_install_rotates_at_64_mib_and_caps_at_256_mib() {
     let env = Env::new();
+    assert!(!env.home.join(".koto/config.toml").exists());
     assert_eq!(
         env.ok(&["config", "get", "run_journal.rotate_bytes"])
             .trim(),
-        "0"
+        "67108864"
+    );
+    assert_eq!(
+        env.ok(&["config", "get", "run_journal.max_total_bytes"])
+            .trim(),
+        "268435456"
     );
     assert_eq!(
         env.ok(&["config", "get", "run_journal.retain_days"]).trim(),
@@ -284,11 +305,99 @@ fn an_unconfigured_journal_never_rotates() {
         "90"
     );
     env.start("plain");
+    // Far under 64 MiB, so nothing rotates yet.
     for _ in 0..40 {
         env.tick("plain");
     }
     assert!(env.rotated().is_empty());
     assert!(std::fs::metadata(env.root().join(JOURNAL)).unwrap().len() > 4000);
+}
+
+#[test]
+fn a_user_cap_keeps_the_journal_and_rotated_files_under_it_with_the_newest_records() {
+    let env = Env::new();
+    let bound = 1000;
+    let cap = 4000;
+    env.set_bound(bound);
+    env.ok(&[
+        "config",
+        "set",
+        "run_journal.max_total_bytes",
+        &cap.to_string(),
+        "--user",
+    ]);
+    env.start("capped");
+    let mut ticks = 0;
+    let total = |env: &Env| -> u64 {
+        env.all_files()
+            .iter()
+            .map(|f| std::fs::metadata(f).unwrap().len())
+            .sum()
+    };
+    let mut written_past = false;
+    while ticks < 60 {
+        env.tick("capped");
+        ticks += 1;
+        assert!(
+            total(&env) <= cap,
+            "{} bytes after tick {ticks}",
+            total(&env)
+        );
+        // Well past the bound: the oldest rotated files are gone.
+        if env
+            .rotated()
+            .first()
+            .is_some_and(|f| !f.ends_with("_run_journal.0000000001.jsonl"))
+            && ticks >= 20
+        {
+            written_past = true;
+            break;
+        }
+    }
+    assert!(written_past, "the cap removed nothing in {ticks} ticks");
+    // Each tick wrote one `response`; the ones kept are the newest, with no
+    // gap, and the last tick's is the journal's last record.
+    let lines = env.all_lines();
+    let seqs = response_seqs(&lines);
+    assert!(seqs.len() >= 2, "{seqs:?}");
+    let step = seqs[1] - seqs[0];
+    assert!(seqs.windows(2).all(|w| w[1] - w[0] == step), "{seqs:?}");
+    let last: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    assert_eq!(last["kind"], "response");
+    assert_eq!(last["koto.seq"].as_u64(), seqs.last().copied());
+    assert!(
+        (seqs.len() as u64) < ticks,
+        "{} of {ticks} responses kept: nothing was dropped",
+        seqs.len()
+    );
+}
+
+#[test]
+fn rotate_bytes_zero_in_user_config_keeps_rotation_and_the_cap_off() {
+    let env = Env::new();
+    env.set_bound(0);
+    env.ok(&[
+        "config",
+        "set",
+        "run_journal.max_total_bytes",
+        "1000",
+        "--user",
+    ]);
+    env.start("optout");
+    for _ in 0..40 {
+        env.tick("optout");
+    }
+    assert!(env.rotated().is_empty());
+    assert!(!env.root().join("_run_journal.readers").exists());
+    let lines = env.all_lines();
+    assert!(
+        std::fs::metadata(env.root().join(JOURNAL)).unwrap().len() > 4000,
+        "the journal should grow past the cap untouched"
+    );
+    // Every tick's record is there, from the first.
+    assert_eq!(response_seqs(&lines).len(), 40);
+    assert_eq!(session_of(&lines[0]), "optout");
+    assert!(lines[0].contains("\"kind\":\"session_started\""));
 }
 
 #[test]
@@ -580,7 +689,7 @@ impl OffsetReader {
 #[test]
 fn an_offset_reader_stopped_mid_file_neither_loses_nor_repeats_a_line() {
     let env = Env::new();
-    env.set_bound(600);
+    env.set_bound(1500);
     env.start("followed");
     // Tick until the active file holds at least two lines (a tick writes a
     // `state_entered` and then a `response`, and either may rotate first).
@@ -655,23 +764,30 @@ fn a_redirected_store_rotates_its_own_journal_and_listings_ignore_the_files() {
 }
 
 #[test]
-fn a_project_config_cannot_turn_rotation_on() {
+fn a_project_config_cannot_change_rotation_or_the_cap() {
     let env = Env::new();
     // `koto config set` without --user refuses the key...
     let out = env.run(&["config", "set", "run_journal.rotate_bytes", "100"]);
     assert!(!out.status.success());
-    // ...and a hand-written project file is ignored for it, even trusted.
+    let out = env.run(&["config", "set", "run_journal.max_total_bytes", "100"]);
+    assert!(!out.status.success());
+    // ...and a hand-written project file is ignored for them, even trusted.
     std::fs::create_dir_all(env.work.join(".koto")).unwrap();
     std::fs::write(
         env.work.join(".koto/config.toml"),
-        "[run_journal]\nrotate_bytes = 100\n",
+        "[run_journal]\nrotate_bytes = 100\nmax_total_bytes = 100\n",
     )
     .unwrap();
     project_trust::trust(&env.home.join(".koto"), &env.work);
     assert_eq!(
         env.ok(&["config", "get", "run_journal.rotate_bytes"])
             .trim(),
-        "0"
+        "67108864"
+    );
+    assert_eq!(
+        env.ok(&["config", "get", "run_journal.max_total_bytes"])
+            .trim(),
+        "268435456"
     );
     env.start("project");
     for _ in 0..10 {
