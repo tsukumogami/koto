@@ -121,7 +121,7 @@ A last tick run with `--offline` or `--allow-store-mismatch` sends no request, s
 
 ### The two exception flags
 
-`--offline` and `--allow-store-mismatch` go before the verb (`koto --offline next ...`) and are read from the command line only: a configuration file or an environment variable naming them has no effect. A verb that writes an existing session takes either, and so does `koto init`. Under either, the command sends no request to any bucket, writes this host's copy only, appends a `store_exception_recorded` event to the session's log, and adds `store` (`local_only`, `exception`, `recorded`, `resolved`) and `owed` to its answer, exiting 0. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy in the meantime.
+`--offline` and `--allow-store-mismatch` go before the verb (`koto --offline next ...`) and are read from the command line only: a configuration file or an environment variable naming them has no effect. A verb that writes an existing session takes either, and so does `koto init`. Under either, the command sends no request to any bucket (a person's answer still looks up where the asking session runs, see [decisions answer](#decisions-answer)), writes this host's copy only, appends a `store_exception_recorded` event to the session's log, and adds `store` (`local_only`, `exception`, `recorded`, `resolved`) and `owed` to its answer, exiting 0. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy in the meantime.
 
 `--allow-store-mismatch` lets a write through only on a session whose header records another store; `--offline` alone on such a session is still refused with `store_mismatch`. `koto session prune` takes `--allow-store-mismatch`: it judges a session of another store by the same retention rule as any other and removes this host's copy only, listing each one under `store_exceptions`. It sends no request for such a session to either bucket: its pin, its relations and its removal are read and made from this host's copy.
 
@@ -566,6 +566,19 @@ printed, including a unit that has since left the extraction's output:
 ```json
 {"error":{"code":"unknown_unit","message":"the latest evaluation of 'ac_binary' printed no unit 'ac-99'; run koto next and answer a unit its waiting findings name","gate":"ac_binary","criterion":"ac_binary","state":"review"},"command":"decider answer"}
 ```
+
+### decisions answer
+
+Under the cloud backend a person's answer (`--prompt`, `--typed` or `--program`) is recorded only in the koto home where the asking session runs. koto looks that up before it checks anything else about the question or the answer. When the session runs elsewhere, or koto can't tell, nothing is written, here or in the store, and one of these objects is printed on stdout. See [where a person's answer is recorded](../guides/cli-usage.md#where-a-persons-answer-is-recorded).
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `session_elsewhere` | 2 | The asking session, or the newest one continuing it, runs in another koto home. | `session` (the one that was looked up), `machine` (the other machine's name, or `null` when it isn't known) | Give the answer on the machine where the session runs. When the message says so, this koto home may have got a new id since the session's last step: run `koto next <session>` here once, then answer again. |
+| `session_place_unread` | 3 | koto can't tell where the session runs. | `session`, `reason` (`unreachable`, `timeout`, `throttled`, `denied`, `unreadable` or `copied_home`) | At `unreachable`, `timeout` and `throttled`, try again later. At `denied`, check this machine's access to the store. At `unreadable` waiting doesn't help: do what the message says. At `copied_home` a person runs `koto session new-home-id` on the copy. |
+
+`timeout` comes within 6 seconds of the command's start. An answer to a session of a shared store needs that store's settings; without them the command exits 3 with `store_mismatch`. An answer a session gives itself, a settle and a withdrawal never get these codes, and neither does an answer in a local store.
+
+---
 
 ### disputes record
 

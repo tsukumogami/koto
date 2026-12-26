@@ -361,6 +361,22 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 
 ---
 
+## An answer given in another koto home: session_elsewhere, session_place_unread
+
+Under the cloud backend a person's answer (`koto decisions answer --by person:<handle>`, by prompt, typed or through a program) is recorded only where the asking session runs: in the koto home that wrote its last step. koto looks this up before it checks anything else. Both refusals mean that nothing was recorded, so the question is as open as before.
+
+| Code | `reason` | Exit | Cause | What to do |
+|------|----------|------|-------|------------|
+| `session_elsewhere` | none | 2 | The session named in `session` runs in another koto home, on `machine` (`null` when it isn't known) | Tell the user to answer on that machine. Don't run `koto next` here to get round it: that carries the session on here. Only when the message says this koto home may have got a new id, and the user confirms the session runs here, run `koto next <session>` once and answer again |
+| `session_place_unread` | `unreachable`, `timeout`, `throttled` | 3 | The store can't be reached, took too long (the refusal comes within 6 seconds) or turns requests away | Try again once it answers, or have the user answer on the machine where the session runs |
+| `session_place_unread` | `denied` | 3 | The store refused this machine | Tell the user to check this machine's access; don't retry |
+| `session_place_unread` | `unreadable` | 3 | koto can't read what says where the session runs, or it contradicts itself; the message says which | Waiting doesn't help. Pass the message on. A `koto session resolve` it names drops one copy's changes, and is right only on the machine where the session runs, so the user decides |
+| `session_place_unread` | `copied_home` | 3 | This koto home was copied from another, or this machine's identifier changed | Tell the user: `koto session new-home-id`, run on the copy, is for a person |
+
+`--offline` and `--allow-store-mismatch` don't skip the lookup. An answer to a session of a shared store needs that store's settings; with others the command exits 3 with `store_mismatch`. Never record the owner's reply as a session's own answer to get past any of these. A session's own answer, a settle and a withdrawal aren't checked.
+
+---
+
 ## Answering a replaced question: replacement_answered, question_replaced, replacement_unreadable
 
 A person's prompt or typed answer (`koto decisions answer`) to a question that `koto decisions inherit` or `koto decisions moot --superseded-by` replaced is refused, with nothing written, when it can't count for the replacement. Unless its row says otherwise, the refusal carries `question` and `replacement`, both identities. An answer to a withdrawn question is refused too. Every `invalid_decision` here is on field `id`. koto learns of a replacement from the session that made it. When that session isn't on this machine, koto can't tell that the question was replaced.

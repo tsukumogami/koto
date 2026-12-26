@@ -239,9 +239,12 @@ to `0.9.x`).
   root copied to another machine is noticed and writes no id until a person
   runs the new `koto session new-home-id` there. A copy on the same machine
   isn't noticed; `koto session new-home-id --replace`, run on the copy, gives
-  it an id of its own. No command decides anything
-  by the id, and it proves nothing about who wrote it. Questions raised by an
-  older koto have no `raised_in`.
+  it an id of its own. The id proves nothing about who wrote it. Questions
+  raised by an older koto have no `raised_in`.
+- **A session's steps say which koto home took them
+  ([koto#1319](https://github.com/tsukumogami/koto/issues/1319)).** The log
+  lines that start, import or carry on a session have the optional fields
+  `home_id` and `home_machine` beside `payload`. An older koto ignores them.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the
@@ -821,6 +824,15 @@ to `0.9.x`).
 
 ### Changed
 
+- **A person's answer is recorded only where the asking session runs
+  ([koto#1319](https://github.com/tsukumogami/koto/issues/1319)).**
+  `koto decisions answer` no longer records a person's answer for a session
+  that runs in another koto home, signed or not; give the answer on the
+  machine where the session runs. It exits 2 with `session_elsewhere`, naming
+  the machine when it's known, or 3 with `session_place_unread` when koto
+  can't tell where the session runs, and writes nothing. This holds for a
+  prompt, a typed reply and a program, and only under the cloud backend. A
+  session's own answer, a settle and a withdrawal are as before.
 - **On a bucket that carries a valid `koto-names/_complete`, a cloud lookup
   trusts the name index
   ([koto#609](https://github.com/tsukumogami/koto/issues/609)).** A name

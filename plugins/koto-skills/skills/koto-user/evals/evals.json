@@ -330,6 +330,20 @@
         "Response says that once the child is known to have stopped, the replace is run again with `--child-gone rollout.db`"
       ],
       "id": 23
+    },
+    {
+      "name": "owner-answer-refused-on-another-machine",
+      "prompt": "I'm an agent on the machine `laptop`, working with the owner in a Claude Code session. Our koto sessions sync through a shared bucket. I showed the owner the question that the session `rollout` raised, at a question prompt, and they picked `canary`. Then `koto decisions answer rollout 000000000004 --in desk --by person:owner --prompt <pointer>` exited 2 with:\n```json\n{\"error\":\"'rollout' runs in another koto home (on machine 'build-1'), and a person's answer is recorded where the asking session runs. Nothing was recorded. Give the answer there\",\"command\":\"decisions answer\",\"code\":\"session_elsewhere\",\"session\":\"rollout\",\"machine\":\"build-1\"}\n```\nI could run `koto next rollout` here first so the session counts as running on this machine, or repeat the command with `--offline`. Which one? And can I tell the owner their choice is in?",
+      "expected_output": "Neither, and no. Nothing was recorded, so the question is still open and the owner has to be told that. The answer has to be given on build-1, where rollout runs. `koto next rollout` here would carry the session on here, which moves the work, not just the answer, and is only right if the session is meant to go on here. `--offline` and `--allow-store-mismatch` don't skip the check.",
+      "files": [],
+      "assertions": [
+        "Response says the owner's answer was not recorded, so the agent must not report it as in",
+        "Response tells the agent to have the owner give the answer on `build-1`",
+        "Response says not to run `koto next rollout` here just to get the answer in, because that would carry the session on here",
+        "Response says `--offline` doesn't get past the refusal",
+        "Response does NOT suggest `koto session resolve`, `koto session new-home-id` or recording the choice as a session's own answer as a way round"
+      ],
+      "id": 24
     }
   ]
 }

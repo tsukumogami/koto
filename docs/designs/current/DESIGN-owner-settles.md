@@ -419,7 +419,8 @@ settled (Decision 1: the raiser's own, or its newest successor); and
 reach across machines is left open. A settlement counts on the machine
 that recorded it, and another machine reads it as an uncounted
 `person-program` entry. A later feature can add a signature without
-changing the record's shape.
+changing the record's shape. Since koto#1319 a person's answer, through a
+program too, is recorded only in the koto home where the raiser runs.
 
 **Dependency on unmerged work.** This design builds on the typed-needs
 design in koto pull request 997, which is not merged. It depends on these

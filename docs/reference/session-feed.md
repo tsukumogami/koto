@@ -1249,6 +1249,18 @@ Every event record shares a common outer envelope. The payload fields vary by ty
 | `timestamp` | string | Yes | RFC 3339 UTC timestamp with millisecond precision. |
 | `type` | string | Yes | Event type string (see event catalogue below). |
 | `payload` | object | Yes | Type-specific payload fields (see event catalogue). |
+| `home_id` | string | No | The [id of the koto home](../guides/cli-usage.md#the-koto-homes-id) that wrote the step. Only on a step, and absent when an older koto wrote it or the home's id couldn't be used. |
+| `home_machine` | string | No | That machine's name, for a person to read. Only beside `home_id`, and it decides nothing. |
+
+A step is a line that starts, imports or carries on the session: `workflow_initialized`,
+`session_imported`, `transitioned`, `directed_transition`, `rewound`, `evidence_submitted`,
+`gate_evaluated`, `default_action_executed` and `instructions_delivered`. An
+`evidence_submitted` line whose `state` starts with `request_store.` isn't one. No other line
+carries the two fields. The session runs in the koto home that wrote its last step: go by that
+step alone, since an id on an earlier one is out of date when the last has none. koto goes by it
+before it records a person's answer (see
+[where a person's answer is recorded](../guides/cli-usage.md#where-a-persons-answer-is-recorded)).
+An older koto ignores both fields.
 
 ## Reader Guarantees
 
