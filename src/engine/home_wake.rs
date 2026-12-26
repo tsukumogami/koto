@@ -13,8 +13,9 @@
 //!
 //! Only "look again". A line names what changed ([`Kind`]) and in which
 //! session, by name and id, and for a change in the tree the other sessions
-//! concerned. It never says what the change was, so a reader asks koto. It
-//! is a hint: it can be lost, and nothing in koto reads the file back.
+//! concerned, by name. It never says what the change was, so a reader asks
+//! koto. It is a hint: it can be lost, and nothing in koto reads the file
+//! back.
 //!
 //! # When it is written
 //!
@@ -69,12 +70,6 @@ pub const CUT_AT: u64 = 256 * 1024;
 /// added later gets a line unless somebody decides otherwise.
 const LINKS_WITHOUT_A_LINE: [LinkKind; 2] = [LinkKind::WaitedBy, LinkKind::Closes];
 
-/// The kinds of link whose recorded id is always the peer's own, since koto
-/// read it from the session it was about to name. Any other link names its
-/// peer alone, and under the cloud backend the id beside the name can be
-/// that of a session here with the same name.
-const LINKS_WITH_A_SURE_ID: [LinkKind; 2] = [LinkKind::HeldBy, LinkKind::Continues];
-
 /// What changed. No name says what became of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -97,24 +92,32 @@ impl Kind {
     }
 }
 
-/// A session a line names. The id is left out when this host doesn't know
-/// it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Named {
-    pub name: String,
+/// The session a line is about. The id is left out when its header can't be
+/// read.
+#[derive(Debug, Serialize)]
+struct Changed<'a> {
+    name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
+    id: Option<String>,
+}
+
+/// Another session a line names, by name alone. A link and a move record a
+/// name, and the id koto finds for it can be another session's: one in
+/// another workspace, or one that had the name before.
+#[derive(Debug, Serialize)]
+struct Peer {
+    name: String,
 }
 
 /// One line. `token` exists so no two lines are the same.
 #[derive(Debug, Serialize)]
 struct Line<'a> {
     kind: &'static str,
-    session: &'a Named,
+    session: Changed<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<Named>,
+    parent: Option<Peer>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    old_parent: Option<Named>,
+    old_parent: Option<Peer>,
     token: String,
 }
 
@@ -144,9 +147,6 @@ pub struct HomeWake {
     /// The file and the sessions directory ids are read from; `None` for a
     /// store that writes no lines.
     store: Option<(PathBuf, PathBuf)>,
-    /// Whether a name can belong to a session of another workspace, as it
-    /// can under the cloud backend.
-    shared: bool,
 }
 
 impl HomeWake {
@@ -163,15 +163,6 @@ impl HomeWake {
         };
         Self {
             store: Some((dir_of(sessions).join(FILE_NAME), base.clone())),
-            shared: false,
-        }
-    }
-
-    /// The same, for a store that is this host's copy of a bucket.
-    pub fn shared(self) -> Self {
-        Self {
-            shared: true,
-            ..self
         }
     }
 
@@ -186,8 +177,8 @@ impl HomeWake {
             EventPayload::DispatcherCorrected(moved) => self.ring(
                 Kind::Session,
                 session,
-                Some(self.moved_peer(&moved.new)),
-                moved.old.as_deref().map(|old| self.moved_peer(old)),
+                Some(moved.new.clone()),
+                moved.old.clone(),
             ),
             _ => {}
         }
@@ -213,7 +204,7 @@ impl HomeWake {
     /// Whether removing the key `key` writes a line, so that whoever removes
     /// it has to read what it holds first, for [`HomeWake::removed`].
     pub fn tells_of_removing(&self, key: &str) -> bool {
-        self.store.is_some() && (key == PARENT_KEY || tree_link(key).is_some())
+        self.store.is_some() && (key == PARENT_KEY || tree_link_peer(key).is_some())
     }
 
     /// The key `key` holding `content` was removed from `session`: a line
@@ -225,61 +216,31 @@ impl HomeWake {
     }
 
     /// Who the link at `key`, holding `content`, names, or `None` for a key
-    /// that is no link in the tree. The id is the one the link holds, and is
-    /// left out when it can be another session's.
-    fn linked_peer(&self, key: &str, content: &[u8]) -> Option<Named> {
+    /// that is no link in the tree.
+    fn linked_peer(&self, key: &str, content: &[u8]) -> Option<String> {
         self.store.as_ref()?;
-        let body = || serde_json::from_slice::<serde_json::Value>(content).unwrap_or_default();
-        let (name, body, sure) = if key == PARENT_KEY {
-            let body = body();
-            (body["session"].as_str()?.to_string(), body, true)
-        } else {
-            let (kind, peer) = tree_link(key)?;
-            let sure = LINKS_WITH_A_SURE_ID.iter().any(|k| k.as_str() == kind);
-            (peer.to_string(), body(), sure)
-        };
-        let id = body["session_id"]
-            .as_str()
-            .filter(|id| !id.is_empty() && (sure || !self.shared))
-            .map(str::to_string);
-        Some(Named { name, id })
-    }
-
-    /// A session a move names, which the event does by name alone.
-    fn moved_peer(&self, name: &str) -> Named {
-        if self.shared {
-            return Named {
-                name: name.to_string(),
-                id: None,
-            };
+        if key == PARENT_KEY {
+            let body: serde_json::Value = serde_json::from_slice(content).ok()?;
+            return Some(body["session"].as_str()?.to_string());
         }
-        self.named(name)
-    }
-
-    /// `name` with the id its header on this host carries, if any.
-    fn named(&self, name: &str) -> Named {
-        let id = self.store.as_ref().and_then(|(_, sessions)| {
-            crate::discover::validate_workflow_name(name).ok()?;
-            let log = crate::session::validate::session_folder(sessions, name)
-                .join(crate::session::state_file_name(name));
-            LinkHints::from_state_file(&log).session_id
-        });
-        Named {
-            name: name.to_string(),
-            id,
-        }
+        tree_link_peer(key).map(str::to_string)
     }
 
     /// Append the line. See the module's header for the lock and the cut.
-    fn ring(&self, kind: Kind, session: &str, parent: Option<Named>, old_parent: Option<Named>) {
-        let Some((path, _)) = &self.store else {
+    fn ring(&self, kind: Kind, session: &str, parent: Option<String>, old_parent: Option<String>) {
+        let Some((path, sessions)) = &self.store else {
             return;
         };
+        let log = crate::session::validate::session_folder(sessions, session)
+            .join(crate::session::state_file_name(session));
         let line = Line {
             kind: kind.as_str(),
-            session: &self.named(session),
-            parent,
-            old_parent,
+            session: Changed {
+                name: session,
+                id: LinkHints::from_state_file(&log).session_id,
+            },
+            parent: parent.map(|name| Peer { name }),
+            old_parent: old_parent.map(|name| Peer { name }),
             token: crate::engine::wake_signal::next_token(),
         };
         let written = serde_json::to_string(&line)
@@ -298,11 +259,11 @@ impl HomeWake {
     }
 }
 
-/// The kind and the peer the link key `key` names, or `None` for a key that
-/// is no link in the tree.
-fn tree_link(key: &str) -> Option<(&str, &str)> {
+/// Who the link key `key` names, or `None` for a key that is no link in the
+/// tree.
+fn tree_link_peer(key: &str) -> Option<&str> {
     let (kind, peer) = key.strip_prefix(LINKS_PREFIX)?.split_once('/')?;
-    (!LINKS_WITHOUT_A_LINE.iter().any(|k| k.as_str() == kind)).then_some((kind, peer))
+    (!LINKS_WITHOUT_A_LINE.iter().any(|k| k.as_str() == kind)).then_some(peer)
 }
 
 /// Append `line` to the file at `path`, creating it private to its owner and
@@ -410,6 +371,28 @@ mod tests {
         let before = lines(tmp.path()).len();
         wake.stored("a", "koto/links/later/peer", b"{}", Some(WRITER_KOTO));
         assert_eq!(lines(tmp.path()).len(), before + 1);
+    }
+
+    #[test]
+    fn a_line_never_gives_the_id_a_link_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wake = store(tmp.path());
+        let content = br#"{"session":"peer","session_id":"not-to-be-told"}"#;
+        let mut keys: Vec<String> = LinkKind::ALL
+            .map(|kind| crate::session::links::link_key(kind, "peer"))
+            .to_vec();
+        keys.push(PARENT_KEY.to_string());
+        for key in &keys {
+            wake.stored("a", key, content, Some(WRITER_KOTO));
+            wake.removed("a", key, content);
+        }
+        let all = lines(tmp.path());
+        let named = |field: &str| {
+            let peer = format!("\"{field}\":{{\"name\":\"peer\"}}");
+            all.iter().filter(|l| l.contains(&peer)).count()
+        };
+        let counted = keys.len() - LINKS_WITHOUT_A_LINE.len();
+        assert_eq!((named("parent"), named("old_parent")), (counted, counted));
     }
 
     #[test]

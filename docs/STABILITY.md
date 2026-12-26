@@ -595,28 +595,20 @@ missing file means nothing was written yet.
 One JSON object, ended by a newline:
 
 ```json
-{"kind":"session","session":{"name":"child","id":"4f9c..."},"parent":{"name":"lead","id":"81aa..."},"token":"1766700000000000000.4242.0"}
+{"kind":"session","session":{"name":"child","id":"4f9c..."},"parent":{"name":"lead"},"token":"1766700000000000000.4242.0"}
 ```
 
 | Field | Meaning |
 |-------|---------|
 | `kind` | `step`: the session took a step forward, by `--to` or back, or was cancelled. `session`: it was made, linked, unlinked or moved in the tree, or it's an anchor that closed |
 | `session` | The session the change happened in, by `name` and `id` |
-| `parent` | On a `session` line, the session it was linked to or moved under |
-| `old_parent` | On a `session` line, the session it was unlinked from or moved away from |
+| `parent` | On a `session` line, the session it was linked to or moved under, by `name` |
+| `old_parent` | On a `session` line, the session it was unlinked from or moved away from, by `name` |
 | `token` | Makes every line different from every other. It has no other meaning |
 
-`parent` and `old_parent` always have a `name`. Their `id` is left out when
-koto can't be sure of it. A missing `id` means "not known here", never "no such
-session". Under the cloud backend the session named can be in another
-workspace, so there:
-
-- a `koto init --parent` record, a `held-by` link and a `continues` link carry
-  the `id` when they recorded one;
-- a move, and any other link, such as `dispatched-by` or `adopted-by`, never
-  carries it, in the session's own workspace either.
-
-Match these two by `name`.
+`parent` and `old_parent` give a name and no `id`, since koto can't always tell
+which session of that name is meant: it can be in another workspace, or a new
+session can have taken the name.
 
 Any link counts except the ones that record a wait or a close
 (`koto/links/waited-by/`, `koto/links/closes/`), and so does the parent that

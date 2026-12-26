@@ -288,7 +288,7 @@ fn a_link_leaves_a_line_naming_child_and_parent() {
 
     // Made and linked in one command: a line for each change.
     let added = h.added(|| h.init("c", &["--parent", "p"]));
-    let (child, parent) = (h.named("c"), h.named("p"));
+    let (child, parent) = (h.named("c"), json!({"name": "p"}));
     assert_eq!(
         added,
         [
@@ -314,7 +314,7 @@ fn a_link_leaves_a_line_naming_child_and_parent() {
 }
 
 #[test]
-fn a_parent_this_host_does_not_know_is_named_without_an_id() {
+fn a_link_to_a_session_this_host_does_not_know_leaves_a_line() {
     let h = Hosts::local();
     h.init("w", &[]);
     let added = h.added(|| {
@@ -342,8 +342,8 @@ fn a_session_moved_in_the_tree_leaves_a_line_naming_both_parents() {
     let moved = json!({
         "kind": "session",
         "session": h.named("anchor-child"),
-        "parent": h.named(&new),
-        "old_parent": h.named(&old),
+        "parent": {"name": new},
+        "old_parent": {"name": old},
     });
     assert_eq!(
         added.iter().filter(|l| **l == moved).count(),
@@ -412,13 +412,43 @@ fn a_link_to_a_session_elsewhere_never_carries_a_namesakes_id() {
     );
 }
 
+/// This host keeps its copy of a session another host removed and made again
+/// under the same name, and koto links to it without asking the bucket.
 #[test]
-fn a_cloud_line_keeps_the_id_of_a_parent_koto_is_sure_of() {
+fn a_line_never_carries_the_id_of_a_parent_that_was_replaced() {
     let h = Hosts::cloud();
     h.init("p", &[]);
-    let added = h.added(|| h.init("c", &["--parent", "p"]));
-    let line = json!({"kind": "session", "session": h.named("c"), "parent": h.named("p")});
-    assert_eq!(added[1..], [line]);
+    h.open_anchor("p");
+    let stale = [h.named("p"), h.named("anchor-p")];
+    let open = ["session", "anchor", "open", "--harness-session=p"];
+    for name in ["p", "anchor-p"] {
+        h.ok_on(2, &["status", name]);
+        h.ok_on(2, &["session", "cleanup", name]);
+    }
+    h.ok_on(2, &["init", "p", "--template", "work.md"]);
+    h.ok_on(2, &[&open[..], &["--source=startup"]].concat());
+    assert_eq!(stale, [h.named("p"), h.named("anchor-p")]);
+
+    let ways: [(&str, &str, &[&str]); 3] = [
+        ("c1", "p", &["--parent", "p"]),
+        ("c2", "p", &["--continues", "p", "--supersede"]),
+        ("c3", "anchor-p", &[]),
+    ];
+    for (name, parent, extra) in ways {
+        let mut args = vec!["init", name, "--template", "work.md"];
+        args.extend_from_slice(extra);
+        let mut cmd = h.command(1, &args);
+        if extra.is_empty() {
+            cmd.env("KOTO_ANCHOR", parent);
+        }
+        let added = h.added(|| {
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        });
+        let line = json!({"kind": "session", "session": h.named(name), "parent": {"name": parent}});
+        let linked: Vec<_> = added.iter().filter(|l| l.get("parent").is_some()).collect();
+        assert_eq!(linked, [&line], "{args:?}");
+    }
 }
 
 #[test]
@@ -460,7 +490,7 @@ fn a_link_taken_back_leaves_a_line_naming_the_old_parent() {
         "v1",
         "--supersede",
     ];
-    let old = h.named("v1");
+    let old = json!({"name": "v1"});
     let added = h.added(|| {
         let out = h.command(1, &args).output().unwrap();
         assert!(!out.status.success(), "{out:?}");
