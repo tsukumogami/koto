@@ -645,7 +645,7 @@ fn proxy_passwords(url: &str) -> Vec<String> {
 /// default list other than the carriers hold no secret and aren't searched
 /// for. The redactor drops values shorter than
 /// [`crate::redact::MIN_VALUE_LEN`] bytes and searches for the others without
-/// their closing white space if that leaves as many bytes
+/// their closing white space if that leaves at least that many
 /// ([`crate::redact::searched_value`]).
 pub fn known_credentials<F>(
     record: &CommandEnvironment,

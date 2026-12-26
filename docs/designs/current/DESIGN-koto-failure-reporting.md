@@ -437,7 +437,8 @@ fallback message, the log copies, `default_action_executed`,
 capture without a compile error.
 
 The known set is built once per tick beside the command environment, dropping
-values shorter than 8 bytes, first source winning on duplicates: the live
+values shorter than 8 bytes, first source winning on duplicates (compared
+without their closing white space, as described below): the live
 values of `CREDENTIAL_CARRIERS` (`src/engine/command_env.rs`), plus the
 password from the userinfo of any proxy URL among them, both percent-decoded
 and as written; the template's `pass_env:` values; and every configured value

@@ -357,11 +357,11 @@ impl Redactor {
     /// takes them. Passing these back to [`Redactor::new`] builds a redactor
     /// that finds at least the credentials this one does: it is how a
     /// background action's runner, a separate process, gets the tick's known
-    /// set without it being written anywhere. A value kept as it is stored,
-    /// with fewer than [`MIN_VALUE_LEN`] bytes before its closing white space,
-    /// can have a JSON spelling with that many; the second redactor searches
-    /// for that spelling without the white space, and leaves the white space
-    /// in the text.
+    /// set without it being written anywhere, and how a command's environment
+    /// is copied. A value kept as it is stored, with fewer than
+    /// [`MIN_VALUE_LEN`] bytes before a closing space, can have a JSON
+    /// spelling with that many; the second redactor searches for that spelling
+    /// without the space, and leaves the space in the text.
     pub fn entries(&self) -> Vec<(String, String)> {
         self.values
             .iter()
@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn a_redactor_built_from_entries_replaces_the_same_text() {
+    fn a_redactor_built_from_entries_finds_the_same_credentials() {
         let pairs = [
             ("GH_TOKEN", "ghp_0123456789\n"),
             ("GH_DB", "pa\"ss/word-1 \t"),
