@@ -2365,9 +2365,10 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // session's lock, and the loser of a race with the route (or with a
     // typed answer) reads it closed. A typed answer already holds the marker.
     //
-    // A prompt answer to a need with no recorded options is refused only once
-    // the need is withdrawn: it replaces a program's answer rather than being
-    // refused as closed. Without the marker it could be published between the
+    // A prompt answer to a need with no recorded options isn't refused because
+    // the need has an answer: it replaces a program's answer. Only the need's
+    // withdrawal, or a question that replaced it, keeps it out ([`closed_now`]).
+    // Without the marker it could be published between the
     // program route's last open check and its write, and the program's answer,
     // stamped later, would then stand over the person's own. Under it, a
     // program that comes second reads the need closed, and one that came
@@ -3412,8 +3413,17 @@ fn cite_replaced(
 /// What [`closed_now`] calls a person's answer read from a question prompt.
 const LATER_ANSWER: &str = "a person's later answer";
 
-/// The closed-need refusal, on field `id`, when `question` has an entry in
-/// effect as `index` reads it: `what` (for the message) can't answer it.
+/// Why `what` can't answer or close `question` as `index` reads it, or
+/// `None` when it can. A closed need is refused on field `id`.
+///
+/// `what` goes into the message and also picks the rules. For a person's own
+/// answer ("a typed reply" or [`LATER_ANSWER`]) a question that replaced this
+/// one can be the reason, with the refusals of
+/// [`crate::decisions::replaced::refusal`] (`replacement_unreadable` exits 3
+/// and names no field), while a session's moot alone is none. For
+/// [`LATER_ANSWER`] a need with no recorded options is closed only by its
+/// withdrawal.
+///
 /// Its one owner: [`check_person_open`], the re-checks made under a need's
 /// marker and the later-answer check all refuse a closed need through it.
 fn closed_now(

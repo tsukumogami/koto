@@ -990,14 +990,17 @@ pub fn adopted_from(item: &DecisionBody) -> Option<(&str, &str)> {
 }
 
 /// The verified person's answer that closes an adopted item through its
-/// original: the person answer in effect on the `adopted_from` question,
-/// wherever this store holds it, else on the question that one was adopted
-/// from, and so on back while each asks the same as the item ([`same_ask`]).
+/// original or an older question: the person answer in effect on the
+/// `adopted_from` question, wherever this store holds it and whatever that
+/// question asks, else on the question that one was adopted from, and so on
+/// back while each asks the same as the item ([`same_ask`]).
 /// An owner who answers the child's question
 /// from the prompt they already had has answered the item the parent
-/// inherited, so every reader treats the adopted item as answered and
-/// nobody asks the owner again. `None` for an item not adopted, or whose
-/// original has no verified person answer.
+/// inherited, so a reader treats the adopted item as answered and
+/// nobody asks the owner again. `None` for an item not adopted, or when the
+/// walk back ends with no such answer: at a question that was adopted from
+/// none, asks something else, or isn't found (`held_question` says when
+/// that happens to a read of only some of the sessions).
 pub fn adopted_closed<'i>(
     index: &'i Index,
     backend: &dyn QuestionHost,
@@ -1040,9 +1043,11 @@ pub fn same_ask(a: &DecisionBody, b: &DecisionBody) -> bool {
 /// or two claims to the session id can't be told apart.
 ///
 /// A lazy index is asked for the session the question was raised in, by the
-/// name an entry aimed at the question gives it. One no longer in the store
-/// under that name isn't searched for under another. Every session is asked
-/// for only when no entry names one, or when the one named holds no such
+/// names on record for it: the session its id is claimed by, and the name each
+/// lifecycle entry aimed at the question gives ([`QuestionIndex::lifecycle_of`];
+/// an answer or a pass-up isn't looked at). One no longer in the store under
+/// such a name isn't searched for under another. Every session is asked for
+/// only when there is no name, or when a session read under one holds no such
 /// question.
 fn held_question<'i>(index: &'i Index, sid: &str, id: &str) -> Option<&'i DecisionBody> {
     use super::claims::IdClaim;
@@ -1299,9 +1304,9 @@ pub struct Resolution<'i> {
     /// a dismissal or a plain moot. When a verified person's answer is in
     /// effect instead, this entry was overtaken by it.
     pub first_close: Option<&'i DecisionBody>,
-    /// For an adopted item: the verified person answer to its original
-    /// ([`adopted_closed`]), when that is what is in effect. It is aimed at
-    /// the original, not at this item.
+    /// For an adopted item: the verified person answer to its original or
+    /// an older question ([`adopted_closed`]), when that is what is in
+    /// effect. It is aimed at that question, not at this item.
     pub through_original: Option<&'i DecisionBody>,
 }
 

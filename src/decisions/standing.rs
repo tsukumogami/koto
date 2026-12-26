@@ -300,7 +300,8 @@ impl Index {
     /// listed, so no area is listed twice and a call costs at most the
     /// full scan's listings, never more per target.
     /// `print` runs again until it asks for nothing more. On valid data
-    /// its answer is the full scan's; a session it reads only the aimed
+    /// its answer is the full scan's, with the exception
+    /// [`Self::printing_local`] names; a session it reads only the aimed
     /// area of can't be marked unreadable by its other areas (a failed
     /// listing there, or an id duplicated across areas in the bucket),
     /// which the full scan would show. Each read happens once per call,
@@ -392,10 +393,16 @@ impl Index {
     /// it looked up (`holders_of`, from a light scan of each session's
     /// `koto/aimed/` listing, plus every local session `listed` says that
     /// scan could not list), or every local session. `print` runs again
-    /// until it asks for nothing more, so on valid data its answer is the
-    /// full scan's, and a record the light scan can't place is read
-    /// anyway. Every local session's supersede marker is read, as the full
-    /// scan reads it, so a fence counts wherever its session is.
+    /// until it asks for nothing more, and a record the light scan can't
+    /// place is read anyway. Every local session's supersede marker is
+    /// read, as the full scan reads it, so a fence counts wherever its
+    /// session is.
+    ///
+    /// On valid data its answer is the full scan's, with one exception: it
+    /// doesn't search for a session under another name than the one on
+    /// record. When an older question's session is no longer in the store
+    /// under that name, it can read the newest question as open where the
+    /// full scan finds the answer.
     pub fn printing_local<T>(
         backend: &Backend,
         seed: &std::collections::BTreeSet<String>,

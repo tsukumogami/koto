@@ -334,7 +334,10 @@ answer in effect, and history shows the session's close as `overtaken` by it. A 
 close never beats a verified answer. An adopted item reads closed through its `adopted_from` link
 once its original, or one further back along those links that asks the same thing, holds such an
 answer, and history shows that as `through_original`. The read lives in the reader library, so the
-removal check's keep rule and every other reader get it.
+removal check's keep rule and every other reader get it, with one exception. A read of only some of
+the sessions doesn't search for a session under another name than the one on record. When an older
+question's session is no longer in the store under that name, such a read can list the newest
+question as open where koto's read of every session finds the answer.
 Against everything else a session writes, an inherit or dismissal in effect is final: `resolve`
 stops counting a session-made closing entry ordered after it, and history shows that entry with
 `late: true` and the successor or disposition. The answer is never moved into the new item. The
