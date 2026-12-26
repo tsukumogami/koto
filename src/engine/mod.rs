@@ -18,6 +18,7 @@ pub mod epoch;
 pub mod wait_on_entry;
 pub use koto_session_reader::engine::errors;
 pub mod evidence;
+pub mod home_wake;
 pub mod jsonl_append;
 pub mod leg_pointer;
 pub mod name_grammar;
