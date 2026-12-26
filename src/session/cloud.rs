@@ -651,6 +651,8 @@ impl CloudBackend {
     /// name, region, and credentials.
     pub fn new(working_dir: &Path, cloud_config: &CloudConfig) -> anyhow::Result<Self> {
         let local = LocalBackend::new()?;
+        let home_wake = local.home_wake().shared();
+        let local = local.with_home_wake(home_wake);
         let prefix = repo_id(working_dir)?;
         let bucket = create_bucket(cloud_config)?;
         let mut backend = Self::with_parts(local, bucket, prefix);

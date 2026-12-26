@@ -606,19 +606,33 @@ One JSON object, ended by a newline:
 | `old_parent` | On a `session` line, the session it was unlinked from or moved away from |
 | `token` | Makes every line different from every other. It has no other meaning |
 
-`parent` and `old_parent` always have a `name`. A missing `id` means the id
-isn't known on this host, not that the session doesn't exist.
+`parent` and `old_parent` always have a `name`. Their `id` is left out when
+koto can't be sure of it. A missing `id` means "not known here", never "no such
+session". Under the cloud backend the session named can be in another
+workspace, so there:
+
+- a `koto init --parent` record, a `held-by` link and a `continues` link carry
+  the `id` when they recorded one;
+- a move, and any other link, such as `dispatched-by` or `adopted-by`, never
+  carries it, in the session's own workspace either.
+
+Match these two by `name`.
 
 Any link counts except the ones that record a wait or a close
-(`koto/links/waited-by/`, `koto/links/closes/`), and so does the parent
-recorded when a child session is made. One command can write several lines.
+(`koto/links/waited-by/`, `koto/links/closes/`), and so does the parent that
+`koto init --parent` records. A `session` line without a `parent` doesn't mean
+the session has none: a child that a batch makes gets a line of its own, but
+none that names its parent. One command can write several lines.
 
 ### What a reader may rely on
 
 - The line is written once the change is on this host's disk, before any
   upload to the bucket, and while the command may still be running.
 - Two commands writing at once leave two whole lines. Read up to the last
-  newline.
+  newline. A full disk can leave part of a line, so treat one that isn't valid
+  JSON as "look again".
+- To start, note the file's end first and then read the sessions in full, so a
+  change made in between isn't missed.
 - New fields and new kinds can appear without `format` going up. Accept both,
   and treat an unknown kind as "look again". `format` goes up only when a
   reader of the version before would break.
@@ -638,6 +652,8 @@ fallback.
 These changes write no line:
 
 - a session removed, by cleanup, prune or a finished run
+- a session renamed, as when `koto init --replace-terminal` moves an earlier
+  run and its children aside
 - questions and answers, and `koto session replace`
 - a session or link this host pulled from the bucket or imported
 

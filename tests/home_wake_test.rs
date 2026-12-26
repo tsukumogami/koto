@@ -352,6 +352,75 @@ fn a_session_moved_in_the_tree_leaves_a_line_naming_both_parents() {
     );
 }
 
+/// Two workspaces over one bucket, each with an anchor `anchor-lead`: the
+/// one in the second, whose prefix this returns, and a namesake on host 1.
+fn a_lead_in_another_workspace() -> (Hosts, String) {
+    let h = Hosts::cloud();
+    let other = h.root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let (id, source) = ("--harness-session=lead", "--source=startup");
+    let open = ["session", "anchor", "open", id, source];
+    let out = h.command(2, &open).current_dir(&other).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let keys = h.s3.as_ref().unwrap().keys();
+    let key = keys.iter().find(|k| k.contains("/anchor-lead/")).unwrap();
+    let prefix = key.split('/').next().unwrap().to_string();
+    // It has an id, which a line that names the other must not carry.
+    let namesake = h.open_anchor("lead");
+    assert!(h.named(&namesake)["id"].is_string());
+    (h, prefix)
+}
+
+#[test]
+fn a_move_under_a_session_elsewhere_never_carries_a_namesakes_id() {
+    let (h, elsewhere) = a_lead_in_another_workspace();
+    h.open_anchor("old");
+    let id = "--harness-session=child";
+    let by = "--dispatched-by=anchor-old";
+    h.ok(&["session", "anchor", "open", id, "--source=startup", by]);
+    let to = format!("--new-prefix={elsewhere}");
+    let added = h.added(|| {
+        let (old, new) = ("--old=anchor-old", "--new=anchor-lead");
+        let anchor = "--anchor=anchor-child";
+        h.ok(&["session", "anchor", "correct", anchor, old, new, &to]);
+    });
+    let line = json!({
+        "kind": "session",
+        "session": h.named("anchor-child"),
+        "parent": {"name": "anchor-lead"},
+        "old_parent": {"name": "anchor-old"},
+    });
+    assert_eq!(added, [line]);
+}
+
+#[test]
+fn a_link_to_a_session_elsewhere_never_carries_a_namesakes_id() {
+    let (h, elsewhere) = a_lead_in_another_workspace();
+    let at = format!("--dispatcher-prefix={elsewhere}");
+    let added = h.added(|| {
+        let id = "--harness-session=child";
+        let by = "--dispatched-by=anchor-lead";
+        h.ok(&["session", "anchor", "open", id, "--source=startup", by, &at]);
+    });
+    let child = h.named("anchor-child");
+    assert_eq!(
+        added,
+        [
+            json!({"kind": "session", "session": child}),
+            json!({"kind": "session", "session": child, "parent": {"name": "anchor-lead"}}),
+        ]
+    );
+}
+
+#[test]
+fn a_cloud_line_keeps_the_id_of_a_parent_koto_is_sure_of() {
+    let h = Hosts::cloud();
+    h.init("p", &[]);
+    let added = h.added(|| h.init("c", &["--parent", "p"]));
+    let line = json!({"kind": "session", "session": h.named("c"), "parent": h.named("p")});
+    assert_eq!(added[1..], [line]);
+}
+
 #[test]
 fn an_anchor_closed_leaves_one_line_and_its_staging_folder_none() {
     let h = Hosts::local();

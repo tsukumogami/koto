@@ -64,10 +64,16 @@ pub const FORMAT_VERSION: u32 = 1;
 /// Size at which a ring cuts the file before appending.
 pub const CUT_AT: u64 = 256 * 1024;
 
-/// The kinds of link that don't place a session in the tree, so making or
+/// The kinds of link that only record a wait or a close, so making or
 /// removing one writes no line. Listed as what doesn't count, so a kind
 /// added later gets a line unless somebody decides otherwise.
 const LINKS_WITHOUT_A_LINE: [LinkKind; 2] = [LinkKind::WaitedBy, LinkKind::Closes];
+
+/// The kinds of link whose recorded id is always the peer's own, since koto
+/// read it from the session it was about to name. Any other link names its
+/// peer alone, and under the cloud backend the id beside the name can be
+/// that of a session here with the same name.
+const LINKS_WITH_A_SURE_ID: [LinkKind; 2] = [LinkKind::HeldBy, LinkKind::Continues];
 
 /// What changed. No name says what became of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +144,9 @@ pub struct HomeWake {
     /// The file and the sessions directory ids are read from; `None` for a
     /// store that writes no lines.
     store: Option<(PathBuf, PathBuf)>,
+    /// Whether a name can belong to a session of another workspace, as it
+    /// can under the cloud backend.
+    shared: bool,
 }
 
 impl HomeWake {
@@ -154,6 +163,15 @@ impl HomeWake {
         };
         Self {
             store: Some((dir_of(sessions).join(FILE_NAME), base.clone())),
+            shared: false,
+        }
+    }
+
+    /// The same, for a store that is this host's copy of a bucket.
+    pub fn shared(self) -> Self {
+        Self {
+            shared: true,
+            ..self
         }
     }
 
@@ -168,8 +186,8 @@ impl HomeWake {
             EventPayload::DispatcherCorrected(moved) => self.ring(
                 Kind::Session,
                 session,
-                Some(self.named(&moved.new)),
-                moved.old.as_deref().map(|old| self.named(old)),
+                Some(self.moved_peer(&moved.new)),
+                moved.old.as_deref().map(|old| self.moved_peer(old)),
             ),
             _ => {}
         }
@@ -195,7 +213,7 @@ impl HomeWake {
     /// Whether removing the key `key` writes a line, so that whoever removes
     /// it has to read what it holds first, for [`HomeWake::removed`].
     pub fn tells_of_removing(&self, key: &str) -> bool {
-        self.store.is_some() && (key == PARENT_KEY || tree_link_peer(key).is_some())
+        self.store.is_some() && (key == PARENT_KEY || tree_link(key).is_some())
     }
 
     /// The key `key` holding `content` was removed from `session`: a line
@@ -207,25 +225,35 @@ impl HomeWake {
     }
 
     /// Who the link at `key`, holding `content`, names, or `None` for a key
-    /// that is no link in the tree. The id comes from the link, which knows
-    /// it for a session this host doesn't hold, and else from the session's
-    /// own header.
+    /// that is no link in the tree. The id is the one the link holds, and is
+    /// left out when it can be another session's.
     fn linked_peer(&self, key: &str, content: &[u8]) -> Option<Named> {
         self.store.as_ref()?;
         let body = || serde_json::from_slice::<serde_json::Value>(content).unwrap_or_default();
-        let (name, body) = if key == PARENT_KEY {
+        let (name, body, sure) = if key == PARENT_KEY {
             let body = body();
-            (body["session"].as_str()?.to_string(), body)
+            (body["session"].as_str()?.to_string(), body, true)
         } else {
-            (tree_link_peer(key)?.to_string(), body())
+            let (kind, peer) = tree_link(key)?;
+            let sure = LINKS_WITH_A_SURE_ID.iter().any(|k| k.as_str() == kind);
+            (peer.to_string(), body(), sure)
         };
-        match body["session_id"].as_str().filter(|id| !id.is_empty()) {
-            Some(id) => Some(Named {
-                name,
-                id: Some(id.to_string()),
-            }),
-            None => Some(self.named(&name)),
+        let id = body["session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && (sure || !self.shared))
+            .map(str::to_string);
+        Some(Named { name, id })
+    }
+
+    /// A session a move names, which the event does by name alone.
+    fn moved_peer(&self, name: &str) -> Named {
+        if self.shared {
+            return Named {
+                name: name.to_string(),
+                id: None,
+            };
         }
+        self.named(name)
     }
 
     /// `name` with the id its header on this host carries, if any.
@@ -270,11 +298,11 @@ impl HomeWake {
     }
 }
 
-/// Who the link key `key` names, or `None` for a key that is no link in the
-/// tree.
-fn tree_link_peer(key: &str) -> Option<&str> {
+/// The kind and the peer the link key `key` names, or `None` for a key that
+/// is no link in the tree.
+fn tree_link(key: &str) -> Option<(&str, &str)> {
     let (kind, peer) = key.strip_prefix(LINKS_PREFIX)?.split_once('/')?;
-    (!LINKS_WITHOUT_A_LINE.iter().any(|k| k.as_str() == kind)).then_some(peer)
+    (!LINKS_WITHOUT_A_LINE.iter().any(|k| k.as_str() == kind)).then_some((kind, peer))
 }
 
 /// Append `line` to the file at `path`, creating it private to its owner and
