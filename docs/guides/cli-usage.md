@@ -67,9 +67,9 @@ Each koto root gets a random id, so a question can say which koto home it was ra
 
 In a home that reads `copied` or `unreadable`, or that has no id yet and whose root can't be written, commands work as before, and a question raised there carries no id; the command that raises it says so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
 
-A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`.
+A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`. The command refuses there unless it's told to replace the id. When koto isn't allowed to open the file, mend the access first; it may hold a good id.
 
-The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a disk cloned whole, since the copy has the same system identifier, nor a root copied between containers whose image carries the same `/etc/machine-id`.
+The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a root copied on the same machine: the copy reads `ok` with the original's id. Nor does it notice a disk cloned whole, since the copy has the same system identifier, or a root copied between containers whose image carries the same `/etc/machine-id`. A person who knows of such a copy runs `koto session new-home-id --replace` on it.
 
 ### Writing without the bucket
 
@@ -791,7 +791,7 @@ koto session dir
 Gives a koto home a new id when the one it has was copied along from another machine or can't be read. See [The koto home's id](#the-koto-homes-id).
 
 ```bash
-koto session new-home-id
+koto session new-home-id [--replace]
 ```
 
 ```json
@@ -802,7 +802,11 @@ koto session new-home-id
 
 This command is for a person who knows the home was copied, or that its machine's identifier changed; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
 
-It changes nothing and exits 2 with `new_home_id_not_needed` when `home_id_state` is `ok`, `no_system_identifier` or `none`, so running it twice does no harm. A home at `none` gets its id from the next question raised in it.
+Without `--replace` it changes nothing and exits 2 with `new_home_id_not_needed` when the id file is in order, so running it twice does no harm. That is so when `home_id_state` is `ok` or `no_system_identifier`, and when it is `unreadable` only because the system gives no identifier at the moment.
+
+`--replace` replaces the id in those cases too. It's for a copy koto can't notice, such as one made on the same machine. Use it only on the copy, never on the original: the original's own questions would then read as raised in another home.
+
+At `none` the command refuses the same way, with the option too. The next question raised in the home makes its id.
 
 #### session list
 
@@ -2258,7 +2262,7 @@ Every element, in the fleet read below too, also says where the question was rai
 - `raised_in_this_home`: `true` or `false`, or `null` when koto can't tell.
 - `raised_in_this_home_reason`, only beside `null`: `question_has_no_home_id`, `this_home_has_no_id`, `this_home_id_unreadable` or `this_home_copied`, the first that applies. A question that names a machine and no home always reads `null`, even when the machine's name is this one's: names change, and two machines can share one.
 
-The same three fields are on the question in `decisions show`, `decisions history` and the `questions` on `koto next`.
+The same three fields are on the question in `decisions show`, `decisions list --format v1`, `decisions history` and the `questions` on `koto next`.
 
 `--person` lists the questions whose `addressee` is `person:<handle>`, so a question shows for a person only while it waits on that person. It follows no link: a question is listed whatever its session's parent, anchor or chain.
 

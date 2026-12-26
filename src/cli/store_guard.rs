@@ -65,7 +65,7 @@ pub(super) fn classify(command: &Command) -> Guard {
         Command::Session { subcommand } => match subcommand {
             SessionCommand::Start { parent, .. } => w(parent),
             SessionCommand::Dir { .. } | SessionCommand::List { .. } => ReadOnly,
-            SessionCommand::NewHomeId => Unfloored,
+            SessionCommand::NewHomeId { .. } => Unfloored,
             SessionCommand::Cleanup { name, .. } => w(name),
             // Prune judges every session as a set; it refuses a candidate
             // from another store itself, before it stores a plan or removes

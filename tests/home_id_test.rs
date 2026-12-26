@@ -527,6 +527,123 @@ fn new_home_id_at_the_other_states() {
     assert_eq!(refusal.json()["home_id_state"], "no_system_identifier");
 }
 
+/// koto takes a home copied on the same machine for the original. With
+/// `--replace` a person gives the copy an id of its own, and the original
+/// keeps its one.
+#[test]
+fn a_copy_on_the_same_machine_gets_its_own_id_with_replace() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    let before = h.raise("s", "before");
+    let (original, stored) = (h.id(), h.stored());
+
+    let copy = h.beside(&s3, "a");
+    let copied = std::process::Command::new("cp")
+        .arg("-a")
+        .args([h.root(), copy.root()])
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    assert_eq!(copy.says(), ("ok".into(), Some(original.clone())));
+    assert_here(&copy.history_question(&before), Ok(true));
+    let refusal = copy.run(&["session", "new-home-id"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    let refusal = refusal.json();
+    assert_eq!(refusal["home_id_state"], "ok", "{refusal}");
+    assert!(
+        refusal["error"].as_str().unwrap().contains("--replace"),
+        "{refusal}"
+    );
+    assert_eq!(copy.stored(), stored);
+
+    let new = copy.ok(&["session", "new-home-id", "--replace"]).json();
+    let id = copy.id();
+    assert_eq!(new, json!({ "old_home_id": original, "home_id": id }));
+    assert_ne!(id, original);
+    assert_eq!(copy.says(), ("ok".into(), Some(id.clone())));
+    assert_here(&copy.history_question(&before), Ok(false));
+    assert_raised_in(&copy.ask_owner("s", "after", &[]), Some(&id));
+
+    assert_eq!(h.stored(), stored);
+    assert_eq!(h.says(), ("ok".into(), Some(original)));
+    assert_here(&h.history_question(&before), Ok(true));
+}
+
+/// `--replace` has nothing to replace in a home with no id, and replaces
+/// one made on a system with no identifier.
+#[test]
+fn replace_at_the_other_states() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    let refusal = h.run(&["session", "new-home-id", "--replace"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    let refusal = refusal.json();
+    assert_eq!(refusal["code"], "new_home_id_not_needed", "{refusal}");
+    assert_eq!(refusal["home_id_state"], "none", "{refusal}");
+    assert_eq!(h.stored(), None);
+
+    h.system = String::new();
+    h.init("s");
+    h.raise("s", "q1");
+    let old = h.id();
+    let new = h.ok(&["session", "new-home-id", "--replace"]).json();
+    assert_eq!(new, json!({ "old_home_id": old, "home_id": h.id() }));
+    assert_ne!(h.id(), old);
+}
+
+/// While the system gives no identifier, a file in order is replaced only
+/// when a person asks for that.
+#[test]
+fn a_good_id_koto_cant_check_is_replaced_only_when_asked_for() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    h.raise("s", "q1");
+    let (good, stored) = (h.id(), h.stored());
+    h.system = String::new();
+
+    let refusal = h.run(&["session", "new-home-id"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    let refusal = refusal.json();
+    assert_eq!(refusal["code"], "new_home_id_not_needed", "{refusal}");
+    assert_eq!(refusal["home_id_state"], "unreadable", "{refusal}");
+    let why = refusal["error"].as_str().unwrap();
+    assert!(why.contains("gives no identifier"), "{why}");
+    assert!(why.contains("--replace"), "{why}");
+    assert_eq!(h.stored(), stored);
+
+    let new = h.ok(&["session", "new-home-id", "--replace"]).json();
+    assert_eq!(new, json!({ "old_home_id": good, "home_id": h.id() }));
+    assert_eq!(h.says(), ("no_system_identifier".into(), Some(h.id())));
+}
+
+/// An id file koto may not open can hold a good id: the warning says to
+/// mend the access and doesn't name the command that would replace it.
+#[test]
+fn a_file_koto_cant_open_isnt_a_reason_for_a_new_id() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &PathBuf, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    h.raise("s", "q1");
+    let id = h.id();
+    mode(&h.file(), 0o000);
+    if h.stored().is_some() {
+        eprintln!("skipped: this user reads a file with mode 0000");
+        return;
+    }
+    let out = h.ask_owner("s", "q2", &[]);
+    assert_raised_in(&out, None);
+    assert!(out.stderr.contains("can't open"), "{}", out.stderr);
+    assert!(!out.stderr.contains("new-home-id"), "{}", out.stderr);
+    mode(&h.file(), 0o600);
+    assert_eq!(h.says(), ("ok".into(), Some(id)));
+}
+
 // ---------------------------------------------------------------------
 // Questions
 // ---------------------------------------------------------------------
@@ -565,8 +682,8 @@ fn an_import_keeps_where_a_question_was_raised() {
     read(Ok(false));
 }
 
-/// `open`, `history`, `show` and the answered questions of `next` all say
-/// where a question was raised.
+/// `open`, `history`, `show`, `list` and the answered questions of `next`
+/// all say where a question was raised.
 #[test]
 fn every_question_read_says_where_it_was_raised() {
     let s3 = FakeS3::start(BUCKET);
@@ -588,6 +705,10 @@ fn every_question_read_says_where_it_was_raised() {
         h.ok(&["decisions", "history", &identity(&q)]).json(),
     );
     check("show", h.ok(&["decisions", "show", "c", id]).json());
+    check(
+        "list",
+        h.ok(&["decisions", "list", "c", "--format", "v1"]).json(),
+    );
 
     // The parent's copy of it keeps the field.
     let copies = h.ok(&["decisions", "copies", "--in", "p", "--json"]).json();

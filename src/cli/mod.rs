@@ -773,10 +773,18 @@ pub enum SessionCommand {
     /// two machines share: each would take the other's id for a copy.
     ///
     /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
-    /// JSON. Refused when the home's id is in order, or when it has none
-    /// yet: the next question raised in it makes one. Questions already
-    /// raised keep the id they were raised with.
-    NewHomeId,
+    /// JSON. Refused when the id file is in order, unless `--replace` is
+    /// given, and always when the home has no id yet: the next question
+    /// raised in it makes one. Questions already raised keep the id they
+    /// were raised with.
+    NewHomeId {
+        /// Also replace an id whose file is in order: for a copy koto can't
+        /// notice, such as one made on the same machine. Use it only on the
+        /// copy, never on the original: the original's questions would then
+        /// read as raised in another home
+        #[arg(long)]
+        replace: bool,
+    },
     /// List all sessions as JSON
     ///
     /// Each row carries the session's execution directory and session id.
@@ -3756,8 +3764,8 @@ fn run_command(app: App) -> Result<()> {
             Ok(())
         }
         Command::Session {
-            subcommand: SessionCommand::NewHomeId,
-        } => session::handle_new_home_id(),
+            subcommand: SessionCommand::NewHomeId { replace },
+        } => session::handle_new_home_id(replace),
         Command::Session {
             subcommand: SessionCommand::Needed { path, owner_ended },
         } => session::handle_needed(&path, owner_ended),
@@ -3903,7 +3911,7 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Dir { name: None, .. } => {
                     unreachable!("handled before the backend")
                 }
-                SessionCommand::NewHomeId => unreachable!("handled before the backend"),
+                SessionCommand::NewHomeId { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Ensure { path, owner_ended } => {
                     session::handle_ensure(&backend, &path, owner_ended)

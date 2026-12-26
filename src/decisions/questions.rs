@@ -644,8 +644,8 @@ pub(crate) fn raised_in_now() -> RaisedIn {
 /// Add where question `b` was raised to a read's element for it: the
 /// `raised_in` it carries, and whether that is this koto home in
 /// `raised_in_this_home`. That is `null` when koto can't tell, with why in
-/// `raised_in_this_home_reason`; a question that names a machine and no
-/// home is never one raised here.
+/// `raised_in_this_home_reason`, as for a question that names a machine and
+/// no home, whatever the machine.
 pub(crate) fn add_raised_in(e: &mut Value, b: &DecisionBody) {
     if let Some(raised_in) = &b.raised_in {
         e["raised_in"] = json!(raised_in);

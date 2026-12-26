@@ -1496,13 +1496,14 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
 }
 
 /// `koto session new-home-id`: give a copied koto home an id of its own.
-/// Runs before the backend, and writes the id's file alone.
-pub fn handle_new_home_id() -> Result<()> {
+/// Runs before the backend, and writes the id's file alone. `replace` asks
+/// for a new id over a file that is in order.
+pub fn handle_new_home_id(replace: bool) -> Result<()> {
     use crate::home_id::{HomeId, RenewError};
     const COMMAND: &str = "session new-home-id";
 
     let root = crate::koto_home::koto_home_or_err()?;
-    match crate::home_id::renew(&root) {
+    match crate::home_id::renew(&root, replace) {
         Ok(renewed) => {
             println!(
                 "{}",
@@ -1520,9 +1521,18 @@ pub fn handle_new_home_id() -> Result<()> {
                 }
                 HomeId::NoSystemIdentifier(_) => {
                     "this koto home has an id, and it was made on a system with no identifier, so \
-                     koto can't tell whether the home is a copy"
+                     koto can't tell whether the home is a copy; if it is one, `--replace` gives it \
+                     an id of its own"
                 }
-                _ => "this koto home's id is in order",
+                HomeId::Unreadable(_) => {
+                    "this koto home's id file is in order, but this system gives no identifier to \
+                     check it against; the id is usable again once the identifier is back, and \
+                     `--replace` gives it up for a new one"
+                }
+                _ => {
+                    "this koto home's id is in order; if this is a copy made on the same machine, \
+                     `--replace` gives it an id of its own"
+                }
             };
             super::exit_with_error_code(
                 serde_json::json!({

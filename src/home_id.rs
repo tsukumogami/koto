@@ -11,14 +11,16 @@
 //!
 //! Raising a question makes the id when there is none ([`ensure`]), and so
 //! does raising one again with `koto decisions inherit`: the question's
-//! record is the one place the id is written to. Every other command only
-//! reads it ([`here`]). An id that can't be made or read never fails a
-//! command: the question then carries no id.
+//! record is the one place the id is written to. Every other command but
+//! `koto session new-home-id` only reads it ([`here`]). An id that can't be
+//! made or read never fails a command: the question then carries no id.
 //!
 //! The id proves nothing. Anyone who can write the file can write any value
 //! into it, a copy of a whole disk brings the system's identifier along and
 //! isn't noticed, and a home made on a system with no identifier has
-//! nothing to be checked against.
+//! nothing to be checked against. A home copied on the same machine isn't
+//! noticed either, since the system is the same: a person gives that copy
+//! an id of its own with `koto session new-home-id --replace`.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -161,11 +163,22 @@ pub fn ensure() -> Option<String> {
              writes names the koto home; it does again once the identifier is back",
             root.join(HOME_ID_FILE).display()
         ),
-        HomeId::None | HomeId::Unreadable(None) => eprintln!(
-            "warning: koto can't read {}, so nothing it writes names the koto home; a \
-             person can give the home a new id with `koto session new-home-id`",
-            root.join(HOME_ID_FILE).display()
-        ),
+        HomeId::None | HomeId::Unreadable(None) => {
+            let path = root.join(HOME_ID_FILE);
+            match std::fs::read(&path) {
+                // It may hold a good id, which a new one would cost.
+                Err(e) => eprintln!(
+                    "warning: koto can't open {}, so nothing it writes names the koto home; it \
+                     does again once koto can read the file: {e}",
+                    path.display()
+                ),
+                Ok(_) => eprintln!(
+                    "warning: {} is damaged, so nothing koto writes names the koto home; a \
+                     person can give the home a new id with `koto session new-home-id`",
+                    path.display()
+                ),
+            }
+        }
         HomeId::Ok(_) | HomeId::NoSystemIdentifier(_) => {}
     }
     found.usable().map(str::to_string)
@@ -180,7 +193,7 @@ fn create(root: &Path) -> Result<()> {
     crate::koto_home::ensure_private_root(root)
         .with_context(|| format!("creating {}", root.display()))?;
     let path = root.join(HOME_ID_FILE);
-    let written = write_beside(root, &new_stored()?)?;
+    let written = write_beside(root, &new_stored(system_id().as_deref())?)?;
     match atomic_create_rename_strict(&written, &path) {
         // Another command was first: `written` is removed as it drops.
         Ok(()) | Err(AtomicCreateError::Collision) => Ok(()),
@@ -193,7 +206,8 @@ fn create(root: &Path) -> Result<()> {
 /// Why [`renew`] gave no new id.
 #[derive(Debug)]
 pub enum RenewError {
-    /// The home's id is in order, or the home has none yet.
+    /// The home has no id yet, or one whose file is in order and that is
+    /// only replaced when asked for.
     NotNeeded(HomeId),
     /// The new file couldn't be written; the old one is as it was.
     Failed(anyhow::Error),
@@ -207,16 +221,32 @@ pub struct Renewed {
     pub home_id: String,
 }
 
-/// Give `root` a new id in place of one that was copied or can't be read.
-/// Refused in every other state, so a second run changes nothing.
-pub fn renew(root: &Path) -> std::result::Result<Renewed, RenewError> {
-    let old_home_id = match read(root) {
+/// Give `root` a new id in place of one that was copied or whose file can't
+/// be read. A file in order is refused, one the system gives no identifier
+/// to check against included, unless `replace` asks for a new id all the
+/// same; a home with no id is always refused. A second run without
+/// `replace` changes nothing.
+pub fn renew(root: &Path, replace: bool) -> std::result::Result<Renewed, RenewError> {
+    renew_beside(root, system_id().as_deref(), replace)
+}
+
+fn renew_beside(
+    root: &Path,
+    system: Option<&str>,
+    replace: bool,
+) -> std::result::Result<Renewed, RenewError> {
+    let old_home_id = match read_beside(root, system) {
         HomeId::Copied(id) => Some(id),
-        HomeId::Unreadable(id) => id,
+        HomeId::Unreadable(None) => None,
+        HomeId::Ok(id) | HomeId::NoSystemIdentifier(id) | HomeId::Unreadable(Some(id))
+            if replace =>
+        {
+            Some(id)
+        }
         other => return Err(RenewError::NotNeeded(other)),
     };
-    let replace = || -> Result<String> {
-        let stored = new_stored()?;
+    let write = || -> Result<String> {
+        let stored = new_stored(system)?;
         let path = root.join(HOME_ID_FILE);
         write_beside(root, &stored)?
             .persist(&path)
@@ -226,20 +256,20 @@ pub fn renew(root: &Path) -> std::result::Result<Renewed, RenewError> {
     };
     Ok(Renewed {
         old_home_id,
-        home_id: replace().map_err(RenewError::Failed)?,
+        home_id: write().map_err(RenewError::Failed)?,
     })
 }
 
-/// A new random id with its check against this system.
-fn new_stored() -> Result<Stored> {
+/// A new random id with its check against `system`.
+fn new_stored(system: Option<&str>) -> Result<Stored> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
         .context("reading /dev/urandom")?;
     let home_id = hex::encode(bytes);
-    let check = match system_id() {
+    let check = match system {
         Some(system) => Check::System {
-            value: check_value(&home_id, &system),
+            value: check_value(&home_id, system),
         },
         None => Check::None,
     };
@@ -426,27 +456,57 @@ mod tests {
 
     #[test]
     fn a_new_id_replaces_only_one_that_cant_be_used() {
-        let root = root_with(&checked("a system no machine is"));
-        // Made elsewhere, or uncheckable where the system has no identifier.
-        let renewed = renew(root.path()).unwrap();
+        let here = Some("this-system");
+        let root = root_with(&checked("another"));
+        let renewed = renew_beside(root.path(), here, false).unwrap();
         assert_eq!(renewed.old_home_id.as_deref(), Some(ID));
         assert_ne!(renewed.home_id, ID);
-        let now = read(root.path());
-        assert_eq!(now.usable(), Some(renewed.home_id.as_str()));
-        match renew(root.path()) {
+        let now = HomeId::Ok(renewed.home_id);
+        assert_eq!(read_beside(root.path(), here), now);
+        match renew_beside(root.path(), here, false) {
             Err(RenewError::NotNeeded(state)) => assert_eq!(state, now),
             other => panic!("{other:?}"),
         }
-        assert_eq!(read(root.path()), now);
+        assert_eq!(read_beside(root.path(), here), now);
 
         let root = root_with("damaged");
-        assert_eq!(renew(root.path()).unwrap().old_home_id, None);
+        let renewed = renew_beside(root.path(), here, false).unwrap();
+        assert_eq!(renewed.old_home_id, None);
+    }
 
+    #[test]
+    fn a_file_in_order_is_replaced_only_when_asked_for() {
+        let none = format!(r#"{{"home_id":"{ID}","check":{{"kind":"none"}}}}"#);
+        for (text, system) in [
+            (checked("this-system"), Some("this-system")),
+            (checked("this-system"), None),
+            (none, Some("this-system")),
+        ] {
+            let root = root_with(&text);
+            let before = read_beside(root.path(), system);
+            match renew_beside(root.path(), system, false) {
+                Err(RenewError::NotNeeded(state)) => assert_eq!(state, before),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(read_beside(root.path(), system), before);
+
+            let renewed = renew_beside(root.path(), system, true).unwrap();
+            assert_eq!(renewed.old_home_id.as_deref(), Some(ID));
+            let now = read_beside(root.path(), system);
+            assert_eq!(now.usable(), Some(renewed.home_id.as_str()));
+            assert_ne!(now.usable(), Some(ID));
+        }
+    }
+
+    #[test]
+    fn a_home_with_no_id_has_none_to_replace() {
         let root = TempDir::new().unwrap();
-        assert!(matches!(
-            renew(root.path()),
-            Err(RenewError::NotNeeded(HomeId::None))
-        ));
+        for replace in [false, true] {
+            assert!(matches!(
+                renew(root.path(), replace),
+                Err(RenewError::NotNeeded(HomeId::None))
+            ));
+        }
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 

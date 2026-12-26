@@ -236,7 +236,9 @@ to `0.9.x`).
   `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
   reason. `koto session dir --json` prints `home_id` and `home_id_state`. A
   root copied to another machine is noticed and writes no id until a person
-  runs the new `koto session new-home-id` there. No command decides anything
+  runs the new `koto session new-home-id` there. A copy on the same machine
+  isn't noticed; `koto session new-home-id --replace`, run on the copy, gives
+  it an id of its own. No command decides anything
   by the id, and it proves nothing about who wrote it. Questions raised by an
   older koto have no `raised_in`.
 - **`koto session origin` lists a session's ties
