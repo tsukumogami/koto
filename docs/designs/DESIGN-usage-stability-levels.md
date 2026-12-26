@@ -403,12 +403,14 @@ starts the command. When time runs out it signals the group and every descendant
 that is neither on that list nor below a process on it. If the list wasn't empty
 when the command started, an orphan that koto adopts could come from a process on
 it, even from one that has exited since, so koto then leaves every orphan it
-adopts alone. SIGTERM goes out at once and SIGKILL from 50 ms on. It reads the
-list again and repeats until nothing is left or 100 ms have passed. No wait for a
-child blocks beyond that. Then it reaps what it adopted and restores the subreaper
-setting. SIGTERM comes first so that a command can remove its own lock files. On
-macOS koto can only signal the group, which is also today's limit there and falls
-short of the PRD.
+adopts alone, with everything below it. One exception: a process that koto has
+already seen below the command stays a target, by process id and start time, even
+after it becomes an orphan. SIGTERM goes out at once and SIGKILL from 50 ms on. It
+reads the list again and repeats until nothing is left or 100 ms have passed. No
+wait for a child blocks beyond that. Then it reaps what it adopted and restores
+the subreaper setting. SIGTERM comes first so that a command can remove its own
+lock files. On macOS koto can only signal the group, which is also today's limit
+there and falls short of the PRD.
 
 **What each setting costs.**
 
@@ -632,7 +634,8 @@ setting asks nothing.
   held records.
 - `src/cli/mod.rs`: `handle_next` owns the account and the held records and shares
   them with the port, the evaluator and every append of the tick, and registers
-  the exit hook for the warning.
+  the exit hook for the warning. A hook has to be `Send + 'static`, so the records
+  sit behind an `Arc<Mutex<_>>`.
 - `src/cli/decider_port.rs`: a trial consultation waits for the trial lock, reads
   context from the local copy and uses the account.
 - `src/engine/decider.rs`: the mode of each answer comes from `use_policy`; the
@@ -849,6 +852,8 @@ Depends on phase 2. Deliverables:
   where both are asked
 - a test that no process and no lock is left behind, and that a server started by
   a script that began before `koto next` and ended during the trial is left alone
+  with its child process, while a child of the extraction command that ignores
+  SIGTERM is ended
 - the test for the zero case, named in Decision 4
 
 ### Phase 4: Records and the report
@@ -1026,6 +1031,9 @@ evidence, is outside this change.
   small and fast checks.
 - A command that ends in an error after a trial loses the trial's record, also one
   that says the use wasn't asked.
+- When another process submits the agent's evidence while a record is held, the
+  agent's record lacks the classifier's answer. That can happen today during the
+  call; now the window lasts until the response is built.
 - A trial reads only what this machine has, so a context key that is only in the
   bucket is recorded as `unset`. The guide says so.
 - The compiled template keeps levelled and unnamed uses in two places.
