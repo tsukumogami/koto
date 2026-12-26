@@ -496,35 +496,61 @@ fn a_rewind_and_an_import_move_the_session() {
     c.records(&later, Way::Program);
 }
 
-/// A restart writes the session's new start without an id, so the one on its
-/// older steps no longer counts. The next tick says where it runs, also to a
-/// home that still has the session from before the restart, or has none.
+/// A restart is the session's new start, so it runs where that was done, also
+/// for a home that still has the session from before, or has none. In a home
+/// without a usable id the new start names none and makes none. The one on the
+/// older steps no longer counts then, and the next tick says where it runs.
 #[test]
-fn a_restart_leaves_the_older_steps_id_behind() {
-    let s3 = FakeS3::start(BUCKET);
-    let _records = fx::Records::new();
-    let a = Host::new(&s3, "a");
-    let b = a.beside(&s3, "b");
-    a.init(RAISER);
-    a.init(&a.answerer());
-    b.init(&b.answerer());
-    b.take(RAISER);
-    // A replace needs a version floor in effect; this build lowers the one
-    // it asks for.
-    let floor = "koto-floor.v1.0.1.0";
-    s3.put(floor, b"{}");
-    s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
-    let low = [("KOTO_TEST_REPLACE_FLOOR", "0.1.0")];
-    let out = b.run_env(&low, &["session", "replace", RAISER, "--restart"]);
-    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
-    b.records(&b.raise(Way::Prompt), Way::Prompt);
-    b.next(RAISER, "stay");
-    let asks = WAYS.map(|way| b.raise(way));
-    let c = a.beside(&s3, "c");
-    c.init(&c.answerer());
-    a.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
-    c.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
-    b.records(&asks[0], WAYS[0]);
+fn a_restarted_session_runs_where_it_was_restarted() {
+    for has_id in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let _records = fx::Records::new();
+        let a = Host::new(&s3, "a");
+        let b = a.beside(&s3, "b");
+        let c = a.beside(&s3, "c");
+        a.init(RAISER);
+        for host in [&a, &b, &c] {
+            host.init(&host.answerer());
+        }
+        b.take(RAISER);
+        if !has_id {
+            std::fs::remove_file(b.id_file()).unwrap();
+        }
+        // A replace needs a version floor in effect; this build lowers the one
+        // it asks for.
+        let floor = "koto-floor.v1.0.1.0";
+        s3.put(floor, b"{}");
+        s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
+        let low = [("KOTO_TEST_REPLACE_FLOOR", "0.1.0")];
+        let out = b.run_env(&low, &["session", "replace", RAISER, "--restart"]);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        assert_eq!(b.id_file().exists(), has_id);
+        let log = b
+            .home
+            .home
+            .join(".koto/sessions/raiser/koto-raiser.state.jsonl");
+        let named: Vec<String> = std::fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|line| line.get("home_id").is_some() && line["home_machine"] == "b")
+            .map(|line| line["type"].as_str().unwrap().to_string())
+            .collect();
+        let steps: &[&str] = if has_id {
+            &["workflow_initialized", "transitioned"]
+        } else {
+            &[]
+        };
+        assert_eq!(named, steps);
+        b.records(&b.raise(Way::Prompt), Way::Prompt);
+        if !has_id {
+            b.next(RAISER, "stay");
+        }
+        let asks = WAYS.map(|way| b.raise(way));
+        a.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
+        c.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
+        b.records(&asks[0], WAYS[0]);
+    }
 }
 
 const CHILD: &str = r#"---

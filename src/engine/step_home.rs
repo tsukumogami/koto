@@ -76,12 +76,21 @@ pub fn is_step(event_type: &str, state: Option<&str>) -> bool {
 /// `event` as its line in the log, without the newline: a step names this
 /// koto home, and every other event is as it serializes.
 pub fn event_line(event: &Event) -> serde_json::Result<String> {
-    let line = serde_json::to_string(event)?;
     let state = match &event.payload {
         EventPayload::EvidenceSubmitted { state, .. } => Some(state.as_str()),
         _ => None,
     };
-    if !is_step(&event.event_type, state) {
+    name_home(serde_json::to_string(event)?, &event.event_type, state)
+}
+
+/// `line`, the JSON object of an event of type `event_type`, as it goes in
+/// the log: with this koto home's two fields when it is a step ([`is_step`]).
+pub fn name_home(
+    line: String,
+    event_type: &str,
+    state: Option<&str>,
+) -> serde_json::Result<String> {
+    if !is_step(event_type, state) {
         return Ok(line);
     }
     let make = match MODE.load(Ordering::Relaxed) {
