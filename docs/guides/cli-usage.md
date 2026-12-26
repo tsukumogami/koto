@@ -2258,7 +2258,7 @@ Each refusal writes nothing. `invalid_decision` on field `id` (exit 2) carries `
 
 koto learns of a replacement from the session that made it. When that session isn't on this machine, koto can't tell that the question was replaced. When a session that is here names a replacement that isn't, or a replacement's answer can't be verified here, koto can't tell whether an answer still counts and refuses with `replacement_unreadable` (exit 3). Replacements that lead back to one another are refused with `replacement_unreadable` too.
 
-When more than one of these holds, koto follows the replacements from the oldest to the newest, and the first that has the owner's answer (`replacement_answered`) or can't be read (`replacement_unreadable`) decides. When there is none, a withdrawn, reversed or closed replacement comes before `question_replaced`.
+When more than one of these holds, koto follows the replacements from the oldest to the newest, and the first that has the owner's answer (`replacement_answered`) or can't be read (`replacement_unreadable`) decides. When there is none, a replacement that was withdrawn, reversed or closed by a session's answer as above comes before `question_replaced`.
 
 **Withdrawing and settling.** Only the session that raised the question, matched by session id, or a session continuing it through `--continues ... --supersede` records these, and only with `--by session`; anything else exits 2 (field `in` or `by`). Either is refused once the question is closed. A withdrawal needs `--reason` and may leave out `--text`. A settle needs `--text`, or `--option` for a need with options (see below), and evidence:
 
