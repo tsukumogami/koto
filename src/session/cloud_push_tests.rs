@@ -7,8 +7,8 @@
 //! answer (a listener that never replies, under a short request timeout),
 //! and a failed TLS handshake (a plain TCP server spoken to as `https`) are
 //! `unreachable`; a bucket that answers 403 to everything is
-//! `credentials_rejected`; and a conditional state-log PUT whose 412
-//! survives the fetch-compare-retry is a conflict. Every test uses a
+//! `credentials_rejected`; and a conditional state-log PUT refused with 412
+//! over a copy that diverged from the push is a conflict. Every test uses a
 //! scratch directory and an endpoint of its own.
 
 use std::path::Path;
@@ -231,7 +231,7 @@ fn push_state_after_write_types_each_failure() {
 }
 
 #[test]
-fn push_state_after_write_is_a_conflict_when_the_412_survives_the_retry() {
+fn push_state_after_write_is_a_conflict_when_the_copies_diverged() {
     let dir = tempfile::tempdir().unwrap();
     let s3 = conflicting_bucket(dir.path(), "s");
     let cloud = backend(dir.path(), &s3.endpoint());
@@ -290,7 +290,7 @@ fn init_state_file_types_each_failure() {
 }
 
 #[test]
-fn init_state_file_is_a_conflict_when_the_412_survives_the_retry() {
+fn init_state_file_is_a_conflict_when_the_copies_diverged() {
     let s3 = FakeS3::start(BUCKET);
     // The bucket's copy of the name holds an event this host's init lacks.
     let other = tempfile::tempdir().unwrap();
@@ -505,7 +505,7 @@ fn flush_batch_types_each_failure() {
 }
 
 #[test]
-fn flush_batch_is_a_conflict_when_the_412_survives_the_retry() {
+fn flush_batch_is_a_conflict_when_the_copies_diverged() {
     let dir = tempfile::tempdir().unwrap();
     let s3 = conflicting_bucket(dir.path(), "s");
     let cloud = backend(dir.path(), &s3.endpoint());
