@@ -963,6 +963,20 @@ fn no_flag_skips_the_check() {
     }
 }
 
+/// The program way is a person's. An agent that takes it is told so, not
+/// where the session runs.
+#[test]
+fn an_agent_at_the_program_way_is_told_that_first() {
+    let s = scene();
+    let id = &s.asks[2].id;
+    let args = ["decisions", "answer", RAISER, id, "--by", OWNER];
+    let way = ["--program", "owner-app", "--option", "yes"];
+    let agent = [("CLAUDE_CODE_SESSION_ID", "an-agent")];
+    let out = s.b.run_env(&agent, &[&args[..], &way].concat());
+    assert_eq!(out.json()["code"], "invalid_decision", "{}", out.stdout);
+    assert!(out.stdout.contains("never an agent's"), "{}", out.stdout);
+}
+
 /// With another store's settings nothing says where the session runs, so
 /// `--allow-store-mismatch` doesn't let a person's answer through.
 #[test]
@@ -1451,6 +1465,19 @@ fn a_question_whose_session_s_log_is_nowhere_is_refused() {
          the machine where it runs, from the session's own folder. The question was raised on \
          machine 'a'"
     );
+
+    // A name in the question that can't be a machine's is left out.
+    for ask in &s.asks {
+        let file = dir.join("ctx/koto/decisions").join(&ask.id);
+        let question = std::fs::read_to_string(&file).unwrap();
+        let named = question.replace(r#""machine":"a""#, r#""machine":"a b""#);
+        assert_ne!(named, question);
+        std::fs::write(&file, named).unwrap();
+    }
+    let message = in_folder(&mut s.b, elsewhere.path(), |b| {
+        b.cant_tell(s3, &s.asks, "unreadable")
+    });
+    assert!(!message.contains("a b"), "{message}");
 }
 
 /// The usual session has one place in the store, which its header records, or

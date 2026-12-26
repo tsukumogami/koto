@@ -391,6 +391,14 @@ fn the_name_comes_from_the_summary_or_else_from_the_log_s_start() {
     );
     assert_eq!(a.outcome(&bucket), Outcome::Record);
     assert_eq!(requests(&bucket), ["list", "range log", "get summary.json"]);
+
+    // One that can't be a machine's name is never shown.
+    bucket.put(
+        &session_key("s", SUMMARY_FILE),
+        summary("s", Some("b\nc"), false),
+    );
+    bucket.put(&session_key("s", VERSION_FILE), version("id-of-b", 1, 1));
+    assert_eq!(a.outcome(&bucket), elsewhere(None, None));
 }
 
 /// Both sides went on: a step here isn't in the store's log.
@@ -488,6 +496,8 @@ fn a_log_in_two_places_leaves_it_open_and_names_the_folder() {
         let header = json!({
             "schema_version": 1, "workflow": "s", "session_id": "id-s",
             "execution_dir": folder,
+            // Where the session was started, which may be another folder.
+            "origin": {"anchor": "/started/here"},
         });
         format!("{header}\n{}\n", lines.join("\n")).into_bytes()
     };
@@ -510,6 +520,23 @@ fn a_log_in_two_places_leaves_it_open_and_names_the_folder() {
         let found = a.look_under(&bucket, "s", &places);
         assert_eq!(found.outcome, Outcome::Unread(two_places));
     }
+}
+
+/// Only the session's own question counts as one that is here, not a copy of
+/// another session's with the same id.
+#[test]
+fn a_copy_of_another_session_s_question_isnt_the_session_s_own() {
+    let (_, a, _) = world(&[]);
+    let id = "000000000001";
+    let put = |area: &str| {
+        let area = store::key_path(&a.folder("s").join("ctx"), area);
+        std::fs::create_dir_all(&area).unwrap();
+        std::fs::write(area.join(id), "{}").unwrap();
+    };
+    put("koto/copies/id-t");
+    assert_eq!(question_in(&a.folder("s"), id), None);
+    put("koto/decisions");
+    assert_eq!(question_in(&a.folder("s"), id), Some(None));
 }
 
 /// A newer session in two places is the one that counts and is named. The

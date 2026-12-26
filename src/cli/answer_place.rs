@@ -767,6 +767,9 @@ mod tests {
         assert!(!checked(&answer(None, "settled", Some("s"))));
         assert!(!checked(&answer(None, "withdrawn", Some("s"))));
         assert!(!checked(&answer(person, "answered", Some("s"))));
+        for outcome in ["settled", "withdrawn"] {
+            assert!(!checked(&answer(person, outcome, Some("t"))), "{outcome}");
+        }
         let asked = answer(person, "answered", Some("t"));
         assert!(!is_a_persons("s", "1", &asked));
         assert!(!is_a_persons("../s", "000000000001", &asked));
