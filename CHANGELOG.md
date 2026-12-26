@@ -1056,6 +1056,15 @@ to `0.9.x`).
   linked to the one written to last, so resuming or correcting an older
   anchor made the next `/clear` skip a newer one. `ties` shows anchors skipped
   that way in existing stores.
+- **koto no longer waits two seconds each time it finds an anchor in another
+  workspace still open
+  ([koto#1148](https://github.com/tsukumogami/koto/issues/1148)).** Under the
+  cloud backend, commands that follow a question up the session tree, such as
+  `koto decisions record` and `koto decisions readdress`, check in the bucket
+  whether an anchor there has closed. They fetched two objects an open anchor
+  doesn't have, and the S3 client waits a second before it asks again for a
+  missing object. koto now lists each of the two first. A listing that fails
+  is a failed read, not an open anchor.
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket
