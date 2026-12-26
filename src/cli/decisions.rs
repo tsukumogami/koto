@@ -182,8 +182,8 @@ impl ListArgs {
 }
 
 /// Print a decision refusal for `command` and exit: 3 for a write that
-/// failed or a replacement that can't be read, 2 for anything the caller has
-/// to change.
+/// failed, a replacement that can't be read or a session whose place can't
+/// be, 2 for anything the caller has to change.
 pub(crate) fn refuse(command: &str, err: &DecisionError) -> ! {
     let mut out = serde_json::json!({
         "error": err.message,
@@ -198,7 +198,10 @@ pub(crate) fn refuse(command: &str, err: &DecisionError) -> ! {
     }
     let code = if matches!(
         err.code,
-        "decision_write_failed" | codes::STORE_LOCK_HELD | codes::REPLACEMENT_UNREADABLE
+        "decision_write_failed"
+            | codes::STORE_LOCK_HELD
+            | codes::REPLACEMENT_UNREADABLE
+            | codes::SESSION_PLACE_UNREAD
     ) {
         EXIT_INFRASTRUCTURE
     } else {

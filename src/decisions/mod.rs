@@ -191,6 +191,12 @@ pub mod codes {
     /// replaced it can't be read here, so nothing says whether the answer
     /// still counts ([`super::replaced`]). Nothing was written.
     pub const REPLACEMENT_UNREADABLE: &str = "replacement_unreadable";
+    /// A person's answer given in another koto home than the one the asking
+    /// session runs in ([`super::place_read`]). Nothing was written.
+    pub const SESSION_ELSEWHERE: &str = "session_elsewhere";
+    /// A person's answer when koto can't tell which koto home the asking
+    /// session runs in; the output names the reason. Nothing was written.
+    pub const SESSION_PLACE_UNREAD: &str = "session_place_unread";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names

@@ -135,7 +135,7 @@ fn read_beside(root: &Path, system: Option<&str>) -> HomeId {
 
 /// Why `root`'s id file can't be opened, or `None` when it can: such a file
 /// may hold a good id, which a new one would cost.
-fn open_error(root: &Path) -> Option<std::io::Error> {
+pub(crate) fn open_error(root: &Path) -> Option<std::io::Error> {
     std::fs::read(root.join(HOME_ID_FILE)).err()
 }
 

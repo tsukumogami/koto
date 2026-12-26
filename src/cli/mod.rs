@@ -1,3 +1,4 @@
+mod answer_place;
 pub mod batch;
 pub mod batch_error;
 pub mod batch_view;
@@ -3186,6 +3187,7 @@ fn mark_write_target(command: &Command) {
 }
 
 fn run_command(app: App) -> Result<()> {
+    let started = std::time::Instant::now();
     // A run of an old form is recorded before anything can refuse it: a
     // refused run still says something runs the form.
     old_forms::note(&app.command);
@@ -3237,6 +3239,9 @@ fn run_command(app: App) -> Result<()> {
     if !excepted {
         store_guard::refuse_if_store_mismatch(&app.command);
     }
+    // A person's answer for a session that runs in another koto home is
+    // refused before anything looks at the question or writes anything.
+    answer_place::refuse_if_elsewhere(&app.command, started);
     // A build below the bucket's version floor is refused before it writes
     // anything, here or in the bucket.
     session_floor::refuse_if_below_floor(&app.command);

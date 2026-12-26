@@ -518,9 +518,10 @@ impl<S: Store> Reader<'_, S> {
         }
     }
 
-    /// The session that carries this one on, by the fence in its log. One
-    /// that replaced it took on none of its questions, and one that isn't
-    /// there yet is passed over: the walk ends before either.
+    /// The session that carries this one on, by the fence in its log, or that
+    /// has its name since `koto session replace`, at the place the seal gives.
+    /// Any other that replaced it took on none of its questions, and one that
+    /// isn't there yet is passed over: the walk ends before either.
     fn carried_on_by(
         &self,
         member: &Member,
@@ -528,10 +529,22 @@ impl<S: Store> Reader<'_, S> {
     ) -> Result<Option<(Member, Part)>, Unread> {
         let fence = fence_in(&part.bytes)
             .or_else(|| fence_in(&member.local.as_ref()?.log))
-            .filter(|fence| !fence.replaced && usable_name(&fence.by));
+            .filter(|fence| usable_name(&fence.by));
         let Some(fence) = fence else {
             return Ok(None);
         };
+        if fence.replaced {
+            return match &fence.place {
+                Some(place)
+                    if fence.by == member.name
+                        && place.name == member.name
+                        && is_workspace_prefix(&place.prefix) =>
+                {
+                    self.at(&place.prefix, &place.name, &fence.by_session_id)
+                }
+                _ => Ok(None),
+            };
+        }
         let Some((next, part)) = self.find(&fence.by, &member.prefix)? else {
             return Ok(None);
         };

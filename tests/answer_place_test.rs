@@ -1,0 +1,1009 @@
+//! A person's answer is recorded in the koto home where the asking session
+//! runs, and refused in every other one, whichever way the person gave it.
+//!
+//! Every test runs scratch homes against one in-process endpoint from
+//! `support/fake_s3.rs`. Homes made with [`Host::beside`] work on the same
+//! sessions. `KOTO_TEST_SYSTEM_ID`, which only a debug build reads, stands in
+//! for the operating system's identifier. A home whose id file is damaged
+//! writes its steps with no id, as an older koto does.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+#[path = "support/prompt_fixture.rs"]
+mod prompt_fixture;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use fake_s3::FakeS3;
+use fleet_home::{Home, Out, BUCKET};
+use prompt_fixture as fx;
+use serde_json::{json, Value};
+
+const WORK: &str = r#"---
+name: answer-place
+version: "1.0"
+initial_state: start
+states:
+  start:
+    accepts:
+      choice:
+        type: enum
+        required: true
+        values: [go, stay]
+    transitions:
+      - target: middle
+        when:
+          choice: go
+      - target: start
+        when:
+          choice: stay
+  middle:
+    accepts:
+      choice:
+        type: enum
+        required: true
+        values: [go]
+    transitions:
+      - target: done
+        when:
+          choice: go
+  done:
+    terminal: true
+---
+
+## start
+
+Start here.
+
+## middle
+
+Go on.
+
+## done
+
+Done.
+"#;
+
+const RAISER: &str = "raiser";
+const OWNER: &str = "person:owner";
+
+/// How a person gives an answer.
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    Prompt,
+    Typed,
+    Program,
+}
+
+const WAYS: [Way; 3] = [Way::Prompt, Way::Typed, Way::Program];
+
+/// An open question of `session`'s.
+struct Ask {
+    session: String,
+    id: String,
+    header: String,
+}
+
+/// One koto home on a machine of its own.
+struct Host {
+    home: Home,
+    system: String,
+}
+
+impl Host {
+    fn new(s3: &FakeS3, machine: &str) -> Self {
+        let home = Home::new(s3, machine);
+        // Without it koto derives one from the hostname, which is the same
+        // for all homes here.
+        let config = fleet_home::mk(home.home.join(".koto")).join("config.toml");
+        std::fs::write(config, format!("[machine]\nid = \"id-of-{machine}\"\n")).unwrap();
+        Host {
+            home,
+            system: format!("system of {machine}"),
+        }
+    }
+
+    /// Another home on another machine that works on the same sessions.
+    fn beside(&self, s3: &FakeS3, machine: &str) -> Self {
+        let mut other = Host::new(s3, machine);
+        other.home.ws = self.home.ws.clone();
+        // The session names its compiled template by path.
+        other.home.cache = self.home.cache.clone();
+        other
+    }
+
+    fn run_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
+        let mut all = vec![("KOTO_TEST_SYSTEM_ID", self.system.as_str())];
+        all.extend_from_slice(env);
+        self.home.run_env(&all, args)
+    }
+
+    fn ok(&self, args: &[&str]) -> Out {
+        let out = self.run_env(&[], args);
+        let said = format!("{args:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.code, Some(0), "{said}");
+        out
+    }
+
+    fn write(&self, name: &str, text: &str) -> String {
+        let path = self.home.ws.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    /// The session the answers given here with `--in` are recorded in.
+    fn answerer(&self) -> String {
+        format!("in-{}", self.home.machine)
+    }
+
+    fn init(&self, name: &str) {
+        self.ok(&["init", name, "--template", &self.write("work.md", WORK)]);
+    }
+
+    /// Carry `session` on here.
+    fn next(&self, session: &str, choice: &str) {
+        let data = json!({ "choice": choice }).to_string();
+        self.ok(&["next", session, "--with-data", &data]);
+    }
+
+    /// Take over the store's copy of `session`. It adds no step, and makes
+    /// this home the one that wrote to the session last.
+    fn take(&self, session: &str) {
+        self.ok(&["session", "resolve", session, "--keep", "remote"]);
+    }
+
+    fn add_key(&self, session: &str, key: &str) {
+        let file = self.write(key, "note");
+        self.ok(&["context", "add", session, key, "--from-file", &file]);
+    }
+
+    fn id_file(&self) -> PathBuf {
+        self.home.home.join(".koto/home-id.json")
+    }
+
+    /// Steps taken here from now on carry no id, until the file is gone.
+    fn damage_id(&self) {
+        std::fs::write(self.id_file(), "{").unwrap();
+    }
+
+    fn raise(&self, way: Way) -> Ask {
+        self.raise_in(RAISER, way)
+    }
+
+    /// Raise one question to the owner in `session` that `way` can answer.
+    fn raise_in(&self, session: &str, way: Way) -> Ask {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let question = format!("question-{}", N.fetch_add(1, Ordering::Relaxed));
+        let basis = self.undecided(session, &question);
+        let q = format!("question={question}");
+        let text = format!("text={question}?");
+        let label = format!("label={question}");
+        let to = format!("recipient={OWNER}");
+        let mut args = vec![
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--by",
+            "session",
+            "--basis",
+            &basis,
+        ];
+        for subject in [&q, &text, &label, &to] {
+            args.extend(["--subject", subject]);
+        }
+        let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+        let content = fx::content(&shown, &labels);
+        let packet = format!("packet={}", fx::packet(&content));
+        let need = json!({
+            "need_kind": "ask", "context": "c", "problem": "p",
+            "options": [
+                {"label": "yes", "meaning": "confirmed", "reason": "r"},
+                {"label": "no", "meaning": "declined", "reason": "r"},
+            ],
+        });
+        let need = self.write("need.json", &need.to_string());
+        match way {
+            Way::Program => args.extend(["--need-file", &need]),
+            Way::Prompt | Way::Typed => args.extend(["--subject", &packet]),
+        }
+        let raised = self.ok(&args).json();
+        let id = raised["id"].as_str().unwrap().to_string();
+        let mut ask = Ask {
+            session: session.to_string(),
+            id,
+            header: String::new(),
+        };
+        if !matches!(way, Way::Program) {
+            let file = self.write("content.json", std::str::from_utf8(&content).unwrap());
+            let args = ["decisions", "content", "write", session, &ask.id];
+            let wrote = self.ok(&[&args[..], &["--file", &file]].concat()).json();
+            ask.header = wrote["prompt_header"].as_str().unwrap().to_string();
+        }
+        ask
+    }
+
+    /// The undecided attempt a question to a person cites.
+    fn undecided(&self, session: &str, what: &str) -> String {
+        let what = format!("what=could not decide {what}");
+        let args = [
+            "decisions",
+            "record",
+            session,
+            "--kind",
+            "judgment",
+            "--outcome",
+            "settled",
+            "--subject",
+            &what,
+            "--subject",
+            "result=undecided",
+            "--by",
+            "session",
+        ];
+        let attempt = self.ok(&args).json();
+        format!("{session}:{}", attempt["id"].as_str().unwrap())
+    }
+
+    /// The owner answers `ask` here in `way`, with koto's own `flags`.
+    fn answer_with(&self, ask: &Ask, way: Way, flags: &[&str]) -> Out {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        // Each answer has a harness session of its own.
+        let harness = format!("{}-{n}", fx::harness());
+        let answerer = self.answerer();
+        let lines = fx::lines("accepted");
+        let (_, labels) = fx::shown(&lines, 1);
+        let reply = format!("{}, please", labels[0]);
+        let digest = fx::packet(reply.as_bytes());
+        let (prompt, typed) = (format!("{harness}/{}/1", fx::CALL), format!("{harness}/P2"));
+        let mut args = flags.to_vec();
+        args.extend(["decisions", "answer", &ask.session, &ask.id, "--by", OWNER]);
+        match way {
+            Way::Program => args.extend(["--program", "owner-app", "--option", "yes"]),
+            Way::Prompt => {
+                fx::install(&harness, &fx::render(&lines, &harness, &[&ask.header]));
+                args.extend(["--in", &answerer, "--prompt", &prompt]);
+            }
+            Way::Typed => {
+                let asking = format!(
+                    "Waiting on you: {}. {} or {}?",
+                    ask.header, labels[0], labels[1]
+                );
+                let record = [
+                    turn(&harness, 1, "the brief"),
+                    said(&harness, &asking),
+                    turn(&harness, 2, &reply),
+                ];
+                let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
+                fx::install(&harness, &record.concat());
+                args.extend(["--in", &answerer, "--typed", &typed, "--digest", &digest]);
+                args.extend(["--option", &labels[0]]);
+            }
+        }
+        match way {
+            Way::Program => self.run_env(&[], &args),
+            Way::Prompt | Way::Typed => {
+                self.run_env(&[("CLAUDE_CODE_SESSION_ID", &harness)], &args)
+            }
+        }
+    }
+
+    fn records(&self, ask: &Ask, way: Way) {
+        let out = self.answer_with(ask, way, &[]);
+        let said = format!("{way:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.code, Some(0), "{said}");
+        assert_eq!(out.json()["decision"]["decider"]["kind"], "person");
+    }
+
+    /// The answer is refused, and nothing changes here or in the store.
+    fn refuses(&self, s3: &FakeS3, ask: &Ask, way: Way, flags: &[&str]) -> (Option<i32>, Value) {
+        let before = self.everything(s3);
+        let out = self.answer_with(ask, way, flags);
+        assert_ne!(out.code, Some(0), "{way:?} {flags:?}: {}", out.stdout);
+        let after = self.everything(s3);
+        let mut names: Vec<_> = before.keys().chain(after.keys()).collect();
+        names.retain(|name| before.get(*name) != after.get(*name));
+        assert!(names.is_empty(), "{way:?} wrote {names:?}: {}", out.stdout);
+        (out.code, out.json())
+    }
+
+    /// Every way is refused because `session` runs elsewhere, on `machine`.
+    fn runs_elsewhere(&self, s3: &FakeS3, asks: &[Ask], session: &str, machine: Value) {
+        for (ask, way) in asks.iter().zip(WAYS) {
+            let (code, refusal) = self.refuses(s3, ask, way, &[]);
+            assert_eq!(refusal["code"], "session_elsewhere", "{way:?}: {refusal}");
+            assert_eq!(code, Some(2), "{refusal}");
+            assert_eq!(refusal["session"], session, "{refusal}");
+            assert_eq!(refusal["machine"], machine, "{refusal}");
+        }
+    }
+
+    /// Every way is refused because of `reason`; the message of the last.
+    fn cant_tell(&self, s3: &FakeS3, asks: &[Ask], reason: &str) -> String {
+        let mut message = String::new();
+        for (ask, way) in asks.iter().zip(WAYS) {
+            let (code, refusal) = self.refuses(s3, ask, way, &[]);
+            let what = format!("{way:?}: {refusal}");
+            assert_eq!(refusal["code"], "session_place_unread", "{what}");
+            assert_eq!(code, Some(3), "{what}");
+            assert_eq!(refusal["session"], RAISER, "{what}");
+            assert_eq!(refusal["reason"], reason, "{what}");
+            message = refusal["error"].as_str().unwrap().to_string();
+        }
+        message
+    }
+
+    /// Every object of the store and every file of this home's sessions.
+    fn everything(&self, s3: &FakeS3) -> BTreeMap<String, Vec<u8>> {
+        let mut all: BTreeMap<String, Vec<u8>> = s3
+            .keys()
+            .into_iter()
+            .map(|key| (format!("store: {key}"), s3.object(&key).unwrap()))
+            .collect();
+        let mut folders = vec![self.home.home.join(".koto/sessions")];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    all.insert(path.display().to_string(), bytes);
+                }
+            }
+        }
+        all
+    }
+}
+
+/// A turn a person typed, as the harness records it.
+fn turn(harness: &str, index: u64, text: &str) -> Value {
+    json!({
+        "type": "user", "isSidechain": false, "sessionId": harness,
+        "promptId": format!("P{index}"), "turnPromptId": format!("P{index}"),
+        "turnPosition": {"promptIndex": index, "turnIndex": index},
+        "timestamp": fx::now(),
+        "message": {"role": "user", "content": text},
+        "turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed",
+    })
+}
+
+/// The agent's message `text`, as the harness records it.
+fn said(harness: &str, text: &str) -> Value {
+    json!({
+        "type": "assistant", "isSidechain": false, "sessionId": harness,
+        "timestamp": fx::now(),
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+    })
+}
+
+/// [`RAISER`] runs on `a` with a question open for each way of answering, and
+/// `b` works on the same sessions with a copy of it.
+struct Scene {
+    _records: fx::Records,
+    s3: FakeS3,
+    a: Host,
+    b: Host,
+    asks: Vec<Ask>,
+}
+
+fn scene() -> Scene {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    scene_of(s3, a, b)
+}
+
+/// [`scene`] with no id on the steps taken so far, and none yet in either
+/// home. The session's own machine wrote to it last.
+fn scene_without_ids() -> Scene {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    for host in [&a, &b] {
+        host.damage_id();
+    }
+    let scene = scene_of(s3, a, b);
+    scene.a.take(RAISER);
+    for host in [&scene.a, &scene.b] {
+        std::fs::remove_file(host.id_file()).unwrap();
+    }
+    scene
+}
+
+fn scene_of(s3: FakeS3, a: Host, b: Host) -> Scene {
+    a.init(RAISER);
+    a.init(&a.answerer());
+    b.init(&b.answerer());
+    let asks = WAYS.map(|way| a.raise(way)).into();
+    b.take(RAISER);
+    Scene {
+        _records: fx::Records::new(),
+        s3,
+        a,
+        b,
+        asks,
+    }
+}
+
+impl Scene {
+    fn record_all(&self, host: &Host) {
+        for (ask, way) in self.asks.iter().zip(WAYS) {
+            host.records(ask, way);
+        }
+    }
+
+    /// The key of `file` of [`RAISER`] in the store.
+    fn key(&self, file: &str) -> String {
+        let prefix = fleet_home::workspace_prefix(&self.a.home.ws);
+        format!("{prefix}/{RAISER}/{file}")
+    }
+}
+
+/// Each way is refused in a home where the session doesn't run, and recorded
+/// where it does, before and after another home carries it on.
+#[test]
+fn an_answer_is_recorded_only_where_the_session_runs() {
+    let s = scene();
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("a"));
+    s.a.records(&s.asks[0], Way::Prompt);
+
+    s.b.next(RAISER, "stay");
+    // The first question is closed by now, and its place still comes first.
+    s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+    s.b.records(&s.asks[1], Way::Typed);
+    s.b.records(&s.asks[2], Way::Program);
+}
+
+/// A rewind carries a session on as a tick does; an import does too, in its
+/// new workspace. Both hold before and after the next tick there.
+#[test]
+fn a_rewind_and_an_import_move_the_session() {
+    let s = scene();
+    s.a.take(RAISER);
+    s.a.next(RAISER, "go");
+    s.b.take(RAISER);
+    s.b.ok(&["rewind", RAISER]);
+    s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+    s.b.records(&s.asks[0], Way::Prompt);
+    s.b.next(RAISER, "stay");
+    s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+    s.b.records(&s.asks[1], Way::Typed);
+
+    let mut c = s.a.beside(&s.s3, "c");
+    let from = c.home.ws.clone();
+    c.home.ws = fleet_home::mk(c.home.home.join("ws-import"));
+    let from = from.to_str().unwrap();
+    c.ok(&["session", "import", RAISER, "--from", from]);
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("c"));
+    c.records(&s.asks[2], Way::Program);
+    let later = c.raise(Way::Program);
+    c.next(RAISER, "stay");
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("c"));
+    c.records(&later, Way::Program);
+}
+
+/// A restart writes the session's new start without an id, so the one on its
+/// older steps no longer counts. The next tick says where it runs, also to a
+/// home that still has the session from before the restart, or has none.
+#[test]
+fn a_restart_leaves_the_older_steps_id_behind() {
+    let s3 = FakeS3::start(BUCKET);
+    let _records = fx::Records::new();
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    a.init(RAISER);
+    a.init(&a.answerer());
+    b.init(&b.answerer());
+    b.take(RAISER);
+    // A replace needs a version floor in effect; this build lowers the one
+    // it asks for.
+    let floor = "koto-floor.v1.0.1.0";
+    s3.put(floor, b"{}");
+    s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
+    let low = [("KOTO_TEST_REPLACE_FLOOR", "0.1.0")];
+    let out = b.run_env(&low, &["session", "replace", RAISER, "--restart"]);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    b.records(&b.raise(Way::Prompt), Way::Prompt);
+    b.next(RAISER, "stay");
+    let asks = WAYS.map(|way| b.raise(way));
+    let c = a.beside(&s3, "c");
+    c.init(&c.answerer());
+    a.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
+    c.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
+    b.records(&asks[0], WAYS[0]);
+}
+
+const CHILD: &str = r#"---
+name: answer-place-child
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      marker:
+        type: enum
+        required: true
+        values: [done, fail]
+    transitions:
+      - target: done
+        when:
+          marker: done
+      - target: failed
+        when:
+          marker: fail
+  done:
+    terminal: true
+  failed:
+    terminal: true
+    failure: true
+---
+
+## work
+
+Do the work.
+
+## done
+
+Done.
+
+## failed
+
+Failed.
+"#;
+
+const PARENT: &str = r#"---
+name: answer-place-parent
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+      finalize:
+        type: enum
+        required: false
+        values: [yes]
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: child.md
+    transitions:
+      - target: summarize
+        when:
+          finalize: yes
+  summarize:
+    terminal: true
+---
+
+## plan
+
+Plan the batch.
+
+## summarize
+
+Summarize.
+"#;
+
+/// A child that ends in another home leaves its parent where it runs. The
+/// parent's retry of that child moves the child to the parent's home.
+#[test]
+fn a_child_s_end_moves_no_parent_and_a_retry_moves_the_child() {
+    let s3 = FakeS3::start(BUCKET);
+    let _records = fx::Records::new();
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    let next = |host: &Host, session: &str, data: Value| {
+        let data = data.to_string();
+        host.ok(&["next", session, "--no-cleanup", "--with-data", &data]);
+    };
+    a.write("child.md", CHILD);
+    a.ok(&["init", "p", "--template", &a.write("parent.md", PARENT)]);
+    let tasks = json!([{ "name": "c", "waits_on": [], "vars": {} }]);
+    next(&a, "p", json!({ "tasks": tasks }));
+    a.init(&a.answerer());
+    b.init(&b.answerer());
+    let of_parent = [a.raise_in("p", Way::Prompt)];
+    let of_child = [a.raise_in("p.c", Way::Prompt)];
+
+    b.take("p.c");
+    next(&b, "p.c", json!({ "marker": "fail" }));
+    a.runs_elsewhere(&s3, &of_child, "p.c", json!("b"));
+    b.runs_elsewhere(&s3, &of_parent, "p", json!("a"));
+    a.records(&of_parent[0], Way::Prompt);
+
+    a.take("p.c");
+    a.ok(&["next", "p", "--no-cleanup"]);
+    next(&a, "p", json!({ "retry_failed": { "children": ["c"] } }));
+    b.runs_elsewhere(&s3, &of_child, "p.c", json!("a"));
+    a.records(&of_child[0], Way::Prompt);
+}
+
+/// What another home adds without a step leaves the session where it runs.
+#[test]
+fn a_context_key_from_another_home_doesnt_move_the_session() {
+    let s = scene();
+    s.b.add_key(RAISER, "note.txt");
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("a"));
+    s.a.take(RAISER);
+    s.record_all(&s.a);
+}
+
+/// The newest session that carries the question's session on is the one whose
+/// place counts, here and elsewhere.
+#[test]
+fn the_newest_continuing_session_s_place_counts() {
+    let s = scene();
+    let work = s.b.write("work.md", WORK);
+    let carry = ["--continues", RAISER, "--supersede"];
+    s.b.ok(&[&["init", "raiser-r2", "--template", &work][..], &carry].concat());
+    s.a.runs_elsewhere(&s.s3, &s.asks, "raiser-r2", json!("b"));
+    s.b.records(&s.asks[2], Way::Program);
+}
+
+/// A key the other machine trusts doesn't make its answer one for here.
+#[test]
+fn a_signed_answer_is_refused_too() {
+    let s = scene();
+    let key = trust(&s.b, &[])["public_key"].as_str().unwrap().to_string();
+    trust(&s.a, &["--add", "b", "--key", &key]);
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("a"));
+}
+
+/// `koto owner trust <args>` on `host`, allowed by the owner at the prompt it
+/// asks for.
+fn trust(host: &Host, args: &[&str]) -> Value {
+    let harness = format!("{}-trust-{}", fx::harness(), host.home.machine);
+    let env = [("CLAUDE_CODE_SESSION_ID", harness.as_str())];
+    let args = [&["owner", "trust"], args].concat();
+    let refusal = host.run_env(&env, &args).json();
+    assert_eq!(refusal["code"], "owner_turn_required", "{refusal}");
+    let ask = &refusal["ask"];
+    let wanted = ask["question"].as_str().unwrap();
+    let lines = fx::lines("accepted");
+    let (question, labels) = fx::shown(&lines, 1);
+    let text = serde_json::to_string(&lines).unwrap();
+    let text = text
+        .replace(&question, wanted)
+        .replace(&labels[0], "Yes")
+        .replace(&labels[1], "No");
+    let mut lines: Vec<Value> = serde_json::from_str(&text).unwrap();
+    lines[1]["toolUseResult"]["answers"][wanted] = json!("Yes");
+    let header = ask["header"].as_str().unwrap();
+    fx::install(&harness, &fx::render(&lines, &harness, &[header]));
+    let prompt = format!("{harness}/{}/1", fx::CALL);
+    let out = host.run_env(&env, &[&args[..], &["--prompt", &prompt]].concat());
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    out.json()
+}
+
+/// The flags that keep a write on this host don't skip the check.
+#[test]
+fn no_flag_skips_the_check() {
+    let s = scene();
+    for flag in ["--offline", "--allow-store-mismatch"] {
+        for (ask, way) in s.asks.iter().zip(WAYS) {
+            let (code, refusal) = s.b.refuses(&s.s3, ask, way, &[flag]);
+            assert_eq!(refusal["code"], "session_elsewhere", "{flag}: {refusal}");
+            assert_eq!(code, Some(2));
+        }
+    }
+}
+
+/// With another store's settings nothing says where the session runs, so
+/// `--allow-store-mismatch` doesn't let a person's answer through.
+#[test]
+fn an_answer_needs_the_settings_of_the_session_s_store() {
+    let s = scene();
+    let local = [("KOTO_SESSION_BACKEND", "local")];
+    let ask = &s.asks[2];
+    let args = ["decisions", "answer", RAISER, &ask.id, "--by", OWNER];
+    let way = ["--program", "owner-app", "--option", "yes"];
+    let flag = ["--allow-store-mismatch"];
+    let before = s.a.everything(&s.s3);
+    let out = s.a.run_env(&local, &[&flag[..], &args, &way].concat());
+    assert_eq!(out.json()["code"], "store_mismatch", "{}", out.stdout);
+    assert_eq!(out.code, Some(3));
+    assert!(s.a.everything(&s.s3) == before);
+}
+
+/// A session in a local store has only this home: nothing is asked, whatever
+/// its log names.
+#[test]
+fn a_local_store_is_never_asked() {
+    let s3 = FakeS3::start(BUCKET);
+    let _records = fx::Records::new();
+    let a = Host::new(&s3, "a");
+    let local = [("KOTO_SESSION_BACKEND", "local")];
+    let work = a.write("work.md", WORK);
+    let ok = |args: &[&str]| {
+        let out = a.run_env(&local, args);
+        assert_eq!(
+            out.code,
+            Some(0),
+            "{args:?}\n{}\n{}",
+            out.stdout,
+            out.stderr
+        );
+        out.json()
+    };
+    ok(&["init", RAISER, "--template", &work]);
+    let log = a
+        .home
+        .home
+        .join(".koto/sessions")
+        .join(RAISER)
+        .join(format!("koto-{RAISER}.state.jsonl"));
+    let id = std::fs::read_to_string(a.id_file()).unwrap();
+    let id: Value = serde_json::from_str(&id).unwrap();
+    let id = id["home_id"].as_str().unwrap();
+    let steps = std::fs::read_to_string(&log).unwrap();
+    assert!(steps.contains(id), "{steps}");
+    // The home has another id from here on.
+    std::fs::remove_file(a.id_file()).unwrap();
+
+    let attempt = ok(&[
+        "decisions",
+        "record",
+        RAISER,
+        "--kind",
+        "judgment",
+        "--outcome",
+        "settled",
+        "--subject",
+        "what=w",
+        "--subject",
+        "result=undecided",
+        "--by",
+        "session",
+    ]);
+    let basis = format!("{RAISER}:{}", attempt["id"].as_str().unwrap());
+    let need = json!({
+        "need_kind": "ask", "context": "c", "problem": "p",
+        "options": [
+            {"label": "yes", "meaning": "confirmed", "reason": "r"},
+            {"label": "no", "meaning": "declined", "reason": "r"},
+        ],
+    });
+    let need = a.write("need.json", &need.to_string());
+    let raised = ok(&[
+        "decisions",
+        "record",
+        RAISER,
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=q",
+        "--subject",
+        "text=q?",
+        "--subject",
+        "label=q",
+        "--subject",
+        "recipient=person:owner",
+        "--need-file",
+        &need,
+        "--by",
+        "session",
+        "--basis",
+        &basis,
+    ]);
+    ok(&[
+        "decisions",
+        "answer",
+        RAISER,
+        raised["id"].as_str().unwrap(),
+        "--by",
+        OWNER,
+        "--program",
+        "owner-app",
+        "--option",
+        "yes",
+    ]);
+    assert!(s3.requests().is_empty());
+}
+
+/// What a session does with its own question isn't a person's answer: it asks
+/// nothing about the place, and goes on as before.
+#[test]
+fn a_session_s_own_answer_settle_and_withdrawal_go_on() {
+    let s = scene();
+    let answerer = s.b.answerer();
+    let act = |id: &str, given_in: &str, what: &[&str]| {
+        let args = ["decisions", "answer", RAISER, id, "--in", given_in];
+        let by = ["--by", "session"];
+        s.b.run_env(&[], &[&args[..], &by, what].concat())
+    };
+    let own = act(&s.asks[0].id, &answerer, &["--text", "t"]);
+    let settle = ["--outcome", "settled", "--option", "yes"];
+    let settled = act(&s.asks[2].id, RAISER, &settle);
+    // Both reach the rules for a question that waits on a person.
+    for out in [own, settled] {
+        assert_eq!(out.json()["code"], "invalid_decision", "{}", out.stdout);
+    }
+    let withdraw = ["--outcome", "withdrawn", "--reason", "r"];
+    let withdrawn = act(&s.asks[1].id, RAISER, &withdraw);
+    assert_eq!(withdrawn.code, Some(0), "{}", withdrawn.stdout);
+}
+
+/// A store that refuses or turns away every request leaves the place unread.
+#[test]
+fn a_store_that_doesnt_answer_leaves_the_place_unread() {
+    let mut s = scene();
+    for (status, reason) in [(403, "denied"), (503, "throttled"), (500, "unreachable")] {
+        s.s3.fail_all(status);
+        s.a.cant_tell(&s.s3, &s.asks, reason);
+        s.s3.clear_faults();
+    }
+    // Nothing listens there.
+    s.a.home.endpoint = "http://127.0.0.1:9".to_string();
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreachable");
+    assert!(message.contains("once the network is back"), "{message}");
+}
+
+/// The refusal is out within 6 s of the command's start, both when one
+/// request hangs and when every one of them is slow.
+#[test]
+fn a_store_that_hangs_ends_in_a_timeout_within_the_limit() {
+    let s = scene();
+    let timed_out = |host: &Host| {
+        let started = Instant::now();
+        let (code, refusal) = host.refuses(&s.s3, &s.asks[0], Way::Prompt, &[]);
+        let took = started.elapsed();
+        assert_eq!(refusal["reason"], "timeout", "{refusal}");
+        assert_eq!(refusal["code"], "session_place_unread");
+        assert_eq!(code, Some(3));
+        assert!(took < Duration::from_secs(6), "{took:?}");
+        let message = refusal["error"].as_str().unwrap();
+        for part in [
+            "Nothing was recorded",
+            "on the machine where the session runs",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+    };
+    // A listing and a read of the log, each within a request's own time.
+    s.b.next(RAISER, "stay");
+    s.s3.set_latency(Duration::from_secs(3));
+    timed_out(&s.a);
+    s.s3.set_latency(Duration::ZERO);
+    s.s3.stall("LIST", &s.key(""), Duration::from_secs(20));
+    timed_out(&s.a);
+}
+
+/// A home copied to another machine shares its id with the first. Once it has
+/// one of its own, the session runs elsewhere until it's carried on there.
+#[test]
+fn a_copied_home_refuses_until_it_has_an_id_and_a_step_of_its_own() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    s.a.system = "another machine".to_string();
+    let message = s.a.cant_tell(&s.s3, &s.asks, "copied_home");
+    assert!(message.contains("`koto session new-home-id`"), "{message}");
+    s.a.ok(&["session", "new-home-id"]);
+    // The last step names this very machine, so the way back is shown here.
+    let (_, refusal) = s.a.refuses(&s.s3, &s.asks[0], Way::Prompt, &[]);
+    assert_eq!(refusal["code"], "session_elsewhere", "{refusal}");
+    let message = refusal["error"].as_str().unwrap();
+    assert!(
+        message.contains("run `koto next raiser` here once"),
+        "{message}"
+    );
+    let (_, refusal) = s.b.refuses(&s.s3, &s.asks[0], Way::Prompt, &[]);
+    let message = refusal["error"].as_str().unwrap();
+    assert!(!message.contains("koto next"), "{message}");
+    s.a.next(RAISER, "stay");
+    s.record_all(&s.a);
+}
+
+/// A machine that got another name still runs the sessions whose steps carry
+/// its home's id. Without an id its new name speaks against it, until the next
+/// tick writes one.
+#[test]
+fn a_renamed_machine_keeps_its_sessions() {
+    let mut s = scene();
+    s.a.home.machine = "a-new".to_string();
+    s.a.init(&s.a.answerer());
+    s.record_all(&s.a);
+
+    let mut s = scene_without_ids();
+    s.a.home.machine = "a-new".to_string();
+    s.a.init(&s.a.answerer());
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(message.contains("its log names 'a'"), "{message}");
+    assert!(message.contains("`koto next raiser` once"), "{message}");
+    s.a.next(RAISER, "stay");
+    s.record_all(&s.a);
+}
+
+/// Without an id a context key from another home is enough to leave the place
+/// open on both. The session's own machine gets out by taking over the
+/// store's copy, and is told so only while that loses nothing.
+#[test]
+fn without_an_id_another_home_s_write_leaves_it_open_on_both() {
+    let s = scene_without_ids();
+    s.a.records(&s.asks[0], Way::Prompt);
+    s.a.records(&s.asks[1], Way::Typed);
+    s.b.take(RAISER);
+    s.b.add_key(RAISER, "note.txt");
+    let asks = &s.asks;
+    let on_b = s.b.cant_tell(&s.s3, asks, "unreadable");
+    assert!(on_b.contains("its log names 'a'"), "{on_b}");
+    let on_a = s.a.cant_tell(&s.s3, asks, "unreadable");
+    let way_out = "`koto session resolve raiser --keep remote`";
+    assert!(on_a.contains(way_out), "{on_a}");
+    s.a.take(RAISER);
+    s.a.records(&asks[2], Way::Program);
+}
+
+/// The same with something here that the store lacks: taking over its copy
+/// would lose that, so the refusal names no command.
+#[test]
+fn a_copy_that_would_lose_something_is_sent_to_the_guide() {
+    let s = scene_without_ids();
+    s.b.take(RAISER);
+    s.b.add_key(RAISER, "note.txt");
+    let file = s.a.write("own.txt", "own");
+    let add = ["context", "add", RAISER, "own.txt", "--from-file", &file];
+    let out = s.a.run_env(&[], &[&["--offline"][..], &add].concat());
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(!message.contains("koto session resolve"), "{message}");
+    let guide = "\"Where a person's answer is recorded\"";
+    assert!(message.contains(guide), "{message}");
+}
+
+/// A version record nobody can read is replaced from the copy that is as the
+/// store has it, and the answer is recorded after that.
+#[test]
+fn a_broken_version_record_is_put_right_from_the_synced_copy() {
+    let s = scene_without_ids();
+    s.s3.put(&s.key("version.json"), b"{");
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    let way_out = "`koto session resolve raiser --keep local`";
+    assert!(message.contains(way_out), "{message}");
+    s.a.ok(&["session", "resolve", RAISER, "--keep", "local"]);
+    s.record_all(&s.a);
+}
+
+/// With a longer log in the store, or a context key this copy lacks, that
+/// would throw something away.
+#[test]
+fn a_broken_version_record_names_no_command_when_the_store_has_more() {
+    let guide = "\"Where a person's answer is recorded\"";
+    for step in [true, false] {
+        let s = scene_without_ids();
+        s.b.take(RAISER);
+        if step {
+            s.b.damage_id();
+            s.b.next(RAISER, "stay");
+        } else {
+            // The key's object and the list of keys, without the log's line.
+            let log = s.s3.object(&s.key("koto-raiser.state.jsonl")).unwrap();
+            s.b.add_key(RAISER, "note.txt");
+            s.s3.put(&s.key("koto-raiser.state.jsonl"), &log);
+        }
+        s.s3.put(&s.key("version.json"), b"{");
+        let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert!(!message.contains("koto session resolve"), "{message}");
+        assert!(message.contains(guide), "{message}");
+    }
+}

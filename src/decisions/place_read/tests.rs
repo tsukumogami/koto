@@ -479,6 +479,43 @@ fn a_log_s_start_is_read_once() {
     assert_eq!(&requests(&bucket)[2..], once);
 }
 
+/// `koto session replace` kept the name and gave the session a new place.
+fn seal(prefix: &str, name: &str) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(&fence("s", true)).unwrap();
+    line["payload"]["by_session_id"] = json!("id-new");
+    line["payload"]["place"] = json!({"prefix": prefix, "name": name});
+    line.to_string()
+}
+
+const NEW_PLACE: &str = "1111111111111111";
+
+/// The session that has the name now counts, at the place the seal gives,
+/// for a home with the copy from before the replace and for one with none.
+#[test]
+fn a_replaced_session_goes_by_the_one_that_has_its_name() {
+    let (bucket, a, b) = world(&[step(Some((A, "a"))), seal(NEW_PLACE, "s")]);
+    let mut new = serde_json::from_slice::<serde_json::Value>(
+        log("s", &[]).split(|&c| c == b'\n').next().unwrap(),
+    )
+    .unwrap();
+    new["session_id"] = json!("id-new");
+    let new_log = |step: String| format!("{new}\n{step}\n").into_bytes();
+    let key = log_key("s").replace(PREFIX, NEW_PLACE);
+    bucket.put(&key, new_log(step(Some((B, "b")))));
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
+    assert_eq!(
+        requests(&bucket),
+        ["list", "range log", "list", "range log"]
+    );
+    assert_eq!(b.look(&bucket, "s").session, "s");
+    assert_eq!(b.outcome(&bucket), Outcome::Record);
+    a.sync(&bucket);
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
+    // The older step's id doesn't count for the new session.
+    bucket.put(&key, new_log(step(None)));
+    assert_eq!(b.outcome(&bucket), Outcome::Record);
+}
+
 #[test]
 fn a_fence_that_leads_nowhere_leaves_the_session_itself() {
     let world_with = |fence: String| world(&[step(Some((A, "a"))), fence]);
@@ -500,6 +537,14 @@ fn a_fence_that_leads_nowhere_leaves_the_session_itself() {
     let (bucket, a, _) = world_with(fence("s-r2", true));
     bucket.put(&log_key("s-r2"), b_s("s-r2"));
     stays(&bucket, &a);
+    // A seal whose place is another name's, is no place, or holds nothing,
+    // or another session than the one it gives.
+    for (prefix, name) in [(NEW_PLACE, "t"), ("../x", "s"), (NEW_PLACE, "s")] {
+        let (bucket, a, _) = world_with(seal(prefix, name));
+        stays(&bucket, &a);
+        bucket.put(&log_key(name).replace(PREFIX, prefix), b_s("another"));
+        stays(&bucket, &a);
+    }
     // A name no session can have.
     let (bucket, a, _) = world_with(fence("../s", false));
     stays(&bucket, &a);
