@@ -316,7 +316,8 @@ pub(crate) fn own_writes_for_test(dir: &std::path::Path) -> (usize, bool) {
 /// directory is `dir`. [`crate::session::owed::mark`] and
 /// [`crate::session::sync_stamp::mark_owed`] do it for the write they
 /// precede. A write that marks nothing owed, or marks it with their
-/// `_for_push` forms, calls this itself.
+/// `_for_push` forms, calls this itself. Only the version record's count
+/// goes up without a note: it counts a write that has its own.
 pub fn note_own_write(dir: &std::path::Path) {
     with_own_writes(|own| *own.sessions.entry(dir.to_path_buf()).or_default() += 1);
 }
