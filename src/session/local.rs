@@ -6,6 +6,7 @@ use anyhow::Context;
 use koto_session_reader::source::{CTX_DIR, MANIFEST_FILE, MANIFEST_LOCK_FILE};
 
 use crate::cache::sha256_hex;
+use crate::engine::home_wake::HomeWake;
 use crate::engine::persistence;
 use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 use crate::session::context::{ContextStore, KeyMeta, Manifest};
@@ -43,6 +44,10 @@ pub struct LocalBackend {
     /// listing skips plain files at the base level, so the journal file
     /// there is never read as a session.
     journal_root: Option<PathBuf>,
+    /// Where this store tells a program following it of its changes (see
+    /// `crate::engine::home_wake`). Silent unless the store is the one the
+    /// user works in, so a staging folder on an explicit base writes no line.
+    home_wake: HomeWake,
 }
 
 /// A name `session`'s log or record holds that can't be a file or folder
@@ -158,10 +163,12 @@ impl LocalBackend {
         use koto_session_reader::source::{locate_sessions_dir, BackendKind, SessionsDir};
         // The root's own sessions directory, which the cloud backend's local
         // mirror also uses, so `KOTO_SESSIONS_BASE` doesn't move it.
+        let located = locate_sessions_dir(Some(BackendKind::Cloud))?;
+        let home_wake = HomeWake::of_store(&located);
         let SessionsDir::UnderRoot {
             root: koto_home,
             dir: base_dir,
-        } = locate_sessions_dir(Some(BackendKind::Cloud))?
+        } = located
         else {
             anyhow::bail!("the cloud backend's sessions directory is always under the koto root");
         };
@@ -169,6 +176,7 @@ impl LocalBackend {
         Ok(Self {
             base_dir,
             journal_root: Some(koto_home),
+            home_wake,
         })
     }
 
@@ -183,6 +191,7 @@ impl LocalBackend {
         Self {
             journal_root: Some(base_dir.clone()),
             base_dir,
+            home_wake: HomeWake::silent(),
         }
     }
 
@@ -193,7 +202,14 @@ impl LocalBackend {
         Self {
             base_dir,
             journal_root: Some(journal_root),
+            home_wake: HomeWake::silent(),
         }
+    }
+
+    /// This store, telling of its changes through `home_wake`.
+    pub fn with_home_wake(mut self, home_wake: HomeWake) -> Self {
+        self.home_wake = home_wake;
+        self
     }
 
     /// The directory this store's run journal is written in.
@@ -217,6 +233,7 @@ impl LocalBackend {
         payload: &EventPayload,
         commit: &persistence::CommitInfo,
     ) {
+        self.home_wake.committed(id, payload);
         // Journal the committed payload (best-effort, after the commit, so a
         // failed append never writes a record), with the seq it took and the
         // log it was appended to. See `crate::telemetry`.
@@ -324,6 +341,10 @@ impl SessionBackend for LocalBackend {
 
     fn session_dir(&self, id: &str) -> PathBuf {
         session_folder(&self.base_dir, id)
+    }
+
+    fn home_wake(&self) -> HomeWake {
+        self.home_wake.clone()
     }
 
     fn exists(&self, id: &str) -> bool {
@@ -530,6 +551,7 @@ impl SessionBackend for LocalBackend {
                 // under this name is the new one, whatever an earlier
                 // session of the name it read and removed carried.
                 crate::session::id_check::created_id(&target, &header.session_id);
+                self.home_wake.session_changed(id);
                 // The lock every tick of the session holds shared, created
                 // empty now so a tick never has to add it to the session's
                 // directory. Only after the state file landed: an init that
@@ -1222,7 +1244,9 @@ impl LocalBackend {
                 },
             );
             self.write_manifest(session, &manifest)
-        })
+        })?;
+        self.home_wake.stored(session, key, content, writer);
+        Ok(())
     }
 }
 
@@ -1302,9 +1326,13 @@ impl ContextStore for LocalBackend {
 
         // The manifest lock first, as every context write takes it, then
         // the content file, the per-key lock file and the manifest entry.
+        let mut held = None;
         self.with_manifest_lock(session, || {
             crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             if content_path.exists() {
+                if self.home_wake.tells_of_removing(key) {
+                    held = fs::read(&content_path).ok();
+                }
                 fs::remove_file(&content_path).with_context(|| {
                     format!("failed to remove content file: {}", content_path.display())
                 })?;
@@ -1320,7 +1348,11 @@ impl ContextStore for LocalBackend {
                 return Ok(());
             }
             self.write_manifest(session, &manifest)
-        })
+        })?;
+        if let Some(content) = held {
+            self.home_wake.removed(session, key, &content);
+        }
+        Ok(())
     }
 
     fn list_keys(&self, session: &str, prefix: Option<&str>) -> anyhow::Result<Vec<String>> {
