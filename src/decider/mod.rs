@@ -23,7 +23,7 @@ pub mod jev;
 pub mod ledger;
 pub mod report;
 
-// `types`, `request`, `evaluate`, `record` and `check` live in
+// `types`, `request`, `evaluate`, `record`, `check` and `stability` live in
 // koto-session-reader, with the re-exports of their main items.
 pub use koto_session_reader::decider::*;
 

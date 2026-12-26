@@ -9,7 +9,7 @@
 //!    so no network round trip happens under the lock, and keeps the
 //!    header's `session_id`;
 //! 3. derives the visit's seq and re-checks for a prior consultation;
-//! 4. assembles each declared input from the context store or the
+//! 4. assembles each input of the fields asked from the context store or the
 //!    variable bindings, within its byte budget, into [`AssembledInputs`];
 //! 5. builds the request from those with `build_request` (the fixture
 //!    runner in `koto decider report` enters at the same seam), then calls
@@ -17,7 +17,7 @@
 //!
 //! 6. after the call returns, still under the lock, re-reads the log the
 //!    same way and marks the consultation `superseded` if the session left
-//!    the visit or it now holds evidence for a declared field, so the
+//!    the visit or it now holds evidence for a field that was asked, so the
 //!    engine records it as `not_applied` and applies nothing.
 //!
 //! When the engine reports the `decider_consulted` append through

@@ -3,9 +3,11 @@
 //! When a state with a `decider` declaration would stop for evidence, the
 //! loop asks a [`DeciderPort`] whether an opted-in decider can answer
 //! instead (DESIGN-jev-decision-offload.md, Decision 2). This module holds
-//! the port interface, the per-value mode rule ([`effective_mode`]), the
-//! visit boundary ([`visit_start_index`], [`prior_consultation`]), and the
-//! pure decision of whether an answer applies.
+//! the port interface, the choice of each value's mode
+//! ([`DeciderPolicy::mode_for`]) with the rule for questions that name no
+//! level ([`effective_mode`]), the visit boundary ([`visit_start_index`],
+//! [`prior_consultation`]), and the pure decision of whether an answer
+//! applies.
 //!
 //! Nothing here does file or network I/O. Locking, reading the log under
 //! the lock, assembling inputs, and calling the provider belong to the
@@ -47,7 +49,10 @@ const UNKNOWN_MODEL: &str = "unknown";
 // Modes
 // ---------------------------------------------------------------------------
 
-/// The mode of one declared value after every layer has had its say.
+/// The mode of one declared value of a question that names no level, after
+/// every layer has had its say. A question that names a level gets its modes
+/// from [`answer_mode`] instead; [`DeciderPolicy::mode_for`] picks between
+/// the two.
 ///
 /// The minimum of the user mode, the project mode (absent means no project
 /// limit), and the template's per-value mode, in the order
@@ -55,8 +60,8 @@ const UNKNOWN_MODEL: &str = "unknown";
 /// whether to consult, and is returned as [`DeciderMode::Never`] whenever
 /// the result isn't `off`, so it is recorded as `never` and never applied.
 ///
-/// This is the only definition of the rule. Config, the CLI, and the
-/// decider module call it rather than re-deriving a mode.
+/// This is the only definition of that rule. Config, the CLI, and the
+/// decider module call it rather than re-deriving such a mode.
 pub fn effective_mode(
     user: GlobalMode,
     project: Option<GlobalMode>,
@@ -132,8 +137,9 @@ impl DeciderPolicy {
 
     /// Whether a run asks `question` at all. Only a level's answer is given
     /// here: a question that names none is left out by its modes, all `off`.
-    /// `Record` isn't asked either, on purpose: a run has no way yet to ask
-    /// without letting the answer count.
+    /// `Record` isn't asked either, on purpose. Its answer could never count
+    /// ([`answer_mode`] keeps it in `shadow`), but a run would wait for it
+    /// like for any other: there is no time limit or record of its own.
     fn asks(&self, question: &FieldDecider) -> bool {
         question
             .stability
@@ -214,8 +220,8 @@ pub struct Consultation {
     /// The visit moved on while the provider call was in flight: the
     /// port's re-read after the call (still under the lock) found the
     /// session out of the state, in a later visit to it, or holding
-    /// evidence for a declared field. The consultation is still recorded,
-    /// once, but never applied.
+    /// evidence for a field that was asked. The consultation is still
+    /// recorded, once, but never applied.
     pub superseded: bool,
     pub guard: VisitGuard,
 }

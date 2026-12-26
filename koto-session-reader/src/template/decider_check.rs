@@ -59,7 +59,8 @@ pub const FAIL_VALUE: &str = "fail";
 /// The escape: the slice can't be judged from what is shown.
 pub const ESCAPE_VALUE: &str = "unclear";
 
-/// A criterion's template mode.
+/// The template mode of a criterion that names no level. One that names a
+/// level has none: the level and the user's setting decide what it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckMode {

@@ -128,7 +128,8 @@ pub fn load_config() -> Result<KotoConfig> {
     // request_store block.
     apply_request_store_env_overrides(&mut config.request_store);
 
-    // Layer 3c: KOTO_DECIDER* env overrides for the global decider values.
+    // Layer 3c: KOTO_DECIDER* and KOTO_CLASSIFIER_STABILITY env overrides
+    // for the global decider values and the classifier setting.
     apply_decider_env(&mut config.decider, |k| env::var(k).ok());
 
     // Layer 3d: KOTO_RETENTION_* over the retention settings' file values.
