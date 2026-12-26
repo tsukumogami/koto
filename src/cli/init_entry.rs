@@ -817,9 +817,6 @@ fn create(
 
     // ---- writes from here on ----
 
-    // Before the session, whose version record takes the id.
-    crate::home_id::ensure();
-
     let replaced = replacing.map(|old| {
         let result = replaced_result(backend, name, &old);
         (old.current_state.clone(), old.terminal.clone(), result)
@@ -1097,8 +1094,6 @@ fn adopt_into_cloud(
     let Backend::Cloud(cloud) = backend else {
         unreachable!("only a cloud caller adopts a local session")
     };
-    // The upload names this home in the version record, by the id there is.
-    crate::home_id::ensure();
     if let Err(e) = cloud.adopt_local_copy(name) {
         fail(e);
     }

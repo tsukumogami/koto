@@ -774,7 +774,7 @@ pub enum SessionCommand {
     ///
     /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
     /// JSON. Refused when the home's id is in order, or when it has none
-    /// yet: the next `koto init` or `koto next` makes one. Questions already
+    /// yet: the next question raised in it makes one. Questions already
     /// raised keep the id they were raised with.
     NewHomeId,
     /// List all sessions as JSON
@@ -5178,11 +5178,6 @@ pub(crate) fn create_session(
         }));
     }
 
-    // A new home's first session is what makes its id, before the session's
-    // version record takes it. An init refused after this, for a template
-    // that doesn't compile say, leaves the id behind.
-    crate::home_id::ensure();
-
     // Delegate to the shared helper. We allocate a fresh cache for
     // this one call since the CLI path never spawns siblings — the
     // scheduler is the only caller that benefits from reusing a cache
@@ -5394,7 +5389,6 @@ fn handle_init_inline(
         }));
     }
 
-    crate::home_id::ensure();
     let environment_report = match init_child::init_inline_from_stdin_bytes(
         backend,
         name,
@@ -8047,10 +8041,6 @@ fn handle_next(
         ExecutionAnchorCheck::Adopt { anchor } => {
             // R14: a session written before anchoring existed adopts
             // the directory it is ticked from.
-            //
-            // This is the tick's first write to the session's version
-            // record, so the home's id is read before it.
-            crate::home_id::carry(&name);
             if let Err(message) = record_execution_anchor_adoption(backend, &name, &anchor) {
                 let ne = NextError {
                     code: NextErrorCode::PersistenceError,
@@ -8106,12 +8096,6 @@ fn handle_next(
     // The tick is past its refusals of where it runs: its startup writes
     // go here, so a tick refused above wrote none of them.
     //
-    // First, before anything counts a write in the session's version
-    // record: the home's id, made now when there is none, goes in with it.
-    // An adoption above was such a write and has read it.
-    if anchor_adopted.is_none() {
-        crate::home_id::carry(&name);
-    }
     // The running agent session holds what it ticks: a held-by link to
     // `KOTO_ANCHOR`, when that names an anchor (`anchor::hold` writes
     // nothing into an anchor or close session, which were refused above).

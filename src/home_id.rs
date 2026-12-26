@@ -9,21 +9,11 @@
 //! `koto session new-home-id`, a command for a person, gives the copy one
 //! of its own.
 //!
-//! `koto init`, `koto next`, `koto session import` and raising a question
-//! make the id when there is none ([`ensure`]). `koto session start` and
-//! `koto session anchor open` write the one there is and never make it, and
-//! a command that only reads doesn't either ([`here`]). An id that can't be
-//! made or read never fails a command: what it writes carries no id.
-//!
-//! A session's version record names the home that last created, imported or
-//! ticked the session, or moved it from the local store into the bucket. The
-//! id may be missing there, but it never names a home when another one has
-//! ticked that copy of the session since. So on a session in the bucket only
-//! the `koto next` process puts its home's id in: a command it runs, which
-//! may outlive it, only takes the id out, and `koto session resolve` keeps
-//! the winning side's. Only a `koto next` on the session itself counts:
-//! `koto rewind`, and the retry of a failed child by its parent's `next`,
-//! leave the id as it is.
+//! Raising a question makes the id when there is none ([`ensure`]), and so
+//! does raising one again with `koto decisions inherit`: the question's
+//! record is the one place the id is written to. Every other command only
+//! reads it ([`here`]). An id that can't be made or read never fails a
+//! command: the question then carries no id.
 //!
 //! The id proves nothing. Anyone who can write the file can write any value
 //! into it, a copy of a whole disk brings the system's identifier along and
@@ -32,7 +22,6 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -161,8 +150,9 @@ pub fn ensure() -> Option<String> {
     }
     match &found {
         HomeId::Copied(_) => eprintln!(
-            "warning: the koto home {} is a copy of another one, so nothing koto writes names \
-             the home; a person can give it an id of its own with `koto session new-home-id`",
+            "warning: the koto home {} was copied from another machine, or this machine's \
+             identifier changed, so nothing koto writes names the home; a person can give it \
+             an id of its own with `koto session new-home-id`",
             root.display()
         ),
         // The file is in order, and a new id would cost the good one.
@@ -179,29 +169,6 @@ pub fn ensure() -> Option<String> {
         HomeId::Ok(_) | HomeId::NoSystemIdentifier(_) => {}
     }
     found.usable().map(str::to_string)
-}
-
-/// The session this `koto next` ticks, with the id its version record
-/// takes: `None` when the home has none to write.
-static CARRIED: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
-
-/// Mark `session` as the one this command ticks, making the home's id when
-/// it has none. The commands the tick runs are processes of their own: a
-/// write of theirs takes the id out of the record, and the tick puts it in
-/// when it sends the writes. Every other command that counts a write in a
-/// session's version record leaves the id there as it is.
-pub fn carry(session: &str) {
-    let home_id = ensure();
-    *CARRIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((session.to_string(), home_id));
-}
-
-/// What `session`'s version record takes as its `home_id` when this command
-/// ticks it ([`carry`]), or `None` when the record keeps what it has.
-pub fn carried(session: &str) -> Option<Option<String>> {
-    match &*CARRIED.lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((ticked, home_id)) if ticked == session => Some(home_id.clone()),
-        _ => None,
-    }
 }
 
 /// Make `root`'s id file unless there is one. Two commands at once each

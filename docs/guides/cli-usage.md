@@ -53,7 +53,7 @@ There are no `--state` or `--state-dir` flags. All commands take the workflow na
 
 ### The koto home's id
 
-Each koto root has a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. `koto init`, `koto next`, `koto session import` and raising a question make the id when the root has none; no other command does.
+Each koto root gets a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. The first question raised in the root makes the id, with `koto decisions record --kind escalate` or `koto decisions inherit`; no other command does. The question carries it in `raised_in`, see [decisions open](#decisions-open), and that is the only place koto writes it to besides its file.
 
 `koto session dir --json` prints it. `home_id` is there when koto can use the id, and `home_id_state` always is:
 
@@ -65,14 +65,9 @@ Each koto root has a random id, so a question can say which koto home it was rai
 | `unreadable` | The file is damaged or can't be read, or the system gives no identifier now to compare the check with |
 | `copied` | The check belongs to another system: the root was copied here from another machine, or this machine's identifier changed |
 
-In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before and write no id; the four commands that make an id say so in one line on stderr. `koto session start` and `koto session anchor open` also write the id when there is one, and leave it out silently when there isn't. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
+In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before, and a question raised there carries no id; the command that raises it says so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
 
 A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`.
-
-The id shows up in two places:
-
-- A question carries `raised_in`, see [decisions open](#decisions-open).
-- Under the cloud backend, a session's version record, `version.json`, has a `home_id`: the home that last created, ticked or imported the session, or moved it from the local store into the bucket with `koto init --attach-live`. It lets a person see which home that was even when two machines share a name. When one of these runs in a home that has no id to write, the field is removed. `koto session resolve` keeps the `home_id` of the side that wins, so the field is missing when that side has none or its record can't be read; `--children` leaves the children's as they are. A command that a state runs, and that writes into its own session, removes the field; the `koto next` that runs it puts its home's id in when it sends the writes. If that `koto next` is killed before then, the field stays out until the next one. Any other command leaves the field as it is, `koto rewind` and the retry of a failed child included, and so does a `koto next` on a finished session, which writes nothing. An older koto drops it the next time it writes to the session, and the next `koto next` of a koto that knows the field puts it back. koto decides nothing by it: a record that names another home changes no command's result.
 
 The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a disk cloned whole, since the copy has the same system identifier, nor a root copied between containers whose image carries the same `/etc/machine-id`.
 
@@ -803,11 +798,11 @@ koto session new-home-id
 {"old_home_id": "5f0c...", "home_id": "a91e..."}
 ```
 
-`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with, and each session's version record gets the new one at the session's next `koto next`.
+`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with.
 
 This command is for a person who knows the home was copied, or that its machine's identifier changed; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
 
-It changes nothing and exits 2 with `new_home_id_not_needed` when `home_id_state` is `ok`, `no_system_identifier` or `none`, so running it twice does no harm. A home at `none` gets its id from the next `koto init` or `koto next`.
+It changes nothing and exits 2 with `new_home_id_not_needed` when `home_id_state` is `ok`, `no_system_identifier` or `none`, so running it twice does no harm. A home at `none` gets its id from the next question raised in it.
 
 #### session list
 
@@ -2259,7 +2254,7 @@ Every element carries `need` (see [needs and labels](#needs-and-labels)), `recip
 
 Every element, in the fleet read below too, also says where the question was raised:
 
-- `raised_in`, `{"home_id", "machine"}`: the [id of the koto home](#the-koto-homes-id) it was raised in, and that machine's name for a person to read. koto writes it when the question is raised and takes no value for it from the caller. `home_id` is missing when that home had none to write, and the whole field on a question an older koto raised. A question raised again with `koto decisions inherit` names the home it was inherited in.
+- `raised_in`, `{"home_id", "machine"}`: the [id of the koto home](#the-koto-homes-id) it was raised in, and that machine's name for a person to read. koto writes it when the question is raised, and `--subject` can't set it; the machine's name is the one `KOTO_MACHINE_NAME` gives when that is set. `home_id` is missing when that home had none to write, and the whole field on a question an older koto raised. A question raised again with `koto decisions inherit` names the home it was inherited in.
 - `raised_in_this_home`: `true` or `false`, or `null` when koto can't tell.
 - `raised_in_this_home_reason`, only beside `null`: `question_has_no_home_id`, `this_home_has_no_id`, `this_home_id_unreadable` or `this_home_copied`, the first that applies. A question that names a machine and no home always reads `null`, even when the machine's name is this one's: names change, and two machines can share one.
 

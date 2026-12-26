@@ -230,19 +230,15 @@ to `0.9.x`).
 
 - **A question says which koto home it was raised in
   ([koto#1314](https://github.com/tsukumogami/koto/issues/1314)).** Each koto
-  root now has a random id in `home-id.json`, made by the first `koto init`,
-  `koto next`, `koto session import` or question that needs it. A question
-  records it with the machine's name in `raised_in`, and `koto decisions open`,
-  `show`, `history` and the `questions` on `koto next` add
-  `raised_in_this_home`: `true`, `false`, or `null` with a reason. Under the
-  cloud backend a session's version record names the home that last created,
-  ticked or imported it; `koto session resolve` keeps the winning side's.
-  `koto session dir --json` prints `home_id` and `home_id_state`. A root
-  copied to another machine is noticed and writes no id until a person runs
-  the new `koto session new-home-id` there. No command decides anything by
-  the id, and it proves nothing about who wrote it.
-  Questions raised by an older koto have no `raised_in`, and an older koto
-  drops the id from a version record the next time it writes to the session.
+  root now gets a random id in `home-id.json`, made when the first question is
+  raised in it. A question records it with the machine's name in `raised_in`,
+  and `koto decisions open`, `show`, `history` and the `questions` on
+  `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
+  reason. `koto session dir --json` prints `home_id` and `home_id_state`. A
+  root copied to another machine is noticed and writes no id until a person
+  runs the new `koto session new-home-id` there. No command decides anything
+  by the id, and it proves nothing about who wrote it. Questions raised by an
+  older koto have no `raised_in`.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the

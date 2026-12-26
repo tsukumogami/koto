@@ -1036,7 +1036,7 @@ With no name, `koto session dir` prints the koto root instead: `$KOTO_HOME` when
 koto session new-home-id
 ```
 
-Gives a koto home a new id when `home_id_state` is `copied` (the root was copied from another machine, or this machine's identifier changed) or `unreadable`. It's for a person: when a command warns that the koto home is a copy or that koto can't read its id file, tell the user and go on. Commands work as before; what they write just carries no home id. Don't run it yourself, and never on a koto home two machines share.
+Gives a koto home a new id when `home_id_state` is `copied` (the root was copied from another machine, or this machine's identifier changed) or `unreadable`. It's for a person: when a command warns that the koto home is a copy or that koto can't read its id file, tell the user and go on. Commands work as before; a question raised there just carries no home id. Don't run it yourself, and never on a koto home two machines share.
 
 Prints `{"old_home_id", "home_id"}`, with `old_home_id` null when the old file couldn't be read. In any other state it exits 2 with `new_home_id_not_needed` and `home_id_state`, and changes nothing.
 

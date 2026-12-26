@@ -5076,8 +5076,7 @@ impl CloudBackend {
         self.local.session_dir(id).join("version.json")
     }
 
-    /// Read the local SessionVersion, creating it if it doesn't exist. A
-    /// new one names no home: nothing here says which one ran the session.
+    /// Read the local SessionVersion, creating it if it doesn't exist.
     fn load_or_create_local_version(
         &self,
         id: &str,
@@ -5215,7 +5214,6 @@ impl CloudBackend {
                 if let Some(remote) = &remote {
                     local.version = remote.version;
                     local.last_sync_base = remote.version;
-                    local.home_id = remote.home_id.clone();
                 }
                 local
             }
@@ -5253,31 +5251,9 @@ impl CloudBackend {
             // owed with it, for the settle that pushes the write.
             owed::mark(&self.local.session_dir(id), OwedClass::VersionRecord)?;
         }
-        if let Some(home_id) = self.ticking_home_id(id) {
-            local.home_id = home_id;
-        }
         local.version += 1;
         local.save(&path)?;
         Ok(())
-    }
-
-    /// The `home_id` that `id`'s version record takes with a write of this
-    /// process: the one [`crate::home_id::carry`] read when this is the
-    /// `koto next` on `id`, `Some(None)` when that home has none to write or
-    /// this is a command of such a tick, and `None` when the record keeps
-    /// what it has, as it does for every other command.
-    ///
-    /// A command can't tell whether its tick still runs: one that detached
-    /// carries the marker for as long as it lives, and another home may have
-    /// ticked `id` since. So it only takes the id out. The record goes to
-    /// the bucket with the tick's own flush, which puts the ticking home's
-    /// in. When another command sends the batch before that, it goes up
-    /// without one, until the tick next writes and sends that.
-    fn ticking_home_id(&self, id: &str) -> Option<Option<String>> {
-        if let Some(home_id) = crate::home_id::carried(id) {
-            return Some(home_id);
-        }
-        (!reentrancy::is_tick_process() && self.is_own_tick(id)).then_some(None)
     }
 
     /// Treat what `id`'s bucket holds as unknown for the rest of this
@@ -5974,17 +5950,6 @@ impl CloudBackend {
         let _version_lock = self.lock_version(id)?;
         let version_path = self.local_version_path(id);
         let mut local = self.load_or_create_local_version(id)?;
-        // The tick's own flush names its home whatever wrote the record
-        // before. Any later command that sends the batch passes on what the
-        // record holds: its home needn't be the one that ticked. Saved before
-        // the bucket is asked, so a flush that fails leaves it for that
-        // command.
-        if let Some(home_id) = crate::home_id::carried(id) {
-            if local.home_id != home_id {
-                local.home_id = home_id;
-                local.save(&version_path)?;
-            }
-        }
         // An open batch holds writes the bucket lacks, so this side moved
         // past its base whether or not the batch's first write got its
         // increment to disk (reading or saving the local version can fail
@@ -6161,22 +6126,7 @@ impl CloudBackend {
     /// session's location without pulling it
     /// ([`CloudBackend::check_located_to_replace`]): a pull would flush an
     /// open batch first, and meet the very conflict this settles.
-    ///
-    /// The version record keeps the `home_id` of the side that wins: that
-    /// home ran the copy that stays. Without one there, or with a record
-    /// that can't be read, it names none.
     pub fn resolve_conflict(&self, id: &str, keep: &str) -> anyhow::Result<()> {
-        self.keep_side(id, keep, None)
-    }
-
-    /// [`CloudBackend::resolve_conflict`], with the `home_id` the version
-    /// record takes instead of the winning side's when `home_id` is given.
-    fn keep_side(
-        &self,
-        id: &str,
-        keep: &str,
-        home_id: Option<Option<String>>,
-    ) -> anyhow::Result<()> {
         use crate::session::version::{get_or_create_machine_id, resolved_version, SessionVersion};
 
         // Not the bucket's marker: `--keep local` is how a source pushes its
@@ -6224,9 +6174,7 @@ impl CloudBackend {
         .unwrap_or_else(|| SessionVersion::new("unknown".to_string()));
 
         let machine_id = get_or_create_machine_id()?;
-        let mut new_version = resolved_version(&local, &remote, &machine_id);
-        let winner = if keep == "local" { local } else { remote };
-        new_version.home_id = home_id.unwrap_or(winner.home_id);
+        let new_version = resolved_version(&local, &remote, &machine_id);
 
         match keep {
             "local" => {
@@ -6263,13 +6211,9 @@ impl CloudBackend {
     /// another host imported is refused. The whole-session push fails on a
     /// failed or refused state upload, and this checks once more that the
     /// bucket ends up with the local state file byte for byte.
-    ///
-    /// The version record names this home: the session was only in its own
-    /// store. The caller made the id when there was none.
     pub fn adopt_local_copy(&self, id: &str) -> anyhow::Result<()> {
         self.check_not_migrated_to_write(id)?;
-        let home_id = crate::home_id::here().usable().map(str::to_string);
-        self.keep_side(id, "local", Some(home_id))?;
+        self.resolve_conflict(id, "local")?;
         let local = self
             .read_local_state_bytes(id)
             .ok_or_else(|| anyhow::anyhow!("session '{id}' has no local state file"))?;
@@ -7695,14 +7639,9 @@ impl CloudBackend {
         // The session starts here with a record at version 0, so a bucket
         // record ahead of it later is one this host's copy doesn't derive
         // from, a conflict, rather than one a host with no record adopts.
-        //
-        // It names this home, by the id there is: the command that starts a
-        // session made one before it came here.
         if fresh && !self.local_version_path(id).exists() {
             if let Err(e) = crate::session::version::get_or_create_machine_id().and_then(|m| {
-                let mut version = crate::session::version::SessionVersion::new(m);
-                version.home_id = crate::home_id::here().usable().map(str::to_string);
-                version.save(&self.local_version_path(id))
+                crate::session::version::SessionVersion::new(m).save(&self.local_version_path(id))
             }) {
                 eprintln!("warning: cloud sync: writing the version record of '{id}': {e:#}");
             }
@@ -9955,10 +9894,9 @@ impl CloudBackend {
         std::fs::write(&path, template).map_err(|e| write_failed(&path, &e))?;
 
         let path = dir.join("version.json");
-        let mut version = crate::session::version::SessionVersion::new(machine_id.to_string());
-        // An import can be a new home's first command.
-        version.home_id = crate::home_id::ensure();
-        version.save(&path).map_err(|e| write_failed(&path, &e))?;
+        crate::session::version::SessionVersion::new(machine_id.to_string())
+            .save(&path)
+            .map_err(|e| write_failed(&path, &e))?;
 
         // The header is the source's, renamed, re-identified and
         // re-anchored here, with a command environment taken on this host.

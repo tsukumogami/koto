@@ -439,7 +439,7 @@ Under the cloud backend, a session an older koto created that koto can't locate 
 
 | Code | Exit | Meaning | Extra fields | Next step |
 |------|:----:|---------|--------------|-----------|
-| `new_home_id_not_needed` | 2 | The koto home's id is in order, was made on a system with no identifier, or doesn't exist yet. Nothing was changed. | `home_id_state` (`ok`, `no_system_identifier` or `none`) | Nothing to do. At `none`, the next `koto init` or `koto next` makes the id. |
+| `new_home_id_not_needed` | 2 | The koto home's id is in order, was made on a system with no identifier, or doesn't exist yet. Nothing was changed. | `home_id_state` (`ok`, `no_system_identifier` or `none`) | Nothing to do. At `none`, the next question raised in the home makes the id. |
 
 When the new file can't be written, the command exits 1 with the flat `error` and `command` shape, and the old file stays as it was.
 
