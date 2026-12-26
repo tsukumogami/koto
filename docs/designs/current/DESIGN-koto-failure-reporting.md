@@ -892,9 +892,11 @@ marker as an equality test.
 **Fragments at cuts.** Every cut (64 KiB, 4 KiB, the 500-character fold, the
 per-field finding caps) runs after redaction and never splits a marker, and
 lookahead retention means a value that starts before the capture bound is seen
-whole. When a stream ends mid-value because koto killed the process, a trailing
-suffix of 8 or more bytes that is a prefix of a known value is masked; up to 7
-bytes of a value's start can remain.
+whole. A stream may stop anywhere when koto killed the process or stopped
+waiting for the stream. When such a text ends in the first 8 or more bytes of a
+known value, with or without line breaks after them, koto masks those bytes. A
+shorter piece, or one followed by anything other than line breaks, stays as it
+is.
 
 **No new secret surface.** The `Redactor` holds known values for one tick, the
 lifetime `CommandEnv` already gives them. Nothing that contains its automaton

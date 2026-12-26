@@ -16,8 +16,8 @@
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
-/// Shortest value searched for. A fragment shorter than this that survives
-/// a cut is accepted; anything this long or longer never does.
+/// Shortest value searched for, and the shortest start of one masked at the
+/// end of a text that may stop mid-value. A shorter fragment is accepted.
 pub const MIN_VALUE_LEN: usize = 8;
 
 /// Opening of every marker. ASCII, safe inside a JSON string, and outside
@@ -419,7 +419,16 @@ impl Redactor {
     fn spans(&self, hay: &[u8], killed: bool) -> Vec<(usize, usize, usize)> {
         let mut found = self.matches(hay);
         if killed {
+            // A value can hold line breaks itself, so both ends count: the
+            // last byte, and the last byte before the closing line breaks.
             found.extend(self.kill_tail(hay));
+            let end = hay
+                .iter()
+                .rposition(|b| !matches!(b, b'\n' | b'\r'))
+                .map_or(0, |last| last + 1);
+            if end < hay.len() {
+                found.extend(self.kill_tail(&hay[..end]));
+            }
         }
         found.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
         let mut spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -460,7 +469,8 @@ fn decode_capture(bytes: &[u8]) -> String {
 /// Every known value is found on the raw bytes, overlapping matches merge
 /// into one span, and each span becomes one marker. When the whole stream
 /// was kept and koto killed the process, a trailing suffix of at least
-/// [`MIN_VALUE_LEN`] bytes that begins a known value is masked too. Output
+/// [`MIN_VALUE_LEN`] bytes that begins a known value is masked too, and so
+/// is one right before the closing line breaks, which stay. Output
 /// is emitted by raw offset up to `limit`, a span that starts before `limit`
 /// emitted whole as its marker; a final cut at `limit` backs off to the
 /// start of any marker it would split and to a character boundary. The

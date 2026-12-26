@@ -1012,14 +1012,15 @@ to `0.9.x`).
   called `setsid` on macOS, with stdout or stderr still open, koto waited 5
   seconds and then delivered that stream as empty, with no sign of the loss.
   It now delivers what it had read, and sets `stdout_truncated` or
-  `stderr_truncated` for that stream. The text may stop anywhere, so the start
-  of a known credential at its end is masked, as for a killed command. The
-  wait is still 5 seconds. An action with `capture_stdout_as` never delivers a
-  stdout cut off this way: it fails as `redacted` when the text holds a
-  redaction marker, else as `too_large` over 4096 bytes, else as
-  `disallowed_character`, since koto's `[output truncated]` note is part of
-  the text. Before, it failed as `empty`, or with `capture_allow_empty` went
-  on with an empty value.
+  `stderr_truncated` for that stream. The text may stop anywhere, so when it
+  ends in the first 8 or more bytes of a known credential, with or without
+  line breaks after them, koto masks those bytes, as for a killed command. A
+  shorter piece stays as it is. The wait is still 5 seconds. An action with
+  `capture_stdout_as` never delivers a stdout cut off this way: it fails as
+  `redacted` when the text holds a redaction marker, else as `too_large` over
+  4096 bytes, else as `disallowed_character`, since koto's
+  `[output truncated]` note is part of the text. Before, it failed as `empty`,
+  or with `capture_allow_empty` went on with an empty value.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now

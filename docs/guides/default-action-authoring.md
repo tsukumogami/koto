@@ -550,9 +550,11 @@ A stream can be marked for a second reason when the action has `background: true
 leaves behind a process that koto can't stop and that still has stdout or stderr open, that stream
 never ends. On macOS, a process that called `setsid` does this. koto waits up to 5 seconds for both
 streams, then delivers what it has read and marks the one that didn't end, even when the text is
-short. Such text may stop anywhere, so koto masks the start of a known credential at its end, and
-`capture_stdout_as` refuses it. To avoid the wait and the mark, send the output of anything you
-leave running to a file or `/dev/null`.
+short. Such text may stop anywhere. When it ends in the first 8 or more bytes of a known
+credential, with or without line breaks after them, koto masks those bytes, as it does for a
+command it stopped at its timeout. A shorter piece, or one followed by anything other than line
+breaks, stays as it is. `capture_stdout_as` refuses a stream cut off this way. To avoid the wait
+and the mark, send the output of anything you leave running to a file or `/dev/null`.
 
 On a **successful** run with no `capture_stdout_as`, that log entry is where the output ends. The
 agent never sees it, and no state can read it. If the point of running the command was its
