@@ -1019,6 +1019,16 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A command that wrote nothing reports its own error, not another's push
+  ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
+  cloud backend, a command that failed before it wrote anything, such as a
+  `koto context add` refused because the state log was busy, printed
+  `push_owed` with `applied: true` when another command's push of the same
+  session was still pending. It now prints its own error with its own exit
+  code. If the session still owes a push, one line on stderr says so and
+  names the `koto session flush` that sends it. A command that failed after
+  it may have written still prints `push_owed`, and so does one that
+  succeeded while another command's push is owed.
 - **A push that keeps losing races is owed, not a conflict
   ([koto#1325](https://github.com/tsukumogami/koto/issues/1325)).** When the
   bucket's copy of the state log moved twice under one push, koto reported a

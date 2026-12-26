@@ -425,6 +425,9 @@ fn a_floor_refusal_without_an_own_write_says_not_applied() {
     );
     assert_unmet("nothing written", &out, false);
     assert_eq!(writes(&s3), Vec::<String>::new(), "no write sent");
+    // The flush that line names would be refused too.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("still owes its bucket"), "{stderr}");
 }
 
 #[test]

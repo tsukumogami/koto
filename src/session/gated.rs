@@ -20,6 +20,11 @@
 //! write is owed, and nothing reads the refusal as an object that's
 //! absent or a precondition that failed. [`write_refusal`] finds it again.
 //!
+//! Each write the gate lets through is noted
+//! ([`crate::session::store_context::note_bucket_write`]), so a command that
+//! fails can say whether it wrote. A caller that pushes older writes says so
+//! with [`crate::session::store_context::push_older_writes`].
+//!
 //! A command with a deadline can end every request at it
 //! ([`GatedBucket::end_requests_at`]). The bound sits here because the
 //! client has none that covers a whole request: its timeout starts once the
@@ -43,6 +48,7 @@ use s3::serde_types::{HeadObjectResult, ListBucketResult};
 use s3::Bucket;
 
 use crate::session::floor::{FloorGuard, GateDenial};
+use crate::session::store_context::note_bucket_write;
 
 /// A handle on one bucket, with its writes gated.
 #[derive(Clone, Debug)]
@@ -296,6 +302,7 @@ impl GatedBucket {
     ) -> Result<ResponseData, S3Error> {
         let path = path.as_ref();
         self.admit("PUT", path)?;
+        note_bucket_write();
         // Only a request on its own thread needs a copy of `content`.
         let Some(until) = self.until.get() else {
             return self.inner.put_object(path, content);
@@ -314,6 +321,7 @@ impl GatedBucket {
     ) -> Result<ResponseData, S3Error> {
         let path = path.as_ref();
         self.admit("PUT", path)?;
+        note_bucket_write();
         let Some(until) = self.until.get() else {
             return self
                 .inner
@@ -329,6 +337,7 @@ impl GatedBucket {
     pub fn delete_object<S: AsRef<str>>(&self, path: S) -> Result<ResponseData, S3Error> {
         let path = path.as_ref();
         self.admit("DELETE", path)?;
+        note_bucket_write();
         let key = path.to_string();
         self.ask("DELETE", path, move |b| b.delete_object(key))
     }
@@ -489,6 +498,7 @@ impl FloorRecords<'_> {
         headers: Option<HeaderMap>,
     ) -> Result<ResponseData, S3Error> {
         self.admit("PUT", key)?;
+        note_bucket_write();
         let (path, body) = (key.to_string(), body.to_vec());
         self.bucket.ask("PUT", key, move |b| {
             b.put_object_with_headers(path, &body, headers)
@@ -498,6 +508,7 @@ impl FloorRecords<'_> {
     /// DELETE a floor key.
     pub fn delete(&self, key: &str) -> Result<ResponseData, S3Error> {
         self.admit("DELETE", key)?;
+        note_bucket_write();
         let path = key.to_string();
         self.bucket
             .ask("DELETE", key, move |b| b.delete_object(path))
@@ -959,5 +970,39 @@ mod tests {
         assert!(!is_transient(&cut_off("GET", "k", true)));
         assert!(!is_transient(&cut_off("GET", "k", false)));
         assert!(is_transient(&S3Error::Io(std::io::Error::other("reset"))));
+    }
+
+    /// Every way to change an object is noted, a write the bucket refuses
+    /// too; a read and a write refused before it was sent are not.
+    #[test]
+    fn each_request_that_changes_an_object_is_noted() {
+        use crate::session::store_context::{forget_own_writes_for_test, own_writes_for_test};
+        const DENIED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+        let mut wrong = Vec::new();
+        let mut noted = |what: &'static str, want: bool, send: &dyn Fn(&GatedBucket)| {
+            forget_own_writes_for_test();
+            send(&answering(DENIED));
+            let (_, asked) = own_writes_for_test(std::path::Path::new("/x/a"));
+            if asked != want {
+                wrong.push(what);
+            }
+        };
+        let floor = format!("{}1.0.0", crate::session::floor::FLOOR_V1_PREFIX);
+        noted("PUT", true, &|b| drop(b.put_object("p/a", b"x")));
+        noted("conditional PUT", true, &|b| {
+            drop(b.put_object_with_headers("p/a", b"x", None))
+        });
+        noted("DELETE", true, &|b| drop(b.delete_object("p/a")));
+        noted("floor PUT", true, &|b| {
+            drop(b.floor_records().put(&floor, b"{}", None))
+        });
+        noted("floor DELETE", true, &|b| {
+            drop(b.floor_records().delete(&floor))
+        });
+        noted("GET", false, &|b| drop(b.get_object("p/a")));
+        noted("refused floor PUT", false, &|b| {
+            drop(b.floor_records().put("p/a", b"{}", None))
+        });
+        assert_eq!(wrong, Vec::<&str>::new());
     }
 }

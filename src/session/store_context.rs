@@ -253,6 +253,129 @@ pub fn noted_push_failure(session: &str) -> Option<NotedPush> {
     with_noted(|map| map.get(session).copied())
 }
 
+/// What this process wrote on its own account, for the check on a command's
+/// error path (`cli::write_contract`): what a session owes the bucket says
+/// that somebody's write isn't pushed, and only this says whether the
+/// command that failed made one.
+///
+/// It is noted before the write it stands for, so a write that fails half
+/// way counts. A write that certainly didn't happen is taken back
+/// ([`take_back_own_write`]).
+#[derive(Default)]
+struct OwnWrites {
+    /// Writes to each session's local directory.
+    sessions: std::collections::HashMap<std::path::PathBuf, usize>,
+    /// Whether a command of the workflow was started: what it did can't be
+    /// told from here.
+    ran_command: bool,
+    /// Whether a PUT or DELETE that isn't the push of an older write was
+    /// sent.
+    asked_bucket: bool,
+    /// How many pushes of older writes are running ([`push_older_writes`]).
+    older_pushes: usize,
+}
+
+#[cfg(not(test))]
+fn with_own_writes<R>(f: impl FnOnce(&mut OwnWrites) -> R) -> R {
+    // Process-wide: an upload runs on a worker thread of the write.
+    static OWN: std::sync::Mutex<Option<OwnWrites>> = std::sync::Mutex::new(None);
+    let mut guard = OWN.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(OwnWrites::default))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OWN: std::cell::RefCell<OwnWrites> =
+        std::cell::RefCell::new(OwnWrites::default());
+}
+
+#[cfg(test)]
+fn with_own_writes<R>(f: impl FnOnce(&mut OwnWrites) -> R) -> R {
+    TEST_OWN.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// For a unit test: forget what this thread wrote so far.
+#[cfg(test)]
+pub(crate) fn forget_own_writes_for_test() {
+    with_own_writes(|own| *own = OwnWrites::default());
+}
+
+/// For a unit test: how many writes to `dir` this thread noted, and whether
+/// it noted a request to the bucket.
+#[cfg(test)]
+pub(crate) fn own_writes_for_test(dir: &std::path::Path) -> (usize, bool) {
+    with_own_writes(|own| {
+        (
+            own.sessions.get(dir).copied().unwrap_or_default(),
+            own.asked_bucket,
+        )
+    })
+}
+
+/// Note that this process is about to write to the session whose local
+/// directory is `dir`. [`crate::session::owed::mark`] and
+/// [`crate::session::sync_stamp::mark_owed`] do it for every write they
+/// precede; a write that marks nothing owed calls this itself.
+pub fn note_own_write(dir: &std::path::Path) {
+    with_own_writes(|own| *own.sessions.entry(dir.to_path_buf()).or_default() += 1);
+}
+
+/// Take back one [`note_own_write`] of `dir`, for a write that was refused
+/// before it changed anything. Only for a refusal that says so by its type:
+/// a write that may have landed keeps its note.
+pub fn take_back_own_write(dir: &std::path::Path) {
+    with_own_writes(|own| {
+        if let Some(count) = own.sessions.get_mut(dir) {
+            *count = count.saturating_sub(1);
+        }
+    });
+}
+
+/// Note that this process started a command of the workflow.
+pub fn note_command_started() {
+    with_own_writes(|own| own.ran_command = true);
+}
+
+/// Note that a PUT or DELETE is about to be sent
+/// ([`crate::session::gated::GatedBucket`]), unless it pushes older writes
+/// ([`push_older_writes`]). It counts whatever the bucket answers: a request
+/// whose answer was lost may have landed.
+pub fn note_bucket_write() {
+    with_own_writes(|own| {
+        if own.older_pushes == 0 {
+            own.asked_bucket = true;
+        }
+    });
+}
+
+/// Until the guard is dropped, the requests this process sends push writes
+/// that were noted when they were made, or that an earlier command made, so
+/// they say nothing about whether this command wrote
+/// ([`note_bucket_write`]).
+#[must_use = "the exception ends when the guard is dropped"]
+pub fn push_older_writes() -> OlderPush {
+    with_own_writes(|own| own.older_pushes += 1);
+    OlderPush(())
+}
+
+/// The guard of [`push_older_writes`].
+pub struct OlderPush(());
+
+impl Drop for OlderPush {
+    fn drop(&mut self) {
+        with_own_writes(|own| own.older_pushes = own.older_pushes.saturating_sub(1));
+    }
+}
+
+/// Whether this process may have written something that a failed command
+/// has to answer for: to the session whose local directory is `dir`, to the
+/// bucket, or through a command of the workflow.
+pub fn wrote(dir: &std::path::Path) -> bool {
+    with_own_writes(|own| {
+        own.ran_command || own.asked_bucket || own.sessions.get(dir).is_some_and(|n| *n > 0)
+    })
+}
+
 /// Whether this process runs a verb that only reads
 /// ([`set_read_only_process`]): a read then never pushes a batch another
 /// command left open, so a reader sends no write request.
@@ -660,5 +783,50 @@ mod tests {
         let refused = store_mismatch(&err).expect("a store mismatch");
         assert_eq!(refused.resolved, cloud("c"));
         assert!(path.exists());
+    }
+
+    #[test]
+    fn a_write_is_answered_for_by_its_own_session_until_it_is_taken_back() {
+        forget_own_writes_for_test();
+        let (a, b) = (std::path::Path::new("/x/a"), std::path::Path::new("/x/b"));
+        assert!(!wrote(a));
+        note_own_write(a);
+        assert!(wrote(a));
+        assert!(!wrote(b), "another session's");
+        // One taken back of two leaves one.
+        note_own_write(a);
+        take_back_own_write(a);
+        assert!(wrote(a));
+        take_back_own_write(a);
+        assert!(!wrote(a));
+        // More taken back than noted doesn't swallow the next write.
+        take_back_own_write(a);
+        note_own_write(a);
+        assert!(wrote(a));
+    }
+
+    #[test]
+    fn a_started_command_counts_for_every_session() {
+        forget_own_writes_for_test();
+        note_command_started();
+        assert!(wrote(std::path::Path::new("/x/a")));
+    }
+
+    #[test]
+    fn a_request_to_the_bucket_counts_unless_it_pushes_older_writes() {
+        forget_own_writes_for_test();
+        let dir = std::path::Path::new("/x/a");
+        {
+            let _outer = push_older_writes();
+            {
+                let _inner = push_older_writes();
+                note_bucket_write();
+            }
+            // The outer push is still running.
+            note_bucket_write();
+            assert!(!wrote(dir));
+        }
+        note_bucket_write();
+        assert!(wrote(dir));
     }
 }

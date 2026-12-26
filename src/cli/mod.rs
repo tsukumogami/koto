@@ -2100,12 +2100,14 @@ pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // passed; past it the read-deadline error is the only output.
     crate::read_deadline::settle();
     // A write this command applied before it failed is still owed: the
-    // push object says so in place of the error, exit 3.
+    // push object says so in place of the error, exit 3. What only other
+    // commands owe leaves the error as it is, with a line on stderr.
     write_contract::before_print(&error);
     // A replaced name this command couldn't follow to its live session is
     // the caller's to settle, exit 2, whatever text the command made of it.
     let (error, code) = with_follow_refusal(error, code);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
+    write_contract::print_owed_line();
     crate::exit::exit(code);
 }
 
@@ -2532,6 +2534,13 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
     if let Some(code) = write_contract::on_failure(e) {
         return code;
     }
+    let code = report_own_error(e);
+    write_contract::print_owed_line();
+    code
+}
+
+/// [`report_failure`] for an error that stands as the command's answer.
+fn report_own_error(e: &anyhow::Error) -> i32 {
     if let Some(refused) = crate::session::cloud::follow_refused(e) {
         eprintln!("{refused}");
         return EXIT_CALLER_ERROR;
