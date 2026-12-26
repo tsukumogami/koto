@@ -7,8 +7,8 @@
 //! answer (a listener that never replies, under a short request timeout),
 //! and a failed TLS handshake (a plain TCP server spoken to as `https`) are
 //! `unreachable`; a bucket that answers 403 to everything is
-//! `credentials_rejected`; and a conditional state-log PUT whose 412
-//! survives the fetch-compare-retry is a conflict. Every test uses a
+//! `credentials_rejected`; and a conditional state-log PUT refused with 412
+//! over a copy that diverged from the push is a conflict. Every test uses a
 //! scratch directory and an endpoint of its own.
 
 use std::path::Path;

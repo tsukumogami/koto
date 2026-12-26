@@ -619,8 +619,8 @@ fn take_turns(req: &Incoming, bucket: &str, state: &Mutex<State>) {
                 st.objects.insert(key.to_string(), bytes);
             }
             TurnAct::Put(None) => {
-                st.modified.remove(&*key);
-                st.objects.remove(&*key);
+                st.modified.remove(key);
+                st.objects.remove(key);
             }
             TurnAct::Fail(status) => st.faults.push(Fault {
                 method: method.to_string(),
