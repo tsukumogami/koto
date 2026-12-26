@@ -1693,6 +1693,9 @@ Done.
 /// A command that succeeded while another writer still owes exits 3 for
 /// that push. The template is the one marked, since an add doesn't send it;
 /// the version record then waits for it.
+///
+/// This is the part of koto#1199 that is still open: an add whose own writes
+/// are confirmed is to exit 0. Whoever builds that changes this test.
 #[test]
 fn a_successful_add_still_answers_for_another_writers_push() {
     let f = Fixture::new();

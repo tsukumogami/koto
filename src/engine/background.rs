@@ -461,6 +461,8 @@ pub fn start(req: StartRequest<'_>) -> Result<RunRecord, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("can't start the runner: {e}"))?;
+    // The runner runs the command whatever becomes of this tick.
+    crate::session::store_context::note_command_started();
     record.runner_pid = Some(child.id());
     // Read while the runner is this process's unreaped child, so the pid
     // can't have been reused yet.
@@ -1222,6 +1224,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(matches!(read_run(dir.path(), "abc"), RunState::Lost));
         assert!(matches!(read_run(dir.path(), "../etc"), RunState::Lost));
+    }
+
+    /// A tick that fails right after it started a run answers for what the
+    /// run's command does.
+    #[test]
+    fn a_started_run_is_noted_as_a_command_of_this_process() {
+        use crate::session::store_context::{forget_own_writes_for_test, wrote};
+        let dir = tempfile::tempdir().unwrap();
+        forget_own_writes_for_test();
+        let start_as = |run_id: &str| {
+            start(StartRequest {
+                session_dir: dir.path(),
+                // The runner is this test binary, which reads its arguments
+                // as names of tests to run: none has one of these in it.
+                session: "no-test-has-this-name",
+                state: "test",
+                run_id,
+                command: "true",
+                working_dir: dir.path(),
+                timeout_secs: 5,
+                timeout_capped: false,
+                env: &crate::action::CommandEnv::inherit(),
+                slot: None,
+                koto_root: None,
+            })
+        };
+        start_as("not a run id").unwrap_err();
+        assert!(!wrote(dir.path()), "nothing was started");
+        start_as("0no0test0has0this0id0").unwrap();
+        assert!(wrote(dir.path()));
     }
 
     #[test]

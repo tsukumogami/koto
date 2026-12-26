@@ -7856,7 +7856,8 @@ impl CloudBackend {
         self.check_not_migrated_to_write(session)?;
         let content = write.map(|(content, _)| content);
         // Without `write` the requests below push a copy this host already
-        // held, and the marks don't note a write either way: the write does.
+        // held. The write notes itself, rather than the marks before it: a
+        // host-local key and a batched one are written with no mark.
         let _older = write.is_none().then(push_older_writes);
         let write = || {
             let Some((content, writer)) = write else {

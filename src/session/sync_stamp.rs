@@ -129,14 +129,14 @@ impl OwedKeys {
 ///
 /// The write is this process's own, and is noted as one
 /// ([`crate::session::store_context::note_own_write`]).
-/// [`mark_owed_for_push`] marks a key with no write behind it.
+/// [`mark_owed_for_push`] marks a key and notes nothing.
 pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<()> {
     crate::session::store_context::note_own_write(dir);
     mark_owed_for_push(dir, key, hash)
 }
 
-/// [`mark_owed`] where this process writes nothing itself: the push of a
-/// copy this host already holds.
+/// [`mark_owed`] without noting a write: for the push of a copy this host
+/// already holds, and before a write that notes itself when it is made.
 pub fn mark_owed_for_push(dir: &Path, key: &str, hash: &str) -> anyhow::Result<()> {
     change_owed(dir, |owed| {
         owed.keys.insert(key.to_string(), hash.to_string());

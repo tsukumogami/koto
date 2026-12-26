@@ -314,8 +314,9 @@ pub(crate) fn own_writes_for_test(dir: &std::path::Path) -> (usize, bool) {
 
 /// Note that this process is about to write to the session whose local
 /// directory is `dir`. [`crate::session::owed::mark`] and
-/// [`crate::session::sync_stamp::mark_owed`] do it for every write they
-/// precede; a write that marks nothing owed calls this itself.
+/// [`crate::session::sync_stamp::mark_owed`] do it for the write they
+/// precede. A write that marks nothing owed, or marks it with their
+/// `_for_push` forms, calls this itself.
 pub fn note_own_write(dir: &std::path::Path) {
     with_own_writes(|own| *own.sessions.entry(dir.to_path_buf()).or_default() += 1);
 }

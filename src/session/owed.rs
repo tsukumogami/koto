@@ -218,7 +218,7 @@ fn fresh_mark() -> u64 {
 ///
 /// The write is this process's own, and is noted as one
 /// ([`crate::session::store_context::note_own_write`]).
-/// [`mark_for_push`] marks a class with no write behind it.
+/// [`mark_for_push`] marks a class and notes nothing.
 pub fn mark(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
     if class == OwedClass::Context {
         return Ok(());
@@ -227,9 +227,9 @@ pub fn mark(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
     mark_for_push(dir, class)
 }
 
-/// [`mark`] where this process writes nothing itself: an object that is
-/// owed because a push of it failed, or before the write that will mark it
-/// again is made.
+/// [`mark`] without noting a write: for an object owed because a push of it
+/// failed, for a push of what this host already holds, and before a write
+/// that notes itself when it is made.
 pub fn mark_for_push(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
     if class == OwedClass::Context {
         return Ok(());
