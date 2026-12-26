@@ -1854,6 +1854,28 @@ mod tests {
         assert_eq!(subject_str(&answer, "text"), Some("no"));
     }
 
+    /// A question inherited in another koto home asks the same as the one it
+    /// replaced, so an answer to the older one still counts for it.
+    #[test]
+    fn two_questions_raised_in_different_homes_can_be_the_same_ask() {
+        let need = |home: Option<&str>| {
+            let mut v: Value = serde_json::from_str(NEED).unwrap();
+            if let Some(home) = home {
+                v["raised_in"] = serde_json::json!({"home_id": home, "machine": "box"});
+            }
+            DecisionBody::parse(v.to_string().as_bytes()).unwrap()
+        };
+        let (one, other, none) = (need(Some("11")), need(Some("22")), need(None));
+        assert_ne!(one.raised_in, other.raised_in);
+        assert!(same_ask(&one, &other));
+        assert!(same_ask(&one, &none));
+
+        let mut reworded = other;
+        let question = Value::String("Ship it today?".to_string());
+        reworded.subject.insert("question".to_string(), question);
+        assert!(!same_ask(&one, &reworded));
+    }
+
     #[test]
     fn an_old_question_and_a_misplaced_kind_read_as_an_ask() {
         let mut v: Value = serde_json::from_str(NEED).unwrap();
