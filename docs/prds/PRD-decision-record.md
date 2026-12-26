@@ -1071,8 +1071,9 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   never the answer in effect. Entries aimed at another question that reuses the decision id under
   a new session of the same name are never listed. `unread` is always printed, as
   `[{"machine", "part", "reason"}]` in the form of `koto decisions open`: the parts koto looked
-  for among the records aimed at the question and couldn't read, and `[]` when there is none. It
-  names the bucket's index or its completion mark when it can't be read or time runs out; once,
+  for among the records aimed at the question and couldn't read, an index of those records that
+  isn't marked complete and, under the local store, a bucket it didn't ask; `[]` when there is
+  none. It names the bucket's index or its completion mark when it can't be read or time runs out; once,
   with the fixed part `completion mark of the index of aimed records`, an index that isn't marked
   complete, so an older record may exist that it doesn't name (see
   `koto decisions backfill-aimed-index`); a session the index names that can't be read; a name in

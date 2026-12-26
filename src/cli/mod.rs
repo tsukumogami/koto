@@ -1925,8 +1925,8 @@ pub enum DecisionsSubcommand {
     /// every entry koto finds about it in causal order. Under the local
     /// backend it reads the local store only; under the cloud backend it
     /// may also ask the bucket. `unread` names what koto tried to read and
-    /// couldn't, and an index of aimed records that isn't marked complete.
-    /// Records nothing
+    /// couldn't, an index of aimed records that isn't marked complete and,
+    /// under the local backend, a bucket it didn't ask. Records nothing
     History {
         /// The question's identity
         identity: String,
