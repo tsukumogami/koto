@@ -810,6 +810,15 @@ impl Here {
         std::fs::write(&stamp_path, stamp.to_string()).unwrap();
     }
 
+    /// Take the store prefix out of the child's log.
+    fn record_no_prefix(&self) {
+        self.rewrite_log(|lines| {
+            let store = lines[0]["origin"]["store"].as_object_mut();
+            let prefix = store.expect("the header records a store").remove("prefix");
+            prefix.expect("the store records a prefix");
+        });
+    }
+
     /// Take the machine out of the child's log, as an older koto wrote it.
     fn name_no_machine(&self) {
         self.rewrite_log(|lines| {
@@ -1108,11 +1117,7 @@ fn apart(question: Option<&str>) -> (Here, Option<String>) {
 /// the child's place up in the bucket.
 fn unplaced(question: Option<&str>) -> (Here, Option<String>) {
     let (h, asked) = apart(question);
-    h.rewrite_log(|lines| {
-        let store = lines[0]["origin"]["store"].as_object_mut();
-        let prefix = store.expect("the header records a store").remove("prefix");
-        prefix.expect("the store records a prefix");
-    });
+    h.record_no_prefix();
     (h, asked)
 }
 
@@ -1476,4 +1481,138 @@ fn two_copies_are_settled_by_a_read_from_the_folder_the_session_was_opened_in() 
     let read = h.a.fleet_read(&h.top);
     assert_eq!(identities(&read), [asked.unwrap()], "{read}");
     assert_eq!(read["unread"], json!([]), "{read}");
+}
+
+/// A position opened from another folder, whose log records no store prefix,
+/// so that koto looks its own place up in the bucket. `write` ran in that
+/// folder, and what it returned comes with the position. Both `top` and
+/// `child` are the position, so each helper that acts on the child acts on
+/// it.
+fn unplaced_position<T>(write: impl FnOnce(&Here) -> T) -> (Here, T) {
+    let mut h = here();
+    let ws = h.a.ws.clone();
+    h.a.ws = mk(ws.with_file_name("apart"));
+    let position = h.a.anchor("position", &[]);
+    let prefix = prefix_of(&h.s3, &h.a, &position);
+    assert_ne!(prefix, h.prefix);
+    h.top = position.clone();
+    h.child = position;
+    h.prefix = prefix;
+    let written = write(&h);
+    h.a.ws = ws;
+    h.record_no_prefix();
+    (h, written)
+}
+
+/// Raise a question in the position on this machine.
+fn ask_here(h: &Here) -> String {
+    h.a.ask(&h.child, "held here", "person:owner")
+}
+
+#[test]
+fn a_position_whose_place_cant_be_looked_up_is_named_unread() {
+    let (h, ()) = unplaced_position(|_| ());
+    assert_eq!(h.a.fleet_read(&h.top)["unread"], json!([]));
+    assert_eq!(h.gate().0, Some(0));
+    h.s3.fail("LIST", &h.root(), 500);
+    assert_eq!(h.gate().0, Some(1), "the gate passed");
+    h.assert_place_unread(PLACE_READ);
+
+    let (h, asked) = unplaced_position(ask_here);
+    h.s3.fail("LIST", &h.root(), 500);
+    let read = h.assert_place_unread(PLACE_READ);
+    assert_eq!(identities(&read), [asked.as_str()], "{read}");
+    assert_eq!(unread(&read).len(), 1, "{read}");
+    assert_eq!(listed_under(&read, &asked), "machine-a");
+}
+
+#[test]
+fn a_position_with_a_copy_in_two_places_is_named_unread() {
+    let (h, ()) = unplaced_position(|_| ());
+    h.copy_to_a_second_place();
+    assert_eq!(h.gate().0, Some(1), "the gate passed");
+    h.assert_place_unread(TWO_PLACES);
+
+    let (mut h, asked) = unplaced_position(ask_here);
+    h.copy_to_a_second_place();
+    let read = h.assert_place_unread(TWO_PLACES);
+    assert_eq!(identities(&read), [asked.as_str()], "{read}");
+    assert_eq!(unread(&read).len(), 1, "{read}");
+
+    // The folder it was opened in settles which copy is the position's.
+    h.a.ws = h.a.ws.with_file_name("apart");
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked], "{read}");
+    assert_eq!(read["unread"], json!([]), "{read}");
+}
+
+#[test]
+fn a_position_whose_place_lookup_never_answers_is_named_within_the_deadline() {
+    let (h, ()) = unplaced_position(|_| ());
+    h.s3.stall("LIST", &h.root(), Duration::from_secs(60));
+    let started = Instant::now();
+    let read = h.a.fleet_read(&h.top);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(28), "took {took:?}");
+    let named = unread(&read).iter().find(|u| u["part"] == h.top.as_str());
+    let named = named.unwrap_or_else(|| panic!("the position isn't named: {read}"));
+    let reason = named["reason"].as_str().unwrap();
+    assert!(reason.starts_with(PLACE_READ), "{reason}");
+}
+
+#[test]
+fn a_position_whose_place_is_found_is_read_from_the_bucket() {
+    let (h, mut both) = unplaced_position(|h| {
+        let theirs = h.elsewhere(|h| h.a.ask(&h.child, "only there", "person:owner"));
+        [ask_here(h), theirs]
+    });
+    both.sort();
+    let assert_whole = |h: &Here| {
+        let read = h.a.fleet_read(&h.top);
+        let mut listed = identities(&read);
+        listed.sort();
+        assert_eq!(listed, both, "{read}");
+        assert_eq!(read["unread"], json!([]), "{read}");
+    };
+    assert_whole(&h);
+
+    // Longer than a request below the position is waited for (3 s).
+    h.s3.stall("LIST", &h.root(), Duration::from_secs(5));
+    let started = Instant::now();
+    assert_whole(&h);
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(5), "nothing was looked up");
+}
+
+#[test]
+fn a_position_whose_place_is_found_is_looked_up_once() {
+    let (h, asked) = unplaced_position(ask_here);
+    h.s3.clear_requests();
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked], "{read}");
+    let requests = h.s3.requests();
+    assert_eq!(requests.len(), 11, "{requests:?}");
+}
+
+#[test]
+fn an_anchor_of_unknown_place_leaves_the_rest_of_its_family_listed() {
+    let mut h = here();
+    let ws = h.a.ws.clone();
+    h.a.ws = mk(ws.with_file_name("apart"));
+    let first = h.a.anchor_with("fam", &[], &["--observed-key=k1"]);
+    h.a.close("fam", "k1");
+    h.prefix = prefix_of(&h.s3, &h.a, &first);
+    h.child = first;
+    h.a.ws = ws;
+    h.record_no_prefix();
+    h.top = h.a.anchor("fam", &[]);
+    assert_eq!(h.top, format!("{}-s2", h.child));
+    let asked = h.a.ask(&h.top, "of the second", "person:owner");
+
+    h.s3.fail("LIST", &h.root(), 500);
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(read["covered"], json!([h.child, h.top]), "{read}");
+    assert_eq!(identities(&read), [asked], "{read}");
+    let parts: Vec<&Value> = unread(&read).iter().map(|u| &u["part"]).collect();
+    assert_eq!(parts, [&json!(h.child)], "{read}");
 }
