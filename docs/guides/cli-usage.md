@@ -2332,7 +2332,12 @@ Both refusals write nothing, here or in the store. A signed answer is refused to
 
 A step written by an older koto, or in a koto home whose id can't be used, names no koto home. An id on an earlier step is out of date then. koto compares two other signs with this machine: the version record's `machine_id`, which names the machine that wrote to the session last, and the machine's name in the log. When both are this machine's, the answer is recorded; when neither is, the session runs elsewhere; when they disagree, the reason is `unreadable`. One `koto next <session>` that adds a step, run where the session runs, settles it.
 
-When the message says that both copies may have changed, or that koto can't read the version record, it names no command, because each way out can lose something. The safe one is to raise the question again in another session. Otherwise go to the machine where the session runs and choose which copy stands: `koto session resolve <session> --keep local` drops what only the store has, and `--keep remote` drops what only that machine has (see [Handle conflicts](cloud-sync-setup.md#6-handle-conflicts-rare)).
+When the message says that both copies may have changed, or that koto can't read the version record, it names no command, because each way out can lose something. The safe one is to raise the question again in another session. Otherwise go to the machine where the session runs and choose which copy stands: `koto session resolve <session> --keep local` drops what only the store has, and `--keep remote` drops what only that machine has (see [Handle conflicts](cloud-sync-setup.md#6-handle-conflicts-rare)). The message that both copies may have changed also comes when the first step after `--keep remote` was taken with `--offline`. That case settles itself once the step is in the store.
+
+The reason is `unreadable` in two more cases:
+
+- The session's log is in two places of the store, as an older koto could leave it when the session's commands ran in two folders. The message names the session's folder. On the machine where the session runs, answer in that folder, or run `koto next <session>` there once and then answer from any folder. If the folder is gone, make it again, even an empty one. The answer goes through there, and `koto session update <session> --execution-dir <folder>`, run there once, gives the session another folder. koto refuses that command from any other folder while the log is in two places.
+- The question is on this machine, but its session's log is neither here nor in the store under this folder. Answer on the machine where the session runs, from the session's own folder.
 
 What koto can't see:
 

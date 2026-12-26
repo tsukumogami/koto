@@ -43,14 +43,17 @@ use crate::session::sync_stamp::{normalize_etag, Stamp};
 use crate::session::validate::{session_folder, session_part, validate_session_id};
 use crate::session::version::SessionVersion;
 
-/// How much of the end of a log is read first.
+/// How much of the end of a log is read first. The last step is nearly always
+/// in it, and at 1 MB/s it takes a quarter of a second.
 pub const FIRST_READ: u64 = 256 * 1024;
 
 /// How far back from its end a log is read when the first read holds no
-/// step.
+/// step. At 1 MB/s that is about two seconds, which leaves the command's limit
+/// room for the other requests.
 pub const FURTHEST_READ: u64 = 2 * 1024 * 1024;
 
-/// How much of a log's start is read for its header or its first event.
+/// How much of a log's start is read for its header or its first event: as
+/// much as of its end, since both hold what the caller passed as variables.
 const START_READ: u64 = 256 * 1024;
 
 /// The largest of a session's small objects that is read. koto writes none

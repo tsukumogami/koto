@@ -1258,8 +1258,11 @@ A step is a line that starts, imports or carries on the session: `workflow_initi
 `evidence_submitted` line whose `state` starts with `request_store.` isn't one. No other line
 carries the two fields. The session runs in the koto home that wrote its last step: go by that
 step alone, since an id on an earlier one is out of date when the last has none. koto goes by it
-before it records a person's answer (see
-[where a person's answer is recorded](../guides/cli-usage.md#where-a-persons-answer-is-recorded)).
+before it records a person's answer: `koto decisions answer` is refused with `session_elsewhere`
+when the session runs in another koto home, and with `session_place_unread` when koto can't tell
+(see [where a person's answer is recorded](../guides/cli-usage.md#where-a-persons-answer-is-recorded)).
+An answer to a session of a shared store needs that store's settings; with others it's refused
+with `store_mismatch`.
 An older koto ignores both fields.
 
 ## Reader Guarantees

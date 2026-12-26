@@ -29,7 +29,9 @@ use crate::session::remote_feed::FailureClass;
 /// How long after the command started a refusal has to be out at the latest.
 const LIMIT: Duration = Duration::from_secs(6);
 
-/// How much of [`LIMIT`] is left for what follows the last request.
+/// How much of [`LIMIT`] is left for what follows the last request. That is
+/// only reading what came and printing the refusal; the rest is for a machine
+/// under load.
 const AFTER_REQUESTS: Duration = Duration::from_millis(500);
 
 /// The part of the CLI guide a refusal points to when no command is safe to
