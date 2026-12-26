@@ -201,17 +201,27 @@ the verdict passes, fails or holds a check.
   to the agent.
 - **R20.** All the experimental uses one `koto next` reaches share one hard time
   limit of 2,000 ms. It covers everything they add: waiting for another koto
-  process, running a check's extraction command, the calls, and any retry. When
-  it runs out the run goes on. An extraction command still running then is ended
-  together with the processes it started. Stable uses keep today's limits, and so
-  does an extraction command that a stable criterion of the same check needs. That
-  one runs before the experimental criteria and its time isn't counted.
-- **R21.** An experimental use that wasn't asked because the time or the number
-  of calls ran out leaves a record saying it wasn't asked and which of the two ran
+  process, running a check's extraction command, the calls, and any retry. When it
+  runs out the run goes on. An extraction command still running then is ended
+  together with the processes it started. Two limits hold there. On macOS koto can
+  only end the command's process group, so a process that left the group keeps
+  running. On Linux, when koto already had other processes below it before the
+  command started, a process whose parent has gone and that koto never saw below
+  the command is left alone, because it may not be the command's. Stable uses keep
+  today's limits, and so does an extraction command that a stable criterion of the
+  same check needs. That one runs before the experimental criteria and its time
+  isn't counted.
+- **R21.** An experimental use that wasn't asked because the time or the number of
+  calls ran out leaves a record saying it wasn't asked and which of the two ran
   out. That is told apart from every other reason for having no answer, by a new
   value of an attribute that already exists. A later `koto next` on the same visit
   doesn't ask such a question again. It may ask a criterion again, and the later
-  record then stands for the visit.
+  record then stands for the visit. There is one exception, for every record of an
+  experimental use, whether the use was asked or not. The record is lost when the
+  command ends in an error or is killed before it is written, or when it can't be
+  written. A later `koto next` may then ask the use again and send the same text
+  again, each time the command ends that way. Except when it is killed, koto
+  prints a warning. The run itself goes as it would on `stable`.
 - **R22.** Experimental uses never take away from stable ones. Experimental calls
   have a limit of their own, the same size as today's, and a stable use is asked
   exactly when it would be on the `stable` setting. That holds when another
@@ -404,13 +414,21 @@ Experimental uses in a run:
   command reaches is recorded. (R20)
 - [ ] In a check with a stable and an experimental criterion whose extraction takes
   three seconds, the stable criterion is graded. (R20)
-- [ ] After the slow extraction case, no process the extraction command started is
-  still running. (R20)
-- [ ] An experimental question and an experimental criterion that weren't asked in
-  time each leave a record that says so, for a held lock, for a time limit already
-  used up and for a call limit already used up. A use that was asked and timed out leaves a record that says it has no
-  answer. The two are told apart by a documented value of an existing
+- [ ] After the slow extraction case, when koto had no other processes below it at
+  the start, no process the extraction command started is still running on Linux,
+  one that left the process group included. On macOS none of its process group is.
+  When a server was already running below koto, the server and its child process
+  still run. (R20)
+- [ ] In a command that ends without an error, an experimental question and an
+  experimental criterion that weren't asked in time each leave a record that says
+  so, for a held lock, for a time limit already used up and for a call limit
+  already used up. A use that was asked and timed out leaves a record that says it
+  has no answer. The two are told apart by a documented value of an existing
   attribute. (R21)
+- [ ] A `koto next` that asks an experimental use and then ends in an error before
+  it writes its next event gives the same error as on `stable` and prints one
+  warning that the record is lost, and the log holds no record of the use. The
+  next `koto next` may ask it again. (R18, R21)
 - [ ] A stable check whose first call fails is retried, and one that finds the lock
   held waits, as before this change, on both settings. (R20, R22)
 - [ ] A command that reaches more experimental uses than today's call limit, and
@@ -496,6 +514,11 @@ Compatibility and documentation:
   users on older versions pay for.
 - A question that wasn't asked in time isn't asked again on that visit, so the
   agent's answer there has nothing to be compared with.
+- An experimental use's record is lost when the command ends in an error or is
+  killed first, and its text can then be sent again. If the same error comes back
+  on every run, so does the request.
+- On macOS a process that an extraction command moved out of its process group
+  outlives the time limit, as it does today.
 - When the agent leaves a visit with `koto next --to`, the exported records don't
   say so. The question's record shows the classifier's answer with no decision
   beside it, which looks the same as a run that stopped there. The local ledger
