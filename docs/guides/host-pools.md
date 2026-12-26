@@ -260,6 +260,11 @@ behind, say) is not killed. The run's result is still delivered, but the process
 until it exits or closes the descriptors it inherited: `koto pool status` shows the slot held, and
 other sessions stay queued. The slot frees when the process exits.
 
+If such a process still has the command's stdout or stderr open, koto waits up to 5 seconds for both
+streams to end, then delivers what it has read. A stream that didn't end is marked with
+`... [output truncated]`, and `capture_stdout_as` refuses a stdout marked this way. Send the output
+of anything the command leaves running to a file or `/dev/null` to avoid both.
+
 ## Older koto releases
 
 A template that uses none of `pool`, `background` or `timeout_secs` compiles to the same bytes and
