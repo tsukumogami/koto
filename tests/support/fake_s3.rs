@@ -579,7 +579,8 @@ impl FakeS3 {
     }
 
     /// Answer the next `handled` `method` requests for exactly `key` as
-    /// usual, and every one after them with `status`.
+    /// usual, and every one after them with `status`. `handled` is 1 or
+    /// more; [`FakeS3::fail`] fails them from the next request on.
     pub fn fail_later(&self, method: &str, key: &str, status: u16, handled: usize) {
         self.push_turn(method, key, handled, TurnAct::Fail(status));
     }

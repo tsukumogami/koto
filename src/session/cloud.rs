@@ -2687,8 +2687,10 @@ impl CloudBackend {
     /// - A copy that can't be fetched fails the push with an error that says
     ///   so, since nothing is known about how the two logs stand.
     ///
-    /// After [`STATE_PUT_TRIES`] refused PUTs whose copies never diverged,
-    /// the push fails as [`PushReason::Unreachable`] and stays owed.
+    /// After [`STATE_PUT_TRIES`] refused PUTs whose copies never diverged, a
+    /// last copy with the same header and events as `data` ends the push as
+    /// done; otherwise it fails as [`PushReason::Unreachable`] and stays
+    /// owed.
     ///
     /// `stamped` is the state ETag this host had recorded synced. A caller
     /// that reads the local log reads the stamp first: read after the bytes, a stamp another process on this host
@@ -2771,9 +2773,9 @@ impl CloudBackend {
                     PushReason::Unreachable,
                     format!(
                         "the bucket's copy at {key} kept changing: {STATE_PUT_TRIES} tries to \
-                         push the state log of session '{id}' each found another copy than the \
-                         one read before. The log is kept on this host and still owed to the \
-                         bucket"
+                         push the state log of session '{id}' each found that the copy had \
+                         changed or was gone. The log is kept on this host and still owed to \
+                         the bucket"
                     ),
                 ));
             }
@@ -11379,8 +11381,9 @@ impl PushReason {
 }
 
 /// Whether `e` is a bucket request that got no usable answer (no
-/// connection, a timeout, a throttle or a 5xx), which a retry can clear,
-/// rather than refused credentials or an object that was read and is wrong.
+/// connection, a timeout, a throttle or a 5xx), or a push whose copy in the
+/// bucket changed under every try, which a retry can clear, rather than
+/// refused credentials or an object that was read and is wrong.
 pub(crate) fn is_network_failure(e: &anyhow::Error) -> bool {
     use crate::session::remote_feed::FailureClass;
     match e.chain().find_map(|c| c.downcast_ref::<BucketReadFailed>()) {
