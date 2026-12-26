@@ -300,7 +300,8 @@ impl Index {
     /// listed, so no area is listed twice and a call costs at most the
     /// full scan's listings, never more per target.
     /// `print` runs again until it asks for nothing more. On valid data
-    /// its answer is the full scan's; a session it reads only the aimed
+    /// its answer is the full scan's, with the exception
+    /// [`Self::printing_local`] names; a session it reads only the aimed
     /// area of can't be marked unreadable by its other areas (a failed
     /// listing there, or an id duplicated across areas in the bucket),
     /// which the full scan would show. Each read happens once per call,
@@ -392,10 +393,16 @@ impl Index {
     /// it looked up (`holders_of`, from a light scan of each session's
     /// `koto/aimed/` listing, plus every local session `listed` says that
     /// scan could not list), or every local session. `print` runs again
-    /// until it asks for nothing more, so on valid data its answer is the
-    /// full scan's, and a record the light scan can't place is read
-    /// anyway. Every local session's supersede marker is read, as the full
-    /// scan reads it, so a fence counts wherever its session is.
+    /// until it asks for nothing more, and a record the light scan can't
+    /// place is read anyway. Every local session's supersede marker is
+    /// read, as the full scan reads it, so a fence counts wherever its
+    /// session is.
+    ///
+    /// On valid data its answer is the full scan's, with one exception: it
+    /// doesn't search for a session under another name than the one on
+    /// record. When an older question's session is no longer in the store
+    /// under that name, it can read the newest question as open where the
+    /// full scan finds the answer.
     pub fn printing_local<T>(
         backend: &Backend,
         seed: &std::collections::BTreeSet<String>,
@@ -579,24 +586,26 @@ impl QuestionIndex for Index {
     }
 
     /// Note that a lookup needed `session` read from the bucket in full.
-    fn need_session(&self, session: &str) {
-        if let Some(l) = &self.lazy {
-            if !l.full.contains(session) {
-                l.asked.borrow_mut().sessions.insert(session.to_string());
-            }
+    fn need_session(&self, session: &str) -> bool {
+        let Some(l) = &self.lazy else { return true };
+        let read = l.full.contains(session);
+        if !read {
+            l.asked.borrow_mut().sessions.insert(session.to_string());
         }
+        read
     }
 
     /// Note that a lookup needed every record aimed at `target` (a session
     /// id), wherever it is held.
-    fn need_target(&self, target: &str) {
-        if let Some(l) = &self.lazy {
-            // No area is kept for an id koto doesn't give a session.
-            let kept = koto_session_reader::decisions::entry::is_target_id(target);
-            if kept && !l.all && !l.swept && !l.indexed.contains(target) {
-                l.asked.borrow_mut().targets.insert(target.to_string());
-            }
+    fn need_target(&self, target: &str) -> bool {
+        let Some(l) = &self.lazy else { return true };
+        // No area is kept for an id koto doesn't give a session.
+        let kept = koto_session_reader::decisions::entry::is_target_id(target);
+        let read = !kept || l.all || l.swept || l.indexed.contains(target);
+        if !read {
+            l.asked.borrow_mut().targets.insert(target.to_string());
         }
+        read
     }
 
     /// Note that a lookup needed every local session read in full.

@@ -231,6 +231,7 @@ impl Check {
             field: Some("prompt".to_string()),
             message: self.message(pointer),
             lock_held: None,
+            details: Vec::new(),
         }
     }
 

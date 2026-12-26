@@ -236,6 +236,7 @@ impl Check {
                 self.meaning()
             ),
             lock_held: None,
+            details: Vec::new(),
         }
     }
 }

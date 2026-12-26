@@ -651,6 +651,7 @@ pub(super) fn under_session_lock<T>(
         Ok(written) => written,
         Err(held) => Err(DecisionError {
             lock_held: Some(held.to_string()),
+            details: Vec::new(),
             ..DecisionError::new(
                 codes::STORE_LOCK_HELD,
                 format!(

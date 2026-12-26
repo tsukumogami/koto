@@ -990,19 +990,90 @@ pub fn adopted_from(item: &DecisionBody) -> Option<(&str, &str)> {
 }
 
 /// The verified person's answer that closes an adopted item through its
-/// original: the person answer in effect on the `adopted_from` question,
-/// wherever this store holds it. An owner who answers the child's question
+/// original or an older question: the person answer in effect on the
+/// `adopted_from` question, wherever this store holds it and whatever that
+/// question asks, else on the question that one was adopted from, and so on
+/// back while each asks the same as the item ([`same_ask`]).
+/// An owner who answers the child's question
 /// from the prompt they already had has answered the item the parent
-/// inherited, so every reader treats the adopted item as answered and
-/// nobody asks the owner again. `None` for an item not adopted, or whose
-/// original has no verified person answer.
+/// inherited, so a reader treats the adopted item as answered and
+/// nobody asks the owner again. `None` for an item not adopted, or when the
+/// walk back ends with no such answer: at a question that was adopted from
+/// none, asks something else, or isn't found (`held_question` says when
+/// that happens to a read of only some of the sessions), or when the links
+/// lead back to one another.
 pub fn adopted_closed<'i>(
     index: &'i Index,
     backend: &dyn QuestionHost,
     item: &DecisionBody,
 ) -> Option<&'i DecisionBody> {
-    let (sid, id) = adopted_from(item)?;
-    person_in_effect(index, backend, sid, id)
+    let mut from = adopted_from(item)?;
+    if let Some(answer) = person_in_effect(index, backend, from.0, from.1) {
+        return Some(answer);
+    }
+    let mut seen = BTreeSet::new();
+    while seen.insert(from) {
+        let older = held_question(index, from.0, from.1).filter(|q| same_ask(item, q))?;
+        if let Some(answer) = person_in_effect(index, backend, from.0, from.1) {
+            return Some(answer);
+        }
+        from = adopted_from(older)?;
+    }
+    None
+}
+
+/// The fields a need file holds, each stored in the escalate's subject.
+/// `context` and `problem` are the paragraphs a person reads before the
+/// question; with each option's `reason` they are the parts the person
+/// boundary asks of an ask, and koto writes them into the content it builds
+/// from the need.
+pub const NEED_FIELDS: [&str; 4] = ["need_kind", "options", "context", "problem"];
+
+/// Whether `a` and `b` put the same thing to the person: the question, its
+/// text, a need's fields (its options with their descriptions among them)
+/// and the stored content, by its digest. Who it waits on, when it was
+/// raised and what it links to may differ.
+pub fn same_ask(a: &DecisionBody, b: &DecisionBody) -> bool {
+    ["question", "text", "packet"]
+        .iter()
+        .chain(NEED_FIELDS.iter())
+        .all(|f| a.subject.get(*f) == b.subject.get(*f))
+}
+
+/// The question `id` of session id `sid`; `None` when it isn't in the store
+/// or two claims to the session id can't be told apart.
+///
+/// A lazy index is asked for the session the question was raised in, by the
+/// names on record for it: the session its id is claimed by, and the name each
+/// lifecycle entry aimed at the question gives ([`QuestionIndex::lifecycle_of`];
+/// an answer or a pass-up isn't looked at). One no longer in the store under
+/// such a name isn't searched for under another. Every session is asked for
+/// only when there is no name, or when a session read under one holds no such
+/// question.
+fn held_question<'i>(index: &'i Index, sid: &str, id: &str) -> Option<&'i DecisionBody> {
+    use super::claims::IdClaim;
+    let maps = index.maps();
+    let holder = match maps.claims.get(sid) {
+        Some(IdClaim::Ambiguous(_)) => return None,
+        Some(IdClaim::Held(holder)) => Some(holder.as_str()),
+        None => None,
+    };
+    let held = maps.sessions.values().flatten().find_map(|e| match e {
+        Entry::Decision(b) if b.session.id == sid && b.id == id => Some(&**b),
+        _ => None,
+    });
+    // Until every entry aimed at it is read, one may still name its session.
+    if held.is_some() || !index.need_target(sid) {
+        return held;
+    }
+    let named = index.lifecycle_of(sid, id).into_iter();
+    let named = named.filter_map(|e| Some(e.target.as_ref()?.name.as_str()));
+    let names: BTreeSet<&str> = holder.into_iter().chain(named).collect();
+    let mut read = names.iter().filter(|n| index.need_session(n));
+    if names.is_empty() || read.any(|n| maps.sessions.contains_key(*n)) {
+        index.need_all();
+    }
+    None
 }
 
 /// Whether `by` names `p` in its `basis`.
@@ -1234,9 +1305,9 @@ pub struct Resolution<'i> {
     /// a dismissal or a plain moot. When a verified person's answer is in
     /// effect instead, this entry was overtaken by it.
     pub first_close: Option<&'i DecisionBody>,
-    /// For an adopted item: the verified person answer to its original
-    /// ([`adopted_closed`]), when that is what is in effect. It is aimed at
-    /// the original, not at this item.
+    /// For an adopted item: the verified person answer to its original or
+    /// an older question ([`adopted_closed`]), when that is what is in
+    /// effect. It is aimed at that question, not at this item.
     pub through_original: Option<&'i DecisionBody>,
 }
 
@@ -1482,8 +1553,12 @@ mod tests {
         fn maps(&self) -> &super::super::index::Maps {
             &self.0
         }
-        fn need_session(&self, _: &str) {}
-        fn need_target(&self, _: &str) {}
+        fn need_session(&self, _: &str) -> bool {
+            true
+        }
+        fn need_target(&self, _: &str) -> bool {
+            true
+        }
         fn need_all(&self) {}
     }
 
