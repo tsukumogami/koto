@@ -835,3 +835,138 @@ fn live_owner_reports_a_successor_read_that_fails_under_a_marker() {
     run(&mut f, "w", Some("coord"), None);
     assert!(matches!(owner(&f, "w"), Err(RouteError::Unreadable(_))));
 }
+
+// The stores' own tests load it too.
+#[allow(clippy::duplicate_mod)]
+#[path = "../../../tests/support/fake_s3.rs"]
+mod fake_s3;
+
+/// An open anchor of another workspace, in a bucket a host reads that has
+/// no copy of it.
+struct Elsewhere {
+    s3: fake_s3::FakeS3,
+    backend: Backend,
+    anchor: Place,
+    _tmp: tempfile::TempDir,
+}
+
+impl Elsewhere {
+    fn new() -> Self {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let s3 = fake_s3::FakeS3::start("test-bucket");
+        let cloud = crate::session::cloud::test_support::cloud_backend_at(
+            &tmp.path().join("sessions"),
+            s3.endpoint(),
+        );
+        let header = serde_json::json!({
+            "schema_version": 1, "workflow": "anchor-far", "template_hash": "x",
+            "created_at": "2026-12-01T00:00:00.000Z", "session_id": "sid-far",
+            "kind": "anchor",
+        });
+        let far = Elsewhere {
+            s3,
+            backend: Backend::Cloud(cloud),
+            anchor: p("anchor-far"),
+            _tmp: tmp,
+        };
+        far.s3.put(
+            &far.state_key("anchor-far"),
+            format!("{header}\n").as_bytes(),
+        );
+        far
+    }
+
+    fn state_key(&self, name: &str) -> String {
+        format!("{PREFIX}/{name}/{}", state_file_name(name))
+    }
+
+    fn marker_key(&self) -> String {
+        fleet::closed_key(PREFIX, &self.anchor.name)
+    }
+
+    /// Plant the anchor's close marker, naming `session_id`.
+    fn put_marker(&self, session_id: &str) {
+        let marker = serde_json::json!({
+            "v": 1, "anchor_session_id": session_id, "machine": "far",
+            "at": "2026-12-01T00:00:00Z",
+        });
+        self.s3
+            .put(&self.marker_key(), marker.to_string().as_bytes());
+    }
+
+    fn read(&self) -> Result<Option<Seen>, String> {
+        StoreReads::new(&self.backend).read(&self.anchor)
+    }
+
+    fn ended(&self) -> bool {
+        self.read().unwrap().expect("the anchor is there").ended
+    }
+}
+
+/// An open anchor has neither a close marker nor a close session. The S3
+/// client asks again for an absent object after a second, so neither is
+/// asked for by a GET (koto#1148).
+#[test]
+fn an_open_anchor_elsewhere_is_read_without_fetching_what_isnt_there() {
+    let far = Elsewhere::new();
+    // Listed with what is looked for, and neither of them it.
+    for key in [far.marker_key(), far.state_key("anchor-far-closed")] {
+        far.s3.put(&format!("{key}.other"), b"x");
+    }
+    assert!(!far.ended());
+    let fetched: Vec<String> = far
+        .s3
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "GET" && r.list_prefix.is_none())
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(
+        fetched,
+        vec![far.state_key("anchor-far")],
+        "a GET of an absent object costs one of the client's fixed sleeps"
+    );
+}
+
+#[test]
+fn an_anchor_elsewhere_has_ended_by_its_close_marker() {
+    let far = Elsewhere::new();
+    far.put_marker("sid-far");
+    assert!(far.ended());
+}
+
+/// A marker left by an earlier anchor of the same name says nothing about
+/// this one.
+#[test]
+fn an_anchor_elsewhere_isnt_ended_by_another_sessions_close_marker() {
+    let far = Elsewhere::new();
+    far.put_marker("sid-earlier");
+    assert!(!far.ended());
+}
+
+#[test]
+fn an_anchor_elsewhere_has_ended_by_its_close_session() {
+    let far = Elsewhere::new();
+    far.s3.put(&far.state_key("anchor-far-closed"), b"{}\n");
+    assert!(far.ended());
+}
+
+/// A listing that fails doesn't say the object isn't there, so the anchor
+/// is unreadable rather than open.
+#[test]
+fn an_anchor_elsewhere_is_unreadable_when_a_close_listing_fails() {
+    for close_session in [false, true] {
+        let far = Elsewhere::new();
+        let key = if close_session {
+            far.state_key("anchor-far-closed")
+        } else {
+            far.marker_key()
+        };
+        far.s3.fail("LIST", &key, 500);
+        let why = far.read().expect_err("a failed listing read as no close");
+        assert!(
+            why.starts_with(&format!("listing {key} in the bucket failed")),
+            "{why}"
+        );
+    }
+}

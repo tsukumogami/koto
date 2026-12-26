@@ -246,6 +246,9 @@ pub mod reasons {
     pub const POINTER_READ: &str = "the pointer couldn't be read from the bucket";
     pub const CHILDREN_READ: &str = "the dispatched pointers couldn't be listed";
     pub const HERE_READ: &str = "this machine's copy couldn't be checked against the bucket";
+    pub const PLACE_READ: &str = "the session's place in the bucket couldn't be looked up";
+    pub const TWO_PLACES: &str =
+        "two places in the bucket hold a copy of it, and koto can't tell which one is the session's";
     pub const CHILD_READ: &str = "the child's state file couldn't be read from the bucket";
     pub const CHILD_PARSE: &str = "the child's state file couldn't be parsed";
     pub const REPLACED_UNREACHED: &str =
@@ -277,6 +280,9 @@ pub mod reasons {
     pub const COPIES_DIFFER: &str = "the copies of it that koto read aren't the same";
     pub const OTHER_SESSION: &str =
         "it is another session of that name: sessions are told apart by their id";
+    pub const ANOTHER_COPY: &str =
+        "a session of that name was already taken from another place, and this copy may hold \
+         records that one lacks";
     pub const SESSION_ID: &str =
         "the id of the session that holds it couldn't be told: sessions are told apart by \
          their id";

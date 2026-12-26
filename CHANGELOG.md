@@ -1017,6 +1017,20 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A background action keeps its output when a leftover process holds the
+  pipe open ([koto#1201](https://github.com/tsukumogami/koto/issues/1201)).**
+  When the command left behind a process koto couldn't stop, such as one that
+  called `setsid` on macOS, with stdout or stderr still open, koto waited 5
+  seconds and then delivered that stream as empty, with no sign of the loss.
+  It now delivers what it had read, and sets `stdout_truncated` or
+  `stderr_truncated` for that stream. The text may stop anywhere, so the start
+  of a known credential at its end is masked, as for a killed command. The
+  wait is still 5 seconds. An action with `capture_stdout_as` never delivers a
+  stdout cut off this way: it fails as `redacted` when the text holds a
+  redaction marker, else as `too_large` over 4096 bytes, else as
+  `disallowed_character`, since koto's `[output truncated]` note is part of
+  the text. Before, it failed as `empty`, or with `capture_allow_empty` went
+  on with an empty value.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now
@@ -1039,8 +1053,43 @@ to `0.9.x`).
   the listing shows that the copy here is current, koto reads the session from
   disk instead of fetching it. A session whose copy can't be checked, say
   because the listing doesn't answer or isn't complete, is named in `unread`
-  under this machine's name, and `--gate` doesn't pass. `unread` has one new
-  reason, `this machine's copy couldn't be checked against the bucket`.
+  under this machine's name, and `--gate` doesn't pass. Its reason is `this
+  machine's copy couldn't be checked against the bucket`, or says which
+  deadline passed.
+- **`koto decisions open` reads below sessions only this machine's links lead
+  to ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under
+  the cloud backend, children and held workflows of such a session that only
+  the bucket knew were left out without a word, so `--gate` could pass while
+  one of them had an open question. They're now read, or named in `unread`.
+  The same goes for a session that records no store prefix, when looking up
+  its place in the bucket fails or finds a copy in two places. Those lookups
+  now run side by side within the read's 20 s. A session below that has the
+  name of one koto already took from another place is named in `unread` too,
+  unless it's the source `koto session import` left behind for that copy.
+  The new reasons in `unread` for these cases are `the session's place in the
+  bucket couldn't be looked up`, with what went wrong after it, `two places in
+  the bucket hold a copy of it, and koto can't tell which one is the
+  session's` and `a session of that name was already taken from another place,
+  and this copy may hold records that one lacks`.
+  The machine rule under the cloud backend is now: the position is listed
+  under this machine; a session a pointer led to under the one the pointer
+  names or, when read from disk, the one its log names, and the pointer's again
+  when the log names none or the bucket's version record differs from the one
+  here; a workflow a pointer led to under the machine of the session that holds
+  it. A linked session's questions are listed under the machine its log names,
+  or `machine not known`. The local backend still lists everything under this
+  machine.
+- **`koto decisions open --gate` doesn't pass when looking up the position's
+  place in the bucket fails or finds two copies
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** `koto
+  decisions open --person <person> --at <position>` looks up where the bucket
+  keeps the position itself when its log doesn't say. When that lookup failed
+  or found two copies, koto read under the current folder's place instead, and
+  what only the bucket holds could be missing without a word. The position is
+  now named in `unread`, and `--gate` doesn't pass. When the lookup failed,
+  run the command again once the bucket answers. When there are two copies,
+  run it from the folder the session was opened in, or the one `koto session
+  update --execution-dir` gave it since: koto then reads that folder's copy.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up
@@ -1062,11 +1111,39 @@ to `0.9.x`).
   program's ([koto#1305](https://github.com/tsukumogami/koto/issues/1305)).**
   On a question with no options on its record, a person's own answer at a
   prompt replaces one given through a program.
+- **A pick on a question that was handed on is refused once the replacement is
+  answered ([koto#1311](https://github.com/tsukumogami/koto/issues/1311)).**
+  The refusal is `invalid_decision` with the reason `replacement_answered`, and
+  it names the replacement and its answer. Until the replacement is answered,
+  a pick on a question taken over with `koto decisions inherit` counts for the
+  replacement too, as long as both ask the same thing with the same options.
+  Otherwise it is refused with the reason `question_replaced`, which names the
+  question to answer. A withdrawn or reversed replacement with no owner's
+  answer takes none through the older question. When the older question was
+  answered first, an answer the replacement gets later cites it in its
+  `basis`. When a session on this machine names a replacement that isn't here,
+  or a replacement's answer can't be verified here, the pick is refused with
+  the new code `replacement_unreadable` (exit 3). koto learns of a
+  replacement from the session that made it. When that session isn't on this
+  machine, koto can't tell that the question was replaced. A question closed with
+  `koto decisions moot --superseded-by` is checked the same way. An answer to a
+  withdrawn question is refused, whether or not the question has options on its
+  record.
 - **A `/clear` follows the anchor opened last
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
   linked to the one written to last, so resuming or correcting an older
   anchor made the next `/clear` skip a newer one. `ties` shows anchors skipped
   that way in existing stores.
+- **koto no longer waits two seconds each time it finds an anchor in another
+  workspace still open
+  ([koto#1148](https://github.com/tsukumogami/koto/issues/1148)).** Under the
+  cloud backend, commands that follow a question up the session tree, such as
+  `koto decisions record` and `koto decisions readdress`, check in the bucket
+  whether an anchor there has closed. They fetched two objects an open anchor
+  doesn't have, and the S3 client waits a second before it asks again for a
+  missing object. koto now looks for each with a listing, and fetches only a
+  close marker that is there. A listing that fails is a failed read, not an
+  open anchor.
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket

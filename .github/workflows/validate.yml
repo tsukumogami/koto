@@ -358,11 +358,11 @@ jobs:
         with:
           cargo-tools: cargo-nextest@0.9.150
 
-      # The six targets that exercise pools and background actions. The tests
+      # The seven targets that exercise pools and background actions. The tests
       # among them that read /proc or need a child subreaper are compiled on
       # Linux only.
       - name: Host pool and background tests
-        run: cargo nextest run --locked --profile ci -p koto --test pool_skeleton --test pool_background --test pool_queue --test pool_crash --test pool_status --test pool_compat
+        run: cargo nextest run --locked --profile ci -p koto --test pool_skeleton --test pool_background --test pool_queue --test pool_crash --test pool_status --test pool_compat --test background_output
 
       # The same command as the `clippy` entry of scripts/ci/static-checks.list,
       # which lints the Linux side; change both together.

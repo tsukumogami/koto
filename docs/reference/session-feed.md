@@ -1930,7 +1930,7 @@ Records when a state's automatic shell command ran.
 | `exit_code` | integer | Yes | Process exit code. `-1` when no exit status was ever obtained — the child could not be spawned, the command timed out and its process group was killed, or waiting on it failed. |
 | `stdout` | string | Yes | Standard output, up to the retention bound, with every credential koto knows replaced by `[REDACTED:<source>]`. May be large. |
 | `stderr` | string | Yes | Standard error, up to the retention bound, with every credential koto knows replaced by `[REDACTED:<source>]`. May be large. |
-| `truncated` | boolean | No | True when either stream emitted more than the runner retains (64KB per stream) and `stdout`/`stderr` hold only the leading bytes. One flag covers both streams. Absent on events written before the field existed; readers MUST treat absence as `false`. |
+| `truncated` | boolean | No | True when either stream emitted more than the runner retains (64KB per stream) and `stdout`/`stderr` hold only the leading bytes, or when a background run stopped waiting for a stream that a leftover process kept open, so the text holds what was read by then. One flag covers both streams. Absent on events written before the field existed; readers MUST treat absence as `false`. |
 | `attempt` | integer | No | The state's session attempt number, at least 1. See [Check Findings and Attempts](#check-findings-and-attempts). |
 | `visit_attempt` | integer | No | The state's attempt number in the current visit, at least 1. Present whenever `attempt` is. |
 | `findings` | array of finding objects | No | The action's findings, whether it passed or failed, at most 50. Absent when there are none. |

@@ -13,6 +13,7 @@ pub use koto_session_reader::decisions::body::{
     Target, KINDS, MAX_BODY_BYTES, MAX_LABEL_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES, MEANINGS,
     NEEDS, NEED_KINDS,
 };
+pub use koto_session_reader::decisions::questions::NEED_FIELDS;
 
 /// What a caller asked to record, before koto adds what it stamps itself.
 #[derive(Debug, Clone, Default)]
@@ -470,13 +471,6 @@ pub fn validate(req: &Request) -> Result<BTreeMap<String, Value>, DecisionError>
 
 /// The most options one need offers.
 pub const MAX_OPTIONS: usize = MAX_LIST_ENTRIES;
-
-/// The fields a need file holds, each stored in the escalate's subject.
-/// `context` and `problem` are the paragraphs a person reads before the
-/// question; with each option's `reason` they are the parts the person
-/// boundary asks of an ask (`super::ask`), and koto writes them into the
-/// content it builds from the need ([`need_content`]).
-pub const NEED_FIELDS: [&str; 4] = ["need_kind", "options", "context", "problem"];
 
 /// A need as [`check_need`] accepts it, in the form the subject stores.
 struct CheckedNeed {
