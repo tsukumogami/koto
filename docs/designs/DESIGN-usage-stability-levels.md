@@ -663,11 +663,13 @@ setting asks nothing.
   six record kinds, and the classifier's answer on `decider_answered`.
   `src/telemetry/pairing.rs` follows the same rule as `prior_consultation`.
 - `src/decider/report.rs`: `ledger_column` gains `not_asked`, which the report
-  leaves out of its paired counts. A trial without an agent's decision on its visit,
-  one left with `koto next --to` included, goes into a group "no decision recorded"
-  and no longer into the list of disagreements. The rule that such an exit keeps a
-  value from being proposed stays. An answer that acted, in an old record without a
-  level, isn't in the group. The fixture report reads `never` through the
+  leaves out of its paired counts. An answer to an experimental or unnamed question
+  without an agent's decision on its visit, one left with `koto next --to` included,
+  goes into a group "no decision recorded" and no longer into the list of
+  disagreements. The rule that such an exit keeps a value from being proposed stays,
+  as a condition of its own. An answer that acted, in an old record without a level,
+  isn't in the group, and neither is a trial that got no answer. Criteria keep their
+  own table (`tally_checks`). The fixture report reads `never` through the
   accessor. Its advice says "make the use stable" and that a maintainer decides.
 
 ### Key Interfaces

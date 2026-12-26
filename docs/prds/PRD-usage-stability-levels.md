@@ -250,11 +250,12 @@ the verdict passes, fails or holds a check.
 - **R27.** `koto decider report` still reads the evidence of every use. Its
   fixture run works on the `stable` and `experimental` settings, needs a key as
   today, and is refused on `none`. Its advice speaks of making a use stable as a
-  maintainer's decision, not of changing a mode. An answer of an experimental use
-  with no agent's decision beside it, for example because the agent left with `koto
-  next --to`, counts neither as agreement nor as disagreement. The report shows it in
-  a group of its own, "no decision recorded". An answer that an agent left behind
-  that way still keeps its value from being proposed as stable, as today.
+  maintainer's decision, not of changing a mode. An answer to an experimental or
+  unnamed question with no agent's decision beside it, for example because the agent
+  left with `koto next --to`, counts neither as agreement nor as disagreement. The
+  report shows it in a group of its own, "no decision recorded". An answer that an
+  agent left behind that way still keeps its value from being proposed as stable, as
+  today. Criteria keep their own table.
 
 **Compatibility**
 
@@ -467,9 +468,10 @@ Records:
   on `none` exits as it does today for a user who hasn't opted in, naming the new
   setting. Its text doesn't tell the reader to change a mode to `auto`. A report over a
   ledger holding stable, experimental, unnamed and not-asked records counts the
-  first three as it does today and leaves the last out of its comparison. An
-  experimental or unnamed one with no agent's decision beside it is in the group "no
-  decision recorded" and in neither the agreements nor the disagreements. (R27)
+  first three as it does today, apart from the group that follows, and leaves the
+  last out of its comparison. An answer to an experimental or unnamed question with
+  no agent's decision beside it is in the group "no decision recorded" and in
+  neither the agreements nor the disagreements. Criteria keep their own table. (R27)
 
 Compatibility and documentation:
 

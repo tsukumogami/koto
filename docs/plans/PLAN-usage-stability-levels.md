@@ -192,7 +192,7 @@ A question or criterion that wasn't asked in time is recorded as `not_asked` wit
 
 ### Step 12: the report compares trials with the agent and leaves unasked ones out
 
-`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; a trial with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows, and the guide's passage on leaving with `--to` says the same (R26, R27).
+`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; the answer to an experimental or unnamed question with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows; a trial that got no answer stays in today's counts of errors and missing inputs, and criteria keep their own table; a value left behind with `--to` still isn't proposed as stable, which is a condition of its own and adds nothing to the disagreement count; and the passage of `docs/guides/decider-authoring.md` that calls such an exit the evidence that matters most is changed to agree with this (R26, R27).
 
 ### Step 13: someone who follows the guide or the koto skills sets a level and a setting correctly
 
@@ -200,7 +200,7 @@ User documentation: the guides, reference pages, `docs/workspace-layout.md`, the
 
 ### Step 14: the sample workflow does what each setting promises
 
-The PRD's sample workflow, run in a throwaway home with a key once with nothing set and once for every row of the settings table (`stable`, `experimental` and `none`), gives the requests, routes and records its acceptance criteria list, and step 5's run is repeated with a session that holds a trial's records; it starts only when the append path of the second plan is on the branch, and while it isn't, this step ends waiting on an open question, as the Implementation Sequence says; `main` is merged once more before the pull request, the output is shown there, and every criterion of the PRD is ticked with the test or run that shows it, the 28 rows of old settings by their tests from step 2 (R2, R5, R10, R11, R15, R28, R29).
+The PRD's sample workflow, run in a throwaway home with a key once with nothing set and once for every row of the settings table (`stable`, `experimental` and `none`), gives the requests, routes and records its acceptance criteria list, and step 5's run is repeated with a session that holds a trial's records, a `not_asked` one among them; it starts only when the append path of the second plan is on the branch, and while it isn't, this step ends waiting on an open question, as the Implementation Sequence says; `main` is merged once more before the pull request, the output is shown there, and every criterion of the PRD is ticked with the test or run that shows it, the 28 rows of old settings by their tests from step 2 (R2, R5, R10, R11, R15, R28, R29).
 
 ## Implementation Sequence
 
@@ -218,8 +218,9 @@ succeeds without a further event after a trial would break the way steps 8 and 9
 write their records.
 
 **What the steps use while the append path is missing.** Step 8 adds
-`append_event_with(held, event)` to the session trait. Each held record comes with
-the visit it was made on and its own time. The method returns the event's own
+`append_event_with(held, event)` to the session trait and passes it on in the
+`Backend` enum, so that a store's own version is reached. Each held record comes
+with the visit it was made on and its own time. The method returns the event's own
 result and says for each held record whether it was written, dropped or failed. A
 held record is handed over once, whatever the result. Until the second plan is
 built, the method appends the event as today and answers "dropped" for every held
@@ -230,14 +231,16 @@ To test what the records hold, a debug build that finds
 `KOTO_TEST_HELD_RECORDS=append` in its environment appends each held record with
 today's `append_event` and then the event, and goes on to the event when a record
 fails. A release build never reads the variable, like the other `KOTO_TEST_`
-names. The tests of steps 8 to 12 that need a trial's record set it. They run the
-real binary, so the records reach the log, the run journal, the local ledger and
-the report as they will later. Step 8's report shows one run of a release build
-with the variable set, which keeps no record. Step 8 also has a test with a store
-that answers "dropped" and "failed", which shows that a line goes into the local
-ledger only for a record that was written. The second plan replaces the method's
-body in the local and the cloud store, takes the variable out, and changes no
-caller. The same tests then have to pass without it.
+names. Every test of steps 8 to 12 that runs on `experimental` sets it, also one
+that expects no record or an unchanged response. The only exceptions are the tests
+that show the dropping itself. The tests run the real binary, so the records reach
+the log, the run journal, the local ledger and the report as they will later. Step
+8's report shows one run of a release build with the variable set, which keeps no
+record. Step 8 also has a test with a store that answers "dropped" and "failed",
+which shows that a line goes into the local ledger only for a record that was
+written. The second plan replaces the method's body in the local and the cloud
+store, takes the variable out, and changes no caller. The same tests then have to
+pass without it.
 
 **What moved to the second plan**, because nothing before it can show it:
 
@@ -251,8 +254,10 @@ caller. The same tests then have to pass without it.
 
 Steps 8 to 12 show the rest, in a session on this machine only: which uses are
 asked, what each record holds, the states and responses, the time limit, and the
-one warning when a command ends with records still held. Nothing in the guide or
-the report moves.
+one warning when a command ends with records still held. One test of step 10 uses
+a cloud-backed session against a stand-in bucket instead: a context key that is
+only in the bucket isn't fetched for a trial, and the trial's record says the
+input was unavailable. Nothing in the guide or the report moves.
 
 **How the pull request stays a draft.** `/execute` finalizes the documents and
 marks the pull request ready once every step has ended without a failure. A step
@@ -264,12 +269,14 @@ append path on this branch?") and ends waiting on it. It doesn't decide to stop.
 The run then ends waiting too, and changes neither the documents nor the draft.
 Whoever details step 14 keeps this in its text.
 
-The second plan is built on the same branch and in the same pull request, in a run
-that pauses before it finalizes. Its plan file is removed in a commit of its own
-once its steps are on the branch, because the design can't be finalized while
-another plan names it. Then the question is answered, this plan's run goes on,
-`main` is merged once more, and step 14 is detailed and built. Only this plan's
-run finalizes the documents and marks the pull request ready.
+The second plan gets a topic of its own and doesn't name the design as its source,
+because `/plan` takes a design only while it's Accepted and this plan moves it to
+Planned. It's built on the same branch and in the same pull request, in a run
+started with `--interactive`, never `--auto`, so that it pauses before it
+finalizes. Its plan file is removed in a commit of its own once its steps are on
+the branch. Then the question is answered, this plan's run goes on, `main` is
+merged once more, and step 14 is detailed and built. Only this plan's run
+finalizes the documents and marks the pull request ready.
 
 **Expected size of the riskiest part.** This is an estimate from reading the code,
 without blank lines and comments:
