@@ -764,7 +764,8 @@ fn an_old_style_question_reads_as_an_ask_with_every_earlier_field_unchanged() {
 
     // The fields each read carried before typed needs, unchanged in name;
     // the only additions are the need's kind (and options, which an
-    // old-style question has none of).
+    // old-style question has none of), `need`, `recipient`, and where the
+    // question was raised.
     let item = env.scoped()["items"][0].clone();
     let keys: BTreeSet<String> = item.as_object().unwrap().keys().cloned().collect();
     let before: BTreeSet<String> = [
@@ -787,10 +788,16 @@ fn an_old_style_question_reads_as_an_ask_with_every_earlier_field_unchanged() {
     .map(|s| s.to_string())
     .collect();
     let added: BTreeSet<String> = keys.difference(&before).cloned().collect();
-    let expected: BTreeSet<String> = ["need_kind", "need", "recipient"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let expected: BTreeSet<String> = [
+        "need_kind",
+        "need",
+        "recipient",
+        "raised_in",
+        "raised_in_this_home",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     assert_eq!(added, expected, "{item}");
     assert!(before.is_subset(&keys), "{item}");
     assert_eq!(item["need_kind"], "ask");
