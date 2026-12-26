@@ -788,7 +788,7 @@ koto session dir
 
 #### session new-home-id
 
-Gives a koto home a new id when the one it has was copied along from another machine or can't be read. See [The koto home's id](#the-koto-homes-id).
+Gives a koto home a new id when the one it has was copied along from another machine or its file is damaged. See [The koto home's id](#the-koto-homes-id).
 
 ```bash
 koto session new-home-id [--replace]
@@ -802,7 +802,7 @@ koto session new-home-id [--replace]
 
 This command is for a person who knows the home was copied, or that its machine's identifier changed; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
 
-Without `--replace` it changes nothing and exits 2 with `new_home_id_not_needed` when the id file is in order, so running it twice does no harm. That is so when `home_id_state` is `ok` or `no_system_identifier`, and when it is `unreadable` only because the system gives no identifier at the moment.
+Without `--replace` it changes nothing and exits 2 with `new_home_id_not_needed` when the id file is in order, so running it twice does no harm. That is so when `home_id_state` is `ok` or `no_system_identifier`, and when it is `unreadable` only because the system gives no identifier at the moment. It refuses in the same way when koto can't open the file, which may hold a good id.
 
 `--replace` replaces the id in those cases too. It's for a copy koto can't notice, such as one made on the same machine. Use it only on the copy, never on the original: the original's own questions would then read as raised in another home.
 

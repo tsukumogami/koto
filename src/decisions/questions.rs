@@ -634,11 +634,11 @@ pub(crate) fn add_need_fields(e: &mut Value, b: &DecisionBody) {
 
 /// Where a question raised now is raised: this koto home's id, made when
 /// the home has none yet, and the machine's name.
-pub(crate) fn raised_in_now() -> RaisedIn {
-    RaisedIn {
+pub(crate) fn raised_in_now() -> Value {
+    json!(RaisedIn {
         home_id: crate::home_id::ensure(),
         machine: crate::session::version::machine_name(),
-    }
+    })
 }
 
 /// Add where question `b` was raised to a read's element for it: the
@@ -647,10 +647,11 @@ pub(crate) fn raised_in_now() -> RaisedIn {
 /// `raised_in_this_home_reason`, as for a question that names a machine and
 /// no home, whatever the machine.
 pub(crate) fn add_raised_in(e: &mut Value, b: &DecisionBody) {
-    if let Some(raised_in) = &b.raised_in {
+    let raised_in = b.raised_in();
+    if let Some(raised_in) = &raised_in {
         e["raised_in"] = json!(raised_in);
     }
-    let raised = b.raised_in.as_ref().and_then(|r| r.home_id.as_deref());
+    let raised = raised_in.as_ref().and_then(|r| r.home_id.as_deref());
     match raised_here(raised, &crate::home_id::here()) {
         Ok(here) => e["raised_in_this_home"] = json!(here),
         Err(reason) => {

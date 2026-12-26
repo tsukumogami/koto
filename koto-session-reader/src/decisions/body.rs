@@ -183,8 +183,11 @@ pub struct DecisionBody {
     pub unsigned: Option<String>,
     /// Where a question was raised, as koto wrote it then. Never taken
     /// from the caller. A question raised before koto wrote it has none.
+    /// Kept as stored, so one in a shape only a later koto knows costs
+    /// neither the question nor the field; read it with
+    /// [`DecisionBody::raised_in`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub raised_in: Option<RaisedIn>,
+    pub raised_in: Option<Value>,
 }
 
 /// The koto home a question was raised in and its machine's name.
@@ -232,6 +235,12 @@ pub struct Refusal {
 }
 
 impl DecisionBody {
+    /// Where the question was raised, or `None` when it doesn't say or says
+    /// it in a shape this koto can't read.
+    pub fn raised_in(&self) -> Option<RaisedIn> {
+        RaisedIn::deserialize(self.raised_in.as_ref()?).ok()
+    }
+
     /// The bytes a writer stores: compact JSON with a trailing newline.
     pub fn to_bytes(&self) -> anyhow::Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec(self)?;

@@ -57,6 +57,7 @@ Done.
 struct Host {
     home: Home,
     system: String,
+    backend: &'static str,
 }
 
 impl Host {
@@ -64,6 +65,7 @@ impl Host {
         Host {
             home: Home::new(s3, machine),
             system: format!("system of {machine}"),
+            backend: "cloud",
         }
     }
 
@@ -78,7 +80,10 @@ impl Host {
     }
 
     fn run_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
-        let mut all = vec![("KOTO_TEST_SYSTEM_ID", self.system.as_str())];
+        let mut all = vec![
+            ("KOTO_TEST_SYSTEM_ID", self.system.as_str()),
+            ("KOTO_SESSION_BACKEND", self.backend),
+        ];
         all.extend_from_slice(env);
         self.home.run_env(&all, args)
     }
@@ -644,6 +649,40 @@ fn a_file_koto_cant_open_isnt_a_reason_for_a_new_id() {
     assert_eq!(h.says(), ("ok".into(), Some(id)));
 }
 
+/// The command doesn't replace a file koto can't open either, unless a
+/// person asks for that; it then has no old id to name.
+#[test]
+fn a_file_koto_cant_open_is_replaced_only_when_asked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &PathBuf, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    h.raise("s", "q1");
+    let stored = h.stored();
+    mode(&h.file(), 0o000);
+    if h.stored().is_some() {
+        eprintln!("skipped: this user reads a file with mode 0000");
+        return;
+    }
+    let refusal = h.run(&["session", "new-home-id"]);
+    assert_eq!(refusal.code, Some(2), "{}", refusal.stderr);
+    let refusal = refusal.json();
+    assert_eq!(refusal["code"], "new_home_id_not_needed", "{refusal}");
+    assert_eq!(refusal["home_id_state"], "unreadable", "{refusal}");
+    let why = refusal["error"].as_str().unwrap();
+    assert!(why.contains("mend the access"), "{why}");
+    mode(&h.file(), 0o600);
+    assert_eq!(h.stored(), stored);
+
+    mode(&h.file(), 0o000);
+    let new = h.ok(&["session", "new-home-id", "--replace"]).json();
+    assert_eq!(new, json!({ "old_home_id": null, "home_id": h.id() }));
+    assert_eq!(h.says(), ("ok".into(), Some(h.id())));
+}
+
 // ---------------------------------------------------------------------
 // Questions
 // ---------------------------------------------------------------------
@@ -821,6 +860,32 @@ fn each_reason_koto_cant_tell_where_a_question_was_raised() {
     let read = h.history_question(&q);
     assert_here(&read, Err("question_has_no_home_id"));
     assert!(read.get("raised_in").is_none(), "{read}");
+}
+
+/// A `raised_in` in a shape only a later koto knows counts as none. The
+/// question reads as before, and its record keeps what it says.
+#[test]
+fn a_raised_in_of_another_shape_counts_as_none() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    // The record is changed on disk alone, which a bucket would notice.
+    h.backend = "local";
+    h.init("s");
+    let q = h.raise("s", "q1");
+    let id = q["id"].as_str().unwrap();
+    for later in [
+        json!({ "home_id": h.id() }),
+        json!({ "home_id": { "id": h.id() }, "machine": "a" }),
+        json!("a"),
+    ] {
+        rewrite_raised_in(&h, "s", &q, Some(later.clone()));
+        let show = h.ok(&["decisions", "show", "s", id]).json();
+        assert_eq!(show["decision"]["raised_in"], later, "{show}");
+        for read in [&show, &h.history_question(&q)] {
+            assert_here(read, Err("question_has_no_home_id"));
+            assert!(read.get("raised_in").is_none(), "{read}");
+        }
+    }
 }
 
 /// A question that names this machine and no home isn't one raised here,

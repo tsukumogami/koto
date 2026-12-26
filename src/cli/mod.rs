@@ -773,15 +773,15 @@ pub enum SessionCommand {
     /// two machines share: each would take the other's id for a copy.
     ///
     /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
-    /// JSON. Refused when the id file is in order, unless `--replace` is
-    /// given, and always when the home has no id yet: the next question
-    /// raised in it makes one. Questions already raised keep the id they
-    /// were raised with.
+    /// JSON. Refused when the id file is in order or koto can't open it,
+    /// unless `--replace` is given, and always when the home has no id yet:
+    /// the next question raised in it makes one. Questions already raised
+    /// keep the id they were raised with.
     NewHomeId {
-        /// Also replace an id whose file is in order: for a copy koto can't
-        /// notice, such as one made on the same machine. Use it only on the
-        /// copy, never on the original: the original's questions would then
-        /// read as raised in another home
+        /// Also replace an id whose file is in order or can't be opened:
+        /// for a copy koto can't notice, such as one made on the same
+        /// machine. Use it only on the copy, never on the original: the
+        /// original's questions would then read as raised in another home
         #[arg(long)]
         replace: bool,
     },

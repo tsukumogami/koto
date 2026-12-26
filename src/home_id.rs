@@ -128,6 +128,12 @@ fn read_beside(root: &Path, system: Option<&str>) -> HomeId {
     }
 }
 
+/// Why `root`'s id file can't be opened, or `None` when it can: such a file
+/// may hold a good id, which a new one would cost.
+fn open_error(root: &Path) -> Option<std::io::Error> {
+    std::fs::read(root.join(HOME_ID_FILE)).err()
+}
+
 /// This home's id for a command about to write it, made now when the home
 /// has none. `None` when there is no id to write; the reason goes to
 /// stderr as one line, and the command goes on without it.
@@ -165,14 +171,13 @@ pub fn ensure() -> Option<String> {
         ),
         HomeId::None | HomeId::Unreadable(None) => {
             let path = root.join(HOME_ID_FILE);
-            match std::fs::read(&path) {
-                // It may hold a good id, which a new one would cost.
-                Err(e) => eprintln!(
+            match open_error(&root) {
+                Some(e) => eprintln!(
                     "warning: koto can't open {}, so nothing it writes names the koto home; it \
                      does again once koto can read the file: {e}",
                     path.display()
                 ),
-                Ok(_) => eprintln!(
+                None => eprintln!(
                     "warning: {} is damaged, so nothing koto writes names the koto home; a \
                      person can give the home a new id with `koto session new-home-id`",
                     path.display()
@@ -209,6 +214,9 @@ pub enum RenewError {
     /// The home has no id yet, or one whose file is in order and that is
     /// only replaced when asked for.
     NotNeeded(HomeId),
+    /// The id file can't be opened, so it may hold a good id. It is only
+    /// replaced when asked for.
+    CantOpen(std::io::Error),
     /// The new file couldn't be written; the old one is as it was.
     Failed(anyhow::Error),
 }
@@ -221,11 +229,11 @@ pub struct Renewed {
     pub home_id: String,
 }
 
-/// Give `root` a new id in place of one that was copied or whose file can't
-/// be read. A file in order is refused, one the system gives no identifier
-/// to check against included, unless `replace` asks for a new id all the
-/// same; a home with no id is always refused. A second run without
-/// `replace` changes nothing.
+/// Give `root` a new id in place of one that was copied or whose file is
+/// damaged. A file in order is refused, one the system gives no identifier
+/// to check against included, and so is a file koto can't open, unless
+/// `replace` asks for a new id all the same; a home with no id is always
+/// refused. A second run without `replace` changes nothing.
 pub fn renew(root: &Path, replace: bool) -> std::result::Result<Renewed, RenewError> {
     renew_beside(root, system_id().as_deref(), replace)
 }
@@ -237,7 +245,10 @@ fn renew_beside(
 ) -> std::result::Result<Renewed, RenewError> {
     let old_home_id = match read_beside(root, system) {
         HomeId::Copied(id) => Some(id),
-        HomeId::Unreadable(None) => None,
+        HomeId::Unreadable(None) => match open_error(root) {
+            Some(e) if !replace => return Err(RenewError::CantOpen(e)),
+            _ => None,
+        },
         HomeId::Ok(id) | HomeId::NoSystemIdentifier(id) | HomeId::Unreadable(Some(id))
             if replace =>
         {

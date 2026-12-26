@@ -1038,7 +1038,7 @@ koto session new-home-id [--replace]
 
 Gives a koto home a new id when `home_id_state` is `copied` (the root was copied from another machine, or this machine's identifier changed) or the id file is damaged. With `--replace` it also replaces an id whose file is in order, for a copy koto can't notice, such as one made on the same machine; only on the copy, never on the original. The command is for a person: when a command warns that the koto home is a copy or that koto can't read its id file, tell the user and go on. Commands work as before; a question raised there just carries no home id. Don't run it yourself, and never on a koto home two machines share.
 
-Prints `{"old_home_id", "home_id"}`, with `old_home_id` null when the old file couldn't be read. When the file is in order and `--replace` isn't given, or the home has no id yet, it exits 2 with `new_home_id_not_needed` and `home_id_state`, and changes nothing. A file in order that the system gives no identifier to check against is refused that way too, with `home_id_state` `unreadable`.
+Prints `{"old_home_id", "home_id"}`, with `old_home_id` null when the old file couldn't be read. When the file is in order and `--replace` isn't given, or the home has no id yet, it exits 2 with `new_home_id_not_needed` and `home_id_state`, and changes nothing. A file in order that the system gives no identifier to check against is refused that way too, and so is a file koto can't open, both with `home_id_state` `unreadable`.
 
 ---
 
