@@ -1014,8 +1014,9 @@ to `0.9.x`).
   It now delivers what it had read, and sets `stdout_truncated` or
   `stderr_truncated` for that stream. The text may stop anywhere, so when it
   ends in the first 8 or more bytes of a known credential, with or without
-  line breaks after them, koto masks those bytes, as for a killed command. A
-  shorter piece stays as it is. The wait is still 5 seconds. An action with
+  line breaks after them, koto masks those bytes. The same goes for any
+  action, gate or check koto stopped at its timeout. A shorter piece stays as
+  it is. The wait is still 5 seconds. An action with
   `capture_stdout_as` never delivers a stdout cut off this way: it fails as
   `redacted` when the text holds a redaction marker, else as `too_large` over
   4096 bytes, else as `disallowed_character`, since koto's

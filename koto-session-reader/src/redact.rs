@@ -421,6 +421,9 @@ impl Redactor {
         if killed {
             // A value can hold line breaks itself, so both ends count: the
             // last byte, and the last byte before the closing line breaks.
+            // The ends between them don't. A start of a value that ends in a
+            // line break of its own, with one more after it, is masked only
+            // when 8 bytes are left without its closing line breaks.
             found.extend(self.kill_tail(hay));
             let end = hay
                 .iter()
@@ -462,20 +465,24 @@ fn decode_capture(bytes: &[u8]) -> String {
 ///
 /// `raw` is what the reader kept (at most [`Redactor::retention`] bytes),
 /// `raw_total` how many bytes the stream carried in all, and `killed`
-/// whether koto killed the process, so the stream may end mid-value.
+/// whether the stream may end mid-value, because koto killed the process or
+/// stopped waiting for the stream.
 /// Returns the text and whether it was cut: the stream carried more than
 /// `limit` bytes, or its markers pushed it past `limit`.
 ///
 /// Every known value is found on the raw bytes, overlapping matches merge
 /// into one span, and each span becomes one marker. When the whole stream
-/// was kept and koto killed the process, a trailing suffix of at least
+/// was kept and `killed` is set, a trailing suffix of at least
 /// [`MIN_VALUE_LEN`] bytes that begins a known value is masked too, and so
-/// is one right before the closing line breaks, which stay. Output
-/// is emitted by raw offset up to `limit`, a span that starts before `limit`
-/// emitted whole as its marker; a final cut at `limit` backs off to the
-/// start of any marker it would split and to a character boundary. The
-/// result equals redacting the whole stream and then cutting it in raw
-/// coordinates.
+/// is one right before the closing line breaks. Those stay, unless they are
+/// part of a masked value themselves. Output is emitted by raw offset up to
+/// `limit`, a span that starts before `limit` emitted whole as its marker; a
+/// final cut at `limit` backs off to the start of any marker it would split
+/// and to a character boundary.
+///
+/// The result equals redacting the whole stream and then cutting it in raw
+/// coordinates, with one exception: when closing line breaks run past what
+/// the reader kept, the start of a value before them isn't masked.
 pub fn redact_capture(
     raw: &[u8],
     raw_total: usize,
@@ -489,8 +496,8 @@ pub fn redact_capture(
     }
 
     // The stream's true end is inside `raw` only when nothing was dropped.
-    // The tail is masked only when koto killed the process: then the stream
-    // may end mid-value. A stream that ended on its own and happens to end
+    // The tail is masked only when the stream may end mid-value, which is
+    // what `killed` says. A stream that ended on its own and happens to end
     // with the start of a known value (`ghp_...`, `https://...`) printed
     // ordinary text, and masking it would put a marker where no credential
     // was. The condition is on what the reader kept (`raw.len()`), not on
@@ -675,7 +682,7 @@ mod tests {
     fn closing_line_breaks_after_the_head_of_a_value_stay_and_the_head_is_masked() {
         let value = "ghp_0123456789abcdefghij";
         let red = r(&[("GH_TOKEN", value)]);
-        for breaks in ["\n", "\r\n", "\n\n", "\r\n\r\n"] {
+        for breaks in ["\n", "\r", "\r\n", "\n\n", "\r\n\r\n"] {
             let stream = format!("partial {}{breaks}", &value[..12]);
             let (text, cut) = capture(stream.as_bytes(), true, 1024, &red);
             assert_eq!(
@@ -690,7 +697,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_head_of_eight_bytes_right_before_the_closing_line_breaks_is_masked() {
+    fn only_a_head_of_eight_or_more_bytes_right_before_the_closing_line_breaks_is_masked() {
         let value = "ghp_0123456789abcdefghij";
         let red = r(&[("GH_TOKEN", value)]);
         for stream in [
@@ -1014,8 +1021,9 @@ mod tests {
                 too_short += 1;
             }
         }
-        // The comparison says something about the closing line breaks only if
-        // they decided some of the cases and were there in others.
+        // Each kind of case has to come up: a head masked because of the rule
+        // for closing line breaks, one too short for it, and one in a stream
+        // that ended by itself.
         assert!(
             decided > 0 && too_short > 0 && ended > 0,
             "decided {decided}, too short {too_short}, ended by themselves {ended}"
