@@ -87,16 +87,7 @@ impl Here {
     }
 
     fn gate(&self) -> (Option<i32>, Value) {
-        let out = self.a.run(&[
-            "decisions",
-            "open",
-            "--person",
-            "owner",
-            "--at",
-            &self.top,
-            "--gate",
-        ]);
-        (out.code, out.json())
+        gate(&self.a, &self.top)
     }
 
     fn fetched(&self, key: &str) -> bool {
@@ -204,6 +195,20 @@ impl Here {
         b.cache = self.a.cache.clone();
         b
     }
+}
+
+/// The gate's exit code and verdict at `top`.
+fn gate(home: &Home, top: &str) -> (Option<i32>, Value) {
+    let out = home.run(&[
+        "decisions",
+        "open",
+        "--person",
+        "owner",
+        "--at",
+        top,
+        "--gate",
+    ]);
+    (out.code, out.json())
 }
 
 fn session_dir(home: &Home, name: &str) -> PathBuf {
@@ -332,11 +337,19 @@ fn an_equal_etag_with_a_shorter_local_file_isnt_confirmed() {
 #[test]
 fn a_child_known_only_from_the_bucket_is_read_there() {
     let p = pair();
+    let (code, verdict) = gate(&p.a, &p.top);
+    assert_eq!(code, Some(0), "{verdict}");
+
     let asked = p.b.ask(&p.child, "elsewhere", "person:owner");
     let read = p.a.fleet_read(&p.top);
-    assert_eq!(identities(&read), [asked]);
+    assert_eq!(identities(&read), [asked.as_str()]);
     assert_eq!(read["items"][0]["machine"], "machine-b");
     assert_eq!(read["unread"], json!([]));
+    // The open question alone fails the gate.
+    let (code, verdict) = gate(&p.a, &p.top);
+    assert_eq!(code, Some(1), "{verdict}");
+    assert_eq!(verdict["open"][0]["identity"], asked.as_str(), "{verdict}");
+    assert_eq!(verdict["unknown"], json!([]), "{verdict}");
 }
 
 #[test]
@@ -360,14 +373,23 @@ fn a_bucket_that_doesnt_answer_leaves_local_questions_listed_and_the_gate_failin
     let asked = h.a.ask(&h.child, "here", "person:owner");
     h.s3.fail_all(500);
     let read = h.a.fleet_read(&h.top);
-    assert_eq!(identities(&read), [asked]);
+    assert_eq!(identities(&read), [asked.as_str()]);
     assert!(
         unread(&read)
             .iter()
             .any(|u| u["machine"] == "machine-a" && u["part"] == h.part().as_str()),
         "{read}"
     );
-    assert_eq!(h.gate().0, Some(1));
+    let (code, verdict) = h.gate();
+    assert_eq!(code, Some(1), "{verdict}");
+    assert_eq!(verdict["open"][0]["identity"], asked.as_str(), "{verdict}");
+    assert!(names(&verdict["unknown"], &h.part()), "{verdict}");
+
+    // With no question open, what wasn't read fails the gate by itself.
+    let h = here();
+    assert_eq!(h.gate().0, Some(0));
+    h.s3.fail_all(500);
+    h.assert_unread();
 }
 
 #[test]
@@ -1059,4 +1081,399 @@ fn a_tree_reads_the_same_from_the_copies_here_and_from_the_bucket() {
     assert_eq!(pretty(&from_disk), pretty(&from_bucket));
     assert_eq!(gate_from_disk.0, gate_from_bucket.0);
     assert_eq!(pretty(&gate_from_disk.1), pretty(&gate_from_bucket.1));
+}
+
+/// [`here`], with a child opened from another folder, which only the links on
+/// this machine lead to. It holds `question`, whose identity comes with it.
+fn apart(question: Option<&str>) -> (Here, Option<String>) {
+    let mut h = here();
+    let ws = h.a.ws.clone();
+    h.a.ws = mk(ws.with_file_name("apart"));
+    let dispatcher = [
+        ("KOTO_DISPATCHER_ANCHOR", h.top.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", h.prefix.as_str()),
+    ];
+    let child = h.a.anchor("apart", &dispatcher);
+    let asked = question.map(|q| h.a.ask(&child, q, "person:owner"));
+    let prefix = prefix_of(&h.s3, &h.a, &child);
+    assert_ne!(prefix, h.prefix);
+    h.a.ws = ws;
+    h.s3.remove(&pointer_key(&h.prefix, &h.top, &prefix, &child));
+    h.child = child;
+    h.prefix = prefix;
+    (h, asked)
+}
+
+/// [`apart`], with a log that records no store prefix, so that koto looks
+/// the child's place up in the bucket.
+fn unplaced(question: Option<&str>) -> (Here, Option<String>) {
+    let (h, asked) = apart(question);
+    h.rewrite_log(|lines| {
+        let store = lines[0]["origin"]["store"].as_object_mut();
+        let prefix = store.expect("the header records a store").remove("prefix");
+        prefix.expect("the store records a prefix");
+    });
+    (h, asked)
+}
+
+impl Here {
+    /// The child is named under this machine by its name alone, for a reason
+    /// that starts with `why`, and the gate doesn't pass because of it.
+    fn assert_place_unread(&self, why: &str) -> Value {
+        let read = self.a.fleet_read(&self.top);
+        let named = unread(&read).iter().find(|u| u["part"] == self.child);
+        let named = named.unwrap_or_else(|| panic!("the child isn't named: {read}"));
+        assert_eq!(named["machine"], "machine-a", "{named}");
+        let reason = named["reason"].as_str().unwrap();
+        assert!(reason.starts_with(why), "{reason}");
+        let (code, verdict) = self.gate();
+        assert_eq!(code, Some(1), "{verdict}");
+        assert!(names(&verdict["unknown"], &self.child), "{verdict}");
+        read
+    }
+
+    /// Put a second copy of the child under another prefix, the one this
+    /// machine's sync stamp names from now on.
+    fn copy_to_a_second_place(&self) {
+        let second = "0123456789abcdef";
+        for key in self.s3.keys_under(&self.root()) {
+            let body = self.s3.object(&key).unwrap();
+            self.s3.put(&key.replacen(&self.prefix, second, 1), &body);
+        }
+        let path = self.dir().join("cloud-sync.json");
+        let stamp = std::fs::read_to_string(&path).unwrap();
+        assert!(stamp.contains(&self.prefix), "{stamp}");
+        std::fs::write(&path, stamp.replace(&self.prefix, second)).unwrap();
+    }
+}
+
+const PLACE_READ: &str = "the session's place in the bucket couldn't be looked up";
+const TWO_PLACES: &str = "two places in the bucket hold a copy of it";
+
+/// `log` with its last event once more, as the next one.
+fn one_event_more(log: &str) -> String {
+    let mut event: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    event["seq"] = json!(event["seq"].as_u64().unwrap() + 1);
+    format!("{log}{event}\n")
+}
+
+#[test]
+fn a_child_known_only_from_the_bucket_below_a_linked_session_is_listed() {
+    let h = here();
+    let b = h.other_machine();
+    let below = b.child_of("below", &h.child, &h.a, &h.s3);
+    let asked = b.ask(&below, "below", "person:owner");
+    h.unlink();
+
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(
+        identities(&read),
+        [asked.as_str()],
+        "the read covers children pointers written by other machines: {read}"
+    );
+    assert_eq!(listed_under(&read, &asked), "machine-b");
+    assert_eq!(read["unread"], json!([]), "{read}");
+    assert_eq!(h.gate().0, Some(1));
+}
+
+#[test]
+fn a_workflow_known_only_from_the_bucket_below_a_linked_session_is_listed() {
+    let h = here();
+    let asked = h.elsewhere(|h| {
+        h.a.held("job", &h.child);
+        h.a.ask("job", "held below", "person:owner")
+    });
+    std::fs::remove_dir_all(session_dir(&h.a, "job")).unwrap();
+    h.unlink();
+
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked], "{read}");
+    assert_eq!(read["unread"], json!([]), "{read}");
+    assert_eq!(h.gate().0, Some(1));
+}
+
+#[test]
+fn children_of_a_linked_session_that_cant_be_listed_are_named_unread() {
+    let h = here();
+    // The copy here isn't current, so the children are listed on their own.
+    // An attempt asks nobody anything, so only the read can fail the gate.
+    h.elsewhere(|h| h.a.attempt(&h.child, "later", None));
+    h.unlink();
+    assert_eq!(h.a.fleet_read(&h.top)["unread"], json!([]));
+    assert_eq!(h.gate().0, Some(0));
+
+    let children = format!("{}ctx/koto/dispatched/", h.root());
+    h.s3.fail("LIST", &children, 500);
+    let read = h.assert_unread();
+    let part = format!("children of {}", h.part());
+    assert!(names(&read["unread"], &part), "{read}");
+}
+
+#[test]
+fn a_session_reached_by_links_and_by_a_pointer_is_read_once() {
+    for held_here in [true, false] {
+        let (h, asked) = here_asked();
+        let below = h.a.child_of("below", &h.child, &h.a, &h.s3);
+        let asked_below = h.a.ask(&below, "below", "person:owner");
+        // A pointer back up, so that following pointers would never end.
+        let up = h.s3.object(&h.pointer()).unwrap();
+        let back = pointer_key(&h.prefix, &below, &h.prefix, &h.child);
+        h.s3.put(&back, &up);
+        h.unlink();
+        if !held_here {
+            std::fs::remove_dir_all(session_dir(&h.a, &below)).unwrap();
+        }
+
+        let read = h.a.fleet_read(&h.top);
+        let mut listed = identities(&read);
+        listed.sort();
+        let mut both = [asked, asked_below];
+        both.sort();
+        assert_eq!(listed, both, "held_here={held_here}: {read}");
+        assert_eq!(read["unread"], json!([]), "held_here={held_here}: {read}");
+    }
+}
+
+#[test]
+fn a_linked_session_whose_place_cant_be_looked_up_is_named_unread() {
+    let (h, _) = unplaced(None);
+    h.assert_read_from_disk();
+    assert_eq!(h.gate().0, Some(0));
+
+    h.s3.fail("LIST", &h.root(), 500);
+    h.assert_place_unread(PLACE_READ);
+    h.s3.clear_faults();
+    h.s3.stall("LIST", &h.root(), Duration::from_secs(60));
+    h.assert_place_unread(PLACE_READ);
+}
+
+#[test]
+fn a_question_held_here_is_listed_when_its_sessions_place_isnt_known() {
+    let (h, asked) = unplaced(Some("held here"));
+    let asked = asked.unwrap();
+    h.s3.fail("LIST", &h.root(), 500);
+    let read = h.assert_place_unread(PLACE_READ);
+    assert_eq!(identities(&read), [asked.as_str()], "{read}");
+    assert_eq!(listed_under(&read, &asked), "machine-a");
+}
+
+#[test]
+fn a_linked_session_the_bucket_holds_no_copy_of_is_read_from_disk() {
+    let (h, asked) = unplaced(Some("held here"));
+    for key in h.s3.keys_under(&h.root()) {
+        h.s3.remove(&key);
+    }
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked.unwrap()], "{read}");
+    assert_eq!(read["unread"], json!([]), "{read}");
+}
+
+#[test]
+fn a_linked_session_with_a_copy_in_two_places_is_named_unread() {
+    let (h, _) = unplaced(None);
+    h.copy_to_a_second_place();
+    h.assert_place_unread(TWO_PLACES);
+
+    let (h, asked) = unplaced(Some("held here"));
+    h.copy_to_a_second_place();
+    let read = h.assert_place_unread(TWO_PLACES);
+    assert_eq!(identities(&read), [asked.unwrap()], "{read}");
+}
+
+#[test]
+fn places_of_linked_sessions_are_looked_up_within_the_deadline() {
+    let (h, _) = unplaced(None);
+    let names = copies_on_disk(&h, 12);
+    for name in &names {
+        let root = format!("{}/{name}/", h.prefix);
+        h.s3.stall("LIST", &root, Duration::from_secs(60));
+    }
+    let started = Instant::now();
+    let read = h.a.fleet_read(&h.top);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(28), "took {took:?}");
+    for name in &names {
+        let named = unread(&read).iter().any(|u| u["part"] == name.as_str());
+        assert!(named, "{name} isn't named: {read}");
+    }
+}
+
+#[test]
+fn a_linked_sessions_question_is_listed_under_the_machine_its_log_names() {
+    let mut h = here();
+    let b = h.other_machine();
+    h.child = b.child_of("far", &h.top, &h.a, &h.s3);
+    let asked = b.ask(&h.child, "theirs", "person:owner");
+    copy_dir(&session_dir(&b, &h.child), &h.dir());
+    h.unlink();
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine-b");
+
+    // The check fails: the copy here is named under this machine, and its
+    // question still under the one its log names.
+    h.s3.fail("LIST", &h.root(), 500);
+    let read = h.assert_unread();
+    assert_eq!(listed_under(&read, &asked), "machine-b");
+    let part = h.part();
+    let named = unread(&read).iter().find(|u| u["part"] == part.as_str());
+    assert_eq!(named.unwrap()["machine"], "machine-a", "{read}");
+}
+
+#[test]
+fn a_linked_session_whose_log_names_no_machine_leaves_it_not_known() {
+    let (h, asked) = here_asked();
+    h.name_no_machine();
+    h.unlink();
+    let read = h.assert_read_from_disk();
+    assert_eq!(listed_under(&read, &asked), "machine not known");
+
+    h.s3.fail("LIST", &h.root(), 500);
+    let read = h.assert_unread();
+    assert_eq!(listed_under(&read, &asked), "machine not known");
+}
+
+#[test]
+fn two_copies_that_record_no_session_id_arent_taken_for_one_session() {
+    let more_there = |h: &Here| {
+        let log = String::from_utf8(h.s3.object(&h.state_key()).unwrap()).unwrap();
+        h.s3.put(&h.state_key(), one_event_more(&log).as_bytes());
+    };
+    let (h, _) = apart(None);
+    more_there(&h);
+    assert_eq!(h.a.fleet_read(&h.top)["unread"], json!([]));
+    assert_eq!(h.gate().0, Some(0));
+
+    let (h, _) = apart(None);
+    h.rewrite_log(|lines| lines[0]["session_id"] = json!(""));
+    more_there(&h);
+    h.assert_unread();
+}
+
+/// [`here`], with a session `twin` that this machine holds below the child,
+/// which only links lead to.
+struct Twins {
+    h: Here,
+    twin: String,
+    /// The session id of the twin here.
+    id: String,
+    /// Its log and the pointer to it.
+    log: String,
+    pointer: String,
+}
+
+const SECOND: &str = "0123456789abcdef";
+
+impl Twins {
+    fn new() -> Self {
+        let h = here();
+        let twin = h.a.child_of("twin", &h.child, &h.a, &h.s3);
+        h.unlink();
+        let object = |key: &str| String::from_utf8(h.s3.object(key).unwrap()).unwrap();
+        let log = object(&format!("{}/{twin}/koto-{twin}.state.jsonl", h.prefix));
+        let pointer = object(&pointer_key(&h.prefix, &h.child, &h.prefix, &twin));
+        let body: Value = serde_json::from_str(&pointer).unwrap();
+        let id = body["holder_session_id"].as_str().unwrap().to_string();
+        Twins {
+            h,
+            twin,
+            id,
+            log,
+            pointer,
+        }
+    }
+
+    /// The part a session of the twin's name at the second place is named by.
+    fn part(&self) -> String {
+        format!("{SECOND}/{}", self.twin)
+    }
+
+    /// Put a session of the twin's name, with the session id `id`, at the
+    /// second place, and a pointer under the child that leads there.
+    fn plant(&self, id: &str) {
+        let state = format!("{}/koto-{}.state.jsonl", self.part(), self.twin);
+        let s3 = &self.h.s3;
+        s3.put(&state, self.log.replace(&self.id, id).as_bytes());
+        let key = pointer_key(&self.h.prefix, &self.h.child, SECOND, &self.twin);
+        s3.put(&key, self.pointer.replace(&self.id, id).as_bytes());
+    }
+
+    /// The session at the second place is named, and the gate doesn't pass
+    /// because of it; the reason.
+    fn assert_named(&self, what: &str) -> String {
+        let part = self.part();
+        let read = self.h.a.fleet_read(&self.h.top);
+        let named = unread(&read).iter().find(|u| u["part"] == part.as_str());
+        let named = named.unwrap_or_else(|| panic!("{what}: it isn't named: {read}"));
+        let (code, verdict) = self.h.gate();
+        assert_eq!(code, Some(1), "{what}: {verdict}");
+        assert!(names(&verdict["unknown"], &part), "{what}: {verdict}");
+        named["reason"].as_str().unwrap().to_string()
+    }
+
+    fn assert_nothing_unread(&self) {
+        let read = self.h.a.fleet_read(&self.h.top);
+        assert_eq!(read["unread"], json!([]), "{read}");
+        assert_eq!(self.h.gate().0, Some(0));
+    }
+}
+
+#[test]
+fn a_session_of_a_members_name_below_a_linked_session_is_named_unread() {
+    let t = Twins::new();
+    t.assert_nothing_unread();
+
+    t.plant("another-session");
+    let other = t.assert_named("another session");
+    assert!(other.contains("another session of that name"), "{other}");
+    t.plant(&t.id);
+    let copy = t.assert_named("the same session");
+    assert!(copy.contains("from another place"), "{copy}");
+    // With no id, the pointer itself is refused.
+    t.plant("");
+    t.assert_named("no session id");
+}
+
+#[test]
+fn the_source_of_an_import_below_a_linked_session_is_passed_over() {
+    let t = Twins::new();
+    let marker_of = |prefix: &str| format!("{prefix}/{}/migrated.json", t.twin);
+    let marker = marker_of(SECOND);
+    let mark = |prefix: &str, id: &str| {
+        let target = json!({
+            "session": t.twin, "session_id": id, "workspace": "/work", "prefix": prefix,
+        });
+        let body = json!({"schema": 1, "target": target});
+        t.h.s3.put(&marker, body.to_string().as_bytes());
+    };
+    // The marker is asked for only where two sessions share a name.
+    t.h.s3.clear_requests();
+    t.assert_nothing_unread();
+    assert!(!t.h.fetched(&marker_of(&t.h.prefix)));
+
+    t.plant("the-source");
+    t.assert_named("no marker");
+    mark(&t.h.prefix, &t.id);
+    t.assert_nothing_unread();
+
+    mark(&t.h.prefix, "a-third-session");
+    t.assert_named("a marker for another session");
+    mark("fedcba9876543210", &t.id);
+    t.assert_named("a marker for another place");
+    t.h.s3.put(&marker, b"{}");
+    t.assert_named("a marker with no target");
+    mark(&t.h.prefix, &t.id);
+    t.h.s3.fail("GET", &marker, 500);
+    t.assert_named("a marker that can't be fetched");
+}
+
+#[test]
+fn two_copies_are_settled_by_a_read_from_the_folder_the_session_was_opened_in() {
+    let (mut h, asked) = unplaced(Some("held here"));
+    h.copy_to_a_second_place();
+    h.assert_place_unread(TWO_PLACES);
+
+    h.a.ws = h.a.ws.with_file_name("apart");
+    let read = h.a.fleet_read(&h.top);
+    assert_eq!(identities(&read), [asked.unwrap()], "{read}");
+    assert_eq!(read["unread"], json!([]), "{read}");
 }
