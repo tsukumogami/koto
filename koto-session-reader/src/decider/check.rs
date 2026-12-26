@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::template::decider::Stability;
 use crate::template::decider_check::{
     CheckCriterion, CheckMode, ESCAPE_VALUE, FAIL_VALUE, PASS_VALUE,
 };
@@ -210,6 +211,21 @@ pub fn effective_check_mode(template: CheckMode, effective_global: GlobalMode) -
     match (template, effective_global) {
         (CheckMode::Veto, GlobalMode::Auto) => CheckMode::Veto,
         _ => CheckMode::Shadow,
+    }
+}
+
+/// The mode `criterion` is graded in. One that names a level reaches a
+/// grading only when the user's setting lets it be asked, and then a stable
+/// one blocks on a fail and an experimental one never does; one that names
+/// none follows [`effective_check_mode`].
+pub fn criterion_mode(criterion: &CheckCriterion, effective_global: GlobalMode) -> CheckMode {
+    match criterion.stability {
+        Some(Stability::Stable) => CheckMode::Veto,
+        Some(Stability::Experimental) => CheckMode::Shadow,
+        None => effective_check_mode(
+            criterion.mode.unwrap_or(CheckMode::DEFAULT),
+            effective_global,
+        ),
     }
 }
 
@@ -622,9 +638,10 @@ mod tests {
             fail: "A comment restates the code.".into(),
             escape: "No comment, or can't tell.".into(),
             threshold: 0.9,
-            mode: CheckMode::Veto,
+            mode: Some(CheckMode::Veto),
             summary: None,
             rule_text: None,
+            stability: None,
         }
     }
 

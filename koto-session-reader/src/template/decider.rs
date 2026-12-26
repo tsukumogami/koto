@@ -84,6 +84,41 @@ impl std::fmt::Display for DeciderMode {
     }
 }
 
+/// How far a template's author trusts one classifier use, a question or a
+/// check criterion. What koto then does with the use also depends on the
+/// user's setting (`decider::stability::use_policy`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stability {
+    /// Its answers act on a run.
+    Stable,
+    /// Its answers never act on a run.
+    Experimental,
+}
+
+impl Stability {
+    /// Every accepted spelling, in the order error messages list them.
+    pub const NAMES: [&'static str; 2] = ["stable", "experimental"];
+
+    /// Parse a template's `stability`. Returns `None` for anything that is
+    /// not exactly one of [`Stability::NAMES`].
+    pub fn parse(s: &str) -> Option<Stability> {
+        match s {
+            "stable" => Some(Stability::Stable),
+            "experimental" => Some(Stability::Experimental),
+            _ => None,
+        }
+    }
+
+    /// The template spelling of this level.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Stability::Stable => "stable",
+            Stability::Experimental => "experimental",
+        }
+    }
+}
+
 /// One answer the decider may give for a field: a value in the field's
 /// `values` (or `"true"`/`"false"` for a boolean field).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,11 +126,27 @@ pub struct DeciderAnswer {
     /// What this answer means, shown to the agent in `value_descriptions` and
     /// sent to the provider.
     pub description: String,
-    /// Resolved at compile time; [`DeciderMode::DEFAULT`] when omitted.
-    pub mode: DeciderMode,
+    /// Set on every answer of a question that names no level, resolved at
+    /// compile time to [`DeciderMode::DEFAULT`] when omitted. Absent on an
+    /// answer of a question that names one: the level and the user's
+    /// setting decide there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DeciderMode>,
     /// Resolved at compile time; [`DEFAULT_THRESHOLD`] when omitted. Always
     /// finite and within [`MIN_THRESHOLD`, `MAX_THRESHOLD`] once validated.
     pub threshold: f64,
+    /// On a question that names a level: this answer is recorded and never
+    /// applied, whatever the level.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never: bool,
+}
+
+impl DeciderAnswer {
+    /// Whether the template says this answer is never applied, in either
+    /// form a declaration takes.
+    pub fn is_never(&self) -> bool {
+        self.never || self.mode == Some(DeciderMode::Never)
+    }
 }
 
 /// The enum escape: a value the decider may answer with to say the question
@@ -133,10 +184,15 @@ pub struct DeciderInput {
     pub max_bytes: u32,
 }
 
-/// A compiled `decider` block, reachable as
-/// `TemplateState.accepts[field].decider`.
+/// A compiled classifier question. One whose author names no level is at
+/// `TemplateState.accepts[field].decider`, one that names a level at
+/// `.classifier`; `FieldSchema::question` reads both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDecider {
+    /// The level the author named; `None` when they named none, which koto
+    /// treats as experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
     /// Keyed by value: the enum's `values`, or `"true"` and `"false"`.
     pub answers: BTreeMap<String, DeciderAnswer>,
     /// Required on enum fields, absent on boolean fields.
@@ -191,8 +247,8 @@ const DECLARATION_HASH_DOMAIN: &[u8] = b"koto-decider-declaration/v1";
 ///
 /// It covers the question, the value set, every answer's description, the
 /// escape's value and description, and every input's source, label, and byte
-/// budget. It leaves out modes and thresholds, so promoting an answer keeps the
-/// evidence gathered under the same declaration. Values are hashed in sorted
+/// budget. It leaves out the level, modes and thresholds, so promoting a use
+/// keeps the evidence gathered under the same declaration. Values are hashed in sorted
 /// order (the `answers` map is ordered), so reordering `values:` doesn't change
 /// it; inputs are hashed in declaration order, because that order is what the
 /// provider receives.
@@ -204,6 +260,7 @@ const DECLARATION_HASH_DOMAIN: &[u8] = b"koto-decider-declaration/v1";
 /// silently reuse an old identity.
 pub fn declaration_hash(decider: &FieldDecider, question: &str) -> String {
     let FieldDecider {
+        stability: _,
         answers,
         escape,
         inputs,
@@ -220,6 +277,7 @@ pub fn declaration_hash(decider: &FieldDecider, question: &str) -> String {
             description,
             mode: _,
             threshold: _,
+            never: _,
         } = answer;
         h.str(value);
         h.str(description);
@@ -301,8 +359,9 @@ mod tests {
     fn answer(description: &str) -> DeciderAnswer {
         DeciderAnswer {
             description: description.to_string(),
-            mode: DeciderMode::Shadow,
+            mode: Some(DeciderMode::Shadow),
             threshold: DEFAULT_THRESHOLD,
+            never: false,
         }
     }
 
@@ -311,6 +370,7 @@ mod tests {
         answers.insert("proceed".to_string(), answer("Clear and scoped."));
         answers.insert("exit".to_string(), answer("Vague."));
         FieldDecider {
+            stability: None,
             answers,
             escape: Some(DeciderEscape {
                 value: "unclear".to_string(),
@@ -416,10 +476,55 @@ mod tests {
     fn hash_ignores_modes_and_thresholds() {
         let mut d = base();
         let a = d.answers.get_mut("proceed").unwrap();
-        a.mode = DeciderMode::Auto;
+        a.mode = Some(DeciderMode::Auto);
         a.threshold = 0.97;
-        d.answers.get_mut("exit").unwrap().mode = DeciderMode::Never;
+        d.answers.get_mut("exit").unwrap().mode = Some(DeciderMode::Never);
         assert_eq!(hash(&base()), hash(&d));
+    }
+
+    #[test]
+    fn hash_ignores_the_level_and_never() {
+        let mut d = base();
+        d.stability = Some(Stability::Stable);
+        for a in d.answers.values_mut() {
+            a.mode = None;
+            a.never = true;
+        }
+        assert_eq!(hash(&base()), hash(&d));
+    }
+
+    #[test]
+    fn a_question_with_no_level_serializes_without_the_new_keys() {
+        let v = serde_json::to_value(base()).unwrap();
+        assert!(v.get("stability").is_none(), "{v}");
+        assert_eq!(v["answers"]["exit"]["mode"], "shadow");
+        assert!(v["answers"]["exit"].get("never").is_none(), "{v}");
+    }
+
+    #[test]
+    fn a_question_with_a_level_serializes_it_and_no_mode() {
+        let mut d = base();
+        d.stability = Some(Stability::Stable);
+        for a in d.answers.values_mut() {
+            a.mode = None;
+        }
+        d.answers.get_mut("exit").unwrap().never = true;
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["stability"], "stable");
+        assert!(v["answers"]["proceed"].get("mode").is_none(), "{v}");
+        assert!(v["answers"]["proceed"].get("never").is_none(), "{v}");
+        assert_eq!(v["answers"]["exit"]["never"], true);
+        assert_eq!(serde_json::from_value::<FieldDecider>(v).unwrap(), d);
+    }
+
+    #[test]
+    fn stability_parses_exactly_its_names() {
+        for name in Stability::NAMES {
+            assert_eq!(Stability::parse(name).unwrap().as_str(), name);
+        }
+        for other in ["", "Stable", "beta"] {
+            assert_eq!(Stability::parse(other), None, "{other}");
+        }
     }
 
     #[test]

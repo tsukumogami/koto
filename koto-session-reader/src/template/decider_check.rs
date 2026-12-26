@@ -14,6 +14,8 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::decider::Stability;
+
 /// Byte budget a check compiles to when it declares none: the range the
 /// accuracy evidence behind the two proven criteria measured.
 pub const DEFAULT_CHECK_MAX_BYTES: u32 = 2560;
@@ -107,7 +109,9 @@ pub struct CheckCriterion {
     /// What the escape means.
     pub escape: String,
     pub threshold: f64,
-    pub mode: CheckMode,
+    /// Set on every criterion that names no level; absent on one that does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<CheckMode>,
     /// The rule in a sentence, handed back on a criterion's first failure
     /// in a visit (DESIGN-doc-rule-checks-m4.md, Decision 4). Never sent to
     /// the decider and never logged.
@@ -117,6 +121,10 @@ pub struct CheckCriterion {
     /// the visit. Never sent to the decider and never logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_text: Option<String>,
+    /// The level the author named; `None` when they named none, which koto
+    /// treats as experimental.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
 }
 
 /// Longest `summary`, in bytes.
@@ -197,7 +205,8 @@ pub struct DeciderCheckSpec {
     pub max_bytes: u32,
     /// The slice's label in the request.
     pub label: String,
-    /// In declaration order: criteria are consulted in this order.
+    /// The criteria that name no level, in declaration order. Read them
+    /// with the rest through [`DeciderCheckSpec::uses`].
     pub criteria: Vec<CheckCriterion>,
     /// Set when the extraction prints units, each graded on its own; absent
     /// for a check that grades its whole output as one slice, which then
@@ -226,9 +235,20 @@ pub struct DeciderCheckSpec {
     /// hash, likewise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_section: Option<String>,
+    /// The criteria whose author names a stability level, in declaration
+    /// order. They have their own key so that a koto that doesn't know
+    /// levels never blocks on one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levelled: Vec<CheckCriterion>,
 }
 
 impl DeciderCheckSpec {
+    /// Every criterion of the check, in the order they are consulted: those
+    /// that name no level, then those that do.
+    pub fn uses(&self) -> impl Iterator<Item = &CheckCriterion> {
+        self.criteria.iter().chain(&self.levelled)
+    }
+
     /// The declaration hash of `criterion` on this check, whose extraction
     /// command is `command` (see [`declaration_hash`]). The check's
     /// `max_units`, `unit_document` and `unit_section` are left out: none of
@@ -268,7 +288,7 @@ pub fn unit_caps(
     let bound = u64::from(MAX_UNIT_CONSULTATIONS_PER_STATE);
     let unit_mode = || checks.iter().filter(|(_, s)| s.units.is_some());
     let declared: u64 = unit_mode()
-        .filter_map(|(_, s)| s.max_units.map(|n| u64::from(n) * s.criteria.len() as u64))
+        .filter_map(|(_, s)| s.max_units.map(|n| u64::from(n) * s.uses().count() as u64))
         .sum();
     if declared > bound {
         return Err(format!(
@@ -284,7 +304,7 @@ pub fn unit_caps(
         .collect();
     let undeclared_criteria: u64 = unit_mode()
         .filter(|(_, s)| s.max_units.is_none())
-        .map(|(_, s)| s.criteria.len() as u64)
+        .map(|(_, s)| s.uses().count() as u64)
         .sum();
     let share = match (bound - declared).checked_div(undeclared_criteria) {
         // Nothing undeclared, or a check with no criteria, which
@@ -334,7 +354,7 @@ pub fn label_is_valid(label: &str) -> bool {
 /// budget and label, and, only for a check in unit mode, `units=jsonl`, so
 /// a check without units keeps the hash it had before units existed.
 ///
-/// Mode, threshold, `rule_ref`, `summary` and `rule_text` are left out, so
+/// Mode, level, threshold, `rule_ref`, `summary` and `rule_text` are left out, so
 /// changing them keeps the evidence gathered under the declaration; the two
 /// texts are never sent to the decider. The check's `max_units`,
 /// `unit_document` and `unit_section` aren't sent either, and aren't
@@ -359,6 +379,7 @@ pub fn declaration_hash(
         mode: _,
         summary: _,
         rule_text: _,
+        stability: _,
     } = criterion;
     let mut fingerprint = serde_json::json!({
         "rule_id": rule_id,
@@ -453,7 +474,7 @@ pub fn validate_spec(state: &str, gate: &str, spec: &DeciderCheckSpec) -> Result
             state, gate, spec.label, MAX_CHECK_LABEL_BYTES, DEFAULT_CHECK_LABEL
         ));
     }
-    if spec.criteria.is_empty() {
+    if spec.uses().next().is_none() {
         return Err(format!(
             "E-DECIDER-CHECK-FIELD: state {:?} check {:?}: a decider check needs at least one \
              criterion\n  \
@@ -462,7 +483,25 @@ pub fn validate_spec(state: &str, gate: &str, spec: &DeciderCheckSpec) -> Result
         ));
     }
     validate_unit_fields(state, gate, spec)?;
-    for c in &spec.criteria {
+    // The compiler writes each criterion in its place; a compiled template
+    // read back from the cache is held to it here.
+    let misplaced = spec
+        .criteria
+        .iter()
+        .find(|c| c.stability.is_some() || c.mode.is_none())
+        .or_else(|| {
+            spec.levelled
+                .iter()
+                .find(|c| c.stability.is_none() || c.mode.is_some())
+        });
+    if let Some(c) = misplaced {
+        return Err(format!(
+            "{}: a criterion carries either a mode under criteria or a stability under levelled\n  \
+             remedy: compile the template again",
+            at("E-CLASSIFIER-STABILITY", state, gate, &c.rule_id)
+        ));
+    }
+    for c in spec.uses() {
         if c.rule_id.trim().is_empty() || c.rule_id.len() > MAX_RULE_ID_BYTES {
             return Err(format!(
                 "E-DECIDER-CHECK-FIELD: state {:?} check {:?}: a criterion's rule_id must be \
@@ -549,9 +588,10 @@ mod tests {
             fail: "A comment restates the code.".into(),
             escape: "No comment, or can't tell.".into(),
             threshold: 0.9,
-            mode: CheckMode::Shadow,
+            mode: Some(CheckMode::Shadow),
             summary: None,
             rule_text: None,
+            stability: None,
         }
     }
 
@@ -564,6 +604,7 @@ mod tests {
             max_units: None,
             unit_document: None,
             unit_section: None,
+            levelled: Vec::new(),
         }
     }
 
@@ -583,6 +624,60 @@ mod tests {
         assert_ne!(with, without);
     }
 
+    /// `criterion()` as one that names `level`.
+    fn at_level(level: Stability) -> CheckCriterion {
+        CheckCriterion {
+            mode: None,
+            stability: Some(level),
+            ..criterion()
+        }
+    }
+
+    #[test]
+    fn declaration_hash_ignores_the_level() {
+        let hash = |c: &CheckCriterion| declaration_hash(c, "cmd", 2560, "artifact", None);
+        assert_eq!(hash(&criterion()), hash(&at_level(Stability::Stable)));
+    }
+
+    #[test]
+    fn a_criterion_with_a_level_is_kept_apart_and_counted() {
+        let mut s = spec();
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("levelled").is_none(), "{v}");
+        assert!(v["criteria"][0].get("stability").is_none(), "{v}");
+        s.levelled.push(at_level(Stability::Experimental));
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["levelled"][0]["stability"], "experimental");
+        assert!(v["levelled"][0].get("mode").is_none(), "{v}");
+        assert_eq!(s.uses().count(), 2);
+        assert!(validate_spec("st", "g", &s).is_ok());
+        // A check may hold nothing but criteria that name a level.
+        s.criteria.clear();
+        assert!(validate_spec("st", "g", &s).is_ok());
+        // The unit bound counts them.
+        s.units = Some(UnitsMode::Jsonl);
+        assert_eq!(caps(&[s.clone()]), Ok(vec![Some(32)]));
+        s.criteria.push(criterion());
+        assert_eq!(caps(&[s]), Ok(vec![Some(16)]));
+    }
+
+    #[test]
+    fn a_criterion_in_the_wrong_place_is_refused() {
+        let mut in_criteria = spec();
+        in_criteria.criteria = vec![at_level(Stability::Stable)];
+        let mut in_levelled = spec();
+        in_levelled.levelled = vec![criterion()];
+        let mut both = spec();
+        both.levelled = vec![CheckCriterion {
+            mode: Some(CheckMode::Veto),
+            ..at_level(Stability::Stable)
+        }];
+        for s in [in_criteria, in_levelled, both] {
+            let e = validate_spec("st", "g", &s).unwrap_err();
+            assert!(e.starts_with("E-CLASSIFIER-STABILITY"), "{e}");
+        }
+    }
+
     #[test]
     fn a_spec_without_units_serializes_without_the_key() {
         let v = serde_json::to_value(spec()).unwrap();
@@ -596,7 +691,7 @@ mod tests {
     fn declaration_hash_ignores_mode_threshold_and_rule_ref() {
         let base = declaration_hash(&criterion(), "cmd", 2560, "artifact", None);
         let mut c = criterion();
-        c.mode = CheckMode::Veto;
+        c.mode = Some(CheckMode::Veto);
         c.threshold = 0.95;
         c.rule_ref = "elsewhere".into();
         c.summary = Some("A sentence.".into());

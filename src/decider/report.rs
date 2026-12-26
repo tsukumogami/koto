@@ -46,6 +46,7 @@ use super::evaluate::{evaluate, EffectiveModes, FieldEvaluation, FieldOutcome};
 use super::ledger::{AnsweredRecord, ConsultedRecord, DirectedExitRecord, LedgerRecord};
 use super::record::{ConsultationOutcome, FieldConsultation};
 use super::request::{build_request, AssembledInputs, DeclaredField, DeclaredKind};
+use super::stability::declared_mode;
 use super::types::{Decider, DeciderError, ErrorClass, SettingOrigin};
 
 /// Fixture cases each declared value needs.
@@ -1387,7 +1388,10 @@ pub fn judge(input: &JudgeInput<'_>, results: Vec<CaseResult>) -> FixtureReport 
                 .decider
                 .answers
                 .get(v)
-                .map_or(DeciderMode::DEFAULT, |a| a.mode);
+                .map_or(DeciderMode::DEFAULT, |a| match field.decider.stability {
+                    Some(level) => declared_mode(level, a),
+                    None => a.mode.unwrap_or(DeciderMode::DEFAULT),
+                });
             FixtureValue {
                 value: v.clone(),
                 template_mode,
@@ -1758,6 +1762,7 @@ mod tests {
             (_, None, _) => Some(FieldOutcome::Escape),
         };
         let fc = FieldConsultation {
+            stability: None,
             declaration_hash: "h1".to_string(),
             modes: modes(false),
             probabilities: BTreeMap::new(),

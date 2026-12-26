@@ -84,7 +84,8 @@ fn client(stub: &DeciderStub) -> Box<dyn koto::decider::Decider> {
 fn answer(description: &str) -> DeciderAnswer {
     DeciderAnswer {
         description: description.to_string(),
-        mode: DeciderMode::Shadow,
+        mode: Some(DeciderMode::Shadow),
+        never: false,
         threshold: 0.9,
     }
 }
@@ -113,7 +114,9 @@ fn accepts() -> BTreeMap<String, FieldSchema> {
             required: true,
             values: vec!["proceed".to_string(), "exit".to_string()],
             description: "Is the item clear enough?".to_string(),
+            classifier: None,
             decider: Some(FieldDecider {
+                stability: None,
                 answers: enum_answers,
                 escape: Some(DeciderEscape {
                     value: "unclear".to_string(),
@@ -130,7 +133,9 @@ fn accepts() -> BTreeMap<String, FieldSchema> {
             required: true,
             values: vec![],
             description: "The change is ready to merge.".to_string(),
+            classifier: None,
             decider: Some(FieldDecider {
+                stability: None,
                 answers: bool_answers,
                 escape: None,
                 inputs: vec![input("plan"), input("diff_stat")],

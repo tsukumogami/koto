@@ -155,6 +155,10 @@ pub struct DeciderConfig {
     /// Mode from project config. Can only lower the effective mode.
     #[serde(skip)]
     pub project_mode: Option<String>,
+    /// `KOTO_CLASSIFIER_STABILITY` as given: how far uses that name a
+    /// stability level may go. No config file sets it.
+    #[serde(skip)]
+    pub classifier_stability: Option<String>,
     /// Layer `mode` came from (`User` or `Env`; `Default` when unset).
     #[serde(skip)]
     pub mode_origin: SettingOrigin,
@@ -195,6 +199,7 @@ impl std::fmt::Debug for DeciderConfig {
             )
             .field("timeout_ms", &self.timeout_ms)
             .field("project_mode", &self.project_mode)
+            .field("classifier_stability", &self.classifier_stability)
             .field("mode_origin", &self.mode_origin)
             .field("api_key_origin", &self.api_key_origin)
             .field("endpoint_origin", &self.endpoint_origin)

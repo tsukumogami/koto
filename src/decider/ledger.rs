@@ -388,6 +388,7 @@ mod tests {
 
     fn field(values: &[&str]) -> FieldConsultation {
         FieldConsultation {
+            stability: None,
             declaration_hash: "d".repeat(64),
             modes: values
                 .iter()

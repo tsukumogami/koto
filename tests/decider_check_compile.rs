@@ -130,7 +130,7 @@ fn two_checks_three_criteria_compile_with_defaults() {
     assert_eq!(spec.max_bytes, DEFAULT_CHECK_MAX_BYTES);
     assert_eq!(spec.max_bytes, 2560);
     assert_eq!(spec.label, DEFAULT_CHECK_LABEL);
-    assert_eq!(spec.criteria[0].mode, CheckMode::Shadow);
+    assert_eq!(spec.criteria[0].mode, Some(CheckMode::Shadow));
     assert_eq!(spec.criteria[0].threshold, 0.9);
 
     let other = state.gates["criteria"].decider_check.as_ref().unwrap();
@@ -154,7 +154,7 @@ fn explicit_mode_and_threshold_are_kept() {
         .as_ref()
         .unwrap()
         .criteria[0];
-    assert_eq!(c.mode, CheckMode::Veto);
+    assert_eq!(c.mode, Some(CheckMode::Veto));
     assert_eq!(c.threshold, 0.95);
 }
 

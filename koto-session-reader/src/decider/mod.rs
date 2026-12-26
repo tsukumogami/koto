@@ -7,6 +7,7 @@ pub mod check;
 pub mod evaluate;
 pub mod record;
 pub mod request;
+pub mod stability;
 pub mod types;
 
 pub use evaluate::{evaluate, EffectiveModes, Evaluation, FieldEvaluation, FieldOutcome};
@@ -18,6 +19,7 @@ pub use request::{
     build_request, declared_fields, AssembledInputs, BuildRequestError, DeclaredField,
     DeclaredKind, InputTextError,
 };
+pub use stability::{answer_mode, declared_mode, use_policy, ClassifierSetting, UsePolicy};
 pub use types::{
     Answer, AnswerOption, ApiKey, Decider, DeciderError, DecisionRequest, DecisionResponse,
     ErrorClass, GlobalMode, LabelledInput, Question, QuestionKind, SettingOrigin,

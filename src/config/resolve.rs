@@ -11,7 +11,7 @@ use super::session_env::{self, Origin};
 use super::trust;
 use super::validate::{check_decider_endpoint, DECIDER_TIMEOUT_DEFAULT_MS, DECIDER_TIMEOUT_MAX_MS};
 use super::{DeciderConfig, KotoConfig, RequestStoreConfig};
-use crate::decider::{ApiKey, GlobalMode, SettingOrigin};
+use crate::decider::{ApiKey, ClassifierSetting, GlobalMode, SettingOrigin};
 
 /// Override values for the `request_store` config block that come from
 /// outside the layered config files. Each `None` means "no override at
@@ -862,6 +862,9 @@ pub const DEFAULT_DECIDER_ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone
 
 /// Env var that sets the global decider mode.
 pub const ENV_DECIDER_MODE: &str = "KOTO_DECIDER";
+/// Env var that sets how far classifier uses that name a stability level may
+/// go: `none`, `stable` or `experimental`.
+pub const ENV_CLASSIFIER_STABILITY: &str = "KOTO_CLASSIFIER_STABILITY";
 /// Env var that supplies the decider API key.
 pub const ENV_DECIDER_API_KEY: &str = "KOTO_DECIDER_API_KEY";
 /// Env vars that supply koto's own secrets: the decider key and the cloud
@@ -956,7 +959,8 @@ pub fn merge_decider(target: &mut DeciderConfig, source: &DeciderConfig, layer: 
     }
 }
 
-/// Apply the `KOTO_DECIDER*` env overrides through `lookup`.
+/// Apply the `KOTO_DECIDER*` env overrides and `KOTO_CLASSIFIER_STABILITY`
+/// through `lookup`.
 ///
 /// A non-empty `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY`, or
 /// `KOTO_DECIDER_ENDPOINT` replaces the global mode, key, or endpoint from
@@ -972,6 +976,9 @@ where
     if let Some(v) = non_empty(ENV_DECIDER_MODE) {
         cfg.mode = Some(v);
         cfg.mode_origin = SettingOrigin::Env;
+    }
+    if let Some(v) = non_empty(ENV_CLASSIFIER_STABILITY) {
+        cfg.classifier_stability = Some(v);
     }
     if let Some(v) = non_empty(ENV_DECIDER_API_KEY) {
         cfg.api_key = Some(v);
@@ -989,6 +996,7 @@ where
 /// can't assemble settings that skip the endpoint or same-layer rules.
 #[derive(Debug, Clone)]
 pub struct DeciderSettings {
+    classifier: ClassifierSetting,
     mode: GlobalMode,
     user_mode: GlobalMode,
     project_mode: Option<GlobalMode>,
@@ -1002,13 +1010,14 @@ pub struct DeciderSettings {
 impl DeciderSettings {
     /// Whether the user is opted in to decider consultations.
     ///
-    /// True only when the effective global mode (after the project
-    /// minimum) is `shadow` or `auto`, a key is present, the endpoint
+    /// True only when something may be asked (the effective global mode,
+    /// after the project minimum, is `shadow` or `auto`, or the classifier
+    /// setting isn't `none`), a key is present, the endpoint
     /// parsed and passed the scheme, loopback, and userinfo rules, and the
     /// endpoint comes from the key's own layer or is the built-in default.
     /// Reads only fields on `self`: no env or file access.
     pub fn opted_in(&self) -> bool {
-        if self.mode == GlobalMode::Off {
+        if self.mode == GlobalMode::Off && self.classifier == ClassifierSetting::None {
             return false;
         }
         if self.api_key.is_none() {
@@ -1019,6 +1028,12 @@ impl DeciderSettings {
             None => false,
         };
         endpoint_ok && same_layer(self.api_key_origin, self.endpoint_origin)
+    }
+
+    /// How far uses that name a stability level may go. The older modes
+    /// govern the uses that name none.
+    pub fn classifier(&self) -> ClassifierSetting {
+        self.classifier
     }
 
     /// Effective global mode: the minimum of the user-level and project
@@ -1120,6 +1135,10 @@ fn mode_warning(source: &str, raw: &str) -> String {
 /// and every warning (load-time ones included) for the caller to print.
 /// No warning contains the key or endpoint userinfo.
 ///
+/// - The classifier setting is `KOTO_CLASSIFIER_STABILITY`, default `stable`;
+///   an unrecognized value is `none` with a warning. A global or project mode
+///   that is set can only lower it: `auto` to `stable`, any other to `none`.
+///   When the variable itself comes to `none`, the global mode is `off` too.
 /// - The global mode is `KOTO_DECIDER` or user `decider.mode`, default
 ///   `off`; an unrecognized value is `off` with a warning.
 /// - The effective mode is the minimum of the global and project modes;
@@ -1127,9 +1146,23 @@ fn mode_warning(source: &str, raw: &str) -> String {
 /// - The timeout defaults to 2000 ms, is capped at 10000 ms, and falls
 ///   back to 2000 ms on zero or a negative value, each with a warning.
 /// - Endpoint and same-layer problems warn only when they're what stands
-///   between the user and opt-in (mode not `off` and a key present).
+///   between the user and opt-in (something may be asked and a key is
+///   present).
 pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
     let mut warnings = cfg.warnings.clone();
+
+    // The setting for uses that name a level.
+    let named = match cfg.classifier_stability.as_deref() {
+        None => ClassifierSetting::DEFAULT,
+        Some(raw) => ClassifierSetting::parse(raw.trim()).unwrap_or_else(|| {
+            warnings.push(format!(
+                "{}: not one of {}; the classifier is off",
+                ENV_CLASSIFIER_STABILITY,
+                ClassifierSetting::NAMES.join(", ")
+            ));
+            ClassifierSetting::None
+        }),
+    };
 
     // Global mode.
     let global = match &cfg.mode {
@@ -1152,6 +1185,21 @@ pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
             GlobalMode::Off
         })
     });
+    // An older mode someone set never lets a use that names a level go
+    // further than that mode's own word did, and `none` stops every use.
+    let limit = |mode: GlobalMode| match mode {
+        GlobalMode::Auto => ClassifierSetting::Stable,
+        GlobalMode::Shadow | GlobalMode::Off => ClassifierSetting::None,
+    };
+    let classifier = [cfg.mode.as_ref().map(|_| global), project_mode]
+        .into_iter()
+        .flatten()
+        .map(limit)
+        .fold(named, ClassifierSetting::min);
+    let global = match named {
+        ClassifierSetting::None => GlobalMode::Off,
+        _ => global,
+    };
     let mode = crate::engine::decider::effective_global_mode(global, project_mode);
 
     // Timeout.
@@ -1211,7 +1259,8 @@ pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
         }
     };
 
-    let wants_consult = mode != GlobalMode::Off && api_key.is_some();
+    let wants_consult =
+        (mode != GlobalMode::Off || classifier != ClassifierSetting::None) && api_key.is_some();
     if wants_consult {
         if let Some(e) = &endpoint_err {
             warnings.push(format!(
@@ -1232,6 +1281,7 @@ pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
 
     (
         DeciderSettings {
+            classifier,
             mode,
             user_mode: global,
             project_mode,
@@ -2135,13 +2185,72 @@ mod tests {
         // ---- mode -----------------------------------------------------------
 
         #[test]
-        fn mode_defaults_off_so_a_key_alone_does_not_opt_in() {
-            let (s, w) = resolve(&format!("[decider]\napi_key = \"{}\"\n", KEY), "", &[]);
-            assert_eq!(s.mode(), GlobalMode::Off);
+        fn a_key_alone_opts_in_for_stable_uses_and_leaves_the_older_mode_off() {
+            let user = format!("[decider]\napi_key = \"{}\"\n", KEY);
+            let key: &[(&str, &str)] = &[("KOTO_DECIDER_API_KEY", KEY)];
+            for (user, env) in [(user.as_str(), &[][..]), ("", key)] {
+                let (s, w) = resolve(user, "", env);
+                assert_eq!(s.classifier(), ClassifierSetting::Stable);
+                assert_eq!(s.mode(), GlobalMode::Off);
+                assert!(s.opted_in());
+                assert!(w.is_empty(), "{w:?}");
+            }
+            let (s, _) = resolve("", "", &[]);
+            assert!(!s.opted_in(), "no key");
+        }
+
+        #[test]
+        fn an_older_mode_only_lowers_the_classifier_setting() {
+            use ClassifierSetting as C;
+            // KOTO_CLASSIFIER_STABILITY, KOTO_DECIDER, the project's mode,
+            // and the setting and mode that come of them.
+            let rows = [
+                ("", "", "", C::Stable, GlobalMode::Off),
+                ("experimental", "", "", C::Experimental, GlobalMode::Off),
+                ("none", "", "", C::None, GlobalMode::Off),
+                ("none", "auto", "", C::None, GlobalMode::Off),
+                ("", "auto", "", C::Stable, GlobalMode::Auto),
+                ("experimental", "auto", "", C::Stable, GlobalMode::Auto),
+                ("", "shadow", "", C::None, GlobalMode::Shadow),
+                ("stable", "off", "", C::None, GlobalMode::Off),
+                ("", "", "auto", C::Stable, GlobalMode::Off),
+                ("experimental", "", "shadow", C::None, GlobalMode::Off),
+                ("", "auto", "off", C::None, GlobalMode::Off),
+            ];
+            for (named, old, project, classifier, mode) in rows {
+                let project = match project {
+                    "" => String::new(),
+                    m => format!("[decider]\nmode = \"{m}\"\n"),
+                };
+                let env = [
+                    ("KOTO_CLASSIFIER_STABILITY", named),
+                    ("KOTO_DECIDER", old),
+                    ("KOTO_DECIDER_API_KEY", KEY),
+                ];
+                let (s, w) = resolve("", &project, &env);
+                let row = format!("{named:?} {old:?} {project:?}");
+                assert_eq!(s.classifier(), classifier, "{row}");
+                assert_eq!(s.mode(), mode, "{row}");
+                let asks = classifier != C::None || mode != GlobalMode::Off;
+                assert_eq!(s.opted_in(), asks, "{row}");
+                assert!(w.is_empty(), "{row}: {w:?}");
+            }
+        }
+
+        #[test]
+        fn an_unknown_classifier_setting_is_none_with_one_warning() {
+            let env = [
+                ("KOTO_CLASSIFIER_STABILITY", "bogus-7f"),
+                ("KOTO_DECIDER", "auto"),
+                ("KOTO_DECIDER_API_KEY", KEY),
+            ];
+            let (s, w) = resolve("", "", &env);
+            assert_eq!(s.classifier(), ClassifierSetting::None);
             assert!(!s.opted_in());
-            assert!(w.is_empty(), "{w:?}");
-            let (s, _) = resolve("", "", &[("KOTO_DECIDER_API_KEY", KEY)]);
-            assert!(!s.opted_in());
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("KOTO_CLASSIFIER_STABILITY"), "{w:?}");
+            assert!(w[0].contains("none, stable, experimental"), "{w:?}");
+            assert!(!w[0].contains("bogus-7f"), "{w:?}");
         }
 
         #[test]

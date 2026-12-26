@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use super::decider::{
     DeciderAnswer, DeciderEscape, DeciderInput, DeciderInputSource, DeciderMode, FieldDecider,
-    DEFAULT_MAX_BYTES, DEFAULT_THRESHOLD,
+    Stability, DEFAULT_MAX_BYTES, DEFAULT_THRESHOLD,
 };
 use super::types::ValidateTemplate;
 use super::types::{
@@ -429,6 +429,10 @@ struct SourceFieldSchema {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SourceDecider {
+    /// The author's level, read as any value so that an empty or misspelled
+    /// one fails with its own code. `Some` whenever the key is written.
+    #[serde(default, deserialize_with = "present_as_some")]
+    stability: Option<serde_yaml_ng::Value>,
     #[serde(default)]
     answers: SourceDeciderAnswers,
     /// `Some` whenever the key is written at all, even as `escape: ~`, so a
@@ -548,12 +552,28 @@ where
     Ok(Some(Option::<T>::deserialize(d)?.unwrap_or_default()))
 }
 
+/// Read a use's `stability`; `at` names the use in the message.
+fn parse_stability(at: &str, value: &serde_yaml_ng::Value) -> anyhow::Result<Stability> {
+    value.as_str().and_then(Stability::parse).ok_or_else(|| {
+        anyhow!(
+            "validation error: E-CLASSIFIER-STABILITY: {}: stability must be one of {}, found \
+             {:?}\n  \
+             remedy: write stable to let its answers act, or experimental to keep them from acting",
+            at,
+            Stability::NAMES.join(", "),
+            value
+        )
+    })
+}
+
 /// Lower a source `decider` block, resolving every default.
 ///
-/// Only the two rules the compiled types can't represent fail here: an unknown
+/// Only the rules the compiled types can't represent fail here: an unknown
 /// mode string (`E-DECIDER-MODE`) and an input naming both or neither of
 /// `context` and `var` (`E-DECIDER-INPUT`), plus a duplicated answer key
-/// (`E-DECIDER-ANSWERS`), which a map can't hold. Everything else is checked
+/// (`E-DECIDER-ANSWERS`), which a map can't hold, and an unknown `stability`
+/// or a mode other than `never` beside one (`E-CLASSIFIER-STABILITY`).
+/// Everything else is checked
 /// on the compiled form by `CompiledTemplate::validate`, so a compiled
 /// template loaded from the cache gets the same checks.
 fn lower_decider(
@@ -561,6 +581,11 @@ fn lower_decider(
     field_name: &str,
     source: &SourceDecider,
 ) -> anyhow::Result<FieldDecider> {
+    let stability = source
+        .stability
+        .as_ref()
+        .map(|v| parse_stability(&format!("state {:?} field {:?}", state_name, field_name), v))
+        .transpose()?;
     let mut answers: BTreeMap<String, DeciderAnswer> = BTreeMap::new();
     for (value, sa) in &source.answers.0 {
         let mode = match &sa.mode {
@@ -579,10 +604,22 @@ fn lower_decider(
                 )
             })?,
         };
+        if stability.is_some() && sa.mode.is_some() && mode != DeciderMode::Never {
+            return Err(anyhow!(
+                "validation error: E-CLASSIFIER-STABILITY: state {:?} field {:?} value {:?}: \
+                 mode {} beside a stability; the level decides whether answers act\n  \
+                 remedy: remove the mode, or write never for an answer that must not act",
+                state_name,
+                field_name,
+                value,
+                mode
+            ));
+        }
         let lowered = DeciderAnswer {
             description: sa.description.clone(),
-            mode,
+            mode: stability.is_none().then_some(mode),
             threshold: sa.threshold.unwrap_or(DEFAULT_THRESHOLD),
+            never: stability.is_some() && mode == DeciderMode::Never,
         };
         if answers.insert(value.clone(), lowered).is_some() {
             return Err(anyhow!(
@@ -627,6 +664,7 @@ fn lower_decider(
     }
 
     Ok(FieldDecider {
+        stability,
         answers,
         escape: source.escape.as_ref().map(|e| DeciderEscape {
             value: e.value.clone(),
@@ -762,6 +800,7 @@ const SOURCE_CRITERION_KEYS: &[&str] = &[
     "mode",
     "summary",
     "rule_text",
+    "stability",
 ];
 
 /// Compile a YAML/Markdown template source file to a FormatVersion=1 CompiledTemplate.
@@ -834,11 +873,15 @@ pub fn compile(source_path: &Path, strict: bool) -> anyhow::Result<CompiledTempl
             } else {
                 let mut fields = BTreeMap::new();
                 for (k, v) in &source_state.accepts {
-                    let decider = v
+                    // A question that names a level gets its own key, which
+                    // a koto that doesn't know levels never acts on.
+                    let (classifier, decider) = v
                         .decider
                         .as_ref()
                         .map(|d| lower_decider(state_name, k, d))
-                        .transpose()?;
+                        .transpose()?
+                        .into_iter()
+                        .partition::<Vec<_>, _>(|d| d.stability.is_some());
                     fields.insert(
                         k.clone(),
                         FieldSchema {
@@ -846,7 +889,8 @@ pub fn compile(source_path: &Path, strict: bool) -> anyhow::Result<CompiledTempl
                             required: v.required,
                             values: v.values.clone(),
                             description: v.description.clone(),
-                            decider,
+                            decider: decider.into_iter().next(),
+                            classifier: classifier.into_iter().next(),
                         },
                     );
                 }
@@ -1665,6 +1709,8 @@ fn compile_decider_check(
     let unit_document = unit_label("unit_document", &source.unit_document)?;
     let unit_section = unit_label("unit_section", &source.unit_section)?;
     let mut criteria = Vec::new();
+    // Those that name a level.
+    let mut levelled = Vec::new();
     match &source.criteria {
         None => {}
         Some(serde_yaml_ng::Value::Mapping(map)) => {
@@ -1764,7 +1810,29 @@ fn compile_decider_check(
                         ))
                     }
                 };
-                criteria.push(CheckCriterion {
+                let stability = fields
+                    .get("stability")
+                    .map(|v| {
+                        let at = format!("state {:?} check {:?}{}", state_name, gate_name, at);
+                        parse_stability(&at, v)
+                    })
+                    .transpose()?;
+                if stability.is_some() && fields.contains_key("mode") {
+                    return Err(err(
+                        "E-CLASSIFIER-STABILITY",
+                        format!(
+                            "{}: mode beside a stability; the level decides whether a fail blocks",
+                            at
+                        ),
+                        "remove the mode",
+                    ));
+                }
+                let place = if stability.is_some() {
+                    &mut levelled
+                } else {
+                    &mut criteria
+                };
+                place.push(CheckCriterion {
                     rule_id,
                     rule_ref,
                     question,
@@ -1772,9 +1840,10 @@ fn compile_decider_check(
                     fail,
                     escape,
                     threshold,
-                    mode,
+                    mode: stability.is_none().then_some(mode),
                     summary,
                     rule_text,
+                    stability,
                 });
             }
         }
@@ -1811,6 +1880,7 @@ fn compile_decider_check(
             max_units,
             unit_document,
             unit_section,
+            levelled,
         }),
         not_ready_exit_codes: Vec::new(),
     })

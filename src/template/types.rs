@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use regex::Regex;
 
-use super::decider::{DeciderInputSource, DeciderMode, FieldDecider, MAX_THRESHOLD, MIN_THRESHOLD};
+use super::decider::{
+    DeciderInputSource, DeciderMode, FieldDecider, Stability, MAX_THRESHOLD, MIN_THRESHOLD,
+};
 pub use super::validate::{PassEnvWarnings, ValidateTemplate, ValidateVocabulary};
 use super::validate::{ValidateRouting, ValidateSteps};
 
@@ -135,6 +137,53 @@ fn validate_capture_allow_empty(state_name: &str, state: &TemplateState) -> Resu
     }
 }
 
+/// The level rules over one state's questions (`E-CLASSIFIER-STABILITY`):
+/// each question's compiled form matches the key it is under, and a stable
+/// question shares its state with stable ones only, since one request
+/// carries every question koto asks on a state.
+fn validate_levels(
+    state_name: &str,
+    declared: &[(&String, &FieldSchema, &FieldDecider)],
+) -> Result<(), String> {
+    for (field_name, schema, decider) in declared {
+        let one_form = schema.decider.is_none() || schema.classifier.is_none();
+        let levelled = schema.classifier.is_some();
+        let consistent = decider.stability.is_some() == levelled
+            && decider
+                .answers
+                .values()
+                .all(|a| a.mode.is_none() == levelled && (levelled || !a.never));
+        if !(one_form && consistent) {
+            return Err(format!(
+                "E-CLASSIFIER-STABILITY: state {:?} field {:?}: a question carries either its \
+                 modes under decider or a stability under classifier\n  \
+                 remedy: compile the template again",
+                state_name, field_name
+            ));
+        }
+    }
+    let of = |stable: bool| {
+        declared
+            .iter()
+            .find(|(_, _, d)| (d.stability == Some(Stability::Stable)) == stable)
+    };
+    if let (Some((stable, _, _)), Some((other, _, d))) = (of(true), of(false)) {
+        return Err(format!(
+            "E-CLASSIFIER-STABILITY: state {:?}: field {:?} is stable and field {:?} {}; a state \
+             with a stable question holds only stable ones\n  \
+             remedy: give both the same stability, or move one to another state",
+            state_name,
+            stable,
+            other,
+            match d.stability {
+                Some(level) => format!("is {}", level.as_str()),
+                None => "names no stability".to_string(),
+            }
+        ));
+    }
+    Ok(())
+}
+
 /// The per-state decider-check rules: at most
 /// [`MAX_CRITERIA_PER_STATE`](super::decider_check::MAX_CRITERIA_PER_STATE)
 /// criteria across the state's checks, unit-mode caps within
@@ -154,7 +203,7 @@ fn validate_state_decider_checks(state_name: &str, state: &TemplateState) -> Res
     if checks.is_empty() {
         return Ok(());
     }
-    let total: usize = checks.iter().map(|(_, s)| s.criteria.len()).sum();
+    let total: usize = checks.iter().map(|(_, s)| s.uses().count()).sum();
     if total > MAX_CRITERIA_PER_STATE {
         return Err(format!(
             "E-DECIDER-CHECK-LIMIT: state {:?}: declares {} criteria across its decider checks; \
@@ -170,7 +219,7 @@ fn validate_state_decider_checks(state_name: &str, state: &TemplateState) -> Res
     super::decider_check::unit_caps(state_name, &named)?;
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for (gate_name, spec) in &checks {
-        for c in &spec.criteria {
+        for c in spec.uses() {
             if let Some(first) = seen.insert(c.rule_id.as_str(), gate_name.as_str()) {
                 return Err(format!(
                     "E-DECIDER-CHECK-DUPLICATE: state {:?} check {:?} criterion {:?}: the \
@@ -1353,11 +1402,12 @@ impl ValidateSteps for CompiledTemplate {
         };
         let declared: Vec<(&String, &FieldSchema, &FieldDecider)> = accepts
             .iter()
-            .filter_map(|(name, schema)| schema.decider.as_ref().map(|d| (name, schema, d)))
+            .filter_map(|(name, schema)| schema.question().map(|d| (name, schema, d)))
             .collect();
         if declared.is_empty() {
             return Ok(());
         }
+        validate_levels(state_name, &declared)?;
 
         // Context keys a gate anywhere in the template names. A declaration's
         // context input must be one of them: the compiler can't see what a
@@ -1656,7 +1706,7 @@ impl ValidateSteps for CompiledTemplate {
 
         // E-DECIDER-SIBLING-REQUIRED
         for (sibling, schema) in accepts {
-            if schema.required && schema.decider.is_none() {
+            if schema.required && schema.question().is_none() {
                 return Err(format!(
                     "E-DECIDER-SIBLING-REQUIRED: state {:?} field {:?}: the state declares a \
                      decider on {:?}, but {:?} is also required and has no decider, so a \
@@ -1689,10 +1739,21 @@ impl ValidateSteps for CompiledTemplate {
             }
 
             // E-DECIDER-FLOOR
+            // Whatever may act: an `auto` answer, or a stable question's
+            // answer that isn't marked never.
             for (value, answer) in &decider.answers {
-                if answer.mode != DeciderMode::Auto {
-                    continue;
-                }
+                let (acting, remedy) = match decider.stability {
+                    None if answer.mode == Some(DeciderMode::Auto) => (
+                        "mode auto is",
+                        "set this value's mode to shadow or never; an auto answer",
+                    ),
+                    Some(Stability::Stable) if !answer.is_never() => (
+                        "a stable answer that may act is",
+                        "set this value's mode to never, or call the question experimental; an \
+                         answer that acts",
+                    ),
+                    _ => continue,
+                };
                 let violations = self.floor_violations(state_name, field_name, value);
                 if let Some(first) = violations.first() {
                     let all: Vec<String> = violations
@@ -1700,21 +1761,23 @@ impl ValidateSteps for CompiledTemplate {
                         .map(|v| format!("transition to {:?}: {}", v.target, v.kind.describe()))
                         .collect();
                     return Err(format!(
-                        "E-DECIDER-FLOOR: state {:?} field {:?} value {:?}: mode auto is not \
+                        "E-DECIDER-FLOOR: state {:?} field {:?} value {:?}: {} not \
                          allowed on the transition to {:?}: {}{}\n  \
-                         remedy: set this value's mode to shadow or never; an auto answer can't \
+                         remedy: {} can't \
                          route to a terminal state, to a state whose default_action requires \
                          confirmation, or along a when clause that tests a gate",
                         state_name,
                         field_name,
                         value,
+                        acting,
                         first.target,
                         first.kind.describe(),
                         if all.len() > 1 {
                             format!(" (all violations: {})", all.join("; "))
                         } else {
                             String::new()
-                        }
+                        },
+                        remedy
                     ));
                 }
             }
@@ -2730,6 +2793,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2904,6 +2968,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2931,6 +2996,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2958,6 +3024,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2978,6 +3045,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3023,6 +3091,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         accepts.insert(
@@ -3033,6 +3102,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3093,6 +3163,7 @@ mod tests {
                 values: vec!["proceed".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3153,6 +3224,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3211,6 +3283,7 @@ mod tests {
                 values: vec!["proceed".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         accepts.insert(
@@ -3221,6 +3294,7 @@ mod tests {
                 values: vec!["high".to_string(), "low".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3261,6 +3335,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3295,6 +3370,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -4753,6 +4829,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5063,6 +5140,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5380,6 +5458,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5401,6 +5480,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5502,6 +5582,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let mut gates: BTreeMap<String, Gate> = BTreeMap::new();
@@ -5697,6 +5778,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let mut gates2: BTreeMap<String, Gate> = BTreeMap::new();
@@ -6010,6 +6092,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let failed = TemplateState {
@@ -6220,6 +6303,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -6286,6 +6370,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);

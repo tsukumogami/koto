@@ -276,7 +276,7 @@ pub fn handle_answer(backend: &crate::session::Backend, args: AnswerArgs) -> Res
         .and_then(|s| s.gates.get(&gate))
         .filter(|g| g.gate_type == GATE_TYPE_DECIDER_CHECK)
         .and_then(|g| g.decider_check.as_ref())
-        .filter(|spec| spec.criteria.iter().any(|c| c.rule_id == criterion));
+        .filter(|spec| spec.uses().any(|c| c.rule_id == criterion));
     let Some(spec) = spec else {
         refuse(
             UNKNOWN_CRITERION,

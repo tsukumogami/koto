@@ -234,8 +234,8 @@ fn declared_fixture_compiles_with_enum_and_boolean_declarations() {
     assert_eq!(d.escape.as_ref().unwrap().value, "unclear");
     assert!(!verdict.values.contains(&"unclear".to_string()));
     assert_eq!(d.answers["proceed"].threshold, 0.92);
-    assert_eq!(d.answers["proceed"].mode, DeciderMode::Shadow);
-    assert_eq!(d.answers["exit"].mode, DeciderMode::Never);
+    assert_eq!(d.answers["proceed"].mode, Some(DeciderMode::Shadow));
+    assert_eq!(d.answers["exit"].mode, Some(DeciderMode::Never));
     assert_eq!(d.answers["exit"].threshold, DEFAULT_THRESHOLD);
     assert_eq!(
         d.inputs[0].source,
@@ -257,7 +257,7 @@ fn declared_fixture_compiles_with_enum_and_boolean_declarations() {
         vec!["false", "true"],
         "bare true:/false: keys lower to strings"
     );
-    assert_eq!(d.answers["false"].mode, DeciderMode::Auto);
+    assert_eq!(d.answers["false"].mode, Some(DeciderMode::Auto));
     assert_eq!(
         d.inputs[0].source,
         DeciderInputSource::Var("CHANGED_FILES".into()),
@@ -273,7 +273,7 @@ fn defaults_resolve_at_compile_time() {
         .clone()
         .unwrap();
     for a in d.answers.values() {
-        assert_eq!(a.mode, DeciderMode::Shadow);
+        assert_eq!(a.mode, Some(DeciderMode::Shadow));
         assert_eq!(a.threshold, 0.9);
     }
     for i in &d.inputs {

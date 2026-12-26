@@ -47,6 +47,7 @@ mod tests {
                 values: vec!["build".to_string(), "investigate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 

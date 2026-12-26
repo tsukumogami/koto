@@ -417,6 +417,20 @@ pub struct FieldSchema {
     /// `src/template/decider.rs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decider: Option<FieldDecider>,
+    /// Compiled question whose author names a stability level. It has its
+    /// own key so that a koto that doesn't know levels finds no `decider`
+    /// here and never acts on it. Read it through [`FieldSchema::question`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<FieldDecider>,
+}
+
+impl FieldSchema {
+    /// The classifier question on this field, whether its author names a
+    /// level or not (`FieldDecider::stability` says which). Everything but
+    /// the compiled form's own validation reads a question through here.
+    pub fn question(&self) -> Option<&FieldDecider> {
+        self.classifier.as_ref().or(self.decider.as_ref())
+    }
 }
 
 /// A gate declaration in a compiled template state.

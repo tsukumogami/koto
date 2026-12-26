@@ -87,7 +87,8 @@
 //!   provider, model, outcome, token counts and timings, the field count,
 //!   an `input_unavailable` consultation's reason and its input's label
 //!   and size, and, for a consultation of one field, that field's name,
-//!   the decider's answer, its mode and whether it met its threshold.
+//!   the decider's answer, its mode, whether it met its threshold and the
+//!   stability level its author named, if any.
 //! - `decider_field`: for a consultation of several fields, one per field
 //!   after its `decider_consulted`, with those answer keys and the
 //!   consultation's `koto.seq` as `koto.decider.consulted_seq`.
@@ -1528,6 +1529,10 @@ fn with_field(
         .name("koto.decider.answer", Some(answer.as_str()))
         .name("koto.decider.mode", mode.map(|m| m.as_str()))
         .opt_flag("koto.decider.threshold_met", threshold_met)
+        .name(
+            "koto.classifier.stability",
+            fc.stability.map(|s| s.as_str()),
+        )
 }
 
 /// Whether a payload writes records that pair it with an earlier event in

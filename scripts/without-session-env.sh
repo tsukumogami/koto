@@ -5,7 +5,7 @@
 # KOTO_AUTHORITY. It also removes the calling session's identity and settings:
 # CLAUDE_CODE_SESSION_ID, KOTO_WORKFLOWS_DIR, KOTO_TICK_SESSION,
 # KOTO_WORKFLOWS_HOST_SESSION and the decider's KOTO_DECIDER,
-# KOTO_DECIDER_API_KEY and KOTO_DECIDER_ENDPOINT.
+# KOTO_DECIDER_API_KEY, KOTO_DECIDER_ENDPOINT and KOTO_CLASSIFIER_STABILITY.
 # That is the environment hosted CI gives a suite.
 #
 # Every command in .claude/shirabe-extensions/verification-map.json runs
@@ -24,7 +24,8 @@
 # KOTO_WORKFLOWS_DIR, where koto's /workflows renderer writes. koto sets
 # KOTO_TICK_SESSION on the commands a gate starts, and `koto workflows
 # publish` falls back to KOTO_WORKFLOWS_HOST_SESSION. The decider names are
-# removed together, since the mode, not the key alone, turns the decider on.
+# removed together: a key turns the decider on, and the two settings say how far
+# it may go.
 #
 # Only CLAUDE_CODE_SESSION_ID is removed among the CLAUDE_* names: it is the
 # only one koto reads, and others, such as CLAUDE_PLUGIN_ROOT, may be what a
@@ -63,7 +64,8 @@ session_names() {
       KOTO_SESSIONS_BASE | KOTO_SESSION_* | KOTO_ANCHOR | KOTO_DISPATCHER_ANCHOR | \
         KOTO_DISPATCHER_PREFIX | KOTO_AUTHORITY | \
         CLAUDE_CODE_SESSION_ID | KOTO_WORKFLOWS_DIR | KOTO_TICK_SESSION | KOTO_WORKFLOWS_HOST_SESSION | \
-        KOTO_DECIDER | KOTO_DECIDER_API_KEY | KOTO_DECIDER_ENDPOINT)
+        KOTO_DECIDER | KOTO_DECIDER_API_KEY | KOTO_DECIDER_ENDPOINT | \
+        KOTO_CLASSIFIER_STABILITY)
         printf '%s\n' "${entry%%=*}"
         ;;
     esac

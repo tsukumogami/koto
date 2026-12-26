@@ -235,6 +235,7 @@ impl Harness {
         cmd.env_remove("AWS_ACCESS_KEY_ID");
         cmd.env_remove("AWS_SECRET_ACCESS_KEY");
         cmd.env_remove("KOTO_DECIDER");
+        cmd.env_remove("KOTO_CLASSIFIER_STABILITY");
         cmd.env_remove("KOTO_DECIDER_API_KEY");
         cmd.env_remove("KOTO_DECIDER_ENDPOINT");
         // Template commands that call `koto` reach this build.
@@ -242,6 +243,15 @@ impl Harness {
         let bin_dir = koto_bin.parent().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         cmd.env("PATH", format!("{}:{}", bin_dir.display(), path));
+        cmd
+    }
+
+    /// A `koto` command with only the key and the endpoint, pointed at the
+    /// stub: no setting says how far the classifier may go.
+    pub fn koto_key(&self) -> Command {
+        let mut cmd = self.koto();
+        cmd.env("KOTO_DECIDER_API_KEY", KEY);
+        cmd.env("KOTO_DECIDER_ENDPOINT", self.stub.url());
         cmd
     }
 

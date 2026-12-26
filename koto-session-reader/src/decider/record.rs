@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::template::decider::DeciderMode;
+use crate::template::decider::{DeciderMode, Stability};
 
 use super::evaluate::{FieldEvaluation, FieldOutcome};
 use super::types::{ErrorClass, SettingOrigin};
@@ -114,6 +114,10 @@ pub struct FieldConsultation {
     /// The field's outcome. Absent when the provider gave no usable answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<FieldOutcome>,
+    /// The level the field's author named. Absent when they named none, and
+    /// on records written before levels existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
 }
 
 impl FieldConsultation {
@@ -129,6 +133,7 @@ impl FieldConsultation {
             threshold: None,
             at_threshold: false,
             outcome: None,
+            stability: None,
         }
     }
 
@@ -153,7 +158,14 @@ impl FieldConsultation {
             threshold: eval.threshold,
             at_threshold: eval.at_threshold,
             outcome: Some(eval.outcome),
+            stability: None,
         }
+    }
+
+    /// This record with the level the field's author named.
+    pub fn at_level(mut self, stability: Option<Stability>) -> Self {
+        self.stability = stability;
+        self
     }
 }
 
@@ -293,6 +305,17 @@ mod tests {
         assert!(v["fields"]["verdict"].get("probabilities").is_none());
         let back: DeciderConsultation = serde_json::from_value(v).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn a_field_carries_its_level_only_when_its_author_named_one() {
+        let f = || FieldConsultation::unevaluated("h".to_string(), BTreeMap::new());
+        let v = serde_json::to_value(f()).unwrap();
+        assert!(v.get("stability").is_none(), "{v}");
+        let read: FieldConsultation = serde_json::from_value(v).unwrap();
+        assert_eq!(read.stability, None);
+        let v = serde_json::to_value(f().at_level(Some(Stability::Stable))).unwrap();
+        assert_eq!(v["stability"], "stable");
     }
 
     #[test]

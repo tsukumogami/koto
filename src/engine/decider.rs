@@ -22,6 +22,7 @@ use crate::decider::record::{
     ConsultationOutcome, DeciderConsultation, FieldConsultation, UnavailableInput,
 };
 use crate::decider::request::{declared_fields, DeclaredField};
+use crate::decider::stability::{answer_mode, use_policy, ClassifierSetting, UsePolicy};
 use crate::decider::types::{
     DeciderError, DecisionResponse, GlobalMode, SettingOrigin, UsageTally,
 };
@@ -29,7 +30,7 @@ use crate::engine::advance::{conditional_match_indices, AdvanceError};
 use crate::engine::evidence::validate_evidence;
 use crate::engine::persistence::{any_entry_index, derive_state_from_log};
 use crate::engine::types::{Event, EventPayload};
-use crate::template::decider::{declaration_hash, DeciderMode};
+use crate::template::decider::{declaration_hash, DeciderAnswer, DeciderMode, FieldDecider};
 use crate::template::types::{CompiledTemplate, TemplateState};
 
 /// Most consultations one `koto next` makes. Consultations that ended at
@@ -95,9 +96,12 @@ pub fn effective_global_mode(user: GlobalMode, project: Option<GlobalMode>) -> G
     }
 }
 
-/// The user and project modes a port consults under.
+/// The settings a port consults under: the classifier setting for the uses
+/// that name a level, the user and project modes for those that name none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeciderPolicy {
+    /// How far uses that name a level may go.
+    pub setting: ClassifierSetting,
     /// `KOTO_DECIDER` or user `decider.mode`.
     pub user: GlobalMode,
     /// Project `decider.mode`; `None` when the project sets none.
@@ -107,14 +111,31 @@ pub struct DeciderPolicy {
 impl DeciderPolicy {
     pub fn from_settings(settings: &DeciderSettings) -> Self {
         DeciderPolicy {
+            setting: settings.classifier(),
             user: settings.user_mode(),
             project: settings.project_mode(),
         }
     }
 
-    /// [`effective_mode`] for a template value under this policy.
-    pub fn mode_for(&self, template: DeciderMode) -> DeciderMode {
-        effective_mode(self.user, self.project, template)
+    /// The mode `answer`, one of `question`'s, is evaluated in. A question
+    /// that names a level never follows the user and project modes.
+    pub fn mode_for(&self, question: &FieldDecider, answer: &DeciderAnswer) -> DeciderMode {
+        match question.stability {
+            Some(level) => answer_mode(use_policy(self.setting, level), answer),
+            None => effective_mode(
+                self.user,
+                self.project,
+                answer.mode.unwrap_or(DeciderMode::DEFAULT),
+            ),
+        }
+    }
+
+    /// Whether a run asks `question` at all. Only a level's answer is given
+    /// here: a question that names none is left out by its modes, all `off`.
+    fn asks(&self, question: &FieldDecider) -> bool {
+        question
+            .stability
+            .is_none_or(|level| use_policy(self.setting, level) == UsePolicy::Act)
     }
 }
 
@@ -155,7 +176,7 @@ pub struct ConsultRequest<'a> {
     /// The state that would stop for evidence.
     pub state: &'a str,
     pub template_state: &'a TemplateState,
-    /// The state's declared fields, in declaration order.
+    /// The fields to ask about, in declaration order.
     pub fields: &'a [DeclaredField<'a>],
 }
 
@@ -214,7 +235,7 @@ pub enum ConsultReply {
 /// when `DeciderSettings::opted_in()` holds, so a tick with no port makes
 /// no consultation, takes no lock, and makes no network call.
 pub trait DeciderPort {
-    /// The user and project modes to consult under.
+    /// The settings to consult under.
     fn policy(&self) -> &DeciderPolicy;
 
     /// Consult for the visit `req` names, or say why not.
@@ -361,7 +382,7 @@ fn field_modes(
                 .decider
                 .answers
                 .iter()
-                .map(|(value, answer)| (value.clone(), policy.mode_for(answer.mode)))
+                .map(|(value, answer)| (value.clone(), policy.mode_for(f.decider, answer)))
                 .collect();
             (f.name.to_string(), modes)
         })
@@ -371,8 +392,10 @@ fn field_modes(
 /// Consult at a stop, if this stop is eligible, and record the result.
 ///
 /// Eligible means: the state accepts evidence and declares at least one
-/// field, its gates passed, the call is under its cap, some declared value
-/// isn't `off`, and the agent's evidence holds no declared field. The port
+/// field the settings let koto ask about, its gates passed, the call is
+/// under its cap, some of those fields' values isn't `off`, and the agent's
+/// evidence holds none of those fields. A field that isn't asked is left to
+/// the agent as if it declared no question. The port
 /// then decides whether this visit has already been consulted.
 pub(crate) fn consult_at_stop<F>(
     port: &mut dyn DeciderPort,
@@ -389,7 +412,8 @@ where
     if ctx.gates_failed || *consultations >= MAX_CONSULTATIONS_PER_CALL {
         return Ok(StopOutcome::NotConsulted);
     }
-    let fields = declared_fields(accepts);
+    let mut fields = declared_fields(accepts);
+    fields.retain(|f| port.policy().asks(f.decider));
     if fields.is_empty()
         || fields
             .iter()
@@ -438,7 +462,8 @@ where
             .map(|f| {
                 (
                     f.name.to_string(),
-                    FieldConsultation::unevaluated(hashes[f.name].clone(), modes[f.name].clone()),
+                    FieldConsultation::unevaluated(hashes[f.name].clone(), modes[f.name].clone())
+                        .at_level(f.decider.stability),
                 )
             })
             .collect()
@@ -488,7 +513,8 @@ where
                                     hashes[f.name].clone(),
                                     modes[f.name].clone(),
                                     eval,
-                                ),
+                                )
+                                .at_level(f.decider.stability),
                             )
                         })
                         .collect();
@@ -969,7 +995,11 @@ mod tests {
             project: Option<GlobalMode>,
         ) -> Self {
             FakePort {
-                policy: DeciderPolicy { user, project },
+                policy: DeciderPolicy {
+                    setting: ClassifierSetting::Stable,
+                    user,
+                    project,
+                },
                 replies: replies.into(),
                 calls: 0,
                 appended: Rc::new(Cell::new(0)),

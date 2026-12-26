@@ -2625,8 +2625,10 @@ the new values are in the header. A log can hold several.
 
 Records one consultation of an opted-in decider: koto asked a typed decision
 model to answer a state's declared fields instead of stopping for the agent's
-evidence. It appears only for users who opted in, only on states whose
-template declares a `decider` block, and at most once per visit to a state.
+evidence. It appears only for users with an API key whose settings let koto ask, only on
+states whose template declares a `decider` block, and at most once per visit to
+a state. A question whose `stability` the user's setting leaves to the agent
+isn't in it, and a state with no other question gets no event.
 
 ```json
 {
@@ -2672,7 +2674,7 @@ template declares a `decider` block, and at most once per visit to a state.
 | `latency_ms` | integer | Yes | Wall time of the provider call. |
 | `directive_bytes` | integer | Yes | Byte length of the directive and details the agent would have received for this state. |
 | `endpoint_origin` | string | No | Where the endpoint came from: `"default"`, `"user"`, or `"env"`. |
-| `fields` | object | Yes | Keyed by declared field. Each holds its `declaration_hash`, the effective `modes`, `probabilities` rounded to four places (absent when there was no usable answer), `winning`, `confidence`, `threshold`, `at_threshold`, and a per-field `outcome`. |
+| `fields` | object | Yes | Keyed by declared field. Each holds its `declaration_hash`, the effective `modes`, `probabilities` rounded to four places (absent when there was no usable answer), `winning`, `confidence`, `threshold`, `at_threshold`, a per-field `outcome`, and `stability` (`"stable"` or `"experimental"`) when the template names a level for the question. |
 | `input_tokens` | integer | No | Input tokens the provider reported for a billed answer: any 2xx answer, including one koto couldn't use (`outcome` `"error"`). Only the answer's usage counts are read. Absent when no usage could be read, including for a non-2xx status or a transport failure, which aren't billed. Counted as `decider_checked` counts them. |
 | `output_tokens` | integer | No | Output tokens, likewise. |
 | `unread_usage_attempts` | integer | No | Billed answers whose usage couldn't be read (0 or 1, since the routing decider makes one attempt), the size of any remaining undercount. Written on every event; absent only on events from before it existed, which read as 0. |

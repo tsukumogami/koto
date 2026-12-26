@@ -31,11 +31,12 @@ use std::time::{Duration, Instant};
 use crate::action::{run_shell_command, CommandEnv};
 use crate::cli::decider_port::{input_sha256, try_decider_lock, LockHold};
 use crate::decider::check::{
-    blocks, build_check_request, effective_check_mode, is_retryable, reason_for_error,
+    blocks, build_check_request, criterion_mode, is_retryable, reason_for_error,
     recorded_probabilities, verdict, AgentAnswer, CheckOutcome, DeciderCheck, DeciderFallback,
     UnansweredReason, UnitLabels, UnitRef,
 };
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
+use crate::decider::stability::{use_policy, ClassifierSetting, UsePolicy};
 use crate::decider::types::{
     Decider, DecisionRequest, ErrorClass, GlobalMode, SettingOrigin, UsageTally,
 };
@@ -233,8 +234,7 @@ pub fn declaration_hashes(gates: &BTreeMap<String, Gate>) -> BTreeMap<String, Ve
             let spec = g.decider_check.as_ref()?;
             Some((
                 name.clone(),
-                spec.criteria
-                    .iter()
+                spec.uses()
                     .map(|c| spec.declaration_hash(c, &g.command))
                     .collect(),
             ))
@@ -251,17 +251,36 @@ pub fn declares_checks(compiled: &crate::template::types::CompiledTemplate) -> b
         .any(|g| g.gate_type == GATE_TYPE_DECIDER_CHECK)
 }
 
-/// The template as a user who can't consult sees it: every decider check
-/// removed, so the state behaves exactly as if none were declared
-/// (Decision 4). Only called when the template declares one. The template
-/// hash is computed from the file, not from this view.
-pub fn without_checks(
+/// The template as this user's settings let koto run it: a criterion that
+/// names a level is kept only when `setting` lets it act, and one that names
+/// none only when `global`, the effective mode, isn't `off`. A check left
+/// with no criterion is removed, so its command doesn't run and the state
+/// behaves exactly as if it weren't declared (DESIGN-koto-decider-checks.md,
+/// Decision 4). For a user who can't consult, pass `None` and `Off`. Only
+/// called when the template declares a check. The template hash is computed
+/// from the file, not from this view.
+pub fn for_setting(
     mut compiled: crate::template::types::CompiledTemplate,
+    setting: ClassifierSetting,
+    global: GlobalMode,
 ) -> crate::template::types::CompiledTemplate {
     for state in compiled.states.values_mut() {
-        state
-            .gates
-            .retain(|_, g| g.gate_type != GATE_TYPE_DECIDER_CHECK);
+        state.gates.retain(|_, g| {
+            if g.gate_type != GATE_TYPE_DECIDER_CHECK {
+                return true;
+            }
+            let Some(spec) = g.decider_check.as_mut() else {
+                return global != GlobalMode::Off;
+            };
+            if global == GlobalMode::Off {
+                spec.criteria.clear();
+            }
+            spec.levelled.retain(|c| {
+                c.stability
+                    .is_some_and(|level| use_policy(setting, level) == UsePolicy::Act)
+            });
+            spec.uses().next().is_some()
+        });
     }
     compiled
 }
@@ -431,7 +450,7 @@ pub struct CliCheckEvaluator<'a> {
     session: &'a str,
     decider: Box<dyn Decider>,
     /// The user's effective decider mode after any project limit: veto
-    /// needs `auto`.
+    /// needs `auto` on a criterion that names no level.
     global: GlobalMode,
     endpoint_origin: SettingOrigin,
     budget: ConsultBudget,
@@ -543,8 +562,7 @@ impl<'a> CliCheckEvaluator<'a> {
         // same labelled slice, and the recorded input hash is taken from the
         // requests themselves, so it is always the hash of what is sent.
         let requests: Vec<DecisionRequest> = spec
-            .criteria
-            .iter()
+            .uses()
             .map(|c| build_check_request(c, &spec.label, slice))
             .collect();
 
@@ -601,8 +619,8 @@ impl<'a> CliCheckEvaluator<'a> {
         let visit = Visit::of(events, state);
 
         let take = || self.budget.try_take();
-        let mut graded = Vec::with_capacity(spec.criteria.len());
-        for (i, (criterion, request)) in spec.criteria.iter().zip(&requests).enumerate() {
+        let mut graded = Vec::with_capacity(requests.len());
+        for (i, (criterion, request)) in spec.uses().zip(&requests).enumerate() {
             graded.push(self.grade(
                 &visit,
                 name,
@@ -652,8 +670,7 @@ impl<'a> CliCheckEvaluator<'a> {
             .enumerate()
             .map(|(index, u)| {
                 let requests: Vec<DecisionRequest> = spec
-                    .criteria
-                    .iter()
+                    .uses()
                     .map(|c| build_check_request(c, &spec.label, &u.text))
                     .collect();
                 let empty = u.text.trim().is_empty();
@@ -703,7 +720,7 @@ impl<'a> CliCheckEvaluator<'a> {
                     CheckOutcome::NotGraded
                 };
                 let none = || false;
-                for (i, criterion) in spec.criteria.iter().enumerate() {
+                for (i, criterion) in spec.uses().enumerate() {
                     let request = build_check_request(criterion, &spec.label, "");
                     graded.push(self.grade(
                         &visit,
@@ -729,8 +746,7 @@ impl<'a> CliCheckEvaluator<'a> {
                     spec.unit_section.as_deref(),
                 );
                 for (unit, (requests, early, input)) in units.iter().flatten().zip(&per_unit) {
-                    for (i, (criterion, request)) in spec.criteria.iter().zip(requests).enumerate()
-                    {
+                    for (i, (criterion, request)) in spec.uses().zip(requests).enumerate() {
                         graded.push(self.grade(
                             &visit,
                             name,
@@ -819,7 +835,7 @@ impl<'a> CliCheckEvaluator<'a> {
         // The labels go only beside a unit.
         let unit_labels = unit.and(labels).cloned();
         let (take, spent) = budget;
-        let mode = effective_check_mode(criterion.mode, self.global);
+        let mode = criterion_mode(criterion, self.global);
         let sha = input.map(|(sha, _)| sha.as_str());
         let reused = match early {
             None => sha.and_then(|s| reusable(visit, name, &criterion.rule_id, &hash, s, unit)),
@@ -1069,11 +1085,10 @@ fn unreadable_log_result(
     global: GlobalMode,
     duration_ms: Option<u64>,
 ) -> StructuredGateResult {
-    let all: Vec<&str> = spec.criteria.iter().map(|c| c.rule_id.as_str()).collect();
+    let all: Vec<&str> = spec.uses().map(|c| c.rule_id.as_str()).collect();
     let veto: Vec<&str> = spec
-        .criteria
-        .iter()
-        .filter(|c| effective_check_mode(c.mode, global) == CheckMode::Veto)
+        .uses()
+        .filter(|c| criterion_mode(c, global) == CheckMode::Veto)
         .map(|c| c.rule_id.as_str())
         .collect();
     let finding = Finding {
@@ -1442,15 +1457,17 @@ mod tests {
                     fail: "no".into(),
                     escape: "can't tell".into(),
                     threshold: 0.9,
-                    mode: *mode,
+                    mode: Some(*mode),
                     summary: None,
                     rule_text: None,
+                    stability: None,
                 })
                 .collect(),
             units: None,
             max_units: None,
             unit_document: None,
             unit_section: None,
+            levelled: Vec::new(),
         });
         gate
     }

@@ -2937,6 +2937,7 @@ mod tests {
                     values: vec![],
                     description: String::new(),
                     decider: None,
+                    classifier: None,
                 },
             );
         }

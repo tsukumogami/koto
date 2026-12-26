@@ -8393,19 +8393,27 @@ fn handle_next(
         }
     };
 
-    // Decider checks (DESIGN-koto-decider-checks.md, Decision 4). A user who
-    // can't consult -- not opted in, or no provider could be built -- gets a
-    // view of the template with every decider check removed, for the whole
-    // tick, so the state behaves exactly as if none were declared. The view
-    // is built only when the template declares one.
+    // Decider checks (DESIGN-koto-decider-checks.md, Decision 4). The tick
+    // runs on a view of the template that holds only the criteria the user's
+    // settings let koto ask, and no check without one, so a state behaves
+    // exactly as if the rest weren't declared. A user who can't consult --
+    // not opted in, or no provider could be built -- keeps none. The view is
+    // built only when the template declares a check.
     let has_decider_checks = crate::cli::check_evaluator::declares_checks(&compiled);
     let check_provider = if has_decider_checks && decider_settings.opted_in() {
         crate::decider::build_decider(&decider_settings)
     } else {
         None
     };
-    let compiled = if has_decider_checks && check_provider.is_none() {
-        crate::cli::check_evaluator::without_checks(compiled)
+    let compiled = if has_decider_checks {
+        let (setting, mode) = match check_provider {
+            Some(_) => (decider_settings.classifier(), decider_settings.mode()),
+            None => (
+                crate::decider::ClassifierSetting::None,
+                crate::decider::GlobalMode::Off,
+            ),
+        };
+        crate::cli::check_evaluator::for_setting(compiled, setting, mode)
     } else {
         compiled
     };

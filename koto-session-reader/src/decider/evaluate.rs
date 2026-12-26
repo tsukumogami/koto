@@ -191,10 +191,10 @@ pub fn evaluate(
 }
 
 /// The outcome for a declared (non-escape) winner.
-fn classify(at_threshold: bool, template: DeciderMode, supplied: DeciderMode) -> FieldOutcome {
+fn classify(at_threshold: bool, never: bool, supplied: DeciderMode) -> FieldOutcome {
     if !at_threshold {
         FieldOutcome::BelowThreshold
-    } else if template == DeciderMode::Never || supplied == DeciderMode::Never {
+    } else if never || supplied == DeciderMode::Never {
         FieldOutcome::Never
     } else if supplied == DeciderMode::Auto {
         FieldOutcome::Qualified
@@ -267,7 +267,11 @@ fn evaluate_enum(
         confidence,
         threshold: Some(answer.threshold),
         at_threshold,
-        outcome: classify(at_threshold, answer.mode, modes.get(field.name, winner)),
+        outcome: classify(
+            at_threshold,
+            answer.is_never(),
+            modes.get(field.name, winner),
+        ),
     })
 }
 
@@ -313,7 +317,7 @@ fn evaluate_boolean(
         confidence,
         threshold: Some(answer.threshold),
         at_threshold: true,
-        outcome: classify(true, answer.mode, modes.get(field.name, value)),
+        outcome: classify(true, answer.is_never(), modes.get(field.name, value)),
     })
 }
 

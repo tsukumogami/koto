@@ -312,13 +312,25 @@ pub fn input_sha256(inputs: &[LabelledInput]) -> String {
     hex::encode(h.finalize())
 }
 
+/// The declared fields of `accepts` that `consultation` asked about. A state
+/// can declare another one that the user's setting left to the agent, and an
+/// answer to that one pairs with nothing.
+fn asked_fields<'a>(
+    accepts: &'a BTreeMap<String, crate::template::types::FieldSchema>,
+    consultation: &crate::decider::DeciderConsultation,
+) -> Vec<DeclaredField<'a>> {
+    let mut fields = crate::decider::declared_fields(accepts);
+    fields.retain(|f| consultation.fields.contains_key(f.name));
+    fields
+}
+
 /// The ledger's `answered` record for evidence the agent just submitted on
 /// `state`, or `None` when there's nothing to pair it with.
 ///
 /// `events` is the log before the submission. A record is due when the
 /// current visit to `state` holds a `decider_consulted` event whose outcome
-/// isn't `applied`, and the submission carries at least one field with a
-/// `decider` block. Only those fields go in `values`. Nothing here reads
+/// isn't `applied`, and the submission carries at least one field that
+/// consultation asked about. Only those fields go in `values`. Nothing here reads
 /// the decider settings: an answer is recorded even when the user has
 /// since turned the decider off.
 pub fn answered_record(
@@ -333,7 +345,7 @@ pub fn answered_record(
     if consultation.outcome == ConsultationOutcome::Applied {
         return None;
     }
-    let values: BTreeMap<String, serde_json::Value> = crate::decider::declared_fields(accepts)
+    let values: BTreeMap<String, serde_json::Value> = asked_fields(accepts, consultation)
         .iter()
         .filter_map(|f| {
             submitted
@@ -359,8 +371,8 @@ pub fn answered_record(
 /// `events` is the log before the `directed_transition` was appended. A
 /// record is due when the visit being left holds a `decider_consulted`
 /// event whose outcome isn't `applied` -- the same visits an `answered`
-/// record would pair with -- and the agent hasn't already answered a
-/// declared field in `accepts` on it. A visit that was answered and then
+/// record would pair with -- and the agent hasn't already answered a field
+/// it asked about. A visit that was answered and then
 /// left with `--to` (the answer matched no transition) is already a paired
 /// observation; an exit on top of it isn't an answer withheld. A `--to`
 /// naming the state the session is already in isn't one either: it begins a
@@ -384,7 +396,7 @@ pub fn directed_exit_record(
         return None;
     }
     let declared = accepts
-        .map(crate::decider::declared_fields)
+        .map(|a| asked_fields(a, consultation))
         .unwrap_or_default();
     if !visit_still_open(events, state, consultation.visit_seq, &declared) {
         return None;
@@ -1107,7 +1119,11 @@ d
             latency_ms: 0,
             directive_bytes: 0,
             endpoint_origin: SettingOrigin::Default,
-            fields: BTreeMap::new(),
+            fields: [(
+                "verdict".to_string(),
+                crate::decider::FieldConsultation::unevaluated("h".to_string(), BTreeMap::new()),
+            )]
+            .into(),
             input_tokens: None,
             output_tokens: None,
             unread_usage_attempts: 0,
@@ -1219,5 +1235,19 @@ d
         assert_eq!(v["visit_seq"], 1);
         assert_eq!(v["values"], serde_json::json!({"verdict": "exit"}));
         assert!(v["session_id"].is_null());
+
+        // A declared field the consultation didn't ask about: the user's
+        // setting left it to the agent, so its answer pairs with nothing.
+        let EventPayload::DeciderConsulted(mut c) =
+            consultation_at(1, crate::decider::ConsultationOutcome::NotApplied)
+        else {
+            unreachable!()
+        };
+        let asked = c.fields.remove("verdict").unwrap();
+        c.fields.insert("size".to_string(), asked);
+        let events = vec![entry(1), event(2, EventPayload::DeciderConsulted(c))];
+        assert!(
+            answered_record("wf", Some("u"), &events, "review", &accepts, &submitted).is_none()
+        );
     }
 }

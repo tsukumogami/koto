@@ -2272,6 +2272,7 @@ fn a_response_skips_its_record_while_the_lock_is_held_with_rotation_on() {
 use crate::decider::check::{DeciderCheck, RecordedOutcome, UnansweredReason};
 use crate::decider::types::{ErrorClass, SettingOrigin};
 use crate::decider::{ConsultationOutcome, DeciderConsultation, FieldConsultation};
+use crate::template::decider::Stability;
 use crate::template::decider_check::CheckMode;
 
 /// The fields a decider or override kind may carry beyond [`RELAY_FIELDS`].
@@ -2296,6 +2297,7 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.answer",
             "koto.decider.mode",
             "koto.decider.threshold_met",
+            "koto.classifier.stability",
         ],
         "decider_field" => &[
             "koto.state",
@@ -2304,6 +2306,7 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.answer",
             "koto.decider.mode",
             "koto.decider.threshold_met",
+            "koto.classifier.stability",
         ],
         "decider_answered" => &[
             "koto.state",
@@ -2414,6 +2417,7 @@ fn consultation() -> DeciderConsultation {
     fields.insert(
         "verdict".to_string(),
         FieldConsultation {
+            stability: None,
             declaration_hash: "PLANTED-DECLARATION-HASH".into(),
             modes: Default::default(),
             probabilities,
@@ -3109,6 +3113,7 @@ fn answered_field(
     at_threshold: bool,
 ) -> FieldConsultation {
     FieldConsultation {
+        stability: None,
         declaration_hash: "PLANTED-DECLARATION-HASH".into(),
         modes: modes.iter().map(|(v, m)| (v.to_string(), *m)).collect(),
         probabilities: Default::default(),
@@ -3278,7 +3283,8 @@ fn a_consultation_of_several_fields_writes_one_decider_field_per_field() {
                 Some("proceed"),
                 Some(FieldOutcome::Shadow),
                 true,
-            ),
+            )
+            .at_level(Some(Stability::Experimental)),
         ),
         (
             "size",
@@ -3301,6 +3307,7 @@ fn a_consultation_of_several_fields_writes_one_decider_field_per_field() {
         "koto.decider.answer",
         "koto.decider.mode",
         "koto.decider.threshold_met",
+        "koto.classifier.stability",
     ] {
         assert!(c.get(absent).is_none(), "{absent}: {c}");
     }
@@ -3320,6 +3327,9 @@ fn a_consultation_of_several_fields_writes_one_decider_field_per_field() {
     assert_eq!(d[2]["koto.decider.field"], "verdict");
     assert_eq!(d[2]["koto.decider.answer"], "proceed");
     assert_eq!(d[2]["koto.decider.mode"], "shadow");
+    // The level is each field's own, and absent where the author named none.
+    assert_eq!(d[2]["koto.classifier.stability"], "experimental");
+    assert!(d[1].get("koto.classifier.stability").is_none(), "{}", d[1]);
 }
 
 #[test]
@@ -5753,6 +5763,7 @@ fn exported_fields_keep_declared_enums_digest_odd_ones_and_drop_free_text() {
         values: values.iter().map(|v| v.to_string()).collect(),
         description: String::new(),
         decider: None,
+        classifier: None,
     };
     let accepts: std::collections::BTreeMap<String, FieldSchema> = [
         (

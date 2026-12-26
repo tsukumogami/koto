@@ -110,7 +110,7 @@ fn both_fixtures_compile_with_their_criteria_in_shadow() {
         assert!(spec
             .criteria
             .iter()
-            .all(|c| c.mode == koto::template::decider_check::CheckMode::Shadow));
+            .all(|c| c.mode == Some(koto::template::decider_check::CheckMode::Shadow)));
     }
 }
 
