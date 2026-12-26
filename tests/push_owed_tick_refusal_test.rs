@@ -4,7 +4,8 @@
 //!
 //! The test isn't in `push_owed_test.rs` because
 //! `tests/error_code_reference_test.rs` holds every code asserted there to
-//! exit 3, and these two `koto next` codes exit 2 and 1.
+//! exit 3 and to a row in the reference with a Meaning and a Next step, and
+//! these two `koto next` codes exit 2 and 1 and are listed without one.
 
 #![cfg(unix)]
 

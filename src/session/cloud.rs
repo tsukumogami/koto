@@ -7854,6 +7854,12 @@ impl CloudBackend {
             crate::session::links::check_writer_key(key, writer)?;
         }
         self.check_not_migrated_to_write(session)?;
+        if write.is_some() {
+            // As the local write checks them, but before a batch names the
+            // key or anything is marked owed.
+            crate::session::validate::validate_context_key(key)?;
+            object_names::check_stored_key(session, key)?;
+        }
         let content = write.map(|(content, _)| content);
         // Without `write` the requests below push a copy this host already
         // held. The write notes itself, rather than the marks before it: a
@@ -8348,6 +8354,10 @@ impl ContextStore for CloudBackend {
     fn remove(&self, session: &str, key: &str) -> anyhow::Result<()> {
         self.refuse_if_read_only(&format!("removing '{}' from '{}'", key, session))?;
         self.check_not_migrated_to_write(session)?;
+        // As the local removal checks them, but before a batch names the key
+        // or anything is marked owed.
+        crate::session::links::check_decision_key(key)?;
+        crate::session::validate::validate_context_key(key)?;
         if is_host_local_key(key) {
             note_own_write(&self.local.session_dir(session));
             return self.local.remove(session, key);
@@ -8416,7 +8426,13 @@ impl ContextStore for CloudBackend {
             })?;
         }
         let marked = owed::pending(&dir, OwedClass::ContextManifest);
-        self.local.remove(session, key)?;
+        self.local.remove(session, key).inspect_err(|e| {
+            // Refused under the manifest lock, before it removed anything.
+            // The manifest stays marked, which costs a push.
+            if noted && session_id_changed(e) {
+                take_back_own_write(&dir);
+            }
+        })?;
         forget_owed();
         if crate::session::store_context::push_given_up(session) {
             // Kept here: the manifest that drops the key is owed, and a
@@ -11352,8 +11368,14 @@ fn each_in_parallel<T: Sync, R: Send>(
 fn refused_before_append(e: &anyhow::Error) -> bool {
     crate::engine::persistence::session_superseded(e).is_some()
         || crate::session::store_context::store_mismatch(e).is_some()
-        || e.chain()
-            .any(|c| c.is::<crate::session::id_check::SessionIdChanged>())
+        || session_id_changed(e)
+}
+
+/// Whether `e` refused a write because its session's name went to another
+/// session since this process read it.
+fn session_id_changed(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.is::<crate::session::id_check::SessionIdChanged>())
 }
 
 /// Whether a sync failure must stop the command rather than warn: the

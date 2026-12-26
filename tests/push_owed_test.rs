@@ -1196,6 +1196,144 @@ fn a_refused_context_remove_reports_its_own_error() {
     assert_eq!(f.local_log("s"), before, "the removal is not in the log");
 }
 
+/// `o` failed with `text` in what it printed, and says nothing of a write
+/// that was applied or of a push it owes.
+fn assert_failed_with(o: &std::process::Output, text: &str) {
+    assert!(!o.status.success(), "{}", describe(o));
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stdout.contains(text) || stderr.contains(text),
+        "{text}: {}",
+        describe(o)
+    );
+    for absent in ["\"applied\"", "\"owed\"", "\"push_command\""] {
+        assert!(!stdout.contains(absent), "{absent}: {}", describe(o));
+    }
+}
+
+/// A key koto stores nothing under.
+const UNUSABLE_KEY: &str = "not a key";
+
+/// A removal checks its key before it marks the manifest owed: refused, it
+/// wrote nothing and leaves nothing more owed, whether or not another writer
+/// owes a push.
+#[test]
+fn a_context_remove_with_an_unusable_key_reports_its_own_error() {
+    for others_owe in [false, true] {
+        let f = Fixture::new();
+        f.init("s");
+        let _other = others_owe.then(|| OtherWriter::start(&f, "s"));
+        let before = f.owed("s");
+        let out = f.koto(&["context", "remove", "s", UNUSABLE_KEY]);
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        assert_eq!(only_object(&out)["command"], "context remove");
+        assert_failed_with(&out, "context key contains invalid character");
+        if others_owe {
+            assert_owed_line_last(&out, "s");
+        }
+        assert_eq!(f.owed("s"), before, "others owe: {others_owe}");
+    }
+}
+
+/// In a write window a key is checked before the window's journal names it,
+/// so the flush that closes the window never meets one it can't use.
+#[test]
+fn an_unusable_key_in_a_write_window_is_not_journaled() {
+    let f = Fixture::new();
+    f.init("s");
+    let journal = Fixture::session_dir_on(&f.host, "s").join("cloud-batch.jsonl");
+    for args in [
+        &[
+            "context",
+            "add",
+            "s",
+            UNUSABLE_KEY,
+            "--from-file",
+            "note.txt",
+        ][..],
+        &["context", "remove", "s", UNUSABLE_KEY][..],
+    ] {
+        let out = f.koto_on(&f.host, args, &[("KOTO_WRITE_WINDOW", "s")]);
+        assert_failed_with(&out, "context key contains invalid character");
+        assert_eq!(
+            std::fs::read_to_string(&journal).unwrap_or_default(),
+            "",
+            "{args:?}"
+        );
+    }
+}
+
+/// A removal that waited for the manifest lock while another session took the
+/// name is refused under the lock, after it marked the manifest owed. The
+/// mark alone is no write.
+#[test]
+fn a_context_remove_refused_because_the_session_was_replaced_reports_its_own_error() {
+    let f = Fixture::new();
+    f.init("s");
+    f.ok(&["context", "add", "s", "kept.md", "--from-file", "note.txt"]);
+    let dir = Fixture::session_dir_on(&f.host, "s");
+    let log = dir.join("koto-s.state.jsonl");
+    let marked = OwedObject::class(OwedClass::ContextManifest);
+    let out = std::thread::scope(|scope| {
+        // Held in here, so a failed assertion lets the removal end.
+        let lock = hold_exclusive(&dir.join("ctx").join("manifest.lock"));
+        let remove = scope.spawn(|| f.koto(&["context", "remove", "s", "kept.md"]));
+        let started = std::time::Instant::now();
+        while !owed::owed(&dir).contains(&marked) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(60) && !remove.is_finished(),
+                "the removal never marked the manifest owed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (header, events) = text.split_once('\n').unwrap();
+        let mut header: Value = serde_json::from_str(header).unwrap();
+        header["session_id"] = "00000000-0000-4000-8000-000000000000".into();
+        std::fs::write(&log, format!("{header}\n{events}")).unwrap();
+        drop(lock);
+        remove.join().unwrap()
+    });
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert_failed_with(&out, "session_changed: session 's' is another session now");
+    assert_owed_line_last(&out, "s");
+    assert_eq!(
+        std::fs::read(dir.join("ctx").join("kept.md")).unwrap(),
+        b"note"
+    );
+}
+
+/// A write whose mark can't be recorded isn't made, so the command reports
+/// that instead of the pushes others owe.
+#[test]
+fn a_write_whose_mark_cannot_be_recorded_reports_its_own_error() {
+    for args in [
+        &["context", "add", "s", "new.md", "--from-file", "note.txt"][..],
+        &["context", "remove", "s", "kept.md"][..],
+        &["next", "s", "--with-data", GO][..],
+        &["cancel", "s"][..],
+        &["session", "update", "s", "--intent", "ship it"][..],
+    ] {
+        let f = Fixture::new();
+        f.init("s");
+        f.ok(&["context", "add", "s", "kept.md", "--from-file", "note.txt"]);
+        let _other = OtherWriter::start(&f, "s");
+        let dir = Fixture::session_dir_on(&f.host, "s");
+        // A folder in the lock's place, so no command can take it.
+        let lock = dir.join(owed::OWED_RECORD_LOCK_FILE);
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let before = f.local_log("s");
+        let out = f.koto(args);
+        assert_failed_with(&out, "as owed to the bucket before");
+        assert_owed_line_last(&out, "s");
+        assert_eq!(f.local_log("s"), before, "{args:?}");
+        assert!(dir.join("ctx").join("kept.md").exists(), "{args:?}");
+        assert!(!dir.join("ctx").join("new.md").exists(), "{args:?}");
+    }
+}
+
 /// A command that reports its failure on stderr keeps stdout empty and its
 /// own exit code.
 #[test]

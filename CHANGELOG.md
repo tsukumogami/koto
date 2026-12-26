@@ -1022,7 +1022,8 @@ to `0.9.x`).
 - **A command that wrote nothing reports its own error, not another's push
   ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
   cloud backend, a command that failed before it wrote anything, such as a
-  `koto context add` refused because the state log was busy, printed
+  `koto context add` refused because the state log was busy or a
+  `koto context remove` given a key koto can't store, printed
   `push_owed` with `applied: true` when another command's push of the same
   session was still pending. It now prints its own error with its own exit
   code. If the session still owes a push, one line on stderr says so and
