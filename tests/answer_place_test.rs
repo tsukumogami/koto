@@ -496,6 +496,9 @@ fn a_rewind_and_an_import_move_the_session() {
     c.records(&later, Way::Program);
 }
 
+/// What the refusal says when a step here may only have to be sent.
+const FLUSH: &str = "run `koto session flush raiser` here";
+
 /// [`scene`], ready for `way`: a rewind needs a step to go back over.
 fn scene_before(way: &str) -> Scene {
     let s = scene();
@@ -581,11 +584,52 @@ fn an_offline_step_after_a_takeover_waits_for_the_store() {
         s.b.take(RAISER);
         carry_on(&s.b, way, &["--offline"]);
         s.a.records(&s.asks[0], Way::Prompt);
-        s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert!(said.contains(FLUSH), "{said}");
         s.b.ok(&["session", "flush", RAISER]);
         s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
         s.b.records(&s.asks[1], Way::Typed);
         s.b.records(&s.asks[2], Way::Program);
+    }
+}
+
+/// The same refusal comes when both homes carried the session on. The flush
+/// it names is refused then, and leaves the store and the other home alone.
+#[test]
+fn the_flush_a_refusal_names_overwrites_nothing() {
+    let s = scene();
+    s.b.take(RAISER);
+    carry_on(&s.b, "tick", &["--offline"]);
+    s.a.take(RAISER);
+    s.a.next(RAISER, "stay");
+    let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(said.contains(FLUSH), "{said}");
+    let before = s.a.everything(&s.s3);
+    let out = s.b.run_env(&[], &["session", "flush", RAISER]);
+    assert_eq!(out.code, Some(3), "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["code"], "session_conflict", "{}", out.stdout);
+    assert!(before == s.a.everything(&s.s3));
+    s.record_all(&s.a);
+}
+
+/// A flush sends unsent context files too, and one could replace a newer one
+/// in the store. So it isn't named while one waits here, whether or not the
+/// other home carried the session on.
+#[test]
+fn a_refusal_names_no_flush_while_a_context_file_is_unsent() {
+    for both in [false, true] {
+        let s = scene();
+        s.b.take(RAISER);
+        carry_on(&s.b, "tick", &["--offline"]);
+        let file = s.b.write("note.txt", "from b");
+        let add = ["context", "add", RAISER, "note.txt", "--from-file", &file];
+        s.b.ok(&[&["--offline"][..], &add].concat());
+        if both {
+            s.a.take(RAISER);
+            s.a.next(RAISER, "stay");
+        }
+        let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert!(!said.contains("session flush"), "{said}");
     }
 }
 

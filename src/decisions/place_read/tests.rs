@@ -8,7 +8,8 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::home_id::HomeId;
-use crate::session::sync_stamp::sha256_hex;
+use crate::session::owed;
+use crate::session::sync_stamp::{self, sha256_hex};
 
 const PREFIX: &str = "00000000000000aa";
 const OTHER_PREFIX: &str = "00000000000000bb";
@@ -406,10 +407,22 @@ fn a_step_the_changed_store_lacks_leaves_it_open() {
     a.append(&[other(1)]);
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
     a.append(&[step(Some((A, "here-only")))]);
-    assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::BothChanged));
+    let open = |only_log_unsent| Outcome::Unread(Unread::BothChanged { only_log_unsent });
+    assert_eq!(a.outcome(&bucket), open(false));
+    // The step waits to be sent, then a context file does too, then only the
+    // files' manifest.
+    let folder = a.folder("s");
+    owed::mark(&folder, OwedClass::StateLog).unwrap();
+    assert_eq!(a.outcome(&bucket), open(true));
+    sync_stamp::mark_owed(&folder, "k", "h").unwrap();
+    assert_eq!(a.outcome(&bucket), open(false));
+    sync_stamp::forget_owed(&folder, "k").unwrap();
+    assert_eq!(a.outcome(&bucket), open(true));
+    owed::mark(&folder, OwedClass::ContextManifest).unwrap();
+    assert_eq!(a.outcome(&bucket), open(false));
     // Without a stamp the store's log has to show the step.
     std::fs::remove_file(a.folder("s").join("cloud-sync.json")).unwrap();
-    assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::BothChanged));
+    assert_eq!(a.outcome(&bucket), open(false));
     a.write("s", &state_file_name("s"), &log("s", &before));
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
 

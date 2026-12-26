@@ -191,10 +191,17 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
             "koto can't read the end of its log".to_string(),
             "Waiting doesn't help: raise the question again in another session".to_string(),
         ),
-        Unread::BothChanged => (
-            "the store's copy was carried on, and the copy here has a step koto didn't find in it"
-                .to_string(),
-            format!("Both copies may have changed: see {GUIDE}"),
+        Unread::BothChanged { only_log_unsent } => (
+            "the copy here has a step koto didn't find in the store's".to_string(),
+            if *only_log_unsent {
+                format!(
+                    "The step has to reach the store first: run `koto session flush {session}` \
+                     here, then answer again. The flush is refused when both copies have changed: \
+                     see {GUIDE}"
+                )
+            } else {
+                format!("Both copies may have changed: see {GUIDE}")
+            },
         ),
         Unread::TwoPlaces {
             folder,
@@ -491,9 +498,10 @@ mod tests {
         let update = "`koto session update s --execution-dir <new folder>`";
         let local = "`koto session resolve s --keep local`";
         let remote = "`koto session resolve s --keep remote`";
-        let commands = [next, new_id, update, local, remote];
+        let flush = "`koto session flush s`";
+        let commands = [next, new_id, update, local, remote, flush];
         let (only_next, only_new_id, only_update) = ([next], [new_id], [update]);
-        let (only_local, only_remote) = ([local], [remote]);
+        let (only_local, only_remote, only_flush) = ([local], [remote], [flush]);
         let (next_and_new_id, next_and_remote) = ([next, new_id], [next, remote]);
         type Row<'a> = (Outcome, &'a ThisId, &'a str, &'a [&'a str], &'a str);
         let rows: Vec<Row> = vec![
@@ -534,11 +542,22 @@ mod tests {
                 "raise the question again",
             ),
             (
-                Outcome::Unread(Unread::BothChanged),
+                Outcome::Unread(Unread::BothChanged {
+                    only_log_unsent: false,
+                }),
                 &ok,
                 "unreadable",
                 &[],
                 GUIDE,
+            ),
+            (
+                Outcome::Unread(Unread::BothChanged {
+                    only_log_unsent: true,
+                }),
+                &ok,
+                "unreadable",
+                &only_flush,
+                "refused when both copies have changed",
             ),
             (
                 two_places(true, Ticks),

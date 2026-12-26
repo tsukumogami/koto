@@ -36,6 +36,7 @@ use crate::session::cloud::{
 };
 use crate::session::gated::GatedBucket;
 use crate::session::owed;
+use crate::session::owed::{owed, OwedClass};
 use crate::session::remote_feed::{failure_class, FailureClass};
 use crate::session::state_file_name;
 use crate::session::summary::SessionSummary;
@@ -177,7 +178,11 @@ pub enum Unread {
     Log,
     /// The store's log has changed, and the copy here has a step koto didn't
     /// find in it.
-    BothChanged,
+    BothChanged {
+        /// Whether the log waits here to be sent and no context file does. A
+        /// flush sends those too, and could replace a newer one in the store.
+        only_log_unsent: bool,
+    },
     /// Two places in the store hold its log, and nothing on this host says
     /// which one is the session's.
     TwoPlaces {
@@ -210,7 +215,7 @@ impl Unread {
             Unread::Doubt { .. }
             | Unread::TooFarBack { .. }
             | Unread::Log
-            | Unread::BothChanged
+            | Unread::BothChanged { .. }
             | Unread::TwoPlaces { .. }
             | Unread::NoLog { .. } => "unreadable",
         }
@@ -353,6 +358,16 @@ impl Copy {
                 && stamp.state_etag.as_deref() == Some(stored.etag.as_str())
                 && (stamp.matches(&self.log) || stamp.extended_by(&self.log))
         })
+    }
+
+    /// Whether the log of this copy waits to be sent and no context file, nor
+    /// their manifest, does.
+    fn only_log_is_unsent(&self) -> bool {
+        let unsent = owed(&self.dir);
+        let waits = |class| unsent.iter().any(|object| object.object == class);
+        waits(OwedClass::StateLog)
+            && !waits(OwedClass::Context)
+            && !waits(OwedClass::ContextManifest)
     }
 
     /// Whether the last step of this copy is known to be in the store's log,
@@ -573,7 +588,9 @@ impl<S: Store> Reader<'_, S> {
             };
         }
         match &member.local {
-            Some(copy) if !copy.last_step_is_in(&stored.key, &part) => Err(Unread::BothChanged),
+            Some(copy) if !copy.last_step_is_in(&stored.key, &part) => Err(Unread::BothChanged {
+                only_log_unsent: copy.only_log_is_unsent(),
+            }),
             _ => Ok(part),
         }
     }
