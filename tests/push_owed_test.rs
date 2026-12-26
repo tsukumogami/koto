@@ -694,6 +694,12 @@ fn an_offline_tick_writes_here_only_and_sends_nothing() {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["kind"], "offline");
     assert!(all_requests(&f.s3).is_empty(), "{:#?}", all_requests(&f.s3));
+    // The answer lists what is owed, so stderr doesn't say it again.
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("still owes its bucket a push"),
+        "{}",
+        describe(&out)
+    );
 }
 
 #[test]
@@ -1311,5 +1317,397 @@ fn an_unparseable_bucket_version_record_is_unknown_and_never_overwritten() {
     assert_eq!(
         f.s3.object(&version_key).as_deref(),
         Some(&b"not a version record"[..])
+    );
+}
+
+// ---------------------------------------------------------------------
+// A command that fails while another writer of the session still owes
+// ---------------------------------------------------------------------
+
+/// Another command writing the session on this host, as the ones here see
+/// it: it holds the writers lock, and has marked its context write owed
+/// while its push is still on the way.
+struct OtherWriter {
+    _hold: owed::WriterHold,
+}
+
+/// The key [`OtherWriter`] is adding.
+const OTHER_KEY: &str = "other.md";
+
+impl OtherWriter {
+    fn start(f: &Fixture, name: &str) -> Self {
+        let dir = Fixture::session_dir_on(&f.host, name);
+        let (hold, _alone) = owed::hold_writer(&dir).expect("the writers lock");
+        hold.share();
+        koto::session::sync_stamp::mark_owed(&dir, OTHER_KEY, &"0".repeat(64)).unwrap();
+        for owes in [OwedClass::ContextManifest, OwedClass::VersionRecord] {
+            owed::mark(&dir, owes).unwrap();
+        }
+        OtherWriter { _hold: hold }
+    }
+
+    /// What it still owes the bucket.
+    fn owes() -> Vec<OwedObject> {
+        vec![
+            OwedObject::context(OTHER_KEY),
+            class(OwedClass::ContextManifest),
+            class(OwedClass::VersionRecord),
+        ]
+    }
+}
+
+/// An exclusive `flock` on `path`, held until the file is dropped.
+fn hold_exclusive(path: &Path) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .unwrap();
+    // SAFETY: flock on a descriptor `file` owns.
+    assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+    file
+}
+
+/// The stderr line that says a session still owes its bucket a push.
+fn owed_line(name: &str) -> String {
+    format!("koto: session '{name}' still owes its bucket a push; run koto session flush {name}")
+}
+
+/// `o` says on stderr that the session `name` still owes a push: once, and
+/// after everything else, so the first line stays the command's own cause.
+fn assert_owed_line_last(o: &std::process::Output, name: &str) {
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let line = owed_line(name);
+    assert_eq!(
+        stderr.lines().filter(|l| *l == line).count(),
+        1,
+        "{}",
+        describe(o)
+    );
+    assert_eq!(
+        stderr.lines().last(),
+        Some(line.as_str()),
+        "{}",
+        describe(o)
+    );
+}
+
+/// `o` is the refusal of `command` itself: exit 3 and one object naming the
+/// command, with `text` in its error and nothing about a push.
+fn assert_own_refusal(o: &std::process::Output, command: &str, text: &str) {
+    assert_eq!(o.status.code(), Some(3), "{}", describe(o));
+    let object = only_object(o);
+    assert_eq!(object["command"], command, "{}", describe(o));
+    let error = object["error"].as_str().unwrap_or_default();
+    assert!(error.contains(text), "{}", describe(o));
+    assert!(
+        error.ends_with("; nothing was written, run the command again"),
+        "{}",
+        describe(o)
+    );
+    for absent in ["applied", "code", "owed", "push_command"] {
+        assert!(object.get(absent).is_none(), "{absent}: {}", describe(o));
+    }
+}
+
+/// Nothing of context key `key` is in session `name`, on this host or in
+/// the bucket: no file, manifest entry, log event, owed key or object.
+fn assert_nothing_of(f: &Fixture, name: &str, key: &str) {
+    let dir = Fixture::session_dir_on(&f.host, name);
+    assert!(!dir.join("ctx").join(key).exists(), "{key} is stored here");
+    let names_key = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(key);
+    let manifest = std::fs::read(dir.join("ctx").join("manifest.json")).unwrap_or_default();
+    assert!(!names_key(&manifest), "{key} is in the manifest here");
+    assert!(!names_key(&f.local_log(name)), "{key} is in the log here");
+    assert!(
+        !f.owed(name).contains(&OwedObject::context(key)),
+        "{key} is owed: {:?}",
+        f.owed(name)
+    );
+    assert!(
+        f.s3.object(&f.key(name, &format!("ctx/{key}"))).is_none(),
+        "{key} is in the bucket"
+    );
+    let manifest = f.s3.object(&f.key(name, "ctx/manifest.json"));
+    assert!(
+        !names_key(&manifest.unwrap_or_default()),
+        "{key} is in the bucket's manifest"
+    );
+    assert!(
+        !names_key(&f.bucket_log(name).unwrap_or_default()),
+        "{key} is in the bucket's log"
+    );
+}
+
+/// A `context add` that never got the session's version record wrote
+/// nothing: it says so in its own words, whatever another writer of the
+/// session still owes.
+#[test]
+fn a_refused_context_add_reports_its_own_error_not_another_writers_push() {
+    let f = Fixture::new();
+    f.init("s");
+    f.prefix();
+    let _other = OtherWriter::start(&f, "s");
+    let _lock = hold_exclusive(&Fixture::session_dir_on(&f.host, "s").join("version.lock"));
+    let out = f.koto_on(
+        &f.host,
+        &["context", "add", "s", "notes.md", "--from-file", "note.txt"],
+        &[("KOTO_TEST_VERSION_LOCK_WAIT_MS", "200")],
+    );
+    assert_own_refusal(
+        &out,
+        "context add",
+        "the session's version record is locked: another koto process holds",
+    );
+    assert_owed_line_last(&out, "s");
+    assert_nothing_of(&f, "s", "notes.md");
+    let mut owed = f.owed("s");
+    owed.sort();
+    let mut others = OtherWriter::owes();
+    others.sort();
+    assert_eq!(owed, others, "only the other writer owes anything");
+}
+
+/// The same for an add that waited out the state log's lock. The wait has
+/// no shorter setting, so this test takes its ten seconds.
+#[test]
+fn a_context_add_refused_by_a_busy_log_reports_its_own_error() {
+    let f = Fixture::new();
+    f.init("s");
+    f.prefix();
+    let _other = OtherWriter::start(&f, "s");
+    let _lock = hold_exclusive(&Fixture::session_dir_on(&f.host, "s").join("append.lock"));
+    let out = f.koto(&["context", "add", "s", "notes.md", "--from-file", "note.txt"]);
+    assert_own_refusal(
+        &out,
+        "context add",
+        "is busy: another koto process is writing it",
+    );
+    assert_owed_line_last(&out, "s");
+    assert_nothing_of(&f, "s", "notes.md");
+}
+
+#[test]
+fn a_refused_context_remove_reports_its_own_error() {
+    let f = Fixture::new();
+    f.init("s");
+    f.ok(&["context", "add", "s", "kept.md", "--from-file", "note.txt"]);
+    let _other = OtherWriter::start(&f, "s");
+    let dir = Fixture::session_dir_on(&f.host, "s");
+    let _lock = hold_exclusive(&dir.join("version.lock"));
+    let before = f.local_log("s");
+    let out = f.koto_on(
+        &f.host,
+        &["context", "remove", "s", "kept.md"],
+        &[("KOTO_TEST_VERSION_LOCK_WAIT_MS", "200")],
+    );
+    assert_own_refusal(
+        &out,
+        "context remove",
+        "the session's version record is locked: another koto process holds",
+    );
+    assert_owed_line_last(&out, "s");
+    assert_eq!(
+        std::fs::read(dir.join("ctx").join("kept.md")).unwrap(),
+        b"note"
+    );
+    assert_eq!(f.local_log("s"), before, "the removal is not in the log");
+}
+
+/// A tick refused before it wrote anything prints its own envelope, with
+/// the exit code of the envelope's error code.
+#[test]
+fn a_refused_tick_prints_its_own_envelope() {
+    // Evidence the state doesn't take.
+    let f = Fixture::new();
+    f.init("s");
+    let other = OtherWriter::start(&f, "s");
+    let before = f.local_log("s");
+    let out = f.next("s", r#"{"choice":"neither"}"#);
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["error"]["code"], "invalid_submission", "{object}");
+    assert!(object.get("applied").is_none(), "{object}");
+    assert_owed_line_last(&out, "s");
+    assert_eq!(f.local_log("s"), before, "the refused tick wrote nothing");
+
+    // A session another command is moving.
+    let _lock = hold_exclusive(&Fixture::session_dir_on(&f.host, "s").join("tick.lock"));
+    let out = f.koto_on(
+        &f.host,
+        &["next", "s", "--with-data", GO],
+        &[("KOTO_TEST_TICK_WAIT_MS", "200")],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["error"]["code"], "concurrent_access", "{object}");
+    assert!(object.get("applied").is_none(), "{object}");
+    assert_owed_line_last(&out, "s");
+    assert_eq!(f.local_log("s"), before, "the refused tick wrote nothing");
+    drop(other);
+}
+
+/// A command that reports its failure on stderr keeps stdout empty and its
+/// own exit code.
+#[test]
+fn a_refusal_on_stderr_stays_on_stderr() {
+    let f = Fixture::new();
+    f.init("s");
+    let _other = OtherWriter::start(&f, "s");
+    let out = f.koto(&[
+        "session",
+        "update",
+        "s",
+        "--execution-dir",
+        "/no/such/directory",
+    ]);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("no such directory on this machine")),
+        "{}",
+        describe(&out)
+    );
+    assert_owed_line_last(&out, "s");
+}
+
+/// A bucket another host moved on refuses the write before it lands, so
+/// the conflict says nothing was applied, whatever else is still owed.
+#[test]
+fn another_hosts_version_refuses_a_write_with_other_marks_pending() {
+    let f = Fixture::new();
+    f.init("s");
+    let key = f.key("s", "version.json");
+    let local = Fixture::session_dir_on(&f.host, "s").join("version.json");
+    let version: Value = serde_json::from_slice(&std::fs::read(local).unwrap()).unwrap();
+    let ahead = version["version"].as_u64().unwrap() + 5;
+    f.s3.put(
+        &key,
+        serde_json::json!({
+            "version": ahead,
+            "last_sync_base": ahead,
+            "machine_id": "another-host",
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let _other = OtherWriter::start(&f, "s");
+    let out = f.koto(&["context", "add", "s", "notes.md", "--from-file", "note.txt"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["code"], "session_conflict", "{object}");
+    assert_eq!(object["applied"], false, "{object}");
+    assert_nothing_of(&f, "s", "notes.md");
+}
+
+/// A command that settles an earlier write first and can't says
+/// `applied: false`, and nothing of its own write is anywhere. Run again
+/// once the bucket answers, it lands once.
+#[test]
+fn nothing_of_a_write_answered_applied_false_is_anywhere() {
+    let f = Fixture::new();
+    f.init("s");
+    f.prefix();
+    f.s3.fail("PUT", &f.log_key("s"), 500);
+    assert_push_owed(&f.next("s", STAY), true, &log_and_version());
+    f.s3.fail_writes(500);
+    let add = ["context", "add", "s", "notes.md", "--from-file", "note.txt"];
+    let out = f.koto(&add);
+    assert_push_owed(&out, false, &log_and_version());
+    assert_nothing_of(&f, "s", "notes.md");
+
+    f.s3.clear_faults();
+    f.ok(&["session", "flush", "s"]);
+    assert_nothing_of(&f, "s", "notes.md");
+    f.ok(&add);
+    assert_eq!(
+        f.s3.object(&f.key("s", "ctx/notes.md")).as_deref(),
+        Some(&b"note"[..])
+    );
+    let log = f.local_log("s");
+    assert_eq!(f.bucket_log("s"), Some(log.clone()));
+    let added = String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|l| l.contains("\"context_added\"") && l.contains("\"key\":\"notes.md\""))
+        .count();
+    assert_eq!(added, 1, "the add is in the log once");
+}
+
+/// A tick whose gate wrote and which then fails still answers for that
+/// write: the tick can't tell what a command it ran wrote.
+#[test]
+fn an_error_after_a_gate_wrote_still_says_applied() {
+    let f = Fixture::new();
+    let koto = koto_command::koto_bin();
+    let log = Fixture::session_dir_on(&f.host, "s").join("koto-s.state.jsonl");
+    let template = format!(
+        r#"---
+name: gate-writes-demo
+version: "1.0"
+initial_state: start
+states:
+  start:
+    gates:
+      writes:
+        type: command
+        command: '{koto} context add s made.md --from-file note.txt && echo damaged >> {log}'
+    transitions:
+      - target: done
+  done:
+    terminal: true
+---
+
+## start
+
+Start here.
+
+## done
+
+Done.
+"#,
+        koto = koto.display(),
+        log = log.display(),
+    );
+    std::fs::write(f.host.ws.join("writes.md"), template).unwrap();
+    f.ok(&["init", "s", "--template", "writes.md"]);
+    f.s3.fail_writes(500);
+    let out = f.koto(&["next", "s"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["code"], "push_owed", "{}", describe(&out));
+    assert_eq!(object["applied"], true, "{}", describe(&out));
+    assert!(
+        required_in(&object).contains(&OwedObject::context("made.md")),
+        "{}",
+        describe(&out)
+    );
+}
+
+/// A command that succeeded while another writer still owes exits 3 for
+/// that push. The template is the one marked, since an add doesn't send it;
+/// the version record then waits for it.
+#[test]
+fn a_successful_add_still_answers_for_another_writers_push() {
+    let f = Fixture::new();
+    f.init("s");
+    let _other = OtherWriter::start(&f, "s");
+    owed::mark(&Fixture::session_dir_on(&f.host, "s"), OwedClass::Template).unwrap();
+    let out = f.koto(&["context", "add", "s", "notes.md", "--from-file", "note.txt"]);
+    assert_push_owed(
+        &out,
+        true,
+        &[class(OwedClass::Template), class(OwedClass::VersionRecord)],
+    );
+    assert_eq!(
+        f.s3.object(&f.key("s", "ctx/notes.md")).as_deref(),
+        Some(&b"note"[..]),
+        "the add itself is in the bucket"
     );
 }
