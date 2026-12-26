@@ -831,8 +831,10 @@ to `0.9.x`).
   machine where the session runs. It exits 2 with `session_elsewhere`, naming
   the machine when it's known, or 3 with `session_place_unread` when koto
   can't tell where the session runs, and writes nothing. This holds for a
-  prompt, a typed reply and a program, and only under the cloud backend. A
-  session's own answer, a settle and a withdrawal are as before.
+  prompt, a typed reply and a program. A session in a local store isn't
+  looked up. A person's answer for a session of another store is refused with
+  `store_mismatch` even under `--allow-store-mismatch`. A session's own
+  answer, a settle and a withdrawal are as before.
 - **On a bucket that carries a valid `koto-names/_complete`, a cloud lookup
   trusts the name index
   ([koto#609](https://github.com/tsukumogami/koto/issues/609)).** A name

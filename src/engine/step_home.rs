@@ -14,7 +14,7 @@
 //!
 //! **The id may be missing, never wrong.** A home with no usable id writes the
 //! step without the fields and says nothing about it: a step isn't the place
-//! for that warning, and never fails or waits for an id.
+//! for that warning, and never fails for want of an id.
 //!
 //! `koto init`, `koto next`, `koto rewind` and `koto session import` make the
 //! home's id when there is none ([`make_ids`]). Every other command writes the

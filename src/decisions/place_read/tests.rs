@@ -573,6 +573,19 @@ fn a_newer_session_in_two_places_isnt_decided_by_the_older_one() {
     }
 }
 
+/// The log says which session carried this one on, and anything can stand
+/// there. A name no session can have leads to no request.
+#[test]
+fn a_newer_session_s_name_that_cant_be_one_is_passed_over() {
+    for by in ["../t", "a/b", ""] {
+        let (bucket, a, _) = world(&[step(Some((A, "a"))), fence(by, false)]);
+        let found = a.look(&bucket, "s");
+        assert_eq!(found.outcome, Outcome::Record, "{by:?}");
+        assert_eq!(found.session, "s");
+        assert_eq!(requests(&bucket), ["list", "range log"], "{by:?}");
+    }
+}
+
 /// The start of a newer session's log confirms its id and names its machine.
 #[test]
 fn a_log_s_start_is_read_once() {
