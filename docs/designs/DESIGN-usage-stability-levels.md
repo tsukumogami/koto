@@ -663,7 +663,11 @@ setting asks nothing.
   six record kinds, and the classifier's answer on `decider_answered`.
   `src/telemetry/pairing.rs` follows the same rule as `prior_consultation`.
 - `src/decider/report.rs`: `ledger_column` gains `not_asked`, which the report
-  leaves out of its paired counts. The fixture report reads `never` through the
+  leaves out of its paired counts. A trial without an agent's decision on its visit,
+  one left with `koto next --to` included, goes into a group "no decision recorded"
+  and no longer into the list of disagreements. The rule that such an exit keeps a
+  value from being proposed stays. An answer that acted, in an old record without a
+  level, isn't in the group. The fixture report reads `never` through the
   accessor. Its advice says "make the use stable" and that a maintainer decides.
 
 ### Key Interfaces
@@ -862,7 +866,7 @@ Depends on phase 3. Deliverables:
 
 - `koto.classifier.stability` on six record kinds, `koto.decider.answer` on
   `decider_answered`, and the updated allow-lists and golden journal
-- the report's `not_asked` column and wording
+- the report's `not_asked` column, its group "no decision recorded" and its wording
 
 ### Phase 5: Documentation, skills and evals
 
@@ -879,6 +883,9 @@ Depends on phases 1 to 4. Deliverables:
   They also say what a key alone then sends, what changes for someone with an old
   setting and how to get trials back, how to turn everything off for good and for
   one command, and why the setting says "classifier" while the block is `decider:`
+- in the guide, next to the rule that an extraction command must only read, one
+  sentence that it should take its text from the declared inputs or from files and
+  not call koto
 - in the guide, next to the advice to raise the minimum version: "A stable check
   passes without asking on an older koto that continues a session a newer one
   started, as it does when the setting is `none`."

@@ -6,7 +6,7 @@ split_mode_source: none
 tracking_level: none
 upstream: docs/designs/DESIGN-usage-stability-levels.md
 milestone: "Stability levels for classifier uses"
-step_count: 15
+step_count: 14
 ---
 
 # PLAN: Stability levels for classifier uses
@@ -26,7 +26,8 @@ without a level counts as experimental. Old settings keep working and never let
 more through than before.
 
 The work is done when every acceptance criterion of
-`docs/prds/PRD-usage-stability-levels.md` holds, not only those written out below.
+`docs/prds/PRD-usage-stability-levels.md` holds, not only those written out below,
+and that needs the second plan named under Decomposition Strategy.
 R-numbers in the steps point there. It ships with no use marked stable, and it
 doesn't raise the minimum koto version of any project. Leaving a state with `koto
 next --to` stays without a mark in the exported records.
@@ -39,12 +40,20 @@ through the compiled form, the setting, the one rule, the provider call, routing
 and the exported record, with the real binary against a local stand-in for the
 provider. Step 2 makes everything that names no level, and every old setting, safe
 on that path. Each later step adds one behaviour. Tests and reference pages go with
-the step whose behaviour they cover, and step 14 checks the documentation as a
+the step whose behaviour they cover, and step 13 checks the documentation as a
 whole.
 
 The parts aren't safe alone, so all steps land in one pull request. Until step 8 no
 experimental question is asked on any setting, and until step 9 no experimental
 criterion. An experimental answer never acts at any point.
+
+**One part has a plan of its own.** Writing a trial's record into the session's
+log, in the same write as the tick's own event, isn't in this plan. It's the only
+part that depends on koto#1199, and it's planned once that is on `main`. Until
+it's built, koto asks trials and keeps no record of them. So nothing with the
+`experimental` setting can be released without it, and step 14, the final sample
+run, waits for it. Both plans land in one pull request, which stays a draft until
+then.
 
 | Steps | Requirements of the PRD |
 |---|---|
@@ -56,9 +65,8 @@ criterion. An experimental answer never acts at any point.
 | 8, 9 | R4, R9, R11, R18, R19, R23 to R25 |
 | 10, 11 | R18, R20 to R23 |
 | 12 | R26, R27 |
-| 13 | R18, R20 to R22 (how a trial's record is written) |
-| 14 | R30 to R32 |
-| 15 | R2, R5, R10, R11, R15, R28, R29, and every criterion of the PRD read once more |
+| 13 | R30 to R32 |
+| 14 | R2, R5, R10, R11, R15, R28, R29, and every criterion of the PRD read once more |
 
 ## Steps
 
@@ -156,7 +164,7 @@ With `none` in effect and a key set, a `koto next` that reaches a state holding 
 
 ### Step 5: no older koto asks a use that names a level
 
-Real binaries of 0.12.2, 0.59.1 and the latest release (0.63.0 or later), with a key and `KOTO_DECIDER=auto`, send no request for a template that names a level, and the last two continue a session the new koto started, with `shadow` and then `auto`, without asking or acting on a use that names a level, while an unnamed one is asked as before, also in a state that holds both; a stable check that such a session waits at passes there without asking, whether its command succeeds or fails; the output is shown in the pull request, and step 15 runs it once more with a session that holds a trial's records (R28, R29).
+Real binaries of 0.12.2, 0.59.1 and the latest release (0.63.0 or later), with a key and `KOTO_DECIDER=auto`, send no request for a template that names a level, and the last two continue a session the new koto started, with `shadow` and then `auto`, without asking or acting on a use that names a level, while an unnamed one is asked as before, also in a state that holds both; a stable check that such a session waits at passes there without asking, whether its command succeeds or fails; the output is shown in the pull request, and step 14 runs it once more with a session that holds a trial's records (R28, R29).
 
 ### Step 6: every exported record of a stable use shows its level
 
@@ -168,7 +176,7 @@ Each of the six record kinds that describe a consultation, a verdict, a handover
 
 ### Step 8: on the experimental setting a question is asked and recorded while the agent decides
 
-With `KOTO_CLASSIFIER_STABILITY=experimental`, an experimental or unnamed question is asked, the states and responses are the same as on `stable` whatever the classifier answers, and the agent's exported record holds the classifier's answer beside the agent's, or `no_answer` (R11, R18, R23, R24); this step also adds `append_event_with` in the simple form that the Implementation Sequence describes, which steps 8 to 12 build on until step 13, and its callers already handle a held record that was written, dropped or failed.
+With `KOTO_CLASSIFIER_STABILITY=experimental`, an experimental or unnamed question is asked, the states and responses are the same as on `stable` whatever the classifier answers, and the agent's exported record holds the classifier's answer beside the agent's, or `no_answer` (R11, R18, R23, R24); this step also adds `append_event_with` and its test-only way to write, as the Implementation Sequence describes them, and its callers already handle a held record that was written, dropped or failed.
 
 ### Step 9: on the experimental setting an experimental criterion is graded and recorded, also beside a stable one
 
@@ -184,25 +192,21 @@ A question or criterion that wasn't asked in time is recorded as `not_asked` wit
 
 ### Step 12: the report compares trials with the agent and leaves unasked ones out
 
-`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name (R26, R27).
+`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; a trial with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows, and the guide's passage on leaving with `--to` says the same (R26, R27).
 
-### Step 13: a trial's record travels in the same write as the tick's own event
+### Step 13: someone who follows the guide or the koto skills sets a level and a setting correctly
 
-Starts only when koto#1325, koto#1199 and koto#1319 are on `main` and `main` is merged into the branch, and is one commit of its own with its tests: held records go into the log under the same hold of its lock and in the same batch, directly before the tick's next event, with no wait for a lock and no bucket request of their own, they are dropped when another process has ended the visit, records that can't be written leave no part of a line and the event is still written, a refused event leaves no held record in the log either, a trial doesn't change whether a failed `koto next` answers with its own error or with `push_owed`, apart from the one case the Implementation Sequence names, and an append with nothing held writes the same bytes, takes the same locks and sends the same requests as before; five named tests show it, as the Implementation Sequence says (R18, R20 to R22).
+User documentation: the guides, reference pages, `docs/workspace-layout.md`, the koto-author, koto-user and koto-adhoc skills and the changelog entry, whose opening is given in the Implementation Sequence, describe levels and the setting and cover the four points of R32, the guide advises in one sentence against extraction commands that call koto and says next to the advice to raise the minimum version that a stable check passes without asking on an older koto that continues a newer session, and that a check koto leaves out under `none` or without a key, or that an older koto doesn't ask in a newer session, proves nothing, so one that must hold can't rely on the classifier alone, the guide and the release note say that koto ships with no use marked stable, so nothing is asked on the default setting until a template marks one, while `experimental` does ask, no page still says that a mode decides whether an answer acts, and the rewritten evals and one new one pass with their results in the pull request (R30 to R32).
 
-### Step 14: someone who follows the guide or the koto skills sets a level and a setting correctly
+### Step 14: the sample workflow does what each setting promises
 
-User documentation: the guides, reference pages, `docs/workspace-layout.md`, the koto-author, koto-user and koto-adhoc skills and the changelog entry, whose opening is given in the Implementation Sequence, describe levels and the setting and cover the four points of R32, the guide says next to the advice to raise the minimum version that a stable check passes without asking on an older koto that continues a newer session, and that a check koto leaves out under `none` or without a key, or that an older koto doesn't ask in a newer session, proves nothing, so one that must hold can't rely on the classifier alone, the guide and the release note say that koto ships with no use marked stable, so nothing is asked on the default setting until a template marks one, while `experimental` does ask, no page still says that a mode decides whether an answer acts, and the rewritten evals and one new one pass with their results in the pull request (R30 to R32).
-
-### Step 15: the sample workflow does what each setting promises
-
-The PRD's sample workflow, run in a throwaway home with a key once with nothing set and once for every row of the settings table (`stable`, `experimental` and `none`), gives the requests, routes and records its acceptance criteria list, and step 5's run is repeated with a session that holds a trial's records; `main` is merged once more before the pull request, the output is shown there, and every criterion of the PRD is ticked with the test or run that shows it, the 28 rows of old settings by their tests from step 2 (R2, R5, R10, R11, R15, R28, R29).
+The PRD's sample workflow, run in a throwaway home with a key once with nothing set and once for every row of the settings table (`stable`, `experimental` and `none`), gives the requests, routes and records its acceptance criteria list, and step 5's run is repeated with a session that holds a trial's records; it starts only when the append path of the second plan is on the branch, and while it isn't, this step ends waiting on an open question, as the Implementation Sequence says; `main` is merged once more before the pull request, the output is shown there, and every criterion of the PRD is ticked with the test or run that shows it, the 28 rows of old settings by their tests from step 2 (R2, R5, R10, R11, R15, R28, R29).
 
 ## Implementation Sequence
 
-Steps 1 to 12 run in order and need nothing that isn't on `main` today. Steps 5, 6
-and 7 don't need each other, and step 7 needs no other step. Step 13 waits for
-other changes, described next, and step 14 can go before it. Step 15 is last.
+Steps 1 to 13 run in order and need nothing that isn't on `main` today. Steps 5, 6
+and 7 don't need each other, and step 7 needs no other step. Step 14 waits for the
+second plan.
 
 Step 3 and the later ones are one line each. The plan's owner details each when
 the step before it is done, from what that step showed, and takes its criteria
@@ -213,126 +217,66 @@ the limit in step 10 can't be held, the design is changed first. And a tick that
 succeeds without a further event after a trial would break the way steps 8 and 9
 write their records.
 
-**What step 13 waits for.** koto#1325, koto#1199 and koto#1319 land on `main`
-before this change; the first is there already. If koto#1332, and then koto#1331
-and koto#1334, are ready at the same time, they go first too. `main` is merged
-into the branch before step 13 starts and again before the pull request. The way
-records are appended is settled only against a `main` that holds koto#1199,
-because that one changes how koto counts a command's own writes and reports a push
-that is owed.
+**What the steps use while the append path is missing.** Step 8 adds
+`append_event_with(held, event)` to the session trait. Each held record comes with
+the visit it was made on and its own time. The method returns the event's own
+result and says for each held record whether it was written, dropped or failed. A
+held record is handed over once, whatever the result. Until the second plan is
+built, the method appends the event as today and answers "dropped" for every held
+record. So no trial is recorded, and a question may be asked again on the same
+visit.
 
-**What the other steps use until then.** Step 8 adds `append_event_with(held,
-event)` to the session trait. Each held record comes with the visit it was made on
-and its own time. The method returns the event's own result and says for each held
-record whether it was written, dropped or failed. A held record is handed over
-once, whatever the result. The default body calls today's `append_event` for each
-held record and then for the event, never drops one, and goes on to the event when
-a held record fails. Steps 8 to 12 call only that method. Their callers handle all
-three results from the start: a line goes into the local ledger only for a record
-that was written, which a test shows with a store that answers "dropped" and
-"failed". With the default body the records are there and in the right order, but
-one after the other. Step 13 overrides the method in the local and the cloud store
-and changes no caller, so its commit can be redone on a new `main` without
-touching another one. The change doesn't merge with the default body in use for
-either store: the first named test below fails with it, for each store.
+To test what the records hold, a debug build that finds
+`KOTO_TEST_HELD_RECORDS=append` in its environment appends each held record with
+today's `append_event` and then the event, and goes on to the event when a record
+fails. A release build never reads the variable, like the other `KOTO_TEST_`
+names. The tests of steps 8 to 12 that need a trial's record set it. They run the
+real binary, so the records reach the log, the run journal, the local ledger and
+the report as they will later. Step 8's report shows one run of a release build
+with the variable set, which keeps no record. Step 8 also has a test with a store
+that answers "dropped" and "failed", which shows that a line goes into the local
+ledger only for a record that was written. The second plan replaces the method's
+body in the local and the cloud store, takes the variable out, and changes no
+caller. The same tests then have to pass without it.
 
-**What koto#1199 asks of step 13.** With it, a command that fails answers
-`push_owed` when it may have written something itself, and with a conflict also
-when it hasn't. It counts an append as its own write once, before the line goes
-in, and takes that back when the append is refused. It also counts every command
-of the workflow it starts, and every write request to the bucket that isn't the
-push of an older write. So step 13 has three things to keep:
+**What moved to the second plan**, because nothing before it can show it:
 
-- The held records and the event are one append: one count, one mark for the
-  bucket and one write of one buffer. When that write fails, the log is cut back
-  to where it was and the event is written alone, with the next free sequence
-  number. When the log can't be cut back, the event isn't written and the append
-  fails as one does today. When the write succeeds and only the sync to disk
-  fails, nothing is cut back or written again: the lines stay in the log, the
-  append returns the sync's error as it does today, it still counts as this
-  command's own write, and the held records are reported as failed.
-- The three checks that can refuse an append (the session was superseded, is
-  another one under the same name, or belongs to another store) run before the
-  buffer is written, for the event and for each held record. An event that is
-  refused takes the held records with it. A `context_read` isn't refused by them,
-  so a held record that is refused is dropped and that event is still written. A
-  record written ahead of a refused event would be in the log while the command
-  says it wrote nothing.
-- A trial's extraction command isn't counted as a started command. On `stable` it
-  doesn't run, so counting it would turn the command's own error into `push_owed`
-  whenever another writer owes a push. One that a stable criterion needs is
-  counted as on `stable`. What such a command writes by itself isn't answered for;
-  the guide says that these commands must only read.
+- that a trial's record is in the log directly before the tick's own event, in one
+  write, and is dropped when another process has ended the visit;
+- that a cloud-backed session gets as many requests on `experimental` as on
+  `stable`, and that a failed command answers the same on both;
+- what happens when a record can't be written, whole or in part;
+- that a `koto next` that succeeds gives the same answer on both settings when an
+  extraction command runs `koto context get`.
 
-One difference stays and is accepted. An extraction command that runs `koto
-context get` can put a `context_read` into the session's log, as it does today for
-a check that acts. If `koto next` then fails and that read can't be pushed, the
-line about the owed push appears on `experimental` and not on `stable`, and a
-conflict met by that push is the answer instead of the command's own error. The
-guide says so and advises a plain file for the command of an experimental
-criterion.
+Steps 8 to 12 show the rest, in a session on this machine only: which uses are
+asked, what each record holds, the states and responses, the time limit, and the
+one warning when a command ends with records still held. Nothing in the guide or
+the report moves.
 
-A record that is dropped was never counted or marked, so a command that ends in an
-error after a trial answers as on `stable`.
+**How the pull request stays a draft.** `/execute` finalizes the documents and
+marks the pull request ready once every step has ended without a failure. A step
+that is still one line, or one that its worker decides to stop, also ends that
+way, so neither holds the pull request back. An open question does. So when step
+14 comes up and the append path isn't on the branch, its worker builds nothing,
+raises one question to the session that started the run ("Is the second plan's
+append path on this branch?") and ends waiting on it. It doesn't decide to stop.
+The run then ends waiting too, and changes neither the documents nor the draft.
+Whoever details step 14 keeps this in its text.
 
-**What the five named tests of step 13 show.**
+The second plan is built on the same branch and in the same pull request, in a run
+that pauses before it finalizes. Its plan file is removed in a commit of its own
+once its steps are on the branch, because the design can't be finalized while
+another plan names it. Then the question is answered, this plan's run goes on,
+`main` is merged once more, and step 14 is detailed and built. Only this plan's
+run finalizes the documents and marks the pull request ready.
 
-- `trial_record_travels_with_the_ticks_own_event` runs for a local and for a
-  cloud-backed session, the second against a stand-in bucket with koto#1199 in the
-  branch, on a tick that asks a trial and moves on and on one that stops for the
-  agent. The trial's record is directly before the tick's own event, which is the
-  transition or the record that the directive was shown, and carries the visit it
-  was made on. The store counts one write and one hold of the log's lock for both.
-  The bucket gets them in one upload and as many requests as on `stable`. The
-  upload is then left unconfirmed in two ways: the bucket stored it and the reply
-  was lost, and it stored nothing. Each time `koto next` gives the same exit code
-  and the same answer as on `stable`, apart from times. After the bucket answers
-  again and `koto next` has run once more, the log here and the one in the bucket
-  hold that event, with its sequence number, once and that trial's record once. A
-  tick that stops again adds a new record that the directive was shown, as on
-  `stable`.
-- `append_with_nothing_held_is_unchanged` compares an append with nothing held to
-  a fixture recorded from the commit before step 13 and kept in step 13's own
-  commit, for both stores: the bytes in the log, the marks for what the bucket is
-  owed, the requests and the order of the locks, with times and ids made equal. It
-  covers a tick's first append, a later one and one whose upload fails.
-- `trial_record_is_dropped_when_another_process_ends_the_visit`: the visit ends
-  after the trial's call, while the tick waits for the log's lock. The log holds
-  no record of the trial, and the tick answers as on `stable`.
-- `held_record_that_cannot_be_written_leaves_the_event_alone`: the write fails
-  when part of the buffer is in the file. The log then has no part of a line, the
-  tick's own event is there with the next free sequence number, and `koto next`
-  answers as on `stable`. A second `koto next` reads the log and goes on. A log
-  whose last line had no newline is covered too. In a second case only the sync
-  fails: record and event are in the log once each, no line goes into the local
-  ledger, and `koto next` answers as it does on `stable` when that sync fails.
-- `failed_tick_answers_the_same_with_and_without_a_trial` runs in a cloud-backed
-  session that owes the bucket another writer's push, with a trial whose
-  extraction command runs, on `experimental` and on `stable`. Exit code, answer
-  and the line about the owed push are the same on both settings in each of these
-  cases:
-  - The command ends in an error before its next event, and has written nothing
-    and started no other command before. Both settings give the command's own
-    error and not `push_owed`. A marker file shows that the extraction command ran
-    on `experimental` only, and the log holds no record of the trial.
-  - The same, but the tick's next event is refused, once for each of the three
-    checks. The answer is the refusal.
-  - A stable and an experimental criterion share the extraction command, and the
-    command ends in an error before its next event. Both settings answer
-    `push_owed`.
-  - The tick's event can't be written.
-
-If the first one can't be met on a `main` with koto#1199, step 13 stops and the
-reason goes to the plan's owner. No other way of writing the records is tried
-first.
-
-**Expected size of the two riskiest parts.** These are estimates from reading the
-code, without blank lines and comments:
+**Expected size of the riskiest part.** This is an estimate from reading the code,
+without blank lines and comments:
 
 | Part | Files | Code | Tests |
 |---|---|---|---|
 | Step 7, ending processes | 2: `src/action.rs` and one test file | about 200 lines | about 250 lines |
-| Step 13, the append path | 8: `src/action.rs`, `src/session/mod.rs`, `src/session/local.rs`, `src/session/cloud.rs`, `src/engine/persistence/append.rs`, `src/telemetry/mod.rs` and two test files | about 250 lines | about 750 lines |
 
 Work on a part stops when its code or its tests pass one and a half times their
 number, or when it needs a source file that isn't listed. The plan's owner is told
