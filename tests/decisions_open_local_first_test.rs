@@ -1519,6 +1519,7 @@ fn a_position_whose_place_cant_be_looked_up_is_named_unread() {
     h.s3.fail("LIST", &h.root(), 500);
     let read = h.assert_place_unread(PLACE_READ);
     assert_eq!(identities(&read), [asked.as_str()], "{read}");
+    assert_eq!(unread(&read).len(), 1, "{read}");
     assert_eq!(listed_under(&read, &asked), "machine-a");
 }
 
@@ -1532,6 +1533,7 @@ fn a_position_with_a_copy_in_two_places_is_named_unread() {
     h.copy_to_a_second_place();
     let read = h.assert_place_unread(TWO_PLACES);
     assert_eq!(identities(&read), [asked.as_str()], "{read}");
+    assert_eq!(unread(&read).len(), 1, "{read}");
 
     // The folder it was opened in settles which copy is the position's.
     h.a.ws = h.a.ws.with_file_name("apart");
