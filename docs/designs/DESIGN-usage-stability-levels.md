@@ -668,8 +668,9 @@ setting asks nothing.
   goes into a group "no decision recorded" and no longer into the list of
   disagreements. The rule that such an exit keeps a value from being proposed stays,
   as a condition of its own. An answer that acted, in an old record without a level,
-  isn't in the group, and neither is a trial that got no answer. Criteria keep their
-  own table (`tally_checks`). The fixture report reads `never` through the
+  isn't in the group. Neither is a trial that got no answer, and it isn't listed as a
+  disagreement. Criteria keep their own table (`tally_checks`). The fixture report
+  reads `never` through the
   accessor. Its advice says "make the use stable" and that a maintainer decides.
 
 ### Key Interfaces

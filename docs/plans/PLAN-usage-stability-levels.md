@@ -192,7 +192,7 @@ A question or criterion that wasn't asked in time is recorded as `not_asked` wit
 
 ### Step 12: the report compares trials with the agent and leaves unasked ones out
 
-`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; the answer to an experimental or unnamed question with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows; a trial that got no answer stays in today's counts of errors and missing inputs, and criteria keep their own table; a value left behind with `--to` still isn't proposed as stable, which is a condition of its own and adds nothing to the disagreement count; and the passage of `docs/guides/decider-authoring.md` that calls such an exit the evidence that matters most is changed to agree with this (R26, R27).
+`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; the answer to an experimental or unnamed question with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows; a trial that got no answer stays in today's counts of errors and missing inputs and isn't listed as a disagreement, and criteria keep their own table; a value left behind with `--to` still isn't proposed as stable, which is a condition of its own and adds nothing to the disagreement count; and the passage of `docs/guides/decider-authoring.md` that calls such an exit the evidence that matters most is changed to agree with this (R26, R27).
 
 ### Step 13: someone who follows the guide or the koto skills sets a level and a setting correctly
 
@@ -257,7 +257,8 @@ asked, what each record holds, the states and responses, the time limit, and the
 one warning when a command ends with records still held. One test of step 10 uses
 a cloud-backed session against a stand-in bucket instead: a context key that is
 only in the bucket isn't fetched for a trial, and the trial's record says the
-input was unavailable. Nothing in the guide or the report moves.
+input was unavailable. Nothing in the guide or the report moves, apart from the
+owed-push difference, if it's described.
 
 **How the pull request stays a draft.** `/execute` finalizes the documents and
 marks the pull request ready once every step has ended without a failure. A step
@@ -272,10 +273,11 @@ Whoever details step 14 keeps this in its text.
 The second plan gets a topic of its own and doesn't name the design as its source,
 because `/plan` takes a design only while it's Accepted and this plan moves it to
 Planned. It's built on the same branch and in the same pull request, in a run
-started with `--interactive`, never `--auto`, so that it pauses before it
-finalizes. Its plan file is removed in a commit of its own once its steps are on
-the branch. Then the question is answered, this plan's run goes on, `main` is
-merged once more, and step 14 is detailed and built. Only this plan's run
+started on this branch, in the fleet that owns the pull request, with
+`--interactive`, never `--auto`, so that it pauses before it finalizes, and that
+run isn't resumed. Its plan file is removed in a commit of its own once its steps
+are on the branch. Then the question is answered, this plan's run goes on, `main`
+is merged once more, and step 14 is detailed and built. Only this plan's run
 finalizes the documents and marks the pull request ready.
 
 **Expected size of the riskiest part.** This is an estimate from reading the code,
