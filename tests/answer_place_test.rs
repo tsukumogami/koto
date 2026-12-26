@@ -496,6 +496,116 @@ fn a_rewind_and_an_import_move_the_session() {
     c.records(&later, Way::Program);
 }
 
+/// [`scene`], ready for `way`: a rewind needs a step to go back over.
+fn scene_before(way: &str) -> Scene {
+    let s = scene();
+    if way == "rewind" {
+        s.a.take(RAISER);
+        s.a.next(RAISER, "go");
+    }
+    s
+}
+
+/// `host` carries [`RAISER`] on by a tick or a rewind, with koto's own
+/// `flags`.
+fn carry_on(host: &Host, way: &str, flags: &[&str]) {
+    let step: &[&str] = match way {
+        "tick" => &["next", RAISER, "--with-data", r#"{"choice":"stay"}"#],
+        _ => &["rewind", RAISER],
+    };
+    host.ok(&[flags, step].concat());
+}
+
+/// A move by a step without an id: the store's version record names the new
+/// home's machine and the log the old one's, so neither home can tell. One
+/// tick with an id settles it. After an import both signs name the new home.
+#[test]
+fn a_move_without_an_id_is_open_until_the_next_step_with_one() {
+    for way in ["tick", "rewind"] {
+        let s = scene_before(way);
+        s.b.take(RAISER);
+        s.b.damage_id();
+        carry_on(&s.b, way, &[]);
+        s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+        s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        std::fs::remove_file(s.b.id_file()).unwrap();
+        s.b.next(RAISER, "stay");
+        s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+        s.record_all(&s.b);
+    }
+
+    let s = scene();
+    let mut c = s.a.beside(&s.s3, "c");
+    let from = c.home.ws.clone();
+    c.home.ws = fleet_home::mk(c.home.home.join("ws-import"));
+    c.damage_id();
+    c.init(&c.answerer());
+    c.ok(&[
+        "session",
+        "import",
+        RAISER,
+        "--from",
+        from.to_str().unwrap(),
+    ]);
+    s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, Value::Null);
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, Value::Null);
+    s.record_all(&c);
+}
+
+/// Until the new home's step is in the store, the old home can't know of it:
+/// both record an answer, as the guide says. Once it's there, the old one
+/// refuses.
+#[test]
+fn a_move_the_store_doesnt_have_yet_leaves_both_homes_recording() {
+    for way in ["tick", "rewind"] {
+        let s = scene_before(way);
+        s.b.take(RAISER);
+        // No step, so the session still runs on `a`.
+        s.b.add_key(RAISER, "note.txt");
+        carry_on(&s.b, way, &["--offline"]);
+        s.a.records(&s.asks[0], Way::Prompt);
+        s.b.records(&s.asks[1], Way::Typed);
+        s.b.ok(&["session", "flush", RAISER]);
+        s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+        s.b.records(&s.asks[2], Way::Program);
+    }
+}
+
+/// Taking over the store's copy leaves no record here of what was synced. A
+/// step taken offline right after that could stand on either copy, so the new
+/// home waits until the step is in the store.
+#[test]
+fn an_offline_step_after_a_takeover_waits_for_the_store() {
+    for way in ["tick", "rewind"] {
+        let s = scene_before(way);
+        s.b.take(RAISER);
+        carry_on(&s.b, way, &["--offline"]);
+        s.a.records(&s.asks[0], Way::Prompt);
+        s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        s.b.ok(&["session", "flush", RAISER]);
+        s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+        s.b.records(&s.asks[1], Way::Typed);
+        s.b.records(&s.asks[2], Way::Program);
+    }
+}
+
+/// Reading a session from another home adds nothing to it, so its own home
+/// goes on without taking anything over.
+#[test]
+fn reading_a_session_elsewhere_doesnt_move_it() {
+    let s = scene();
+    s.a.take(RAISER);
+    s.a.add_key(RAISER, "note.txt");
+    let before = s.a.everything(&s.s3);
+    s.b.ok(&["status", RAISER]);
+    s.b.ok(&["context", "list", RAISER]);
+    s.b.ok(&["context", "get", RAISER, "note.txt"]);
+    s.b.ok(&["decisions", "open", "--at", RAISER]);
+    assert!(before == s.a.everything(&s.s3));
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("a"));
+    s.record_all(&s.a);
+}
+
 /// A restart is the session's new start, so it runs where that was done, also
 /// for a home that still has the session from before, or has none. In a home
 /// without a usable id the new start names none and makes none. The one on the
@@ -648,6 +758,7 @@ fn a_child_s_end_moves_no_parent_and_a_retry_moves_the_child() {
     b.init(&b.answerer());
     let of_parent = [a.raise_in("p", Way::Prompt)];
     let of_child = [a.raise_in("p.c", Way::Prompt)];
+    let later = [a.raise_in("p.c", Way::Prompt)];
 
     b.take("p.c");
     next(&b, "p.c", json!({ "marker": "fail" }));
@@ -660,6 +771,9 @@ fn a_child_s_end_moves_no_parent_and_a_retry_moves_the_child() {
     next(&a, "p", json!({ "retry_failed": { "children": ["c"] } }));
     b.runs_elsewhere(&s3, &of_child, "p.c", json!("a"));
     a.records(&of_child[0], Way::Prompt);
+    next(&a, "p.c", json!({ "marker": "done" }));
+    b.runs_elsewhere(&s3, &later, "p.c", json!("a"));
+    a.records(&later[0], Way::Prompt);
 }
 
 /// What another home adds without a step leaves the session where it runs.
@@ -670,6 +784,78 @@ fn a_context_key_from_another_home_doesnt_move_the_session() {
     s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("a"));
     s.a.take(RAISER);
     s.record_all(&s.a);
+}
+
+/// Neither does a command that another home's `koto next` started and that
+/// adds its key only after the session was carried on here.
+#[test]
+fn a_command_that_outlives_its_tick_doesnt_move_the_session() {
+    let s3 = FakeS3::start(BUCKET);
+    let _records = fx::Records::new();
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    let (go, added) = (b.home.home.join("go"), b.home.home.join("added"));
+    let note = a.write("late.txt", "note");
+    // A session's commands run with the settings it was started with, a's.
+    let b_s = [
+        ("HOME", b.home.home.to_str().unwrap()),
+        ("KOTO_MACHINE_NAME", "b"),
+        ("KOTO_TEST_SYSTEM_ID", &b.system),
+        ("KOTO_SESSION_BACKEND", "cloud"),
+        ("KOTO_SESSION_CLOUD_ENDPOINT", &b.home.endpoint),
+        ("KOTO_SESSION_CLOUD_BUCKET", BUCKET),
+        ("KOTO_SESSION_CLOUD_REGION", "us-east-1"),
+        ("KOTO_SESSION_CLOUD_PATH_STYLE", "true"),
+        ("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key"),
+        ("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key"),
+    ]
+    .map(|(name, value)| format!("export {name}='{value}'\n"))
+    .concat();
+    let late = format!(
+        "{b_s}while [ ! -e {} ]; do sleep 0.05; done; \
+         koto context add {RAISER} late.txt --from-file {note} >{added}.tmp 2>&1; \
+         echo \"exit $?\" >>{added}.tmp; mv {added}.tmp {added}",
+        go.display(),
+        added = added.display(),
+    );
+    let script = a.write("late.sh", &late);
+    // A session of its own takes the command out of the tick's reach.
+    let action = format!(
+        "( perl -e 'use POSIX; POSIX::setsid() >= 0 or die; exec @ARGV' \
+         sh {script} >/dev/null 2>&1 </dev/null & )"
+    );
+    let template = WORK.replacen(
+        "  middle:\n",
+        &format!("  middle:\n    default_action:\n      command: \"{action}\"\n"),
+        1,
+    );
+    a.ok(&["init", RAISER, "--template", &a.write("late.md", &template)]);
+    for host in [&a, &b] {
+        host.init(&host.answerer());
+    }
+    let asks = WAYS.map(|way| a.raise(way));
+    b.take(RAISER);
+    b.next(RAISER, "go");
+    a.take(RAISER);
+    a.ok(&["rewind", RAISER]);
+    b.runs_elsewhere(&s3, &asks, RAISER, json!("a"));
+
+    // koto refuses the key while the copy there is behind the store's.
+    b.take(RAISER);
+    std::fs::write(&go, "").unwrap();
+    let until = Instant::now() + Duration::from_secs(60);
+    while !added.exists() {
+        assert!(Instant::now() < until, "the command never ended");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let said = std::fs::read_to_string(&added).unwrap();
+    assert!(said.ends_with("exit 0\n"), "{said}");
+    b.ok(&["context", "get", RAISER, "late.txt"]);
+    b.runs_elsewhere(&s3, &asks, RAISER, json!("a"));
+    a.take(RAISER);
+    for (ask, way) in asks.iter().zip(WAYS) {
+        a.records(ask, way);
+    }
 }
 
 /// The newest session that carries the question's session on is the one whose
@@ -755,10 +941,20 @@ fn an_answer_needs_the_settings_of_the_session_s_store() {
 /// check never reaches a local store, which has to go on as before.
 #[test]
 fn a_local_store_is_never_asked() {
+    for name in ["a", ""] {
+        a_local_store_isnt_asked_on(name);
+    }
+}
+
+/// On a machine with this name set, or none when it's empty.
+fn a_local_store_isnt_asked_on(name: &str) {
     let s3 = FakeS3::start(BUCKET);
     let _records = fx::Records::new();
     let a = Host::new(&s3, "a");
-    let local = [("KOTO_SESSION_BACKEND", "local")];
+    let local = [
+        ("KOTO_SESSION_BACKEND", "local"),
+        ("KOTO_MACHINE_NAME", name),
+    ];
     let work = a.write("work.md", WORK);
     let ok = |args: &[&str]| {
         let out = a.run_env(&local, args);
