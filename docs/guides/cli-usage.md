@@ -65,7 +65,7 @@ Each koto root gets a random id, so a question can say which koto home it was ra
 | `unreadable` | The file is damaged or can't be read, or the system gives no identifier now to compare the check with |
 | `copied` | The check belongs to another system: the root was copied here from another machine, or this machine's identifier changed |
 
-In a home that reads `copied` or `unreadable`, or whose root can't be written, commands work as before, and a question raised there carries no id; the command that raises it says so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
+In a home that reads `copied` or `unreadable`, or that has no id yet and whose root can't be written, commands work as before, and a question raised there carries no id; the command that raises it says so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
 
 A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`.
 
