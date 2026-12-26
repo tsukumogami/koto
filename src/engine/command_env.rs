@@ -246,6 +246,7 @@ where
         .iter()
         .filter_map(|n| lookup(n))
         .filter(|v| v.len() >= MIN_CREDENTIAL_LEN)
+        .map(|v| crate::redact::searched_value(&v).to_string())
         .collect();
     let carries_credential = |v: &str| credentials.iter().any(|c| v.contains(c.as_str()));
 
@@ -640,8 +641,9 @@ fn proxy_passwords(url: &str) -> Vec<String> {
 /// session's commands inherit the caller's environment, which `lookup`
 /// reads, so the same names are looked up there. The names on the record's
 /// default list other than the carriers hold no secret and aren't searched
-/// for. Values shorter than [`crate::redact::MIN_VALUE_LEN`] bytes are
-/// dropped by the redactor.
+/// for. The redactor drops values shorter than
+/// [`crate::redact::MIN_VALUE_LEN`] bytes and searches for the others without
+/// their closing white space ([`crate::redact::searched_value`]).
 pub fn known_credentials<F>(
     record: &CommandEnvironment,
     pass_env: &[String],

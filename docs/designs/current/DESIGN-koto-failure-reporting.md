@@ -448,10 +448,15 @@ decider key sets it aside. `KOTO_DECIDER_API_KEY`, `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY` are also read from the environment directly, so they
 stay in the set when the configuration fails to load. A legacy session, whose
 commands inherit the caller's whole environment, looks the carriers and
-`pass_env:` names up in that environment. Each value is also added in its JSON
-string spelling (as `serde_json` escapes it, and again with `/` written as
-`\/`) when that differs from the raw value, so a finding line can't carry an
-escaped copy through the captured text.
+`pass_env:` names up in that environment. koto looks for a value without its
+closing white space (line breaks, spaces and tabs), if 8 or more bytes are
+left; otherwise it looks for the value as it is stored. So a token stored with
+a line break at its end is found where a command prints it without one, and
+white space after it stays in the text. White space at the start of a value
+counts as part of it. Each value is also added in its JSON string spelling (as
+`serde_json` escapes it, and again with `/` written as `\/`) when that differs
+from the raw value, so a finding line can't carry an escaped copy through the
+captured text.
 
 The marker is `[REDACTED:<source>]`, where the source is a variable name,
 or a configuration setting name (which always contains a dot) for a key read

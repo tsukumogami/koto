@@ -843,9 +843,11 @@ After the command exits zero, koto trims the output and then checks it, in this 
    an answer; the other three checks still apply to a non-empty output.
 2. **Redacted.** The output held a credential koto knows about -- a token or proxy password
    from the environment, a `pass_env:` value, or koto's own decider or cloud key -- and koto
-   replaced it with a `[REDACTED:<source>]` marker before anything read the output. A marker
-   is never stored as a variable, so the capture is refused, and `capture_error` carries a
-   `source` naming the variable or setting the credential came from, never its value.
+   replaced it with a `[REDACTED:<source>]` marker before anything read the output. koto looks
+   for a credential without its closing white space (line breaks, spaces and tabs), if 8 or
+   more bytes are left. A marker is never stored as a variable, so the capture is refused, and
+   `capture_error` carries a `source` naming the variable or setting the credential came from,
+   never its value.
 3. **Too large.** The trimmed value exceeds 4096 bytes.
 4. **A character the allowlist forbids.** The same allowlist every declared variable passes:
    `^[a-zA-Z0-9._/:@+ \-]*$`. It forbids newlines, which is why a multi-line capture isn't

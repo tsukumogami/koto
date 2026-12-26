@@ -11,8 +11,10 @@
 //! through this module, so code outside it can't reach raw capture.
 //!
 //! Values shorter than [`MIN_VALUE_LEN`] bytes are never searched for: they
-//! match ordinary text too easily. With an empty known set every step is
-//! skipped and the output is byte-identical to a plain capture.
+//! match ordinary text too easily. A longer one is searched for without its
+//! closing white space ([`searched_value`]), since a command that prints it
+//! often leaves that out. With an empty known set every step is skipped and
+//! the output is byte-identical to a plain capture.
 
 use aho_corasick::{AhoCorasick, MatchKind};
 
@@ -254,6 +256,18 @@ impl std::fmt::Debug for Redactor {
     }
 }
 
+/// The part of a known value to search for: `value` without its closing line
+/// breaks, spaces and tabs, or all of it when fewer than [`MIN_VALUE_LEN`]
+/// bytes would be left. White space at its start is part of the value.
+pub fn searched_value(value: &str) -> &str {
+    let bare = value.trim_end_matches(['\n', '\r', ' ', '\t']);
+    if bare.len() < MIN_VALUE_LEN {
+        value
+    } else {
+        bare
+    }
+}
+
 /// The JSON string spellings of `value` that differ from it: as `serde_json`
 /// escapes it, and again with `/` written as `\/`.
 fn json_spellings(value: &str) -> Vec<String> {
@@ -287,9 +301,10 @@ impl Redactor {
 
     /// Build from `(source, value)` pairs in priority order.
     ///
-    /// A value shorter than [`MIN_VALUE_LEN`] bytes is dropped. Each value is
-    /// also searched in its JSON string spellings. When two sources carry
-    /// the same value, the first one names it.
+    /// A value shorter than [`MIN_VALUE_LEN`] bytes is dropped. Each other one
+    /// is cut to its [`searched_value`], so white space after it stays in the
+    /// text, and is also searched in its JSON string spellings. When two
+    /// sources carry the same value after that, the first one names it.
     pub fn new<I>(entries: I) -> Self
     where
         I: IntoIterator<Item = (String, String)>,
@@ -299,8 +314,9 @@ impl Redactor {
             if value.len() < MIN_VALUE_LEN {
                 continue;
             }
-            let mut spellings = vec![value.clone()];
-            spellings.extend(json_spellings(&value));
+            let value = searched_value(&value);
+            let mut spellings = vec![value.to_string()];
+            spellings.extend(json_spellings(value));
             for spelling in spellings {
                 if r.values.iter().any(|v| v.as_slice() == spelling.as_bytes()) {
                     continue;
