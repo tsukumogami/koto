@@ -1646,6 +1646,11 @@ impl CloudBackend {
     /// prefix: its local copy is a scratch one it pulled from that very
     /// prefix.
     pub fn home_prefix(&self, id: &str) -> Result<Home, Unlocated> {
+        self.home_prefix_in(id, self.probes.limits)
+    }
+
+    /// [`CloudBackend::home_prefix`], its listings under `limits`.
+    fn home_prefix_in(&self, id: &str, limits: LookupLimits) -> Result<Home, Unlocated> {
         let caller = || Home {
             prefix: self.prefix.clone(),
             own_workspace: true,
@@ -1683,7 +1688,7 @@ impl CloudBackend {
             return Ok(caller());
         };
         let header: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
-        self.home_of_header(id, header, identity, true)
+        self.home_of_header(id, header, identity, true, limits)
     }
 
     /// Whether this workspace's prefix could be the home of `id`, judged
@@ -1749,6 +1754,7 @@ impl CloudBackend {
         header: Option<serde_json::Value>,
         identity: Option<(u64, u64)>,
         cached: bool,
+        limits: LookupLimits,
     ) -> Result<Home, Unlocated> {
         let dir = self.local.session_dir(id);
         let field = |pointer: &str| {
@@ -1795,7 +1801,7 @@ impl CloudBackend {
                 if let Some(stamped) = stamped.filter(|s| !candidates.contains(s)) {
                     candidates.push(stamped);
                 }
-                self.locate(id, anchor, candidates, cached)
+                self.locate(id, anchor, candidates, cached, limits)
             }
             _ => Ok(Home {
                 prefix: self.prefix.clone(),
@@ -1812,9 +1818,9 @@ impl CloudBackend {
     ///
     /// Each candidate is listed once per process when `cached`, with a delimiter, so the
     /// listing reads only the session's top level. Every listing is one
-    /// bounded ask ([`probe_ask`]), and all of them together end within
-    /// [`PROBE_DEADLINE`]; one with no answer by then is a listing that
-    /// failed (koto#605). No candidate holding the
+    /// bounded ask ([`probe_ask`]), and all of them together end within the
+    /// deadline of `limits`, [`PROBE_DEADLINE`] at most; one with no answer
+    /// by then is a listing that failed (koto#605). No candidate holding the
     /// state object, both holding one, and a listing that fails are
     /// [`Unlocated`], naming every candidate concerned. A listing alone
     /// can't say whose copy it found: the copy is the session's own only
@@ -1827,6 +1833,7 @@ impl CloudBackend {
         anchor: Option<String>,
         candidates: Vec<String>,
         cached: bool,
+        limits: LookupLimits,
     ) -> Result<Home, Unlocated> {
         if let Some(answer) = self
             .probes
@@ -1848,7 +1855,7 @@ impl CloudBackend {
         let mut held = Vec::new();
         let mut failed = None;
         // One deadline for every candidate: a later one gets the time left.
-        let run = LookupRun::new(self.probes.limits);
+        let run = LookupRun::new(limits);
         for candidate in &candidates {
             let session = format!("{candidate}/{}/", session_part(id));
             let state = format!("{session}{}", state_file_name(id));
@@ -2120,6 +2127,38 @@ impl CloudBackend {
         match self.home_prefix(id) {
             Ok(home) => (home.prefix, home.own_workspace),
             Err(_) => (self.prefix.clone(), true),
+        }
+    }
+
+    /// [`CloudBackend::home_and_own`] for a read with a deadline: each
+    /// listing the lookup needs is waited for at most `ask`, and all of
+    /// them together at most `whole`. `Err` is a lookup that failed or ran
+    /// out of time, and `Ok(None)` one that found two copies, neither known
+    /// to be the session's. One that found no copy counts as this
+    /// directory's, as it does for `home_and_own`.
+    pub(crate) fn home_within(
+        &self,
+        id: &str,
+        ask: std::time::Duration,
+        whole: std::time::Duration,
+    ) -> Result<Option<(String, bool)>, String> {
+        let limits = LookupLimits {
+            ask_deadline: self.probes.limits.ask_deadline.min(ask),
+            deadline: self.probes.limits.deadline.min(whole),
+            ..self.probes.limits
+        };
+        let unlocated = match self.home_prefix_in(id, limits) {
+            Ok(home) => return Ok(Some((home.prefix, home.own_workspace))),
+            Err(unlocated) => unlocated,
+        };
+        match &unlocated.reason {
+            UnlocatedReason::NoRecordedPrefix { fallback, .. } => match fallback {
+                Fallback::NoCopy { .. } => Ok(Some((self.prefix.clone(), true))),
+                Fallback::Ambiguous { .. } => Ok(None),
+                Fallback::Unreadable { error, .. } => Err(error.clone()),
+                Fallback::Mismatch { .. } => Err(unlocated.to_string()),
+            },
+            _ => Err(unlocated.to_string()),
         }
     }
 
@@ -13765,6 +13804,7 @@ mod tests {
             Some("/the/anchor".to_string()),
             vec![first.to_string(), second.to_string()],
             true,
+            backend.probes.limits,
         );
         let took = started.elapsed();
         assert!(took < ms(1500), "took {took:?}");

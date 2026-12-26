@@ -1030,6 +1030,24 @@ to `0.9.x`).
   because the listing doesn't answer or isn't complete, is named in `unread`
   under this machine's name, and `--gate` doesn't pass. `unread` has one new
   reason, `this machine's copy couldn't be checked against the bucket`.
+- **`koto decisions open` reads below sessions only this machine's links lead
+  to ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under
+  the cloud backend, children and held workflows of such a session that only
+  the bucket knew were left out without a word, so `--gate` could pass while
+  one of them had an open question. They're now read, or named in `unread`.
+  The same goes for a session that records no store prefix, when looking up
+  its place in the bucket fails or finds a copy in two places. Those lookups
+  now run side by side within the read's 20 s. A session below that has the
+  name of one koto already took from another place is named in `unread` too,
+  unless it's the source `koto session import` left behind for that copy.
+  The machine rule under the cloud backend is now: the position is listed
+  under this machine; a session a pointer led to under the one the pointer
+  names or, when read from disk, the one its log names, and the pointer's again
+  when the log names none or the bucket's version record differs from the one
+  here; a workflow a pointer led to under the machine of the session that holds
+  it. A linked session's questions are listed under the machine its log names,
+  or `machine not known`. The local backend still lists everything under this
+  machine.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up
