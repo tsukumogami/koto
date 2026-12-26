@@ -1667,6 +1667,30 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_value_carrying_a_credential_without_its_closing_white_space_is_unset() {
+        let token = "ghp_0123456789abcdef";
+        let home = format!("/home/{token}");
+        let path = format!("/usr/bin:/opt/{token}/bin");
+        for closing in ["\n", "\r\n", " ", "\t"] {
+            let stored = format!("{token}{closing}");
+            let (rec, report) = record_from(
+                env(&[("GH_TOKEN", &stored), ("HOME", &home), ("PATH", &path)]),
+                false,
+            );
+            assert_eq!(rec.home, None, "stored with {closing:?}");
+            assert_eq!(rec.path, None, "stored with {closing:?}");
+            assert!(report.unset.contains(&("HOME", UnsetReason::Credential)));
+            assert!(report.unset.contains(&("PATH", UnsetReason::Credential)));
+        }
+        // With under eight bytes left, the credential counts as stored.
+        let (rec, _) = record_from(
+            env(&[("GH_TOKEN", "usr/bin\n"), ("PATH", "/usr/bin")]),
+            false,
+        );
+        assert_eq!(rec.path.as_deref(), Some("/usr/bin"));
+    }
+
+    #[test]
     fn drift_compares_normalized_values_and_names_only() {
         let (record, _) = record_from(
             env(&[("PATH", "/usr/bin:/bin"), ("HOME", "/home/u")]),
@@ -1736,6 +1760,31 @@ mod tests {
             assert_eq!(redacted(&r, plain), plain);
         }
         assert!(!format!("{:?}", r).contains("tokenvalue"));
+    }
+
+    #[test]
+    fn every_known_credential_is_found_without_its_closing_white_space() {
+        let rec = record(Some("/usr/bin"), &["GH_TOKEN", "HTTPS_PROXY"]);
+        let lookup = env(&[
+            ("GH_TOKEN", "ghp_tokenvalue01\n"),
+            ("HTTPS_PROXY", "http://proxy.example:3128\r\n"),
+            ("GH_DB", "db-secret-value \n"),
+            ("KOTO_DECIDER_API_KEY", "sk-decider-value\t"),
+        ]);
+        let config = vec![(
+            "session.cloud.access_key".to_string(),
+            "config-access-value ".to_string(),
+        )];
+        let r = known_credentials(&rec, &["GH_DB".to_string()], &config, &lookup);
+        assert_eq!(
+            redacted(
+                &r,
+                "<ghp_tokenvalue01> <http://proxy.example:3128> <db-secret-value> \
+                 <sk-decider-value> <config-access-value>"
+            ),
+            "<[REDACTED:GH_TOKEN]> <[REDACTED:HTTPS_PROXY]> <[REDACTED:GH_DB]> \
+             <[REDACTED:KOTO_DECIDER_API_KEY]> <[REDACTED:session.cloud.access_key]>"
+        );
     }
 
     #[test]

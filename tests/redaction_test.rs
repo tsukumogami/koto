@@ -15,7 +15,7 @@ mod koto_command;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use koto::action::{run_shell_command, CommandEnv, FailureKind, MAX_ACTION_OUTPUT_BYTES};
 use koto::redact::{Redactor, MIN_VALUE_LEN};
@@ -392,6 +392,98 @@ fn config_file_keys_and_the_env_values_overriding_them_are_all_redacted() {
     ];
     assert_absent(&String::from_utf8_lossy(&out.stdout), &values, "response");
     assert_absent(&env.raw_log(), &values, "session log");
+}
+
+/// Set `GH_TOKEN` and `KOTO_TEST_PASS` with white space at the end, and return
+/// both values without it.
+fn secrets_with_closing_white_space(env: &mut Env) -> Vec<String> {
+    let mut bare = Vec::new();
+    for (name, closing) in [("GH_TOKEN", "\n"), ("KOTO_TEST_PASS", " \r\n")] {
+        let value = secret(&name.to_lowercase().replace('_', ""));
+        env.set(name, &format!("{value}{closing}"));
+        bare.push(value);
+    }
+    bare
+}
+
+/// Print both variables of [`secrets_with_closing_white_space`] without the
+/// white space, to stdout and stderr, then fail. `tr` takes the characters
+/// off, since a shell keeps a carriage return.
+const ECHO_BARE: &str = "a=$(printf %s \"$GH_TOKEN\" | tr -d \"[:space:]\"); \
+                         b=$(printf %s \"$KOTO_TEST_PASS\" | tr -d \"[:space:]\"); \
+                         echo \"<$a> <$b>\"; echo \"<$a> <$b>\" >&2; exit 1";
+
+const BARE_MASKED: &str = "<[REDACTED:GH_TOKEN]> <[REDACTED:KOTO_TEST_PASS]>";
+
+/// No bare value in what koto printed or in the session log.
+fn assert_bare_values_absent(env: &Env, out: &Output, bare: &[String]) {
+    let values: Vec<&str> = bare.iter().map(String::as_str).collect();
+    assert_absent(&String::from_utf8_lossy(&out.stdout), &values, "response");
+    assert_absent(&String::from_utf8_lossy(&out.stderr), &values, "stderr");
+    assert_absent(&env.raw_log(), &values, "session log");
+}
+
+#[test]
+fn a_credential_stored_with_closing_white_space_is_redacted_in_an_actions_output() {
+    let mut env = Env::new();
+    let bare = secrets_with_closing_white_space(&mut env);
+    env.init(&action_template(&["KOTO_TEST_PASS"], ECHO_BARE, None), &[]);
+
+    let (out, resp) = env.next();
+
+    assert_bare_values_absent(&env, &out, &bare);
+    let output = action_output(&resp);
+    for stream in ["stdout", "stderr"] {
+        let text = output[stream].as_str().unwrap();
+        assert!(text.contains(BARE_MASKED), "{stream}: {output}");
+    }
+}
+
+#[test]
+fn a_credential_stored_with_closing_white_space_is_redacted_in_a_gates_output() {
+    let mut env = Env::new();
+    let bare = secrets_with_closing_white_space(&mut env);
+    env.init(&gate_template(&["KOTO_TEST_PASS"], ECHO_BARE), &[]);
+
+    let (out, resp) = env.next();
+
+    assert_bare_values_absent(&env, &out, &bare);
+    assert_eq!(resp["action"], "gate_blocked", "{resp}");
+    let captured = &resp["blocking_conditions"][0]["failure"]["captured"];
+    for stream in ["stdout", "stderr"] {
+        let text = captured[stream].as_str().unwrap();
+        assert!(text.contains(BARE_MASKED), "{stream}: {resp}");
+    }
+}
+
+/// The runner is a process of its own and gets the known values from the tick.
+#[test]
+fn a_credential_stored_with_closing_white_space_is_redacted_in_a_background_actions_output() {
+    let mut env = Env::new();
+    let bare = secrets_with_closing_white_space(&mut env);
+    let template = action_template(&["KOTO_TEST_PASS"], ECHO_BARE, None).replacen(
+        "    transitions:",
+        "      background: true\n      timeout_secs: 60\n    transitions:",
+        1,
+    );
+    env.init(&template, &[]);
+
+    let limit = Instant::now() + Duration::from_secs(30);
+    let (out, resp) = loop {
+        let (out, resp) = env.next();
+        if resp["blocking_conditions"][0]["status"] != "running" {
+            break (out, resp);
+        }
+        assert!(Instant::now() < limit, "the run never ended: {resp}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
+    assert_bare_values_absent(&env, &out, &bare);
+    let output = action_output(&resp);
+    for stream in ["stdout", "stderr"] {
+        let text = output[stream].as_str().unwrap();
+        assert!(text.contains(BARE_MASKED), "{stream}: {output}");
+    }
 }
 
 #[test]

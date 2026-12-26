@@ -627,6 +627,150 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_found_without_its_closing_white_space() {
+        let value = "ghp_0123456789abcdefghij";
+        for closing in ["\n", "\r", "\r\n", "\n\n", " ", "\t", " \n", "\t \r\n"] {
+            let red = r(&[("GH_TOKEN", &format!("{value}{closing}"))]);
+            let text = redact_str(&format!("{{\"token\":\"{value}\"}}"), &red);
+            assert_eq!(
+                text, "{\"token\":\"[REDACTED:GH_TOKEN]\"}",
+                "stored with {closing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn white_space_after_a_value_stays_in_the_text() {
+        let value = "ghp_0123456789abcdefghij";
+        let endings = ["\n", "\r\n", "\n\n", " ", "\t", " \n"];
+        for closing in endings {
+            let red = r(&[("GH_TOKEN", &format!("{value}{closing}"))]);
+            for after in endings {
+                let text = redact_str(&format!("token {value}{after}next"), &red);
+                assert_eq!(
+                    text.as_str(),
+                    format!("token [REDACTED:GH_TOKEN]{after}next"),
+                    "stored with {closing:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closing_white_space_is_line_breaks_spaces_and_tabs() {
+        let value = "ghp_0123456789abcdefghij";
+        for closing in ['\n', '\r', ' ', '\t'] {
+            let red = r(&[("GH_TOKEN", &format!("{value}{closing}"))]);
+            assert_eq!(
+                redact_str(value, &red),
+                "[REDACTED:GH_TOKEN]",
+                "{closing:?}"
+            );
+        }
+        // Any other character is part of the value.
+        for closing in ['\u{c}', '\u{b}', '\u{a0}'] {
+            let stored = format!("{value}{closing}");
+            let red = r(&[("GH_TOKEN", &stored)]);
+            assert_eq!(redact_str(value, &red), value, "{closing:?}");
+            assert_eq!(
+                redact_str(&stored, &red),
+                "[REDACTED:GH_TOKEN]",
+                "{closing:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_with_under_eight_bytes_before_its_closing_white_space_is_searched_as_stored() {
+        // Eight bytes are left: they are searched for.
+        let red = r(&[("GH_TOKEN", "abcdefgh\n")]);
+        assert_eq!(redact_str("x abcdefgh y", &red), "x [REDACTED:GH_TOKEN] y");
+        // Seven are left: only the value with its line break is.
+        let red = r(&[("GH_TOKEN", "abcdefg\n")]);
+        assert_eq!(redact_str("x abcdefg y", &red), "x abcdefg y");
+        assert_eq!(redact_str("x abcdefg\ny", &red), "x [REDACTED:GH_TOKEN]y");
+        // Nothing is left: text without the ten line breaks is unchanged.
+        let breaks = "\n".repeat(10);
+        let red = r(&[("GH_TOKEN", &breaks)]);
+        assert_eq!(redact_str("one\n\ntwo\n", &red), "one\n\ntwo\n");
+        assert_eq!(
+            redact_str(&format!("one{breaks}two"), &red),
+            "one[REDACTED:GH_TOKEN]two"
+        );
+    }
+
+    #[test]
+    fn white_space_at_the_start_of_a_value_is_part_of_it() {
+        for opening in [" ", "\n"] {
+            let stored = format!("{opening}abcdefghijkl");
+            let red = r(&[("GH_TOKEN", &stored)]);
+            assert_eq!(redact_str("x-abcdefghijkl", &red), "x-abcdefghijkl");
+            assert_eq!(
+                redact_str(&format!("x{stored}"), &red),
+                "x[REDACTED:GH_TOKEN]"
+            );
+            // It counts toward the eight bytes at the end of a cut text.
+            let stream = format!("x{}", &stored[..8]);
+            let (text, _) = capture(stream.as_bytes(), true, 1024, &red);
+            assert_eq!(text, "x[REDACTED:GH_TOKEN]");
+        }
+    }
+
+    #[test]
+    fn a_json_spelling_is_found_without_the_values_closing_white_space() {
+        let stored = "pa\"ss/word-1\n";
+        let red = r(&[("GH_DB", stored)]);
+        let bare = serde_json::to_string(stored.trim_end()).unwrap();
+        assert_eq!(redact_str(&bare, &red), "\"[REDACTED:GH_DB]\"");
+        // The line break written as an escape stays in the text.
+        let whole = serde_json::to_string(stored).unwrap();
+        assert_eq!(redact_str(&whole, &red), "\"[REDACTED:GH_DB]\\n\"");
+    }
+
+    #[test]
+    fn a_value_of_several_lines_is_found_whole_without_its_closing_line_break() {
+        let red = r(&[("SIGNING_KEY", "made-up-line\nsecond-line\n")]);
+        assert_eq!(
+            redact_str("<made-up-line\nsecond-line>", &red),
+            "<[REDACTED:SIGNING_KEY]>"
+        );
+        // One line of it isn't the value.
+        assert_eq!(redact_str("<made-up-line>", &red), "<made-up-line>");
+    }
+
+    #[test]
+    fn values_that_differ_only_in_closing_white_space_are_named_by_the_first_source() {
+        let red = r(&[
+            ("GH_TOKEN", "same-value-123\n"),
+            ("GITHUB_TOKEN", "same-value-123"),
+        ]);
+        assert_eq!(
+            redact_str("<same-value-123>", &red),
+            "<[REDACTED:GH_TOKEN]>"
+        );
+    }
+
+    #[test]
+    fn a_redactor_built_from_entries_replaces_the_same_text() {
+        let pairs = [
+            ("GH_TOKEN", "ghp_0123456789\n"),
+            ("GH_DB", "pa\"ss/word-1 \t"),
+            ("SHORT", "abcdefg\n"),
+            ("PLAIN", "plain-value-1"),
+        ];
+        let first = r(&pairs);
+        let second = Redactor::new(first.entries());
+        for (_, value) in pairs {
+            for text in [value.to_string(), serde_json::to_string(value).unwrap()] {
+                assert_eq!(
+                    redact_str(&text, &first),
+                    redact_str(&text, &second).as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn an_empty_set_is_byte_identical_including_exactly_the_bound() {
         let red = Redactor::empty();
         assert_eq!(red.retention(65_536), 65_536);
@@ -751,6 +895,23 @@ mod tests {
     }
 
     #[test]
+    fn the_head_of_a_value_stored_with_closing_white_space_is_masked_in_cut_text() {
+        let value = "ghp_0123456789abcdefghij";
+        for closing in ["\n", "\r\n", " ", "\t", " \n"] {
+            let red = r(&[("GH_TOKEN", &format!("{value}{closing}"))]);
+            for (head, after) in [(12, ""), (12, "\n"), (value.len(), ""), (value.len(), "\n")] {
+                let stream = format!("partial {}{after}", &value[..head]);
+                let (text, _) = capture(stream.as_bytes(), true, 1024, &red);
+                assert_eq!(
+                    text.as_str(),
+                    format!("partial [REDACTED:GH_TOKEN]{after}"),
+                    "stored with {closing:?}, {head} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_marker_is_never_split_by_the_final_cut() {
         let red = r(&[("A_VERY_LONG_SOURCE_NAME_FOR_THE_TOKEN", "short123")]);
         // The value starts just before the bound; its marker is longer than
@@ -843,6 +1004,12 @@ mod tests {
             if v.len() < MIN_VALUE_LEN {
                 continue;
             }
+            // Without its closing white space, if that leaves enough of it.
+            let mut kept = v.len();
+            while kept > 0 && b"\n\r \t".contains(&v.as_bytes()[kept - 1]) {
+                kept -= 1;
+            }
+            let v: &str = if kept < MIN_VALUE_LEN { v } else { &v[..kept] };
             let mut all = vec![v.to_string()];
             all.extend(json_spellings(v));
             for sp in all {
@@ -932,6 +1099,8 @@ mod tests {
             ("GH_DB", "pw\"q/ab12"),
             ("SHORT", "abc"),
             ("decider.api_key", "zzzzzzzzzzzz"),
+            ("GITHUB_TOKEN", "Xqzcab/ab\n"),
+            ("AWS_ACCESS_KEY_ID", "qbca\"Xzab \r\n"),
         ];
         let red = r(values);
         let alphabet: &[&[u8]] = &[
