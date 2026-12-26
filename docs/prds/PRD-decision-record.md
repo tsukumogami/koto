@@ -1106,13 +1106,13 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   byte-identical before and after either. `precedent` uses only this machine's store and makes no
   bucket request. `history` makes none under the local backend. Under the cloud backend it makes
   none when this machine holds the question's raiser, the raiser took over no other session's id,
-  and its copy here holds neither a sync stamp nor a version record. For an inherited question the
-  same has to hold for the original's raiser. On a store of 1,000 sessions in dispatcher chains at
-  least three deep, holding 200 open questions, at least 50 questions closed by a person's verified
-  answer over several labels and questions closed by a session's answer, each completes in under
-  five seconds on a release build, under the local backend and as the cloud backend's local copy,
-  and the history of one question with 500 entries aimed at it completes in under five seconds on a
-  release build.
+  and its copy here holds neither a sync stamp nor a version record. For an inherited question,
+  this machine must also hold the original question, and the same has to hold for the original's
+  raiser. On a store of 1,000 sessions in dispatcher chains at least three deep, holding 200 open
+  questions, at least 50 questions closed by a person's verified answer over several labels and
+  questions closed by a session's answer, each completes in under five seconds on a release build,
+  under the local backend and as the cloud backend's local copy, and the history of one question
+  with 500 entries aimed at it completes in under five seconds on a release build.
 
 
 ### Non-functional
