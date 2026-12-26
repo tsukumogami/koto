@@ -488,8 +488,8 @@ impl SessionBackend for LocalBackend {
         buf.push_str(&header_line);
         buf.push('\n');
         for event in &initial_events {
-            let line = crate::engine::step_home::event_line(event)
-                .expect("Event serialize is infallible");
+            let line =
+                crate::engine::step_home::event_line(event).expect("Event serialize is infallible");
             buf.push_str(&line);
             buf.push('\n');
         }

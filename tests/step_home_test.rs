@@ -217,9 +217,22 @@ fn every_step_names_the_home_it_was_taken_in() {
     h.ok(&["rewind", "s"]);
     let note = h.write("note.txt", "note");
     h.ok(&["context", "add", "s", "note.txt", "--from-file", &note]);
-    h.ok(&["init", "c", "--parent", "s", "--template", &h.write("work.md", WORK)]);
+    h.ok(&[
+        "init",
+        "c",
+        "--parent",
+        "s",
+        "--template",
+        &h.write("work.md", WORK),
+    ]);
     let moved = fleet_home::mk(h.home.ws.join("moved"));
-    h.ok(&["session", "update", "s", "--execution-dir", moved.to_str().unwrap()]);
+    h.ok(&[
+        "session",
+        "update",
+        "s",
+        "--execution-dir",
+        moved.to_str().unwrap(),
+    ]);
 
     let events = h.events("s");
     let id = h.id().expect("the first step made the home's id");
@@ -344,7 +357,10 @@ fn a_step_doesnt_warn_about_the_machine_s_name() {
     h.init("s");
     let data = json!({ "choice": "stay" }).to_string();
     let local = ("KOTO_SESSION_BACKEND", "local");
-    h.run_env(&[local], &["init", "l", "--template", &h.write("w.md", WORK)]);
+    h.run_env(
+        &[local],
+        &["init", "l", "--template", &h.write("w.md", WORK)],
+    );
     let out = h.run_env(
         &[local, ("KOTO_MACHINE_NAME", "not a name!")],
         &["next", "l", "--with-data", &data],
@@ -378,7 +394,15 @@ fn a_log_that_moves_keeps_its_lines() {
 
     let from = b.home.ws.clone();
     b.home.ws = fleet_home::mk(b.home.home.join("ws-import"));
-    b.ok(&["session", "import", "s", "--as", "i", "--from", from.to_str().unwrap()]);
+    b.ok(&[
+        "session",
+        "import",
+        "s",
+        "--as",
+        "i",
+        "--from",
+        from.to_str().unwrap(),
+    ]);
     let imported = b.lines("i");
     assert_eq!(imported[..lines.len()], lines);
     let added = steps_in(&b.events("i")[lines.len()..], Some((&id_b, "b")));
@@ -498,7 +522,13 @@ fn a_retried_child_s_step_names_the_parent_s_home() {
     a.ok(&["init", "p", "--template", &a.write("parent.md", PARENT)]);
     let tasks = json!({ "tasks": [{ "name": "c", "waits_on": [], "vars": {} }] });
     let next = |h: &Host, name: &str, data: Value| {
-        h.ok(&["next", name, "--no-cleanup", "--with-data", &data.to_string()])
+        h.ok(&[
+            "next",
+            name,
+            "--no-cleanup",
+            "--with-data",
+            &data.to_string(),
+        ])
     };
     next(&a, "p", tasks);
     let id_a = a.id().unwrap();
