@@ -397,12 +397,13 @@ static LOOKUP_SLOTS: RequestSlots = RequestSlots::new(LOOKUP_LIVE_REQUESTS);
 const PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The most probe request threads alive at once in this process, in flight
-/// and abandoned together ([`bounded_ask`]). Probes run one at a time, and
-/// one koto stopped waiting for ends within about 21 s (two 10 s transport
-/// timeouts and rust-s3's retry between them), so a command probing
-/// session after session on a stalled bucket holds a few. Kept apart from
-/// [`LOOKUP_SLOTS`], so a sweep's abandoned requests never starve a probe,
-/// nor a probe a sweep.
+/// and abandoned together ([`bounded_ask`]). One koto stopped waiting for
+/// ends within about 21 s (two 10 s transport timeouts and rust-s3's retry
+/// between them), so a command probing session after session on a stalled
+/// bucket holds a few. The fleet read looks up places side by side
+/// ([`CloudBackend::home_within`]) and can hold them all; a lookup that gets
+/// no slot in its time fails. Kept apart from [`LOOKUP_SLOTS`], so a sweep's
+/// abandoned requests never starve a probe, nor a probe a sweep.
 const PROBE_LIVE_REQUESTS: usize = 16;
 
 /// The process-wide count of live probe request threads, capped at
@@ -2132,7 +2133,8 @@ impl CloudBackend {
 
     /// [`CloudBackend::home_and_own`] for a read with a deadline: each
     /// listing the lookup needs is waited for at most `ask`, and all of
-    /// them together at most `whole`. `Err` is a lookup that failed or ran
+    /// them together at most `whole`, neither longer than a probe's own
+    /// limits ([`PROBE_DEADLINE`]). `Err` is a lookup that failed or ran
     /// out of time, and `Ok(None)` one that found two copies, neither known
     /// to be the session's. One that found no copy counts as this
     /// directory's, as it does for `home_and_own`.
