@@ -3424,7 +3424,8 @@ fn closed_now(
 ) -> Option<DecisionError> {
     use crate::decisions::questions;
     let runs = questions::Runs::new(backend);
-    let c = questions::resolve(index, &runs, question).in_effect?;
+    let resolution = questions::resolve(index, &runs, question);
+    let c = resolution.in_effect?;
     // A verified person's answer counts wherever it falls in order: a
     // session's moot (an inherit, a dismissal or a plain moot) doesn't keep
     // the person's prompt or typed answer out, and reads as overtaken by
@@ -3437,6 +3438,10 @@ fn closed_now(
             return replaced;
         }
     }
+    // A withdrawal closes the question also where a person's answer reads in
+    // effect on it, such as one given to the question it was adopted from.
+    let withdrawal = resolution.first_close.filter(|e| e.outcome == "withdrawn");
+    let c = withdrawal.unwrap_or(c);
     // One settlement per need with options: once one counts here, a person's
     // later prompt answer is refused as closed. A plain question keeps the
     // replacement rule (`person_in_effect`), so only a withdrawal closes it.

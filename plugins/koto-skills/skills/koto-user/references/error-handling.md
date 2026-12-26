@@ -368,9 +368,11 @@ A person's prompt or typed answer (`koto decisions answer`) to a question that `
 | Code | `reason` | Exit | Cause | What to do |
 |------|----------|------|-------|------------|
 | `invalid_decision` | `replacement_answered` | 2 | A replacement has the owner's answer, named in `answer` by `session` and `id` | Read that answer; don't ask again |
-| `invalid_decision` | `question_replaced` | 2 | The replacement asks something else, or was named with `moot --superseded-by` | Put the question `replacement` names to the owner |
+| `invalid_decision` | `question_replaced` | 2 | The replacement asks something else, or doesn't link back to the question it replaced (`koto decisions inherit` writes that link) | Put the question `replacement` names to the owner |
 | `invalid_decision` | none | 2 | The replacement was withdrawn or reversed, or a session answered or settled it and it takes no other answer; the message names it, and the refusal has no `question` or `replacement` | Raise a new question if one is still needed |
 | `replacement_unreadable` | none | 3 | The session holding the replacement isn't on this machine, its answer can't be verified here, or the replacements lead back to one another (the message says which) | Answer on the machine that holds the replacement; when the replacements lead back to one another, raise the question anew |
+
+An answer to a withdrawn question is refused, whether or not the question has options on its record.
 
 ---
 

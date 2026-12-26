@@ -2103,13 +2103,37 @@ fn open_to_owner(env: &Env) -> Vec<String> {
 }
 
 fn replaced_twice(env: &Env) -> [Asked; 3] {
-    let ask = |from: Option<&str>| ask_in_child(env, &fixture_need(), "which way?", from);
-    let old = ask(None);
-    let middle = ask(Some(&old.identity));
+    line_of(env, &fixture_need(), ["which way?"; 3])
+}
+
+/// Three questions raised with `ask` and the texts `texts`, each but the
+/// first adopted from the one before it and replacing it.
+fn line_of(env: &Env, ask: &Value, texts: [&str; 3]) -> [Asked; 3] {
+    let old = ask_in_child(env, ask, texts[0], None);
+    let middle = ask_in_child(env, ask, texts[1], Some(&old.identity));
     replace(env, &old, &middle.identity);
-    let new = ask(Some(&middle.identity));
+    let new = ask_in_child(env, ask, texts[2], Some(&middle.identity));
     replace(env, &middle, &new.identity);
     [old, middle, new]
+}
+
+/// Withdraw or reverse `q`, which `cpw` raised; the id of the entry that
+/// does it.
+fn take_back(env: &Env, q: &Asked, how: &str) -> String {
+    let by = ["--in", "cpw", "--by", "session", "--reason", "not needed"];
+    let verb: &[&str] = if how == "withdrawn" {
+        &["decisions", "answer", "cpw", &q.id, "--outcome", how]
+    } else {
+        &["decisions", "reverse", "cpw", &q.id]
+    };
+    let entry = env.ok(&[verb, &by[..]].concat()).json();
+    entry["id"].as_str().unwrap().to_string()
+}
+
+/// Remove this host's note of the answers it verified in `session`, so a
+/// person's answer there reads as one from another machine.
+fn forget_verified(env: &Env, session: &str) {
+    std::fs::remove_file(env.sessions().join(session).join("koto-verified-here")).unwrap();
 }
 
 /// A withdrawn or reversed replacement keeps an answer to the original out
@@ -2123,13 +2147,7 @@ fn a_pick_on_a_question_is_refused_when_its_replacement_was_withdrawn_or_reverse
         let link = Some(old.identity.as_str());
         let new = ask_in_child(&env, &fixture_content(), "which way?", link);
         replace(&env, &old, &new.identity);
-        let by = ["--in", "cpw", "--by", "session", "--reason", "not needed"];
-        let verb: &[&str] = if how == "withdrawn" {
-            &["decisions", "answer", "cpw", &new.id, "--outcome", how]
-        } else {
-            &["decisions", "reverse", "cpw", &new.id]
-        };
-        env.ok(&[verb, &by[..]].concat());
+        take_back(&env, &new, how);
         let refusal = pick_refused(&env, &old, how, INVALID, None, &new.identity);
         assert_eq!(refusal["field"], "id", "{refusal}");
         assert!(
@@ -2279,4 +2297,153 @@ fn a_pick_on_a_replacement_cites_the_answer_its_original_got_first() {
     assert_eq!(on_new["through_original"], Value::Null, "{on_new}");
     let on_old = env.history(&old.identity);
     assert_eq!(on_old["answer"]["id"], first["id"], "{on_old}");
+}
+
+/// A withdrawn question takes no pick, also when the question it was adopted
+/// from has the owner's answer: the refusal names the withdrawal.
+#[test]
+fn a_pick_on_a_withdrawn_question_is_refused_when_its_original_was_answered() {
+    for (n, ask) in [fixture_content(), fixture_need()].iter().enumerate() {
+        let env = family();
+        let old = ask_in_child(&env, ask, "which way?", None);
+        let new = ask_in_child(&env, ask, "which way?", Some(&old.identity));
+        let withdrawal = format!("cpw:{}", take_back(&env, &new, "withdrawn"));
+        ok_json(pick(&env, "cpw", &old.identity, &format!("old{n}")));
+        let refusal = pick_refused(&env, &new, &format!("new{n}"), INVALID, None, &withdrawal);
+        assert_eq!(refusal["field"], "id", "{refusal}");
+        let message = refusal["error"].as_str().unwrap();
+        assert!(message.contains("(withdrawn)"), "{refusal}");
+    }
+}
+
+/// A replacement holding a person's answer this host can't verify can't be
+/// read as answered or open, whether it waits on the session holding that
+/// answer or on the owner.
+#[test]
+fn a_pick_on_a_question_is_refused_when_its_replacements_answer_cant_be_verified() {
+    for (n, ask) in [fixture_content(), fixture_need()].iter().enumerate() {
+        let env = family();
+        let old = ask_in_child(&env, ask, "which way?", None);
+        let new = ask_in_child(&env, ask, "which way?", Some(&old.identity));
+        replace(&env, &old, &new.identity);
+        let on_new = pick_command(&env, "cp", "cpw", &new.identity, &format!("new{n}")).output();
+        ok_json(Out::from(on_new.unwrap()));
+        forget_verified(&env, "cp");
+        pick_refused(
+            &env,
+            &old,
+            &format!("old{n}"),
+            UNREADABLE,
+            None,
+            &new.identity,
+        );
+    }
+}
+
+/// An answer a program entered for the owner on the replacement is the
+/// owner's answer where this host recorded it, and one it can't verify
+/// elsewhere.
+#[test]
+fn a_pick_on_a_question_is_refused_when_a_program_answered_its_replacement() {
+    let env = family();
+    let old = ask_in_child(&env, &fixture_need(), "which way?", None);
+    let new = ask_in_child(&env, &fixture_need(), "which way?", Some(&old.identity));
+    replace(&env, &old, &new.identity);
+    let (_, labels) = prompt_fixture::shown(&prompt_fixture::lines("accepted"), 1);
+    let mut args = vec!["decisions", "answer", "cpw", &new.id];
+    args.extend(["--by", "person:owner", "--program", "inbox"]);
+    args.extend(["--option", &labels[0]]);
+    env.ok(&args);
+    let word = Some("replacement_answered");
+    pick_refused(&env, &old, "counted", INVALID, word, &new.identity);
+    forget_verified(&env, "cpw");
+    pick_refused(&env, &old, "remote", UNREADABLE, None, &new.identity);
+}
+
+/// In a line of three, one that asks something else anywhere in it keeps a
+/// pick on the oldest out, and the refusal names the newest.
+#[test]
+fn a_pick_on_the_oldest_question_is_refused_when_a_later_one_asks_something_else() {
+    let (same, other) = ("which way?", "which other way?");
+    for (n, texts) in [[same, other, same], [same, same, other]]
+        .iter()
+        .enumerate()
+    {
+        let env = family();
+        let [old, _, new] = line_of(&env, &fixture_need(), *texts);
+        let word = Some("question_replaced");
+        let call = format!("line{n}");
+        let refusal = pick_refused(&env, &old, &call, INVALID, word, &new.identity);
+        assert_eq!(refusal["replacement"], new.identity, "{refusal}");
+        assert_eq!(open_to_owner(&env), [new.identity]);
+    }
+}
+
+/// In a line of three, a withdrawn or reversed one keeps a pick on the
+/// oldest out wherever it stands.
+#[test]
+fn a_pick_on_the_oldest_question_is_refused_when_a_later_one_was_withdrawn_or_reversed() {
+    for (at, how) in [(2, "withdrawn"), (2, "reversed"), (1, "reversed")] {
+        let env = family();
+        let line = replaced_twice(&env);
+        take_back(&env, &line[at], how);
+        let call = format!("{how}{at}");
+        let refusal = pick_refused(&env, &line[0], &call, INVALID, None, &line[at].identity);
+        assert!(
+            refusal["error"].as_str().unwrap().contains(how),
+            "{refusal}"
+        );
+    }
+}
+
+/// In a line of three, only the newest isn't here to read: a pick on the
+/// oldest is refused and names it.
+#[test]
+fn a_pick_on_the_oldest_question_is_refused_when_the_newest_cant_be_read() {
+    let env = family();
+    let absent = "0e0fd616-b639-42bb-8bba-2dc0379dffbe/000000000001";
+    let old = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let link = Some(old.identity.as_str());
+    let middle = ask_in_child(&env, &fixture_content(), "which way?", link);
+    replace(&env, &old, &middle.identity);
+    replace(&env, &middle, absent);
+    pick_refused(&env, &old, "absent", UNREADABLE, None, absent);
+}
+
+/// In a line of three, a pick on the newest cites the answer the oldest got
+/// first.
+#[test]
+fn a_pick_on_the_newest_question_cites_the_answer_the_oldest_got_first() {
+    let env = family();
+    let [old, _, new] = line_of(&env, &fixture_content(), ["which way?"; 3]);
+    let first = ok_json(pick(&env, "cpw", &old.identity, "first"));
+    let second = ok_json(pick(&env, "cpw", &new.identity, "second"));
+    assert_eq!(
+        second["decision"]["basis"],
+        serde_json::json!([{"session": "desk", "id": first["id"]}]),
+        "{second}"
+    );
+    let h = env.history(&new.identity);
+    assert_eq!(h["answer"]["id"], second["id"], "{h}");
+}
+
+/// A question holding both a withdrawal and the owner's own answer, as two
+/// machines can leave it when neither has seen the other's entry, takes no
+/// further pick. One machine refuses whichever comes second, so the state
+/// is made by hand here.
+#[test]
+fn a_pick_on_a_question_both_withdrawn_and_answered_is_refused() {
+    let env = family();
+    let q = ask_in_child(&env, &fixture_content(), "which way?", None);
+    let id = take_back(&env, &q, "withdrawn");
+    let (path, entry) = files(&env.sessions().join("cpw/ctx/koto/aimed"))
+        .into_iter()
+        .find(|(path, _)| path.ends_with(&id))
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let answer = ok_json(pick(&env, "cpw", &q.identity, "first"));
+    std::fs::write(&path, entry).unwrap();
+    assert_eq!(env.history(&q.identity)["answer"]["id"], answer["id"]);
+    let withdrawal = format!("cpw:{id}");
+    pick_refused(&env, &q, "second", INVALID, None, &withdrawal);
 }

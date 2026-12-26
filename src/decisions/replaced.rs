@@ -181,8 +181,10 @@ pub fn refusal(
             return Some(e);
         }
         let r = questions::resolve(index, runs, body);
+        // Not `counted`: such an answer counts as its holder session's own
+        // when the replacement waits on that session.
         if r.closing.iter().any(|j| {
-            !j.counted
+            !j.person
                 && j.entry.outcome == "answered"
                 && questions::person_handle(j.entry).is_some()
         }) {
