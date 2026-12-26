@@ -252,7 +252,8 @@ pub fn declares_checks(compiled: &crate::template::types::CompiledTemplate) -> b
 }
 
 /// The template as this user's settings let koto run it: a criterion that
-/// names a level is kept only when `setting` lets it act, and one that names
+/// names a level is kept only when `setting` lets it act (one that would only
+/// be recorded is left out on purpose, as for questions), and one that names
 /// none only when `global`, the effective mode, isn't `off`. A check left
 /// with no criterion is removed, so its command doesn't run and the state
 /// behaves exactly as if it weren't declared (DESIGN-koto-decider-checks.md,

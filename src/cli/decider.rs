@@ -7,9 +7,11 @@
 //! compile cache), and reads the fixture file. It writes no ledger line,
 //! no session event, and no file of any kind, and it never changes a mode.
 //!
-//! Whether a fixture run may send anything is decided by
+//! A fixture run may send something only when
 //! [`crate::decider::build_decider`], which asks
-//! `DeciderSettings::opted_in()` and nothing else.
+//! `DeciderSettings::opted_in()`, returns a client, and the setting that
+//! governs the question allows it: the classifier setting for one that names
+//! a level, the older mode for one that names none.
 //!
 //! Exit codes: 0 when the report printed (whether or not any value is
 //! eligible); 2 for a caller problem (not opted in, a bad template, state,

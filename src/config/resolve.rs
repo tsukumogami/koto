@@ -1043,7 +1043,8 @@ impl DeciderSettings {
     }
 
     /// The user-level mode (`KOTO_DECIDER` or user `decider.mode`), before
-    /// the project minimum. An unrecognized value is `off`.
+    /// the project minimum. An unrecognized value is `off`, and so is any
+    /// value beside a `KOTO_CLASSIFIER_STABILITY` that comes to `none`.
     pub fn user_mode(&self) -> GlobalMode {
         self.user_mode
     }

@@ -42,14 +42,6 @@ impl ClassifierSetting {
             _ => None,
         }
     }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ClassifierSetting::None => "none",
-            ClassifierSetting::Stable => "stable",
-            ClassifierSetting::Experimental => "experimental",
-        }
-    }
 }
 
 /// What koto does with one use.
@@ -64,7 +56,8 @@ pub enum UsePolicy {
 }
 
 /// What `setting` allows a use at `level`. A use whose author names no
-/// level counts as experimental, so callers pass that for it.
+/// level doesn't come here: it follows the older modes, and may act on
+/// `auto` or `veto`.
 pub fn use_policy(setting: ClassifierSetting, level: Stability) -> UsePolicy {
     match (setting, level) {
         (ClassifierSetting::None, _) => UsePolicy::NotAsked,
@@ -130,9 +123,15 @@ mod tests {
 
     #[test]
     fn settings_parse_exactly_and_order_by_what_they_allow() {
-        for name in ClassifierSetting::NAMES {
-            assert_eq!(ClassifierSetting::parse(name).unwrap().as_str(), name);
-        }
+        let parsed = ClassifierSetting::NAMES.map(|name| ClassifierSetting::parse(name).unwrap());
+        assert_eq!(
+            parsed,
+            [
+                ClassifierSetting::None,
+                ClassifierSetting::Stable,
+                ClassifierSetting::Experimental
+            ]
+        );
         for other in ["", "Stable", "auto", "off"] {
             assert_eq!(ClassifierSetting::parse(other), None, "{other}");
         }

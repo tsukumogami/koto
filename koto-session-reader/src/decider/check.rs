@@ -203,7 +203,8 @@ impl RecordedOutcome {
     }
 }
 
-/// The mode a criterion acts in: `veto` only when the template says `veto`
+/// The mode a criterion that names no level acts in: `veto` only when the
+/// template says `veto`
 /// and the user's effective decider mode, after any project limit, is
 /// `auto`. Blocking is acting, and `shadow` means "consult and record, never
 /// act".
@@ -370,7 +371,7 @@ pub struct DeciderCheck {
     pub rule_id: String,
     pub rule_ref: String,
     pub declaration_hash: String,
-    /// The effective mode: `veto` only under an effective global `auto`.
+    /// The effective mode, as [`criterion_mode`] gives it.
     pub mode: CheckMode,
     pub threshold: f64,
     pub outcome: RecordedOutcome,

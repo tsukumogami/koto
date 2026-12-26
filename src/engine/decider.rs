@@ -132,6 +132,8 @@ impl DeciderPolicy {
 
     /// Whether a run asks `question` at all. Only a level's answer is given
     /// here: a question that names none is left out by its modes, all `off`.
+    /// `Record` isn't asked either, on purpose: a run has no way yet to ask
+    /// without letting the answer count.
     fn asks(&self, question: &FieldDecider) -> bool {
         question
             .stability
