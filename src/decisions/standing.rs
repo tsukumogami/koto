@@ -691,6 +691,7 @@ impl Index {
         }
         if super::questions::is_question(body) {
             super::questions::add_need_fields(&mut out, body);
+            super::questions::add_raised_in(&mut out, body);
         }
         if body.kind == "answer" {
             for f in ["option", "meaning"] {
@@ -1306,6 +1307,7 @@ pub fn refused_body(
         prompt: None,
         attestation: None,
         unsigned: None,
+        raised_in: None,
         written_by: Some(stamp.written_by.clone()),
     })
 }
@@ -1536,6 +1538,7 @@ mod tests {
             prompt: None,
             attestation: None,
             unsigned: None,
+            raised_in: None,
             written_by: None,
         }
     }

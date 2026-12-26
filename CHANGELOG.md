@@ -239,6 +239,19 @@ to `0.9.x`).
   format's version and the kinds of line. A line that can't be written is one
   warning and never changes a command's result. `docs/STABILITY.md` says what a
   reader may rely on.
+- **A question says which koto home it was raised in
+  ([koto#1314](https://github.com/tsukumogami/koto/issues/1314)).** Each koto
+  root now gets a random id in `home-id.json`, made when the first question is
+  raised in it. A question records it with the machine's name in `raised_in`,
+  and `koto decisions open`, `show`, `history` and the `questions` on
+  `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
+  reason. `koto session dir --json` prints `home_id` and `home_id_state`. A
+  root copied to another machine is noticed and writes no id until a person
+  runs the new `koto session new-home-id` there. A copy on the same machine
+  isn't noticed; `koto session new-home-id --replace`, run on the copy, gives
+  it an id of its own. No command decides anything
+  by the id, and it proves nothing about who wrote it. Questions raised by an
+  older koto have no `raised_in`.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the
@@ -1088,8 +1101,9 @@ to `0.9.x`).
   what only the bucket holds could be missing without a word. The position is
   now named in `unread`, and `--gate` doesn't pass. When the lookup failed,
   run the command again once the bucket answers. When there are two copies,
-  run it from the folder the session was opened in, or the one `koto session
-  update --execution-dir` gave it since: koto then reads that folder's copy.
+  run it from the folder the session is bound to (its `execution_dir`, or the
+  folder it was opened in when it has none): koto then reads that folder's
+  copy.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up

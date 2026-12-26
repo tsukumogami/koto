@@ -435,6 +435,14 @@ Under the cloud backend, a session an older koto created that koto can't locate 
 
 ---
 
+### session new-home-id
+
+| Code | Exit | Meaning | Extra fields | Next step |
+|------|:----:|---------|--------------|-----------|
+| `new_home_id_not_needed` | 2 | The koto home has no id yet, or its id file is in order and `--replace` wasn't given. A file in order that the system gives no identifier to check against counts too, as does a file koto can't open; both read `unreadable`. Nothing was changed. | `home_id_state` (`ok`, `no_system_identifier`, `unreadable` or `none`) | Usually nothing. At `unreadable`, bring the system's identifier back or mend the access to the file, whichever the message names. At `none`, the next question raised in the home makes the id. On a home a person knows to be a copy, and never on the original, `--replace` gives a new id. |
+
+When the new file can't be written, the command exits 1 with the flat `error` and `command` shape, and the old file stays as it was.
+
 ### context add and context remove
 
 **Workflow not found (exit code 2)** -- the session has no state log, so there is nothing to append the event to. That covers a name that was never initialized, a session removed by terminal cleanup, a child moved by its parent's `koto rewind`, and a batch child that is still `pending` or `blocked`. Nothing is written, not even the context content:

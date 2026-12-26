@@ -825,6 +825,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
     // A reversal entered through this session may have lost since (R19).
     standing::settle(backend, name);
     let written_by = crate::decisions::route::writer_anchor(backend, name);
+    let raised_in = (req.kind == "escalate").then(crate::decisions::questions::raised_in_now);
     let written = store::write_carrying(backend, name, need_content.as_deref(), |id| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
@@ -855,6 +856,7 @@ pub fn handle_record(backend: &Backend, name: &str, args: RecordArgs) -> Result<
             prompt: None,
             attestation: None,
             unsigned: None,
+            raised_in,
             written_by: Some(written_by.clone()),
         })
     })
@@ -1584,6 +1586,7 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
                 prompt: None,
                 attestation: None,
                 unsigned: None,
+                raised_in: None,
                 written_by: Some(crate::decisions::route::writer_anchor(
                     backend,
                     &recorded_in,
@@ -2529,6 +2532,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             prompt: verified.clone(),
             attestation,
             unsigned,
+            raised_in: None,
             written_by: Some(written_by.clone()),
         })
     };
@@ -3059,6 +3063,7 @@ pub fn handle_program_answer(
             prompt: None,
             attestation: None,
             unsigned: None,
+            raised_in: None,
             written_by: Some(written_by.clone()),
         })
     };
@@ -4011,6 +4016,7 @@ pub fn handle_readdress(
             prompt: None,
             attestation: None,
             unsigned: None,
+            raised_in: None,
             written_by: Some(written_by.clone()),
         })
     })

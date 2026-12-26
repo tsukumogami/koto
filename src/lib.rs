@@ -13,6 +13,7 @@ pub mod export;
 pub use koto_session_reader::findings;
 #[cfg(unix)]
 pub mod gate;
+pub(crate) mod home_id;
 pub(crate) mod host_env;
 pub(crate) mod koto_home;
 pub(crate) mod lock_holder;

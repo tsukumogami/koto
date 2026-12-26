@@ -9,9 +9,9 @@ use super::{is_decision_id, DecisionError};
 
 use koto_session_reader::decisions::body::meanings_for;
 pub use koto_session_reader::decisions::body::{
-    outcomes_of, BasisRef, Compensating, DecisionBody, PathStep, Recipient, Refusal, SessionRef,
-    Target, KINDS, MAX_BODY_BYTES, MAX_LABEL_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES, MEANINGS,
-    NEEDS, NEED_KINDS,
+    outcomes_of, BasisRef, Compensating, DecisionBody, PathStep, RaisedIn, Recipient, Refusal,
+    SessionRef, Target, KINDS, MAX_BODY_BYTES, MAX_LABEL_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES,
+    MEANINGS, NEEDS, NEED_KINDS,
 };
 pub use koto_session_reader::decisions::questions::NEED_FIELDS;
 

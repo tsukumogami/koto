@@ -1495,6 +1495,73 @@ pub fn handle_unpin(backend: &Backend, name: &str, reason: Option<&str>) -> Resu
     Ok(())
 }
 
+/// `koto session new-home-id`: give a copied koto home an id of its own.
+/// Runs before the backend, and writes the id's file alone. `replace` asks
+/// for a new id over a file that is in order or that koto can't open.
+pub fn handle_new_home_id(replace: bool) -> Result<()> {
+    use crate::home_id::{HomeId, RenewError};
+    const COMMAND: &str = "session new-home-id";
+
+    let refuse = |why: &str, state: &str| {
+        super::exit_with_error_code(
+            serde_json::json!({
+                "error": format!("{why}; nothing was changed"),
+                "code": "new_home_id_not_needed",
+                "home_id_state": state,
+                "command": COMMAND,
+            }),
+            super::EXIT_CALLER_ERROR,
+        )
+    };
+    let root = crate::koto_home::koto_home_or_err()?;
+    match crate::home_id::renew(&root, replace) {
+        Ok(renewed) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "old_home_id": renewed.old_home_id,
+                    "home_id": renewed.home_id,
+                })
+            );
+            Ok(())
+        }
+        Err(RenewError::NotNeeded(state)) => {
+            let why = match &state {
+                HomeId::None => {
+                    "this koto home has no id yet; the next question raised in it makes one"
+                }
+                HomeId::NoSystemIdentifier(_) => {
+                    "this koto home has an id, and it was made on a system with no identifier, so \
+                     koto can't tell whether the home is a copy; if it is one, a person can give it \
+                     an id of its own with `--replace`"
+                }
+                HomeId::Unreadable(_) => {
+                    "this koto home's id file is in order, but this system gives no identifier to \
+                     check it against; the id is usable again once the identifier is back, and a \
+                     person can give it up for a new one with `--replace`"
+                }
+                _ => {
+                    "this koto home's id is in order; if this is a copy made on the same machine, \
+                     a person can give it an id of its own with `--replace`"
+                }
+            };
+            refuse(why, state.state())
+        }
+        Err(RenewError::CantOpen(e)) => refuse(
+            &format!(
+                "koto can't open this koto home's id file, which may hold a good id: {e}; mend \
+                 the access to the file first, or a person can give the home a new id with \
+                 `--replace`"
+            ),
+            HomeId::Unreadable(None).state(),
+        ),
+        Err(RenewError::Failed(e)) => super::exit_with_error(serde_json::json!({
+            "error": format!("{e:#}"),
+            "command": COMMAND,
+        })),
+    }
+}
+
 /// Handle `koto session needed <path>`: print one line and exit 0 (not
 /// needed), 1 (needed) or 2 (can't decide), as
 /// [`crate::session::needed`] judges `path`.
