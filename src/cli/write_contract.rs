@@ -696,11 +696,12 @@ fn failure_in(e: &anyhow::Error) -> Option<&PushFailure> {
 /// The object a writing command prints, exit 3, in place of its answer when
 /// the bucket didn't confirm what it wrote: `push_owed` (for one of the
 /// [`PushReason`]s; unless that is `Refused`, `koto session flush` pushes it
-/// later) or `session_conflict` (the bucket's copy holds a write this
-/// host's lacks, so this host's can't be pushed over it; `koto session
-/// resolve` settles it). `applied` says whether the write landed on this
-/// host. The message is a fixed sentence: nothing the bucket or the
-/// endpoint said, which could carry credentials, is in it.
+/// later) or `session_conflict` (this host's copy can't be pushed over the
+/// bucket's: the two logs diverged, or the bucket's version record has
+/// moved past the one this host last synced; `koto session resolve` settles
+/// it). `applied` says whether the write landed on this host. The message
+/// is a fixed sentence: nothing the bucket or the endpoint said, which
+/// could carry credentials, is in it.
 fn push_object(
     session: &str,
     base: &std::path::Path,

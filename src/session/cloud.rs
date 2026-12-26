@@ -11404,9 +11404,9 @@ pub enum PushFailure {
         reason: PushReason,
         owed: Vec<crate::session::owed::OwedObject>,
     },
-    /// The bucket holds a copy another host wrote that this one lacks: a
-    /// state log with an event this host's lacks while this host's has one
-    /// the bucket lacks, or a version record ahead of this host's.
+    /// This host's copy can't be pushed over the bucket's: the two state
+    /// logs diverged, each with an event the other lacks, or the bucket's
+    /// version record has moved past the one this host last synced.
     Conflict {
         owed: Vec<crate::session::owed::OwedObject>,
     },
