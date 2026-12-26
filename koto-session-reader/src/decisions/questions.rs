@@ -1000,7 +1000,8 @@ pub fn adopted_from(item: &DecisionBody) -> Option<(&str, &str)> {
 /// nobody asks the owner again. `None` for an item not adopted, or when the
 /// walk back ends with no such answer: at a question that was adopted from
 /// none, asks something else, or isn't found (`held_question` says when
-/// that happens to a read of only some of the sessions).
+/// that happens to a read of only some of the sessions), or when the links
+/// lead back to one another.
 pub fn adopted_closed<'i>(
     index: &'i Index,
     backend: &dyn QuestionHost,

@@ -2367,7 +2367,8 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     //
     // A prompt answer to a need with no recorded options isn't refused because
     // the need has an answer: it replaces a program's answer. Only the need's
-    // withdrawal, or a question that replaced it, keeps it out ([`closed_now`]).
+    // withdrawal, or a question that replaced it and that the answer wouldn't
+    // count for, keeps it out ([`closed_now`]).
     // Without the marker it could be published between the
     // program route's last open check and its write, and the program's answer,
     // stamped later, would then stand over the person's own. Under it, a
