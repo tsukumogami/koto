@@ -392,13 +392,13 @@ fn the_name_comes_from_the_summary_or_else_from_the_log_s_start() {
     assert_eq!(a.outcome(&bucket), Outcome::Record);
     assert_eq!(requests(&bucket), ["list", "range log", "get summary.json"]);
 
-    // One that can't be a machine's name is never shown.
+    // One that can't be a machine's name is none, so it contradicts nothing.
     bucket.put(
         &session_key("s", SUMMARY_FILE),
         summary("s", Some("b\nc"), false),
     );
-    bucket.put(&session_key("s", VERSION_FILE), version("id-of-b", 1, 1));
-    assert_eq!(a.outcome(&bucket), elsewhere(None, None));
+    bucket.put(&session_key("s", VERSION_FILE), version("id-of-a", 1, 1));
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
 }
 
 /// Both sides went on: a step here isn't in the store's log.
