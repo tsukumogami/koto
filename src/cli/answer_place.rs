@@ -191,9 +191,9 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
             "koto can't read the end of its log".to_string(),
             "Waiting doesn't help: raise the question again in another session".to_string(),
         ),
-        Unread::BothChanged { only_log_unsent } => (
+        Unread::BothChanged { may_flush, .. } => (
             "the copy here has a step koto didn't find in the store's".to_string(),
-            if *only_log_unsent {
+            if *may_flush {
                 format!(
                     "The step has to reach the store first: run `koto session flush {session}` \
                      here, then answer again. The flush is refused when both copies have changed: \
@@ -202,6 +202,10 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
             } else {
                 format!("Both copies may have changed: see {GUIDE}")
             },
+        ),
+        Unread::AnotherSession { .. } => (
+            "the store holds another session of that name than this machine does".to_string(),
+            "Waiting doesn't help: raise the question again in another session".to_string(),
         ),
         Unread::TwoPlaces {
             folder,
@@ -543,7 +547,8 @@ mod tests {
             ),
             (
                 Outcome::Unread(Unread::BothChanged {
-                    only_log_unsent: false,
+                    session: "s".into(),
+                    may_flush: false,
                 }),
                 &ok,
                 "unreadable",
@@ -552,12 +557,23 @@ mod tests {
             ),
             (
                 Outcome::Unread(Unread::BothChanged {
-                    only_log_unsent: true,
+                    session: "s".into(),
+                    may_flush: true,
                 }),
                 &ok,
                 "unreadable",
                 &only_flush,
                 "refused when both copies have changed",
+            ),
+            (
+                Outcome::Unread(Unread::AnotherSession {
+                    session: "s".into(),
+                }),
+                &ok,
+                "unreadable",
+                &[],
+                "holds another session of that name than this machine does. Nothing was \
+                 recorded. Waiting doesn't help: raise the question again",
             ),
             (
                 two_places(true, Ticks),

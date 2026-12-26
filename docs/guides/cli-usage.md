@@ -2332,14 +2332,15 @@ Both refusals write nothing, here or in the store. A signed answer is refused to
 
 A step written by an older koto, or in a koto home whose id can't be used, names no koto home. An id on an earlier step is out of date then. koto compares two other signs with this machine: the version record's `machine_id`, which names the machine that wrote to the session last, and the machine's name in the log. When both are this machine's, the answer is recorded; when neither is, the session runs elsewhere; when they disagree, the reason is `unreadable`. One `koto next <session>` that adds a step, run where the session runs, settles it.
 
-When the message says that the copy here has a step koto didn't find in the store's, the step may only be waiting here, for example because it was taken with `--offline` right after `--keep remote`. Then the message names `koto session flush <session>`: run it on this machine and answer again. If both copies have changed, the flush is refused with `session_conflict`. koto doesn't name the flush while a context file waits here too, since the flush would send that file and could replace a newer one in the store.
+When the message says that the copy here has a step koto didn't find in the store's, the step may only be waiting here, for example because it was taken with `--offline` right after `--keep remote`. Then the message names `koto session flush <session>`: run it on this machine and answer again. If both copies have changed, the flush is refused with `session_conflict`. koto doesn't name the flush while a context file waits here too, since the flush would send that file and could replace a newer one in the store. Nor does it when one of the two logs has no session id, since it can't tell then that both are the same session's.
 
 When the message only says that both copies may have changed, or that koto can't read the version record, it names no command, because each way out can lose something. The safe one is to raise the question again in another session. Otherwise go to the machine where the session runs and choose which copy stands: `koto session resolve <session> --keep local` drops what only the store has, and `--keep remote` drops what only that machine has (see [Handle conflicts](cloud-sync-setup.md#6-handle-conflicts-rare)).
 
-The reason is `unreadable` in two more cases:
+The reason is `unreadable` in three more cases:
 
 - The session's log is in two places of the store, as an older koto could leave it when the session's commands ran in two folders. The message names the session's folder. On the machine where the session runs, answer in that folder, or run `koto next <session>` there once and then answer from any folder. If the folder is gone, make it again, even an empty one. The answer goes through there, and `koto session update <session> --execution-dir <folder>`, run there once, gives the session another folder. koto refuses that command from any other folder while the log is in two places.
 - The question is on this machine, but its session's log is neither here nor in the store under this folder. Answer on the machine where the session runs, from the session's own folder.
+- The store holds another session of that name than this machine does, for example because the session was removed on another machine and the name used again there. Raise the question again in another session. Don't run `koto session flush` or `koto session resolve` on that name: either can replace one session's log with the other's.
 
 What koto can't see:
 

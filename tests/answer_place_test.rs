@@ -341,7 +341,9 @@ impl Host {
             assert_eq!(code, Some(3), "{what}");
             assert_eq!(refusal["session"], RAISER, "{what}");
             assert_eq!(refusal["reason"], reason, "{what}");
-            message = refusal["error"].as_str().unwrap().to_string();
+            let said = refusal["error"].as_str().unwrap();
+            assert!(message.is_empty() || message == said, "{what}");
+            message = said.to_string();
         }
         message
     }
@@ -630,6 +632,55 @@ fn a_refusal_names_no_flush_while_a_context_file_is_unsent() {
         }
         let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
         assert!(!said.contains("session flush"), "{said}");
+    }
+}
+
+/// The session runs on `b`, which sent its last step or, unless `sent`, didn't.
+/// Then `a` removes it and makes the name anew.
+fn made_anew(sent: bool) -> Scene {
+    let s = scene();
+    s.b.next(RAISER, "stay");
+    if !sent {
+        carry_on(&s.b, "tick", &["--offline"]);
+    }
+    s.a.take(RAISER);
+    s.a.ok(&["session", "cleanup", RAISER, "--force"]);
+    s.a.init(RAISER);
+    s.a.next(RAISER, "stay");
+    s
+}
+
+/// The store can hold another session of the name by now, whose log a flush
+/// would replace, and so would each way the guide has for two copies of one
+/// session. So the refusal says what koto found and names no command, whether
+/// or not a context file waits here too.
+#[test]
+fn a_refusal_names_no_command_when_the_store_has_another_session_of_the_name() {
+    for file_waits in [false, true] {
+        let s = made_anew(false);
+        if file_waits {
+            let file = s.b.write("note.txt", "from b");
+            let add = ["context", "add", RAISER, "note.txt", "--from-file", &file];
+            s.b.ok(&[&["--offline"][..], &add].concat());
+        }
+        let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert!(!said.contains("`koto "), "{said}");
+        assert!(said.contains("the store holds another session"), "{said}");
+        assert!(!said.contains("CLI guide"), "{said}");
+    }
+}
+
+/// The same with every step sent: where the new session runs says nothing of
+/// the old one, whose question isn't there.
+#[test]
+fn another_session_of_the_name_doesnt_answer_for_the_one_here() {
+    let s = made_anew(true);
+    let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(said.contains("the store holds another session"), "{said}");
+    assert!(!said.contains("`koto "), "{said}");
+    for (ask, way) in s.asks.iter().zip(WAYS) {
+        let refusal = s.a.answer_with(ask, way, &[]).json();
+        assert_eq!(refusal["code"], "decision_not_found", "{way:?}: {refusal}");
     }
 }
 

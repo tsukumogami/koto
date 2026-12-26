@@ -249,6 +249,12 @@ fn elsewhere(machine: Option<&str>, log_names: Option<&str>) -> Outcome {
     }
 }
 
+/// Both copies of `s` changed.
+fn open(may_flush: bool) -> Outcome {
+    let session = "s".to_string();
+    Outcome::Unread(Unread::BothChanged { session, may_flush })
+}
+
 fn requests(bucket: &Bucket) -> Vec<String> {
     let kinds = |request: String| {
         let (kind, key) = request.split_once(' ').unwrap();
@@ -415,7 +421,6 @@ fn a_step_the_changed_store_lacks_leaves_it_open() {
     a.append(&[other(1)]);
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
     a.append(&[step(Some((A, "here-only")))]);
-    let open = |only_log_unsent| Outcome::Unread(Unread::BothChanged { only_log_unsent });
     assert_eq!(a.outcome(&bucket), open(false));
     // The step waits to be sent, then a context file does too, then only the
     // files' manifest.
@@ -444,6 +449,80 @@ fn a_step_the_changed_store_lacks_leaves_it_open() {
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
     a.append(&[other(1)]);
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+}
+
+/// The store's log of the name is another session's, whether or not a step
+/// waits here: no place is told by it. It takes one request more at most.
+#[test]
+fn another_session_of_the_name_tells_nothing_of_the_one_here() {
+    let short = [start(Some("a")), step(Some((B, "b")))];
+    let long = [
+        start(Some("a")),
+        other(FIRST_READ as usize),
+        step(Some((B, "b"))),
+    ];
+    let theirs = || elsewhere(Some("b"), Some("a"));
+    let without_id = |log: Vec<u8>| {
+        let log = String::from_utf8(log).unwrap();
+        log.replacen("\"session_id\"", "\"no_id\"", 1).into_bytes()
+    };
+    // The unsent step here, the store's new log and its requests.
+    for (unsent, new, asked) in [
+        (false, &short[..], &["list", "range log"][..]),
+        (true, &short[..], &["list", "range log"][..]),
+        (false, &long[..], &["list", "range log", "range log"][..]),
+        (true, &long[..], &["list", "range log", "range log"][..]),
+    ] {
+        let (bucket, a, _) = world(&[start(Some("a")), step(Some((A, "a")))]);
+        a.sync(&bucket);
+        if unsent {
+            a.append(&[step(Some((A, "unsent")))]);
+            owed::mark(&a.folder("s"), OwedClass::StateLog).unwrap();
+        }
+        let same_id = log("s", new);
+        let other_id = String::from_utf8(same_id.clone())
+            .unwrap()
+            .replacen("id-s", "id-of-the-new-one", 1)
+            .into_bytes();
+        bucket.put(&log_key("s"), other_id);
+        bucket.asked();
+        let session = "s".to_string();
+        let another = Outcome::Unread(Unread::AnotherSession { session });
+        assert_eq!(a.outcome(&bucket), another, "{unsent}");
+        assert_eq!(requests(&bucket), asked, "{unsent}");
+
+        // The same session's log is no other one.
+        bucket.put(&log_key("s"), same_id.clone());
+        let expected = if unsent { open(true) } else { theirs() };
+        assert_eq!(a.outcome(&bucket), expected, "{unsent}");
+
+        // Without an id in one of the two, koto doesn't say it's another
+        // session: the store's log counts as before, and no flush is named.
+        let expected = if unsent { open(false) } else { theirs() };
+        bucket.put(&log_key("s"), without_id(same_id.clone()));
+        assert_eq!(a.outcome(&bucket), expected, "{unsent}");
+        bucket.put(&log_key("s"), same_id);
+        let file = state_file_name("s");
+        let here = std::fs::read(a.folder("s").join(&file)).unwrap();
+        a.write("s", &file, &without_id(here));
+        std::fs::remove_file(a.folder("s").join("cloud-sync.json")).unwrap();
+        assert_eq!(a.outcome(&bucket), open(false), "{unsent}");
+    }
+}
+
+/// A step the store's log shows is proof enough that it's the same session's,
+/// so the usual look-up asks for no header.
+#[test]
+fn a_shared_step_spares_the_header() {
+    let far = other(FIRST_READ as usize);
+    let before = [start(Some("a")), far, step(Some((A, "a")))];
+    let (bucket, a, _) = world(&before);
+    a.sync(&bucket);
+    let lines = [&before[..], &[step(Some((B, "b")))]].concat();
+    bucket.put(&log_key("s"), log("s", &lines));
+    bucket.asked();
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
+    assert_eq!(requests(&bucket), ["list", "range log"]);
 }
 
 /// The newest session that carries this one on counts, and is the one named.

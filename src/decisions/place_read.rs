@@ -179,9 +179,20 @@ pub enum Unread {
     /// The store's log has changed, and the copy here has a step koto didn't
     /// find in it.
     BothChanged {
-        /// Whether the log waits here to be sent and no context file does. A
-        /// flush sends those too, and could replace a newer one in the store.
-        only_log_unsent: bool,
+        /// The session whose log it is, as in [`Unread::TwoPlaces`].
+        session: String,
+        /// Whether a flush here can help and replaces nothing: the store's log
+        /// is the same session's, and the log waits here to be sent and no
+        /// context file does. A flush sends those too, and could replace a
+        /// newer one in the store.
+        may_flush: bool,
+    },
+    /// The store's log belongs to another session than the copy here, though
+    /// the name is the same: the session was removed in another home, say, and
+    /// its name used again there.
+    AnotherSession {
+        /// The name, as in [`Unread::TwoPlaces`].
+        session: String,
     },
     /// Two places in the store hold its log, and nothing on this host says
     /// which one is the session's.
@@ -216,6 +227,7 @@ impl Unread {
             | Unread::TooFarBack { .. }
             | Unread::Log
             | Unread::BothChanged { .. }
+            | Unread::AnotherSession { .. }
             | Unread::TwoPlaces { .. }
             | Unread::NoLog { .. } => "unreadable",
         }
@@ -387,9 +399,14 @@ impl Copy {
             || match last_step(&self.log) {
                 LastStep::NotInPart => true,
                 LastStep::Damaged => false,
-                LastStep::Found(_) => last_step_line(&self.log)
-                    .is_some_and(|step| part.bytes.split(|&b| b == b'\n').any(|l| l == step)),
+                LastStep::Found(_) => self.last_step_shows_in(part),
             }
+    }
+
+    /// Whether the last step of this copy is one of the lines of `part`.
+    fn last_step_shows_in(&self, part: &Part) -> bool {
+        last_step_line(&self.log)
+            .is_some_and(|step| part.bytes.split(|&b| b == b'\n').any(|line| line == step))
     }
 }
 
@@ -401,7 +418,12 @@ impl<S: Store> Reader<'_, S> {
         let mut asked =
             newest_member(self.sessions, session).unwrap_or_else(|| session.to_string());
         let outcome = self.follow(&mut asked).unwrap_or_else(Outcome::Unread);
-        if let Outcome::Unread(Unread::TwoPlaces { session, .. }) = &outcome {
+        if let Outcome::Unread(
+            Unread::TwoPlaces { session, .. }
+            | Unread::BothChanged { session, .. }
+            | Unread::AnotherSession { session },
+        ) = &outcome
+        {
             asked.clone_from(session);
         }
         Found {
@@ -587,12 +609,44 @@ impl<S: Store> Reader<'_, S> {
                 whole: further == 0,
             };
         }
-        match &member.local {
-            Some(copy) if !copy.last_step_is_in(&stored.key, &part) => Err(Unread::BothChanged {
-                only_log_unsent: copy.only_log_is_unsent(),
-            }),
-            _ => Ok(part),
+        let Some(copy) = &member.local else {
+            return Ok(part);
+        };
+        let session = member.name.clone();
+        let same = self.is_the_same_session(member, copy, &part)?;
+        if same == Some(false) {
+            return Err(Unread::AnotherSession { session });
         }
+        if copy.last_step_is_in(&stored.key, &part) {
+            return Ok(part);
+        }
+        Err(Unread::BothChanged {
+            session,
+            may_flush: same == Some(true) && copy.only_log_is_unsent(),
+        })
+    }
+
+    /// Whether the store's log, whose end is `part`, is the same session's as
+    /// `copy`; `None` when one of them has no id. A step they share tells it,
+    /// and only without one is the store's header asked for.
+    fn is_the_same_session(
+        &self,
+        member: &Member,
+        copy: &Copy,
+        part: &Part,
+    ) -> Result<Option<bool>, Unread> {
+        if copy.last_step_shows_in(part) {
+            return Ok(Some(true));
+        }
+        let Some(here) = header_session_id(&copy.log) else {
+            return Ok(None);
+        };
+        let start = if part.whole {
+            &part.bytes
+        } else {
+            self.start(member)?
+        };
+        Ok(header_session_id(start).map(|stored| stored == here))
     }
 
     /// Where `koto session import` took the session, when it did and the
