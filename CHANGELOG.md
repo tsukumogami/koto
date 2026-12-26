@@ -1077,8 +1077,9 @@ to `0.9.x`).
   what only the bucket holds could be missing without a word. The position is
   now named in `unread`, and `--gate` doesn't pass. When the lookup failed,
   run the command again once the bucket answers. When there are two copies,
-  run it from the folder the session was opened in, or the one `koto session
-  update --execution-dir` gave it since: koto then reads that folder's copy.
+  run it from the folder the session was opened in: koto then reads that
+  folder's copy. `koto session update --execution-dir`, run from there, also
+  records the place, and every folder then reads that copy.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up

@@ -1104,12 +1104,15 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   a session's name in place of its id names no question.
 - **R99.** Both reads take no lock, pull nothing and write nothing, so every session directory is
   byte-identical before and after either. `precedent` uses only this machine's store and makes no
-  bucket request; `history` makes none under the local backend. On a store of 1,000
-  sessions in dispatcher chains at least three deep, holding 200 open questions, at least 50
-  questions closed by a person's verified answer over several labels and questions closed by a
-  session's answer, each completes in under five seconds on a release build, under the local
-  backend and as the cloud backend's local copy, and the history of one question with 500 entries
-  aimed at it completes in under five seconds on a release build.
+  bucket request. `history` makes none under the local backend. Under the cloud backend it makes
+  none when this machine holds the question's raiser, the raiser took over no other session's id,
+  and its copy here holds neither a sync stamp nor a version record. For an inherited question the
+  same has to hold for the original's raiser. On a store of 1,000 sessions in dispatcher chains at
+  least three deep, holding 200 open questions, at least 50 questions closed by a person's verified
+  answer over several labels and questions closed by a session's answer, each completes in under
+  five seconds on a release build, under the local backend and as the cloud backend's local copy,
+  and the history of one question with 500 entries aimed at it completes in under five seconds on a
+  release build.
 
 
 ### Non-functional
@@ -1772,7 +1775,9 @@ an `escalate` A records with `recipient=session:B`, so B's answer counts (R72).
 - [ ] Neither read changes any file under the sessions directory, lock files aside; on the
   generated store of R99 each read returns the count it was built to return in under five seconds
   on a release build, and read as the cloud backend's local copy it makes no request of the
-  in-process endpoint; the history of a question with 500 answers aimed at it reads in under five
+  in-process endpoint: `precedent` never makes one, and `history` makes none because the store
+  holds every raiser, with no sync stamp, no version record and no id taken over from another
+  session; the history of a question with 500 answers aimed at it reads in under five
   seconds on a release build (R99).
 
 
