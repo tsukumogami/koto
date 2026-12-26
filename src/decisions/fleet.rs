@@ -1465,8 +1465,13 @@ pub fn open_fleet(
     open_positions_with(backend, person, &[position.to_string()], deadlines)
 }
 
-/// A position's name and what its own areas gave.
-type PositionRead = (String, SessionRead);
+/// One position's own records and the tree below it.
+struct PositionRead {
+    /// The part the position is named by and what its own areas gave;
+    /// `None` when they're read from this host's store alone.
+    own: Option<(String, SessionRead)>,
+    tree: Tree,
+}
 
 /// The records of `name` in this host's store with the bucket's `objects`
 /// merged in, under `part` on `machine`.
@@ -1514,7 +1519,8 @@ struct Checked {
 }
 
 /// The prefix of this host's session `name` and whether it is the prefix of
-/// the directory the command runs in, looked up under `clock`
+/// the directory the command runs in, looked up under `clock` with at most
+/// `ask` for each listing
 /// ([`crate::session::cloud::CloudBackend::home_within`]), or why it isn't
 /// known. A recorded prefix costs no request and is known past the deadline
 /// too. The lookup is made with no time left as well, so that it counts as
@@ -1523,9 +1529,10 @@ fn place_within(
     cloud: &crate::session::cloud::CloudBackend,
     clock: &Clock,
     name: &str,
+    ask: Duration,
 ) -> Result<(String, bool), String> {
     let _under_way = clock.subtree.as_deref().map(Subtree::begin);
-    match cloud.home_within(name, clock.deadlines.request, clock.left()) {
+    match cloud.home_within(name, ask, clock.left()) {
         Ok(Some(place)) => Ok(place),
         Ok(None) => Err(reasons::TWO_PLACES.to_string()),
         Err(e) => Err(match clock.cut() {
@@ -1819,53 +1826,69 @@ fn open_positions_with(
             // Each position's tree is walked, and its own bucket objects
             // read, while the others are: none needs another, and against a
             // distant bucket each costs round trips the others would wait
-            // on (koto#954).
+            // on (koto#954). Its place comes first, since both need it.
             let names = &local_names;
             let this = &this_machine;
             let bucket = &LocalFirst::new(cloud, this);
             let opts = &opts;
             let clock = &clock;
-            let (trees, reads) = std::thread::scope(|scope| {
-                let reads: Vec<_> = positions
-                    .iter()
-                    .map(|p| {
-                        scope.spawn(move || {
-                            names.contains(p).then(|| {
-                                let part = format!("{}/{p}", cloud.home(p));
-                                let objects = cloud
-                                    .decision_objects_whole(p)
-                                    .map_err(|e| format!("{e:#}"));
-                                (p.clone(), read_merged(backend, p, objects, this, &part))
-                            })
-                        })
-                    })
-                    .collect();
-                let walks: Vec<_> = positions
-                    .iter()
-                    .map(|p| {
-                        scope.spawn(move || {
-                            let root = position_node(backend, p, &cloud.home(p), this);
-                            let roots = vec![(root, clock.clone())];
-                            walk_from(bucket, roots, BTreeSet::new(), opts, clock)
-                        })
-                    })
-                    .collect();
-                let join = |h: std::thread::ScopedJoinHandle<'_, _>| {
-                    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+            let read_position = |p: &String| {
+                // Nothing of the position is read from the bucket without
+                // its place, so the lookup may take as long as koto waits
+                // for any place.
+                let prefix = match place_within(cloud, clock, p, Duration::MAX) {
+                    Ok((prefix, _)) => prefix,
+                    // Named without a prefix, read from this host's store
+                    // alone, and not walked, as a linked session whose place
+                    // isn't known.
+                    Err(reason) => {
+                        let tree = Tree {
+                            nodes: vec![position_node(backend, p, &cloud.home(p), this)],
+                            unread: vec![Unread::new(this, p.as_str(), reason)],
+                            ..Tree::default()
+                        };
+                        return PositionRead { own: None, tree };
+                    }
                 };
-                let trees: Vec<Tree> = walks.into_iter().map(join).collect();
-                let reads: Vec<Option<PositionRead>> = reads
+                std::thread::scope(|scope| {
+                    let own = names.contains(p).then(|| {
+                        let part = format!("{prefix}/{p}");
+                        scope.spawn(move || {
+                            let objects = cloud
+                                .decision_objects_whole(p)
+                                .map_err(|e| format!("{e:#}"));
+                            let read = read_merged(backend, p, objects, this, &part);
+                            (part, read)
+                        })
+                    });
+                    let root = position_node(backend, p, &prefix, this);
+                    let roots = vec![(root, clock.clone())];
+                    let tree = walk_from(bucket, roots, BTreeSet::new(), opts, clock);
+                    let own =
+                        own.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+                    PositionRead { own, tree }
+                })
+            };
+            let reads: Vec<PositionRead> = std::thread::scope(|scope| {
+                let read_position = &read_position;
+                let handles: Vec<_> = positions
+                    .iter()
+                    .map(|p| scope.spawn(move || read_position(p)))
+                    .collect();
+                handles
                     .into_iter()
                     .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                    .collect();
-                (trees, reads)
+                    .collect()
             });
             let mut members = Members::default();
-            for (name, read) in reads.into_iter().flatten() {
-                let part = format!("{}/{name}", cloud.home(&name));
-                members.unread.extend(read.unread);
-                odd.extend(read.odd.into_iter().map(|o| o.at(this, &name, Some(&part))));
-                position_entries.insert(name, read.entries);
+            let mut trees = Vec::new();
+            for (name, position) in positions.iter().zip(reads) {
+                if let Some((part, read)) = position.own {
+                    members.unread.extend(read.unread);
+                    odd.extend(read.odd.into_iter().map(|o| o.at(this, name, Some(&part))));
+                    position_entries.insert(name.clone(), read.entries);
+                }
+                trees.push(position.tree);
             }
             for tree in trees {
                 members.take(tree, 1);
@@ -1917,7 +1940,7 @@ fn open_positions_with(
             };
             let checks = super::fan_out(&linked, LEVEL_WORKERS, |name| {
                 let clock = clock.clone().in_subtree();
-                let place = place_within(cloud, &clock, name);
+                let place = place_within(cloud, &clock, name, clock.deadlines.request);
                 let beside = check(name, &place, &clock);
                 Checked {
                     place,
