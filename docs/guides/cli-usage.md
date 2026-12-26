@@ -2348,7 +2348,7 @@ The reason is `unreadable` in three more cases:
 
 - The session's log is in two places of the store, as an older koto could leave it when the session's commands ran in two folders. The message names the session's folder. On the machine where the session runs, answer in that folder, or run `koto next <session>` there once and then answer from any folder. If the folder is gone, make it again, even an empty one. The answer goes through there, and `koto session update <session> --execution-dir <folder>`, run there once, gives the session another folder. koto refuses that command from any other folder while the log is in two places.
 - The question is on this machine, but its session's log is neither here nor in the store under this folder. Answer on the machine where the session runs, from the session's own folder.
-- The store holds another session of that name than this machine does, for example because the session was removed on another machine and the name used again there. Raise the question again in another session. Don't run `koto session flush` or `koto session resolve` on that name: either can replace one session's log with the other's.
+- The store holds another session of that name than this machine does, for example because the session was removed on another machine and the name used again there. Raise the question again in another session, and say in its text that it takes the old one's place. Leave the old question as it is. From this machine, run no command that writes to that name, for example `koto next`, `koto session flush`, `koto session resolve` or a withdrawal of the old question: each can replace the new session's log in the store.
 
 What koto can't see:
 
