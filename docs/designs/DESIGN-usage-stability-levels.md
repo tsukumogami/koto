@@ -1,6 +1,6 @@
 ---
 schema: design/v1
-status: Draft
+status: Proposed
 problem: |
   koto decides whether a classifier answer may steer a run by taking the lowest
   of the user's mode, the repository's mode and the mode an author wrote on each
@@ -9,14 +9,29 @@ problem: |
   that can hold the state. A level per use needs one rule for what runs and acts,
   a place to run trials where they can't touch the run, and a compiled form that
   released versions of koto read safely.
+decision: |
+  Each use carries a level in the compiled template, stored where an older koto
+  doesn't look. Old and new settings resolve to one value, and one function of
+  that value and the level says whether a use isn't asked, is recorded, or acts.
+  Stable uses keep today's path. Experimental ones run beside the gates, on a time
+  account, a call budget and a lock file of their own, and write their records
+  without handing anything back to the engine.
+rationale: |
+  Keeping trials out of the gates means a trial can't reach the run by
+  construction, where today's recorded check would need an exception for every
+  effect a gate has. Hiding levelled uses from older versions avoids a version
+  check and lets those versions continue a session. A shared account is the only
+  limit whose cost a user can state in advance.
 upstream: docs/prds/PRD-usage-stability-levels.md
+user_visible_surface: true
+decision_provenance: inline-resolved
 ---
 
 # DESIGN: Stability levels for classifier uses
 
 ## Status
 
-Draft
+Proposed
 
 ## Context and Problem Statement
 
