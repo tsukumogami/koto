@@ -348,6 +348,90 @@ fn a_step_goes_on_without_an_id_and_says_nothing() {
     steps_in(&h.events("s")[before..], Some((&id, "a")));
 }
 
+/// A koto root nothing can be written in costs a tick only the id: it
+/// succeeds, prints what it always prints, and leaves nothing behind in the
+/// root. The next tick after that makes the id.
+#[test]
+fn a_tick_goes_on_while_the_root_cant_be_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    h.init("s");
+    // Makes what else a tick keeps in the root.
+    let usual = h.choose("s", "stay");
+    let root = h.file().parent().unwrap().to_path_buf();
+    let mode = |mode| {
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let names = || -> BTreeSet<_> {
+        let entries = std::fs::read_dir(&root).unwrap();
+        entries.map(|e| e.unwrap().file_name()).collect()
+    };
+    std::fs::remove_file(h.file()).unwrap();
+    let (kept, before) = (names(), h.events("s").len());
+
+    mode(0o555);
+    let writable = std::fs::write(root.join("probe"), "").is_ok();
+    let data = json!({ "choice": "stay" }).to_string();
+    let out = h.run_env(&[], &["next", "s", "--with-data", &data]);
+    mode(0o755);
+    if writable {
+        eprintln!("skipped: this user writes into a directory with mode 0555");
+        return;
+    }
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.stderr, usual.stderr);
+    assert_eq!(names(), kept);
+    let events = h.events("s");
+    let steps = steps_in(&events[before..], None);
+    assert!(steps.contains("evidence_submitted"), "{steps:?}");
+
+    h.choose("s", "stay");
+    let id = h.id().expect("the next tick made the id");
+    let steps = steps_in(&h.events("s")[events.len()..], Some((&id, "a")));
+    assert!(steps.contains("evidence_submitted"), "{steps:?}");
+}
+
+/// Two first ticks at once in a home with no id, each on a session of its
+/// own: every step of both names the id the home keeps, never one that was
+/// made at the same moment and lost.
+#[test]
+fn two_first_ticks_at_once_name_one_id() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3, "a");
+    let template = h.write("work.md", WORK);
+    let data = json!({ "choice": "stay" }).to_string();
+    let names = ["s0", "s1"];
+    let run = |args: &[&str]| {
+        let out = h.run_env(&[("KOTO_SESSION_BACKEND", "local")], args);
+        let said = format!("{args:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.code, Some(0), "{said}");
+    };
+    for name in names {
+        run(&["init", name, "--template", &template]);
+    }
+    // The two only race when both find no id, so they get many chances.
+    for round in 0..20 {
+        std::fs::remove_file(h.file()).unwrap();
+        let before = names.map(|name| h.events(name).len());
+        let start = std::sync::Barrier::new(names.len());
+        std::thread::scope(|threads| {
+            for name in names {
+                let (run, start, data) = (&run, &start, &data);
+                threads.spawn(move || {
+                    start.wait();
+                    run(&["next", name, "--with-data", data]);
+                });
+            }
+        });
+        let id = h.id().expect("no id was made");
+        for (name, before) in names.iter().zip(before) {
+            let steps = steps_in(&h.events(name)[before..], Some((&id, "a")));
+            assert!(steps.contains("evidence_submitted"), "{round}: {steps:?}");
+        }
+    }
+}
+
 /// An invalid machine name is said once by the command that is about it, and
 /// never by a step.
 #[test]
