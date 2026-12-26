@@ -1,6 +1,6 @@
 ---
 schema: brief/v1
-status: Draft
+status: Accepted
 problem: |
   A workflow can hand a routing question or a pass-or-fail check to a
   classifier, but nothing tells the user which of those uses have been proven.
@@ -21,7 +21,7 @@ motivating_context: |
 
 ## Status
 
-Draft
+Accepted
 
 Frames a level on each use of the classifier and a user setting for the levels
 they accept. koto calls the classifier the "decider" in its existing names.
