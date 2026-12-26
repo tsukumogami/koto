@@ -2138,6 +2138,11 @@ impl CloudBackend {
     /// out of time, and `Ok(None)` one that found two copies, neither known
     /// to be the session's. One that found no copy counts as this
     /// directory's, as it does for `home_and_own`.
+    ///
+    /// The answer is kept for the rest of the command, a failure included:
+    /// after a lookup that ran out of the time given here, `home` and
+    /// `home_and_own` answer with this directory's prefix and don't ask
+    /// again.
     pub(crate) fn home_within(
         &self,
         id: &str,

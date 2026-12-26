@@ -1042,8 +1042,9 @@ to `0.9.x`).
   the listing shows that the copy here is current, koto reads the session from
   disk instead of fetching it. A session whose copy can't be checked, say
   because the listing doesn't answer or isn't complete, is named in `unread`
-  under this machine's name, and `--gate` doesn't pass. `unread` has one new
-  reason, `this machine's copy couldn't be checked against the bucket`.
+  under this machine's name, and `--gate` doesn't pass. Its reason is `this
+  machine's copy couldn't be checked against the bucket`, or says which
+  deadline passed.
 - **`koto decisions open` reads below sessions only this machine's links lead
   to ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under
   the cloud backend, children and held workflows of such a session that only
@@ -1054,6 +1055,11 @@ to `0.9.x`).
   now run side by side within the read's 20 s. A session below that has the
   name of one koto already took from another place is named in `unread` too,
   unless it's the source `koto session import` left behind for that copy.
+  The new reasons in `unread` for these cases are `the session's place in the
+  bucket couldn't be looked up`, with what went wrong after it, `two places in
+  the bucket hold a copy of it, and koto can't tell which one is the
+  session's` and `a session of that name was already taken from another place,
+  and this copy may hold records that one lacks`.
   The machine rule under the cloud backend is now: the position is listed
   under this machine; a session a pointer led to under the one the pointer
   names or, when read from disk, the one its log names, and the pointer's again
@@ -1062,6 +1068,17 @@ to `0.9.x`).
   it. A linked session's questions are listed under the machine its log names,
   or `machine not known`. The local backend still lists everything under this
   machine.
+- **`koto decisions open --gate` doesn't pass when looking up the position's
+  place in the bucket fails or finds two copies
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** `koto
+  decisions open --person <person> --at <position>` looks up where the bucket
+  keeps the position itself when its log doesn't say. When that lookup failed
+  or found two copies, koto read under the current folder's place instead, and
+  what only the bucket holds could be missing without a word. The position is
+  now named in `unread`, and `--gate` doesn't pass. When the lookup failed,
+  run the command again once the bucket answers. When there are two copies,
+  run it from the folder the session was opened in, or the one `koto session
+  update --execution-dir` gave it since: koto then reads that folder's copy.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up
