@@ -28,20 +28,20 @@ type `decider-check` whose criteria are graded by `CliCheckEvaluator` in
 `src/cli/check_evaluator.rs`; a failed criterion can block the state, and a
 criterion with no verdict holds the state until the agent answers it.
 
-Whether an answer acts comes from `effective_mode`, the lowest of the user's
-mode, the repository's mode and the mode the author wrote on that answer. Checks
-have their own version, `effective_check_mode`. Nothing in either says whether
-the use as a whole has been proven. The PRD asks for that: each use is `stable`
-or `experimental`, a use that says nothing is experimental, and a user accepts
-stable uses only (the default), both, or none. An experimental use must leave
-the run exactly as it would have been, apart from up to two seconds of time.
+Whether an answer acts comes from `effective_mode`, the lowest of the user's mode,
+the repository's mode and the mode the author wrote on that answer. Checks have
+their own version, `effective_check_mode`. Nothing in either says whether the use
+as a whole has been proven. The PRD asks for that: each use is `stable` or
+`experimental`, a use that says nothing is experimental, and a user accepts stable
+uses only (the default), both, or none. An experimental use must leave the run
+exactly as it would have been, apart from up to two seconds of time.
 
 Four things in today's code stand in the way.
 
 - **A recorded check is still a gate.** A `shadow` criterion goes through the same
   evaluation as a `veto` one. It adds a gate result, an attempt number and a
-  finding, it puts the state in `pending` when there's no verdict, and a
-  `{{KEY}}` it can't resolve stops the run. None of that may happen for a trial.
+  finding, it puts the state in `pending` when there's no verdict, and a `{{KEY}}`
+  it can't resolve stops the run. None of that may happen for a trial.
 - **Trials would share limits with proven uses.** One budget of four calls per
   `koto next` (`ConsultBudget`) and one `decider.lock` serve everything. A trial
   that spends the budget, or holds the lock during a slow call, would keep a
@@ -50,9 +50,9 @@ Four things in today's code stand in the way.
   extraction command may take 30, and each criterion may take two calls of two
   seconds. `run_shell_command` takes whole seconds, and after a kill it waits up
   to five more for the process group.
-- **Released versions read our output.** A session's compiled template and log
-  can be picked up by an older koto, whose user may have set `auto`. It must not
-  ask, or act on, a use whose level it can't see.
+- **Released versions read our output.** A session's compiled template and log can
+  be picked up by an older koto, whose user may have set `auto`. It must not ask,
+  or act on, a use whose level it can't see.
 
 The records have a gap too. The classifier's answer and the agent's decision are
 exported as two records that a reader has to join, and a use that was never asked
@@ -60,25 +60,26 @@ leaves no trace.
 
 ## Decision Drivers
 
-- **D1. A trial can't change a run.** This should follow from where trials run,
-  not from a condition repeated at each place a gate result is used.
-- **D2. One rule.** What runs and what acts is computed by one function from the
-  setting, the level and the answer's own mode.
-- **D3. An upgrade never lets more through.** No old setting and no template
-  without a level may cause a request or an action that didn't happen before.
-- **D4. Old versions stay safe.** koto 0.12.2, 0.59.1 and the latest release
-  refuse or ignore a use that names a level. A session the new koto started can
-  be continued by them without a request for such a use.
-- **D5. Templates without a level compile to the same bytes and hash.** Every
+- **D1. A trial can't change a run.** (R18) This should follow from where trials
+  run, not from a condition repeated at each place a gate result is used.
+- **D2. One rule.** (R4, R11) What runs and what acts is computed by one function
+  from the setting, the level and the answer's own mode.
+- **D3. An upgrade never lets more through.** (R16, R31) No old setting and no
+  template without a level may cause a request or an action that didn't happen
+  before.
+- **D4. Old versions stay safe.** (R28, R29) koto 0.12.2, 0.59.1 and the latest
+  release refuse or ignore a use that names a level. A session the new koto
+  started can be continued by them without a request for such a use.
+- **D5. Templates without a level compile to the same bytes and hash.** (R3) Every
   running session and every stored piece of evidence depends on that.
-- **D6. One hard limit.** All trials in one `koto next` share 2,000 ms, which
-  covers the lock wait, the extraction command, the calls and any retry.
-- **D7. Stable uses are as they were.** They keep today's waits, retry and
-  handover to the agent, and never lose a call or a lock to a trial.
-- **D8. Existing names stay, and new ones don't say "decider".** The one new
+- **D6. One hard limit.** (R20) All trials in one `koto next` share 2,000 ms,
+  which covers the lock wait, the extraction command, the calls and any retry.
+- **D7. Stable uses are as they were.** (R19, R22) They keep today's waits, retry
+  and handover to the agent, and never lose a call or a lock to a trial.
+- **D8. Existing names stay, and new ones don't say "decider".** (R30) The one new
   exported attribute is `koto.classifier.stability`.
-- **D9. A stable use can do what it says.** A stable use holding an answer that could
-  never act is refused when the template compiles, with the reason.
+- **D9. A stable use can do what it says.** (R8) A stable use holding an answer
+  that could never act is refused when the template compiles, with the reason.
 
 ## Considered Options
 
@@ -97,30 +98,35 @@ answer would act.
 
 Key assumptions:
 
-- An older koto returns early, before any request, when every answer of every
-  question on a state has the mode `off`. This holds in 0.59.1 and 0.62.1
-  (`consult_at_stop`).
-- An older koto loads a check whose `criteria` list is empty. It refuses only a
-  check with no spec at all. The plan tests both with the real binaries.
+- An older koto ignores fields of a compiled template that it doesn't know.
+  Reading `FieldSchema` and `DeciderCheckSpec` in 0.59.1, 0.62.1 and 0.63.0 shows
+  no rule against unknown fields.
+- `koto next` in those versions loads a check whose `criteria` list is empty.
+  Compiling and validating refuse one, but continuing a session does neither.
+- Both come from reading. The plan tests them with the real binaries.
 
-#### Chosen: Older koto sees the use as switched off
+#### Chosen: Levelled uses go where an older koto doesn't look
 
-For a question that names a level, every answer is compiled with the mode `off`.
-The level goes in a new optional field, `stability`, on `FieldDecider`, and an
-answer the author marked `never` also gets a new optional flag, `never: true`. The
-flag is needed because `never` ranks above `off` in older versions, so leaving
-the mode as `never` would make them ask the question.
+A question that names a level is compiled into a new optional field of the
+evidence field, `classifier`, and not into `decider`. It has the shape of the
+`decider` block plus `stability`. Its answers have no mode, only `never: true`
+where the author marked one. An older koto sees an ordinary evidence field, which
+the agent fills in.
 
 For a check, criteria that name a level go in a new optional list, `levelled`, on
 `DeciderCheckSpec`. The existing `criteria` list keeps only those that name none.
-An older koto then grades the unnamed ones as it always did and never learns
-about the rest. If none are left, it runs the extraction command, asks nothing
-and passes.
+An older koto grades the unnamed ones as it always did and never learns about the
+rest. If none are left, it runs the extraction command, asks nothing and passes.
+
+New code never reads the two places itself. An accessor on the field, and one on
+the check, returns every use with its level, and says whether the author wrote the
+level or left it out.
 
 A template that names no level writes neither field, so its bytes and hash don't
-change. The declaration hash that ties evidence to a question already leaves
-modes out, and it leaves the level out too. Evidence gathered while a use is
-experimental still counts when somebody considers making it stable.
+change. The declaration hash that ties evidence to a use already leaves modes out.
+It is computed from the same parts in both places and leaves the level out too, so
+evidence gathered while a use is experimental still counts when somebody considers
+making it stable.
 
 The same step adds the compile errors for levels; the list is under Key
 Interfaces.
@@ -131,14 +137,16 @@ Interfaces.
 schema. Rejected because an older koto drops the field and sees `auto` or
 `shadow`, so it asks and may act (D4).
 
-**Raise the compiled format's version so that older koto refuses it**: simple,
-and nothing could be misread. Rejected because the whole session would then stop
-on the older version, for a use that could have been skipped. The PRD asks that
-the run goes on.
+**Keep the `decider` block and compile every answer as `off`**: an older koto
+skips a state whose answers are all `off`, and it would still show the agent the
+block's descriptions. Rejected because an experimental question may share a state
+with an unnamed one. The older koto then sends every question on the state, the
+`off` one included.
 
-**Keep levels in a separate map beside the state**: leaves both structures
-untouched. Rejected because the entries would still need `off` modes, and the
-level would sit away from the use it describes, so two places could disagree.
+**Raise the compiled format's version so that older koto refuses it**: simple, and
+nothing could be misread. Rejected because the whole session would then stop on
+the older version, for a use that could have been skipped. The PRD asks that the
+run goes on.
 
 ### Decision 2: Where the rule for running and acting lives
 
@@ -170,12 +178,15 @@ Key assumptions:
 4. Lower the result to the repository's new value, or, when it has none, to its
    old value translated. A repository's `auto` lowers nothing.
 
-An unrecognized new value counts as `none` in its place, with a warning. An empty
-variable counts as unset. The 28 rows of the PRD's settings table are the tests
-for these steps.
+An unrecognized value counts as `none` in its place, with a warning. So does one
+that is there but can't be read: the wrong type (`mode = false`), a `[decider]` or
+`[classifier]` that isn't a table, or a variable that isn't Unicode. Today loading
+drops those and they look unset. That was safe while unset meant off, and with
+`stable` as the default it no longer is. An empty variable counts as unset. The 28
+rows of the PRD's settings table are the tests for these steps.
 
-One pure function, `use_policy(setting, level)`, then answers `NotAsked`,
-`Record` or `Act`. It is the only place where the setting meets a level:
+One pure function, `use_policy(setting, level)`, then answers `NotAsked`, `Record`
+or `Act`. It is the only place where the setting meets a level:
 
 | Setting | Stable | Experimental, or no level |
 |---|---|---|
@@ -183,13 +194,15 @@ One pure function, `use_policy(setting, level)`, then answers `NotAsked`,
 | `stable` | `Act` | `NotAsked` |
 | `experimental` | `Act` | `Record` |
 
-A second small function gives the mode of one answer from that policy. Under
-`Act` it is `never` for an answer marked so and `auto` otherwise. Under `Record`
-it is `shadow`, except that a declared `never` stays `never` and a declared `off`
-stays `off`. So a question without a level whose author switched every answer off
-is still not asked. The existing evaluation, threshold and routing code reads
-those modes as it does today, and `koto.decider.mode` keeps its meaning. For a
-criterion, `Act` gives `veto` and `Record` gives `shadow`.
+A second small function, `answer_mode(policy, answer)`, gives the mode of one
+answer. It takes the accessor's view of the answer, so it knows whether the use
+names a level. Under `Act` the mode is `never` for an answer marked so and `auto`
+otherwise. Under `Record` it is `never` for one marked so and `shadow` otherwise.
+In a question without a level, an answer declared `off` also stays `off`, so a
+question whose author switched every answer off is still not asked. The existing
+evaluation, threshold and routing code reads those modes as it does today, and
+`koto.decider.mode` keeps its meaning. For a criterion, `Act` gives `veto` and
+`Record` gives `shadow`.
 
 `effective_mode`, `effective_check_mode` and `DeciderPolicy`'s pair of modes are
 removed, so no second rule is left.
@@ -199,22 +212,22 @@ removed, so no second rule is left.
 **Translate levels into modes and keep the current rule**: a stable use becomes
 `auto`, an experimental one `shadow`, and the setting becomes a mode. Rejected
 because a mode can't express the default. `auto` for the user means both that
-stable answers act and that `shadow` answers are asked, so experimental uses
-would run on the `stable` setting.
+stable answers act and that `shadow` answers are asked, so experimental uses would
+run on the `stable` setting.
 
 **Remove uses that don't run from the template before the tick**: opted-out users
 already get this for checks. It would leave the engine with no rule at all.
 Rejected for questions, because `koto next` serves a field's and its values'
-descriptions from the `decider` block (`src/cli/next_types.rs`), and an agent
-that has to answer still needs them. It is kept for checks.
+descriptions from the block (`src/cli/next_types.rs`), and an agent that has to
+answer still needs them. It is kept for checks.
 
 ### Decision 3: Where a trial runs in a tick
 
 Resolved inline.
 
-A trial may add time and nothing else. A trial question is close to that today:
-a consultation whose answers can't act leaves the state to stop as it would have.
-A trial check isn't, because a check is a gate. Even one that passes creates an
+A trial may add time and nothing else. A trial question is close to that today: a
+consultation whose answers can't act leaves the state to stop as it would have. A
+trial check isn't, because a check is a gate. Even one that passes creates an
 attempt number, and the response reports attempts.
 
 Key assumptions:
@@ -229,13 +242,16 @@ setting. Each check keeps only the criteria whose policy is `Act`. A check left
 with none is dropped, as every check is today for a user who isn't opted in. So
 the engine sees the same gates on `stable` and on `experimental`.
 
-When a state's gates have settled, and before the engine resolves its
-transitions, it calls a new method on the decider port, `trial_checks(state)`. The
-port grades the state's experimental criteria and returns only `decider_checked`
-payloads, which the engine appends. There is no gate result, no finding, no
-`gate_evaluated` event, no attempt and no handover to the agent, because the
-method has no way to return one. A check the user has overridden on this visit is
-skipped, as it is today.
+When a state's gates have been evaluated, and before the engine decides whether
+they block, it calls a new method on the decider port, `trial_checks`. Calling it
+there means a trial beside a failing gate is recorded too; otherwise the figures
+would lean towards runs whose gates pass. The port grades the state's experimental
+criteria and returns only `decider_checked` payloads, which the engine appends.
+There is no gate result, no finding, no `gate_evaluated` event, no attempt and no
+handover to the agent, because the method has no way to return one. Before it
+returns, it reads the log again and drops its records if another process has ended
+the visit meanwhile, as a question does today. A check the user has overridden on
+this visit is skipped, as it is today.
 
 A check with both kinds of criteria runs its extraction command once. The stable
 criteria are graded first, inside the gate, and the evaluator keeps the output for
@@ -248,22 +264,27 @@ compiler refuses a state that mixes stable with experimental or unnamed ones.
 Four side effects are removed as well, because each could reach the response or
 stop the run. A trial's extraction command isn't recorded with the tick's command
 outcomes, which feed the hint about a missing program. A `{{KEY}}` its command
-can't resolve is recorded as `extraction_failed`. An unreadable log is passed
-over. And a trial record that can't be appended is a warning on standard error
-rather than a failed tick.
+can't resolve, or whose value is refused, is recorded as `extraction_failed`. An
+unreadable log is passed over. And a trial record that can't be appended is a
+warning on standard error rather than a failed tick.
+
+The structure covers what koto does. It can't cover what the author's command does
+to the working directory, and on `stable` that command wouldn't have run. The
+guide therefore says that an extraction command must only read, and must survive
+being cut off.
 
 #### Alternatives Considered
 
-**Keep trial criteria in the gate and make them never block**: the smallest
-patch, close to today's `shadow`. Rejected because each effect of a gate result
-would need its own exception (attempts, `pending`, findings, refused
-substitutions), and a new effect added later would leak by default (D1).
+**Keep trial criteria in the gate and make them never block**: the smallest patch,
+close to today's `shadow`. Rejected because each effect of a gate result would
+need its own exception (attempts, `pending`, findings, refused substitutions), and
+a new effect added later would leak by default (D1).
 
-**Run trials after the response has been printed, in a separate process**: the
-run would lose no time at all. Rejected because the state may have moved on, the
+**Run trials after the response has been printed, in a separate process**: the run
+would lose no time at all. Rejected because the state may have moved on, the
 extraction command would read a changed working directory, and every `koto next`
-would leave a process holding the user's key. It is the option to return to if
-two seconds turns out to be too much.
+would leave a process holding the user's key. It is the option to return to if two
+seconds turns out to be too much.
 
 ### Decision 4: How the trials' time is limited
 
@@ -284,10 +305,13 @@ Key assumptions:
 
 A `TrialAccount` is created once per command and shared by the port and the check
 evaluator. It holds the time left, a budget of four calls and the unit budget for
-trials that grade units, both the same size as today's. Each piece of trial work
-opens a span on the account, and closing it subtracts the time that passed. Work
-outside a span isn't counted, so a stable use or an ordinary gate between two
-trials costs them nothing.
+trials that grade units, both the same size as today's. On a state that also has
+experimental questions, its checks leave the last 500 ms to them. A question that
+wasn't asked isn't tried again on the visit, so without this one slow command
+could keep it from ever being asked. Each piece of trial work opens a span on the
+account, and closing it subtracts the time that passed. Work outside a span isn't
+counted, so a stable use or an ordinary gate between two trials costs them
+nothing.
 
 Inside a span, every wait is given the time left:
 
@@ -295,28 +319,41 @@ Inside a span, every wait is given the time left:
 |---|---|---|
 | Waiting for the lock | questions don't wait; checks up to 17 s at the default timeout, 60 s at most | up to the time left |
 | Extraction command | the check's `timeout`, 30 s by default | the shorter of `timeout` and the time left |
-| Ending the command | up to 5 s for its group, then no bound on reading its output | 100 ms for the processes, then 100 ms for the output |
+| Ending the command | up to 5 s for its group, then no bound on reading its output | SIGTERM, then SIGKILL within 100 ms, then 100 ms for the output |
 | One call | `decider.timeout_ms`, 2 s by default | the shorter of `timeout_ms` and the time left |
 | Retry | checks retry once, with a full timeout | once, only if time is left |
 | Reading context keys | may fetch from cloud storage | this machine's copy only |
 | Sending queued run records | before a command, a call or a wait | not done during trial work |
+| Waiting to append a record | no bound on the log's lock | 100 ms for the whole command, then the record is dropped with a warning |
 
-A step isn't started with less than 50 ms left. The worst case for one
-`koto next` is then 2,000 ms, plus up to 200 ms for ending a command, plus a few
-writes to local files. It is the same for one trial or twenty, in one state or
-several. A state with many trials or a slow provider leaves some of them recorded
-as not asked.
+A step isn't started with less than 50 ms left. The worst case for one `koto next`
+is then 2,300 ms: the limit, 200 ms for ending a command and 100 ms for appending.
+Local writes come on top, one short line for each record. It is the same for one
+trial or twenty, in one state or several.
+
+A cloud-backed session has one more cost. The first event a tick writes checks the
+bucket and marks a batch open, and later ones join it. Most ticks that reach a new
+state have already paid for that. When a trial's record is the first write, the
+trial brings those requests forward, and in a tick that writes nothing else it
+adds them. They have their own timeouts and are outside the limit.
+
+A state with many trials or a slow provider leaves some of them recorded as not
+asked.
 
 The lock is a new file, `classifier-trial.lock`. A stable use takes `decider.lock`
 as it does today and never waits for a trial. The two locks are never held
-together. An extraction command that a stable criterion needs runs under the
-gate, keeps today's limits and isn't counted.
+together. An extraction command that a stable criterion needs runs under the gate,
+keeps today's limits and isn't counted.
 
 To end a command, koto needs to find processes that have left its group. On Linux
-it makes itself a child subreaper while the command runs, as the background
-runner already does, and notes its descendants before it starts the command.
-When time runs out it kills the group and every descendant that wasn't there
-before. On macOS it can only kill the group, which is also today's limit there.
+it makes itself a child subreaper while the command runs, as the background runner
+already does, and notes its descendants by process id and start time before it
+starts the command. When time runs out it signals the group and every descendant
+that is neither on that list nor below a process on it. It reads the list again
+and repeats until nothing is left or the 100 ms are up, reaps what it adopted and
+restores the subreaper setting. SIGTERM comes first so that a command can remove
+its own lock files. On macOS koto can only signal the group, which is also today's
+limit there and falls short of the PRD.
 
 #### Alternatives Considered
 
@@ -324,13 +361,17 @@ before. On macOS it can only kill the group, which is also today's limit there.
 because the delay grows with the number of trials, so nobody can say what opting
 in costs (D6).
 
-**One lock, with trials giving way to stable uses**: keeps a single file.
-Rejected because a call in flight can't give way. A stable check would wait for
-it, and a stable question, which doesn't wait, would go unasked (D7).
+**One deadline, set when the first trial starts**: simpler than counting spans.
+Rejected because stable work and ordinary gates between two trials would use up
+the trials' time, and more of them would go unasked for no gain to the run.
+
+**One lock, with trials giving way to stable uses**: keeps a single file. Rejected
+because a call in flight can't give way. A stable check would wait for it, and a
+stable question, which doesn't wait, would go unasked (D7).
 
 **Run trials in parallel within the limit**: more would fit. Rejected for now
-because the provider client, the budgets and the evaluator are all single-threaded,
-and today's cap already fits one after another.
+because the provider client, the budgets and the evaluator are all
+single-threaded, and today's cap already fits one after another.
 
 ### Decision 5: How a trial is recorded
 
@@ -358,21 +399,29 @@ Every exported record about a use carries the level as
 `decider_answered`, the record of the agent's decision, gains
 `koto.decider.answer`: the value the consultation's own record has, computed by
 the same `ledger_column` function. It is a declared value, `below_threshold`,
-`escape` or `no_answer`.
+`escape` or `no_answer`. On `decider_check_answered` the same attribute already
+holds the agent's answer, so the reference page says for each record whose answer
+it is.
 
 A use that wasn't asked is recorded with a new value of an existing attribute:
 
 - A criterion's `decider_checked` has the outcome `unanswered` and the reason
   `not_asked_in_time`, or `cap_spent` (`unit_limit` for units) when the calls ran
   out. Those last two reasons exist.
-- A question's `decider_consulted` has the new outcome `not_asked`, with the reason
-  `not_asked_in_time` or `cap_spent`. `koto.decider.answer` is then `not_asked` on
-  it and on the agent's record, which carries the reason too.
+- A question's `decider_consulted` has the new outcome `not_asked`, with the
+  reason `not_asked_in_time` or `cap_spent`. `koto.decider.answer` is then
+  `not_asked` on it and on the agent's record, which carries the reason too.
 
 A trial that waited for the lock until time ran out is `not_asked_in_time`, and so
 is one whose extraction command used the time up. One that was asked and timed out
 has the existing outcome `error` and the answer `no_answer`, or the reason
 `provider_error`.
+
+The log is read before any of these is written, so a use that already has a real
+result for the visit doesn't get a second record saying it wasn't asked. When both
+exist, because two processes ran at once, the real one counts.
+`prior_consultation` and the export's pairing code take the visit's first
+consultation today, and both change to the first that isn't `not_asked`.
 
 A question recorded as not asked isn't asked again on that visit. A criterion may
 be, by a later `koto next`, and the later record stands. A trial criterion that
@@ -395,14 +444,14 @@ it, and a reader couldn't tell a skipped trial from one that was switched off.
 
 ## Decision Outcome
 
-Each use carries a level in the compiled template, stored so that an older koto
-sees the use as switched off. The settings, old and new, resolve to one value
-before anything else runs, and one function of that value and the level says
-whether a use isn't asked, is recorded, or acts. A stable use then follows
-today's path, with today's waits, retry and handover to the agent. The
-confidence threshold and the ban on routing to a terminal state, a transition
-that needs confirmation or one that depends on a gate hold for it as they do for
-an `auto` answer now, both when the template compiles and when it runs.
+Each use carries a level in the compiled template, stored where an older koto
+doesn't look. The settings, old and new, resolve to one value before anything else
+runs, and one function of that value and the level says whether a use isn't asked,
+is recorded, or acts. A stable use then follows today's path, with today's waits,
+retry and handover to the agent. The confidence threshold and the ban on routing
+to a terminal state, a transition that needs confirmation or one that depends on a
+gate hold for it as they do for an `auto` answer now, both when the template
+compiles and when it runs.
 
 An experimental use takes a separate path. Experimental criteria are taken out of
 the gates the engine sees and graded beside them, through a method that can only
@@ -417,11 +466,11 @@ joining two. A trial check has no agent's decision to sit beside: its record nam
 the visit, and a reader compares the verdict with what happened next there. That
 is weaker evidence, and the documentation says so.
 
-The pieces support each other. Because the compiled form shows older versions an
-unasked use, there's no version check anywhere. Because the gates are the same on
-`stable` and `experimental`, the promise that a trial changes nothing needs no
-exceptions. And because trials have their own lock and budget, a proven use
-behaves the same whether or not the user helps with trials.
+The pieces support each other. Because older versions don't see a levelled use,
+there's no version check anywhere. Because the gates are the same on `stable` and
+`experimental`, nothing koto does for a trial can reach the run. And because
+trials have their own lock and budget, a proven use behaves the same whether or
+not the user helps with trials.
 
 What this costs: a trial check's verdict isn't compared with an agent's, some
 trials go unasked on slow days, and `experimental` adds up to about two seconds to
@@ -456,14 +505,14 @@ default setting asks nothing.
 **`koto-session-reader`** (the crate that holds the shared types)
 
 - `src/template/decider.rs`: the enum `Stability { Stable, Experimental }`,
-  `FieldDecider.stability`, `DeciderAnswer.never`, and accessors that give a
-  field's level (experimental when absent) and whether an answer is `never` in
-  either form.
+  `FieldSchema.classifier`, and the accessor that gives a field's question from
+  either place with its level, its descriptions and its answers.
 - `src/template/decider_check.rs`: `DeciderCheckSpec.levelled`, and one iterator
-  over all criteria with their levels. The limit of criteria per state counts both
-  lists.
-- `src/decider/stability.rs` (new): `ClassifierSetting`, `UsePolicy`,
-  `use_policy`, and the functions that give an answer's and a criterion's mode.
+  over all criteria with their levels. `validate_spec`, the duplicate check, the
+  share each criterion gets of the unit budget and the limit of criteria per state
+  all use it.
+- `src/decider/stability.rs` (new): `ClassifierSetting`, `UsePolicy`, `use_policy`
+  and `answer_mode`.
 - `src/decider/record.rs`, `src/decider/check.rs`: the optional `stability`, the
   outcome `not_asked`, and the reasons `not_asked_in_time` (both kinds) and
   `cap_spent` (new for questions).
@@ -471,44 +520,55 @@ default setting asks nothing.
 **Compiler**
 
 - `src/template/compile.rs`: `SourceDecider` and the criterion parser accept
-  `stability`; `lower_decider` and `compile_decider_check` write the compiled form.
+  `stability`; `lower_decider` and `compile_decider_check` write the compiled
+  form.
 - `src/template/types.rs`: the new checks, in `validate_deciders`.
 
 **Settings**
 
 - `src/config/mod.rs`, `src/config/validate.rs`, `src/config/resolve.rs`: the key
-  `classifier.stability` in user and repository files, `KOTO_CLASSIFIER_STABILITY`,
-  and the steps of Decision 2. `DeciderSettings::opted_in` is true when the setting
-  isn't `none` and the key and endpoint pass today's rules. `koto config get` and
-  `list` print the resolved setting.
-- `scripts/run-evals.sh` and the scripts that clear the old variables clear the new
-  one too.
+  `classifier.stability` in user and repository files (and in
+  `PROJECT_ALLOWLIST`), `KOTO_CLASSIFIER_STABILITY`, and the steps of Decision 2.
+  `DeciderSettings::opted_in` is true when the setting isn't `none` and the key
+  and endpoint pass today's rules. `koto config get` and `list` print the resolved
+  setting.
+- `scripts/run-evals.sh` and the scripts that clear the old variables clear the
+  new one too.
 
 **Running uses**
 
 - `src/cli/check_evaluator.rs`: `without_checks` becomes `for_setting(template,
   setting)`, which keeps the acting criteria and returns the experimental ones by
-  state. The evaluator gains `trial_checks`.
+  state. The evaluator gains the grading of trial criteria. `CliDeciderPort` holds
+  a shared reference to it.
+- `src/cli/decider_answer.rs`: `koto decider answer` finds a criterion in either
+  list. Without this the agent couldn't answer for a stable one. An experimental
+  criterion is refused as today, because none was handed to the agent.
+- `src/cli/next_types.rs`: descriptions come from the accessor.
 - `src/cli/trial.rs` (new): `TrialAccount` and its spans, and the trial lock.
 - `src/cli/decider_port.rs`: a trial consultation waits for the trial lock, reads
   context from the local copy and uses the account.
-- `src/engine/decider.rs`: the mode of each answer comes from `use_policy`; trials
-  have their own counter; `DeciderPort` gains `trial_checks`.
-- `src/engine/advance.rs`: calls `trial_checks` once per state per command, after
-  the gates settle, also in a state whose gates were all filtered out.
+- `src/engine/decider.rs`: the mode of each answer comes from `use_policy`; the
+  port keeps the trials' counter; `DeciderPort` gains `trial_checks` and
+  `ConsultReply` gains `NotAsked`; `prior_consultation` passes over `not_asked`.
+- `src/engine/advance.rs`: calls `trial_checks` once per state per command, before
+  the blocking decision, also in a state whose gates were all filtered out.
 - `src/action.rs`: `run_shell_command_within`, described below.
 - `src/decider/jev.rs` and the `Decider` trait: `decide_within(request, limit)`.
   The default method calls `decide`, so stand-ins keep working.
 - `src/session/context.rs`: `get_local`, which on a cloud-backed store reads only
   this machine's copy, as `read_events_local` does for the log.
+- `src/session/mod.rs`: an append that waits for the log's lock for a given time,
+  through the existing `hold_log_lock`.
 
 **Records**
 
 - `src/telemetry/mod.rs`: the level on the six record kinds, and the classifier's
-  answer on `decider_answered`.
+  answer on `decider_answered`. `src/telemetry/pairing.rs` passes over
+  `not_asked`.
 - `src/decider/report.rs`: `ledger_column` gains `not_asked`, which the report
-  leaves out of its paired counts. Its advice says "make the use stable" and that
-  a maintainer decides.
+  leaves out of its paired counts. The fixture report reads `never` through the
+  accessor. Its advice says "make the use stable" and that a maintainer decides.
 
 ### Key Interfaces
 
@@ -526,15 +586,16 @@ accepts:
         stop: { description: "The change isn't ready", mode: never }
 ```
 
-A criterion takes the same key beside its `rule_id`. With a level, an answer's mode
-may only be `never`, and a criterion may not have a `mode`.
+A criterion takes the same key beside its `rule_id`. With a level, an answer's
+mode may only be `never`, and a criterion may not have a `mode`.
 
-**Compiled form** of that field, showing what differs from a field without a level:
+**Compiled form** of that field, which has no `decider` key:
 
 ```json
-{"stability": "stable",
- "answers": {"proceed": {"mode": "off", "threshold": 0.9},
-             "stop": {"mode": "off", "never": true, "threshold": 0.9}}}
+{"field_type": "enum", "values": ["proceed", "stop"],
+ "classifier": {"stability": "stable",
+                "answers": {"proceed": {"description": "The change is ready", "threshold": 0.9},
+                            "stop": {"description": "The change isn't ready", "threshold": 0.9, "never": true}}}}
 ```
 
 **What the compiler refuses.** The first group exists today and applies to any
@@ -552,16 +613,16 @@ remedy says to mark the answer `never` or call the use experimental.
 
 A transition whose `when` doesn't name the field counts as accepting any answer,
 because it may match on other evidence. Two cases can still only be caught when
-the workflow runs, as today: a `when` that reaches the field as `evidence.<field>`,
-and an answer that matches several transitions. The answer then doesn't act and
-the agent decides.
+the workflow runs, as today: a `when` that reaches the field as
+`evidence.<field>`, and an answer that matches several transitions. The answer
+then doesn't act and the agent decides.
 
 **Running a command within a limit**
 
 ```rust
-/// Run `command` for at most `limit`. When the limit passes, SIGKILL its process
-/// group and, on Linux, every process this one gained as a descendant since the
-/// start, then return within 200 ms.
+/// Run `command` for at most `limit`. When the limit passes, end its process
+/// group and, on Linux, every process started for it since, with SIGTERM and then
+/// SIGKILL, and return within 200 ms.
 pub fn run_shell_command_within(
     command: &str, working_dir: &Path, limit: Duration, env: &CommandEnv,
 ) -> CommandOutput
@@ -570,6 +631,21 @@ pub fn run_shell_command_within(
 It doesn't call `telemetry::flush`. A command that exits but leaves a process
 holding its output open is treated as one that ran out of time.
 
+**Grading trial checks from the engine**
+
+```rust
+/// Grade the experimental criteria of `state` and return what to record. The
+/// default returns nothing.
+fn trial_checks(&mut self, state: &str) -> Vec<DeciderCheck> { Vec::new() }
+
+/// A question's reply when time or calls ran out: recorded, never routed.
+ConsultReply::NotAsked { visit_seq: u64, reason: UnavailableReason }
+```
+
+The port is given the criteria that `for_setting` set aside. It substitutes the
+command and takes the declaration hashes as the gate closure does today, and reads
+overrides from the log.
+
 **The warning.** With `none` in effect and a key set, `koto next` prints one line,
 once, if the command was in a state that holds a use:
 
@@ -577,7 +653,8 @@ once, if the command was in a state that holds a use:
 warning: decider.mode = "shadow" in user config now turns the classifier off, so its key isn't used; set classifier.stability to stable or experimental to turn it on
 ```
 
-When a new value gave the `none`, the line names that value and its place instead.
+When a new value gave the `none`, the line names its place instead. It prints a
+value only when it is one of the known words.
 
 **Exported records.** A question the classifier wasn't allowed to decide, on the
 agent's record:
@@ -587,8 +664,7 @@ agent's record:
 ```
 
 An experimental criterion's record, and what came next on the same visit (common
-fields left out). A reader matches them on `koto.session.id` and
-`koto.visit.seq`:
+fields left out). A reader matches them on `koto.session.id` and `koto.visit.seq`:
 
 ```json
 {"kind":"decider_checked","koto.seq":22,"koto.visit.seq":17,"koto.state":"implement","koto.check":"comments","koto.rule.id":"comment_reason","koto.decider.mode":"shadow","koto.decider.outcome":"fail","koto.decider.confidence_bp":9500,"koto.decider.blocked":false,"koto.decider.attempts":1,"koto.decider.latency_ms":640,"koto.classifier.stability":"experimental"}
@@ -608,16 +684,16 @@ One `koto next` on the `experimental` setting:
 2. In each state it reaches, the engine runs the gates. A stable criterion is
    graded there under `decider.lock`.
 3. The engine calls `trial_checks`. If time is left, the evaluator opens a span,
-   uses the output the stable criteria already produced or runs the command,
-   waits for the trial lock, reads the log, and grades each experimental criterion
-   it has no record for. The engine appends the records.
-4. If the state would stop for the agent and declares a question, `consult_at_stop`
-   asks. For a stable question that is today's path. For an experimental one the
-   port opens a span and waits for the trial lock, and the engine records the
-   result and stops as it would have.
-5. A trial that finds the account empty is recorded as not asked, without taking
-   the lock. When another process then records a real consultation for the same
-   visit, that one is used for the agent's record.
+   uses the output the stable criteria already produced or runs the command, waits
+   for the trial lock and reads the log. It grades each experimental criterion
+   that has no verdict and no failed attempt for this input on this visit. One
+   recorded only as not asked is tried again. The engine appends the records.
+4. If the state would stop for the agent and declares a question,
+   `consult_at_stop` asks. For a stable question that is today's path. For an
+   experimental one the port opens a span and waits for the trial lock, and the
+   engine records the result and stops as it would have.
+5. A trial that finds the account empty reads the log and, if the visit has no
+   real result for it, is recorded as not asked, without taking the lock.
 6. When the agent answers, `decider_answered` is written from the visit's
    consultation, whatever the setting is by then.
 
@@ -633,18 +709,20 @@ or more commits with its tests.
 The types, the source syntax, the compiled form and the compile errors.
 Deliverables:
 
-- `Stability`, `FieldDecider.stability`, `DeciderAnswer.never` and
-  `DeciderCheckSpec.levelled` in `koto-session-reader`
+- `Stability`, `FieldSchema.classifier`, `DeciderCheckSpec.levelled` and the two
+  accessors in `koto-session-reader`, and every reader of a use moved to them,
+  `koto decider answer` included
 - the parser and validation changes, with a test for each refusal
 - a test that every existing fixture compiles to the same bytes and hash
 
 ### Phase 2: The setting and the rule
 
 Depends on phase 1. It starts with a test that fails on today's code: with an old
-`shadow` and a key, nothing is asked and nothing acts.
-Deliverables:
+`shadow` and a key, nothing is asked and nothing acts. Deliverables:
 
-- `ClassifierSetting`, `use_policy`, and the removal of the two older rules
+- `ClassifierSetting`, `use_policy`, `answer_mode`, and the removal of the two
+  older rules
+- `for_setting`, which at this point only drops the experimental criteria
 - resolution, configuration commands and the warning, with one test for each row
   of the PRD's settings table
 - existing tests that relied on `auto` or `veto` without a level now name
@@ -652,21 +730,19 @@ Deliverables:
 
 ### Phase 3: The trial path
 
-Depends on phase 2.
-Deliverables:
+Depends on phase 2. Deliverables:
 
 - `TrialAccount`, the trial lock, `run_shell_command_within`, `decide_within` and
   `get_local`
-- `for_setting` and `trial_checks`, and trial consultations in the port
+- `trial_checks`, and trial consultations in the port
 - the outcome `not_asked` and the new reasons
-- tests that compare the visited states and responses on both settings, for a
-  slow provider, a held lock, a slow command and all three together, and that no
-  process is left behind
+- tests that compare the visited states and responses on both settings, for a slow
+  provider, a held lock, a slow command and all three together, and that no
+  process and no lock file is left behind
 
 ### Phase 4: Records and the report
 
-Depends on phase 3.
-Deliverables:
+Depends on phase 3. Deliverables:
 
 - `koto.classifier.stability` on six record kinds, `koto.decider.answer` on
   `decider_answered`, and the updated allow-lists and golden journal
@@ -674,8 +750,7 @@ Deliverables:
 
 ### Phase 5: Documentation, skills and evals
 
-Depends on phases 1 to 4.
-Deliverables:
+Depends on phases 1 to 4. Deliverables:
 
 - `docs/guides/decider-authoring.md` and `docs/guides/cli-usage.md`
 - `docs/reference/` pages `error-codes.md`, `run-journal.md`, `signal-contract.md`
@@ -683,20 +758,23 @@ Deliverables:
 - the koto-author, koto-user and koto-adhoc skills; koto-author evals 9 and 10
   rewritten, koto-user evals 15 and 17 reworded, and one new eval
 - the changelog entry, which is also the release-note text. Both it and the guide
-  say what a key alone now sends, what changes for someone with an old setting and
-  how to get trials back, how to turn everything off for good and for one command,
-  and why the setting says "classifier" while the block is `decider:`
+  say that koto ships with no use marked stable, so on the default setting nothing
+  is asked until a template marks one, while the `experimental` setting does ask.
+  They also say what a key alone then sends, what changes for someone with an old
+  setting and how to get trials back, how to turn everything off for good and for
+  one command, and why the setting says "classifier" while the block is `decider:`
 
 ### Phase 6: Older versions and the sample run
 
-Depends on phases 1 to 4.
-Deliverables, with their output shown in the pull request:
+Depends on phases 1 to 4. Deliverables, with their output shown in the pull
+request:
 
-- real binaries of 0.12.2, 0.59.1 and the latest release given templates with a
-  level, with a key and `KOTO_DECIDER=auto`, against a stand-in that counts
-  requests
+- real binaries of 0.12.2, 0.59.1 and the latest release (0.63.0 or later) given
+  templates with a level, with a key and `KOTO_DECIDER=auto`, against a stand-in
+  that counts requests
 - 0.59.1 and the latest release continuing a session the new koto started, with
-  the old setting at `shadow` and then `auto`
+  the old setting at `shadow` and then `auto`, including a state with an
+  experimental and an unnamed question, where the request's body is checked
 - a sample workflow with a stable question, an experimental question and a check
   without a level, run at each setting
 
@@ -709,8 +787,8 @@ place to send it.
 **A key alone now turns stable uses on.** Until now a key did nothing without a
 mode. After this change a user with a key, and no other setting, sends the
 declared inputs of stable uses to the provider and lets the answers act. No
-template has a stable use on the day this ships, so the first request comes with
-a later template update, not with the upgrade. That delay is a risk of its own,
+template has a stable use on the day this ships, so the first request comes with a
+later template update, not with the upgrade. That delay is a risk of its own,
 because the user isn't told at that moment. The release note and the guide say it
 plainly and give the way out: `classifier.stability = "none"` for good, or
 `KOTO_CLASSIFIER_STABILITY=none` or `KOTO_DECIDER=off` for one command.
@@ -719,9 +797,10 @@ plainly and give the way out: `classifier.stability = "none"` for good, or
 says, not that anyone has shown it works. A careless or hostile template can call
 its uses stable. Such a template can already run any shell command as the user, so
 this gives it no new way to reach the machine or the network. What it gains is the
-user's key, for requests the template shapes, up to today's caps per command. The
-advice stays the same: run only workflows you trust, and set `none` for one you
-don't.
+user's key. It chooses the questions and the inputs, so any text its commands or
+context keys hold can go to the provider under the user's account, up to today's
+caps per command. The advice stays the same: run only workflows you trust, and set
+`none` for one you don't.
 
 **What an answer can do is limited.** Text that a classifier reads may be written
 to sway it. For questions, the ban on terminal states, confirmations and gates
@@ -733,36 +812,57 @@ thing between a run and a step that can't be undone. The guide says that.
 **A repository can only lower the setting.** `classifier.stability` in a
 repository file can turn uses off or limit them to stable ones. The key and the
 endpoint still can't come from there, and a key still goes only to an endpoint set
-in the same place or to the default. An unrecognized value means `none`. Warnings
-name the setting and where it was set, never the key. An unrecognized value isn't
-repeated in the warning, since it may hold anything.
+in the same place or to the default. An unrecognized or unreadable value means
+`none`. Warnings name the setting and where it was set, never the key. An
+unrecognized value isn't repeated in the warning, since it may hold anything.
+
+**A repository's file counts only once the user trusts it.** koto ignores a
+project file the user hasn't trusted, and any change to a trusted one needs trust
+again. That stays. So a fresh clone that says `none` runs at the user's setting,
+and adding the new key to a trusted file lifts the old cap too until each
+contributor trusts it again. Before this change an ignored file left the
+classifier off for a user who had only a key; now it leaves it at `stable`. The
+guide and the release note say so, and that a repository whose text must not be
+sent can't rely on this file.
 
 **An older koto must not ask.** A session can be continued by a version that
 doesn't know levels, for a user whose old setting is `auto`. The compiled form
-shows it an unasked use, so nothing is sent and nothing acts. Uses without a level
-behave on those versions as they do today.
+keeps such uses where that version doesn't look, so nothing is sent and nothing
+acts. A stable check then passes without a word, and a project that depends on one
+has to raise its minimum version. The older version doesn't know the new setting
+either: `KOTO_DECIDER=off` works on every version, but `classifier.stability =
+"none"` doesn't stop unnamed uses there. Someone who runs both also sets
+`decider.mode` to `off`. Uses without a level behave on those versions as they do
+today.
 
-**Ending processes.** When a trial's time runs out, koto kills processes with
-SIGKILL. It must hit only those the extraction command started. The list is read
-again at the moment of the kill and holds only descendants of this koto process
-that weren't there when the command started. koto starts nothing else while the
-command runs. A process id could be reused between the reading and the kill. The
-window is very short, and the kill can only reach processes the user may already
-signal. On macOS a process that leaves its group survives, as it does today.
+**Ending processes.** When a trial's time runs out, koto ends processes with
+SIGTERM and then SIGKILL. It must hit only those the extraction command started,
+so it leaves out every process that was there before and everything below one. A
+process id could be reused between the reading and the signal; the start time is
+compared to make that unlikely, and koto can only reach processes the user may
+already signal. On macOS a process that leaves its group survives, as it does
+today.
+
+**A cut-off command.** For a trial the cut comes at two seconds or less rather
+than at 30, so it will happen often for a slow command. One that writes to the
+working directory can leave half its work there. SIGTERM first lets a tool such as
+git remove its lock file. The guide says that these commands must only read.
 
 **A hanging trial can't hold a run.** A slow provider, a held lock or a command
-that never ends costs at most the shared limit and the time to end the command.
-The trial lock is created with mode 0600 in the session directory, like the
-existing one.
+that never ends costs at most the shared limit and the short times for ending the
+command and appending the record. The trial lock is created with mode 0600 in the
+session directory, like the existing one.
 
 **What the records reveal.** The new attribute holds one of two fixed words. The
 agent's record now also has a declared answer or a fixed word for its absence. No
 input, prompt or free text is added to an exported record.
 
-**Remaining risk.** Two things are accepted rather than solved: a user who has
-only set a key isn't told when a template first turns one of its uses stable, and
-nobody but the author vouches for a level. A record of who promoted a use, and on
-what evidence, is outside this change.
+**Remaining risk.** Four things are accepted rather than solved. A user who has
+only set a key isn't told when a template first turns one of its uses stable; that
+should be weighed again before the first use is made stable. Nobody but the author
+vouches for a level. A repository's limit waits for the user's trust. And a stable
+check doesn't block on an older koto. A record of who promoted a use, and on what
+evidence, is outside this change.
 
 ## Consequences
 
@@ -770,8 +870,9 @@ what evidence, is outside this change.
 
 - A user with a key and no setup gets proven answers only, and can tell what
   opting in to trials costs: about two seconds at most for a command.
-- That trials change nothing follows from the structure. The engine gets the same
-  gates on both settings, and the trial path can only return records.
+- That koto does nothing with a trial's answer follows from the structure. The
+  engine gets the same gates on both settings, and the trial path can only return
+  records.
 - An author who says nothing can't steer anyone's run, and one who promotes a use
   is told at once if an answer in it couldn't act.
 - A maintainer reads the classifier's answer and the agent's on one record.
@@ -782,15 +883,19 @@ what evidence, is outside this change.
 - With nothing stable, a user whose `auto` answers acted yesterday gets nothing
   asked after the upgrade.
 - Today's `shadow` users stop recording until they choose again.
-- A template that names a level doesn't compile on 0.59.1 or 0.62.1. A project that
-  adds one has to raise the lowest koto version it supports first, and its users
-  on older versions have to upgrade.
-- An older koto that continues a session runs a levelled check's extraction command
-  and asks nothing, so it spends that time for no result.
-- A slow extraction command costs a trial user the full two seconds on every tick
-  of that state, because an unasked criterion may be tried again.
-- The compiled form says `off` for uses that aren't off, which can puzzle someone
-  who reads it.
+- A template that names a level doesn't compile on 0.59.1 or 0.62.1. A project
+  that adds one has to raise the lowest koto version it supports first, and its
+  users on older versions have to upgrade.
+- An older koto that continues a session still runs the extraction command of a
+  levelled check and waits for the lock, then asks nothing. It doesn't show the
+  agent the descriptions written in a levelled question.
+- A trial check's command runs on every tick of its state, even when every
+  criterion has a verdict, because koto has to see the output to know that it
+  hasn't changed. A slow one costs up to the full limit each time.
+- A command that takes close to two seconds can't be tried this way, and a check
+  that grades many units records about the first five. The figures lean towards
+  small and fast checks.
+- The compiled template keeps levelled and unnamed uses in two places.
 - When the agent leaves a state with `koto next --to`, the exported records don't
   say so. The question's record shows an answer with no decision beside it.
 
@@ -801,7 +906,8 @@ what evidence, is outside this change.
 - The error that an older koto gives names the key it doesn't know, and the guide
   says to raise the minimum version before adding a level.
 - The record of a trial that ran out of time says so, so an author can see that an
-  extraction command is too slow and shorten it.
-- A comment on the compiled fields, and the reference page, explain the `off`.
+  extraction command is too slow and shorten it. The guide gives about a second as
+  the most it should take, and the bias in unit figures.
+- One accessor reads both places, and nothing else does.
 - The `--to` gap is left open. It would need a second new attribute, for which
   `koto.transition.directed` is a possible name.
