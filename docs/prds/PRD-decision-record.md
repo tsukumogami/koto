@@ -592,8 +592,9 @@ to an id-shaped value, and both say so.
   that reuses the name is not answered by it. koto refuses an answer whose question doesn't exist,
   isn't an `escalate`, has an untyped recipient or doesn't read `in-effect` (a reversed question
   takes no answer), an `answered` answer given in the asking session itself, a person's answer that
-  fails R62 to R67, and an entry R76 refuses; each refusal exits 2 and writes nothing. An
-  answer is never reversed: a `reverse` aimed at one is refused and recorded as `refused` (R18).
+  fails R62 to R67, and an entry R76 refuses; each refusal writes nothing and exits 2, except
+  R76's `replacement_unreadable`, which exits 3. An answer is never reversed: a `reverse` aimed
+  at one is refused and recorded as `refused` (R18).
   `koto decisions record` doesn't take the `answer` kind; `koto decisions answer` records it.
 - **R51.** An answer is recorded in the session it is given in, beside the reversals that session
   aims at other sessions, and never in the asker's session: answering writes no file in the asking
@@ -792,9 +793,11 @@ to an id-shaped value, and both say so.
   or not, since it outranks what closed it. A withdrawal is the exception. An answer to a
   withdrawn question is refused, whether or not the question has options on its record. A person's
   prompt or typed answer to a question that was replaced (`koto decisions inherit`, or a `moot` with
-  `--superseded-by`) is refused once a replacement has a person's answer, and when the replacement
-  was withdrawn or reversed, was answered or settled by a session and would refuse the answer
-  itself, asks something else or doesn't name the question it replaced. Each refusal exits 2,
+  `--superseded-by`) is refused once a replacement has a person's answer, also when it was
+  reversed later, and when a replacement was withdrawn or reversed, was closed by a session's
+  answer with outcome `answered` or `settled` and would refuse the person's answer itself, asks
+  something else or doesn't name the question it replaced. Of the replacements, oldest first,
+  the first that has a person's answer or can't be read decides. Each refusal exits 2,
   except that one for a replacement koto can't read exits 3 with `replacement_unreadable`:
   a session on this machine names it, but it isn't here or its answer can't be verified
   here. koto learns of a replacement from the session that made it. When that session isn't

@@ -1058,13 +1058,14 @@ to `0.9.x`).
   a pick on a question taken over with `koto decisions inherit` counts for the
   replacement too, as long as both ask the same thing with the same options.
   Otherwise it is refused with the reason `question_replaced`, which names the
-  question to answer. When the older question was answered first, an answer the
-  replacement gets later cites it in its `basis`. When a session on this
-  machine names a replacement that isn't here, or a replacement's answer can't
-  be verified here, the pick is refused with the new code
-  `replacement_unreadable` (exit 3). koto learns of a replacement from the
-  session that made it. When that session isn't on this machine, koto can't
-  tell that the question was replaced. A question closed with
+  question to answer. A withdrawn or reversed replacement with no owner's
+  answer takes none through the older question. When the older question was
+  answered first, an answer the replacement gets later cites it in its
+  `basis`. When a session on this machine names a replacement that isn't here,
+  or a replacement's answer can't be verified here, the pick is refused with
+  the new code `replacement_unreadable` (exit 3). koto learns of a
+  replacement from the session that made it. When that session isn't on this
+  machine, koto can't tell that the question was replaced. A question closed with
   `koto decisions moot --superseded-by` is checked the same way. An answer to a
   withdrawn question is refused, whether or not the question has options on its
   record.

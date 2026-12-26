@@ -325,10 +325,10 @@ moot, and a losing inherit withdraws its own new item.
 
 *Late answers.* A verified person answer to the original that is on record always counts, wherever it
 falls in order. koto refuses to record one once a person has answered the item that replaced it, or
-when that item was withdrawn or reversed, was answered or settled by a session and would refuse the
-answer itself, doesn't ask the same thing, or can't be read. koto learns of that item from the
-session that made it. When that session isn't on this machine, koto can't tell that the original
-was replaced.
+when that item was withdrawn or reversed, was closed by a session's `answered` or `settled` answer
+and would refuse the person's answer itself, doesn't ask the same thing, or can't be read. koto
+learns of that item from the session that made it. When that session isn't on this machine, koto
+can't tell that the original was replaced.
 When an inherit, a dismissal or a plain moot closed the original first, `resolve` puts the person's
 answer in effect, and history shows the session's close as `overtaken` by it. A late session-made
 close never beats a verified answer. An adopted item reads closed through its `adopted_from` link
