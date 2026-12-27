@@ -119,15 +119,15 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "is_false")]
     pub synthetic: bool,
     /// Source of the `reason` projection. One of
-    /// `failure_reason | state_name | skipped | not_spawned`. Omitted
-    /// for successful or non-terminal children. Mirrors the
+    /// `failure_reason | state_name | cancelled | skipped | not_spawned`.
+    /// Omitted for successful or non-terminal children. Mirrors the
     /// `reason_source` field on the children-complete gate output — the
     /// two surfaces share the same canonical name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_source: Option<String>,
     /// Why a failed task failed, copied from the gate entry's `reason`:
-    /// the child's `failure_reason` from its current run, or its
-    /// terminal state name. Omitted for non-failed outcomes.
+    /// the child's `failure_reason` from its current run, its terminal
+    /// state name, or `cancelled`. Omitted for non-failed outcomes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Direct blocker for skipped tasks — the composed

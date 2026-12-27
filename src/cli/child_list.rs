@@ -638,7 +638,8 @@ pub struct Collection {
 /// when the child isn't finished: not terminal, or terminal without a
 /// result recorded for its current arrival. A skip marker the scheduler
 /// created already terminal is collected without one; the gate gives it its
-/// skipped result.
+/// skipped result. A cancelled child has none either and isn't collected: it
+/// is read again on each advance, and the gate gives it its failed result.
 pub fn completion_for(child: &RegisteredChild, child_events: &[Event]) -> Option<EventPayload> {
     use crate::engine::terminal_result::{
         recorded_failure_reason_for_current_arrival, recorded_result_for_current_arrival,

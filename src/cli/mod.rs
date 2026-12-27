@@ -10990,24 +10990,13 @@ fn handle_next(
             // Issue #14: attach `reserved_actions` when the scheduler's
             // gate vocabulary signals retryable children. The list is
             // the set of short task names whose current outcome is
-            // failure, skipped, or spawn_failed — exactly the subset
-            // R10 accepts for retry.
+            // failure, skipped, or spawn_failed, less those a cancelled
+            // child keeps from a retry.
             let retryable_children: Vec<String> = match &scheduler_outcome {
                 Some(crate::cli::batch::SchedulerOutcome::Scheduled {
                     materialized_children,
                     ..
-                }) => materialized_children
-                    .iter()
-                    .filter(|mc| {
-                        matches!(
-                            mc.outcome,
-                            crate::cli::batch::TaskOutcome::Failure
-                                | crate::cli::batch::TaskOutcome::Skipped
-                                | crate::cli::batch::TaskOutcome::SpawnFailed
-                        )
-                    })
-                    .map(|mc| mc.task.clone())
-                    .collect(),
+                }) => crate::cli::batch::retryable_children(materialized_children),
                 // koto#277: the scheduler didn't run here, because the tick
                 // stopped outside a batching state -- typically one that
                 // left the batching state as the batch completed. A state

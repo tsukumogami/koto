@@ -17,8 +17,8 @@
 //!   `skip_serializing_if`, never emitted as `null`.
 //! - `InvalidRetryReason::MultipleReasons` aggregates cross-variant
 //!   rejections with the pinned precedence order `UnknownChildren →
-//!   ChildIsBatchParent → ChildNotEligible → MixedWithOtherEvidence
-//!   → RetryAlreadyInProgress`.
+//!   ChildIsBatchParent → ChildCancelled → ChildNotEligible →
+//!   MixedWithOtherEvidence → RetryAlreadyInProgress`.
 //!
 //! This file asserts those invariants at the integration-test layer so
 //! regressions in the envelope shape fail CI even when the unit tests
@@ -267,7 +267,8 @@ fn child_eligibility_current_outcome_is_typed() {
 
 /// `InvalidRetryReason::MultipleReasons` orders its inner list per
 /// the pinned precedence `UnknownChildren → ChildIsBatchParent →
-/// ChildNotEligible → MixedWithOtherEvidence → RetryAlreadyInProgress`.
+/// ChildCancelled → ChildNotEligible → MixedWithOtherEvidence →
+/// RetryAlreadyInProgress`.
 #[test]
 fn multiple_reasons_precedence_in_envelope() {
     let agg = InvalidRetryReason::aggregate(vec![
@@ -281,6 +282,9 @@ fn multiple_reasons_precedence_in_envelope() {
                 current_outcome: ChildOutcome::Pending,
             }],
         },
+        InvalidRetryReason::ChildCancelled {
+            children: vec!["d".into(), "e".into()],
+        },
         InvalidRetryReason::ChildIsBatchParent {
             children: vec!["b".into()],
         },
@@ -288,18 +292,28 @@ fn multiple_reasons_precedence_in_envelope() {
             children: vec!["c".into()],
         },
     ])
-    .expect("five reasons → aggregate returns Some");
+    .expect("six reasons → aggregate returns Some");
 
     let err = BatchError::InvalidRetryRequest { reason: agg };
     let env = err.to_envelope();
     assert_eq!(env["batch"]["reason"]["reason"], "multiple_reasons");
     let reasons = env["batch"]["reason"]["reasons"].as_array().unwrap();
-    assert_eq!(reasons.len(), 5);
+    assert_eq!(reasons.len(), 6);
     assert_eq!(reasons[0]["reason"], "unknown_children");
     assert_eq!(reasons[1]["reason"], "child_is_batch_parent");
-    assert_eq!(reasons[2]["reason"], "child_not_eligible");
-    assert_eq!(reasons[3]["reason"], "mixed_with_other_evidence");
-    assert_eq!(reasons[4]["reason"], "retry_already_in_progress");
+    assert_eq!(
+        reasons[2],
+        serde_json::json!({
+            "reason": "child_cancelled",
+            "children": ["d", "e"],
+            "message": "d, e were cancelled, so they can't be retried, and nothing in this \
+                        call was. To run the work again, submit the same tasks to a parent \
+                        with a new name.",
+        })
+    );
+    assert_eq!(reasons[3]["reason"], "child_not_eligible");
+    assert_eq!(reasons[4]["reason"], "mixed_with_other_evidence");
+    assert_eq!(reasons[5]["reason"], "retry_already_in_progress");
 }
 
 /// `NextResponse::Error` wraps an arbitrary error with `action: "error"`
