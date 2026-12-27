@@ -1,12 +1,19 @@
 {
-  "schema": 1,
-  "package": "@anthropic-ai/claude-code-linux-x64",
-  "member": "package/claude",
+  "schema": 2,
+  "sources": {
+    "executable": {"package": "@anthropic-ai/claude-code-linux-x64", "member": "package/claude"},
+    "types": {"package": "@anthropic-ai/claude-agent-sdk", "member": "package/sdk.d.ts"}
+  },
   "conventions": [
     {
       "name": "file shape",
       "slug": "file-shape",
+      "source": "executable",
       "demo": {"from": "workflowName", "to": "workflowNamX"},
+      "gone": {
+        "names": ["workflowName", "phaseIndex", "promptPreview", "resultPreview"],
+        "why": "Without source text, one of these that stands nowhere in the executable is gone. In 2.1.339, 2.1.347 and 2.1.358 each has an entry of its own there. Left out: phaseTitle, workflowProgress, workflow_agent and workflow_phase, which stand only inside longer names (phaseTitles, say), and the other names, common words that stand there many times for other uses, as the status words and \"workflows\" do. workflowName also stands in one line of unrelated text, so losing only its own entry wouldn't show."
+      },
       "probes": [
         {"item": "workflowName", "anchor": "Failed to parse workflow snapshot", "token": ".workflowName", "window": 1000},
         {"item": "summary", "anchor": "Failed to parse workflow snapshot", "token": ".summary", "window": 1000},
@@ -37,6 +44,7 @@
     {
       "name": "status words",
       "slug": "status-words",
+      "source": "executable",
       "demo": {"from": "\"killed\"", "to": "\"killeX\""},
       "probes": [
         {"item": "running", "anchor": "[\"start\",\"progress\",\"done\",\"error\"]", "token": "\"running\"", "window": 400},
@@ -48,6 +56,7 @@
     {
       "name": "directory convention",
       "slug": "directory",
+      "source": "executable",
       "demo": {"from": "\"workflows\"", "to": "\"workflowz\""},
       "probes": [
         {"item": "\"workflows\" directory", "anchor": "Failed to parse workflow snapshot", "token": "\"workflows\"", "window": 1000},
@@ -57,6 +66,7 @@
     {
       "name": "session variable",
       "slug": "session-variable",
+      "source": "executable",
       "demo": {"from": "CLAUDE_CODE_SESSION_ID", "to": "CLAUDE_CODE_SESSION_IX"},
       "probes": [
         {"item": "CLAUDE_CODE_SESSION_ID", "anchor": null, "token": "CLAUDE_CODE_SESSION_ID"}
@@ -65,12 +75,14 @@
     {
       "name": "SessionStart hook input",
       "slug": "hook-input",
+      "source": "types",
       "demo": {"from": "transcript_path", "to": "transcript_patX"},
       "probes": [
-        {"item": "session_id", "anchor": "prompt_id:", "token": "session_id:", "window": 200},
-        {"item": "transcript_path", "anchor": "prompt_id:", "token": "transcript_path:", "window": 200},
-        {"item": "cwd", "anchor": "prompt_id:", "token": "cwd:", "window": 200},
-        {"item": "SessionStart event", "anchor": "(\"SessionStart\"),source:", "token": "hook_event_name:", "window": 100}
+        {"item": "session_id", "anchor": "type BaseHookInput = {", "token": "\n    session_id: string;", "end": "\n};"},
+        {"item": "transcript_path", "anchor": "type BaseHookInput = {", "token": "\n    transcript_path: string;", "end": "\n};"},
+        {"item": "cwd", "anchor": "type BaseHookInput = {", "token": "\n    cwd: string;", "end": "\n};"},
+        {"item": "SessionStart event", "anchor": "type SessionStartHookInput = BaseHookInput & {", "token": "\n    hook_event_name: 'SessionStart';", "end": "\n};"},
+        {"item": "source", "anchor": "type SessionStartHookInput = BaseHookInput & {", "token": "\n    source: ", "end": "\n};"}
       ]
     }
   ]

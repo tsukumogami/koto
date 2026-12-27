@@ -1,11 +1,21 @@
 """Probe helper for scripts/check-claude-code-conventions.sh.
 
-Reads a Claude Code release's executable as bytes and checks the conventions
-koto's /workflows entry depends on, as listed in
-tests/fixtures/native-workflows/claude-code-conventions.json. The executable is
-someone else's code: this helper never runs, imports or decodes it. It
-memory-maps the file read-only and only searches it, so a hostile bundle can at
-worst make a probe pass or fail wrongly.
+Reads what a Claude Code release ships as bytes and checks the conventions
+koto depends on, as listed in
+tests/fixtures/native-workflows/claude-code-conventions.json. There are two
+sources: the release's executable, and the types published for it in the agent
+SDK package (sdk.d.ts). Both are someone else's: this helper never runs,
+imports or decodes them. It memory-maps each file read-only and only searches
+it, so a hostile file can at worst make a probe pass or fail wrongly.
+
+From 2.1.339 on the executable is compiled ahead of time and holds no
+JavaScript source text. Its names are still there, but stored once each, away
+from the code that uses them, and one name can be stored as part of a longer
+one. So neither what stands near an anchor nor a name found alone says anything.
+A convention probed in the executable is then `not checked`, never `ok`, and
+fails only when one of the names it lists under `gone` stands nowhere
+in the file. That depends on the source text alone: a release that has it and lacks a
+name fails.
 
 Run it with `python3 -I`, which keeps the interpreter from importing anything
 from the current directory, the script's directory or the user's site-packages.
@@ -14,8 +24,8 @@ Subcommands:
 
   expectations <file> [--alter <slug>]
       Validates the expectations file and prints the package name and the
-      tarball member, one per line. With --alter, also checks the slug names a
-      convention.
+      tarball member of the executable, then of the types, one per line. With
+      --alter, also checks the slug names a convention.
   extract <tarball> <member> <out> <max-bytes>
       Copies the one tarball member named <member> to <out>, refusing a link,
       a duplicate entry, or a member larger than <max-bytes> (counted while
@@ -26,25 +36,36 @@ Subcommands:
       form npm reports as a release's `dist.integrity`, so the guard can tell
       whether a cached tarball is the one the registry published. The file is
       only read.
-  scan <file> <evidence> [--alter <slug>]
-      Evaluates every probe of every convention against <evidence> and prints
-      a FAIL line per failing probe, then one result line per convention.
-      With --alter, applies that convention's demonstration mutation to a
-      private copy-on-write map of the evidence first; the file itself is
-      never written.
+  types-version <registry-json> <version>
+      Prints the SDK version published for Claude Code <version>, read from
+      what `npm view --json <package>@<range> version claudeCodeVersion`
+      printed.
+  types-release <package.json>
+      Prints the Claude Code version the SDK's own package.json names.
+  scan <file> executable=<path> [types=<path>] [--alter <slug>]
+      Evaluates every probe of every convention against its source and prints
+      a FAIL line per failing probe, a NOT CHECKED line per convention that
+      could not be looked at, then one result line per convention. With
+      --alter, applies that convention's demonstration mutation to a private
+      copy-on-write map of its source first; the file itself is never written.
   self-test <file>
       Checks the guard against itself, with no release and no network: builds
       synthetic evidence from the expectations alone (each probe's anchor
       followed by its token), requires every convention to pass on it, then
       applies each convention's demonstration mutation in turn and requires
-      that convention to fail. Exits 1 when any of those doesn't hold, so a
-      probe or a demonstration that no longer catches anything fails here
-      before it can pass a real release silently.
+      that convention to fail. Planted cases follow: every token in an unrelated
+      place has to fail its probe, and so does a name without an anchor that
+      stands only inside a longer one; an executable without source text has to
+      leave its conventions not checked, while each lost name one of them lists
+      under `gone`, and a loss in the types, still has to fail. Exits 1 when any
+      of those doesn't hold, so a probe or a demonstration that no longer
+      catches anything fails here before it can pass a real release silently.
 
 Exit statuses: 0 every convention holds (self-test: the guard caught every
-mutation), 1 a convention failed (self-test: the guard missed one), 2 the
-package or executable could not be read, 3 the expectations file is bad, 64
-usage, 70 an internal error. A crash must never exit 1, which would read as a
+case), 1 a convention failed (self-test: the guard missed one), 2 a package,
+the executable or the types could not be read, 3 the expectations file is bad,
+4 nothing failed but at least one convention was not checked, 64 usage, 70 an
+internal error. A crash must never exit 1, which would read as a
 convention failure, so main() maps any unexpected exception to 70.
 """
 
@@ -61,16 +82,41 @@ EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_OBTAIN = 2
 EXIT_INPUT = 3
+EXIT_NOT_CHECKED = 4
 EXIT_USAGE = 64
 EXIT_INTERNAL = 70
 
-PACKAGE_RE = re.compile(r"^@anthropic-ai/claude-code-[a-z0-9][a-z0-9-]*$")
+# A convention's result, as printed.
+OK = "ok"
+FAILED = "FAIL"
+NOT_CHECKED = "not checked"
+
+EXECUTABLE = "executable"
+TYPES = "types"
+# The two sources a convention can name, in the order they are printed, each
+# with the packages it may come from.
+SOURCES = {
+    EXECUTABLE: re.compile(r"^@anthropic-ai/claude-code-[a-z0-9][a-z0-9-]*$"),
+    TYPES: re.compile(r"^@anthropic-ai/claude-agent-sdk$"),
+}
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 MEMBER_RE = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
 SLUG_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 # A probe with no anchor passes on the token appearing anywhere, so the token
 # has to be distinctive on its own (CLAUDE_CODE_SESSION_ID is 22 bytes).
 MIN_UNANCHORED_TOKEN = 12
-MAX_WINDOW = 1_000_000
+# The widest window a probe may have. It is the widest one in use, so a window
+# can't be widened past it without a change here that a reviewer sees.
+MAX_WINDOW = 1_000
+# The farthest a block's end is looked for. BaseHookInput, the longest one
+# probed, is about 2,200 bytes in the 2.1.358 types.
+MAX_BLOCK = 100_000
+# Whether an executable holds JavaScript source text: minified source is full
+# of arrow functions with a body. Measured: 23,557 in 2.1.316 and 28,876 in
+# 2.1.337, against 33 to 45 in the releases without source text, 2.1.339,
+# 2.1.347 and four platforms of 2.1.358.
+SOURCE_MARK = b"=>{"
+MIN_SOURCE_MARKS = 1_000
 # Bounds the work one probe can cost on a pathological bundle.
 MAX_ANCHOR_HITS = 100_000
 CHUNK = 1 << 20
@@ -115,19 +161,27 @@ def _load_expectations(path):
         raise InputError("not readable JSON: %s" % e)
 
     _require(isinstance(data, dict), "top level must be an object")
-    _require(data.get("schema") == 1, "schema must be 1")
-    package = data.get("package")
+    _require(data.get("schema") == 2, "schema must be 2")
+    sources = data.get("sources")
     _require(
-        isinstance(package, str) and PACKAGE_RE.match(package),
-        "package must be an @anthropic-ai/claude-code-<platform> name",
+        isinstance(sources, dict) and set(sources) == set(SOURCES),
+        "sources must be an object with exactly: %s" % ", ".join(SOURCES),
     )
-    member = data.get("member")
-    _require(
-        isinstance(member, str)
-        and MEMBER_RE.match(member)
-        and ".." not in member.split("/"),
-        "member must be a relative path with no '..' component",
-    )
+    for kind, package_re in SOURCES.items():
+        where = "sources.%s" % kind
+        _require(isinstance(sources[kind], dict), where + " must be an object")
+        package = sources[kind].get("package")
+        _require(
+            isinstance(package, str) and package_re.match(package),
+            where + ".package must match %s" % package_re.pattern,
+        )
+        member = sources[kind].get("member")
+        _require(
+            isinstance(member, str)
+            and MEMBER_RE.match(member)
+            and ".." not in member.split("/"),
+            where + ".member must be a relative path with no '..' component",
+        )
     conventions = data.get("conventions")
     _require(
         isinstance(conventions, list) and conventions,
@@ -145,6 +199,22 @@ def _load_expectations(path):
         )
         _require(slug not in seen, where + ".slug %r is repeated" % slug)
         seen.add(slug)
+        _require(
+            isinstance(conv.get("source"), str) and conv["source"] in SOURCES,
+            where + ".source must be one of: %s" % ", ".join(SOURCES),
+        )
+        if "gone" in conv:
+            # Names whose absence means something without source text, and why
+            # these and no others.
+            gone = conv["gone"]
+            _require(
+                isinstance(gone, dict)
+                and isinstance(gone.get("names"), list)
+                and gone["names"]
+                and all(_nonempty_str(name) for name in gone["names"])
+                and _nonempty_str(gone.get("why")),
+                where + ".gone must hold a non-empty list of names and why",
+            )
         demo = conv.get("demo")
         _require(isinstance(demo, dict), where + ".demo must be an object")
         dfrom, dto = demo.get("from"), demo.get("to")
@@ -181,6 +251,12 @@ def _load_expectations(path):
                     % MIN_UNANCHORED_TOKEN,
                 )
                 _require("window" not in probe, pw + ".window needs an anchor")
+                _require("end" not in probe, pw + ".end needs an anchor")
+            elif "end" in probe:
+                # The token has to stand inside the block the anchor opens.
+                _require(_nonempty_str(anchor), pw + ".anchor must be a string or null")
+                _require(_nonempty_str(probe["end"]), pw + ".end must be a string")
+                _require("window" not in probe, pw + " takes a window or an end, not both")
             else:
                 _require(_nonempty_str(anchor), pw + ".anchor must be a string or null")
                 window = probe.get("window")
@@ -274,6 +350,47 @@ def integrity(path):
     return "sha512-" + base64.b64encode(digest.digest()).decode("ascii")
 
 
+def _version_key(version):
+    return tuple(int(part) for part in version.split("."))
+
+
+def types_version(path, release):
+    """The newest SDK version whose registry record names `release`."""
+    try:
+        with open(path, "rb") as f:
+            records = json.loads(f.read().decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as e:
+        raise ObtainError("the registry's answer could not be read: %s" % e)
+    # npm prints one object, not a list, when a single version matches.
+    if isinstance(records, dict):
+        records = [records]
+    if not isinstance(records, list):
+        raise ObtainError("the registry's answer is not a list of versions")
+    versions = [
+        r["version"]
+        for r in records
+        if isinstance(r, dict)
+        and r.get("claudeCodeVersion") == release
+        and isinstance(r.get("version"), str)
+        and VERSION_RE.match(r["version"])
+    ]
+    if not versions:
+        raise ObtainError("no version names Claude Code %s in claudeCodeVersion" % release)
+    return max(versions, key=_version_key)
+
+
+def types_release(path):
+    """The Claude Code version an SDK package.json says it belongs to."""
+    try:
+        with open(path, "rb") as f:
+            release = json.loads(f.read().decode("utf-8")).get("claudeCodeVersion")
+    except (OSError, UnicodeDecodeError, ValueError, AttributeError) as e:
+        raise ObtainError("its package.json could not be read: %s" % e)
+    if not (isinstance(release, str) and VERSION_RE.match(release)):
+        raise ObtainError("its package.json names no Claude Code version")
+    return release
+
+
 def find_all(m, needle, limit=None):
     hits = []
     i = m.find(needle)
@@ -303,15 +420,26 @@ def evaluate(m, probe, anchor_cache):
     token = probe["token"].encode()
     anchor = probe.get("anchor")
     if anchor is None:
-        return None if m.find(token) != -1 else "not_found"
+        # The name has to stand by itself: CLAUDE_CODE_SESSION_ID is also the
+        # beginning of CLAUDE_CODE_SESSION_IDENTITY_TOKEN.
+        alone = rb"(?<![A-Za-z0-9_])" + re.escape(token) + rb"(?![A-Za-z0-9_])"
+        return None if re.search(alone, m) else "not_found"
     if anchor not in anchor_cache:
         anchor_cache[anchor] = find_all(m, anchor.encode(), MAX_ANCHOR_HITS)
     hits = anchor_cache[anchor]
     if not hits:
         return "anchor_missing"
-    window = probe["window"]
     alen = len(anchor.encode())
     size = len(m)
+    if "end" in probe:
+        end = probe["end"].encode()
+        for a in hits:
+            start = a + alen
+            stop = m.find(end, start, min(size, start + MAX_BLOCK))
+            if stop != -1 and m.find(token, start, stop) != -1:
+                return None
+        return "not_inside"
+    window = probe["window"]
     for a in hits:
         lo = max(0, a - window)
         hi = min(size, a + alen + window)
@@ -320,115 +448,244 @@ def evaluate(m, probe, anchor_cache):
     return "not_near"
 
 
-def scan(data, evidence, alter):
-    alter_conv = find_convention(data, alter) if alter else None
+def has_source_text(m):
+    """Whether an executable holds JavaScript source text to probe."""
+    return len(find_all(m, SOURCE_MARK, MIN_SOURCE_MARKS)) >= MIN_SOURCE_MARKS
+
+
+def open_evidence(path, what, writable):
+    """Maps the file at `path`; a private, writable copy when asked."""
     try:
-        with open(evidence, "rb") as f:
+        with open(path, "rb") as f:
             if os.fstat(f.fileno()).st_size == 0:
-                raise ObtainError("the executable is empty")
+                raise ObtainError("the %s file is empty" % what)
             # ACCESS_COPY is a private mapping: a demonstration mutation
             # dirties only the pages it touches, in memory, and never reaches
             # the file. Without --alter nothing is written at all.
-            access = mmap.ACCESS_COPY if alter_conv else mmap.ACCESS_READ
-            m = mmap.mmap(f.fileno(), 0, access=access)
+            access = mmap.ACCESS_COPY if writable else mmap.ACCESS_READ
+            return mmap.mmap(f.fileno(), 0, access=access)
     except OSError as e:
-        raise ObtainError("the executable could not be read: %s" % e)
+        raise ObtainError("the %s file could not be read: %s" % (what, e))
 
+
+def scan(data, paths, alter):
+    alter_conv = find_convention(data, alter) if alter else None
+    if alter_conv and alter_conv["source"] not in paths:
+        raise UsageError("--alter %s needs the %s file" % (alter, alter_conv["source"]))
+    evidence = {}
     try:
+        for kind, path in paths.items():
+            altered = alter_conv is not None and alter_conv["source"] == kind
+            evidence[kind] = open_evidence(path, kind, altered)
         if alter_conv:
             demo = alter_conv["demo"]
-            count = apply_demo(m, demo)
+            count = apply_demo(evidence[alter_conv["source"]], demo)
             print(
                 "altering %s: %s -> %s (%d occurrences)"
                 % (alter_conv["name"], demo["from"], demo["to"], count)
             )
-        fail_lines, results = check(data, m)
+        lines, results = check(data, evidence)
     finally:
-        m.close()
+        for m in evidence.values():
+            m.close()
 
-    for line in fail_lines:
+    for line in lines:
         print(line)
-    for name, ok in results:
-        print("%s: %s" % (name, "ok" if ok else "FAIL"))
-    return EXIT_OK if all(ok for _, ok in results) else EXIT_FAIL
+    for name, result in results:
+        print("%s: %s" % (name, result))
+    outcomes = dict(results)
+    if alter_conv and outcomes[alter_conv["name"]] == NOT_CHECKED:
+        # Nothing was shown, so this must not read as a demonstration.
+        raise UsageError(
+            "--alter %s shows nothing here: %s is not checked on this release"
+            % (alter, alter_conv["name"])
+        )
+    if FAILED in outcomes.values():
+        return EXIT_FAIL
+    return EXIT_NOT_CHECKED if NOT_CHECKED in outcomes.values() else EXIT_OK
 
 
-def check(data, buf):
-    """Evaluates every probe of every convention against `buf`.
+def check(data, evidence):
+    """Evaluates every probe of every convention against its source.
 
-    Returns the FAIL lines and a (convention name, ok) pair per convention,
-    in file order. Every convention is evaluated, so one break never hides
-    another. `buf` is a map or a bytes-like object; it is only searched.
+    `evidence` maps a source's name to a map or a bytes-like object, which is
+    only searched. Returns the FAIL and NOT CHECKED lines, and a (convention
+    name, result) pair per convention, in file order. Every convention is
+    evaluated, so one break never hides another.
+
+    A probe in an executable without source text is not evaluated, whether it
+    would pass or not: neither answer would mean anything.
     """
-    anchor_cache = {}
-    fail_lines = []
+    caches = {kind: {} for kind in evidence}
+    source_text = EXECUTABLE in evidence and has_source_text(evidence[EXECUTABLE])
+    lines = []
     results = []
     for conv in data["conventions"]:
-        ok = True
-        reported_anchors = set()
+        kind = conv["source"]
         name = conv["name"]
+        if kind not in evidence:
+            lines.append("NOT CHECKED %s: no %s file was given" % (name, kind))
+            results.append((name, NOT_CHECKED))
+            continue
+        result = OK
+        skipped = False
+        reported_anchors = set()
         for probe in conv["probes"]:
-            reason = evaluate(buf, probe, anchor_cache)
+            if kind == EXECUTABLE and not source_text:
+                skipped = True
+                continue
+            reason = evaluate(evidence[kind], probe, caches[kind])
             if reason is None:
                 continue
-            ok = False
+            result = FAILED
             if reason == "anchor_missing":
                 # One line per missing anchor, not per probe that uses it.
                 if probe["anchor"] not in reported_anchors:
                     reported_anchors.add(probe["anchor"])
-                    fail_lines.append('FAIL %s: anchor "%s" not found' % (name, probe["anchor"]))
+                    lines.append('FAIL %s: anchor "%s" not found' % (name, probe["anchor"]))
             elif reason == "not_near":
-                fail_lines.append(
+                lines.append(
                     'FAIL %s: %s not found within %d bytes of "%s"'
                     % (name, probe["item"], probe["window"], probe["anchor"])
                 )
+            elif reason == "not_inside":
+                lines.append(
+                    'FAIL %s: %s not found inside "%s"' % (name, probe["item"], probe["anchor"])
+                )
             else:
-                fail_lines.append("FAIL %s: %s not found" % (name, probe["item"]))
-        results.append((name, ok))
-    return fail_lines, results
+                lines.append("FAIL %s: %s not found" % (name, probe["item"]))
+        if skipped:
+            for lost in conv.get("gone", {"names": []})["names"]:
+                if evidence[kind].find(lost.encode(), 0) == -1:
+                    result = FAILED
+                    lines.append("FAIL %s: %s is gone from the executable" % (name, lost))
+            lines.append(
+                "NOT CHECKED %s: the executable holds no JavaScript source text to look in" % name
+            )
+            if result == OK:
+                result = NOT_CHECKED
+        results.append((name, result))
+    return lines, results
 
 
-def synthetic_evidence(data):
+def synthetic_evidence(data, source_text=True, unrelated=False):
     """Evidence built from the expectations alone: every probe passes on it.
 
     Each probe contributes its anchor directly followed by its token (or the
-    token alone when it has no anchor), so a token sits within any window of
-    at least its own length. Probes are separated by newlines, which no
-    anchor or token in the file needs.
+    token alone when it has no anchor) and its end, so a token sits within any
+    window of at least its own length. Probes are separated by newlines.
+
+    Without `source_text` the executable lacks the marks of source text and is
+    the same otherwise. With `unrelated` each anchored token stands outside its
+    window, or behind the end of its block, with nothing else near it.
     """
-    parts = []
+    parts = {kind: [] for kind in SOURCES}
+    if source_text:
+        parts[EXECUTABLE].append(SOURCE_MARK * MIN_SOURCE_MARKS)
+    gap = b"~" * (MAX_WINDOW + 1) if unrelated else b""
     for conv in data["conventions"]:
         for probe in conv["probes"]:
-            if probe.get("anchor") is not None:
-                parts.append(probe["anchor"].encode())
-            parts.append(probe["token"].encode())
-    return b"\n".join(parts) + b"\n"
+            token = probe["token"].encode()
+            anchor = (probe.get("anchor") or "").encode()
+            end = probe.get("end", "").encode()
+            if unrelated:
+                parts[conv["source"]].append(anchor + end + gap + token + gap)
+            else:
+                parts[conv["source"]].append(anchor + b"\n" + token + end)
+    return {kind: b"\n".join(chunks) + b"\n" for kind, chunks in parts.items()}
 
 
 def self_test(data):
-    """Checks that the probes pass on synthetic evidence and that each
-    convention's demonstration mutation makes that convention fail."""
-    base = synthetic_evidence(data)
-    fail_lines, results = check(data, base)
+    """Checks that the probes pass on synthetic evidence, that each
+    convention's demonstration mutation makes that convention fail, and the
+    planted cases the module docstring lists."""
     caught_all = True
-    if all(ok for _, ok in results):
-        print("self-test: unaltered evidence: every convention ok")
-    else:
-        caught_all = False
-        for line in fail_lines:
-            print("self-test: unaltered evidence: %s" % line)
-    for conv in data["conventions"]:
-        buf = bytearray(base)
-        count = apply_demo(buf, conv["demo"])
-        _, results = check(data, buf)
-        failed = [name for name, ok in results if not ok]
-        if conv["name"] in failed:
-            print("self-test: --alter %s: %s FAIL, as expected" % (conv["slug"], conv["name"]))
-        else:
+
+    def expect(holds, label, lines=()):
+        nonlocal caught_all
+        print("self-test: %s%s" % (label, "" if holds else ": NOT SO"))
+        if not holds:
             caught_all = False
-            print(
-                "self-test: --alter %s left %s passing (%d occurrences of %s rewritten)"
-                % (conv["slug"], conv["name"], count, conv["demo"]["from"])
+            for line in lines:
+                print("self-test:   %s" % line)
+
+    base = synthetic_evidence(data)
+    lines, results = check(data, base)
+    expect(all(r == OK for _, r in results), "unaltered evidence: every convention ok", lines)
+
+    def altered(evidence, conv):
+        buf = bytearray(evidence[conv["source"]])
+        apply_demo(buf, conv["demo"])
+        return check(data, {**evidence, conv["source"]: buf})
+
+    for conv in data["conventions"]:
+        lines, results = altered(base, conv)
+        expect(
+            dict(results)[conv["name"]] == FAILED,
+            "--alter %s: %s FAIL, as expected" % (conv["slug"], conv["name"]),
+            lines,
+        )
+
+    # The right words in an unrelated place: every anchored probe fails, each
+    # by itself.
+    lines, _ = check(data, synthetic_evidence(data, unrelated=True))
+    anchored = [
+        "FAIL %s: %s not found" % (conv["name"], probe["item"])
+        for conv in data["conventions"]
+        for probe in conv["probes"]
+        if probe.get("anchor") is not None
+    ]
+    passed = [want for want in anchored if not any(line.startswith(want) for line in lines)]
+    expect(not passed, "every token in an unrelated place: each probe FAIL, as expected", passed)
+
+    # A name without an anchor that stands only inside a longer one.
+    for conv in data["conventions"]:
+        for probe in conv["probes"]:
+            if probe.get("anchor") is None:
+                token = probe["token"].encode()
+                buf = base[conv["source"]].replace(token, token + b"ENTITY")
+                lines, results = check(data, {**base, conv["source"]: buf})
+                expect(
+                    dict(results)[conv["name"]] == FAILED,
+                    "%s only inside a longer name: %s FAIL, as expected"
+                    % (probe["item"], conv["name"]),
+                    lines,
+                )
+
+    # No source text: not checked in the executable, though every anchor and
+    # token is there, and unchanged in the types.
+    compiled = synthetic_evidence(data, source_text=False)
+    lines, results = check(data, compiled)
+    needs_text = {
+        conv["name"]
+        for conv in data["conventions"]
+        if conv["source"] == EXECUTABLE
+    }
+    expect(
+        all(r == (NOT_CHECKED if name in needs_text else OK) for name, r in results),
+        "no source text: %s not checked, the rest ok" % ", ".join(sorted(needs_text)),
+        lines,
+    )
+
+    for conv in data["conventions"]:
+        for lost in conv.get("gone", {"names": []})["names"]:
+            name = lost.encode()
+            buf = compiled[conv["source"]].replace(name, b"~" * len(name))
+            lines, results = check(data, {**compiled, conv["source"]: buf})
+            expect(
+                dict(results)[conv["name"]] == FAILED,
+                "no source text, %s gone: %s FAIL, as expected" % (lost, conv["name"]),
+                lines,
+            )
+
+    # A loss in the types still fails there.
+    for conv in data["conventions"]:
+        if conv["name"] not in needs_text:
+            lines, results = altered(compiled, conv)
+            expect(
+                dict(results)[conv["name"]] == FAILED,
+                "no source text, --alter %s: %s FAIL, as expected" % (conv["slug"], conv["name"]),
+                lines,
             )
     print("self-test: %s" % ("ok" if caught_all else "FAIL"))
     return EXIT_OK if caught_all else EXIT_FAIL
@@ -446,7 +703,8 @@ def _pop_alter(args):
 def run(argv):
     if not argv:
         raise UsageError(
-            "expected a subcommand: expectations, extract, integrity, scan or self-test"
+            "expected a subcommand: expectations, extract, integrity, types-version,"
+            " types-release, scan or self-test"
         )
     cmd, args = argv[0], argv[1:]
     if cmd == "expectations":
@@ -456,8 +714,9 @@ def run(argv):
         data = load_expectations(args[0])
         if alter is not None:
             find_convention(data, alter)
-        print(data["package"])
-        print(data["member"])
+        for kind in SOURCES:
+            print(data["sources"][kind]["package"])
+            print(data["sources"][kind]["member"])
         return EXIT_OK
     if cmd == "extract":
         if len(args) != 4 or not args[3].isdigit():
@@ -469,12 +728,27 @@ def run(argv):
             raise UsageError("integrity <file>")
         print(integrity(args[0]))
         return EXIT_OK
+    if cmd == "types-version":
+        if len(args) != 2:
+            raise UsageError("types-version <registry-json> <version>")
+        print(types_version(args[0], args[1]))
+        return EXIT_OK
+    if cmd == "types-release":
+        if len(args) != 1:
+            raise UsageError("types-release <package.json>")
+        print(types_release(args[0]))
+        return EXIT_OK
     if cmd == "scan":
         args, alter = _pop_alter(args)
-        if len(args) != 2:
-            raise UsageError("scan <file> <evidence> [--alter <slug>]")
-        data = load_expectations(args[0])
-        return scan(data, args[1], alter)
+        paths = {}
+        for arg in args[1:]:
+            kind, eq, path = arg.partition("=")
+            if kind not in SOURCES or not eq or not path or kind in paths:
+                raise UsageError("not a source: %r" % arg)
+            paths[kind] = path
+        if EXECUTABLE not in paths:
+            raise UsageError("scan <file> executable=<path> [types=<path>] [--alter <slug>]")
+        return scan(load_expectations(args[0]), paths, alter)
     if cmd == "self-test":
         if len(args) != 1:
             raise UsageError("self-test <file>")
