@@ -803,7 +803,10 @@ it. `koto decisions answer` reads the question through the local store by the as
 name, refuses with `decision_not_found` when it isn't there and with `invalid_decision` (field
 `id`) when it isn't an `escalate`, has an untyped recipient or doesn't read `in-effect`, and
 refuses an answer `--in` the asking session and a person's answer that fails the checks below,
-all before any write. A file in the asker's decision directory whose name isn't a decision id is passed over. An answer read back in `koto/decisions/` is unreadable,
+all before any write. Under the cloud backend a person's answer is recorded only in the koto
+home where the asking session runs: `src/cli/answer_place.rs` finds that out before the
+question is read, since the copy here may be old, and refuses with `session_elsewhere` or
+`session_place_unread`. A file in the asker's decision directory whose name isn't a decision id is passed over. An answer read back in `koto/decisions/` is unreadable,
 and a `reverse` aimed at one is refused with the reason `reverses_answer`.
 
 **Open, computed at read time.** The store index groups every `answer`, whatever its outcome, by
@@ -1010,7 +1013,8 @@ holding it: it closes the question only when that session is the current address
 refuses what would read as not counted: a session's answer while the question waits on a person
 (field `by`) or from a session that isn't the addressee (field `in`), and any session entry aimed
 at a closed question (field `id`, naming the entry in effect). A person's `answered` answer is
-taken whenever the question is in effect, since it outranks whatever closed it. `--outcome
+taken whenever the question is in effect, since it outranks whatever closed it, but only in the
+koto home where the asking session runs. `--outcome
 withdrawn` needs `--reason`; `--outcome settled` needs `--text` and is refused for a need (field
 `outcome`) and for missing evidence (field `basis`); either is refused for a person decider (field
 `by`) and outside the raiser and its successors (field `in`). The check and the write are separate

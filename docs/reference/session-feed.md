@@ -1249,6 +1249,22 @@ Every event record shares a common outer envelope. The payload fields vary by ty
 | `timestamp` | string | Yes | RFC 3339 UTC timestamp with millisecond precision. |
 | `type` | string | Yes | Event type string (see event catalogue below). |
 | `payload` | object | Yes | Type-specific payload fields (see event catalogue). |
+| `home_id` | string | No | The [id of the koto home](../guides/cli-usage.md#the-koto-homes-id) that wrote the step. Only on a step, and absent when an older koto wrote it or the home's id couldn't be used. |
+| `home_machine` | string | No | That machine's name, for a person to read. Only beside `home_id`, and it decides nothing. |
+
+A step is a line that starts, imports, replaces or carries on the session, or opens its anchor:
+`workflow_initialized`, `session_imported`, `session_absorbed`, `anchor_started`, `transitioned`,
+`directed_transition`, `rewound`, `evidence_submitted`, `gate_evaluated`,
+`default_action_executed` and `instructions_delivered`. An
+`evidence_submitted` line whose `state` starts with `request_store.` isn't one. No other line
+carries the two fields. The session runs in the koto home that wrote its last step: go by that
+step alone, since an id on an earlier one is out of date when the last has none. koto goes by it
+before it records a person's answer: `koto decisions answer` is refused with `session_elsewhere`
+when the session runs in another koto home, and with `session_place_unread` when koto can't tell
+(see [where a person's answer is recorded](../guides/cli-usage.md#where-a-persons-answer-is-recorded)).
+An answer to a session of a shared store needs that store's settings; with others it's refused
+with `store_mismatch`.
+An older koto ignores both fields.
 
 ## Reader Guarantees
 
@@ -3141,7 +3157,9 @@ are suppressed to prevent log bloat.
 
 Appended to an anchor (a session whose header has `kind: "anchor"`) by every
 `koto session anchor open`, whether the call created the anchor or continued
-it. A created anchor carries it among its initial events.
+it. A created anchor carries it among its initial events. It's a step, so its
+line has `home_id` and `home_machine` when the koto home has an id; the open
+makes none.
 
 ```json
 {

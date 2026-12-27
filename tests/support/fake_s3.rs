@@ -24,6 +24,8 @@
 //! been handled, the way another writer racing the command would.
 //! [`FakeS3::set_latency`] holds every reply for a fixed time, so a test can
 //! see what a command's round trips cost against a distant bucket.
+//! [`FakeS3::set_speed`] sends every body at a fixed speed, as a slow line
+//! would.
 //! [`FakeS3::hold`] holds one request's reply after handling it, so a test
 //! can stop the command waiting on it at that exact point.
 //! [`FakeS3::stall`] holds every matching request's reply, so a request
@@ -205,6 +207,8 @@ struct State {
     stalls: Vec<Hold>,
     gathers: Vec<Gather>,
     latency: Duration,
+    /// Bytes per second of a reply's body, when it's limited.
+    speed: Option<u64>,
     /// How the answers to a GET of a key are changed.
     flaws: Vec<(String, Flaw)>,
     /// The prefixes whose listings end at the first page, and whether that
@@ -542,6 +546,11 @@ impl FakeS3 {
     pub fn set_latency(&self, latency: Duration) {
         lock(&self.state).latency = latency;
     }
+
+    /// Send every reply's body at `bytes_per_second`.
+    pub fn set_speed(&self, bytes_per_second: u64) {
+        lock(&self.state).speed = Some(bytes_per_second);
+    }
 }
 
 // -- a key that changes, or starts to fail, at a chosen request --
@@ -851,7 +860,8 @@ fn serve(stream: TcpStream, id: &str, bucket: &str, state: &Mutex<State>) {
         thread::sleep(latency);
     }
     let flaws = flaws_of(&req, bucket, state);
-    let sent = write_reply(stream, &req.method, &reply, &flaws);
+    let speed = lock(state).speed;
+    let sent = write_reply(stream, &req.method, &reply, &flaws, speed);
     let mut st = lock(state);
     if let Some(r) = st.requests.iter_mut().find(|r| r.seq == seq) {
         r.body_sent = sent;
@@ -1336,7 +1346,13 @@ fn xml_escape(s: &str) -> String {
 
 /// Write `reply`, changed as `flaws` says, and close the connection. Returns
 /// how many body bytes went out before the body ended or the client hung up.
-fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply, flaws: &[Flaw]) -> usize {
+fn write_reply(
+    mut stream: TcpStream,
+    method: &str,
+    reply: &Reply,
+    flaws: &[Flaw],
+    speed: Option<u64>,
+) -> usize {
     let reason = match reply.status {
         200 => "OK",
         204 => "No Content",
@@ -1384,6 +1400,9 @@ fn write_reply(mut stream: TcpStream, method: &str, reply: &Reply, flaws: &[Flaw
         } else {
             chunk.to_vec()
         };
+        if let Some(speed) = speed {
+            thread::sleep(Duration::from_secs_f64(chunk.len() as f64 / speed as f64));
+        }
         if stream.write_all(&framed).is_err() {
             break;
         }

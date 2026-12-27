@@ -1,3 +1,4 @@
+mod answer_place;
 pub mod batch;
 pub mod batch_error;
 pub mod batch_view;
@@ -775,8 +776,10 @@ pub enum SessionCommand {
     /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
     /// JSON. Refused when the id file is in order or koto can't open it,
     /// unless `--replace` is given, and always when the home has no id yet:
-    /// the next question raised in it makes one. Questions already raised
-    /// keep the id they were raised with.
+    /// the next `koto init`, `koto next`, `koto rewind`, `koto session
+    /// import` or question raised in it makes one. Questions already raised
+    /// keep the id they were raised with, and so do the steps already in a
+    /// session's log.
     NewHomeId {
         /// Also replace an id whose file is in order or can't be opened:
         /// for a copy koto can't notice, such as one made on the same
@@ -3210,6 +3213,7 @@ fn mark_write_target(command: &Command) {
 }
 
 fn run_command(app: App) -> Result<()> {
+    let started = std::time::Instant::now();
     // A run of an old form is recorded before anything can refuse it: a
     // refused run still says something runs the form.
     old_forms::note(&app.command);
@@ -3261,6 +3265,9 @@ fn run_command(app: App) -> Result<()> {
     if !excepted {
         store_guard::refuse_if_store_mismatch(&app.command);
     }
+    // A person's answer for a session that runs in another koto home is
+    // refused before anything looks at the question or writes anything.
+    answer_place::refuse_if_elsewhere(&app.command, started);
     // A build below the bucket's version floor is refused before it writes
     // anything, here or in the bucket.
     session_floor::refuse_if_below_floor(&app.command);
@@ -3322,6 +3329,18 @@ fn run_command(app: App) -> Result<()> {
     };
     if skip {
         crate::session::fleet::skip_ensure();
+    }
+    // A step written to a session's log names this koto home. The commands
+    // that start a session or carry one on make the home's id for it; the
+    // others write the one there is.
+    match &app.command {
+        Command::Init { .. }
+        | Command::Next { .. }
+        | Command::Rewind { .. }
+        | Command::Session {
+            subcommand: SessionCommand::Import { .. },
+        } => crate::engine::step_home::make_ids(),
+        _ => crate::engine::step_home::write_ids(),
     }
     match app.command {
         Command::RunAction { session, run_id } => {
