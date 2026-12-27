@@ -24,6 +24,7 @@ on stderr shows that remote rows were left out.
 | `k`, Up | Focus the previous session. When nothing is focused, focus the highlighted row |
 | Enter | Open the focused (or highlighted) session's detail pane. Its data loads straight away, except on the Session tab (see "How it loads") |
 | Esc | Return to the list |
+| `l`, Right, `h`, Left | Expand (`l`, Right) or collapse (`h`, Left) the focused session's child sessions. Once a top-level session is open, Enter switches between the two |
 | `j`, `k`, Down, Up on the Session tab | Once a session is open, walk its context keys instead of the sessions |
 | PageDown, PageUp on the Session tab | Once a session is open, move ten context keys |
 | Tab | Switch to the next tab |
