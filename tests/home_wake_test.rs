@@ -1117,9 +1117,11 @@ fn a_pull_leaves_no_line_for_a_question() {
     h.ok_on(2, &["status", "w"]);
     let id = h.raise("w", "m");
     assert_eq!(h.lines_on(1).last(), Some(&question(h.named("w"))));
-    h.ok_on(2, &["status", "w"]);
     h.ok_on(2, &["decisions", "show", "w", &id]);
-    h.ok_on(2, &["decisions", "list", "w", "--format", "v1"]);
+    // Reads leave a question's file in the bucket; this takes all of `w`.
+    h.ok_on(2, &["session", "resolve", "w", "--keep", "remote"]);
+    let pulled = h.session_file(2, "w", &format!("ctx/koto/decisions/{id}"));
+    assert!(pulled.exists(), "the question came");
     assert_eq!(h.lines_on(2), [] as [Value; 0]);
 }
 
