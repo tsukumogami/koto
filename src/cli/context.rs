@@ -8,12 +8,15 @@ use crate::cache::sha256_hex;
 use crate::engine::persistence::derive_state_from_log;
 use crate::engine::types::{now_iso8601, Event, EventPayload};
 use crate::session::context::ContextStore;
+use crate::session::context_event::ContextEventFailed;
 use crate::session::context_log::{self, ContextReadRecord, READER_CLI, WRITER_AGENT};
 use crate::session::SessionBackend;
 
 /// Read content from stdin and store it under the given key with writer
 /// `agent`, then emit a `context_added` event naming that writer to the
-/// session log. A failed append fails the command, as it always has.
+/// session log. A failed append fails the command with a
+/// [`ContextEventFailed`], which says that the content is stored and what
+/// became of the event.
 ///
 /// When `from_file` is provided, reads from that path instead of stdin.
 ///
@@ -74,12 +77,20 @@ pub fn handle_add(
     // bucket doesn't confirm fails the command, naming the key, and returns
     // before the `context_added`, so the bucket's log never names a key its
     // manifest leaves out (koto#646).
-    backend.add_context_locked(
-        session,
-        &mut || store.add_confirmed(session, key, &content, WRITER_AGENT),
-        &event,
-        &now_iso8601(),
-    )
+    backend
+        .add_context_locked(
+            session,
+            &mut || store.add_confirmed(session, key, &content, WRITER_AGENT),
+            &event,
+            &now_iso8601(),
+        )
+        .inspect_err(|e| {
+            // The error says what of the add is there, so what the session owes
+            // the bucket doesn't take its place.
+            if e.is::<ContextEventFailed>() {
+                crate::session::store_context::error_names_own_writes();
+            }
+        })
 }
 
 /// The log of `session`, read for a `koto context get` or `exists` of `key`

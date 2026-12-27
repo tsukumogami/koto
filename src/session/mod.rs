@@ -4,6 +4,7 @@ pub mod batch;
 pub mod chain_source;
 pub mod cloud;
 pub mod context;
+pub mod context_event;
 pub mod context_log;
 pub mod continued_by;
 pub mod continues_bucket;
