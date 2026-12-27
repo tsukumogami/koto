@@ -41,7 +41,8 @@ small remote reads: the migration check, and the remote manifest that tells it
 which keys exist only in the cloud (see "How it loads" for what that costs).
 
 For a session on another machine, the tab shows only the facts the bucket holds
-about it, and says that its context keys and history live on that machine. The rest of this section is about this machine's sessions.
+about it, and says that its context keys and history live on that machine. The
+rest of this section is about this machine's sessions.
 
 The top block lists the session's state, directive, anchor (the directory it
 was created in), execution directory, store origin, intent, template, session
