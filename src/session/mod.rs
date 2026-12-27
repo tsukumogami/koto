@@ -1422,6 +1422,19 @@ impl Backend {
         }
     }
 
+    /// Cut the unfinished last line off `id`'s log and leave its mark, for
+    /// `koto session flush`; `None` when it has none. The cloud backend looks
+    /// at the bucket's copy first.
+    pub fn cut_unfinished_line(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::engine::persistence::TailCut>> {
+        match self {
+            Backend::Local(b) => b.cut_unfinished_line(id),
+            Backend::Cloud(b) => b.cut_unfinished_line(id),
+        }
+    }
+
     /// The local directory sessions are stored under.
     ///
     /// Both variants have one: `CloudBackend` keeps a `LocalBackend` for

@@ -25,12 +25,12 @@ pub use append::{
     append_header, append_header_line, append_supersede_fence, fsync_wake_preconditions,
     hold_log_lock, idempotency_hash, replace_log_bytes, serialize_header_line, session_superseded,
     state_log_busy, superseded_at, superseded_fields, with_held_log_lock, with_log_replace_lock,
-    AppendOutcome, FenceOutcome, HeldLogLock, SessionSupersededError, StateLogBusy,
+    AppendOutcome, FenceOutcome, HeldLogLock, SessionSupersededError, StateLogBusy, TailCut,
     APPEND_LOCK_FILE, FENCE_LOCK_WAIT, LOG_REPLACE_LOCK_WAIT,
 };
 pub(crate) use append::{
-    append_event_tracked, append_event_tracked_held, hold_log_lock_blocking, rewrite_log_header,
-    AppendFailed, CommitInfo, LogLeft,
+    append_event_tracked, append_event_tracked_held, cut_unfinished_line, has_unfinished_line,
+    hold_log_lock_blocking, rewrite_log_header, AppendFailed, CommitInfo, LogLeft,
 };
 #[cfg(all(test, unix))]
 pub(crate) use append::{hold_append_lock, hold_append_lock_for};

@@ -4100,8 +4100,17 @@ fn run_command(app: App) -> Result<()> {
                     // batch, what earlier commands left owed, and the
                     // optional classes. While anything at all is still owed
                     // the flush fails, exit 3, naming it.
+                    //
+                    // An unfinished last line of the log is cut between the
+                    // batch, whose push leaves it out, and the settle, which
+                    // sends the log with the cut's mark. A cut that fails
+                    // doesn't keep the whole lines from going up.
                     let owed_before = backend.owed(&name);
                     let was_open = backend.flush_window(&name);
+                    let cut = match &was_open {
+                        Ok(_) => backend.cut_unfinished_line(&name),
+                        Err(_) => Ok(None),
+                    };
                     let settled = match &was_open {
                         Ok(_) => backend.settle_owed(&name),
                         Err(_) => Ok(()),
@@ -4110,22 +4119,30 @@ fn run_command(app: App) -> Result<()> {
                         backend.settle_optional(&name);
                     }
                     let left = backend.owed(&name);
-                    let failed = was_open.as_ref().err().or(settled.as_ref().err());
+                    let failed = was_open
+                        .as_ref()
+                        .err()
+                        .or(cut.as_ref().err())
+                        .or(settled.as_ref().err());
                     if !left.is_empty() {
-                        write_contract::exit_owed(&backend, &name, failed, &left);
+                        let cut = cut.as_ref().ok().copied().flatten();
+                        write_contract::exit_owed(&backend, &name, failed, cut, &left);
                     }
                     // A refusal that left nothing owed (the session
                     // imported elsewhere, say) is reported as it is.
                     let was_open = was_open?;
+                    let cut = cut?;
                     settled?;
-                    let flushed = was_open || !owed_before.is_empty();
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "name": name,
-                            "flushed": flushed
-                        }))?
-                    );
+                    let pushed_cut =
+                        cut.is_some() && matches!(backend, crate::session::Backend::Cloud(_));
+                    let mut answer = serde_json::json!({
+                        "name": name,
+                        "flushed": was_open || !owed_before.is_empty() || pushed_cut
+                    });
+                    if let Some(cut) = cut {
+                        answer["tail_cut"] = serde_json::to_value(cut)?;
+                    }
+                    println!("{answer}");
                     Ok(())
                 }
                 SessionCommand::Recover {} => session::handle_recover(&backend),

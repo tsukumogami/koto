@@ -255,6 +255,21 @@ impl LocalBackend {
         session_folder(&self.base_dir, id).join(state_file_name(id))
     }
 
+    /// Cut the unfinished last line off `id`'s log
+    /// ([`persistence::cut_unfinished_line`]). `None` when it has none.
+    pub(crate) fn cut_unfinished_line(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<persistence::TailCut>> {
+        check_session_name(id)?;
+        let path = self.state_path(id);
+        if !persistence::has_unfinished_line(&path) {
+            return Ok(None);
+        }
+        let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;
+        persistence::cut_unfinished_line(&held, &path)
+    }
+
     /// What runs after every committed append to `id`'s log, once the line
     /// is synced. Best-effort: neither step fails the commit.
     ///

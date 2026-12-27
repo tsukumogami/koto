@@ -672,18 +672,31 @@ fn check_excepted(exception: &Exception) {
 
 /// Exit 3 with the push object for `session`, `applied: false`: what
 /// `koto session flush` prints while `owed` lists anything, required or
-/// optional. `error` is the push's own failure, when it returned one.
+/// optional. `error` is the push's own failure, when it returned one. `cut`
+/// is the unfinished line this flush cut off the log, which stands whatever
+/// came of the push.
 pub(super) fn exit_owed(
     backend: &Backend,
     session: &str,
     error: Option<&anyhow::Error>,
+    cut: Option<crate::engine::persistence::TailCut>,
     owed: &[OwedObject],
 ) -> ! {
     if let Some(e) = error {
         eprintln!("koto: {e:#}");
     }
     let failure = error.and_then(failure_in);
-    let object = push_object(session, backend.local_base_dir(), false, failure, owed);
+    let mut object = push_object(session, backend.local_base_dir(), false, failure, owed);
+    if let Some(cut) = cut {
+        let error = object["error"].as_str().unwrap_or_default();
+        object["error"] = error
+            .replace(
+                CHANGED_NOTHING,
+                "this command only cut an unfinished line off the log",
+            )
+            .into();
+        object["tail_cut"] = serde_json::json!(cut);
+    }
     finish_with(object);
 }
 
@@ -827,6 +840,9 @@ fn conflict_from(mut object: serde_json::Value) -> serde_json::Value {
     object
 }
 
+/// What an object with `applied: false` says of its command.
+const CHANGED_NOTHING: &str = "this command changed nothing";
+
 fn refused_message(session: &str, applied: bool) -> String {
     if applied {
         format!(
@@ -838,7 +854,7 @@ fn refused_message(session: &str, applied: bool) -> String {
     } else {
         format!(
             "session '{session}' has an owed template upload whose compiled template doesn't \
-             match the session's record, so nothing was sent and this command changed nothing; \
+             match the session's record, so nothing was sent and {CHANGED_NOTHING}; \
              leave the session as it is and start a new one for the work, and check who can \
              write to the store"
         )
@@ -854,7 +870,7 @@ fn owed_message(session: &str, applied: bool) -> String {
     } else {
         format!(
             "session '{session}' owes the bucket writes an earlier command made, and they \
-             still couldn't be pushed, so this command changed nothing; run push_command \
+             still couldn't be pushed, so {CHANGED_NOTHING}; run push_command \
              once the bucket is reachable"
         )
     }
@@ -870,7 +886,7 @@ fn conflict_message(session: &str, applied: bool) -> String {
     } else {
         format!(
             "another host wrote the bucket's copy of session '{session}' since this one last \
-             read it, so this command changed nothing; run resolve_command to choose which \
+             read it, so {CHANGED_NOTHING}; run resolve_command to choose which \
              copy stands"
         )
     }

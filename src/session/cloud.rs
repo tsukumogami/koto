@@ -6041,6 +6041,42 @@ impl CloudBackend {
         Ok(was_open)
     }
 
+    /// Cut the unfinished last line off `id`'s log (`koto session flush`),
+    /// and mark the log owed for the push that follows. `None` when it has
+    /// none, which sends no request.
+    ///
+    /// The bucket's copy comes first: when it holds more events, among them
+    /// perhaps the very one this host has part of, the pull takes that copy
+    /// and leaves nothing to cut. A bucket that can't be reached doesn't stop
+    /// the cut; its copy may then hold an event with the mark's seq, which
+    /// the push reports as a conflict.
+    pub(crate) fn cut_unfinished_line(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::engine::persistence::TailCut>> {
+        use crate::engine::persistence;
+
+        let path = self.local.state_path(id);
+        if !persistence::has_unfinished_line(&path) {
+            return Ok(None);
+        }
+        self.refuse_if_read_only(&format!("cutting the log of '{}'", id))?;
+        self.check_not_migrated_to_write(id)?;
+        self.pull_state(id, None)?;
+        let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;
+        // Its writer may have finished the line by now, or the pull brought
+        // it whole.
+        if !persistence::has_unfinished_line(&path) {
+            return Ok(None);
+        }
+        let dir = self.local.session_dir(id);
+        // Before the cut, so a process stopped after it leaves the log listed.
+        let made = owed::mark_new(&dir, OwedClass::StateLog)?;
+        // A cut that fails leaves the log as it was, and nothing new to push.
+        persistence::cut_unfinished_line(&held, &path)
+            .inspect_err(|_| owed::confirm(&dir, OwedClass::StateLog, made))
+    }
+
     /// Push what an earlier command left owed of `id`
     /// ([`crate::session::owed::owed`]) before this one writes
     /// (DESIGN-koto-cloud-write-integrity, Decision 3), in the order a push

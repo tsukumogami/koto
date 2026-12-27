@@ -1252,6 +1252,47 @@ pub(crate) fn rewrite_log_header(
     }
 }
 
+/// What [`cut_unfinished_line`] cut off a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TailCut {
+    pub bytes: usize,
+    /// The seq of the last event before the cut.
+    pub after_seq: u64,
+}
+
+/// Whether the session log at `path` ends in an unfinished line that a write
+/// would cut off. Only a look: a writer may be about to finish that line.
+pub(crate) fn has_unfinished_line(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| tail_cut::find(&bytes, path).is_some())
+}
+
+/// Cut the unfinished last line off the session log at `path` and leave its
+/// mark, as an append does before it writes, with no event of its own to
+/// write. `None` when the log ends in no such line, which changes nothing.
+/// What refuses an append refuses the cut, and leaves the log as it was.
+pub(crate) fn cut_unfinished_line(
+    held: &HeldLogLock,
+    path: &Path,
+) -> anyhow::Result<Option<TailCut>> {
+    held.check(path)?;
+    let Some(mut found) = tail_cut::find(&read_for_append(path)?, path) else {
+        return Ok(None);
+    };
+    let cut = TailCut {
+        bytes: found.bytes,
+        after_seq: found.after_seq,
+    };
+    let mark = EventPayload::LogTailCut {
+        bytes: cut.bytes as u64,
+        after_seq: cut.after_seq,
+    };
+    refuse_if_fenced(path, &found.kept, &mark)?;
+    refuse_if_session_changed(path, &found.kept, &mark)?;
+    refuse_if_store_mismatch(path, &found.kept, &mark)?;
+    tail_cut::cut(path, &held.lock, &mut found.kept, cut.after_seq, cut.bytes)?;
+    Ok(Some(cut))
+}
+
 /// Test support: take the append lock of the log at `log` on a file of its
 /// own, as another process would, held until the file is dropped.
 #[cfg(all(test, unix))]
