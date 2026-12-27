@@ -446,8 +446,54 @@ mod single_write_tests {
     /// lacks only its own newline is whole.
     #[test]
     fn a_write_that_stops_says_what_it_left() {
-        let event = event();
-        let len = serde_json::to_string(&event).unwrap().len();
+        assert_stops_say_what_they_left(&event());
+    }
+
+    /// The same for a step, whose line names the koto home after everything
+    /// the event serializes to. Run in a process of its own, since naming the
+    /// home is a setting of the whole process.
+    #[test]
+    fn a_step_s_write_that_stops_says_what_it_left() {
+        use crate::engine::step_home;
+
+        const INNER: &str = "KOTO_TEST_STEP_WRITE_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let name = "a_step_s_write_that_stops_says_what_it_left";
+            let module = module_path!().split_once("::").unwrap().1;
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{name}")])
+                .env(INNER, "1")
+                .env(crate::koto_home::KOTO_HOME_ENV, root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        step_home::make_ids();
+        let payload = EventPayload::Rewound {
+            from: "b".to_string(),
+            to: "a".to_string(),
+            rationale: None,
+            opens_epoch: None,
+        };
+        let step = Event {
+            event_type: payload.type_name().to_string(),
+            payload,
+            ..event()
+        };
+        let line: serde_json::Value =
+            serde_json::from_str(&step_home::event_line(&step).unwrap()).unwrap();
+        assert!(line[step_home::HOME_ID].is_string(), "{line}");
+        assert!(line[step_home::HOME_MACHINE].is_string(), "{line}");
+        assert_stops_say_what_they_left(&step);
+    }
+
+    fn assert_stops_say_what_they_left(event: &Event) {
+        let len = crate::engine::step_home::event_line(event).unwrap().len();
         for unterminated in [false, true] {
             let lead = usize::from(unterminated);
             for (room, left) in [
@@ -457,11 +503,11 @@ mod single_write_tests {
                 (lead + len - 1, LogLeft::Unfinished),
                 (lead + len, LogLeft::Whole),
             ] {
-                let e = write_event_to(&mut Room(room), &event, unterminated).unwrap_err();
+                let e = write_event_to(&mut Room(room), event, unterminated).unwrap_err();
                 assert_eq!(e.left, left, "unterminated={unterminated}, room={room}");
                 assert_eq!(e.to_string(), "no room");
             }
-            write_event_to(&mut Room(lead + len + 1), &event, unterminated).unwrap();
+            write_event_to(&mut Room(lead + len + 1), event, unterminated).unwrap();
         }
     }
 }
