@@ -712,13 +712,14 @@ remedy says to mark the answer `never` or call the use experimental.
 | `E-DECIDER-SIBLING-REQUIRED` | a required field without a `decider` beside one that has it | no |
 | `E-DECIDER-ANSWERS` | answers that don't match the field's values | no |
 | `E-CLASSIFIER-STABILITY` | any level but `stable` and `experimental`; a level beside `off`, `shadow`, `auto` or a criterion's `mode`; a state that mixes stable questions with others | yes |
-| `E-CLASSIFIER-NEVER-ACTS` | in a stable question, an answer not marked `never` that no conditional transition accepts, or every answer marked `never` | yes |
+| `E-CLASSIFIER-NEVER-ACTS` | in a stable question, an answer not marked `never` that no conditional transition accepts or whose every accepting transition breaks a rule of `E-DECIDER-FLOOR`, or every answer marked `never` | yes |
 
 A transition whose `when` doesn't name the field counts as accepting any answer,
 because it may match on other evidence. Two cases can still only be caught when
-the workflow runs, as today: a `when` that reaches the field as
-`evidence.<field>`, and an answer that matches several transitions. The answer
-then doesn't act and the agent decides.
+the workflow runs, as today: an answer that turns out to match a transition that
+breaks one of those rules without naming the field, such as one that reaches it
+as `evidence.<field>`, while another transition was open to it, and an answer that
+matches several transitions. The answer then doesn't act and the agent decides.
 
 **Running a command within a limit**
 
