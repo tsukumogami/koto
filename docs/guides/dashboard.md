@@ -40,9 +40,8 @@ and touches no migration marker. On a cloud-backed session it does make two
 small remote reads: the migration check, and the remote manifest that tells it
 which keys exist only in the cloud (see "How it loads" for what that costs).
 
-For a session on another machine, the tab shows only the facts in that
-session's summary, and says that its context keys and history live on that
-machine. The rest of this section is about this machine's sessions.
+For a session on another machine, the tab shows only the facts the bucket holds
+about it, and says that its context keys and history live on that machine. The rest of this section is about this machine's sessions.
 
 The top block lists the session's state, directive, anchor (the directory it
 was created in), execution directory, store origin, intent, template, session
@@ -109,9 +108,9 @@ you move to another key or the state file changes, so a session with thousands
 of keys doesn't slow the refresh. The key table builds rows only for the part
 on screen.
 
-When you move to a session, the tab says `Loading session` until its load is
-back, also for one you looked at before; until a preview is back, its pane says
-`loading`. When a session you're looking at
+The tab keeps only the session it loaded last. That one shows at once when you
+return to it; any other says `Loading session` until its load is back. Until a
+preview is back, its pane says `loading`. When a session you're looking at
 changes, the tab keeps showing what it last read until the new load is back,
 and doesn't mark it as older. Reads run one at a time, so a slow one also
 delays the next session you open. Meanwhile you can move around, switch tabs or
