@@ -42,7 +42,8 @@ const PROBE: &str = "KOTO_TEST_LIB_ENV_PROBE";
 /// setting's name here: a broken cleanup would hand it to the library.
 const MARKERS: [&str; 2] = ["AWS_TEST_MARKER", "KOTO_SESSION_TEST_MARKER"];
 
-/// The store variables [`seen_by_a_library_test`] gives the re-run.
+/// The store variables [`seen_by_a_library_test`] gives the re-run. That
+/// function sets them by name, so a store variable added there goes here too.
 const STORE: [&str; 3] = [
     "KOTO_HOME",
     "KOTO_SESSIONS_BASE",

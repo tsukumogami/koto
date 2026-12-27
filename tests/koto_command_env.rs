@@ -23,7 +23,8 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
-// Also included by the two above; this copy does nothing at load.
+// Also included by the two above; the first copy to load redirects the home,
+// and the others find that done and do nothing.
 #[allow(clippy::duplicate_mod)]
 #[path = "support/test_home.rs"]
 mod test_home;
