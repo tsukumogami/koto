@@ -713,7 +713,7 @@ fn shadow_never_blocks_on_a_verdict_and_logs_the_check_as_passed() {
 }
 
 #[test]
-fn veto_needs_an_effective_auto() {
+fn an_old_shadow_keeps_a_stable_criterion_from_blocking() {
     // User mode shadow.
     let h = harness(&check_template(&criterion("r", "stable")), SLICE);
     h.stub.push(fail("r"));

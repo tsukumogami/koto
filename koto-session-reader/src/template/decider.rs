@@ -189,8 +189,9 @@ pub struct DeciderInput {
 /// `.classifier`; `FieldSchema::question` reads both.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDecider {
-    /// The level the author named; `None` when they named none, and then
-    /// each answer's own `mode` and the user's older mode decide.
+    /// The level the author named; `None` when they named none, and then the
+    /// question counts as experimental, whatever its answers' own `mode` says
+    /// (`crate::decider::stability::use_policy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stability: Option<Stability>,
     /// Keyed by value: the enum's `values`, or `"true"` and `"false"`.

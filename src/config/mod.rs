@@ -162,7 +162,8 @@ pub struct DeciderConfig {
     pub endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<i64>,
-    /// Mode from project config. Can only lower the effective mode.
+    /// Mode from project config, which can only lower what
+    /// `koto config get decider.mode` shows.
     #[serde(skip)]
     pub project_mode: Option<String>,
     /// What the environment says about classifier uses.
@@ -178,9 +179,6 @@ pub struct DeciderConfig {
     /// table, so its `mode` counts as `off`.
     #[serde(skip)]
     pub(crate) mode_unusable: bool,
-    /// Layer `mode` came from (`User` or `Env`; `Default` when unset).
-    #[serde(skip)]
-    pub mode_origin: SettingOrigin,
     /// Layer `api_key` came from (`User` or `Env`; `Default` when unset).
     #[serde(skip)]
     pub api_key_origin: SettingOrigin,
@@ -233,7 +231,6 @@ impl std::fmt::Debug for DeciderConfig {
             .field("user", &self.user)
             .field("project", &self.project)
             .field("mode_unusable", &self.mode_unusable)
-            .field("mode_origin", &self.mode_origin)
             .field("api_key_origin", &self.api_key_origin)
             .field("endpoint_origin", &self.endpoint_origin)
             .field("warnings", &self.warnings)

@@ -1231,7 +1231,7 @@ fn a_project_mode_off_lowers_the_user_mode() {
 }
 
 #[test]
-fn a_project_mode_alone_does_not_opt_in() {
+fn a_project_mode_lowers_the_default_to_none() {
     let h = refusal_harness();
     h.project_config("[decider]\nmode = \"shadow\"\n");
     let mut cmd = h.koto();

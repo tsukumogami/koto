@@ -349,16 +349,18 @@ fn an_undeclared_state_makes_no_request() {
 
 #[test]
 fn all_values_off_makes_no_request() {
-    // `off` is a word of questions without a level, and those aren't asked
-    // on any setting.
+    // `off` is a word of questions without a level, and those aren't asked on
+    // any setting yet. Once `experimental` asks them, this one still isn't.
     let tpl = standard("never", "never")
         .replace("          stability: stable\n", "")
         .replace("mode: never", "mode: off");
-    let h = ready(&tpl, vec![go()]);
-    let out = h.next_mode("auto");
-    assert_eq!(json_out(&out)["state"], "review");
-    assert_eq!(h.stub.request_count(), 0);
-    assert!(h.consultations().is_empty());
+    for setting in ["stable", "experimental"] {
+        let h = ready(&tpl, vec![go()]);
+        let out = h.next(h.koto_setting(setting));
+        assert_eq!(json_out(&out)["state"], "review", "{setting}");
+        assert_eq!(h.stub.request_count(), 0, "{setting}");
+        assert!(h.consultations().is_empty(), "{setting}");
+    }
 }
 
 #[test]
@@ -1708,7 +1710,7 @@ fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
 }
 
 #[test]
-fn the_agents_answer_after_a_shadow_consultation_pairs_in_the_journal() {
+fn the_agents_answer_after_a_recorded_consultation_pairs_in_the_journal() {
     let h = ready(&standard("never", "never"), vec![go()]);
     h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);

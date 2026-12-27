@@ -752,6 +752,25 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
             .map(|l| format!("{l}\n"))
             .collect();
         assert!(!unnamed.contains("stability:"), "{path}");
+        let started = |tpl: &str| {
+            let h = started(tpl);
+            let unit = "{\"key\":\"ac-1\",\"text\":\"The export finishes.\"}\n";
+            std::fs::write(h.dir.join("units.jsonl"), unit).unwrap();
+            h
+        };
+
+        // Without this the zeros below would also hold for a check that has
+        // nothing to send.
+        let h = started(&named);
+        next(with_env(&h, ""));
+        let first = h.stub.requests().first().map(|r| r.body_str());
+        assert!(
+            first
+                .as_deref()
+                .is_some_and(|b| b.contains("add a and b") || b.contains("The export finishes.")),
+            "{path}: the check asks on `stable`: {first:?}"
+        );
+
         for (tpl, envs) in [
             (&named, &["old=off", "old=shadow"][..]),
             (&unnamed, &["", "old=off", "old=shadow", "old=auto"][..]),

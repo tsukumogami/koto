@@ -328,10 +328,9 @@ fn field_modes(
 ///
 /// Eligible means: the state accepts evidence and declares at least one
 /// field the settings let koto ask about, its gates passed, the call is
-/// under its cap, some of those fields' values isn't `off`, and the agent's
-/// evidence holds none of those fields. A field that isn't asked is left to
-/// the agent as if it declared no question. The port
-/// then decides whether this visit has already been consulted.
+/// under its cap, and the agent's evidence holds none of those fields. A
+/// field that isn't asked is left to the agent as if it declared no question.
+/// The port then decides whether this visit has already been consulted.
 pub(crate) fn consult_at_stop<F>(
     port: &mut dyn DeciderPort,
     ctx: &StopContext<'_>,
@@ -357,13 +356,6 @@ where
         return Ok(StopOutcome::NotConsulted);
     }
     let modes = field_modes(port.policy(), &fields);
-    if modes
-        .values()
-        .flat_map(|m| m.values())
-        .all(|m| *m == DeciderMode::Off)
-    {
-        return Ok(StopOutcome::NotConsulted);
-    }
 
     let consultation = match port.consult(&ConsultRequest {
         state: ctx.state,

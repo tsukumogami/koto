@@ -50,11 +50,12 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-/// The user's global decider mode, ordered `Off < Shadow < Auto`.
+/// A value of the older setting, `decider.mode` or `KOTO_DECIDER`, ordered
+/// `Off < Shadow < Auto`.
 ///
-/// The effective global mode is the minimum of the user-level mode (env
-/// or user config) and the project mode, so a repository can only lower
-/// it. `never` is a template-only mode and is not a valid global mode.
+/// No use is asked by it any more. koto reads it as a
+/// [`super::stability::ClassifierSetting`]: `auto` is `stable`, and the other
+/// two are `none`. `never` is a template-only mode and isn't a value here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GlobalMode {

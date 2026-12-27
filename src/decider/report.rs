@@ -1384,6 +1384,8 @@ pub fn judge(input: &JudgeInput<'_>, results: Vec<CaseResult>) -> FixtureReport 
                 .map(|c| c.detail.clone())
                 .collect();
             let eligible = reasons.is_empty();
+            // What the author wrote. Without a level that is the answer's own
+            // mode, even though a run no longer follows it.
             let template_mode = field
                 .decider
                 .answers

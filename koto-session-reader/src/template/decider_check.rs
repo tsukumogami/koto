@@ -59,15 +59,17 @@ pub const FAIL_VALUE: &str = "fail";
 /// The escape: the slice can't be judged from what is shown.
 pub const ESCAPE_VALUE: &str = "unclear";
 
-/// The template mode of a criterion that names no level. One that names a
-/// level has none: the level and the user's setting decide what it does.
+/// The mode a criterion is graded in, and the word a criterion that names no
+/// level may still declare. The declared word decides nothing: the level and
+/// the user's setting do, and a criterion without a level counts as
+/// experimental, so its `veto` never blocks
+/// (`crate::decider::check::criterion_mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckMode {
     /// Consult and record, never block.
     Shadow,
-    /// Block on a fail when the user's effective mode is `auto`. A missing
-    /// verdict is recorded but never blocks.
+    /// Block on a fail. A missing verdict is recorded but never blocks.
     Veto,
 }
 

@@ -85,7 +85,7 @@ mod tests {
                 &[],
             ),
             settings(
-                "[decider]\nmode = \"shadow\"\napi_key = \"k\"\n",
+                "[decider]\nmode = \"auto\"\napi_key = \"k\"\n",
                 "",
                 &[("KOTO_DECIDER_ENDPOINT", "http://127.0.0.1:9/x")],
             ),
@@ -93,7 +93,7 @@ mod tests {
                 "",
                 "",
                 &[
-                    ("KOTO_DECIDER", "shadow"),
+                    ("KOTO_DECIDER", "auto"),
                     ("KOTO_DECIDER_API_KEY", "k"),
                     ("KOTO_DECIDER_ENDPOINT", "http://127.0.0.1:9/x"),
                 ],

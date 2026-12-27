@@ -996,7 +996,6 @@ pub fn merge_decider(target: &mut DeciderConfig, source: &DeciderConfig, layer: 
         ConfigLayer::User => {
             if let Some(v) = &source.mode {
                 target.mode = Some(v.clone());
-                target.mode_origin = SettingOrigin::User;
             }
             if let Some(v) = &source.api_key {
                 target.api_key = Some(v.clone());
@@ -1077,7 +1076,6 @@ where
     if let Some(v) = non_empty(ENV_DECIDER_MODE) {
         cfg.env.old = Some(read_old_mode(&v, ENV_DECIDER_MODE, &mut cfg.warnings));
         cfg.mode = Some(v);
-        cfg.mode_origin = SettingOrigin::Env;
     }
     if let Some(v) = non_empty(ENV_CLASSIFIER_STABILITY) {
         cfg.env.new = Some(read_stability(
@@ -2220,7 +2218,6 @@ mod tests {
                 ],
             );
             assert_eq!(cfg.mode.as_deref(), Some("auto"));
-            assert_eq!(cfg.mode_origin, SettingOrigin::Env);
             assert_eq!(cfg.api_key.as_deref(), Some("env-key"));
             assert_eq!(cfg.api_key_origin, SettingOrigin::Env);
             assert_eq!(cfg.endpoint.as_deref(), Some("https://e.example/d"));
@@ -2240,7 +2237,6 @@ mod tests {
                 ],
             );
             assert_eq!(cfg.mode.as_deref(), Some("shadow"));
-            assert_eq!(cfg.mode_origin, SettingOrigin::User);
             assert_eq!(cfg.api_key_origin, SettingOrigin::User);
             assert_eq!(cfg.endpoint_origin, SettingOrigin::User);
         }

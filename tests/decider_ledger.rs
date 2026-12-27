@@ -89,7 +89,7 @@ fn warnings(out: &Output) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_shadow_consultation_and_the_agent_answer_pair_on_session_id_and_visit_seq() {
+fn a_recorded_consultation_and_the_agent_answer_pair_on_session_id_and_visit_seq() {
     let h = ready(&standard("never", "never"), vec![go()]);
     let schema_before = header(&h)["schema_version"].clone();
     ok(&h.next_mode("auto"));
