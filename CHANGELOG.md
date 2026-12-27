@@ -1059,13 +1059,13 @@ to `0.9.x`).
   exit 0, but this host's next online write or tick answers `session_conflict`
   until `koto session resolve`. Reading the other host's values first doesn't
   change that. The message says that another machine wrote and that the version
-  numbers don't tell which side is newer. A host that hadn't read the other's
-  writes gets the conflict about the diverged logs at the flush, as before; the
-  cloud sync guide now says what each side of the resolve drops then. A host
-  that works on a session alone doesn't see either. After a lost
-  answer, a host whose first write was counted from the number in the bucket,
-  and hasn't been sent yet, can meet one conflict it didn't need. A flush no
-  longer replaces a version record in the bucket that doesn't parse: it exits
+  numbers don't tell which side is newer, and has the values copied before the
+  resolve. A host that hadn't read the other's writes gets the conflict about
+  the diverged logs at the flush, as before; the cloud sync guide now says what
+  each side of the resolve drops then. A host that works on a session alone
+  doesn't see either. After a lost answer, a host whose first write was counted
+  from the number in the bucket, and hasn't been sent yet, can meet one
+  conflict it didn't need. A flush no longer replaces a version record in the bucket that doesn't parse: it exits
   3, and its message names `koto session resolve`, which does. Hosts with an
   older koto still send their own number, so all machines that share a store
   should be updated soon after each other.

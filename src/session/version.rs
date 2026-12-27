@@ -291,7 +291,8 @@ pub fn check_sync(local: &SessionVersion, remote: Option<&SessionVersion>) -> Sy
 /// bucket can hold this host's own record at its own number, over a write of
 /// another host. The message says so rather than let them be compared. It
 /// doesn't promise that nothing is lost: a key that both hosts wrote is one
-/// object, and either value can be the one that came last.
+/// object, and either value can be the one that came last. The other may be
+/// left in one machine's copy only, so the copies come before any command.
 pub fn conflict_message(
     local_version: u64,
     remote_version: u64,
@@ -306,8 +307,14 @@ pub fn conflict_message(
              overwritten unnoticed. Of a context key that both wrote, the bucket has only the \
              value that arrived last. The version numbers don't say which side is newer: \
              local version {} (machine {}), remote version {} (machine {})\n\
-             Read the session's context keys, then run `koto session resolve --keep local` \
-             or `--keep remote` to resolve.",
+             Don't read, write, tick or resolve the session yet: each of these can replace the \
+             last copy of a value. Stop everything that uses it, on every machine. Then copy \
+             the folder `ctx` in the directory that `koto session dir <name>` prints to a place \
+             outside koto's own folders, on every machine that has the session, and save the \
+             session's context objects from the bucket too. Only then run \
+             `koto session resolve --keep local` or `--keep remote`. The cloud sync guide says \
+             more: \
+             https://github.com/tsukumogami/koto/blob/main/docs/guides/cloud-sync-setup.md",
             local_version, local_machine, remote_version, remote_machine
         );
     }
@@ -824,6 +831,25 @@ mod tests {
         assert!(msg.contains("only the value that arrived last"), "{msg}");
         assert!(msg.contains("don't say which side is newer"), "{msg}");
         assert!(msg.contains("koto session resolve"), "{msg}");
+    }
+
+    /// A read, a write, a tick or a resolve can each replace the last copy of
+    /// a value, so nothing before the copies may advise one.
+    #[test]
+    fn conflict_message_over_something_unread_has_the_values_copied_first() {
+        let msg = conflict_message(6, 6, "a1b2c3", "a1b2c3", true);
+        let (before, after) = msg.split_once("Then copy").expect(&msg);
+        let warning = "Don't read, write, tick or resolve the session yet: each of these can \
+                       replace the last copy of a value.";
+        assert!(before.contains(warning), "{msg}");
+        assert!(!before.contains("koto session resolve"), "{msg}");
+        assert!(!msg.contains("Read the session"), "{msg}");
+        let resolve = after.find("koto session resolve --keep").expect(&msg);
+        for copied in ["`koto session dir <name>`", "every machine", "the bucket"] {
+            let at = after.find(copied).expect(&msg);
+            assert!(at < resolve, "{copied}: {msg}");
+        }
+        assert!(msg.contains("/docs/guides/cloud-sync-setup.md"), "{msg}");
     }
 
     // -- Version increment --
