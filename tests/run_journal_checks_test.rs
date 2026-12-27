@@ -2264,6 +2264,17 @@ fn masked(value: &Value, tmp: &str) -> Value {
     }
 }
 
+/// A line of a session's log, [`masked`], without the koto home its step
+/// names: each home here has an id of its own, and one koto can't write to
+/// has none.
+fn masked_line(line: &str, tmp: &str) -> Value {
+    let mut line: Value = serde_json::from_str(line).unwrap();
+    let fields = line.as_object_mut().unwrap();
+    fields.remove("home_id");
+    fields.remove("home_machine");
+    masked(&line, tmp)
+}
+
 /// One command's exit code, masked standard output and journal warnings.
 type Step = (Option<i32>, Value, usize);
 
@@ -2300,7 +2311,7 @@ fn retry_outcome(env: &Env) -> (Vec<Step>, Vec<Value>) {
     let log = std::fs::read_to_string(env.state_path("same"))
         .unwrap()
         .lines()
-        .map(|l| masked(&serde_json::from_str(l).unwrap(), &tmp))
+        .map(|l| masked_line(l, &tmp))
         .collect();
     (outs, log)
 }
@@ -3409,7 +3420,7 @@ fn decider_outcome(env: &Env) -> DeciderOutcome {
     let log = std::fs::read_to_string(env.state_path("same"))
         .unwrap()
         .lines()
-        .map(|l| masked(&serde_json::from_str(l).unwrap(), &tmp))
+        .map(|l| masked_line(l, &tmp))
         .collect();
     let ledger = std::fs::read_to_string(env.koto_home().join("_decider_ledger.jsonl"))
         .ok()
@@ -4129,7 +4140,7 @@ fn context_outcome(env: &Env) -> (Vec<(Step, bool)>, Vec<Value>) {
     let log = std::fs::read_to_string(env.state_path("same"))
         .unwrap()
         .lines()
-        .map(|l| masked(&serde_json::from_str(l).unwrap(), &tmp))
+        .map(|l| masked_line(l, &tmp))
         .collect();
     (outs, log)
 }

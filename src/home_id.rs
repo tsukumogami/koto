@@ -9,11 +9,16 @@
 //! `koto session new-home-id`, a command for a person, gives the copy one
 //! of its own.
 //!
-//! Raising a question makes the id when there is none ([`ensure`]), and so
-//! does raising one again with `koto decisions inherit`: the question's
-//! record is the one place the id is written to. Every other command but
-//! `koto session new-home-id` only reads it ([`here`]). An id that can't be
-//! made or read never fails a command: the question then carries no id.
+//! The id is written to two places: a question's record says which home the
+//! question was raised in, and a step in a session's log which home it was
+//! taken in ([`crate::engine::step_home`]). Raising a question makes the id
+//! when there is none ([`ensure`]), and so does raising one again with
+//! `koto decisions inherit`; so do `koto init`, `koto next`, `koto rewind`
+//! and `koto session import` when they write a step ([`for_step`]). Every
+//! other command but `koto session new-home-id` only reads it ([`here`]). An
+//! id that can't be made or read never fails a command: the question or the
+//! step then carries no id. A question's command says so on stderr, a step's
+//! doesn't.
 //!
 //! The id proves nothing. Anyone who can write the file can write any value
 //! into it, a copy of a whole disk brings the system's identifier along and
@@ -135,11 +140,25 @@ fn read_beside(root: &Path, system: Option<&str>) -> HomeId {
 
 /// Why `root`'s id file can't be opened, or `None` when it can: such a file
 /// may hold a good id, which a new one would cost.
-fn open_error(root: &Path) -> Option<std::io::Error> {
+pub(crate) fn open_error(root: &Path) -> Option<std::io::Error> {
     std::fs::read(root.join(HOME_ID_FILE)).err()
 }
 
-/// This home's id for a command about to write it, made now when the home
+/// This home's id for a step about to be written to a session's log
+/// ([`crate::engine::step_home`]), made now when the home has none and `make`
+/// says so. `None` when there is no id to write, which the step passes over
+/// in silence.
+pub fn for_step(make: bool) -> Option<String> {
+    let root = crate::koto_home::koto_home()?;
+    let mut found = read(&root);
+    if make && found == HomeId::None {
+        create(&root).ok()?;
+        found = read(&root);
+    }
+    found.usable().map(str::to_string)
+}
+
+/// This home's id for a question about to be raised, made now when the home
 /// has none. `None` when there is no id to write; the reason goes to
 /// stderr as one line, and the command goes on without it.
 pub fn ensure() -> Option<String> {

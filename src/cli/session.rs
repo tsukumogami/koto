@@ -1528,7 +1528,8 @@ pub fn handle_new_home_id(replace: bool) -> Result<()> {
         Err(RenewError::NotNeeded(state)) => {
             let why = match &state {
                 HomeId::None => {
-                    "this koto home has no id yet; the next question raised in it makes one"
+                    "this koto home has no id yet; the next `koto init`, `koto next`, `koto \
+                     rewind`, `koto session import` or question raised in it makes one"
                 }
                 HomeId::NoSystemIdentifier(_) => {
                     "this koto home has an id, and it was made on a system with no identifier, so \
