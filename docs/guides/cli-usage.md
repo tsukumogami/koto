@@ -2146,21 +2146,26 @@ After resolving, normal operations resume.
 
 ### dashboard
 
-Opens a live TUI showing all sessions for the current repository. Unlike other koto commands, `dashboard` outputs to the terminal rather than JSON, so it's not suitable for agent use.
+Opens a live TUI of your sessions, not only those of the current repository. The TUI is for people; scripts and agents use `--once` (tab-separated lines) or `--detail` (JSON). Which sessions the TUI and `--once` show depends on the backend:
+
+- **Local backend:** every session in this machine's store, whichever repository it belongs to.
+- **Cloud backend:** the same sessions, plus the ones other machines pushed to the bucket. See [What the dashboard reads](cloud-sync-setup.md#what-the-dashboard-reads) in the cloud sync guide.
 
 ```bash
 koto dashboard [<name>] [--once] [--interval <ms>] [--status <liveness>] [--needs-you] [--all]
+koto dashboard <name> --detail
 ```
 
 **Positional argument:**
-- `<name>` -- Optional. When provided, filters the display to the named session only.
+- `<name>` -- Show only this session with `--once` or `--detail`, which requires it. The live TUI doesn't apply it yet ([koto#398](https://github.com/tsukumogami/koto/issues/398)).
 
 **Optional flags:**
-- `--once` -- Print a snapshot and exit. Outputs tab-separated lines, one per session, then exits 0. Exits 0 even when the session directory is empty.
+- `--once` -- Print a snapshot and exit. Outputs tab-separated lines, one per session, then exits 0. Exits 0 even when the session directory is empty or the bucket can't be read.
+- `--detail` -- Print one JSON object describing the named session and exit. Can't be combined with the other flags. See the [session detail reference](../reference/session-feed.md#session-detail---detail).
 - `--interval <ms>` -- Override the default 500ms poll interval. Only affects the live TUI mode.
-- `--status <liveness>` -- (`--once` only) Filter to a single liveness state. One of: `needs-you-blocked`, `needs-you-failed`, `needs-you-stalled`, `active`, `idle`, `pending`, `done`.
-- `--needs-you` -- (`--once` only) Show only sessions in the needs-you band (blocked, failed, or stalled).
-- `--all` -- (`--once` only) Include the receded set (done and abandoned sessions), which is excluded by default.
+- `--status <liveness>` -- (`--once` only) Filter to a single liveness state. One of: `needs-you-blocked`, `needs-you-failed`, `needs-you-stalled`, `active`, `idle`, `pending`, `done`. `done` needs `--all` too.
+- `--needs-you` -- (`--once` only) Show only sessions in the needs-you band (blocked, failed, or stalled), without abandoned ones.
+- `--all` -- (`--once` only) Include the receded set, which is excluded by default: done sessions, abandoned ones (silent for 7 days), and `pending` ones silent for 5 minutes.
 
 **TUI navigation:**
 
@@ -2170,19 +2175,42 @@ koto dashboard [<name>] [--once] [--interval <ms>] [--status <liveness>] [--need
 | `Enter` | Open detail panel for selected session |
 | `Escape` | Close detail panel |
 | `r` | Force refresh |
+| `a` | Show or hide the receded set |
+| `l` / `h` | Expand / collapse the selected session's children |
 | `q` | Quit |
 
-The TUI shows all sessions as a tree with each session's current state, elapsed time, and task counts. It polls for changes at 500ms by default.
+The [dashboard guide](dashboard.md#keys) has more keys.
+
+The TUI shows sessions as a tree with each session's current state, idle time, and child counts. It polls for changes at 500ms by default.
 
 **`--once` output format:**
 
-Each line is tab-separated with eight fields:
+Each line is tab-separated with ten fields:
 
 ```
-<id>\t<current_state>\t<elapsed>\t<status_bucket>\t<intent>\t<template>\t<idle>\t<liveness>
+<id>\t<current_state>\t<elapsed>\t<status_bucket>\t<intent>\t<template>\t<idle>\t<liveness>\t<machine>\t<workspace>
 ```
 
-The `status_bucket` column (field 4) uses one of five values: `running`, `done`, `failed`, `blocked`, or `unknown`. The `liveness` column (field 8) carries the machine-readable liveness token (e.g. `needs-you-blocked`, `active`, `idle`) used by `--status`. Fields 5-7 (`intent`, `template`, `idle`) are sanitized of tabs and newlines.
+`elapsed` (field 3) is the time since the session was created, and `idle` (field 7) the time since its last event. The `status_bucket` column (field 4) uses one of five values: `running`, `done`, `failed`, `blocked`, or `unknown`. The `liveness` column (field 8) carries the machine-readable liveness token (e.g. `needs-you-blocked`, `active`, `idle`) used by `--status`.
+
+`machine` (field 9) is the machine that produced the session, and `workspace` (field 10) the prefix its copy has in the bucket. Both are empty with the local backend. With the cloud backend `workspace` is always filled, and `machine` is empty when the session records no valid machine name, or its summary can't be read.
+
+No field contains a tab or a newline.
+
+**`--once` notes on stderr:**
+
+The exit code stays 0 with any of these. `<class>` is `unreachable`, `denied`, `timeout`, or `throttled`.
+
+| Note | When |
+|------|------|
+| `note: <n> unreadable session(s) skipped` | Some of this machine's sessions couldn't be read |
+| `note: <n> unreadable session(s), <m> listed as unknown` | `<m>` of them are other machines' sessions without a readable, current summary; their `status_bucket` is `unknown` |
+| `note: other machines' sessions weren't read: <class> at <host>: the bucket couldn't be listed` | Only this machine's sessions are shown |
+| `note: other machines' sessions weren't all read: <n> workspaces couldn't be read; the first: <class> at <host>` | Some workspaces' sessions are missing (`1 workspace` for a single one) |
+| `note: listing truncated: a listing ceiling was reached, so some of other machines' sessions aren't shown` | The bucket holds more than the dashboard lists |
+| `note: <n> hidden source(s): imported into a copy that is listed` | Migrated sessions left out in favour of their copy, even with `--all` |
+
+The last five appear only with the cloud backend.
 
 **Examples:**
 
@@ -2190,15 +2218,15 @@ The `status_bucket` column (field 4) uses one of five values: `running`, `done`,
 # Open the live TUI for all sessions
 koto dashboard
 
-# Watch a single session
-koto dashboard my-workflow
-
 # Snapshot for scripting
 koto dashboard --once
 
 # Snapshot for a specific session, faster poll in live mode
 koto dashboard --once my-workflow
 koto dashboard --interval 200
+
+# One session in full, as JSON
+koto dashboard my-workflow --detail
 ```
 
 ### The decisions read deadline
