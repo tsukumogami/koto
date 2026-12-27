@@ -333,7 +333,7 @@ impl LocalBackend {
             let started = std::time::Instant::now();
             let locked = self.with_manifest_lock_within(id, wait, || {
                 let remaining = wait.saturating_sub(started.elapsed());
-                commit_context_add(&path, store_write, event, timestamp, remaining)
+                commit_context_add(id, &path, store_write, event, timestamp, remaining)
             })?;
             let Some(commit) = locked else {
                 let waited = started.elapsed();
@@ -341,7 +341,7 @@ impl LocalBackend {
             };
             commit
         } else {
-            commit_context_add(&path, store_write, event, timestamp, wait)?
+            commit_context_add(id, &path, store_write, event, timestamp, wait)?
         };
         // The event is in and every lock is released: the after-commit
         // steps append a nested `context_added`, which takes them again.
@@ -1489,9 +1489,13 @@ impl ContextStore for LocalBackend {
 }
 
 /// The steps of `koto context add` under the append lock of the log at
-/// `path`, waited for at most `wait`: the header check, the store write and
-/// the append. The lock is released once the event is in.
+/// `path`, session `id`'s, waited for at most `wait`: the header check, the
+/// store write and the append. The lock is released once the event is in. An
+/// append that fails is a
+/// [`ContextEventFailed`](super::context_event::ContextEventFailed), since
+/// the content is stored by then.
 fn commit_context_add(
+    id: &str,
     path: &Path,
     store_write: &mut dyn FnMut() -> anyhow::Result<()>,
     event: &EventPayload,
@@ -1501,7 +1505,12 @@ fn commit_context_add(
     let held = persistence::hold_log_lock(path, wait)?;
     persistence::read_header(path)?;
     store_write()?;
-    persistence::append_event_tracked_held(&held, path, event, timestamp)
+    persistence::append_event_tracked_held(&held, path, event, timestamp).map_err(|e| {
+        if super::cloud::refused_before_append(&e) {
+            return e;
+        }
+        super::context_event::ContextEventFailed::wrap(id, event, e)
+    })
 }
 
 /// The manifest locks each thread of this process holds, by the lock file's

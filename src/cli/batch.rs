@@ -1695,23 +1695,26 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
              session that holds it"
         );
     }
-    let of = |kinds: &[Held]| -> Option<String> {
-        let ids: Vec<String> = orphans
-            .holds
-            .iter()
-            .filter(|h| kinds.contains(&h.held))
-            .map(|h| sanitize(&h.identity))
-            .collect();
-        (!ids.is_empty()).then(|| ids.join(" and "))
+    // The questions held in one of these ways, each once, and whether there
+    // is more than one.
+    let of = |kinds: &[Held]| -> Option<(String, bool)> {
+        let mut ids: Vec<String> = Vec::new();
+        for hold in orphans.holds.iter().filter(|h| kinds.contains(&h.held)) {
+            let id = sanitize(&hold.identity);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        (!ids.is_empty()).then(|| (ids.join(" and "), ids.len() > 1))
     };
     let mut once: Vec<String> = Vec::new();
-    if let Some(ids) = of(&[Held::Raised, Held::PassUp]) {
-        let is = if ids.contains(" and ") { "are" } else { "is" };
+    if let Some((ids, several)) = of(&[Held::Raised, Held::PassUp]) {
+        let is = if several { "are" } else { "is" };
         once.push(format!("{ids} {is} answered or withdrawn"));
     }
-    if let Some(ids) = of(&[Held::Answer]) {
+    if let Some((ids, several)) = of(&[Held::Answer]) {
         // koto reverses a question, never an answer.
-        let what = if ids.contains(" and ") {
+        let what = if several {
             format!("each of the questions {ids}")
         } else {
             format!("the question {ids}")
@@ -1720,10 +1723,10 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
             "{what} is reversed or the session that asked is removed"
         ));
     }
-    if let Some(ids) = of(&[Held::ContinuedAnswer]) {
+    if let Some((ids, _)) = of(&[Held::ContinuedAnswer]) {
         once.push(format!("the session that raised {ids} is removed"));
     }
-    if let Some(ids) = of(&[Held::ContinuedPassUp]) {
+    if let Some((ids, _)) = of(&[Held::ContinuedPassUp]) {
         once.push(format!(
             "the session that raised {ids} withdraws it or is removed"
         ));
@@ -1731,8 +1734,15 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
     if !orphans.unreadable.is_empty() {
         once.push("those decisions can be read and hold nothing".to_string());
     }
-    if orphans.copies.keeps() {
+    if !orphans.copies.orphaned.is_empty() || orphans.copies.owed.keeps() {
         once.push(orphans.copies.until(child));
+    }
+    if !orphans.copies.unreadable.is_empty() {
+        once.push(
+            "a read shows that the child holds no undecided item of a removed child and owes no \
+             copy"
+                .to_string(),
+        );
     }
     let mut text = format!(
         "{why}. Every koto next of the parent checks again, and the child can be replaced once {}",
@@ -5286,6 +5296,65 @@ mod tests {
         let text = kept_text(&[(Held::Raised, "a/1"), (Held::PersonAnswer, "b/1")], &[]);
         assert!(text.contains("until the child finishes"), "{text}");
         assert!(!text.contains("answered or withdrawn"), "{text}");
+    }
+
+    /// A child that raised a question and passed it up holds it twice, and
+    /// has one thing to wait for.
+    #[test]
+    fn a_kept_childs_message_names_a_question_held_twice_once() {
+        use crate::decisions::questions::Held;
+        let text = kept_text(&[(Held::Raised, "a/1"), (Held::PassUp, "a/1")], &[]);
+        assert!(text.contains("once a/1 is answered or withdrawn"), "{text}");
+        let text = kept_text(
+            &[
+                (Held::Raised, "a/1"),
+                (Held::Raised, "a/2"),
+                (Held::PassUp, "a/1"),
+            ],
+            &[],
+        );
+        assert!(
+            text.contains("once a/1 and a/2 are answered or withdrawn"),
+            "{text}"
+        );
+    }
+
+    /// Being able to read a removed child's items doesn't free the child:
+    /// they can turn out to hold something. The condition is named beside
+    /// the others too.
+    #[test]
+    fn a_kept_childs_message_says_what_copies_it_cant_read_wait_for() {
+        use crate::decisions::children::orphaned::{HeldCopies, Orphaned};
+        use crate::decisions::questions::Orphans;
+        const READ: &str = "a read shows that the child holds no undecided item of a removed \
+                            child and owes no copy";
+        let text = |orphaned: Vec<Orphaned>| {
+            let copies = HeldCopies {
+                orphaned,
+                unreadable: vec!["the copies of 'p.B' can't be read".to_string()],
+                ..HeldCopies::EMPTY
+            };
+            kept_message(
+                "p.B",
+                &Orphans {
+                    copies,
+                    ..Default::default()
+                },
+            )
+        };
+        let alone = text(Vec::new());
+        assert!(alone.ends_with(&format!("once {READ}")), "{alone}");
+        let beside = text(vec![Orphaned {
+            identity: "gone/1".to_string(),
+            what: "question",
+            child: "p.B.x".to_string(),
+            child_prefix: String::new(),
+        }]);
+        assert!(
+            beside.contains("koto decisions inherit gone/1 --in p.B")
+                && beside.contains(&format!(", and {READ}. An item the child takes over")),
+            "{beside}"
+        );
     }
 
     /// Taking over a removed child's item doesn't free the child: the item is

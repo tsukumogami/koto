@@ -1,6 +1,6 @@
 # Dashboard
 
-`koto dashboard` is a terminal view of the sessions in your workspace. The left
+`koto dashboard` is a terminal view of your koto sessions. The left
 pane lists sessions, ordered so the ones that need you come first. The right
 pane shows the focused session in four tabs: Summary, History, Remaining and
 Session. It needs a terminal at least 80 columns wide to show both panes.
@@ -8,9 +8,12 @@ Session. It needs a terminal at least 80 columns wide to show both panes.
 The dashboard gathers every workspace's sessions on one screen: those of every
 workspace on this machine, and under the cloud backend those other machines
 pushed to the bucket too, each marked `@<machine>`. Each row shows the
-session's intent and current state, and an intent is whatever was written
-about the work. That matters on a shared screen, a screen share or a
-recording, where a launch shows all of it at once. See
+session's intent and current state. A narrow list leaves the State column out,
+as it does beside the right pane on a terminal of 80 to 96 columns. A session
+without an intent is named after its template and state, so its state can still
+show there. An intent is whatever was written about the work. That matters on a
+shared screen, a screen share or a recording, where a launch shows all of it at
+once. See
 [What the dashboard reads](cloud-sync-setup.md#what-the-dashboard-reads) for
 the remote rows. When a listing reaches one of the ceilings that section names,
 `koto dashboard --once` still exits 0, and only its `listing truncated` notice
@@ -20,25 +23,31 @@ on stderr shows that remote rows were left out.
 
 | Key | Action |
 |-----|--------|
-| `j`, Down | Focus the next session. At launch nothing is focused, so the first press focuses the first row |
-| `k`, Up | Focus the previous session |
-| Enter | Open the focused (or highlighted) session's detail pane, with its data loaded straight away |
+| `j`, Down | Focus the next session. When nothing is focused, at launch or after Esc, focus the highlighted row |
+| `k`, Up | Focus the previous session. When nothing is focused, focus the highlighted row |
+| Enter | Open the focused (or highlighted) session's detail pane. Its data loads straight away, except on the Session tab (see "How it loads") |
 | Esc | Return to the list |
-| `j`, `k`, Down, Up on the Session tab | Walk the context keys instead of the sessions |
-| PageDown, PageUp on the Session tab | Move ten keys |
+| `l`, Right, `h`, Left | Expand (`l`, Right) or collapse (`h`, Left) the focused session's child sessions. Once a top-level session is open, Enter switches between the two |
+| `j`, `k`, Down, Up on the Session tab | Once a session is open, walk its context keys instead of the sessions |
+| PageDown, PageUp on the Session tab | Once a session is open, move ten context keys |
 | Tab | Switch to the next tab |
 | `a` | Show or hide finished and abandoned sessions |
-| `r` | Refresh now |
+| `r` | Read this machine's sessions again now. Rows from other machines update on their own schedule |
 | `q`, Ctrl+C | Quit |
 
 ## The Session tab
 
 The Session tab shows what a session holds: its facts and the context keys it
-has stored. It reads the local copy of the session and never changes it. It
-writes no context and no events, fetches no key content from remote storage,
-and touches no migration marker. On a cloud-backed session it does make two
-small remote reads: the migration check, and the remote manifest that tells it
-which keys exist only in the cloud (see "How it loads" for what that costs).
+has stored. It reads the local copy of the session. It writes no context and no
+events, fetches no key content from remote storage, and touches no migration
+marker. On a cloud-backed session it does make two small remote reads: the
+migration check, and the remote manifest that tells it which keys exist only in
+the cloud (see "How it loads" for what that costs).
+
+koto can save what it learns from the bucket in the session's folder, for later
+reads. The migration check saves its answer there, unless
+`session.cloud.check_window_secs` is 0 (the default is 5). The preview of a
+`remote-only` key can save the remote manifest and a note of its version.
 
 For a session on another machine, the tab shows only the facts the bucket holds
 about it, and says that its context keys and history live on that machine. The
@@ -88,8 +97,9 @@ the tab shows whichever session is focused.
 
 ### Migrated sessions
 
-If the session was moved to another workspace, the tab shows the facts the
-local copy still has and a banner:
+If the session was moved to another workspace, the tab shows the facts it can
+still read from the local copy, and a dash for the others. The state and the
+directive always show a dash. It also shows a banner:
 
 ```
 migrated to session "<target>" in workspace "<workspace>"
@@ -117,10 +127,15 @@ and doesn't mark it as older. Reads run one at a time, so a slow one also
 delays the next session you open. Meanwhile you can move around, switch tabs or
 quit.
 
-The state file is the only trigger. Every koto command that writes a key also
-appends to the state file, so the tab normally keeps up; but a change made to
-the context store directly, outside koto, doesn't show until the session's
-next event.
+If the session changes during a load, the tab drops that load's result and loads
+again, after any outdated loads still waiting. So with a slow bucket, a session
+that keeps changing can leave the tab on its old content, or on
+`Loading session`, for longer than one load takes.
+
+For the session the tab holds, the state file is the only trigger. Every koto
+command that writes a key also appends to the state file, so the tab normally
+keeps up; but a change made to the context store directly, outside koto, doesn't
+show until the session's next event.
 
 On a cloud-backed session, a load waits for the two remote reads. An unreachable
 bucket delays the tab's content until those requests time out. The tab then
@@ -129,6 +144,10 @@ The migration check runs once per session while the dashboard is open, but a
 failed manifest read isn't remembered, so the session's next load waits for it
 again. Remembering it for a while is tracked in
 [koto#337](https://github.com/tsukumogami/koto/issues/337).
+
+The preview of a `remote-only` key can wait on the bucket too: its size and
+hash come from the remote manifest, which koto fetches first if it has no
+current copy. Meanwhile its pane says `loading`.
 
 This machine's rows in the session list, and the other tabs' data, aren't read
 in the background. The dashboard reads them from local files between two draws

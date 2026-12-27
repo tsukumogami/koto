@@ -174,4 +174,133 @@ mod tests {
             assert!(!is_step(other, None), "{other}");
         }
     }
+
+    /// Every event type, put on one side by hand and compared with what
+    /// [`is_step`] says of its name. The match has no catch-all arm, so a new
+    /// type doesn't compile here until someone decides whether it is a step.
+    #[test]
+    fn every_event_type_is_decided_to_be_a_step_or_not() {
+        macro_rules! decided {
+            (steps: [$($step:ident),* $(,)?], others: [$($other:ident),* $(,)?]) => {{
+                #[allow(dead_code)]
+                fn names_every_type(payload: &EventPayload) {
+                    match payload {
+                        $(EventPayload::$step { .. } => {})*
+                        $(EventPayload::$other { .. } => {})*
+                    }
+                }
+                [
+                    $((stringify!($step), true),)*
+                    $((stringify!($other), false),)*
+                ]
+            }};
+        }
+        let decided = decided!(
+            steps: [
+                WorkflowInitialized,
+                Transitioned,
+                // Unless it's a note about a request, as the test above says.
+                EvidenceSubmitted,
+                DirectedTransition,
+                Rewound,
+                DefaultActionExecuted,
+                GateEvaluated,
+                SessionImported,
+                AnchorStarted,
+                SessionAbsorbed,
+                InstructionsDelivered,
+            ],
+            others: [
+                IntegrationInvoked,
+                ContextAdded,
+                ContextRemoved,
+                ContextCleared,
+                ContextRead,
+                WorkflowCancelled,
+                DecisionRecorded,
+                GateOverrideRecorded,
+                SchedulerRan,
+                BatchFinalized,
+                ChildCompleted,
+                IntentUpdated,
+                ExecutionAnchorAdopted,
+                EnvironmentAdopted,
+                ExecutionAnchorRebound,
+                ExecutionDirChanged,
+                EnvironmentRefreshed,
+                SessionSuperseded,
+                VariableCaptured,
+                VariablesRebound,
+                RequestStoreResult,
+                RequestCreated,
+                RequestLegBound,
+                RequestLegProgress,
+                RequestLegResult,
+                RequestLegAbandoned,
+                RequestClosed,
+                DeciderConsulted,
+                DeciderChecked,
+                DeciderFallback,
+                DeciderCheckAnswered,
+                RuleDelivered,
+                FindingDisputed,
+                ReviewRoundStarted,
+                ReviewVerdictRecorded,
+                ReviewDecisionRecorded,
+                DocCheckRecorded,
+                DocRuleChecksRecorded,
+                DocSectionRecorded,
+                DocFixRecorded,
+                CodeReviewRoundRecorded,
+                OriginUnrecorded,
+                DispatcherCorrected,
+                AnchorActivity,
+                PoolAcquired,
+                PoolQueued,
+                PoolReleased,
+                BackgroundStarted,
+                BackgroundFinished,
+                ExecutionAnchorReboundWhole,
+                HeldByRebound,
+                PublishLocationDropped,
+                EnvironmentRerecorded,
+                CommandEnvOverride,
+                StoreExceptionRecorded,
+                WaitRecorded,
+                WaitEnded,
+                ChildRegistered,
+                ChildListBegun,
+                NameForwarded,
+                SealRevoked,
+                Unknown,
+            ]
+        );
+        for (variant, step) in decided {
+            let name = type_name_of(variant);
+            assert_eq!(is_step(&name, None), step, "{name}");
+        }
+    }
+
+    /// The type name of an event, from its variant's name: the same words in
+    /// lower case with `_` between them, but for the ones listed. List a new
+    /// type whose name differs: under a wrong name a type that isn't a step
+    /// passes the test above unchecked.
+    fn type_name_of(variant: &str) -> String {
+        match variant {
+            "ExecutionAnchorReboundWhole" => return "execution_anchor_rebound".to_string(),
+            "RequestStoreResult" => return "request_store.result".to_string(),
+            _ => {}
+        }
+        let mut name = String::new();
+        for c in variant.chars() {
+            if c.is_ascii_uppercase() && !name.is_empty() {
+                name.push('_');
+            }
+            name.push(c.to_ascii_lowercase());
+        }
+        match name.strip_prefix("request_") {
+            Some(rest) => format!("request.{rest}"),
+            None => name,
+        }
+    }
 }

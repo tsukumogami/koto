@@ -1053,6 +1053,19 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A `koto context add` that couldn't write its event says so
+  ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
+  cloud backend, an add that stored its content and couldn't write the
+  `context_added` event to this host's log printed `push_owed` with
+  `applied: true` and advised a flush, which sent the content and left the
+  event missing. On either backend the add now exits 3 with an error that says
+  the content is stored and what became of the event: not written, and the same
+  command adds it; not in the log, which takes no more events as it stands,
+  because its last line is unfinished or a line can't be read; or in the log and
+  not confirmed on disk. The add leaves no push of the log owed for an event
+  that isn't there, unless it repaired the end of the log before it failed. An
+  add whose event is written and whose push failed still prints `push_owed` with
+  `applied: true`.
 - **A parent no longer removes a running batch child that holds an open
   question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
   When a task that a running child waits on failed or was skipped, the
