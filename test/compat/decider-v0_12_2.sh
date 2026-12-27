@@ -16,9 +16,9 @@
 # Event logs: the new build, pointed at the loopback stub in
 # decider_stub.py, runs copies of the fixture whose questions are stable. One
 # session holds a `decider_consulted` event whose answer is only recorded
-# (every answer `never`), the other one where the answer was applied
-# (`source: "decider"` evidence). v0.12.2, with no decider settings, must read
-# both through `koto status` and `koto next`.
+# (the answer the stub gives is `never`), the other one where the answer was
+# applied (`source: "decider"` evidence). v0.12.2, with no decider settings,
+# must read both through `koto status` and `koto next`.
 #
 # COMPAT_MUTATION breaks the fixture on purpose, to show the checks bite:
 #   escape-in-values     add the escape value to the enum's `values`
@@ -349,18 +349,22 @@ ENDPOINT="http://127.0.0.1:$(cat "$STUB_DIR/port")/v1/systemone"
 pass "stub decider listening at $ENDPOINT"
 
 # The declared template with both questions stable. An answer of a stable
-# question acts unless it's `never`. In both copies `passed` is only recorded,
-# since a stable answer may not end the run; `route` keeps its `never` on drop
-# in the applied copy, and has nothing but `never` in the recorded one.
+# question may act unless it's `never`, and at least one has to be able to. In
+# both copies `passed: true` and `route: drop` are `never`, since a stable
+# answer may not end the run, while `passed: false` and `route: manual` may
+# act. The stub gives neither of those two: it answers `route` with auto at
+# 0.95 and `passed` with 0.5, under every threshold. So the copies differ in
+# one thing, whether auto may act: it may in the applied copy, and it's
+# `never` in the recorded one.
 APPLIED="$TPL_DIR/stable-applied.md"
 RECORDED="$TPL_DIR/stable-recorded.md"
 yq --front-matter=process '
   .states.triage.accepts.route.decider.stability = "stable" |
   del(.states.triage.accepts.route.decider.answers.auto.mode) |
   .states.build.accepts.passed.decider.stability = "stable" |
-  .states.build.accepts.passed.decider.answers[].mode = "never"' \
+  .states.build.accepts.passed.decider.answers.true.mode = "never"' \
   "$DECLARED" >"$APPLIED" || fail "yq stable: could not write the applied copy"
-yq --front-matter=process '.states.triage.accepts.route.decider.answers[].mode = "never"' \
+yq --front-matter=process '.states.triage.accepts.route.decider.answers.auto.mode = "never"' \
   "$APPLIED" >"$RECORDED" || fail "yq stable: could not write the recorded copy"
 
 # produce_session NAME TEMPLATE: the new build, on the setting stable against
