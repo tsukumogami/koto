@@ -345,8 +345,7 @@ A killed process can take a moment to disappear, and the function doesn't wait l
 - [ ] With nothing below koto at the start, for a command whose processes leave its group and keep starting new ones faster than koto can end them, the function still returns in time, and its note says that some of its processes were still present. (R20)
 - [ ] A process that left the command's group and whose first thread has ended while another still runs is gone when the function returns, and `run_background_command` ends one too, with a child of it, which it misses today. Each has a test that fails without the change, first sees the process as a zombie with more than one thread, and checks by pid and start time that it's gone, since its command line may be empty by then. (R20)
 - [ ] Beside a server, a background child in the command's group whose parent has exited before koto's first look, as in `(sleep 60 &); sleep 60`, is gone and reaped, and the note doesn't say that something is left. (R20)
-- [ ] A command that gets SIGTERM and removes its own lock file within 50 ms has removed it. The test may take up to five tries, of which one must succeed, since a crowded machine may not let the command run within the 50 ms; a second SIGTERM fails it at once. (R20)
-- [ ] For a command that ignores SIGTERM, the time from just before the call to the return is at least the limit and 50 ms, on every run and without a retry. The limit is 2,000 ms, and the test first checks that the command had written a word after it began to ignore SIGTERM. The test's comment says by how much it can miss a kill that comes too early, with the figure measured on this machine. (R20)
+- [ ] A command that gets SIGTERM and takes 35 ms to remove its own lock file has removed it. That's longer than a SIGKILL sent right after SIGTERM takes to arrive and shorter than the 50 ms koto gives, and the test's comment says so. The test may take up to five tries, of which one must succeed, since a crowded machine may not let the command run in time; a second SIGTERM fails it at once. Against a version that sends SIGKILL right after SIGTERM, the test fails in at least 18 of 20 runs; 19 were measured, without load. The comment says that a run can miss it now and then, and that a slow reading of `/proc` before the kill is the likely reason, not a proven one. (R20)
 - [ ] With only an exited leftover of an earlier limited command below koto, a command past its limit is ended as if nothing were there: three processes that left its group and lost their parents before koto could see them are all gone, and the leftover is reaped. With the same pid remembered under another start time, that child is still there and its owner can read its exit status. The test plants the entry and runs in a process of its own, by starting the test program again for this one test, since the function would end the children of other tests in the same process. (R20)
 - [ ] A background process left by a command that ended in time is still alive after a later command has passed its limit beside it, which shows that it wasn't remembered. (R20)
 - [ ] A command that exits at once but leaves a process holding its output returns `TimedOut` within the limit and 200 ms, with what was written; on Linux that process is gone. Where it lives on (macOS, or an orphan left alone), the stream is marked as truncated.
@@ -372,11 +371,11 @@ The new test file runs 20 times in a row without a failure, since it depends on 
 
 Two things the tests need. The function looks at every descendant of its process and the subreaper value belongs to the whole process, so two of these tests may not run at once under `cargo test`: a lock as in `tests/background_output.rs`. And every process a test starts ends by itself after a while and is killed by a guard, passed or failed. The 200 ms are measured and reported, not tested: a slow hosted machine would fail such a test. The tests' upper bounds leave plenty of room, or are measured against something that slows down with the machine, and still fail when the function waits for the command or for one of today's waits of several seconds. The lower bound, that nothing is ended before its limit, is strict, and "nothing is left" holds on every try. With 8 busy loops on the tests' 4 cores, 26 runs in a row have no failure.
 
-**Size**: about 280 lines of code and 440 of tests, without blank lines and comments; for code, added lines count. Work stops at 300 lines of code or 450 of tests, or when a file under `src/` besides `src/action.rs` is needed, and the plan's owner is told.
+**Size**: about 280 lines of code and 530 of tests, without blank lines and comments; for code, added lines count. Work stops at 300 lines of code or 540 of tests, or when a file under `src/` besides `src/action.rs` is needed, and the plan's owner is told.
 
 **Dependencies**: Step 6
 
-**Files**: `src/action.rs`, `.github/workflows/validate.yml` (the macOS job's list of test files and the comment above it), and a new `tests/command_within_limit.rs` that includes `tests/support/koto_command.rs`, and for the stable check the stand-in from `tests/support/decider_stub.rs`
+**Files**: `src/action.rs`, `.github/workflows/validate.yml` (the macOS job's list of test files and the comment above it), and a new `tests/command_within_limit.rs` that includes `tests/support/koto_command.rs`, and for the stable check the stand-in from `tests/support/decider_stub.rs`; `tests/background_output.rs` gets the background run's test
 
 ### Step 8: on the experimental setting a question is asked and recorded while the agent decides
 
@@ -510,7 +509,7 @@ without blank lines and comments:
 
 | Part | Files | Code | Tests |
 |---|---|---|---|
-| Step 7, ending processes | 3: `src/action.rs`, one test file and its name in the macOS job's list | about 280 lines, at most 300 | about 440 lines, at most 450 |
+| Step 7, ending processes | 4: `src/action.rs`, two test files and a name in the macOS job's list | about 280 lines, at most 300 | about 530 lines, at most 540 |
 
 Work on a part stops when its code or its tests pass the number given as the most, or when it needs a source file that isn't listed. The plan's owner is told
 what grew and why, and the work goes on only after an answer. A smaller first
