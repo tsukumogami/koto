@@ -198,7 +198,8 @@ executions.
 
 - A `tests-partition` matrix job, name `Tests and Coverage partition <i>`,
   runs steps 1 to 3 above with `--partition hash:<i>/<n>` added, where `<n>`
-  is the length of the matrix's `partition` list (two today). Each test lands
+  is the length of the matrix's `partition` list (four today; two until
+  issue #1397, when each took about 30 minutes again). Each test lands
   in the partition its name hashes to, so it stays there from run to run. The
   doctest step runs in partition 1 only. Each partition uploads its JUnit
   (`junit-<i>`) and its lcov report (`lcov-<i>`) as artifacts.
