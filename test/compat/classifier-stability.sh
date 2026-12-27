@@ -18,8 +18,9 @@
 #     criterion, for both levels, send no request. From 0.13.0 on, a question
 #     is refused with an error naming `stability`; 0.12.2 drops the block,
 #     compiles the template to the same path as without it, and lets the
-#     agent answer. From 0.59.1 on, a criterion is refused the same way;
-#     before that, koto has no decider-check gate and refuses its type.
+#     agent answer. From 0.59.1 on, a criterion is refused the same way. The
+#     two before it have no decider-check gate and refuse any template with
+#     one: 0.12.2 names the gate's type, 0.13.0 its key `criteria`.
 #   - a release that knows the setting sends one request for a question
 #     without a level.
 #
@@ -125,7 +126,7 @@ done
 #   CONTINUES  whether it runs decider checks and gets the newer sessions
 case "$FLOOR" in
   0.12.2) QUESTION=dropped CRITERION="unsupported gate type" KNOWS=no CONTINUES=no ;;
-  0.13.0) QUESTION=refused CRITERION="unsupported gate type" KNOWS=yes CONTINUES=no ;;
+  0.13.0) QUESTION=refused CRITERION='unknown key "criteria"' KNOWS=yes CONTINUES=no ;;
   *) QUESTION=refused CRITERION="stability" KNOWS=yes CONTINUES=yes ;;
 esac
 
@@ -376,7 +377,8 @@ refused() {
     fail "$name: compiled, expected a refusal naming '$words'"
   fi
   out="$(cat "$SCRATCH/out")"
-  case "$out" in
+  # koto prints the error as a JSON string, where a quote is escaped.
+  case "${out//\\\"/\"}" in
     *"$words"*) ;;
     *) fail "$name: refused without naming '$words': $out" ;;
   esac
