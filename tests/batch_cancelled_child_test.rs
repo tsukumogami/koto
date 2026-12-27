@@ -601,3 +601,31 @@ fn a_cancelled_child_counts_as_failed_without_a_batch() {
     let v = batch.ok(&["next", "q", "--no-cleanup"]);
     assert_eq!(v["state"], "some_failed", "{v:#}");
 }
+
+/// An outer batch counts a cancelled child of an inner one as failed, in the
+/// inner parent's `subbatch_status`.
+#[test]
+fn an_inner_batchs_cancelled_child_counts_as_failed_in_the_outer_one() {
+    let batch = Batch::new("skip_dependents", &[("D", &[])]);
+    let nested = PARENT.replace("POLICY", "skip_dependents");
+    std::fs::write(batch.path().join("nested.md"), nested).unwrap();
+    batch.ok(&["init", "o", "--template", "batch.md"]);
+    let outer =
+        json!({"tasks": [{"name": "N", "waits_on": [], "vars": {}, "template": "nested.md"}]});
+    let inner = json!({"tasks": [
+        {"name": "X", "waits_on": [], "vars": {}},
+        {"name": "Y", "waits_on": [], "vars": {}},
+    ]});
+    for (parent, tasks) in [("o", outer), ("o.N", inner)] {
+        let tasks = tasks.to_string();
+        batch.ok(&["next", parent, "--no-cleanup", "--with-data", &tasks]);
+    }
+    batch.ok(&["cancel", "o.N.X"]);
+
+    let v = batch.ok(&["next", "o", "--no-cleanup"]);
+    assert_eq!(
+        entry(&v, "N")["subbatch_status"],
+        json!({"success": 0, "failed": 1, "skipped": 0, "pending": 1}),
+        "{v:#}"
+    );
+}

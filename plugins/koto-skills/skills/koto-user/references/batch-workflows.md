@@ -120,7 +120,7 @@ Entry outcomes:
 | `accepted` | Scheduler spawned (or had already spawned) a matching child. |
 | `already_running` | Child state file exists on disk, current state is non-terminal. Not a liveness probe — only a disk assertion. |
 | `already_terminal_success` | Child terminal in a success state. |
-| `already_terminal_failure` | Child terminal in a state flagged `failure: true`. |
+| `already_terminal_failure` | Child terminal in a state flagged `failure: true`, or cancelled. |
 | `already_skipped` | Child terminal in a state flagged `skipped_marker: true`. |
 | `blocked` | Deferred — one or more `waits_on` dependencies are non-terminal. Carries a `waits_on` list. |
 | `errored` | Spawn failed. Carries a `kind` mirroring `TaskSpawnError.kind`. |
@@ -143,7 +143,7 @@ Entry outcomes:
 
 Per-child entries in `output.children[]` mirror the data in `materialized_children` but from the gate-observer's perspective. Failed children carry a `reason` string, `reason_source` saying where it came from, and `failure_mode`, the name of the failure state the child ended in. `reason` is the child's `failure_reason` context key when the child wrote one during its current run (`reason_source: "failure_reason"`), and the failure state's name otherwise (`reason_source: "state_name"`, and then `reason` equals `failure_mode`). koto takes it when the child reaches its failure state, so a later write doesn't change it, and a reason written before a `retry_failed` or `koto rewind` restarted the child doesn't count. koto puts the text on one line, replacing each run of whitespace and line breaks with one space, and cuts anything longer than 500 characters to 500, the last three being `...`. Read `reason`: `batch_final_view` and `koto status` use the same name and value, so one reader works on all three. (`reason_source` is `skipped` or `not_spawned` on skipped and spawn-failed children, which carry no `reason`.)
 
-**A cancelled child** counts as failed. After `koto cancel <child>`, the parent's next `koto next` gives it `outcome: "failure"` with `reason` and `reason_source` both `cancelled`, and tasks that wait on it get what the batch's `failure_policy` gives tasks behind any failed child. `state` is the state it was cancelled in. There is no `failure_mode`, because it ended in no failure state, and its `result` is a failure with the summary `cancelled in state '<state>'`. Two cases differ. A child that had already finished keeps its own outcome. One whose session is removed before the batch has ended, with `koto cancel --cleanup` or `koto session cleanup`, is reported as `child_missing`, even if it was counted as failed before, and the parent waits for it. So keep its session until the batch has ended.
+**A cancelled child** counts as failed. After `koto cancel <child>`, the parent's next `koto next` gives it `outcome: "failure"` with `reason` and `reason_source` both `cancelled`, and tasks that wait on it get what the batch's `failure_policy` gives tasks behind any failed child. `state` is the state it was cancelled in. There is no `failure_mode`, because it ended in no failure state, and its `result` is a failure with the summary `cancelled in state '<state>'`. Two cases differ. A child that had already finished keeps its own outcome. One whose session is removed before the batch has ended, with `koto cancel --cleanup` or `koto session cleanup`, is reported as `child_missing`, even if it was counted as failed before, and the parent waits for it. So keep its session until the batch has ended and no `retry_failed` will follow, since a retry of another task opens the batch again.
 
 ## Converging: reading child results
 
@@ -187,7 +187,7 @@ This is reading results, distinct from the completion / outcome classification c
 
 ## `reserved_actions`: the retry-discovery surface
 
-When the aggregate shows `any_failed`, `any_skipped`, or `any_spawn_failed`, the response carries a top-level `reserved_actions` array. Every entry is a ready-to-run retry plan.
+When the aggregate shows `any_failed`, `any_skipped`, or `any_spawn_failed`, the response carries a top-level `reserved_actions` array, unless the only such tasks are cancelled children and those skipped because of one: a retry can't help them. Every entry is a ready-to-run retry plan.
 
 Two kinds of state carry it:
 

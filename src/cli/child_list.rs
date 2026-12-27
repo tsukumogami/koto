@@ -640,6 +640,8 @@ pub struct Collection {
 /// created already terminal is collected without one; the gate gives it its
 /// skipped result. A cancelled child has none either and isn't collected: it
 /// is read again on each advance, and the gate gives it its failed result.
+/// Recording one here would also settle what a cancelled child counts as once
+/// its session is removed, which is koto#1381's question.
 pub fn completion_for(child: &RegisteredChild, child_events: &[Event]) -> Option<EventPayload> {
     use crate::engine::terminal_result::{
         recorded_failure_reason_for_current_arrival, recorded_result_for_current_arrival,

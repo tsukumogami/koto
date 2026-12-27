@@ -2527,8 +2527,10 @@ fn extract_tasks(events: &[Event], state: &str, field: &str) -> Option<Vec<TaskE
 /// anywhere in the log counts.
 ///
 /// Two cancels don't: one that names a successor (`replaced_by`), which an
-/// older koto wrote when a run was replaced, and one on a child that has
-/// recorded a result for its current arrival and so had already finished.
+/// older koto wrote when a run was replaced, since the work goes on in the
+/// successor and the tasks behind the child mustn't be skipped, and one on a
+/// child that has recorded a result for its current arrival and so had
+/// already finished.
 pub(crate) fn child_is_cancelled(events: &[Event]) -> bool {
     events.iter().any(|e| {
         matches!(

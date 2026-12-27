@@ -286,7 +286,7 @@ With `--cleanup`:
 **After cancellation:**
 - `koto next` returns exit 2 with `error.code = "terminal_state"`.
 - A second `koto cancel` call returns exit 2.
-- A batch parent counts the cancelled child as failed on its next `koto next` (batch-workflows.md, "A cancelled child"). Keep the child's session until the batch has ended.
+- A batch parent counts the cancelled child as failed on its next `koto next` (batch-workflows.md, "A cancelled child"). Keep the child's session until the batch has ended and no `retry_failed` will follow.
 - Without `--cleanup`, the session directory is preserved. Use `koto session cleanup <name>` separately to remove it (or pass `--cleanup` up front).
 
 **Error cases:**

@@ -1473,7 +1473,7 @@ An explicit removal still removes when the retention rule would keep the session
 
 `koto cancel --cleanup <name>` does the same after appending the cancel: its output gains `live_members` (and `live_members_error` when the judgment failed), naming every other live member of the cancelled session's hierarchy, such as a dispatcher that is still running. A `koto cancel` without `--cleanup` removes nothing and carries neither field.
 
-Don't use `--cleanup` on a child whose parent is still waiting for it, and don't clean up a cancelled child before its parent's batch has ended. The parent counts a cancelled child as failed only while the child's session is there. Once it's gone, the parent reports the child as missing and waits for it again.
+Don't use `--cleanup` on a child whose parent is still waiting for it, and don't clean up a cancelled child before its parent's batch has ended and no `retry_failed` will open it again. The parent counts a cancelled child as failed only while the child's session is there. Once it's gone, the parent reports the child as missing and waits for it again.
 
 Both also remove a session the [continues relation](#continuing-a-session) keeps, exit 0, and say what they passed over: the output carries `relation_keepers` (and `relation_unreadable`) as a prune entry does, and stderr prints one `kept: continued by <keeper> (<standing>)` line per keeper.
 

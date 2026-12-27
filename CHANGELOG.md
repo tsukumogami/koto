@@ -1055,8 +1055,9 @@ to `0.9.x`).
   there. `retry_failed` refuses a call that names a cancelled child with the
   new reason `child_cancelled` and writes nothing, and koto offers no retry for
   such a child or for a task skipped because of it. The child's session has to
-  stay until the batch has ended; if it's removed earlier, the parent reports
-  it as missing and waits for it, as before. A batch that is waiting for
+  stay until the batch has ended and no retry of another task will open it
+  again; if it's removed earlier, the parent reports it as missing and waits
+  for it, as before. A batch that is waiting for
   a cancelled child today goes on at the parent's next `koto next`. A
   `children-complete` gate on children started without a batch counts a
   cancelled child as failed too.

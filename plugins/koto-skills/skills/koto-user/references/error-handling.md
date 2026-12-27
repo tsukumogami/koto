@@ -775,7 +775,7 @@ on its next advance. A child that finished but whose result isn't in yet is in
 uncollected child collects it into the parent first, so removing it loses
 nothing as long as the parent can be written. A cancelled child isn't collected: the
 parent reads it on each advance and counts it as failed, so removing it before the
-batch has ended leaves it missing.
+batch has ended, or before a `retry_failed` opens the batch again, leaves it missing.
 
 ## Typed error envelope (batch tick errors)
 

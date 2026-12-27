@@ -428,7 +428,8 @@ blocked and the parent's gate keeps waiting. Its entry in
 `scheduler.materialized_children` then has a `kept` object that names the
 question and says what has to happen first. Every `koto next` of the parent
 checks again and replaces the child once nothing holds it. A child holding a
-person's verified answer stays until it finishes, so it has to be driven on.
+person's verified answer stays until it finishes or is cancelled, so it has to
+be driven on or cancelled (below).
 So answering the question a child is kept for doesn't free it when the answer is
 recorded in the child itself. `koto decisions answer --program` does that for a
 question the child raised, and `--in <child>` for one it passed up. To free the
@@ -446,10 +447,12 @@ with `cancelled` as the reason, and the batch goes on by its `failure_policy`.
 The child's session stays as the cancel left it: a person's answer in it can
 still be read, and an open question stays open and can still be answered.
 `retry_failed` refuses a cancelled child, since `koto next` takes no more steps
-in it. To run its task again, submit the same tasks to a parent with a new name.
-Keep the child's session until the batch has ended. If it's removed before that,
-by `koto cancel --cleanup` or by `koto session cleanup`, the parent reports the
-child as missing and waits for it, even when it had counted it as failed.
+in it. To run its task again, submit the same tasks to a parent with a new name,
+which runs all of them, the finished ones too. Keep the child's session until
+the batch has ended and no `retry_failed` will follow, since a retry of another
+task opens the batch again. If the session is removed earlier, by `koto cancel
+--cleanup` or by `koto session cleanup`, the parent reports the child as missing
+and waits for it, even when it had counted it as failed.
 
 **Removing one by hand.** `koto session cleanup <name>` refuses a session an
 open question depends on: one that raised an open question, holds the answer
