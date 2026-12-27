@@ -89,8 +89,9 @@ check-needs-test | pr,push | * | - | bash scripts/ci/check-needs_test.sh
 
 # Tool downloads in CI go through .github/actions/ci-download/ and its
 # retry-download.sh: the static check refuses a setup-tsuku use or a
-# `tsuku install` outside them, and the tests cover the check, the helper and
-# the audit entry's retried clone. Needs yq and jq, which the runner image has.
+# `tsuku install` outside them, and the tests cover the check, the helper, the
+# places that repeat its pauses and the audit entry's retried clone. Needs yq
+# and jq, which the runner image has.
 ci-downloads | pr | * | - | bash scripts/ci/check-ci-downloads_test.sh && bash scripts/ci/retry-download_test.sh && bash scripts/ci/audit_test.sh
 
 # Keep this entry last: on a push it puts a released koto on PATH.
