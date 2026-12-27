@@ -12,7 +12,8 @@ From 2.1.339 on the executable is compiled ahead of time and holds no
 JavaScript source text. Its names are still there, but stored once each, away
 from the code that uses them, so what stands near an anchor says nothing. A
 convention that needs an anchor in the executable is then `not checked`, never
-`ok`. That depends on the source text alone: a release that has it and lacks a
+`ok`, and fails only when one of the names it lists under `gone` stands nowhere
+in the file. That depends on the source text alone: a release that has it and lacks a
 name fails.
 
 Run it with `python3 -I`, which keeps the interpreter from importing anything
@@ -54,7 +55,8 @@ Subcommands:
       that convention to fail. Three planted cases follow: every token in an
       unrelated place has to fail its probe; an executable without source text
       has to leave the anchored conventions not checked; and on that same
-      executable a lost session variable still has to fail. Exits 1 when any
+      executable a lost session variable, and each lost name a convention lists
+      under `gone`, still has to fail. Exits 1 when any
       of those doesn't hold, so a probe or a demonstration that no longer
       catches anything fails here before it can pass a real release silently.
 
@@ -198,6 +200,18 @@ def _load_expectations(path):
             isinstance(conv.get("source"), str) and conv["source"] in SOURCES,
             where + ".source must be one of: %s" % ", ".join(SOURCES),
         )
+        if "gone" in conv:
+            # Names whose absence means something without source text, and why
+            # these and no others.
+            gone = conv["gone"]
+            _require(
+                isinstance(gone, dict)
+                and isinstance(gone.get("names"), list)
+                and gone["names"]
+                and all(_nonempty_str(name) for name in gone["names"])
+                and _nonempty_str(gone.get("why")),
+                where + ".gone must hold a non-empty list of names and why",
+            )
         demo = conv.get("demo")
         _require(isinstance(demo, dict), where + ".demo must be an object")
         dfrom, dto = demo.get("from"), demo.get("to")
@@ -536,6 +550,10 @@ def check(data, evidence):
             else:
                 lines.append("FAIL %s: %s not found" % (name, probe["item"]))
         if skipped:
+            for lost in conv.get("gone", {"names": []})["names"]:
+                if evidence[kind].find(lost.encode(), 0) == -1:
+                    result = FAILED
+                    lines.append("FAIL %s: %s is gone from the executable" % (name, lost))
             lines.append(
                 "NOT CHECKED %s: the executable holds no JavaScript source text to look in" % name
             )
@@ -630,6 +648,17 @@ def self_test(data):
         "no source text: %s not checked, the rest ok" % ", ".join(sorted(needs_text)),
         lines,
     )
+
+    for conv in data["conventions"]:
+        for lost in conv.get("gone", {"names": []})["names"]:
+            name = lost.encode()
+            buf = compiled[conv["source"]].replace(name, b"~" * len(name))
+            lines, results = check(data, {**compiled, conv["source"]: buf})
+            expect(
+                dict(results)[conv["name"]] == FAILED,
+                "no source text, %s gone: %s FAIL, as expected" % (lost, conv["name"]),
+                lines,
+            )
 
     # A loss that needs no source text to be seen still fails there.
     for conv in data["conventions"]:

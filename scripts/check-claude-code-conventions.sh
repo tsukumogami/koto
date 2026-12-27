@@ -11,7 +11,9 @@
 # literals and object keys the probes look for. From 2.1.339 on it is compiled
 # ahead of time and holds none, so the file shape, the status words and the
 # directory can't be looked at there. The guard then reports them `not checked`
-# with a warning and still exits 0; it never calls them ok. What stands in for
+# with a warning and still exits 0; it never calls them ok. One thing it can
+# still see there: a file-shape name that stands nowhere in the executable any
+# more, which fails (`gone` in the expectations file). What stands in for
 # them is scripts/smoke-native-workflows-render.sh. A release that has source
 # text and lacks a name fails. The recorded release must have source text, so
 # the run a pull request makes always looks at every convention.

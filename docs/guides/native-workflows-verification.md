@@ -104,6 +104,14 @@ stands in for that part (see "The rendered smoke check" below).
 Whether a release has source text is decided by that count alone, not by the
 probes failing. A release that has it and lacks a name still fails.
 
+A little of the file shape can still be seen without source text. Four names,
+`workflowName`, `phaseIndex`, `promptPreview` and `resultPreview`, are rare enough
+that one standing nowhere in the executable is gone, and that fails. Finding
+them doesn't count as `ok`. The expectations file lists them under `gone`, with
+why the other names aren't there. The guard fails too if a later build merely
+stores names another way, so check a `gone` failure with the smoke script before
+changing koto.
+
 ```bash
 scripts/check-claude-code-conventions.sh                       # the recorded release
 scripts/check-claude-code-conventions.sh --version 2.1.320     # a named release
@@ -208,7 +216,8 @@ scripts/check-claude-code-conventions.sh --alter hook-input        # FAIL Sessio
 ```
 
 `--alter` combines with `--version` and `--evidence`. On a release where that
-convention is `not checked` it exits 64, since it shows nothing there.
+convention is still `not checked` it exits 64, since it shows nothing there.
+`--alter file-shape` fails there as well, because `workflowName` is then gone.
 
 ### When koto's file shape changes
 
