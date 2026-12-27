@@ -1,0 +1,335 @@
+//! A bucket copy of a session's log that ends in an unfinished line, where
+//! the host that wrote it may be gone (koto#1368): an import and a supersede
+//! leave the line out and say so, and refuse a last line that is finished but
+//! can't be read. Then what a write that was cut off part way leaves for the
+//! pushes after it.
+//!
+//! Every command starts from a disposable `HOME` and workspace with every
+//! `KOTO_SESSION_*` and `AWS_*` variable removed.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+#[allow(dead_code)]
+#[path = "support/log_tail.rs"]
+mod log_tail;
+#[allow(dead_code)]
+#[path = "support/push_fixture.rs"]
+mod push_fixture;
+
+use log_tail::*;
+use push_fixture::*;
+use std::process::Output;
+
+/// A finished line that isn't an event.
+const UNREADABLE: &[u8] = b"{\"seq\":9,\"timestamp\":\n";
+
+/// Another machine, in a workspace of its own.
+fn elsewhere(s: &Session) -> Host {
+    let host = s.f.other_host("b");
+    let ws = s.f.root.join("ws-b");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::copy(host.ws.join("demo.md"), ws.join("demo.md")).unwrap();
+    Host { ws, ..host }
+}
+
+fn import(s: &Session, into: &Host) -> Output {
+    let from = s.f.host.ws.to_str().unwrap();
+    s.f.koto_on(
+        into,
+        &["session", "import", "s", "--from", from, "--trust-template"],
+        &[],
+    )
+}
+
+/// Run on another machine in the first one's workspace, `into` aside: a run
+/// that isn't on the machine is looked up in the workspace's own part of the
+/// bucket.
+fn supersede(s: &Session, into: &Host) -> Output {
+    let host = Host {
+        ws: s.f.host.ws.clone(),
+        home: into.home.clone(),
+        cache: into.cache.clone(),
+    };
+    s.f.koto_on(
+        &host,
+        &[
+            "init",
+            "t",
+            "--template",
+            "demo.md",
+            "--continues",
+            "s",
+            "--supersede",
+        ],
+        &[],
+    )
+}
+
+/// The bucket's copy of `s`'s log, with `tail` after it. Returns the whole
+/// lines before it.
+fn bucket_ends_in(s: &Session, tail: &[u8]) -> Vec<u8> {
+    let whole = s.f.bucket_log("s").unwrap();
+    let mut torn = whole.clone();
+    torn.extend_from_slice(tail);
+    s.f.s3.put(&s.f.log_key("s"), &torn);
+    whole
+}
+
+/// `out` says on stderr and in its JSON that a piece after event `last` was
+/// left out, and shows none of it.
+fn assert_left_out(out: &Output, tail: &[u8], last: &serde_json::Value) {
+    assert!(out.status.success(), "{}", describe(out));
+    let answer = only_object(out);
+    assert_eq!(answer["tail_cut"]["after_seq"], *last, "{answer}");
+    assert_eq!(answer["tail_cut"]["bytes"], tail.len(), "{answer}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&format!("seq {last}")), "{stderr}");
+    for shown in [stderr.as_ref(), &answer.to_string()] {
+        assert!(!shown.contains("2026-12-27T00:00:"), "{shown}");
+        assert!(!shown.contains("caf"), "{shown}");
+    }
+}
+
+/// The copy starts with the source's whole lines and carries the mark, so the
+/// path it's in stays needed until somebody looks.
+#[test]
+fn an_import_leaves_an_unfinished_line_out_and_says_so() {
+    for tail in [HALF, HALF_CHARACTER] {
+        let s = Session::new(true);
+        let whole = bucket_ends_in(&s, tail);
+        let last = lines(&whole).last().unwrap()["seq"].clone();
+        let b = elsewhere(&s);
+        assert_left_out(&import(&s, &b), tail, &last);
+
+        let copy = Fixture::session_dir_on(&b, "s").join("koto-s.state.jsonl");
+        let copy = std::fs::read(copy).unwrap();
+        assert_eq!(of_type(&copy, "log_tail_cut").len(), 1);
+        let out = s.f.koto_on(&b, &["next", "s", "--no-cleanup"], &[]);
+        assert!(out.status.success(), "{}", describe(&out));
+    }
+}
+
+/// A mark that is already in the bucket's copy comes along, and none is added.
+#[test]
+fn an_import_takes_a_mark_over_and_adds_none() {
+    let s = Session::new(true);
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+    let b = elsewhere(&s);
+    let out = import(&s, &b);
+    assert!(out.status.success(), "{}", describe(&out));
+    let copy = Fixture::session_dir_on(&b, "s").join("koto-s.state.jsonl");
+    let copy = std::fs::read(copy).unwrap();
+    let marks = of_type(&copy, "log_tail_cut");
+    assert_eq!(
+        marks,
+        of_type(&s.f.bucket_log("s").unwrap(), "log_tail_cut")
+    );
+    assert_eq!(marks.len(), 1);
+}
+
+/// The fence follows the last whole event. The unfinished line is neither
+/// closed with a newline nor kept in front of it.
+#[test]
+fn a_supersede_leaves_an_unfinished_line_out_and_says_so() {
+    for tail in [HALF, HALF_CHARACTER] {
+        let s = Session::new(true);
+        let whole = bucket_ends_in(&s, tail);
+        let last = lines(&whole).last().unwrap()["seq"].clone();
+        let b = elsewhere(&s);
+        assert_left_out(&supersede(&s, &b), tail, &last);
+
+        let fenced = s.f.bucket_log("s").unwrap();
+        assert_same_log(
+            &fenced[..whole.len()],
+            &whole,
+            "the events before the fence",
+        );
+        let added = lines(&fenced[whole.len()..]);
+        assert_eq!(added.last().unwrap()["type"], "session_superseded");
+        assert_eq!(added[0]["seq"], last.as_u64().unwrap() + 1);
+    }
+}
+
+/// A finished last line that can't be read is refused by both, and nothing is
+/// written.
+#[test]
+fn a_finished_line_that_can_not_be_read_is_still_refused() {
+    for run in [import, supersede] {
+        let s = Session::new(true);
+        bucket_ends_in(&s, UNREADABLE);
+        let before = s.f.bucket_log("s").unwrap();
+        let b = elsewhere(&s);
+        s.f.s3.clear_requests();
+        let out = run(&s, &b);
+        assert!(!out.status.success(), "{}", describe(&out));
+        // Refused for what the log holds, not because the run wasn't found.
+        assert!(
+            !describe(&out).contains("no session named"),
+            "{}",
+            describe(&out)
+        );
+        assert_eq!(s.f.write_requests(), Vec::<String>::new());
+        assert_same_log(&s.f.bucket_log("s").unwrap(), &before, &describe(&out));
+    }
+}
+
+/// The first host was alive after all and finishes the line: its next write
+/// is refused rather than laid over the fence.
+#[test]
+fn a_first_host_that_finishes_its_line_after_a_supersede_is_refused() {
+    let s = Session::new(true);
+    let before = s.log();
+    bucket_ends_in(&s, HALF);
+    let b = elsewhere(&s);
+    let out = supersede(&s, &b);
+    assert!(out.status.success(), "{}", describe(&out));
+    let fenced = s.f.bucket_log("s").unwrap();
+
+    // The event the line was the start of, written whole on this host only.
+    s.f.koto_on(&s.f.host, ADD, LOCAL);
+    assert!(s.log().len() > before.len());
+    let out = s.koto(&["session", "flush", "s"]);
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &fenced, &describe(&out));
+}
+
+/// An add with an exception flag whose event was written in part marks the
+/// log as owed after its own check. The commands after it still send whole
+/// lines only.
+#[test]
+fn an_excepted_add_cut_off_part_way_sends_no_unfinished_line_later() {
+    // The first runs with the local store set, which isn't the session's.
+    let exceptions: [(&str, &[(&str, &str)]); 2] =
+        [("--allow-store-mismatch", LOCAL), ("--offline", &[])];
+    for (flag, env) in exceptions {
+        let s = Session::new(true);
+        let mut add = vec![flag];
+        add.extend_from_slice(ADD);
+        let mut cmd = s.f.command_on(&s.f.host, &add, env);
+        koto_command::limit_file_size(&mut cmd, s.log().len() as u64 + 40);
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{flag}: {}", describe(&out));
+        let said = describe(&out);
+        assert!(!said.contains("store_mismatch"), "{flag}: {said}");
+
+        s.koto(&["session", "flush", "s"]);
+        let sent = s.f.bucket_log("s").unwrap();
+        assert_eq!(sent.last(), Some(&b'\n'), "{flag}: the bucket's copy");
+        s.ok(ADD);
+        assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), flag);
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1, "{flag}");
+    }
+}
+
+/// The add first gives the last event the newline it lacks, then its own line
+/// stops part way. Every event stays, nothing is marked as lost, and the next
+/// push sends the log as it is here.
+#[test]
+fn a_repair_before_a_cut_off_write_keeps_every_event() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        let whole = s.log();
+        std::fs::write(s.log_path(), &whole[..whole.len() - 1]).unwrap();
+        let out = s.koto_with_room(ADD, whole.len() as u64 + 40);
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        // The newline is the repair's, so taking the add's own bytes back
+        // leaves it.
+        assert_same_log(&s.log(), &whole, &describe(&out));
+
+        let out = s.ok(ADD);
+        assert!(s.log().starts_with(&whole), "{}", describe(&out));
+        assert!(of_type(&s.log(), "log_tail_cut").is_empty());
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+        if cloud {
+            assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+        }
+    }
+}
+
+/// The log here and in the bucket lacks one newline, which `lacking` picks
+/// from the whole log. An add repairs that and is then cut off part way, so
+/// the repair is on this host only: the log stays owed, and the next push
+/// takes the repaired log to the bucket.
+fn assert_repair_stays_owed(lacking: fn(&[u8]) -> usize) {
+    let s = Session::new(true);
+    s.ok(&["next", "s", "--no-cleanup", "--with-data", GO]);
+    let whole = s.log();
+    let mut damaged = whole.clone();
+    assert_eq!(damaged.remove(lacking(&whole)), b'\n');
+    std::fs::write(s.log_path(), &damaged).unwrap();
+    s.f.s3.put(&s.f.log_key("s"), &damaged);
+    assert!(!s.log_is_owed());
+
+    let out = s.koto_with_room(ADD, whole.len() as u64 + 40);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert!(s.log().starts_with(&whole), "{}", describe(&out));
+    assert!(s.log_is_owed(), "{}", describe(&out));
+
+    let out = s.ok(&["session", "flush", "s"]);
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &whole, &describe(&out));
+    assert!(!s.log_is_owed(), "{}", describe(&out));
+}
+
+#[test]
+fn a_supplied_last_newline_stays_owed_when_the_add_is_cut_off() {
+    assert_repair_stays_owed(|whole| whole.len() - 1);
+}
+
+#[test]
+fn a_split_of_two_events_on_one_line_stays_owed_when_the_add_is_cut_off() {
+    assert_repair_stays_owed(|whole| {
+        let end = whole.len() - 1;
+        whole[..end].iter().rposition(|b| *b == b'\n').unwrap()
+    });
+}
+
+/// The open batch of a write window sends the log whether or not it is
+/// marked as owed: closing the window sends whole lines only. A tick opens
+/// the same batch.
+#[test]
+fn closing_a_write_window_sends_no_unfinished_line() {
+    let window = &[("KOTO_WRITE_WINDOW", "s")];
+    for tail in [HALF, HALF_CHARACTER] {
+        let s = Session::new(true);
+        let out = s.koto_env(ADD, window);
+        assert!(out.status.success(), "{}", describe(&out));
+        // The window is open: the add's event is here and not in the bucket.
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+        let sent = s.f.bucket_log("s").unwrap();
+        assert!(of_type(&sent, "context_added").is_empty());
+
+        s.end_in(tail);
+        let out = s.koto_env(&["session", "flush", "s"], window);
+        assert!(out.status.success(), "{}", describe(&out));
+        assert_eq!(only_object(&out)["flushed"], true);
+        assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+        assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+    }
+}
+
+/// Without the append lock the line can't be cut, so the open batch meets it:
+/// what it sends still ends with a whole line.
+#[test]
+fn an_open_batch_leaves_an_unfinished_line_out() {
+    let window = &[("KOTO_WRITE_WINDOW", "s")];
+    for tail in [HALF, HALF_CHARACTER] {
+        let s = Session::new(true);
+        let out = s.koto_env(ADD, window);
+        assert!(out.status.success(), "{}", describe(&out));
+        s.end_in(tail);
+        let torn = s.log();
+        std::fs::remove_file(s.lock_path()).unwrap();
+        std::fs::create_dir(s.lock_path()).unwrap();
+        let out = s.koto_env(&["session", "flush", "s"], window);
+        assert_same_log(&s.log(), &torn, &describe(&out));
+        let sent = s.f.bucket_log("s").unwrap();
+        assert_eq!(sent.last(), Some(&b'\n'), "{}", describe(&out));
+        assert!(torn.starts_with(&sent), "{}", describe(&out));
+    }
+}

@@ -1,0 +1,464 @@
+//! What a mark for a cut line does for the run that holds it (koto#1368):
+//! which command lifts it, which runs it no longer speaks for, and that no
+//! removal by rule takes a run whose log is missing a piece.
+//!
+//! The sweep in a parent's terminal tick is covered through `koto workspace
+//! prune`, which runs the same walk: a parent with children is kept, so the
+//! tick's own sweep finds none.
+//!
+//! Every command starts from a disposable `HOME` and workspace with every
+//! `KOTO_SESSION_*` and `AWS_*` variable removed.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+#[allow(dead_code)]
+#[path = "support/log_tail.rs"]
+mod log_tail;
+#[allow(dead_code)]
+#[path = "support/push_fixture.rs"]
+mod push_fixture;
+
+use log_tail::*;
+use push_fixture::*;
+use serde_json::Value;
+use std::process::Output;
+use std::time::Duration;
+
+/// One second of retention, so a test can wait it out.
+const FAST: &[(&str, &str)] = &[
+    ("KOTO_RETENTION_KEEP", "1s"),
+    ("KOTO_RETENTION_IDLE_PERIOD", "1h"),
+    ("KOTO_RETENTION_STALE_AFTER", "2h"),
+];
+
+fn settle() {
+    std::thread::sleep(Duration::from_millis(1300));
+}
+
+fn seq_of_last(log: &[u8]) -> u64 {
+    lines(log).last().unwrap()["seq"].as_u64().unwrap()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// A finished run whose log ends in an unfinished line; with `cut`, a flush
+/// has put the mark in its place.
+fn finished(cloud: bool, cut: bool) -> Session {
+    let s = Session::new(cloud);
+    s.finish();
+    s.end_in(HALF);
+    if cut {
+        s.ok(&["session", "flush", "s"]);
+        assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+    }
+    s
+}
+
+// ===== The cut and its mark are one step =====
+
+#[test]
+fn a_kill_around_the_rename_leaves_the_line_or_its_mark() {
+    for cloud in BOTH {
+        for (at, marked) in [("before-rename", false), ("after-rename", true)] {
+            let s = Session::new(cloud);
+            let whole = s.log();
+            s.end_in(HALF);
+            let torn = s.log();
+            let out = s.koto_env(ADD, &[("KOTO_TEST_LOG_CUT_FAULT", at)]);
+            assert_eq!(out.status.code(), Some(86), "{at}: {}", describe(&out));
+            if marked {
+                assert!(s.log().starts_with(&whole), "{at}");
+                assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1, "{at}");
+            } else {
+                assert_same_log(&s.log(), &torn, at);
+            }
+            // Either way the next write leaves exactly one mark.
+            s.ok(ADD);
+            assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1, "{at}");
+            assert_eq!(of_type(&s.log(), "context_added").len(), 1, "{at}");
+        }
+    }
+}
+
+/// The disk is full: the file that would hold the whole lines and the mark
+/// can't be written, so the log keeps its unfinished line. A flush of a local
+/// session writes nothing else, so nothing but the cut can fail.
+#[test]
+fn a_cut_that_can_not_be_written_changes_nothing() {
+    let s = Session::new(false);
+    s.end_in(HALF);
+    let torn = s.log();
+    let out = s.koto_with_room(&["session", "flush", "s"], 0);
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert_same_log(&s.log(), &torn, &describe(&out));
+}
+
+/// A write that fails part way takes back exactly its own bytes. Its error
+/// says the event is missing, so no mark is needed.
+#[test]
+fn a_commands_own_failed_write_is_taken_back_without_a_mark() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        let whole = s.log();
+        let out = s.koto_with_room(ADD, whole.len() as u64 + 20);
+        assert!(!out.status.success(), "{}", describe(&out));
+        assert_same_log(&s.log(), &whole, &describe(&out));
+        s.ok(ADD);
+        assert!(of_type(&s.log(), "log_tail_cut").is_empty());
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+    }
+}
+
+/// A writer already waiting for the lock writes into the file the cut put in
+/// place, not into the one it replaced.
+#[test]
+fn a_waiting_writers_event_survives_the_cut() {
+    let s = Session::new(false);
+    s.end_in(HALF);
+    let held = hold_exclusive(&s.lock_path());
+    let waiting: Vec<_> = ["a.md", "b.md"]
+        .iter()
+        .map(|key| s.spawn(&["context", "add", "s", key, "--from-file", "note.txt"]))
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    drop(held);
+    for child in waiting {
+        let out = child.output();
+        assert!(out.status.success(), "{}", describe(&out));
+    }
+    assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+    assert_eq!(of_type(&s.log(), "context_added").len(), 2);
+}
+
+// ===== Who lifts a mark =====
+
+/// `koto next` refuses a cancelled run, and that refusal is still a look at
+/// it: it names the lost piece, and the path is free afterwards.
+#[test]
+fn the_refusal_of_a_cancelled_run_names_the_piece_and_lifts_the_mark() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        s.ok(&["cancel", "s"]);
+        let last = seq_of_last(&s.log());
+        s.end_in(HALF);
+        s.ok(&["session", "flush", "s"]);
+        s.assert_needed();
+
+        let out = s.koto(&["next", "s", "--no-cleanup"]);
+        assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+        let answer = only_object(&out);
+        assert_eq!(answer["error"]["code"], "terminal_state", "{answer}");
+        assert_eq!(answer["error"]["message"], "workflow has been cancelled");
+        assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+        assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1);
+        s.assert_not_needed();
+
+        // With nothing left to lift, the refusal writes nothing.
+        let before = s.log();
+        let out = s.koto(&["next", "s", "--no-cleanup"]);
+        assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+        assert!(only_object(&out).get("tail_cut").is_none());
+        assert_same_log(&s.log(), &before, &describe(&out));
+    }
+}
+
+/// A cancelled run that was rewound gets the same refusal, so it lifts the
+/// mark too. Whether such a run keeps the path for another reason is
+/// koto#1372's, not this test's.
+#[test]
+fn the_refusal_of_a_cancelled_and_rewound_run_lifts_the_mark() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        s.ok(&["next", "s", "--no-cleanup", "--with-data", GO]);
+        s.ok(&["cancel", "s"]);
+        s.ok(&["rewind", "s"]);
+        let last = seq_of_last(&s.log());
+        s.end_in(HALF);
+        s.ok(&["session", "flush", "s"]);
+
+        let out = s.koto(&["next", "s", "--no-cleanup"]);
+        assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+        let answer = only_object(&out);
+        assert_eq!(answer["error"]["code"], "terminal_state", "{answer}");
+        assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+        assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1);
+    }
+}
+
+/// The tick that lifts the mark of a finished run keeps the run, so whoever
+/// ran it can still look.
+#[test]
+fn the_tick_that_lifts_a_mark_keeps_the_finished_run() {
+    let s = finished(false, true);
+    s.ok(&["next", "s"]);
+    assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1);
+}
+
+#[test]
+fn a_mark_keeps_the_path_when_the_owner_has_ended() {
+    let s = finished(false, true);
+    let ws = s.f.host.ws.to_str().unwrap().to_string();
+    let out = s.koto(&["session", "needed", &ws, "--owner-ended"]);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+}
+
+// ===== Runs another one has taken over =====
+
+/// The successor carries the mark, and the sealed run's own no longer keeps
+/// the path.
+#[test]
+fn a_replaced_runs_mark_moves_to_its_successor() {
+    let s = Session::new(false);
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+    s.ok(&["session", "replace", "s", "--as", "t"]);
+    assert_eq!(of_type(&s.log_of("t"), "log_tail_cut").len(), 1);
+
+    // Both runs are closed; only the successor's mark is left to look at.
+    s.ok(&["cancel", "t"]);
+    let out = s.needed();
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("session t"), "{said}");
+    assert!(said.contains("koto next t"), "{said}");
+
+    assert_eq!(
+        s.koto(&["next", "t", "--no-cleanup"]).status.code(),
+        Some(2)
+    );
+    assert!(of_type(&s.log(), "log_tail_seen").is_empty());
+    s.assert_not_needed();
+}
+
+/// A replace that was killed while it wrote the seal closed nothing: the run
+/// isn't sealed, and the mark for that cut keeps the path.
+#[test]
+fn a_seal_cut_in_half_is_no_seal() {
+    let sealed = Session::new(false);
+    let before = sealed.log();
+    sealed.ok(&["session", "replace", "s", "--as", "t"]);
+    let after = sealed.log();
+    let seal = &after[before.len()..];
+    assert_eq!(seal.iter().filter(|b| **b == b'\n').count(), 1);
+
+    let s = Session::new(false);
+    s.finish();
+    s.end_in(&seal[..seal.len() / 2]);
+    s.assert_needed();
+    s.ok(&["session", "flush", "s"]);
+    s.assert_needed();
+    // It takes writes, as a sealed run wouldn't.
+    s.ok(ADD);
+}
+
+/// A successor that starts afresh has no copy of the mark, so the command
+/// that opens it says that the old log was missing a piece.
+#[test]
+fn a_fresh_successor_is_told_of_the_lost_piece() {
+    let opens: [&[&str]; 2] = [
+        &["session", "replace", "s", "--restart"],
+        &[
+            "init",
+            "t",
+            "--template",
+            "demo.md",
+            "--continues",
+            "s",
+            "--supersede",
+        ],
+    ];
+    for args in opens {
+        let s = Session::new(false);
+        let last = seq_of_last(&s.log());
+        s.end_in(HALF);
+        s.ok(&["session", "flush", "s"]);
+        let out = s.ok(args);
+        let answer = only_object(&out);
+        assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+        assert!(
+            stderr(&out).contains(&format!("seq {last}")),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
+/// The refusal names the command that gets past it.
+#[test]
+fn a_replace_over_an_unfinished_line_names_the_flush() {
+    let s = Session::new(false);
+    s.end_in(HALF);
+    let torn = s.log();
+    let out = s.koto(&["session", "replace", "s", "--as", "t"]);
+    assert!(!out.status.success(), "{}", describe(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out);
+    assert!(said.contains("koto session flush s"), "{said}");
+    assert_same_log(&s.log(), &torn, &describe(&out));
+
+    s.ok(&["session", "flush", "s"]);
+    s.ok(&["session", "replace", "s", "--as", "t"]);
+}
+
+// ===== Removals =====
+
+/// Neither prune takes the run, and both previews list it as kept, for a mark
+/// and for a line nobody has cut yet. After the look it goes like any other.
+#[test]
+fn a_prune_keeps_a_run_whose_log_is_missing_a_piece() {
+    for (cloud, cut) in [(false, true), (false, false), (true, true), (true, false)] {
+        let s = finished(cloud, cut);
+        settle();
+        for args in [
+            &["session", "prune", "--all"][..],
+            &["session", "prune", "--all", "--apply"][..],
+        ] {
+            let out = s.koto_env(args, FAST);
+            assert!(out.status.success(), "{}", describe(&out));
+            let answer = only_object(&out);
+            let kept = answer["kept"].as_array().unwrap();
+            assert!(kept.iter().any(|k| k["session"] == "s"), "{answer}");
+            assert!(s.log_path().exists());
+        }
+        for last in ["--dry-run", "--yes"] {
+            let out = s.koto_env(&["workspace", "prune", "--root", "s", last], FAST);
+            assert!(s.log_path().exists(), "{last}: {}", describe(&out));
+        }
+
+        s.ok(&["next", "s", "--no-cleanup"]);
+        settle();
+        let out = s.koto_env(&["session", "prune", "--all", "--apply"], FAST);
+        assert!(out.status.success(), "{}", describe(&out));
+        assert!(!s.log_path().exists(), "{}", describe(&out));
+    }
+}
+
+/// A finished child whose log is missing a piece stays when its finished
+/// parent's tree is pruned.
+#[test]
+fn a_prune_of_the_tree_keeps_a_marked_child() {
+    let s = Session::new(false);
+    s.ok(&["init", "s.child", "--template", "demo.md", "--parent", "s"]);
+    for _ in 0..2 {
+        s.ok(&["next", "s.child", "--no-cleanup", "--with-data", GO]);
+    }
+    s.end_log_in("s.child", HALF);
+    s.ok(&["session", "flush", "s.child"]);
+    s.finish();
+    settle();
+    let out = s.koto_env(&["workspace", "prune", "--root", "s", "--yes"], FAST);
+    assert!(
+        s.names().contains(&"s.child".to_string()),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(of_type(&s.log_of("s.child"), "log_tail_cut").len(), 1);
+}
+
+/// A new run under the same name starts, and the old one moves aside instead
+/// of going away, still marked. The path stays needed for it under its new
+/// name, until the `koto next` that stderr names.
+#[test]
+fn a_new_run_of_the_same_name_moves_a_marked_one_aside() {
+    for cut in [true, false] {
+        let s = finished(false, cut);
+        let out = s.ok(&["init", "s", "--template", "demo.md", "--replace-terminal"]);
+        let aside = s
+            .names()
+            .into_iter()
+            .find(|n| n != "s")
+            .unwrap_or_else(|| panic!("nothing moved aside: {}", describe(&out)));
+        assert_eq!(of_type(&s.log_of(&aside), "log_tail_cut").len(), 1);
+        assert!(
+            stderr(&out).contains(&format!("koto next {aside}")),
+            "{}",
+            stderr(&out)
+        );
+        assert!(of_type(&s.log(), "log_tail_cut").is_empty());
+
+        // With the new run closed, only the one moved aside is left.
+        s.ok(&["cancel", "s"]);
+        let needed = s.needed();
+        assert_eq!(needed.status.code(), Some(1), "{}", describe(&needed));
+        let said = String::from_utf8_lossy(&needed.stdout).into_owned();
+        assert!(said.contains(&aside), "{said}");
+        s.ok(&["next", &aside, "--no-cleanup"]);
+        assert_eq!(of_type(&s.log_of(&aside), "log_tail_seen").len(), 1);
+        s.assert_not_needed();
+    }
+}
+
+/// Removing a run by its name still removes it, and says what was missing.
+#[test]
+fn a_cleanup_by_name_removes_the_run_and_says_what_was_missing() {
+    for cloud in BOTH {
+        for cut in [true, false] {
+            let s = finished(cloud, cut);
+            let last = lines_before_tail(&s.log())
+                .iter()
+                .rev()
+                .find(|l| l["type"] != "log_tail_cut")
+                .unwrap()["seq"]
+                .clone();
+            let out = s.ok(&["session", "cleanup", "s"]);
+            assert!(!s.log_path().exists());
+            assert!(
+                stderr(&out).contains(&format!("seq {last}")),
+                "{}",
+                stderr(&out)
+            );
+        }
+    }
+}
+
+// ===== Readers =====
+
+#[test]
+fn session_workflows_is_not_complete_over_an_unfinished_line() {
+    let s = Session::held();
+    let read = |s: &Session| -> Value {
+        only_object(&s.ok(&["session", "workflows", "--harness-session", "h1", "--json"]))
+    };
+    assert_eq!(read(&s)["complete"], true);
+    s.end_in(HALF);
+    let torn = read(&s);
+    assert_eq!(torn["complete"], false, "{torn}");
+    assert!(torn.to_string().contains("truncated_tail"), "{torn}");
+    s.ok(&["session", "flush", "s"]);
+    assert_eq!(read(&s)["complete"], true);
+}
+
+/// Changing the header rewrites the whole log: it cuts first, so the line
+/// can't grow into the next event.
+#[test]
+fn a_header_change_cuts_the_unfinished_line_first() {
+    for cloud in BOTH {
+        for tail in [HALF, HALF_CHARACTER] {
+            let s = Session::new(cloud);
+            s.end_in(tail);
+            let ws = s.f.host.ws.to_str().unwrap().to_string();
+            s.ok(&["session", "update", "s", "--execution-dir", &ws]);
+            assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+        }
+    }
+}
+
+/// The lock file can't be opened, so nothing may be cut: the error names it.
+#[test]
+fn without_the_lock_nothing_is_cut() {
+    let s = Session::new(false);
+    s.end_in(HALF);
+    let torn = s.log();
+    let _ = std::fs::remove_file(s.lock_path());
+    std::fs::create_dir(s.lock_path()).unwrap();
+    let out = s.koto(ADD);
+    assert!(!out.status.success(), "{}", describe(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out);
+    assert!(said.contains(s.lock_path().to_str().unwrap()), "{said}");
+    assert_same_log(&s.log(), &torn, &describe(&out));
+}

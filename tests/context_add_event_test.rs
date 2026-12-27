@@ -98,7 +98,7 @@ impl Session {
         }
         cmd.envs(env.iter().copied());
         if let Some(room) = room {
-            limit_file_size(&mut cmd, room);
+            koto_command::limit_file_size(&mut cmd, room);
         }
         cmd.output().unwrap()
     }
@@ -197,30 +197,6 @@ fn events(log: &[u8]) -> usize {
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|e| e["type"] == "context_added" && e["payload"]["key"] == KEY)
         .count()
-}
-
-/// Run `cmd` with no file able to grow past `room` bytes; a write past it
-/// fails. An instrumented koto writes its coverage profile nowhere, since
-/// the limit would cut that file off too.
-fn limit_file_size(cmd: &mut std::process::Command, room: u64) {
-    use std::os::unix::process::CommandExt;
-    cmd.env("LLVM_PROFILE_FILE", "/dev/null");
-    let limit = libc::rlimit {
-        rlim_cur: room as libc::rlim_t,
-        rlim_max: room as libc::rlim_t,
-    };
-    // SAFETY: `setrlimit` and `signal` are async-signal-safe, and nothing
-    // else runs between the fork and the exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
-                || libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
 }
 
 fn set_mode(path: &Path, mode: u32) {
