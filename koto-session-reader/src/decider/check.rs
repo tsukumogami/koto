@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::template::decider::Stability;
 use crate::template::decider_check::{
     CheckCriterion, CheckMode, ESCAPE_VALUE, FAIL_VALUE, PASS_VALUE,
 };
@@ -394,6 +395,10 @@ pub struct DeciderCheck {
     /// any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_labels: Option<UnitLabels>,
+    /// The level the criterion's author named. Absent when they named none,
+    /// and on records written before levels existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
 }
 
 impl DeciderCheck {
@@ -471,6 +476,10 @@ pub struct DeciderFallback {
     /// any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_labels: Option<UnitLabels>,
+    /// The level the criterion's author named. Absent when they named none,
+    /// and on records written before levels existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
 }
 
 /// The agent's answer to one fallback: the payload of the
@@ -613,7 +622,6 @@ pub fn confidence_bp(probabilities: &BTreeMap<String, f64>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::template::decider::Stability;
 
     fn criterion() -> CheckCriterion {
         CheckCriterion {
@@ -835,6 +843,7 @@ mod tests {
             input_bytes: None,
             unit: None,
             unit_labels: None,
+            stability: None,
         };
         let v = serde_json::to_value(&fb).unwrap();
         assert_eq!(v["reason"], "extraction_failed");
@@ -893,6 +902,7 @@ mod tests {
             endpoint_origin: Some(SettingOrigin::Default),
             unit: None,
             unit_labels: None,
+            stability: None,
         };
         let v = serde_json::to_value(&rec).unwrap();
         assert_eq!(v["outcome"], "unanswered");

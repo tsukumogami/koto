@@ -460,6 +460,7 @@ mod tests {
             endpoint_origin: Some(SettingOrigin::Default),
             unit: None,
             unit_labels: None,
+            stability: None,
         }
     }
 

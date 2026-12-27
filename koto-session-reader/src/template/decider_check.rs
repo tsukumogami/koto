@@ -124,8 +124,9 @@ pub struct CheckCriterion {
     /// the visit. Never sent to the decider and never logged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_text: Option<String>,
-    /// The level the author named; `None` when they named none, and then
-    /// `mode` and the user's older mode decide.
+    /// The level the author named; `None` when they named none. Such a
+    /// criterion is graded in shadow whatever `mode` and the user's older
+    /// setting say, so a `veto` recorded on one comes from an older koto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stability: Option<Stability>,
 }

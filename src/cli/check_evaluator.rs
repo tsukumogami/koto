@@ -927,6 +927,7 @@ impl<'a> CliCheckEvaluator<'a> {
                 input_bytes: input.map(|(_, n)| *n),
                 unit: unit.cloned(),
                 unit_labels: unit_labels.clone(),
+                stability: criterion.stability,
             }),
             _ => None,
         };
@@ -958,6 +959,7 @@ impl<'a> CliCheckEvaluator<'a> {
                 endpoint_origin: Some(self.endpoint_origin),
                 unit: unit.cloned(),
                 unit_labels,
+                stability: criterion.stability,
             }
         });
         Graded {
@@ -1756,6 +1758,7 @@ mod tests {
                     input_bytes: None,
                     unit: None,
                     unit_labels: None,
+                    stability: None,
                 };
                 let graded = vec![Graded {
                     criterion: &spec.levelled[0],

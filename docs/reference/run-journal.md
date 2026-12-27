@@ -92,10 +92,10 @@ their digest (see
 | `decider_consulted` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.decider.provider`, `koto.decider.model`, `koto.decider.outcome`, `koto.decider.error_class`, `koto.decider.input_tokens`, `koto.decider.output_tokens`, `koto.decider.unread_usage_attempts`, `koto.decider.latency_ms`, `koto.decider.directive_bytes`, `koto.decider.reason`, `koto.decider.input_label`, `koto.decider.input_bytes`, `koto.decider.field_count`, `koto.decider.field`, `koto.decider.answer`, `koto.decider.mode`, `koto.decider.threshold_met`, `koto.classifier.stability` | koto consults the decider about a state's evidence. |
 | `decider_field` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.decider.consulted_seq`, `koto.decider.field`, `koto.decider.answer`, `koto.decider.mode`, `koto.decider.threshold_met`, `koto.classifier.stability` | Once for each field of a consultation that asked about more than one, after its `decider_consulted`. |
 | `evidence_field` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.evidence.field`, `koto.evidence.value` | Once for each enum or boolean field of the agent's evidence submission (see [Evidence fields](#evidence-fields)). |
-| `decider_answered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.decider.field`, `koto.decider.agent_answer`, `koto.decider.consulted_seq` | The agent submits evidence for a field the decider was consulted about and didn't decide. |
-| `decider_checked` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.provider`, `koto.decider.model`, `koto.decider.mode`, `koto.decider.outcome`, `koto.decider.confidence_bp`, `koto.decider.reason`, `koto.decider.blocked`, `koto.decider.error_class`, `koto.decider.input_tokens`, `koto.decider.output_tokens`, `koto.decider.unread_usage_attempts`, `koto.decider.attempts`, `koto.decider.latency_ms`, `koto.decider.input_bytes` | koto grades one criterion of a decider check, on one unit for a unit-mode check. |
-| `decider_fallback` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.mode`, `koto.decider.reason`, `koto.decider.input_bytes` | A decider-check criterion that got no verdict is handed to the agent. |
-| `decider_check_answered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.answer`, `koto.decider.reason`, `koto.decider.fallback_seq` | `koto decider answer` records the agent's answer to a criterion handed to it. |
+| `decider_answered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.decider.field`, `koto.decider.answer`, `koto.decider.agent_answer`, `koto.decider.consulted_seq`, `koto.classifier.stability` | The agent submits evidence for a field the decider was consulted about and didn't decide. |
+| `decider_checked` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.provider`, `koto.decider.model`, `koto.decider.mode`, `koto.decider.outcome`, `koto.decider.confidence_bp`, `koto.decider.reason`, `koto.decider.blocked`, `koto.decider.error_class`, `koto.decider.input_tokens`, `koto.decider.output_tokens`, `koto.decider.unread_usage_attempts`, `koto.decider.attempts`, `koto.decider.latency_ms`, `koto.decider.input_bytes`, `koto.classifier.stability` | koto grades one criterion of a decider check, on one unit for a unit-mode check. |
+| `decider_fallback` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.mode`, `koto.decider.reason`, `koto.decider.input_bytes`, `koto.classifier.stability` | A decider-check criterion that got no verdict is handed to the agent. |
+| `decider_check_answered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check`, `koto.rule.id`, `koto.unit.key`, `koto.unit.document`, `koto.unit.section`, `koto.decider.answer`, `koto.decider.reason`, `koto.decider.fallback_seq`, `koto.classifier.stability` | `koto decider answer` records the agent's answer to a criterion handed to it. |
 | `rule_delivered` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check.name`, `koto.rule.id`, `koto.rule.extent`, `koto.rule.unit_count`, `koto.rule.via`, `koto.rule.delivery` | A `koto next` response hands back a failed criterion's rule, a command check reports a rule it printed or refused, or `koto next` prints a directive that carries a rule its state declares in `directive_rules`. |
 | `check_overridden` | `koto.seq`, `koto.visit.seq`, `koto.state`, `koto.check` | An override is recorded for a gate. |
 | `review_round` | `koto.seq`, `koto.visit.seq`, `koto.doc.type`, `koto.doc.format`, `koto.doc.schema`, `koto.review.round`, `koto.review.seat_count`, `koto.review.fallback` | `koto review record ... round-started` records that a document review round's seats were spawned. |
@@ -413,6 +413,17 @@ shape is written as its digest, as a rule id is (see [Rule ids](#rule-ids)).
 An agent's value that isn't one of the field's declared values is written
 `other`, never as submitted.
 
+`koto.decider.answer` is the classifier's answer on `decider_consulted`,
+`decider_field` and `decider_answered`, where the agent's own is in
+`koto.decider.agent_answer`. On `decider_check_answered` it is the agent's.
+
+`koto.classifier.stability` is the stability level of the question or criterion a
+record is about, whether or not the classifier's answer acted. It is `stable`
+when the template says so and `experimental` for every other use, one that
+names no level included, so it tells a stable use from any other without the
+template. The records of a use an older koto consulted about, whose event
+holds no level, say `experimental` too.
+
 ### `decider_consulted`
 
 One record per consultation of the decider about a state's evidence: a
@@ -436,15 +447,15 @@ committed `decider_consulted` event.
 | `koto.decider.field_count` | integer | always | How many fields the consultation asked about. |
 | `koto.decider.field` | string | one field | The field's name. |
 | `koto.decider.answer` | string | one field | What the decider answered for it, the column `koto decider report` puts it in: the winning declared value (`"true"` or `"false"` for a boolean) when it met its threshold, whether or not it was applied; `below_threshold` when the winner fell short of its threshold; `escape` when no declared value won (the escape, a tie, or a boolean with neither or both sides at threshold); or `no_answer` when the consultation got no usable answer (`input_unavailable` or `error`). |
-| `koto.decider.mode` | string | one field, when known | The effective mode of that answer. A question that names no level has the declared mode, after the user's and project's modes. A question that names one declares no mode but `never`, and its other answers get theirs from the level: `auto` on a `stable` question. It is the winner's (`shadow`, `auto` or `never`) when it is a declared value, below threshold included; otherwise the mode every declared value of the field shares, and left out when they differ. |
+| `koto.decider.mode` | string | one field, when known | The effective mode of that answer. A question without a level is never above `shadow`, whatever mode the template declares and whatever the older settings say; `auto` on one comes from an older koto. A question that names a level declares no mode but `never`, and its other answers get theirs from the level: `auto` on a `stable` question. It is the winner's (`shadow`, `auto` or `never`) when it is a declared value, below threshold included; otherwise the mode every declared value of the field shares, and left out when they differ. |
 | `koto.decider.threshold_met` | boolean | one field, when a declared value won | Whether the winning declared value met its threshold: `true` with that value as the answer, `false` with `below_threshold`. Left out with `escape` and `no_answer`, where no declared value won. |
-| `koto.classifier.stability` | string | one field, when its author named a level | The level the template gives the question, `stable` or `experimental`, whether or not the answer acted. |
+| `koto.classifier.stability` | string | always | The level of the question, `stable` or `experimental`. With several fields it is `stable` when every one of them is and `experimental` otherwise; a template can't mix stable questions with others in one state. |
 
 The answer keys describe one field. A consultation of one field, which is
 every shipped template's case, carries them itself. A consultation of
-several carries none of them: one [`decider_field`](#decider_field) record
-per field follows it instead, so the consultation's tokens and timings are
-still written once.
+several carries none of them but the level its fields share: one
+[`decider_field`](#decider_field) record per field follows it instead, so
+the consultation's tokens and timings are still written once.
 
 ### `decider_field`
 
@@ -459,7 +470,7 @@ field-name order, right after its `decider_consulted`.
 | `koto.decider.answer` | string | always | As on `decider_consulted`. |
 | `koto.decider.mode` | string | when known | As on `decider_consulted`. |
 | `koto.decider.threshold_met` | boolean | when answered | As on `decider_consulted`. |
-| `koto.classifier.stability` | string | when its author named a level | As on `decider_consulted`. |
+| `koto.classifier.stability` | string | always | The level of this question, `stable` or `experimental`. |
 
 ### `decider_answered`
 
@@ -480,8 +491,10 @@ nothing came before the answer to pair it with. The ledger writes no
 |-------|------|---------|-------------|
 | `koto.state` | string | always | The state the evidence was submitted on. |
 | `koto.decider.field` | string | always | The field's name. |
+| `koto.decider.answer` | string | always | The classifier's answer that didn't act, the same value as on the consultation's own record: a declared value (one marked `never`, say), `below_threshold`, `escape` or `no_answer`. |
 | `koto.decider.agent_answer` | string | always | The agent's value when it is one of the field's declared values (`"true"` or `"false"` for a boolean), otherwise `other`. |
 | `koto.decider.consulted_seq` | integer | always | The `koto.seq` of the `decider_consulted` record this answer pairs with. |
+| `koto.classifier.stability` | string | always | The level of the question, from the consultation. |
 
 ### Joining a consultation's answers
 
@@ -490,10 +503,13 @@ A `decider_answered` pairs with the `decider_consulted` that has the same
 `koto.decider.consulted_seq`. The pair is the consultation of the
 decider's own visit: a transition from the state to itself begins a new
 one, so an answer after a self-loop pairs only with a consultation made
-after it, even though both share one `koto.visit.seq`. With the
-consultation's `koto.decider.answer` (or its `decider_field` records'), the
-pairs give agreement, coverage and the below-threshold rate per field, as
-`koto decider report` computes them from the ledger.
+after it, even though both share one `koto.visit.seq`. The
+`decider_answered` holds both answers, so it shows by itself whether the
+classifier and the agent agreed; one an older koto wrote holds only the
+agent's and needs the consultation's `koto.decider.answer` (or its
+`decider_field` records'). The pairs give agreement, coverage and the
+below-threshold rate per field, as `koto decider report` computes them from
+the ledger.
 
 An agent that submits the same field more than once in the visit writes a
 `decider_answered` for each submission. Its answer is the one with the
@@ -534,10 +550,16 @@ within a visit appends no event, so it writes no record.
 | `koto.decider.attempts` | integer | always | Provider calls made for this criterion, 0 when none was sent. |
 | `koto.decider.latency_ms` | integer | always | Wall time of those calls, in milliseconds. |
 | `koto.decider.input_bytes` | integer | when the extraction produced output | The slice's size in bytes, after redaction, as captured. Capture stops at 64 KiB, so 65,536 means at least that many. |
+| `koto.classifier.stability` | string | always | The level of the criterion, `stable` or `experimental`. |
 
 A failing veto criterion is also one of its gate's error rules, so the
 gate's `check_evaluated` that follows has a `check_rule` for it under the
 same `koto.rule.id`.
+
+Should a record hold the verdict of a check that only runs on trial, the
+thing to compare it with is what happened next in the run, not a decision of
+the agent: nobody asked the agent the same thing. That is weaker evidence than
+a question's, whose answer stands beside the agent's own.
 
 To total decider tokens, sum `koto.decider.input_tokens` and
 `koto.decider.output_tokens` over both decider kinds, by
@@ -570,6 +592,7 @@ decider decides it. A fallback's record comes after its evaluation's
 | `koto.decider.mode` | string | always | The criterion's effective mode: `veto` or `shadow`. |
 | `koto.decider.reason` | string | always | Why it got no verdict, as on `decider_checked`. A fixed identifier, never a message, a path or instruction text. |
 | `koto.decider.input_bytes` | integer | except with `extraction_failed` | The slice's size in bytes, after redaction, as captured. Capture stops at 64 KiB, so 65,536 means at least that many. Absent when the extraction failed and there is no slice. |
+| `koto.classifier.stability` | string | always | The level of the criterion, `stable` or `experimental`. |
 
 A criterion still waiting is evaluated again on every `koto next`, and each
 evaluation that hands it over again writes another record. So the number of
@@ -601,6 +624,7 @@ to a criterion handed to it, recorded with `koto decider answer`.
 | `koto.decider.answer` | string | always | The agent's answer: `pass`, `fail` or `unclear`. |
 | `koto.decider.reason` | string | when the log holds the fallback | Why the criterion fell back, from the `decider_fallback` it answers, with the same values. |
 | `koto.decider.fallback_seq` | integer | always | The `koto.seq` of the `decider_fallback` record it answers. |
+| `koto.classifier.stability` | string | when the log holds the fallback | The level of the criterion, from the `decider_fallback` it answers. |
 
 To set the agent's answer beside the decider's, join it to the
 `decider_checked` records with the same `koto.session.id`,

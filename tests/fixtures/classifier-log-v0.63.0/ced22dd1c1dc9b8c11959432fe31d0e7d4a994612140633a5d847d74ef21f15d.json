@@ -1,0 +1,131 @@
+{
+  "format_version": 1,
+  "name": "older-review",
+  "version": "1.0",
+  "initial_state": "review",
+  "variables": {
+    "CHANGE": {
+      "description": "What the change does",
+      "default": "adds-a-and-b"
+    }
+  },
+  "states": {
+    "finished": {
+      "directive": "Finished.",
+      "terminal": true
+    },
+    "review": {
+      "directive": "Review the change.",
+      "transitions": [
+        {
+          "target": "work",
+          "when": {
+            "verdict": "proceed"
+          }
+        },
+        {
+          "target": "rework",
+          "when": {
+            "verdict": "stop"
+          }
+        }
+      ],
+      "accepts": {
+        "verdict": {
+          "field_type": "enum",
+          "required": true,
+          "values": [
+            "proceed",
+            "stop"
+          ],
+          "description": "Is the change ready?",
+          "decider": {
+            "answers": {
+              "proceed": {
+                "description": "The change is ready.",
+                "mode": "auto",
+                "threshold": 0.9
+              },
+              "stop": {
+                "description": "The change isn't ready.",
+                "mode": "never",
+                "threshold": 0.9
+              }
+            },
+            "escape": {
+              "value": "unclear",
+              "description": "Can't tell."
+            },
+            "inputs": [
+              {
+                "source": {
+                  "var": "CHANGE"
+                },
+                "label": "change",
+                "max_bytes": 8192
+              }
+            ]
+          }
+        }
+      }
+    },
+    "rework": {
+      "directive": "Change it.",
+      "transitions": [
+        {
+          "target": "review",
+          "when": {
+            "again": true
+          }
+        }
+      ],
+      "accepts": {
+        "again": {
+          "field_type": "boolean",
+          "required": true,
+          "description": "Again?"
+        }
+      }
+    },
+    "work": {
+      "directive": "Give each comment a reason.",
+      "transitions": [
+        {
+          "target": "finished"
+        }
+      ],
+      "gates": {
+        "comments": {
+          "type": "decider-check",
+          "command": "echo '// adds a and b'",
+          "decider_check": {
+            "max_bytes": 2560,
+            "label": "comments",
+            "criteria": [
+              {
+                "rule_id": "reasons",
+                "rule_ref": "https://example.org/rules/reasons",
+                "question": "Does the comment give a reason?",
+                "pass": "It gives one.",
+                "fail": "It gives none.",
+                "escape": "Can't tell.",
+                "threshold": 0.9,
+                "mode": "veto"
+              },
+              {
+                "rule_id": "wording",
+                "rule_ref": "https://example.org/rules/wording",
+                "question": "Is the comment worded well?",
+                "pass": "It is.",
+                "fail": "It isn't.",
+                "escape": "Can't tell.",
+                "threshold": 0.9,
+                "mode": "veto"
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

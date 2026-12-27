@@ -749,6 +749,10 @@ events:
       unit_labels:
         type: object
         required: false
+      stability:
+        type: string
+        required: false
+        enum: ["stable", "experimental"]
 
   decider_fallback:
     tier: 2
@@ -787,6 +791,10 @@ events:
       unit_labels:
         type: object
         required: false
+      stability:
+        type: string
+        required: false
+        enum: ["stable", "experimental"]
 
   decider_check_answered:
     tier: 2
@@ -2690,7 +2698,7 @@ isn't in it, and a state with no other question gets no event.
 | `latency_ms` | integer | Yes | Wall time of the provider call. |
 | `directive_bytes` | integer | Yes | Byte length of the directive and details the agent would have received for this state. |
 | `endpoint_origin` | string | No | Where the endpoint came from: `"default"`, `"user"`, or `"env"`. |
-| `fields` | object | Yes | Keyed by declared field. Each holds its `declaration_hash`, the effective `modes` (for a question that names a `stability`, they come from the level: `never` for an answer the template marks so, `auto` for a `stable` question's others), `probabilities` rounded to four places (absent when there was no usable answer), `winning`, `confidence`, `threshold`, `at_threshold`, a per-field `outcome`, and `stability` (`"stable"` or `"experimental"`) when the template names a level for the question. |
+| `fields` | object | Yes | Keyed by declared field. Each holds its `declaration_hash`, the effective `modes` (for a question that names a `stability`, they come from the level: `never` for an answer the template marks so, `auto` for a `stable` question's others; an answer of a question that names none is never above `shadow`), `probabilities` rounded to four places (absent when there was no usable answer), `winning`, `confidence`, `threshold`, `at_threshold`, a per-field `outcome`, and `stability` (`"stable"` or `"experimental"`) when the template names a level for the question. |
 | `input_tokens` | integer | No | Input tokens the provider reported for a billed answer: any 2xx answer, including one koto couldn't use (`outcome` `"error"`). Only the answer's usage counts are read. Absent when no usage could be read, including for a non-2xx status or a transport failure, which aren't billed. Counted as `decider_checked` counts them. |
 | `output_tokens` | integer | No | Output tokens, likewise. |
 | `unread_usage_attempts` | integer | No | Billed answers whose usage couldn't be read (0 or 1, since the routing decider makes one attempt), the size of any remaining undercount. Written on every event; absent only on events from before it existed, which read as 0. |
@@ -2746,7 +2754,8 @@ appends none.
     "unread_usage_attempts": 0,
     "attempts": 1,
     "latency_ms": 250,
-    "endpoint_origin": "default"
+    "endpoint_origin": "default",
+    "stability": "stable"
   }
 }
 ```
@@ -2759,7 +2768,7 @@ appends none.
 | `rule_id` | string | Yes | The criterion's id, as the template declares it. Opaque to koto; once a rule registry exists it must be that registry's id, so adjudications naming the rule can join. |
 | `rule_ref` | string | Yes | The criterion's reference to its rule text. Opaque. |
 | `declaration_hash` | string | Yes | SHA-256 over the criterion's `rule_id`, question, pass, fail and escape descriptions, and its check's command (before substitution), byte budget and label. Mode, threshold and `rule_ref` are left out. |
-| `mode` | string | Yes | The effective mode. For a criterion that names no `stability`: `veto` only when the template says `veto` and the user's effective decider mode is `auto`; otherwise `shadow`. A criterion that names one has no mode in the template: `stable` is `veto`, whatever the user's decider mode, and an `experimental` one isn't asked, so it has no event. |
+| `mode` | string | Yes | The effective mode, which the criterion's level decides: `veto` for a `stable` one and `shadow` for every other. A criterion that names no `stability` is `shadow`, whatever mode the template declares and whatever the user's old decider setting says, so a `veto` on one comes from an older koto. This koto asks only `stable` criteria, so it writes no event for the others. |
 | `threshold` | number | Yes | The criterion's threshold, from 0.5 to 1.0. The frontmatter types it `any`, since the vocabulary has no number type. |
 | `outcome` | string | Yes | `pass`, `fail`, `escape`, `unanswered` or `not_graded`. Consumers MUST tolerate other values. |
 | `reason` | string | No | With `unanswered` only: `provider_error`, `unreadable_response`, `over_budget`, `extraction_failed`, `cap_spent` or `busy`. |
@@ -2778,6 +2787,7 @@ appends none.
 | `endpoint_origin` | string | No | Which configuration layer supplied the endpoint: `"default"`, `"user"` or `"env"`. A label, never a URL, host, query string or credential. |
 | `unit` | object | No | For a check in unit mode (`units: jsonl`), the unit graded, as its extraction printed it: `key`, and `document` and `section` when printed, each a name-shaped string. Absent for a check that grades one slice, and for a unit-mode check whose extraction failed or printed no unit. |
 | `unit_labels` | object | No | Beside `unit`, the names the check declares for its units: `document` (its `unit_document`) and `section` (its `unit_section`), each present only when declared. Absent when the check declares neither. They are what the run journal exports in place of the printed values. |
+| `stability` | string | No | The level the template names for the criterion, `"stable"` or `"experimental"`. Absent for a criterion that names none, which counts as experimental, and on events an older koto wrote. |
 
 **Not graded and escape** are both "not checkable" and stay distinct: `not_graded` means
 the slice was empty or only whitespace, so nothing was asked and nothing sent; `escape` means the
@@ -2817,7 +2827,8 @@ another.
     "mode": "veto",
     "reason": "over_budget",
     "input_sha256": "202c...db4d",
-    "input_bytes": 4096
+    "input_bytes": 4096,
+    "stability": "stable"
   }
 }
 ```
@@ -2835,6 +2846,7 @@ another.
 | `input_bytes` | integer | No | Byte length of the redacted slice as captured. Present with `input_sha256`. Capture stops at 64 KiB, so 65,536 means at least that many. |
 | `unit` | object | No | For a check in unit mode, the unit handed back, as for `decider_checked`. An answer binds to it. |
 | `unit_labels` | object | No | The check's declared unit labels, as for `decider_checked`. |
+| `stability` | string | No | The level the template names for the criterion, as for `decider_checked`. |
 
 #### `decider_check_answered`
 

@@ -22,7 +22,7 @@ mod decider_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
-use std::process::Command;
+use std::process::{Command, Output};
 
 use decider_session::*;
 use decider_stub::Reply;
@@ -436,6 +436,20 @@ fn at_work() -> Harness {
     h
 }
 
+/// `koto decider answer`: the agent passes the criterion `id` of `comments`.
+fn pass_as_agent(h: &Harness, id: &str) -> Output {
+    let mut cmd = h.koto_key();
+    // A pass is a gate pass, which needs an established decider.
+    cmd.env(
+        "CLAUDE_CODE_SESSION_ID",
+        "0f0e0d0c-1111-4222-8333-444455556666",
+    );
+    cmd.env_remove("KOTO_ANCHOR");
+    cmd.args(["decider", "answer", WF, "--gate", "comments"]);
+    cmd.args(["--criterion", id, "--answer", "pass"]);
+    cmd.output().unwrap()
+}
+
 #[test]
 fn a_stable_criterion_that_passes_lets_the_run_go_on() {
     let h = at_work();
@@ -461,22 +475,10 @@ fn a_stable_criterion_without_a_verdict_waits_for_the_agent_and_an_experimental_
         .unwrap_or_else(|| panic!("{out}"));
     assert_eq!(check["output"]["awaiting"], json!(["reasons"]));
 
-    let answer = |id: &str| {
-        let mut cmd = h.koto_key();
-        // A pass is a gate pass, which needs an established decider.
-        cmd.env(
-            "CLAUDE_CODE_SESSION_ID",
-            "0f0e0d0c-1111-4222-8333-444455556666",
-        );
-        cmd.env_remove("KOTO_ANCHOR");
-        cmd.args(["decider", "answer", WF, "--gate", "comments"]);
-        cmd.args(["--criterion", id, "--answer", "pass"]);
-        cmd.output().unwrap()
-    };
-    let refused = answer("tone");
+    let refused = pass_as_agent(&h, "tone");
     assert_eq!(refused.status.code(), Some(2), "{}", describe(&refused));
     assert_eq!(json_out(&refused)["error"]["code"], "no_fallback");
-    let taken = answer("reasons");
+    let taken = pass_as_agent(&h, "reasons");
     assert!(taken.status.success(), "{}", describe(&taken));
 
     let out = next(&h, h.koto_key(), None);
@@ -550,6 +552,145 @@ fn the_journal_record_of_a_stable_question_names_its_level() {
         assert_eq!(r["koto.decider.answer"], answer, "{r}");
         assert_eq!(r["koto.classifier.stability"], "stable", "{r}");
     }
+}
+
+/// The stand-in's answer that `verdict` can't be told.
+fn cannot_tell() -> Reply {
+    answers(json!({"verdict": {"type": "choice", "choice": "unclear",
+        "probabilities": {"proceed": 0.02, "stop": 0.02, "unclear": 0.96}}}))
+}
+
+#[test]
+fn the_agents_answer_stands_beside_the_stable_answer_that_did_not_act() {
+    for (reply, answer) in [
+        (stop(0.95), "stop"),
+        (proceed(0.85), "below_threshold"),
+        (cannot_tell(), "escape"),
+        (Reply::status(503), "no_answer"),
+    ] {
+        let h = harness(&workflow());
+        h.stub.set_default(reply);
+        let out = next(&h, h.koto_key(), None);
+        assert_eq!(state(&out), "review", "{answer}: {out}");
+        let out = next(&h, h.koto_key(), Some(r#"{"verdict": "proceed"}"#));
+        assert_eq!(state(&out), "scope", "{answer}: {out}");
+
+        let consulted = journal_of(&h, "decider_consulted");
+        assert_eq!(consulted.len(), 1, "{consulted:?}");
+        let answered = journal_of(&h, "decider_answered");
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        let (c, a) = (&consulted[0], &answered[0]);
+        assert_eq!(a["koto.decider.answer"], answer, "{a}");
+        assert_eq!(a["koto.decider.answer"], c["koto.decider.answer"], "{c}");
+        assert_eq!(a["koto.decider.agent_answer"], "proceed", "{a}");
+        assert_eq!(a["koto.classifier.stability"], "stable", "{a}");
+        assert_eq!(a["koto.decider.consulted_seq"], c["koto.seq"], "{a}");
+    }
+}
+
+#[test]
+fn every_record_of_two_stable_questions_on_one_state_shows_the_level() {
+    let fields = verdict_field(Some("stable"), "") + &size_field(Some("stable"), "");
+    let h = harness(&one_state(&fields));
+    let mut both = choice("verdict", ("stop", 0.95), "proceed");
+    let size = choice("size", ("small", 0.97), "large");
+    both["size"] = size["size"].clone();
+    h.stub.push(answers(both));
+    let out = next(&h, h.koto_key(), None);
+    assert_eq!(state(&out), "review", "`stop` may not act: {out}");
+
+    let consulted = journal_of(&h, "decider_consulted");
+    assert_eq!(consulted.len(), 1, "{consulted:?}");
+    let c = &consulted[0];
+    assert_eq!(c["koto.decider.field_count"], 2, "{c}");
+    assert_eq!(c["koto.classifier.stability"], "stable", "{c}");
+    assert!(c.get("koto.decider.answer").is_none(), "{c}");
+    let fields = journal_of(&h, "decider_field");
+    assert_eq!(fields.len(), 2, "{fields:?}");
+    for f in &fields {
+        assert_eq!(f["koto.classifier.stability"], "stable", "{f}");
+    }
+}
+
+#[test]
+fn a_stable_criterions_verdict_shows_its_level() {
+    for verdict in ["pass", "fail"] {
+        let h = at_work();
+        h.stub.push(reasons_only(verdict));
+        next(&h, h.koto_key(), None);
+        let checked = journal_of(&h, "decider_checked");
+        // The first was written on arrival, with nothing to grade yet.
+        let outcomes: Vec<&Value> = checked.iter().map(|r| &r["koto.decider.outcome"]).collect();
+        assert_eq!(outcomes, ["not_graded", verdict]);
+        for r in &checked {
+            assert_eq!(r["koto.classifier.stability"], "stable", "{r}");
+        }
+    }
+}
+
+#[test]
+fn a_stable_criterion_handed_to_the_agent_shows_its_level_there_and_on_the_answer() {
+    let h = at_work();
+    h.stub.push(Reply::status(503));
+    h.stub.push(Reply::status(503));
+    next(&h, h.koto_key(), None);
+    let taken = pass_as_agent(&h, "reasons");
+    assert!(taken.status.success(), "{}", describe(&taken));
+
+    for kind in ["decider_fallback", "decider_check_answered"] {
+        let records = journal_of(&h, kind);
+        assert_eq!(records.len(), 1, "{kind}: {records:?}");
+        let r = &records[0];
+        assert_eq!(r["koto.rule.id"], "reasons", "{r}");
+        assert_eq!(r["koto.classifier.stability"], "stable", "{r}");
+    }
+}
+
+#[test]
+fn an_answer_that_acted_has_no_record_of_an_agents_answer() {
+    let h = harness(&workflow());
+    h.stub.push(proceed(0.95));
+    let out = next(&h, h.koto_key(), None);
+    assert_eq!(state(&out), "scope", "{out}");
+    assert_eq!(journal_of(&h, "decider_consulted").len(), 1);
+    next(&h, h.koto_key(), Some(r#"{"size": "small"}"#));
+    let answered = journal_of(&h, "decider_answered");
+    assert!(answered.is_empty(), "{answered:?}");
+}
+
+#[test]
+fn an_answer_to_a_question_nobody_asked_the_classifier_says_nothing_about_it() {
+    let names_the_classifier = |r: &Value| {
+        let kind = r["kind"].as_str().unwrap().starts_with("decider_");
+        let mut names = r.as_object().unwrap().keys();
+        kind || names.any(|n| n.starts_with("koto.decider.") || n.starts_with("koto.classifier."))
+    };
+    // The agent's answer as `cmd`, and the records it added.
+    let answer = |h: &Harness, cmd: Command, data: &str, reached: &str| {
+        let before = journal(h).len();
+        let out = next(h, cmd, Some(data));
+        assert_eq!(state(&out), reached, "{out}");
+        let added = journal(h).split_off(before);
+        assert!(added.iter().any(|r| r["kind"] == "evidence_field"));
+        for r in &added {
+            assert!(!names_the_classifier(r), "{r}");
+        }
+    };
+
+    let h = harness(&workflow());
+    h.stub.push(proceed(0.95));
+    next(&h, h.koto_setting("stable"), None);
+    assert!(journal(&h).iter().any(names_the_classifier));
+    // To `rework`, which has no check whose own records would be added.
+    let large = r#"{"size": "large"}"#;
+    answer(&h, h.koto_setting("stable"), large, "rework");
+
+    let h = harness(&workflow());
+    let ready = r#"{"verdict": "proceed"}"#;
+    answer(&h, h.koto_setting("none"), ready, "scope");
+    let small = r#"{"size": "small"}"#;
+    answer(&h, h.koto_setting("none"), small, "work");
+    assert!(!journal(&h).iter().any(names_the_classifier));
 }
 
 // ---------------------------------------------------------------------------

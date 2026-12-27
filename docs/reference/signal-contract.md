@@ -99,18 +99,18 @@ Kind names in the name table drop the `koto.` prefix.
 | `koto.check_finding` | Findings of one rule and level an evaluation logged. | yes | 6 |
 | `koto.check_pending` | A polling gate or decider check is still pending; not an attempt. | yes | 6 |
 | `koto.check_disputed` | Someone disputed a rule's finding at a gate. | yes | 5 |
-| `koto.decider_consulted` | koto asked its decider model about a state's evidence. | yes | 17 |
-| `koto.decider_field` | One field of a multi-field consultation. | yes | 5 |
-| `koto.decider_answered` | The agent answered a field the decider didn't decide. | yes | 3 |
-| `koto.decider_checked` | The decider graded one criterion of a decider check. | yes | 15 |
-| `koto.decider_fallback` | A criterion with no verdict went to the agent. | yes | 5 |
+| `koto.decider_consulted` | koto asked its decider model about a state's evidence. | yes | 18 |
+| `koto.decider_field` | One field of a multi-field consultation. | yes | 6 |
+| `koto.decider_answered` | The agent answered a field the decider didn't decide. | yes | 5 |
+| `koto.decider_checked` | The decider graded one criterion of a decider check. | yes | 16 |
+| `koto.decider_fallback` | A criterion with no verdict went to the agent. | yes | 6 |
 | `koto.response` | `koto next` or `koto status` returned a directive. | yes | 3 |
-| `koto.decision_recorded` | A decision was recorded (see [Decisions](#decisions)). | yes | 12 |
+| `koto.decision_recorded` | A decision was recorded (see [Decisions](#decisions)). | yes | 13 |
 | `koto.change_linked` | The run linked a change (pull request and head commit) it produced. | no | 3 |
 
 The common attributes add four more (six on visit-scoped kinds, with
 `koto.state` and `koto.visit.seq`), so the largest kind,
-`koto.decider_consulted`, holds 23 record attributes beside koto's three
+`koto.decider_consulted`, holds 24 record attributes beside koto's three
 resource attributes. No kind exceeds 64, half the OpenTelemetry SDKs'
 default limit of 128, leaving room for the resource attributes a runtime and
 a launcher add.
@@ -199,12 +199,13 @@ key, which the contract carries but doesn't own or set.
 | `koto.decider.input_bytes` | koto | int | conditional | stable | identifier | decider_consulted, decider_checked, decider_fallback | Bytes of the graded slice |
 | `koto.decider.field_count` | koto | int | conditional | stable | identifier | decider_consulted | Fields a routing consultation asked about |
 | `koto.decider.field` | koto | string | conditional | stable | dimension | decider_consulted, decider_field, decider_answered | Field name or digest |
-| `koto.decider.answer` | koto | string | conditional | stable | dimension | decider_consulted, decider_field, decision_recorded | What the decider (or agent) answered |
+| `koto.decider.answer` | koto | string | conditional | stable | dimension | decider_consulted, decider_field, decider_answered, decision_recorded | What the decider answered; on decision_recorded, what the agent answered |
 | `koto.decider.threshold_met` | koto | boolean | conditional | stable | identifier | decider_consulted, decider_field | Winning value met its threshold |
 | `koto.decider.input_label` | koto | string | conditional | stable | dimension | decider_consulted | Label of the unavailable input |
 | `koto.decider.consulted_seq` | koto | int | conditional | stable | identifier | decider_field, decider_answered | koto.seq of the routing consultation |
 | `koto.decider.agent_answer` | koto | string | conditional | stable | dimension | decider_answered | Agent's value for an undecided field |
 | `koto.decider.fallback_seq` | koto | int | conditional | stable | identifier | decision_recorded | koto.seq of the fallback record answered |
+| `koto.classifier.stability` | koto | string | conditional | stable | dimension | decider_consulted, decider_field, decider_answered, decider_checked, decider_fallback, decision_recorded | Stability level of the question or criterion: stable, or experimental, which one that names no level counts as; required on every kind it appears on except decision_recorded, where only a check_answer carries it, when the fallback it answers is in the log |
 | `koto.response.source` | koto | string | required | stable | dimension | response | next or status |
 | `koto.response.directive_bytes` | koto | int | required | stable | identifier | response | UTF-8 bytes of the directive |
 | `koto.response.details_bytes` | koto | int | required | stable | identifier | response | UTF-8 bytes of the details, 0 when none |
@@ -297,7 +298,7 @@ version maps two kinds, from facts koto already records:
 | Source fact | `koto.decision.kind` | Actor kind | Actor session | Defaulted | Also carries |
 |---|---|---|---|---|---|
 | A gate override (the journal's `check_overridden`) | `gate_override` | `agent` | the driving session | `true` (overrides name no actor today) | `koto.check.name` |
-| An agent's answer to a decider-check criterion (the journal's `decider_check_answered`) | `check_answer` | `agent` | the driving session | `false` | `koto.check.name`, `koto.rule.id`, `koto.decider.answer`, `koto.decider.reason`, `koto.decider.fallback_seq` |
+| An agent's answer to a decider-check criterion (the journal's `decider_check_answered`) | `check_answer` | `agent` | the driving session | `false` | `koto.check.name`, `koto.rule.id`, `koto.decider.answer`, `koto.decider.reason`, `koto.decider.fallback_seq`, `koto.classifier.stability` |
 
 For both, `koto.decision.id` is the source event's `koto.session.id` and
 `koto.seq` joined by `:`, `koto.decision.reverses` is absent (neither
@@ -305,6 +306,12 @@ reverses anything), and `koto.decision.authority` is absent: koto can't read
 the authority a session was dispatched with, so a reader takes
 `niwa.authority.level` from the runtime records of the actor's session until
 the decision record supplies it.
+
+A question's answer can be compared with a decision: the agent's own answer
+to the same question. Should a record hold the verdict of a check that only
+runs on trial, no decision of the agent stands beside it, so it is compared
+with what happened next in the run. That is weaker evidence than a
+question's.
 
 A dispute stays `koto.check_disputed`: it contests a finding and decides
 nothing; the decision that upholds or rejects it is a later
@@ -361,6 +368,9 @@ Not every backend surfaces `schema_url`, so the version also rides as
 niwa's composed resource value. The semantic conventions version the core
 words are pinned to (1.37.0) is stated here and on koto's resource
 `schema_url`, which covers the `service.*` words that live there.
+
+The rule that each new name is a minor version applies from 1.0.0 on; until
+then the draft takes new names and stays at 0.1.0.
 
 Adding a name is a minor version. Renaming or removing a `stable` name is a
 major version, and the emitter then sends both names for at least one minor

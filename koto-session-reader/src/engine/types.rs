@@ -5581,6 +5581,7 @@ mod tests {
             endpoint_origin: None,
             unit: None,
             unit_labels: None,
+            stability: None,
         });
         assert_eq!(p.type_name(), "decider_checked");
         let e = Event {
@@ -5620,6 +5621,7 @@ mod tests {
             input_bytes: Some(2561),
             unit: None,
             unit_labels: None,
+            stability: None,
         });
         let answered = EventPayload::DeciderCheckAnswered(DeciderCheckAnswered {
             state: "review".into(),
