@@ -192,14 +192,41 @@ pub struct DeciderConfig {
 }
 
 /// What one place (the environment, the user's file or a project file) says
-/// about classifier uses. A value koto can't read is already the lowest one
-/// here: `off` for the old setting, `none` for the new.
+/// about classifier uses.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ClassifierPlace {
     /// `KOTO_DECIDER` or `decider.mode`.
-    pub(crate) old: Option<GlobalMode>,
+    pub(crate) old: Option<Said<GlobalMode>>,
     /// `KOTO_CLASSIFIER_STABILITY` or `classifier.stability`.
-    pub(crate) new: Option<ClassifierSetting>,
+    pub(crate) new: Option<Said<ClassifierSetting>>,
+}
+
+/// A value one place gives.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Said<T> {
+    /// The value, or what one koto can't read counts as: `off` for the old
+    /// setting, `none` for the new.
+    pub(crate) value: T,
+    /// Whether the place really says `value`, so a message may quote it.
+    pub(crate) readable: bool,
+}
+
+impl<T> Said<T> {
+    /// What a value koto can't read counts as.
+    pub(crate) fn unreadable(counts_as: T) -> Self {
+        Said {
+            value: counts_as,
+            readable: false,
+        }
+    }
+
+    /// `parsed`, or `counts_as` for a value that didn't parse.
+    pub(crate) fn parsed_or(parsed: Option<T>, counts_as: T) -> Self {
+        parsed.map_or(Said::unreadable(counts_as), |value| Said {
+            value,
+            readable: true,
+        })
+    }
 }
 
 impl DeciderConfig {

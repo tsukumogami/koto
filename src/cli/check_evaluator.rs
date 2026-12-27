@@ -23,7 +23,7 @@
 //! `crate::decider::check`; this module is the I/O around them.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use crate::decider::check::{
     UnansweredReason, UnitLabels, UnitRef,
 };
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
-use crate::decider::stability::{use_policy, ClassifierSetting, UsePolicy};
+use crate::decider::stability::{declared_mode, use_policy, ClassifierSetting, UsePolicy};
 use crate::decider::types::{Decider, DecisionRequest, ErrorClass, SettingOrigin, UsageTally};
 use crate::engine::decider::MAX_CONSULTATIONS_PER_CALL;
 use crate::engine::persistence::{arrival_index, derive_state_from_log};
@@ -44,6 +44,7 @@ use crate::engine::types::{Event, EventPayload};
 use crate::findings::{Finding, FindingLevel, GateFailure, MessageSource};
 use crate::gate::{GateOutcome, StructuredGateResult};
 use crate::session::SessionBackend;
+use crate::template::decider::DeciderMode;
 use crate::template::decider_check::{CheckMode, DeciderCheckSpec, UnitsMode};
 use crate::template::types::{Gate, GATE_TYPE_DECIDER_CHECK};
 
@@ -247,6 +248,59 @@ pub fn declares_checks(compiled: &crate::template::types::CompiledTemplate) -> b
         .values()
         .flat_map(|s| s.gates.values())
         .any(|g| g.gate_type == GATE_TYPE_DECIDER_CHECK)
+}
+
+/// Whether `state` declares a use some setting would let koto ask: a question
+/// or a criterion of a check. A question without a level whose answers are all
+/// `off` is none.
+fn holds_a_use(state: &crate::template::types::TemplateState) -> bool {
+    let asked = |q: &crate::template::decider::FieldDecider| {
+        let mut answers = q.answers.values();
+        answers.any(|a| declared_mode(q.stability, a) != DeciderMode::Off)
+    };
+    let mut fields = state.accepts.iter().flat_map(|a| a.values());
+    let mut checks = state
+        .gates
+        .values()
+        .filter_map(|g| g.decider_check.as_ref());
+    fields.any(|f| f.question().is_some_and(asked))
+        || checks.any(|spec| spec.uses().next().is_some())
+}
+
+/// The line that tells someone why their key isn't used. A tick prints it at
+/// the first state it reaches that holds a use, and only there.
+pub struct UnusedKeyLine {
+    line: Cell<Option<String>>,
+    states: BTreeSet<String>,
+}
+
+impl UnusedKeyLine {
+    /// `line` for a run of `compiled`, the template as its author wrote it:
+    /// [`for_setting`] takes uses out.
+    pub fn new(line: Option<String>, compiled: &crate::template::types::CompiledTemplate) -> Self {
+        let states = match line {
+            Some(_) => compiled
+                .states
+                .iter()
+                .filter(|(_, state)| holds_a_use(state))
+                .map(|(name, _)| name.clone())
+                .collect(),
+            None => BTreeSet::new(),
+        };
+        UnusedKeyLine {
+            line: Cell::new(line),
+            states,
+        }
+    }
+
+    /// The tick is in `state`: the one it started in, or one it entered.
+    pub fn reached(&self, state: &str) {
+        if self.states.contains(state) {
+            if let Some(line) = self.line.take() {
+                eprintln!("warning: {line}");
+            }
+        }
+    }
 }
 
 /// The template as this user's setting lets koto run it: a criterion is kept

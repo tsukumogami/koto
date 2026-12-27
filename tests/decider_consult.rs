@@ -255,6 +255,18 @@ fn gate_routed_chain() -> String {
     s
 }
 
+/// `out` holds one warning about a value koto doesn't know and one line about
+/// the key that goes unused because of it, and both name `KOTO_DECIDER`.
+fn assert_one_warning_of_each_kind(out: &std::process::Output) {
+    let err = stderr(out);
+    for kind in ["is not one of", "key isn't used"] {
+        let said: Vec<_> = err.lines().filter(|l| l.contains(kind)).collect();
+        assert_eq!(said.len(), 1, "{kind}: {err}");
+        assert!(said[0].contains("KOTO_DECIDER"), "{kind}: {err}");
+    }
+    assert_eq!(err.matches("KOTO_DECIDER").count(), 2, "{err}");
+}
+
 #[test]
 fn the_warning_is_printed_once_per_invocation() {
     let h = Harness::new(&gate_routed_chain());
@@ -270,25 +282,23 @@ fn the_warning_is_printed_once_per_invocation() {
         3,
         "the tick passed through three declared states"
     );
+    assert_one_warning_of_each_kind(&out);
+
+    // Two separate calls print the warning once each. The second one starts
+    // in `last` and reaches no question, so it says nothing about the key.
+    let h = Harness::new(&gate_routed_chain());
+    h.init();
+    assert_one_warning_of_each_kind(&h.next_mode("bogus"));
+    let out = h.next_mode("bogus");
+    assert_eq!(json_out(&out)["state"], "last");
     assert_eq!(
         stderr(&out).matches("KOTO_DECIDER").count(),
         1,
         "{}",
         stderr(&out)
     );
-
-    // Two separate calls print it once each.
-    let h = Harness::new(&gate_routed_chain());
-    h.init();
-    for _ in 0..2 {
-        let out = h.next_mode("bogus");
-        assert_eq!(
-            stderr(&out).matches("KOTO_DECIDER").count(),
-            1,
-            "{}",
-            stderr(&out)
-        );
-    }
+    assert!(stderr(&out).contains("is not one of"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("key isn't used"), "{}", stderr(&out));
 
     // A valid configuration prints no decider warning.
     let h = Harness::new(&gate_routed_chain());

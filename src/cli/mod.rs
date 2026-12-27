@@ -8400,6 +8400,15 @@ fn handle_next(
         }
     };
 
+    // Someone whose key goes unused because the classifier is off is told so
+    // at the first state with a use. The view built next has no checks left on
+    // `none`, so those states are read from the whole template.
+    let unused_key = crate::cli::check_evaluator::UnusedKeyLine::new(
+        decider_settings.unused_key_line(),
+        &compiled,
+    );
+    unused_key.reached(&machine_state.current_state);
+
     // Decider checks (DESIGN-koto-decider-checks.md, Decision 4). The tick
     // runs on a view of the template that holds only the criteria the user's
     // settings let koto ask, and no check without one, so a state behaves
@@ -8833,6 +8842,8 @@ fn handle_next(
             let json = serde_json::json!({"error": ne});
             exit_with_error_code(json, ne.code.exit_code());
         }
+
+        unused_key.reached(target);
 
         // Clear the target's `clear_on_entry` keys for this entry before the
         // response goes out, so a `koto context exists` right after `--to`
@@ -9613,6 +9624,9 @@ fn handle_next(
         backend
             .append_event(&name, payload, &now_iso8601())
             .map_err(|e| e.to_string())?;
+        if let EventPayload::Transitioned { to, .. } = payload {
+            unused_key.reached(to);
+        }
         if let EventPayload::Transitioned {
             context_assignments: Some(assignments),
             ..

@@ -1,9 +1,9 @@
 //! What the user's and the repository's settings let the classifier do,
 //! driven through the real `koto` binary against the `std::net` stand-in.
 //!
-//! docs/plans/PLAN-usage-stability-levels.md, step 2: an old setting, a
-//! repository's file or a use without a level never lets more through than
-//! it did before.
+//! docs/plans/PLAN-usage-stability-levels.md, steps 2 and 3: an old setting,
+//! a repository's file or a use without a level never lets more through than
+//! it did before, and someone whose key isn't used is told why.
 //!
 //! The repository's cargo settings force `KOTO_DECIDER=off` on every test,
 //! so the harness removes that variable and `KOTO_CLASSIFIER_STABILITY` from
@@ -181,7 +181,8 @@ fn setting(cmd: Command) -> String {
 }
 
 /// `koto config get` prints `want`, and `koto next` on the stable question
-/// asks once, or not at all when `want` is `none`. Returns the tick.
+/// asks once, or not at all when `want` is `none`, which it says once: every
+/// caller sets a key. Returns the tick.
 fn assert_in_effect(h: &Harness, cmd: impl Fn() -> Command, want: &str, case: &str) -> Output {
     assert_eq!(setting(cmd()), want, "{case}");
     let before = h.stub.request_count();
@@ -194,14 +195,31 @@ fn assert_in_effect(h: &Harness, cmd: impl Fn() -> Command, want: &str, case: &s
     };
     assert_eq!(h.stub.request_count() - before, requests, "{case}");
     assert_eq!(state(&json_out(&out)), reached, "{case}");
+    let said = key_lines(&out).len();
+    assert_eq!(
+        said,
+        usize::from(want == "none"),
+        "{case}: {}",
+        stderr(&out)
+    );
     out
 }
 
-/// The warnings a command printed.
+const UNUSED: &str = "key isn't used";
+
+/// The lines on standard error that say the key isn't used.
+fn key_lines(out: &Output) -> Vec<String> {
+    let lines = stderr(out);
+    let said = lines.lines().filter(|l| l.contains(UNUSED));
+    said.map(str::to_string).collect()
+}
+
+/// The warnings a command printed about anything but an unused key, which
+/// [`key_lines`] has.
 fn warnings(out: &Output) -> Vec<String> {
     stderr(out)
         .lines()
-        .filter(|l| l.contains("warning"))
+        .filter(|l| l.contains("warning") && !l.contains(UNUSED))
         .map(str::to_string)
         .collect()
 }
@@ -376,11 +394,13 @@ fn a_repositorys_file_counts_only_as_the_user_trusted_it() {
 // values koto can't read, and empty ones
 // ---------------------------------------------------------------------------
 
-/// `out` holds one warning: it names `place` and the allowed values, and
-/// nothing koto printed holds the value.
+/// `out` holds one warning about the value and one line about the unused key:
+/// the warning names `place` and the allowed values, and nothing koto printed
+/// holds the value.
 fn assert_one_warning(out: &Output, place: &str, allowed: &str, value: &str, case: &str) {
     let warned = warnings(out);
     assert_eq!(warned.len(), 1, "{case}: {warned:?}");
+    assert_eq!(key_lines(out).len(), 1, "{case}: {}", stderr(out));
     assert!(warned[0].contains(place), "{case}: {warned:?}");
     assert!(warned[0].contains(allowed), "{case}: {warned:?}");
     assert!(!stderr(out).contains(value), "{case}: {}", stderr(out));
@@ -518,6 +538,549 @@ fn an_empty_variable_counts_as_unset() {
         }
     }
     assert_eq!(setting(placed("", "").koto_key()), "stable");
+}
+
+// ---------------------------------------------------------------------------
+// a key that isn't used
+// ---------------------------------------------------------------------------
+
+/// `koto next` as `cmd` with `args`, keeping a finished session.
+fn tick(mut cmd: Command, args: &[&str]) -> Output {
+    cmd.args(["next", WF, "--no-cleanup"]).args(args);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", describe(&out));
+    out
+}
+
+/// A check with a stable, an experimental and an unnamed criterion.
+fn mixed_check() -> String {
+    let criteria = criterion("reasons", Some("stable"))
+        + &criterion("names", Some("experimental"))
+        + &criterion("plain", None);
+    template("work", &check_state("work", ("", ""), &criteria), &["work"])
+}
+
+#[test]
+fn an_unused_key_is_said_for_every_kind_of_use_and_changes_nothing_else() {
+    let experimental = one_state(&verdict_field(Some("experimental"), ""));
+    for (name, tpl) in [
+        ("a stable question", stable_question()),
+        ("an experimental question", experimental),
+        ("an unnamed question", unlevelled_question()),
+        ("a check with one criterion of each kind", mixed_check()),
+    ] {
+        let run = |key: bool| {
+            let h = started(&tpl);
+            let mut cmd = if key { h.koto_key() } else { h.koto() };
+            cmd.env(NEW, "none");
+            let out = tick(cmd, &[]);
+            assert_eq!(h.stub.request_count(), 0, "{name}");
+            assert!(!extracted(&h), "{name}");
+            out
+        };
+        let (with, without) = (run(true), run(false));
+        let said = key_lines(&with);
+        assert_eq!(said.len(), 1, "{name}: {}", stderr(&with));
+        assert!(said[0].starts_with("warning: "), "{name}: {said:?}");
+        assert_eq!(with.status.code(), without.status.code(), "{name}");
+        assert_eq!(with.stdout, without.stdout, "{name}");
+        let rest = stderr(&with).replace(&format!("{}\n", said[0]), "");
+        assert_eq!(rest, stderr(&without), "{name}");
+    }
+}
+
+/// The line about the unused key when `cause` gave the `none` and `advice`
+/// says what to do about it.
+fn unused(cause: &str, advice: &str) -> String {
+    format!("warning: {cause} the classifier off, so its key isn't used; {advice}")
+}
+
+const SET_IT: &str = "set it to stable or experimental to turn it on";
+const SET_IT_THERE: &str = "set it to stable or experimental there to turn it on";
+const SET_NEW_THERE: &str =
+    "set classifier.stability to stable or experimental there to turn it on";
+const SET_NEW_VARIABLE: &str =
+    "set KOTO_CLASSIFIER_STABILITY to stable or experimental to turn it on";
+const LIFT_OLD_VARIABLE: &str = "remove that variable or change it to auto to turn it on; \
+     KOTO_CLASSIFIER_STABILITY, which replaces it, has no effect beside it";
+
+/// Each entry starts from settings that give `none` and then makes the change
+/// the line asks for, until the stable question is asked: the environment,
+/// the user's file, the repository's file, and what turned the classifier off
+/// with the advice, which is empty for a request. The rows are those of the
+/// table [`rows`] has.
+#[test]
+fn the_line_names_what_turned_the_classifier_off_and_its_advice_works() {
+    type Step = (
+        &'static str,
+        &'static str,
+        &'static str,
+        (&'static str, &'static str),
+    );
+    const ASKED: (&str, &str) = ("", "");
+    const USER_NONE: (&str, &str) = (
+        "classifier.stability = \"none\" in user config turns",
+        SET_IT_THERE,
+    );
+    const REPO_NONE: (&str, &str) = (
+        "classifier.stability = \"none\" in project config turns",
+        SET_IT_THERE,
+    );
+    const USER_OFF: (&str, &str) = ("decider.mode = \"off\" in user config turns", SET_NEW_THERE);
+    const USER_SHADOW: (&str, &str) = (
+        "decider.mode = \"shadow\" in user config now turns",
+        SET_NEW_THERE,
+    );
+    const REPO_OFF: (&str, &str) = (
+        "decider.mode = \"off\" in project config turns",
+        SET_NEW_THERE,
+    );
+    const REPO_SHADOW: (&str, &str) = (
+        "decider.mode = \"shadow\" in project config now turns",
+        SET_NEW_THERE,
+    );
+    const ENV_NONE: (&str, &str) = ("KOTO_CLASSIFIER_STABILITY=none turns", SET_IT);
+    const ENV_SHADOW: (&str, &str) = ("KOTO_DECIDER=shadow now turns", SET_NEW_VARIABLE);
+    const ENV_OFF: (&str, &str) = ("KOTO_DECIDER=off turns", LIFT_OLD_VARIABLE);
+    const ENV_UNREADABLE: (&str, &str) = ("KOTO_DECIDER turns", LIFT_OLD_VARIABLE);
+
+    let chains: &[(&str, &[Step])] = &[
+        (
+            "row 1",
+            &[
+                ("", "old=off", "", USER_OFF),
+                ("", "old=off new=stable", "", ASKED),
+            ],
+        ),
+        (
+            "row 2",
+            &[
+                ("", "old=shadow", "", USER_SHADOW),
+                ("", "old=shadow new=experimental", "", ASKED),
+            ],
+        ),
+        (
+            "row 4",
+            &[
+                ("old=shadow", "", "", ENV_SHADOW),
+                ("old=shadow new=stable", "", "", ASKED),
+            ],
+        ),
+        (
+            "row 6",
+            &[
+                ("old=auto", "new=none", "", USER_NONE),
+                ("old=auto", "new=stable", "", ASKED),
+            ],
+        ),
+        (
+            "row 8",
+            &[
+                ("old=shadow", "new=experimental", "", ENV_SHADOW),
+                ("old=shadow new=experimental", "new=experimental", "", ASKED),
+            ],
+        ),
+        (
+            "row 9, removed",
+            &[
+                ("old=off", "new=experimental", "", ENV_OFF),
+                ("", "new=experimental", "", ASKED),
+            ],
+        ),
+        (
+            "row 9, changed",
+            &[
+                ("old=off", "new=experimental", "", ENV_OFF),
+                ("old=auto", "new=experimental", "", ASKED),
+            ],
+        ),
+        (
+            "row 13, removed",
+            &[
+                ("old=off new=experimental", "", "", ENV_OFF),
+                ("new=experimental", "", "", ASKED),
+            ],
+        ),
+        (
+            "row 13, changed",
+            &[
+                ("old=off new=experimental", "", "", ENV_OFF),
+                ("old=auto new=experimental", "", "", ASKED),
+            ],
+        ),
+        (
+            "row 15",
+            &[
+                ("", "new=experimental", "old=shadow", REPO_SHADOW),
+                ("", "new=experimental", "old=shadow new=stable", ASKED),
+            ],
+        ),
+        (
+            "row 16",
+            &[
+                ("", "new=experimental", "old=off", REPO_OFF),
+                ("", "new=experimental", "old=off new=experimental", ASKED),
+            ],
+        ),
+        (
+            "row 19",
+            &[
+                ("", "new=none", "new=experimental", USER_NONE),
+                ("", "new=stable", "new=experimental", ASKED),
+            ],
+        ),
+        (
+            "row 22, removed",
+            &[("old=shadwo", "", "", ENV_UNREADABLE), ("", "", "", ASKED)],
+        ),
+        (
+            "row 22, changed",
+            &[
+                ("old=shadwo", "", "", ENV_UNREADABLE),
+                ("old=auto", "", "", ASKED),
+            ],
+        ),
+        (
+            "row 23",
+            &[
+                ("old=shadwo new=experimental", "", "", ENV_UNREADABLE),
+                ("new=experimental", "", "", ASKED),
+            ],
+        ),
+        (
+            "row 24",
+            &[
+                (
+                    "",
+                    "old=shadwo",
+                    "",
+                    ("decider.mode in user config turns", SET_NEW_THERE),
+                ),
+                ("", "old=shadwo new=stable", "", ASKED),
+            ],
+        ),
+        (
+            "row 25",
+            &[
+                (
+                    "",
+                    "new=experimental",
+                    "old=shadwo",
+                    ("decider.mode in project config turns", SET_NEW_THERE),
+                ),
+                ("", "new=experimental", "old=shadwo new=stable", ASKED),
+            ],
+        ),
+        (
+            "row 27",
+            &[
+                ("old=shadow", "new=stable", "", ENV_SHADOW),
+                ("old=shadow new=stable", "new=stable", "", ASKED),
+            ],
+        ),
+        (
+            "a new none in the environment",
+            &[
+                ("new=none", "", "", ENV_NONE),
+                ("new=stable", "", "", ASKED),
+            ],
+        ),
+        (
+            "a new none in the user's file",
+            &[
+                ("", "new=none", "", USER_NONE),
+                ("", "new=experimental", "", ASKED),
+            ],
+        ),
+        (
+            "a new none in the repository's file",
+            &[
+                ("", "", "new=none", REPO_NONE),
+                ("", "", "new=stable", ASKED),
+            ],
+        ),
+        (
+            "a new none beside an old value it replaces",
+            &[
+                ("", "old=shadow new=none", "", USER_NONE),
+                ("", "old=shadow new=stable", "", ASKED),
+            ],
+        ),
+        (
+            "a misspelled new value in each place",
+            &[
+                (
+                    "new=zqbeta",
+                    "new=zqbeta",
+                    "new=zqbeta",
+                    ("KOTO_CLASSIFIER_STABILITY turns", SET_IT),
+                ),
+                (
+                    "new=stable",
+                    "new=zqbeta",
+                    "new=zqbeta",
+                    ("classifier.stability in project config turns", SET_IT_THERE),
+                ),
+                (
+                    "",
+                    "new=zqbeta",
+                    "new=stable",
+                    ("classifier.stability in user config turns", SET_IT_THERE),
+                ),
+                ("", "new=stable", "new=stable", ASKED),
+            ],
+        ),
+        (
+            "the user's and the repository's, both new",
+            &[
+                ("", "new=none", "new=none", USER_NONE),
+                ("", "new=stable", "new=none", REPO_NONE),
+                ("", "new=stable", "new=stable", ASKED),
+            ],
+        ),
+        (
+            "the user's and the repository's, both old",
+            &[
+                ("", "old=shadow", "old=off", USER_SHADOW),
+                ("", "old=shadow new=stable", "old=off", REPO_OFF),
+                ("", "old=shadow new=stable", "old=off new=stable", ASKED),
+            ],
+        ),
+        (
+            "an old off in the environment over an old shadow",
+            &[
+                ("old=off", "old=shadow", "", ENV_OFF),
+                ("", "old=shadow", "", USER_SHADOW),
+                ("", "old=shadow new=stable", "", ASKED),
+            ],
+        ),
+        (
+            "an old off and a new none in the environment",
+            &[
+                ("old=off new=none", "", "", ENV_OFF),
+                ("new=none", "", "", ENV_NONE),
+                ("new=stable", "", "", ASKED),
+            ],
+        ),
+        (
+            "an old shadow in the environment over a new none",
+            &[
+                ("old=shadow", "new=none", "", ENV_SHADOW),
+                ("old=shadow new=stable", "new=none", "", ASKED),
+            ],
+        ),
+        (
+            "an old shadow in the environment and a cap",
+            &[
+                ("old=shadow", "", "new=none", ENV_SHADOW),
+                ("old=shadow new=stable", "", "new=none", REPO_NONE),
+                ("old=shadow new=stable", "", "new=stable", ASKED),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, steps) in chains {
+        assert_eq!(steps.last().unwrap().3, ASKED, "{name}");
+        let h = placed("", "");
+        for (env, user, repo, (cause, advice)) in *steps {
+            h.user_config(&file(user));
+            h.project_config(&file(repo));
+            let out = tick(with_env(&h, env), &[]);
+            let expected: Vec<String> = match *cause {
+                "" => vec![],
+                cause => vec![unused(cause, advice)],
+            };
+            let said = key_lines(&out);
+            let requests = h.stub.request_count();
+            if said != expected || requests != usize::from(expected.is_empty()) {
+                wrong.push(format!(
+                    "{name} ({env:?}, {user:?}, {repo:?}): {requests} request(s)\n  \
+                     expected {expected:?}\n  printed  {said:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_line_is_printed_once_per_command_that_reaches_a_use() {
+    // Two states with a use on the way and a third where it stops.
+    let h = started(&two_questions_and_two_checks([Some("experimental"), None]));
+    for (data, reached) in [
+        (None, "ask_one"),
+        (Some(r#"{"verdict":"proceed"}"#), "ask_two"),
+    ] {
+        let args: Vec<&str> = data.into_iter().flat_map(|d| ["--with-data", d]).collect();
+        let out = tick(with_env(&h, "new=none"), &args);
+        assert_eq!(state(&json_out(&out)), reached);
+        assert_eq!(key_lines(&out).len(), 1, "{reached}: {}", stderr(&out));
+        let again = tick(with_env(&h, "new=none"), &[]);
+        assert_eq!(state(&json_out(&again)), reached);
+        assert_eq!(key_lines(&again).len(), 1, "{reached}, a second command");
+    }
+    assert_eq!(visited(&h), ["ask_one", "check_one", "ask_two"]);
+
+    // From a state without a use into one with a use, which it stays in or
+    // leaves again.
+    let gather = |next: &str| {
+        format!(
+            "  gather:\n    accepts:\n      go: {{type: boolean, required: true, description: Go?}}\n    \
+             transitions:\n      - target: {next}\n        when: {{go: true}}\n"
+        )
+    };
+    let ask = one_state(&verdict_field(Some("stable"), ""))
+        .replace("initial_state: review", "initial_state: gather")
+        .replace("states:\n", &format!("states:\n{}", gather("review")))
+        + "\n## gather\n\nDirective of gather.\n";
+    let grade = template(
+        "gather",
+        &[
+            gather("grade"),
+            check_state("grade", ("", ""), &criterion("plain", None))
+                .replace("target: finished", "target: work"),
+            OTHER_STATES.replace("target: review", "target: gather"),
+        ]
+        .concat(),
+        &["gather", "grade", "work", "rework"],
+    );
+    for (tpl, reached, stays) in [(ask, "review", 1), (grade, "work", 0)] {
+        let h = started(&tpl);
+        let out = tick(with_env(&h, "new=none"), &[]);
+        assert_eq!(state(&json_out(&out)), "gather");
+        assert_eq!(key_lines(&out).len(), 0, "{reached}: {}", stderr(&out));
+        let out = tick(with_env(&h, "new=none"), &["--with-data", r#"{"go":true}"#]);
+        assert_eq!(state(&json_out(&out)), reached);
+        assert_eq!(key_lines(&out).len(), 1, "{reached}: {}", stderr(&out));
+        let out = tick(with_env(&h, "new=none"), &[]);
+        assert_eq!(state(&json_out(&out)), reached);
+        assert_eq!(key_lines(&out).len(), stays, "{reached}: {}", stderr(&out));
+    }
+
+    // A forced move counts the state it leaves and the one it enters.
+    let h = started(&stable_question());
+    for (to, said) in [("rework", 1), ("review", 1), ("work", 1), ("finished", 0)] {
+        let out = tick(with_env(&h, "new=none"), &["--to", to]);
+        assert_eq!(state(&json_out(&out)), to);
+        assert_eq!(key_lines(&out).len(), said, "to {to}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn the_line_stays_away_where_no_key_goes_unused() {
+    let silent = |out: &Output, case: &str| {
+        assert_eq!(key_lines(out).len(), 0, "{case}: {}", stderr(out));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(!stdout.contains(UNUSED), "{case}: {stdout}");
+    };
+
+    let h = placed("", "");
+    let mut cmd = h.koto();
+    cmd.env(NEW, "none");
+    let out = tick(cmd, &[]);
+    silent(&out, "no key");
+    assert!(warnings(&out).is_empty(), "{}", stderr(&out));
+
+    let mut cmd = h.koto();
+    cmd.env(NEW, "none")
+        .env("KOTO_DECIDER_API_KEY", "zqk\u{e9}y");
+    let out = tick(cmd, &[]);
+    silent(&out, "a key koto can't send");
+    let warned = warnings(&out);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("can't be sent"), "{warned:?}");
+
+    // With and without a use on the way.
+    for env in ["", "new=stable", "new=experimental", "old=auto"] {
+        for tpl in [stable_question(), mixed_check(), unlevelled_question()] {
+            silent(&tick(with_env(&started(&tpl), env), &[]), env);
+        }
+        let h = started(&stable_question());
+        silent(&tick(with_env(&h, env), &["--to", "work"]), env);
+        let out = tick(with_env(&h, env), &[]);
+        assert_eq!(state(&json_out(&out)), "work");
+        silent(&out, env);
+    }
+
+    // A use koto would ask on no setting is none; one answer that isn't
+    // `off` makes it one.
+    let off =
+        |stop: &str| one_state(&verdict_field(None, ", mode: off").replace("mode: never", stop));
+    for (stop, said) in [("mode: off", 0), ("mode: shadow", 1), ("mode: never", 1)] {
+        let out = tick(with_env(&started(&off(stop)), "new=none"), &[]);
+        assert_eq!(key_lines(&out).len(), said, "{stop}: {}", stderr(&out));
+    }
+
+    for env in ["new=none", "old=shadow", "old=zqbeta"] {
+        let h = placed("old=shadow", "new=none");
+        for args in [
+            &["status", WF][..],
+            &["init", "another", "--template", "template.md"],
+            &["template", "compile", "template.md"],
+            &["config", "get", "classifier.stability"],
+            &["config", "get", "decider.mode"],
+            &["config", "list"],
+            &["config", "list", "--json"],
+            &["decider", "report"],
+        ] {
+            let out = with_env(&h, env).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", describe(&out));
+            silent(&out, &format!("{env}, {args:?}"));
+        }
+    }
+}
+
+#[test]
+fn the_line_holds_no_key_no_endpoint_and_no_unknown_value() {
+    const SECRET: &str = "zq-secret-key-8c1f";
+    const ENDPOINT: &str = "http://127.0.0.1:9/zq-endpoint-path";
+    let credentials = format!("[decider]\napi_key = \"{SECRET}\"\nendpoint = \"{ENDPOINT}\"\n");
+    // `file` starts a table of its own for each value, so an old one goes
+    // into the table the credentials are in.
+    let body = |place: &str| match place.strip_prefix("old=") {
+        Some(word) => format!("{credentials}mode = \"{word}\"\n"),
+        None => format!("{credentials}{}", file(place)),
+    };
+    for value in ["none", "off", "shadow", "zqbeta"] {
+        let words = match value {
+            "none" => vec!["new=none".to_string()],
+            "zqbeta" => vec!["new=zqbeta".to_string(), "old=zqbeta".to_string()],
+            old => vec![format!("old={old}")],
+        };
+        for word in words {
+            for key_in in ["environment", "user", "repository"] {
+                for said_in in ["environment", "user", "repository"] {
+                    let h = placed("", "");
+                    let text = |place: &str| match (key_in == place, said_in == place) {
+                        (true, true) => body(&word),
+                        (true, false) => credentials.clone(),
+                        (false, true) => file(&word),
+                        (false, false) => String::new(),
+                    };
+                    h.user_config(&text("user"));
+                    h.project_config(&text("repository"));
+                    let mut cmd = h.koto();
+                    if key_in == "environment" {
+                        cmd.env("KOTO_DECIDER_API_KEY", SECRET)
+                            .env("KOTO_DECIDER_ENDPOINT", ENDPOINT);
+                    }
+                    if said_in == "environment" {
+                        let (which, value) = word.split_once('=').unwrap();
+                        cmd.env(if which == "old" { OLD } else { NEW }, value);
+                    }
+                    let out = tick(cmd, &[]);
+                    let case = format!("{word} in {said_in}, key in {key_in}");
+                    // A key in the repository's file is no key.
+                    let said = usize::from(key_in != "repository");
+                    assert_eq!(key_lines(&out).len(), said, "{case}: {}", stderr(&out));
+                    let printed = describe(&out);
+                    for hidden in [SECRET, ENDPOINT, "zq-endpoint", "127.0.0.1", "zqbeta"] {
+                        assert!(!printed.contains(hidden), "{case}: {printed}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

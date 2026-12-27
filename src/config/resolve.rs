@@ -10,7 +10,7 @@ use url::Url;
 use super::session_env::{self, Origin};
 use super::trust;
 use super::validate::{check_decider_endpoint, DECIDER_TIMEOUT_DEFAULT_MS, DECIDER_TIMEOUT_MAX_MS};
-use super::{ClassifierConfig, DeciderConfig, KotoConfig, RequestStoreConfig};
+use super::{ClassifierConfig, DeciderConfig, KotoConfig, RequestStoreConfig, Said};
 use crate::decider::{ApiKey, ClassifierSetting, GlobalMode, SettingOrigin};
 
 /// Override values for the `request_store` config block that come from
@@ -930,20 +930,22 @@ pub(super) fn not_one_of(what: &str, names: &str, counts_as: &str) -> String {
 }
 
 /// Read an old setting. One koto doesn't know is `off`, with a warning.
-fn read_old_mode(raw: &str, what: &str, warnings: &mut Vec<String>) -> GlobalMode {
-    GlobalMode::parse(raw).unwrap_or_else(|| {
+fn read_old_mode(raw: &str, what: &str, warnings: &mut Vec<String>) -> Said<GlobalMode> {
+    let parsed = GlobalMode::parse(raw);
+    if parsed.is_none() {
         warnings.push(not_one_of(what, OLD_MODES, "off"));
-        GlobalMode::Off
-    })
+    }
+    Said::parsed_or(parsed, GlobalMode::Off)
 }
 
 /// Read a new setting. One koto doesn't know is `none`, with a warning.
-fn read_stability(raw: &str, what: &str, warnings: &mut Vec<String>) -> ClassifierSetting {
-    ClassifierSetting::parse(raw.trim()).unwrap_or_else(|| {
+fn read_stability(raw: &str, what: &str, warnings: &mut Vec<String>) -> Said<ClassifierSetting> {
+    let parsed = ClassifierSetting::parse(raw.trim());
+    if parsed.is_none() {
         let names = ClassifierSetting::NAMES.join(", ");
         warnings.push(not_one_of(what, &names, "none"));
-        ClassifierSetting::None
-    })
+    }
+    Said::parsed_or(parsed, ClassifierSetting::None)
 }
 
 /// Which config file a `[decider]` or `[classifier]` table was read from.
@@ -986,7 +988,9 @@ pub fn merge_decider(target: &mut DeciderConfig, source: &DeciderConfig, layer: 
             let what = format!("{label}: decider.mode");
             Some(read_old_mode(raw, &what, &mut target.warnings))
         }
-        None => source.mode_unusable.then_some(GlobalMode::Off),
+        None => source
+            .mode_unusable
+            .then_some(Said::unreadable(GlobalMode::Off)),
     };
     match layer {
         ConfigLayer::User => target.user.old = old,
@@ -1051,7 +1055,9 @@ pub(crate) fn merge_classifier(
             let what = format!("{label}: classifier.stability");
             Some(read_stability(raw, &what, &mut target.warnings))
         }
-        None => source.unusable.then_some(ClassifierSetting::None),
+        None => source
+            .unusable
+            .then_some(Said::unreadable(ClassifierSetting::None)),
     };
     match layer {
         ConfigLayer::User => target.user.new = new,
@@ -1101,6 +1107,8 @@ where
 #[derive(Debug, Clone)]
 pub struct DeciderSettings {
     classifier: ClassifierSetting,
+    /// The value that made the setting what it is, unless nothing set it.
+    classifier_from: Option<Deciding>,
     mode: GlobalMode,
     api_key: Option<ApiKey>,
     api_key_origin: SettingOrigin,
@@ -1135,6 +1143,18 @@ impl DeciderSettings {
     /// its say.
     pub fn classifier(&self) -> ClassifierSetting {
         self.classifier
+    }
+
+    /// What to tell someone whose key isn't used because the classifier is
+    /// off: which value turned it off, and the change that helps. `None` when
+    /// it isn't off, or there is no key koto could send. Holds no value but
+    /// the known words.
+    pub fn unused_key_line(&self) -> Option<String> {
+        if self.classifier != ClassifierSetting::None {
+            return None;
+        }
+        self.api_key.as_ref()?;
+        self.classifier_from.map(Deciding::unused_key_line)
     }
 
     /// The old setting as `koto config get decider.mode` shows it: the lower
@@ -1205,7 +1225,104 @@ fn endpoint_source_label(origin: SettingOrigin) -> &'static str {
     }
 }
 
-/// The `classifier.stability` in effect, from what the three places say.
+/// The value that decides the setting in effect, and where it stands.
+#[derive(Debug, Clone, Copy)]
+struct Deciding {
+    /// The config file, or `None` for the environment.
+    file: Option<ConfigLayer>,
+    value: DecidingValue,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DecidingValue {
+    Old(Said<GlobalMode>),
+    New(Said<ClassifierSetting>),
+}
+
+impl Deciding {
+    fn old(file: Option<ConfigLayer>, said: Said<GlobalMode>) -> Self {
+        let value = DecidingValue::Old(said);
+        Deciding { file, value }
+    }
+
+    fn new(file: Option<ConfigLayer>, said: Said<ClassifierSetting>) -> Self {
+        let value = DecidingValue::New(said);
+        Deciding { file, value }
+    }
+
+    /// The setting the value stands for.
+    fn setting(self) -> ClassifierSetting {
+        match self.value {
+            DecidingValue::New(said) => said.value,
+            DecidingValue::Old(said) => match said.value {
+                GlobalMode::Auto => ClassifierSetting::Stable,
+                GlobalMode::Shadow | GlobalMode::Off => ClassifierSetting::None,
+            },
+        }
+    }
+
+    /// The one that allows less, `self` when they allow the same.
+    fn lower(self, other: Deciding) -> Deciding {
+        if other.setting() < self.setting() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// See [`DeciderSettings::unused_key_line`], for a value that gave `none`.
+    /// The advice has to work beside whatever else is set, which is what
+    /// [`setting_in_effect`] says: nothing in the environment lifts a
+    /// `KOTO_DECIDER` that is `off`, and only the environment's new setting
+    /// lifts another one. It may leave the next `none` in another place.
+    fn unused_key_line(self) -> String {
+        let (key, variable, word) = match self.value {
+            DecidingValue::Old(said) => (
+                "decider.mode",
+                ENV_DECIDER_MODE,
+                said.readable.then(|| said.value.as_str()),
+            ),
+            DecidingValue::New(said) => (
+                "classifier.stability",
+                ENV_CLASSIFIER_STABILITY,
+                said.readable.then(|| said.value.as_str()),
+            ),
+        };
+        let what = match (self.file, word) {
+            (None, None) => variable.to_string(),
+            (None, Some(word)) => format!("{variable}={word}"),
+            (Some(file), None) => format!("{key} in {}", file.label()),
+            (Some(file), Some(word)) => format!("{key} = \"{word}\" in {}", file.label()),
+        };
+        // `shadow` used to ask and record.
+        let now = match self.value {
+            DecidingValue::Old(said) if said.value == GlobalMode::Shadow => "now ",
+            _ => "",
+        };
+        let advice = match (self.file, self.value) {
+            (None, DecidingValue::New(_)) => {
+                "set it to stable or experimental to turn it on".to_string()
+            }
+            (Some(_), DecidingValue::New(_)) => {
+                "set it to stable or experimental there to turn it on".to_string()
+            }
+            (Some(_), DecidingValue::Old(_)) => {
+                "set classifier.stability to stable or experimental there to turn it on".to_string()
+            }
+            (None, DecidingValue::Old(said)) if said.value == GlobalMode::Off => format!(
+                "remove that variable or change it to auto to turn it on; \
+                 {ENV_CLASSIFIER_STABILITY}, which replaces it, has no effect beside it"
+            ),
+            (None, DecidingValue::Old(_)) => {
+                format!("set {ENV_CLASSIFIER_STABILITY} to stable or experimental to turn it on")
+            }
+        };
+        format!("{what} {now}turns the classifier off, so its key isn't used; {advice}")
+    }
+}
+
+/// What decides the `classifier.stability` in effect, from what the three
+/// places say. `None` when nothing does, which is `stable`.
 ///
 /// - An old value stands for a new one: `auto` for `stable`, the others for
 ///   `none`.
@@ -1215,29 +1332,34 @@ fn endpoint_source_label(origin: SettingOrigin) -> &'static str {
 ///   either, the file's new value, else its old one, else `stable`.
 /// - A project's setting only lowers that. Its new value replaces its old
 ///   one, and an old `auto` there lowers nothing.
-fn setting_in_effect(cfg: &DeciderConfig) -> ClassifierSetting {
-    let translate = |old: GlobalMode| match old {
-        GlobalMode::Auto => ClassifierSetting::Stable,
-        GlobalMode::Shadow | GlobalMode::Off => ClassifierSetting::None,
+fn setting_in_effect(cfg: &DeciderConfig) -> Option<Deciding> {
+    let (user_file, project_file) = (Some(ConfigLayer::User), Some(ConfigLayer::Project));
+    let env_old = cfg.env.old.map(|old| Deciding::old(None, old));
+    let env_new = cfg.env.new.map(|new| Deciding::new(None, new));
+    let user_old = cfg.user.old.map(|old| Deciding::old(user_file, old));
+    let user_new = cfg.user.new.map(|new| Deciding::new(user_file, new));
+    let env_is_off = cfg.env.old.is_some_and(|old| old.value == GlobalMode::Off);
+    let own = match (env_new, env_old) {
+        (Some(_), Some(old)) if env_is_off => Some(old),
+        (Some(new), _) => Some(new),
+        (None, Some(old)) => Some(user_new.map_or(old, |new| old.lower(new))),
+        (None, None) => user_new.or(user_old),
     };
-    let (env, user, project) = (cfg.env, cfg.user, cfg.project);
-    let own = match (env.new, env.old) {
-        (Some(_), Some(GlobalMode::Off)) => ClassifierSetting::None,
-        (Some(new), _) => new,
-        (None, Some(old)) => match user.new {
-            Some(new) => translate(old).min(new),
-            None => translate(old),
-        },
-        (None, None) => user
-            .new
-            .or(user.old.map(translate))
-            .unwrap_or(ClassifierSetting::DEFAULT),
-    };
-    let limit = project.new.or(match project.old {
-        None | Some(GlobalMode::Auto) => None,
-        Some(old) => Some(translate(old)),
-    });
-    limit.map_or(own, |limit| own.min(limit))
+    let project_old = cfg
+        .project
+        .old
+        .filter(|old| old.value != GlobalMode::Auto)
+        .map(|old| Deciding::old(project_file, old));
+    let limit = cfg
+        .project
+        .new
+        .map(|new| Deciding::new(project_file, new))
+        .or(project_old);
+    match (own, limit) {
+        (Some(own), Some(limit)) => Some(own.lower(limit)),
+        (None, Some(limit)) if limit.setting() < ClassifierSetting::DEFAULT => Some(limit),
+        (own, _) => own,
+    }
 }
 
 /// Resolve the effective decider settings from a loaded `DeciderConfig`.
@@ -1257,7 +1379,8 @@ fn setting_in_effect(cfg: &DeciderConfig) -> ClassifierSetting {
 pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
     let mut warnings = cfg.warnings.clone();
 
-    let classifier = setting_in_effect(cfg);
+    let classifier_from = setting_in_effect(cfg);
+    let classifier = classifier_from.map_or(ClassifierSetting::DEFAULT, Deciding::setting);
     let parsed = |raw: &String| GlobalMode::parse(raw).unwrap_or(GlobalMode::Off);
     let user_mode = cfg.mode.as_ref().map_or(GlobalMode::Off, parsed);
     let mode = cfg
@@ -1344,6 +1467,7 @@ pub fn resolve_decider(cfg: &DeciderConfig) -> (DeciderSettings, Vec<String>) {
     (
         DeciderSettings {
             classifier,
+            classifier_from,
             mode,
             api_key,
             api_key_origin,
