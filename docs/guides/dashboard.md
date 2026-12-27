@@ -144,8 +144,8 @@ again. Remembering it for a while is tracked in
 [koto#337](https://github.com/tsukumogami/koto/issues/337).
 
 The preview of a `remote-only` key can wait on the bucket too: its size and
-hash come from the remote manifest, which koto may have to read again.
-Meanwhile its pane says `loading`.
+hash come from the remote manifest, which koto fetches first if it has no
+current copy saved. Meanwhile its pane says `loading`.
 
 This machine's rows in the session list, and the other tabs' data, aren't read
 in the background. The dashboard reads them from local files between two draws
