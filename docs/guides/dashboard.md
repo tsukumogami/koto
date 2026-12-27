@@ -1,6 +1,6 @@
 # Dashboard
 
-`koto dashboard` is a terminal view of the sessions in your workspace. The left
+`koto dashboard` is a terminal view of your koto sessions. The left
 pane lists sessions, ordered so the ones that need you come first. The right
 pane shows the focused session in four tabs: Summary, History, Remaining and
 Session. It needs a terminal at least 80 columns wide to show both panes.
@@ -8,8 +8,9 @@ Session. It needs a terminal at least 80 columns wide to show both panes.
 The dashboard gathers every workspace's sessions on one screen: those of every
 workspace on this machine, and under the cloud backend those other machines
 pushed to the bucket too, each marked `@<machine>`. Each row shows the
-session's intent and current state, and an intent is whatever was written
-about the work. That matters on a shared screen, a screen share or a
+session's intent and current state. A narrow list leaves the state out, as it
+does beside the right pane on a terminal of 80 to 96 columns. An intent is
+whatever was written about the work. That matters on a shared screen, a screen share or a
 recording, where a launch shows all of it at once. See
 [What the dashboard reads](cloud-sync-setup.md#what-the-dashboard-reads) for
 the remote rows. When a listing reaches one of the ceilings that section names,
@@ -35,11 +36,16 @@ on stderr shows that remote rows were left out.
 ## The Session tab
 
 The Session tab shows what a session holds: its facts and the context keys it
-has stored. It reads the local copy of the session and never changes it. It
-writes no context and no events, fetches no key content from remote storage,
-and touches no migration marker. On a cloud-backed session it does make two
-small remote reads: the migration check, and the remote manifest that tells it
-which keys exist only in the cloud (see "How it loads" for what that costs).
+has stored. It reads the local copy of the session. It writes no context and no
+events, fetches no key content from remote storage, and touches no migration
+marker. On a cloud-backed session it does make two small remote reads: the
+migration check, and the remote manifest that tells it which keys exist only in
+the cloud (see "How it loads" for what that costs).
+
+koto can save what it learns from the bucket in the session's folder, for later
+reads. The migration check saves its answer there, unless
+`session.cloud.check_window_secs` is 0 (the default is 5). The preview of a
+`remote-only` key can save the remote manifest and a note of its version.
 
 For a session on another machine, the tab shows only the facts the bucket holds
 about it, and says that its context keys and history live on that machine. The
@@ -90,7 +96,8 @@ the tab shows whichever session is focused.
 ### Migrated sessions
 
 If the session was moved to another workspace, the tab shows the facts the
-local copy still has and a banner:
+local copy still has, except the state and the directive, which always show a
+dash. It also shows a banner:
 
 ```
 migrated to session "<target>" in workspace "<workspace>"
