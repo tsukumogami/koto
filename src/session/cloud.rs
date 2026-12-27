@@ -5341,8 +5341,8 @@ impl CloudBackend {
     /// host's.
     ///
     /// Another host's record above this host's base, or one that turned up
-    /// during a try, is a write this host may not have read: a read of its
-    /// keys leaves no trace here to go by. The record goes up all
+    /// during a try, is a write this host may not have read: nothing here
+    /// ties a read of its keys to a version number. The record goes up all
     /// the same, so the other hosts learn of this host's writes. But the
     /// number sent doesn't become this host's base then, and the local record
     /// says that there is something unread
@@ -5435,10 +5435,12 @@ impl CloudBackend {
                     local.unread = true;
                     // A resolve starts with its base at its own number,
                     // which another host may have taken since. Here the note
-                    // says so. The numbers say so too, in case an older koto
-                    // dropped the note. They don't stop an older koto
-                    // itself: its next add sends the owed record first and
-                    // goes through.
+                    // says so. The numbers say so too, for one sequence: a
+                    // resolve met a write and failed, an older koto then
+                    // saved the version file without sending it, which drops
+                    // the note, and this koto comes next. They don't stop an
+                    // older koto itself: its next add sends the owed record
+                    // first and goes through.
                     let below = theirs.version.saturating_sub(1);
                     local.last_sync_base = local.last_sync_base.min(below);
                 } else if refused.is_none() {

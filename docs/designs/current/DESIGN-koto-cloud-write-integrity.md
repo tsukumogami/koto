@@ -92,6 +92,9 @@ succeeds makes no more bucket requests than it does at v0.50.0.
   local data.
 - **No retries added.** A failing command makes at most the requests the
   succeeding one makes, plus the one retry the client library already does.
+  The exceptions are the uploads that go up on a condition, the state log and
+  the version record: when another host was faster, each reads again and tries
+  up to four times.
 - **One place, not thirty.** koto has many writing verbs. A check or a
   failure path that each verb must remember to call will be forgotten by the
   next verb added.
@@ -479,7 +482,7 @@ plain PUT and a warning, and so does a record the bucket lists and answers 404
 for. A record that doesn't parse is left alone by every push;
 `koto session resolve` replaces it.
 
-Four more things differ from the text above. This host's own record in the
+Five more things differ from the text above. This host's own record in the
 bucket is raised too, since a write window counts only its first write and two
 writes could share a number. The raised number is saved here, with the base it
 had, before the PUT, so a lost answer leaves a number that this host's next add
