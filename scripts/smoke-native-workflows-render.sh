@@ -45,6 +45,8 @@
 # symlink.
 
 set -euo pipefail
+# Drop koto settings inherited from the caller; the koto run below sets its own.
+for name in KOTO_HOME $(compgen -v KOTO_SESSION_); do unset "$name"; done
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOOK="$REPO_ROOT/plugins/koto-skills/hooks/session-start-workflows.sh"

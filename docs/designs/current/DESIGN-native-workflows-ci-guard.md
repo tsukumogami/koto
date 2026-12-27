@@ -40,6 +40,16 @@ decision_provenance: inline-resolved
 
 Current
 
+Two things changed after this was built. From Claude Code 2.1.339 on the
+executable is compiled ahead of time and holds no source text, so the guard
+can't look at the file shape, the status words (a convention added later) or the
+directory there. It reports them `not checked` with a warning, and the rendered
+smoke check stands in. The hook input is probed in the types published in
+`@anthropic-ai/claude-agent-sdk` for the same release, which say what Claude Code
+declares it sends. The recorded release stays one with source text, so pull
+requests check every convention. The sections below describe the first form;
+`docs/guides/native-workflows-verification.md` describes the guard as it is.
+
 ## Context and Problem Statement
 
 koto's native `/workflows` rendering (src/workflows_surface/) writes
@@ -150,7 +160,7 @@ alongside a base schema with `session_id`, `transcript_path` and `cwd`.
 Key assumptions:
 
 - The bundle stays readable text inside the executable, as it has since at
-  least 2.1.296.
+  least 2.1.296. This held up to 2.1.337 (see Status).
 - The Linux x64 package carries the same bundle as the macOS one inspected.
 - `python3` is available on CI runners and maintainer hosts (the repository's
   verification script already depends on it).
@@ -755,6 +765,8 @@ repository is public.
 - Probe anchors and windows can break on a bundle reorganization that changes
   nothing koto relies on, producing a red run that needs a maintainer to
   recalibrate.
+- On a release without source text a green weekly run says nothing about the
+  `/workflows` entry; only the smoke check does.
 - Each guard run downloads a package of a few hundred megabytes unpacked.
 - The smoke check depends on a maintainer's machine and login, so it runs only
   as often as maintainers run it.

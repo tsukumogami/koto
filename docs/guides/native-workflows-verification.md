@@ -67,19 +67,50 @@ so a change on Claude Code's side is the convention guard's to catch.
 `scripts/check-claude-code-conventions.sh` checks a Claude Code release for the
 five conventions koto's entry depends on: the file shape, the status words koto
 writes, the directory convention, the `CLAUDE_CODE_SESSION_ID` session variable
-and the SessionStart hook input. It fetches the release's Linux x64 npm package, never runs it, and
-searches the executable's bytes for the probes in
-`tests/fixtures/native-workflows/claude-code-conventions.json`. A probe is a
-stable literal (the anchor) and a name that has to appear within a number of
-bytes of it (the token and window). The release it checks by default is the one
-recorded in `tests/fixtures/native-workflows/claude-code-release`.
+and the SessionStart hook input. It fetches two npm packages of the release,
+never runs them, and searches their bytes for the probes in
+`tests/fixtures/native-workflows/claude-code-conventions.json`:
+
+| Convention | Where it looks |
+|------------|----------------|
+| File shape, status words, directory, session variable | the executable, in the Linux x64 package |
+| SessionStart hook input | the types, `sdk.d.ts` in `@anthropic-ai/claude-agent-sdk` |
+
+A probe is a stable literal (the anchor) and a name (the token) that has to
+appear within a number of bytes on either side of it (the window), or inside the
+block the anchor opens (the end). The session variable has no anchor: the name has to be
+somewhere in the executable. The release checked by default is the one recorded
+in `tests/fixtures/native-workflows/claude-code-release`.
+
+### What a pass doesn't say
+
+**The hook input is what Claude Code declares.** The types say which fields the
+hook is sent; they aren't the program that sends them. A release whose program
+and types disagree would pass. The guard takes the SDK version whose
+`claudeCodeVersion` in the registry names the release, and fails with exit 2
+when there is none or when the downloaded package names another release.
+
+**`/workflows` can't be looked at in newer releases.** Up to 2.1.337 the
+executable holds JavaScript source text. From 2.1.339 on it's compiled ahead of
+time and holds none: the names are still in it, but away from the code that uses
+them, so finding one proves nothing. The guard counts `=>{`, which minified
+source is full of. It takes 1,000 or more as source text; 2.1.316 has 23,557 and
+2.1.337 has 28,876, against 33 to 45 in the compiled releases measured. Without
+source text, the file shape, the status words and the directory are reported
+`not checked`, never `ok`, and the run ends with a warning and exit 0. In CI the
+warning is an annotation on the run's page. `scripts/smoke-native-workflows-render.sh`
+stands in for that part (see "The rendered smoke check" below).
+
+Whether a release has source text is decided by that count alone, not by the
+probes failing. A release that has it and lacks a name still fails.
 
 ```bash
 scripts/check-claude-code-conventions.sh                       # the recorded release
 scripts/check-claude-code-conventions.sh --version 2.1.320     # a named release
 scripts/check-claude-code-conventions.sh --version latest      # the newest release
-scripts/check-claude-code-conventions.sh --cache-dir <dir>     # keep the tarball in <dir> between runs
+scripts/check-claude-code-conventions.sh --cache-dir <dir>     # keep the tarballs in <dir> between runs
 scripts/check-claude-code-conventions.sh --evidence <executable>  # a local executable, no download
+scripts/check-claude-code-conventions.sh --evidence <executable> --types <sdk.d.ts>  # with the types
 scripts/check-claude-code-conventions.sh --self-test           # the guard itself, no network
 ```
 
@@ -88,45 +119,50 @@ run names the version it got, never the word `latest`. With the registry
 unreachable it exits 2 like any release it can't fetch.
 
 `--cache-dir <dir>` takes an existing directory outside the repository (one
-inside it exits 64) and keeps the release's `.tgz` there, nothing else. A later
-run reuses that tarball only when its sha512 matches the `dist.integrity` the
-registry reports for the release; when it doesn't, the run says so, naming the
-file, and fetches the release again. It combines with `--version`.
+inside it exits 64) and keeps the two packages' `.tgz` files there, nothing
+else. A later run reuses a tarball only when its sha512 matches the
+`dist.integrity` the registry reports for it; when it doesn't, the run says so,
+naming the file, and fetches the package again. It combines with `--version`.
 
 A run prints `checking Claude Code <version>`, a `FAIL` line for each probe
 that failed, naming the convention and the item, and then one line per
-convention reading `ok` or `FAIL`. Every convention is checked on every run, so
-one break never hides another. The exit status says what happened: 0 every
-convention holds, 1 at least one failed, 2 the release could not be obtained
-(`could not obtain Claude Code <version>`, naming no convention), 3 the
-recorded-release or expectations file is missing or malformed (the message
-names the file), 64 a usage error.
+convention reading `ok`, `FAIL` or `not checked`. Every convention is gone
+through on every run, so one break never hides another. The exit status says
+what happened: 0 nothing failed, 1 at least one convention failed, 2 the release
+or its types could not be obtained (`could not obtain ...`, naming no
+convention), 3 the recorded-release or expectations file is missing or
+malformed, or the recorded release can't be checked in full (the message names
+the file), 64 a usage error.
 
 `--self-test` builds synthetic evidence from the expectations file alone,
 checks every convention passes on it, then checks each convention's
-demonstration mutation makes that convention fail. It exits 1 when a probe or
-a mutation stops catching anything.
+demonstration mutation makes that convention fail. It also puts every token in
+an unrelated place, where each probe has to fail, and takes the source text
+away, where the anchored conventions have to read `not checked` and a lost
+session variable still has to fail. It exits 1 when any of these stops holding.
 
 `--evidence` takes a Claude Code executable you already have, for iterating on
-probes offline. To get one for a release, fetch the package with install
-scripts off, outside the repository, and extract the one file; don't run it:
+probes offline, and `--types` an `sdk.d.ts` to go with it. Without `--types` the
+hook input is `not checked`. To get an executable for a release, fetch the
+package with install scripts off, outside the repository, and extract the one
+file; don't run it:
 
 ```bash
 cd "$(mktemp -d)"
-npm pack --ignore-scripts @anthropic-ai/claude-code-linux-x64@2.1.316
-tar -xzf anthropic-ai-claude-code-linux-x64-2.1.316.tgz package/claude
+npm pack --ignore-scripts @anthropic-ai/claude-code-linux-x64@2.1.337
+tar -xzf anthropic-ai-claude-code-linux-x64-2.1.337.tgz package/claude
 ```
 
 ### In CI
 
 The `claude-code-conventions` workflow runs `--self-test` first and then
-checks one release, keeping the tarball in a cache keyed by that release's
+checks one release, keeping the tarballs in a cache keyed by that release's
 version. Which release depends on what started it:
 
 | Trigger | Release checked |
 |---------|-----------------|
 | A pull request or push that touches the surface | the recorded release |
-| The weekly schedule (Mondays 06:00 UTC) | the newest release |
+| The weekly schedule (Mondays 06:00 UTC) | the newest release; look for the `not checked` warning |
 | A manual dispatch with `version` empty | the recorded release |
 | A manual dispatch with `version` set | that release, or the newest for `latest` |
 
@@ -143,9 +179,12 @@ Actions tab.
 
 ### Moving the recorded release
 
-When a newer Claude Code release should become the one pull requests check:
+The recorded release is 2.1.337, the newest one seen with source text, so pull
+requests check every convention. The guard refuses (exit 3) a recorded release
+it can't check in full, so stay there until a newer one can be. Then:
 
-1. Run `scripts/check-claude-code-conventions.sh --version <new>`.
+1. Run `scripts/check-claude-code-conventions.sh --version <new>` and see that no
+   convention reads `not checked`.
 2. If a convention fails, update koto, or the probes when the convention still
    holds under a new spelling (see "When koto's file shape changes" below for
    finding a probe's anchor), until the run passes.
@@ -168,7 +207,8 @@ scripts/check-claude-code-conventions.sh --alter session-variable  # FAIL sessio
 scripts/check-claude-code-conventions.sh --alter hook-input        # FAIL SessionStart hook input: transcript_path ...
 ```
 
-`--alter` combines with `--version` and `--evidence`.
+`--alter` combines with `--version` and `--evidence`. On a release where that
+convention is `not checked` it exits 64, since it shows nothing there.
 
 ### When koto's file shape changes
 
@@ -203,7 +243,7 @@ file-shape convention's `unread`, with the reason; `id`, `name` and a phase's
 
 Claude Code parses an entry's top-level `status` against its own list of
 statuses and drops an entry whose word isn't on it, so every word koto writes
-needs a probe in the status-words convention. Claude Code 2.1.316 lists them in
+needs a probe in the status-words convention. Claude Code 2.1.337 lists them in
 the workflow snapshot schema, `["pending","running","completed","failed","killed","paused"]`,
 about 220 bytes before the progress-node state values
 `["start","progress","done","error"]`, which is the anchor; each probe's token
@@ -266,8 +306,9 @@ What it does:
    the `hello-koto` test template, `koto workflows publish --dir <that
    directory>`, `koto next`. Your real koto sessions are never read or
    written. It reads the entry's `workflowName` back from the file koto wrote.
-7. Waits up to 20 seconds for a screen with the line under the prompt box: `? for shortcuts`, or, with a permission mode on, the mode's name
-   followed by `on (shift+tab to cycle)`.
+7. Waits up to 20 seconds for a screen with the line under the prompt box:
+   `? for shortcuts`, or, with a permission mode on, the mode's name followed by
+   `on (shift+tab to cycle)`.
 8. Types `/workflows`, and presses Enter only when the autocomplete offers the
    command. An unknown command can be handed to the model, so it's never
    submitted, and the check sends no prompt to the model. It then reads the

@@ -1,13 +1,17 @@
 name: claude-code-conventions
 
-# Checks a Claude Code release against the four conventions koto's /workflows
-# entry depends on, by reading the release's shipped executable without
-# running it (scripts/check-claude-code-conventions.sh). Pull requests and
+# Checks a Claude Code release against the five conventions koto depends on, by
+# reading the release's shipped executable and the types published for it,
+# without running either (scripts/check-claude-code-conventions.sh). Pull requests and
 # pushes that touch something those conventions decide check the release
 # recorded in tests/fixtures/native-workflows/claude-code-release. A weekly
 # schedule checks the newest release, so one that ships while koto sits still
 # is checked anyway, and a manual dispatch checks the release its `version`
 # input names (or the recorded one when it is empty).
+#
+# A green weekly run doesn't cover everything: the newest releases hold no
+# source text to look in for the /workflows conventions. The run then carries a
+# warning annotation that says so.
 #
 # The job runs no build, holds a read-only token and uses no secret, so a
 # fork's pull request that edits the guard or this file has nothing to take,
@@ -94,7 +98,7 @@ jobs:
             version=$(<tests/fixtures/native-workflows/claude-code-release)
             release_source=recorded
           elif [ "$requested" = latest ]; then
-            package=$(jq -r .package tests/fixtures/native-workflows/claude-code-conventions.json)
+            package=$(jq -r .sources.executable.package tests/fixtures/native-workflows/claude-code-conventions.json)
             version=$(cd "$RUNNER_TEMP" && npm view --silent "$package" version) || version=""
             release_source=named
           else
@@ -112,11 +116,11 @@ jobs:
             echo "cache-dir=$CACHE_DIR"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Cache the release tarball
+      - name: Cache the release tarballs
         uses: actions/cache@v4
         with:
           path: ${{ steps.release.outputs.cache-dir }}
-          key: claude-code-linux-x64-${{ steps.release.outputs.version }}
+          key: claude-code-conventions-${{ steps.release.outputs.version }}
 
       - name: Check the Claude Code release
         env:
