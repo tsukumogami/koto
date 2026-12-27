@@ -677,7 +677,8 @@ const LIMIT_SPARE: Duration = Duration::from_millis(20);
 /// only the group is reached.
 ///
 /// Unlike [`run_shell_command`] it doesn't send the queued session records
-/// first, since that can take longer than the limit.
+/// first, since that can take longer than the limit. Start no other process
+/// from another thread meanwhile: it can be taken for the command's.
 pub fn run_shell_command_within(
     command: &str,
     working_dir: &Path,
@@ -899,9 +900,13 @@ impl CommandProcesses {
     /// gets SIGKILL only, from [`LIMIT_KILL_AFTER`] on. One reading of `/proc`
     /// isn't a snapshot, so only two in a row that find nothing count.
     ///
-    /// The last look also sends SIGKILL, and what it found counts as still
-    /// there, since nobody looks again. So when looks are slow, the answer can
-    /// be yes for a process that is gone a moment later.
+    /// The last look at [`LIMIT_END_WAIT`] sends SIGKILL, even when it's the
+    /// first and nothing got SIGTERM. What it found counts as still there,
+    /// since nobody looks again. So when looks are slow, the answer can be yes
+    /// for a process that is gone a moment later.
+    ///
+    /// A process of the group whose parent is an orphan left alone isn't found
+    /// by any look. It gets what the group gets, and no look waits for it.
     fn end(&mut self) -> bool {
         // The first look comes before SIGTERM: a parent that ends on it would
         // leave an orphan nobody had seen.
@@ -912,13 +917,16 @@ impl CommandProcesses {
             let (some_left, outside) = self.look();
             let out_of_time = started.elapsed() >= LIMIT_END_WAIT;
             let signal = match asked {
+                // The last look, which a slow `/proc` can make the first.
+                _ if out_of_time => libc::SIGKILL,
                 None => libc::SIGTERM,
-                Some(at) if out_of_time || at.elapsed() >= LIMIT_KILL_AFTER => libc::SIGKILL,
+                Some(at) if at.elapsed() >= LIMIT_KILL_AFTER => libc::SIGKILL,
                 Some(_) => 0,
             };
-            // SAFETY: a signal, or with 0 only a check, to the group of the
-            // command, whose id is still its own, and to processes just seen
-            // that were started for it.
+            // SAFETY: a signal, or with 0 only a check, to processes just seen
+            // that were started for the command, and to its group. The id is
+            // the group's own as long as the command isn't reaped; only where
+            // koto inherited an ignored SIGCHLD does the kernel reap it.
             unsafe {
                 libc::killpg(self.command, signal);
                 for pid in outside {
