@@ -349,7 +349,8 @@ fn an_undeclared_state_makes_no_request() {
 
 #[test]
 fn all_values_off_makes_no_request() {
-    // `off` is a word of questions without a level.
+    // `off` is a word of questions without a level, and those aren't asked
+    // on any setting.
     let tpl = standard("never", "never")
         .replace("          stability: stable\n", "")
         .replace("mode: never", "mode: off");
@@ -815,6 +816,35 @@ fn shadow_changes_nothing_the_agent_sees() {
         assert_eq!(transitions(&shadow), transitions(&off));
         assert_eq!(shadow.stub.request_count(), 0);
         assert!(shadow.consultations().is_empty());
+    }
+}
+
+/// What the test above checked while an old `shadow` still asked: an answer
+/// that is only recorded changes nothing the agent sees.
+#[test]
+#[ignore = "needs experimental uses to be asked"]
+fn a_consultation_on_trial_changes_nothing_the_agent_sees() {
+    let tpl = standard("auto", "auto").replace("stability: stable", "stability: experimental");
+    for answer in [GO, (0.03, 0.95, 0.02), (0.02, 0.03, 0.95)] {
+        let trial = ready(&tpl, vec![verdict(answer.0, answer.1, answer.2)]);
+        let none = ready(&tpl, vec![]);
+        let script: [&[&str]; 3] = [&[], &["--with-data", r#"{"verdict": "exit"}"#], &[]];
+        for data in script {
+            let tick = |h: &Harness, setting: &str| {
+                let mut cmd = h.koto_setting(setting);
+                cmd.args(["next", WF]).args(data);
+                json_out(&cmd.output().unwrap())
+            };
+            assert_eq!(
+                tick(&trial, "experimental"),
+                tick(&none, "none"),
+                "answer {:?}",
+                answer
+            );
+        }
+        assert_eq!(transitions(&trial), transitions(&none));
+        assert_eq!(trial.stub.request_count(), 1);
+        assert_eq!(trial.consultations().len(), 1);
     }
 }
 

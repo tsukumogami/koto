@@ -1191,10 +1191,10 @@ fn no_opt_in_at_all_is_refused() {
 }
 
 #[test]
-fn shadow_without_a_key_is_refused() {
+fn a_setting_without_a_key_is_refused() {
     let h = refusal_harness();
     let mut cmd = h.koto();
-    cmd.env("KOTO_DECIDER", "shadow");
+    cmd.env("KOTO_CLASSIFIER_STABILITY", "stable");
     cmd.env("KOTO_DECIDER_ENDPOINT", h.stub.url());
     assert_refused(&h, cmd, "no key");
 }
@@ -1246,7 +1246,7 @@ fn a_project_mode_alone_does_not_opt_in() {
 }
 
 #[test]
-fn an_env_key_and_endpoint_in_shadow_reach_the_stub() {
+fn an_env_key_and_endpoint_on_stable_reach_the_stub() {
     let h = refusal_harness();
     let out = run_fixtures(opted_in(&h), INCLUDE);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));

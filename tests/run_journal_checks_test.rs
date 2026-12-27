@@ -2811,7 +2811,9 @@ fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluatio
 }
 
 /// A criterion on trial that fails beside one that blocks: its
-/// `decider_checked` says `shadow` and that it held nothing.
+/// `decider_checked` says `shadow` and that it held nothing, it writes no
+/// rule record, which is what an override's join reads, and the next tick
+/// reuses its fail as it reuses the blocking one.
 #[test]
 #[ignore = "needs experimental uses to be asked"]
 fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
@@ -2822,15 +2824,18 @@ fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
     env.ok_in(&dir, &["init", "trial", "--template", "template.md"]);
     stub.push(criterion_answer("a", "fail", MODEL_A, (100, 3)));
     stub.push(criterion_answer("s", "fail", MODEL_B, (40, 2)));
-    let out = env
-        .cmd(&dir)
-        .env("KOTO_CLASSIFIER_STABILITY", "experimental")
-        .env("KOTO_DECIDER_API_KEY", DECIDER_KEY)
-        .env("KOTO_DECIDER_ENDPOINT", stub.url())
-        .args(["next", "trial", "--no-cleanup"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    let next = || {
+        let out = env
+            .cmd(&dir)
+            .env("KOTO_CLASSIFIER_STABILITY", "experimental")
+            .env("KOTO_DECIDER_API_KEY", DECIDER_KEY)
+            .env("KOTO_DECIDER_ENDPOINT", stub.url())
+            .args(["next", "trial", "--no-cleanup"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    next();
     let checked = decider_records(&env, "trial");
     assert_eq!(kinds(&checked), vec!["decider_checked", "decider_checked"]);
     assert_eq!(checked[1]["koto.rule.id"], "s");
@@ -2844,6 +2849,10 @@ fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
         .collect();
     assert_eq!(rules.len(), 1, "only the blocking one: {rules:?}");
     assert_eq!(rules[0]["koto.rule.id"], "a");
+
+    next();
+    assert_eq!(stub.request_count(), 2, "both verdicts were reused");
+    assert_eq!(decider_records(&env, "trial").len(), 2);
 }
 
 /// The first line of the journal text `raw` that holds `text` in a field

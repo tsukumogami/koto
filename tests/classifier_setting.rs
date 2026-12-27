@@ -740,8 +740,35 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
         "a fixture with a classifier use isn't covered here"
     );
 
+    // The two stable ones ask on the settings that allow it, which is their
+    // job. An old `off` or `shadow` still turns them off, and without their
+    // levels they ask on no setting, like the rest.
     for path in STABLE_FIXTURES {
-        assert!(repo_file(path).contains("stability: stable"), "{path}");
+        let named = repo_file(path);
+        assert!(named.contains("stability: stable"), "{path}");
+        let unnamed: String = named
+            .lines()
+            .filter(|l| l.trim() != "stability: stable")
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(!unnamed.contains("stability:"), "{path}");
+        for (tpl, envs) in [
+            (&named, &["old=off", "old=shadow"][..]),
+            (&unnamed, &["", "old=off", "old=shadow", "old=auto"][..]),
+        ] {
+            for env in envs {
+                let h = started(tpl);
+                next(with_env(&h, env));
+                let visited = visited(&h);
+                for state in ["review", "work"] {
+                    assert!(
+                        visited.iter().any(|v| v == state),
+                        "{path}, {env:?}: {visited:?}"
+                    );
+                }
+                assert_eq!(h.stub.request_count(), 0, "{path}, {env:?}");
+            }
+        }
     }
 
     for env in ["", "old=off", "old=shadow", "old=auto"] {
