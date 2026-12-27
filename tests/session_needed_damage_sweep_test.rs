@@ -22,6 +22,8 @@ mod koto_command;
 mod prompt_fixture;
 #[path = "support/question_env.rs"]
 mod question_env;
+#[path = "support/trusted_index.rs"]
+mod trusted_index;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -433,16 +435,9 @@ fn needed(env: &Env, fstype: &str) -> Out {
     env.run_env(&[(FSTYPE, fstype)], &args)
 }
 
-fn build_index(env: &Env) {
-    // A witness is written only for a log whose ctime is 2 seconds old.
-    std::thread::sleep(std::time::Duration::from_millis(2300));
-    let out = env.run_env(&[(FSTYPE, INDEXED)], &["session", "path-index", "rebuild"]);
-    assert_eq!(out.code, 0, "{}", out.all());
-}
-
 /// The answer to an undamaged store, the same by both routes.
 fn undamaged(env: &Env) -> Out {
-    build_index(env);
+    trusted_index::build(env, &[(FSTYPE, INDEXED)], &[]);
     let indexed = needed(env, INDEXED);
     assert!(!indexed.stderr.contains("full scan"), "{}", indexed.all());
     let scanned = needed(env, SCANNED);
@@ -585,7 +580,7 @@ const KEYS: [(&str, Prepare); 4] = [
 /// Every one of them is released, and no other answer creeps in.
 #[test]
 fn every_closed_question_releases_the_path_while_everything_reads() {
-    let mut kept = Vec::new();
+    let mut stores = Vec::new();
     for (how, close) in CLOSED {
         for (keys, make) in KEYS {
             let (env, q) = asked();
@@ -594,10 +589,14 @@ fn every_closed_question_releases_the_path_while_everything_reads() {
             finish(&env, "worker");
             let history = env.ok(&["decisions", "history", &q.identity()]).json();
             assert_eq!(history["open"], false, "{how}, {keys}");
-            let out = undamaged(&env);
-            if out.code != 0 {
-                kept.push(format!("{how}, {keys}: {}", out.all()));
-            }
+            stores.push((how, keys, env));
+        }
+    }
+    let mut kept = Vec::new();
+    for (how, keys, env) in &stores {
+        let out = undamaged(env);
+        if out.code != 0 {
+            kept.push(format!("{how}, {keys}: {}", out.all()));
         }
     }
     assert!(kept.is_empty(), "{} kept:\n{}", kept.len(), kept.join("\n"));
@@ -607,7 +606,7 @@ fn every_closed_question_releases_the_path_while_everything_reads() {
 /// this machine made the signature or trusts the one that did.
 #[test]
 fn an_answer_a_signature_vouches_for_releases_the_path() {
-    for keys in ["a key", "a list", "both"] {
+    let stores = ["a key", "a list", "both"].map(|keys| {
         let (env, q) = asked();
         attest::create_key(&koto_home(&env)).unwrap();
         env.readdress(&q, "manager", "person:owner");
@@ -620,7 +619,10 @@ fn an_answer_a_signature_vouches_for_releases_the_path() {
             attest::create_key(&koto_home(&env)).unwrap();
         }
         finish(&env, "worker");
-        let out = undamaged(&env);
+        (keys, env)
+    });
+    for (keys, env) in &stores {
+        let out = undamaged(env);
         assert_eq!(out.code, 0, "{keys}: {}", out.all());
     }
 }
