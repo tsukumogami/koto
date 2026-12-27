@@ -97,6 +97,8 @@ struct Ask {
 struct Host {
     home: Home,
     system: String,
+    /// Whether its commands keep their sessions in a local store.
+    local: bool,
 }
 
 impl Host {
@@ -109,6 +111,7 @@ impl Host {
         Host {
             home,
             system: format!("system of {machine}"),
+            local: false,
         }
     }
 
@@ -123,6 +126,9 @@ impl Host {
 
     fn run_env(&self, env: &[(&str, &str)], args: &[&str]) -> Out {
         let mut all = vec![("KOTO_TEST_SYSTEM_ID", self.system.as_str())];
+        if self.local {
+            all.push(("KOTO_SESSION_BACKEND", "local"));
+        }
         all.extend_from_slice(env);
         self.home.run_env(&all, args)
     }
@@ -963,6 +969,173 @@ fn the_newest_continuing_session_s_place_counts() {
     s.b.ok(&[&["init", "raiser-r2", "--template", &work][..], &carry].concat());
     s.a.runs_elsewhere(&s.s3, &s.asks, "raiser-r2", json!("b"));
     s.b.records(&s.asks[2], Way::Program);
+}
+
+/// `b` starts `raiser-r2` from another folder as the session that takes
+/// [`RAISER`]'s place.
+fn supersede_from_another_folder(s: &mut Scene) -> Out {
+    let work = s.b.write("work.md", WORK);
+    let other_folder = fleet_home::mk(s.b.home.home.join("another-folder"));
+    in_folder(&mut s.b, &other_folder, |b| {
+        let new = ["init", "raiser-r2", "--template", &work];
+        let carry = ["--continues", RAISER, "--supersede"];
+        b.run_env(&[], &[&new[..], &carry].concat())
+    })
+}
+
+/// The key of the object beside [`RAISER`] that names the place of
+/// `raiser-r2`.
+fn reference_to_the_newer(s: &Scene) -> String {
+    let under = s.key("ctx/koto/continued-by/");
+    let keys = s.s3.keys_under(&under);
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    keys[0].clone()
+}
+
+/// A newer session started from another folder lies in another place of the
+/// store than the one whose place it takes, and counts all the same.
+#[test]
+fn a_newer_session_started_from_another_folder_counts() {
+    let mut s = scene();
+    assert_eq!(supersede_from_another_folder(&mut s).code, Some(0));
+    s.a.runs_elsewhere(&s.s3, &s.asks, "raiser-r2", json!("b"));
+    s.record_all(&s.b);
+}
+
+/// The log of the older session is closed for good, so it never counts once
+/// it says that a newer one took its place. Without the reference beside it,
+/// or with one that leads to another session, koto can't find the newer one.
+#[test]
+fn a_newer_session_that_isnt_found_is_no_reason_to_record_here() {
+    let mut s = scene();
+    assert_eq!(supersede_from_another_folder(&mut s).code, Some(0));
+    let reference = reference_to_the_newer(&s);
+    let body = s.s3.object(&reference).unwrap();
+    s.s3.remove(&reference);
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert_eq!(
+        message,
+        "koto can't tell where 'raiser' runs: 'raiser-r2' took its place, and koto didn't find \
+         that session. Nothing was recorded. Raise the question again in another session. If \
+         `koto init` broke off while it started 'raiser-r2', run the same command again on the \
+         machine where it was started, then answer again"
+    );
+
+    s.s3.put(&reference, &body);
+    let prefix = reference.rsplit('/').nth(1).unwrap();
+    let log = format!("{prefix}/raiser-r2/koto-raiser-r2.state.jsonl");
+    let stored = String::from_utf8(s.s3.object(&log).unwrap()).unwrap();
+    let header: Value = serde_json::from_str(stored.lines().next().unwrap()).unwrap();
+    let another = stored.replace(header["session_id"].as_str().unwrap(), "another-id");
+    s.s3.put(&log, another.as_bytes());
+    s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+}
+
+/// `koto init` closes the older log before it creates the newer session. When
+/// it breaks off between the two, no answer is recorded until the same command
+/// has run again, and then where the newer session runs.
+#[test]
+fn a_supersede_that_broke_off_holds_the_answer_until_it_is_finished() {
+    let mut s = scene();
+    s.s3.fail("PUT", &s.key("ctx/koto/superseded-by"), 403);
+    let broke_off = supersede_from_another_folder(&mut s);
+    assert_ne!(broke_off.code, Some(0), "{}", broke_off.stdout);
+    s.s3.clear_faults();
+    s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+
+    let again = supersede_from_another_folder(&mut s);
+    assert_eq!(again.code, Some(0), "{}{}", again.stdout, again.stderr);
+    s.a.runs_elsewhere(&s.s3, &s.asks, "raiser-r2", json!("b"));
+    s.record_all(&s.b);
+}
+
+/// An import closes the old copy too, and its marker names the new one.
+#[test]
+fn an_import_that_isnt_found_is_no_reason_to_record_here() {
+    let s = scene();
+    s.a.take(RAISER);
+    let marker = json!({"target": {
+        "prefix": "1111111111111111", "session": "imported", "session_id": "its-id",
+    }});
+    s.s3.put(&s.key("migrated.json"), marker.to_string().as_bytes());
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert_eq!(
+        message,
+        "koto can't tell where 'raiser' runs: it was imported as 'imported', and koto didn't find \
+         that session. Nothing was recorded. Raise the question again in another session"
+    );
+}
+
+const LOG: &str = "koto-raiser.state.jsonl";
+
+/// What the refusal says when the store held the log and no longer does.
+const LOG_GONE: &str = "koto can't tell where 'raiser' runs: the store held its log and no \
+                        longer does. Nothing was recorded. Raise the question again in another \
+                        session";
+
+/// Another home removed the session. The copy still here says that the session
+/// runs here, and nothing in it tells that it's out of date.
+#[test]
+fn a_session_removed_in_another_home_takes_no_answer_here() {
+    let s = scene();
+    s.b.ok(&["session", "cleanup", RAISER, "--force"]);
+    assert_eq!(s.s3.object(&s.key(LOG)), None);
+    assert_eq!(s.a.cant_tell(&s.s3, &s.asks, "unreadable"), LOG_GONE);
+}
+
+/// The note of what was synced is written only if that works. Without it, the
+/// version record still tells that the session reached the store.
+#[test]
+fn a_log_gone_from_the_store_is_noticed_without_the_sync_record() {
+    let s = scene();
+    s.a.take(RAISER);
+    s.a.next(RAISER, "stay");
+    let dir = s.a.home.home.join(".koto/sessions").join(RAISER);
+    std::fs::remove_file(dir.join("cloud-sync.json")).unwrap();
+    let version = std::fs::read(dir.join("version.json")).unwrap();
+    let version: Value = serde_json::from_slice(&version).unwrap();
+    assert!(version["last_sync_base"].as_u64() > Some(0), "{version}");
+    for key in s.s3.keys_under(&s.key("")) {
+        s.s3.remove(&key);
+    }
+    assert_eq!(s.a.cant_tell(&s.s3, &s.asks, "unreadable"), LOG_GONE);
+}
+
+/// A listing that breaks off before its end can leave the log out, and doesn't
+/// say that it's gone.
+#[test]
+fn a_listing_that_breaks_off_doesnt_say_that_the_log_is_gone() {
+    let s = scene();
+    s.a.take(RAISER);
+    s.a.next(RAISER, "stay");
+    // The log comes after the first page.
+    for n in 0..1000 {
+        s.s3.put(&s.key(&format!("a{n:04}")), b"");
+    }
+    s.a.records(&s.asks[0], Way::Prompt);
+    s.s3.end_listing(&s.key(""), true);
+    s.a.cant_tell(&s.s3, &s.asks, "unreachable");
+}
+
+/// A session whose log never reached the store runs where its log is: nothing
+/// else can have carried it on. It was started in a local store, say, and the
+/// home has moved to the shared one since.
+#[test]
+fn a_session_whose_log_never_reached_the_store_is_answered_here() {
+    for way in WAYS {
+        let s3 = FakeS3::start(BUCKET);
+        let mut a = Host::new(&s3, "a");
+        let _records = fx::Records::new();
+        a.init(&a.answerer());
+        a.local = true;
+        a.init(RAISER);
+        let ask = a.raise(way);
+        a.local = false;
+        let folder = format!("{}/{RAISER}/", fleet_home::workspace_prefix(&a.home.ws));
+        assert_eq!(s3.keys_under(&folder), Vec::<String>::new());
+        a.records(&ask, way);
+    }
 }
 
 /// A key the other machine trusts doesn't make its answer one for here.

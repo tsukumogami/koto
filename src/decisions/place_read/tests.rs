@@ -11,6 +11,7 @@ use crate::home_id::HomeId;
 use crate::session::owed;
 use crate::session::sync_stamp::{self, sha256_hex};
 
+const BUCKET: &str = "sessions";
 const PREFIX: &str = "00000000000000aa";
 const OTHER_PREFIX: &str = "00000000000000bb";
 const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -119,6 +120,7 @@ impl Home {
         };
         Reader {
             store: bucket,
+            bucket: BUCKET,
             here: &self.this,
             sessions: self.dir.path(),
             own_prefix: PREFIX,
@@ -653,13 +655,14 @@ fn a_newer_session_in_two_places_isnt_decided_by_the_older_one() {
 }
 
 /// The log says which session carried this one on, and anything can stand
-/// there. A name no session can have leads to no request.
+/// there. A name no session can have leads to no request, and isn't repeated.
 #[test]
-fn a_newer_session_s_name_that_cant_be_one_is_passed_over() {
+fn a_newer_session_s_name_that_cant_be_one_is_never_asked_for() {
     for by in ["../t", "a/b", ""] {
         let (bucket, a, _) = world(&[step(Some((A, "a"))), fence(by, false)]);
         let found = a.look(&bucket, "s");
-        assert_eq!(found.outcome, Outcome::Record, "{by:?}");
+        let nameless = not_followed(Followed::Superseded, None);
+        assert_eq!(found.outcome, nameless, "{by:?}");
         assert_eq!(found.session, "s");
         assert_eq!(requests(&bucket), ["list", "range log"], "{by:?}");
     }
@@ -721,47 +724,108 @@ fn a_replaced_session_goes_by_the_one_that_has_its_name() {
     assert_eq!(b.outcome(&bucket), Outcome::Record);
 }
 
+/// The place stays open: `s` was closed when the other session took its place,
+/// and that one isn't found.
+fn not_followed(how: Followed, name: Option<&str>) -> Outcome {
+    let name = name.map(str::to_string);
+    Outcome::Unread(Unread::NotFollowed { how, name })
+}
+
+/// A log that says another session took its place is closed for good, so it
+/// never decides instead of one that isn't found.
 #[test]
-fn a_fence_that_leads_nowhere_leaves_the_session_itself() {
+fn a_fence_that_leads_nowhere_leaves_it_open() {
     let world_with = |fence: String| world(&[step(Some((A, "a"))), fence]);
     let b_s = |session: &str| log(session, &[step(Some((B, "b")))]);
-    let stays = |bucket: &Bucket, a: &Home| {
+    let expect = |bucket: &Bucket, a: &Home, outcome: Outcome| {
         let found = a.look(bucket, "s");
-        assert_eq!(
-            (found.session.as_str(), found.outcome),
-            ("s", Outcome::Record)
-        );
+        assert_eq!((found.session.as_str(), found.outcome), ("s", outcome));
     };
+    let superseded = || not_followed(Followed::Superseded, Some("s-r2"));
     // The successor isn't in the store yet.
     let (bucket, a, _) = world_with(fence("s-r2", false));
-    stays(&bucket, &a);
+    expect(&bucket, &a, superseded());
+    assert_eq!(
+        requests(&bucket),
+        ["list", "range log", "list", "list"],
+        "the last for places of sessions that continue it"
+    );
     // Another session has its name.
     bucket.put(&log_key("s-r2"), b_s("another"));
-    stays(&bucket, &a);
-    // It replaced this one, and took on none of its questions.
-    let (bucket, a, _) = world_with(fence("s-r2", true));
-    bucket.put(&log_key("s-r2"), b_s("s-r2"));
-    stays(&bucket, &a);
+    expect(&bucket, &a, superseded());
     // A seal whose place is another name's, is no place, or holds nothing,
     // or another session than the one it gives.
     for (prefix, name) in [(NEW_PLACE, "t"), ("../x", "s"), (NEW_PLACE, "s")] {
         let (bucket, a, _) = world_with(seal(prefix, name));
-        stays(&bucket, &a);
+        expect(&bucket, &a, not_followed(Followed::Replaced, Some("s")));
         bucket.put(&log_key(name).replace(PREFIX, prefix), b_s("another"));
-        stays(&bucket, &a);
+        expect(&bucket, &a, not_followed(Followed::Replaced, Some("s")));
+        // Only a place it can have is asked for.
+        let asked = requests(&bucket).len() > 2 * 2;
+        assert_eq!(asked, (prefix, name) == (NEW_PLACE, "s"));
     }
-    // A name no session can have.
-    let (bucket, a, _) = world_with(fence("../s", false));
-    stays(&bucket, &a);
+    // A session with another name replaced this one and took on none of its
+    // questions.
+    let (bucket, a, _) = world_with(fence("s-r2", true));
+    bucket.put(&log_key("s-r2"), b_s("s-r2"));
+    expect(&bucket, &a, Outcome::Record);
     assert_eq!(requests(&bucket), ["list", "range log"]);
-    // Two that name each other: the walk ends.
-    let (bucket, a, _) = world_with(fence("s-r2", false));
-    bucket.put(
-        &log_key("s-r2"),
-        log("s-r2", &[step(Some((A, "a"))), fence("s", false)]),
-    );
-    assert_eq!(a.look(&bucket, "s").outcome, Outcome::Record);
+}
+
+/// Sessions that lead back to one another, or on and on, end the walk, and
+/// none of them decides.
+#[test]
+fn a_chain_with_no_end_leaves_it_open() {
+    let (bucket, a, _) = world(&[step(Some((A, "a"))), fence("s-r2", false)]);
+    let back = [step(Some((A, "a"))), fence("s", false)];
+    bucket.put(&log_key("s-r2"), log("s-r2", &back));
+    assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::Log));
     assert_eq!(requests(&bucket), ["list", "range log"].repeat(3));
+
+    let (bucket, a, _) = world(&[step(Some((A, "a"))), fence("s-1", false)]);
+    for n in 1..=MAX_CHAIN_HOPS + 1 {
+        let (name, next) = (format!("s-{n}"), format!("s-{}", n + 1));
+        let lines = [step(Some((A, "a"))), fence(&next, false)];
+        bucket.put(&log_key(&name), log(&name, &lines));
+    }
+    assert_eq!(a.outcome(&bucket), Outcome::Unread(Unread::Log));
+}
+
+/// A newer session started from another folder has another place, which the
+/// reference beside the older one names. Only the session the fence names
+/// counts, and only a workspace's prefix leads to a request.
+#[test]
+fn a_newer_session_in_another_place_is_found_by_its_reference() {
+    let (bucket, a, b) = world(&[step(Some((A, "a"))), fence("s-r2", false)]);
+    let reference = |prefix: &str| session_key("s", &format!("ctx/{CONTINUED_BY}{prefix}/s-r2"));
+    let there = |prefix: &str| log_key("s-r2").replacen(PREFIX, prefix, 1);
+    let lines = [step(Some((B, "b")))];
+    bucket.put(&reference(OTHER_PREFIX), "{}");
+    bucket.put(&there(OTHER_PREFIX), log("s-r2", &lines));
+    let found = a.look(&bucket, "s");
+    assert_eq!(found.session, "s-r2");
+    assert_eq!(found.outcome, elsewhere(Some("b"), None));
+    let requests_made = ["list", "range log", "list", "list", "list", "range log"];
+    assert_eq!(requests(&bucket), requests_made);
+    assert_eq!(b.outcome(&bucket), Outcome::Record);
+
+    // Another place that has a session of that name doesn't get in the way.
+    bucket.put(&reference(NEW_PLACE), "{}");
+    let another = log("another", &[step(Some((A, "a")))]);
+    bucket.put(&there(NEW_PLACE), another.clone());
+    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
+
+    // None of them has the id the fence gives.
+    bucket.put(&there(OTHER_PREFIX), another);
+    let superseded = not_followed(Followed::Superseded, Some("s-r2"));
+    assert_eq!(a.outcome(&bucket), superseded);
+
+    // A folder that is no workspace's prefix is never asked for.
+    let (bucket, a, _) = world(&[step(Some((A, "a"))), fence("s-r2", false)]);
+    bucket.put(&reference("elsewhere"), "{}");
+    bucket.put(&there("elsewhere"), log("s-r2", &lines));
+    assert_eq!(a.outcome(&bucket), superseded);
+    assert_eq!(requests(&bucket), ["list", "range log", "list", "list"]);
 }
 
 #[test]
@@ -785,15 +849,118 @@ fn an_imported_session_goes_by_the_import() {
     assert_eq!(found.outcome, elsewhere(Some("b"), None));
     assert_eq!(b.look(&bucket, "s").outcome, Outcome::Record);
 
-    // A marker that doesn't lead to the session it names moves nothing.
-    for marker in [
-        marker(OTHER_PREFIX, "another-id"),
-        marker("../elsewhere", "id-t"),
-        "{".to_string(),
+    // A marker that doesn't lead to the session it names leaves it open, and
+    // only a place it could have is asked for.
+    let one_read = ["list", "range log", "get migrated.json"];
+    for (marker, name, asks_there) in [
+        (marker(OTHER_PREFIX, "another-id"), Some("t"), true),
+        (marker("../elsewhere", "id-t"), Some("t"), false),
+        ("{".to_string(), None, false),
     ] {
         bucket.put(&key, marker.clone());
-        assert_eq!(a.look(&bucket, "s").session, "s", "{marker}");
+        bucket.asked();
+        let found = a.look(&bucket, "s");
+        assert_eq!(found.session, "s", "{marker}");
+        assert_eq!(found.outcome, not_followed(Followed::Imported, name));
+        assert_eq!(requests(&bucket).len() > one_read.len(), asks_there);
     }
+}
+
+/// The store held the log this host synced, and no longer does: another home
+/// removed the session, say. The copy here can't tell where it went.
+#[test]
+fn a_log_gone_from_the_store_leaves_it_open() {
+    let gone = || {
+        let session = "s".to_string();
+        Outcome::Unread(Unread::LogGone { session })
+    };
+    let removed = || {
+        let (bucket, a, _) = world(&[step(Some((A, "a")))]);
+        a.sync(&bucket);
+        bucket.objects.borrow_mut().clear();
+        (bucket, a)
+    };
+    let (bucket, a) = removed();
+    assert_eq!(a.outcome(&bucket), gone());
+    assert_eq!(requests(&bucket), ["list"]);
+
+    // The stamp is written only if that works. The version record tells it
+    // too, but not one no push has come through for.
+    let stamp = |a: &Home| a.folder("s").join(sync_stamp::STAMP_FILE);
+    std::fs::remove_file(stamp(&a)).unwrap();
+    assert_eq!(a.outcome(&bucket), gone());
+    a.write("s", VERSION_FILE, &version("id-of-a", 0, 0));
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+    std::fs::remove_file(a.folder("s").join(VERSION_FILE)).unwrap();
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+
+    // The log's own push failed and a context file's came through: the
+    // version record is in the store and the log still waits here.
+    a.write("s", VERSION_FILE, &version("id-of-a", 1, 1));
+    owed::mark(&a.folder("s"), OwedClass::StateLog).unwrap();
+    bucket.put(&session_key("s", VERSION_FILE), version("id-of-a", 1, 1));
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+    // With that record gone too, somebody removed the session.
+    bucket.objects.borrow_mut().clear();
+    assert_eq!(a.outcome(&bucket), gone());
+
+    // The stamp is another name's, from before a rename.
+    let (bucket, a) = removed();
+    let mut renamed = Stamp::load(&a.folder("s")).unwrap();
+    renamed.state_key = log_key("t");
+    renamed.save(&a.folder("s"));
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
+
+    // A store that doesn't answer says nothing of the log.
+    let (bucket, a) = removed();
+    bucket.failure.set(Some(FailureClass::Denied));
+    let denied = Outcome::Unread(Unread::Store(FailureClass::Denied));
+    assert_eq!(a.outcome(&bucket), denied);
+}
+
+/// Of the places a copy can have, the one that held its log counts.
+#[test]
+fn a_log_gone_from_the_other_of_two_places_leaves_it_open() {
+    let (bucket, a, _) = world(&[step(Some((A, "a")))]);
+    a.sync(&bucket);
+    bucket.objects.borrow_mut().clear();
+    for places in [[PREFIX, OTHER_PREFIX], [OTHER_PREFIX, PREFIX]] {
+        let found = a.look_under(&bucket, "s", &places);
+        let session = "s".to_string();
+        assert_eq!(found.outcome, Outcome::Unread(Unread::LogGone { session }));
+    }
+}
+
+/// What was synced to another bucket never was in this one.
+#[test]
+fn a_copy_of_another_bucket_s_session_goes_by_the_copy_here() {
+    for (bucket_of_it, held) in [(Some("another"), false), (Some(BUCKET), true), (None, true)] {
+        let (bucket, a, _) = world(&[]);
+        let mut header = json!({"schema_version": 1, "workflow": "s", "session_id": "id-s"});
+        if let Some(name) = bucket_of_it {
+            header["origin"] = json!({"store": {"kind": "cloud", "bucket": name}});
+        }
+        let log = format!("{header}\n{}\n", step(Some((A, "a"))));
+        bucket.put(&log_key("s"), log);
+        a.sync(&bucket);
+        bucket.objects.borrow_mut().clear();
+        let refused = matches!(a.outcome(&bucket), Outcome::Unread(Unread::LogGone { .. }));
+        assert_eq!(refused, held, "{bucket_of_it:?}");
+    }
+}
+
+/// The log of a newer session can be gone as well, and that one is named.
+#[test]
+fn a_newer_session_whose_log_is_gone_is_the_one_named() {
+    let (bucket, a, _) = world(&[step(Some((A, "a"))), fence("s-r2", false)]);
+    a.sync(&bucket);
+    let newer = log("s-r2", &[step(Some((A, "a")))]);
+    a.write("s-r2", &state_file_name("s-r2"), &newer);
+    Stamp::for_bytes(None, &log_key("s-r2"), "e", &newer).save(&a.folder("s-r2"));
+    let found = a.look(&bucket, "s");
+    let session = "s-r2".to_string();
+    assert_eq!(found.session, session);
+    assert_eq!(found.outcome, Outcome::Unread(Unread::LogGone { session }));
 }
 
 /// Under this directory's prefix there's only a pointer to the session.

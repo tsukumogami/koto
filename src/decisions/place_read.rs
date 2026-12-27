@@ -10,7 +10,10 @@
 //! home takes the version record too.
 //!
 //! A session that was carried on by a newer one, or imported under another
-//! workspace, is looked up there, in the same way.
+//! workspace, is looked up there, in the same way. Its own log is closed, so
+//! when the other session isn't found, koto can't tell the place. Neither can
+//! it when the store held the log and no longer does: the session was removed,
+//! and what this host has is only a copy.
 //!
 //! Nothing is written, here or in the store, and no listing covers more than
 //! one session.
@@ -34,11 +37,13 @@ use crate::session::cloud::{
     floor_bucket, is_not_found, is_workspace_prefix, marker_target_str, CloudBackend, HomePointer,
     HOME_POINTER, MIGRATED_MARKER,
 };
+use crate::session::continues_bucket::CONTINUED_BY;
 use crate::session::gated::GatedBucket;
 use crate::session::owed;
 use crate::session::owed::{owed, OwedClass};
 use crate::session::remote_feed::{failure_class, FailureClass};
 use crate::session::state_file_name;
+use crate::session::store_context::{allowed, recorded_in_header_line, StoreRef};
 use crate::session::summary::SessionSummary;
 use crate::session::sync_stamp::{normalize_etag, Stamp};
 use crate::session::validate::{session_folder, session_part, validate_session_id};
@@ -77,7 +82,8 @@ pub struct Listed {
 /// The requests the look-up makes, each one answered or failed for good.
 pub trait Store {
     /// The objects whose key starts with `under` and has no further `/`, and
-    /// the prefixes that do, each ending in `/`.
+    /// the prefixes that do, each ending in `/`. A listing that breaks off
+    /// before its end has failed.
     fn list(&self, under: &str) -> Result<Vec<Listed>, FailureClass>;
     /// The object at `key`, or `None` when there is none.
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, FailureClass>;
@@ -89,6 +95,11 @@ impl Store for GatedBucket {
     fn list(&self, under: &str) -> Result<Vec<Listed>, FailureClass> {
         let pages = GatedBucket::list(self, under.to_string(), Some("/".to_string()))
             .map_err(|e| failure_class(&e))?;
+        // The client stops at a page that names no next one, even when it says
+        // that there is more.
+        if pages.last().is_none_or(|last| last.is_truncated) {
+            return Err(FailureClass::Unreachable);
+        }
         let mut listed = Vec::new();
         for page in pages {
             listed.extend(page.contents.into_iter().map(|object| {
@@ -194,6 +205,18 @@ pub enum Unread {
         /// The name, as in [`Unread::TwoPlaces`].
         session: String,
     },
+    /// The store held its log and no longer does, as after the session was
+    /// removed in another home. The copy here says nothing of that.
+    LogGone {
+        /// The session whose log it is, as in [`Unread::TwoPlaces`].
+        session: String,
+    },
+    /// Another session took its place, and koto didn't find that one.
+    NotFollowed {
+        how: Followed,
+        /// The other session's name, when what names it can be one.
+        name: Option<String>,
+    },
     /// Two places in the store hold its log, and nothing on this host says
     /// which one is the session's.
     TwoPlaces {
@@ -228,6 +251,8 @@ impl Unread {
             | Unread::Log
             | Unread::BothChanged { .. }
             | Unread::AnotherSession { .. }
+            | Unread::LogGone { .. }
+            | Unread::NotFollowed { .. }
             | Unread::TwoPlaces { .. }
             | Unread::NoLog { .. } => "unreadable",
         }
@@ -238,6 +263,17 @@ impl From<FailureClass> for Unread {
     fn from(class: FailureClass) -> Self {
         Unread::Store(class)
     }
+}
+
+/// How another session took one's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Followed {
+    /// By `koto init --supersede`.
+    Superseded,
+    /// By `koto session replace`, under the same name.
+    Replaced,
+    /// By `koto session import`.
+    Imported,
 }
 
 /// How a session goes on, which decides what a refusal suggests.
@@ -269,6 +305,7 @@ pub fn look_up(
     bucket.end_requests_at(until);
     let reader = Reader {
         store: &bucket,
+        bucket: &bucket.name(),
         here: &ThisHome::now(),
         sessions: backend.local_base_dir(),
         own_prefix: backend.own_prefix(),
@@ -305,6 +342,8 @@ fn question_in(folder: &Path, id: &str) -> Option<Option<String>> {
 /// Look-ups from one koto home in one store.
 pub struct Reader<'a, S: Store> {
     pub store: &'a S,
+    /// The bucket's name.
+    pub bucket: &'a str,
     pub here: &'a ThisHome,
     /// The folder of this host's copies.
     pub sessions: &'a Path,
@@ -421,7 +460,8 @@ impl<S: Store> Reader<'_, S> {
         if let Outcome::Unread(
             Unread::TwoPlaces { session, .. }
             | Unread::BothChanged { session, .. }
-            | Unread::AnotherSession { session },
+            | Unread::AnotherSession { session }
+            | Unread::LogGone { session },
         ) = &outcome
         {
             asked.clone_from(session);
@@ -443,15 +483,18 @@ impl<S: Store> Reader<'_, S> {
                 Some(target) => Some(target),
                 None => self.carried_on_by(&member, &part)?,
             };
-            let Some((next, next_part)) =
-                next.filter(|(next, _)| seen.insert((next.prefix.clone(), next.name.clone())))
-            else {
-                break;
+            let Some((next, next_part)) = next else {
+                return self.decide(&member, &part);
             };
+            if !seen.insert((next.prefix.clone(), next.name.clone())) {
+                break;
+            }
             *session = next.name.clone();
             (member, part) = (next, next_part);
         }
-        self.decide(&member, &part)
+        // Sessions that lead back to each other, or more of them than are
+        // followed: none that was read is the one that goes on.
+        Err(Unread::Log)
     }
 
     /// The session `name` and the end of its log, wherever this host's copy
@@ -471,7 +514,11 @@ impl<S: Store> Reader<'_, S> {
         if holding > 1 {
             return Err(self.two_places(&members));
         }
-        let at = members.iter().position(|m| m.log().is_some()).unwrap_or(0);
+        let at = members
+            .iter()
+            .position(|m| m.log().is_some())
+            .or_else(|| members.iter().position(|m| self.held(m)))
+            .unwrap_or(0);
         let member = members.swap_remove(at);
         if holding == 0 && !has_copy {
             return self.pointed_to(&member);
@@ -589,6 +636,10 @@ impl<S: Store> Reader<'_, S> {
             whole: true,
         };
         let stored = match (member.log(), &member.local) {
+            (None, Some(_)) if self.held(member) => {
+                let session = member.name.clone();
+                return Err(Unread::LogGone { session });
+            }
             (None, Some(copy)) => return Ok(here(copy)),
             // Neither holds it, which every caller has looked at before.
             (None, None) => return Err(Unread::Log),
@@ -626,6 +677,43 @@ impl<S: Store> Reader<'_, S> {
         })
     }
 
+    /// Whether the store held the log of `member` once, by what this host
+    /// noted when it synced its copy. A copy whose header names another bucket
+    /// was synced there, if at all.
+    fn held(&self, member: &Member) -> bool {
+        let Some(copy) = &member.local else {
+            return false;
+        };
+        let header = copy.log.split(|&b| b == b'\n').next().unwrap_or_default();
+        let recorded = recorded_in_header_line(&String::from_utf8_lossy(header));
+        let this = StoreRef::cloud(Some(self.bucket.to_string()));
+        if recorded.is_some_and(|recorded| !allowed(&recorded, &this)) {
+            return false;
+        }
+        let key = member.key(&state_file_name(&member.name));
+        match &copy.stamp {
+            Some(stamp) if stamp.state_key != key => false,
+            Some(stamp) if stamp.state_etag.is_some() => true,
+            // No stamp, which is written only if that works, or one that knows
+            // of no log. The version record then tells that a push came
+            // through. That can have been a context file's after the log's own
+            // push failed; the log still waits here then, beside the version
+            // record in the store.
+            _ => {
+                let synced = matches!(
+                    SessionVersion::load(&copy.dir.join(VERSION_FILE)),
+                    Ok(Some(record)) if record.last_sync_base > 0
+                );
+                let log_waits = || {
+                    owed(&copy.dir)
+                        .iter()
+                        .any(|object| object.object == OwedClass::StateLog)
+                };
+                synced && (member.listed(VERSION_FILE).is_none() || !log_waits())
+            }
+        }
+    }
+
     /// Whether the store's log, whose end is `part`, is the same session's as
     /// `copy`; `None` when one of them has no id. A step they share tells it,
     /// and only without one is the store's header asked for.
@@ -649,57 +737,93 @@ impl<S: Store> Reader<'_, S> {
         Ok(header_session_id(start).map(|stored| stored == here))
     }
 
-    /// Where `koto session import` took the session, when it did and the
-    /// session it made is there. The marker comes from the store, so it is
-    /// checked before a key is built from it.
+    /// Where `koto session import` took the session, when it did. The old copy
+    /// is closed then, so an import that isn't found leaves the place open. The
+    /// marker comes from the store, so it is checked before a key is built from
+    /// it.
     fn imported_to(&self, member: &Member) -> Result<Option<(Member, Part)>, Unread> {
         let Some(marker) = self.small(member, MIGRATED_MARKER)? else {
             return Ok(None);
         };
         let target = |field| marker_target_str(&marker, field).filter(|v| !v.is_empty());
-        match (target("prefix"), target("session"), target("session_id")) {
-            (Some(prefix), Some(name), Some(id))
-                if is_workspace_prefix(&prefix) && validate_session_id(&name).is_ok() =>
-            {
-                self.at(&prefix, &name, &id)
+        let name = target("session").filter(|name| usable_name(name));
+        let found = match (target("prefix"), &name, target("session_id")) {
+            (Some(prefix), Some(name), Some(id)) if is_workspace_prefix(&prefix) => {
+                self.at(&prefix, name, &id)?
             }
-            _ => Ok(None),
-        }
+            _ => None,
+        };
+        let how = Followed::Imported;
+        found.map(Some).ok_or(Unread::NotFollowed { how, name })
     }
 
-    /// The session that carries this one on, by the fence in its log, or that
-    /// has its name since `koto session replace`, at the place the seal gives.
-    /// Any other that replaced it took on none of its questions, and one that
-    /// isn't there yet is passed over: the walk ends before either.
+    /// The session that took this one's place, by the fence in its log. The
+    /// fence closes the log for good, so a session that isn't found leaves the
+    /// place open: it may run elsewhere with its log not in the store yet, or
+    /// `koto init` broke off before creating it.
+    ///
+    /// One that replaced this session under another name is passed over. `koto
+    /// session replace` refuses a session with an open question, so none is
+    /// left here to answer.
     fn carried_on_by(
         &self,
         member: &Member,
         part: &Part,
     ) -> Result<Option<(Member, Part)>, Unread> {
-        let fence = fence_in(&part.bytes)
-            .or_else(|| fence_in(&member.local.as_ref()?.log))
-            .filter(|fence| usable_name(&fence.by));
+        let fence = fence_in(&part.bytes).or_else(|| fence_in(&member.local.as_ref()?.log));
         let Some(fence) = fence else {
             return Ok(None);
         };
-        if fence.replaced {
-            return match &fence.place {
-                Some(place)
-                    if fence.by == member.name
-                        && place.name == member.name
-                        && is_workspace_prefix(&place.prefix) =>
-                {
-                    self.at(&place.prefix, &place.name, &fence.by_session_id)
-                }
-                _ => Ok(None),
-            };
-        }
-        let Some((next, part)) = self.find(&fence.by, &member.prefix)? else {
+        if fence.replaced && fence.by != member.name {
             return Ok(None);
+        }
+        let (how, found) = if fence.replaced {
+            let place = fence
+                .place
+                .as_ref()
+                .filter(|place| place.name == member.name && is_workspace_prefix(&place.prefix));
+            let found = match place {
+                Some(place) => self.at(&place.prefix, &place.name, &fence.by_session_id)?,
+                None => None,
+            };
+            (Followed::Replaced, found)
+        } else if usable_name(&fence.by) {
+            (Followed::Superseded, self.newer(member, &fence)?)
+        } else {
+            (Followed::Superseded, None)
         };
-        Ok(self
-            .has_id(&next, &part, &fence.by_session_id)?
-            .then_some((next, part)))
+        let name = Some(fence.by).filter(|name| usable_name(name));
+        found.map(Some).ok_or(Unread::NotFollowed { how, name })
+    }
+
+    /// The session `fence` names: where this host's copy says, or in the place
+    /// `member` has. One started from another folder has another place, which
+    /// the reference it keeps beside `member` names.
+    fn newer(
+        &self,
+        member: &Member,
+        fence: &SupersedeFence,
+    ) -> Result<Option<(Member, Part)>, Unread> {
+        if let Some((next, part)) = self.find(&fence.by, &member.prefix)? {
+            if self.has_id(&next, &part, &fence.by_session_id)? {
+                return Ok(Some((next, part)));
+            }
+        }
+        // The listing shows one folder for each place that has a session
+        // continuing `member`.
+        let references = member.key(&format!("ctx/{CONTINUED_BY}"));
+        for folder in self.store.list(&references)? {
+            let prefix = folder
+                .key
+                .strip_prefix(&references)
+                .and_then(|rest| rest.strip_suffix('/'))
+                .filter(|prefix| is_workspace_prefix(prefix) && *prefix != member.prefix);
+            let Some(prefix) = prefix else { continue };
+            if let Some(found) = self.at(prefix, &fence.by, &fence.by_session_id)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     fn decide(&self, member: &Member, part: &Part) -> Result<Outcome, Unread> {

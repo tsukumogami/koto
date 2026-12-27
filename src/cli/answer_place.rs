@@ -20,7 +20,7 @@ use super::decisions::{refuse, AnswerArgs};
 use super::{store_guard, Command, DecisionsSubcommand};
 use crate::decisions::decider::Observed;
 use crate::decisions::place::Doubt;
-use crate::decisions::place_read::{look_up, Course, Found, Outcome, Unread};
+use crate::decisions::place_read::{look_up, Course, Followed, Found, Outcome, Unread};
 use crate::decisions::{codes, is_decision_id, DecisionError};
 use crate::home_id::{self, HomeId};
 use crate::session::cloud::CloudBackend;
@@ -207,6 +207,11 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
             "the store holds another session of that name than this machine does".to_string(),
             "Waiting doesn't help: raise the question again in another session".to_string(),
         ),
+        Unread::LogGone { .. } => (
+            "the store held its log and no longer does".to_string(),
+            "Raise the question again in another session".to_string(),
+        ),
+        Unread::NotFollowed { how, name } => not_followed(*how, name.as_deref()),
         Unread::TwoPlaces {
             folder,
             folder_is_here,
@@ -246,6 +251,27 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
         ),
     };
     format!("koto can't tell where '{session}' runs: {why}. Nothing was recorded. {what_helps}")
+}
+
+/// The session that took this one's place isn't found.
+fn not_followed(how: Followed, name: Option<&str>) -> (String, String) {
+    let other = name.map_or("another session".to_string(), |name| format!("'{name}'"));
+    let why = match how {
+        Followed::Superseded => format!("{other} took its place"),
+        Followed::Replaced => "a new session of that name replaced it".to_string(),
+        Followed::Imported => format!("it was imported as {other}"),
+    };
+    let mut what_helps = "Raise the question again in another session".to_string();
+    if how == Followed::Superseded {
+        what_helps.push_str(&format!(
+            ". If `koto init` broke off while it started {other}, run the same command again on \
+             the machine where it was started, then answer again"
+        ));
+    }
+    (
+        format!("{why}, and koto didn't find that session"),
+        what_helps,
+    )
 }
 
 fn store_failed(class: FailureClass) -> (&'static str, &'static str) {
@@ -497,6 +523,10 @@ mod tests {
             let raised_on = raised_on.map(str::to_string);
             Outcome::Unread(Unread::NoLog { raised_on })
         };
+        let not_followed = |how, name: Option<&str>| {
+            let name = name.map(str::to_string);
+            Outcome::Unread(Unread::NotFollowed { how, name })
+        };
         let next = "`koto next s`";
         let new_id = "`koto session new-home-id`";
         let update = "`koto session update s --execution-dir <new folder>`";
@@ -574,6 +604,46 @@ mod tests {
                 &[],
                 "holds another session of that name than this machine does. Nothing was \
                  recorded. Waiting doesn't help: raise the question again",
+            ),
+            (
+                Outcome::Unread(Unread::LogGone {
+                    session: "s".into(),
+                }),
+                &ok,
+                "unreadable",
+                &[],
+                "the store held its log and no longer does. Nothing was recorded. Raise the \
+                 question again in another session",
+            ),
+            (
+                not_followed(Followed::Superseded, Some("t")),
+                &ok,
+                "unreadable",
+                &[],
+                "'t' took its place, and koto didn't find that session. Nothing was recorded. \
+                 Raise the question again in another session. If `koto init` broke off while it \
+                 started 't', run the same command again on the machine where it was started",
+            ),
+            (
+                not_followed(Followed::Superseded, None),
+                &ok,
+                "unreadable",
+                &[],
+                "another session took its place",
+            ),
+            (
+                not_followed(Followed::Replaced, Some("s")),
+                &ok,
+                "unreadable",
+                &[],
+                "a new session of that name replaced it, and koto didn't find that session",
+            ),
+            (
+                not_followed(Followed::Imported, Some("t")),
+                &ok,
+                "unreadable",
+                &[],
+                "it was imported as 't', and koto didn't find that session",
             ),
             (
                 two_places(true, Ticks),

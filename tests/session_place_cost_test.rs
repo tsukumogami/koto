@@ -51,6 +51,8 @@ struct Session {
     /// Whether it was replaced under its own name, in the other workspace's
     /// place.
     replaced: bool,
+    /// Whether the store no longer has it.
+    removed: bool,
 }
 
 const S: Session = Session {
@@ -64,6 +66,7 @@ const S: Session = Session {
     version: Some("another-machine"),
     newer: None,
     replaced: false,
+    removed: false,
 };
 
 struct Case {
@@ -89,9 +92,23 @@ fn cases() -> Vec<Case> {
         ..session
     };
     let s2 = Session { name: "s-r2", ..S };
-    let to_s2 = Session {
+    let to_s2 = || Session {
         newer: Some("s-r2"),
         ..S
+    };
+    let far_without_id = |prefix, name| {
+        no_id(Session {
+            prefix,
+            name,
+            before: 8 << 20,
+            after: FURTHEST_READ as usize - 9000,
+            summary: false,
+            ..S
+        })
+    };
+    let reference = || {
+        let key = format!("{PREFIX}/s/ctx/koto/continued-by/{OTHER_PREFIX}/s-r2");
+        vec![(key, "{}".to_string())]
     };
     let pointer = json!({"home": OTHER_PREFIX, "session_id": "id-s"}).to_string();
     let marker = json!({"target": {
@@ -170,7 +187,7 @@ fn cases() -> Vec<Case> {
         ),
         Case {
             name: "carried on by a newer session",
-            sessions: vec![to_s2, s2],
+            sessions: vec![to_s2(), s2],
             objects: vec![],
             requests: &["LIST", "log", "LIST", "log"],
         },
@@ -192,6 +209,50 @@ fn cases() -> Vec<Case> {
             objects: vec![],
             requests: &["LIST", "log", "LIST", "log", "log", "log", "version.json"],
         },
+        Case {
+            name: "carried on by a newer session started from another folder",
+            sessions: vec![
+                to_s2(),
+                Session {
+                    prefix: OTHER_PREFIX,
+                    name: "s-r2",
+                    ..S
+                },
+            ],
+            objects: reference(),
+            requests: &["LIST", "log", "LIST", "LIST", "LIST", "log"],
+        },
+        Case {
+            name: "the same, its last step far back and without an id",
+            sessions: vec![to_s2(), far_without_id(OTHER_PREFIX, "s-r2")],
+            objects: reference(),
+            requests: &[
+                "LIST",
+                "log",
+                "LIST",
+                "LIST",
+                "LIST",
+                "log",
+                "log",
+                "log",
+                "version.json",
+            ],
+        },
+        Case {
+            name: "carried on by a newer session that isn't found",
+            sessions: vec![to_s2()],
+            objects: vec![],
+            requests: &["LIST", "log", "LIST", "LIST"],
+        },
+        case(
+            "no longer in the store, which held it",
+            Session {
+                copy: true,
+                removed: true,
+                ..S
+            },
+            &["LIST"],
+        ),
         Case {
             name: "replaced under the same name",
             sessions: vec![
@@ -244,8 +305,23 @@ fn cases() -> Vec<Case> {
                     ..S
                 },
             ],
-            objects: vec![(format!("{PREFIX}/s/migrated.json"), marker)],
+            objects: vec![(format!("{PREFIX}/s/migrated.json"), marker.clone())],
             requests: &["LIST", "log", "migrated.json", "LIST", "log"],
+        },
+        Case {
+            name: "the same, its last step far back and without an id",
+            sessions: vec![S, far_without_id(OTHER_PREFIX, "t")],
+            objects: vec![(format!("{PREFIX}/s/migrated.json"), marker)],
+            requests: &[
+                "LIST",
+                "log",
+                "migrated.json",
+                "LIST",
+                "log",
+                "log",
+                "log",
+                "version.json",
+            ],
         },
     ]
 }
@@ -333,6 +409,11 @@ fn lay_out(s3: &FakeS3, sessions: &Path, case: &Case) {
             std::fs::write(dir.join(&state_file), &log).unwrap();
             let etag = s3.etag_of(&key(&state_file)).unwrap();
             Stamp::for_bytes(None, &key(&state_file), &etag, &log).save(&dir);
+        }
+        if session.removed {
+            for key in s3.keys_under(&key("")) {
+                s3.remove(&key);
+            }
         }
     }
     for (key, body) in &case.objects {
