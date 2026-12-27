@@ -1307,8 +1307,8 @@ pub(super) fn build(
     })
 }
 
-/// An event of the successor's log as its line. A restart's first two are
-/// steps, which name the koto home they were taken in.
+/// An event of the successor's log as its line. A step, as the
+/// `session_absorbed` event is, names the koto home it was taken in.
 fn event_line(seq: u64, at: &str, kind: &str, payload: Value) -> Vec<u8> {
     let event = json!({
         "seq": seq,

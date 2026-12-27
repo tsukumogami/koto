@@ -48,9 +48,8 @@ struct Session {
     version: Option<&'static str>,
     /// The session that carries this one on.
     newer: Option<&'static str>,
-    /// Whether it was replaced under its own name, in the other workspace's
-    /// place.
-    replaced: bool,
+    /// The name it was replaced under, in the other workspace's place.
+    replaced: Option<&'static str>,
     /// Whether the store no longer has it.
     removed: bool,
 }
@@ -65,7 +64,7 @@ const S: Session = Session {
     summary: true,
     version: Some("another-machine"),
     newer: None,
-    replaced: false,
+    replaced: None,
     removed: false,
 };
 
@@ -257,7 +256,7 @@ fn cases() -> Vec<Case> {
             name: "replaced under the same name",
             sessions: vec![
                 Session {
-                    replaced: true,
+                    replaced: Some("s"),
                     ..S
                 },
                 Session {
@@ -272,7 +271,7 @@ fn cases() -> Vec<Case> {
             name: "the same, its last step far back and without an id",
             sessions: vec![
                 Session {
-                    replaced: true,
+                    replaced: Some("s"),
                     ..S
                 },
                 no_id(Session {
@@ -282,6 +281,34 @@ fn cases() -> Vec<Case> {
                     summary: false,
                     ..S
                 }),
+            ],
+            objects: vec![],
+            requests: &["LIST", "log", "LIST", "log", "log", "log", "version.json"],
+        },
+        Case {
+            name: "replaced under another name",
+            sessions: vec![
+                Session {
+                    replaced: Some("t"),
+                    ..S
+                },
+                Session {
+                    prefix: OTHER_PREFIX,
+                    name: "t",
+                    ..S
+                },
+            ],
+            objects: vec![],
+            requests: &["LIST", "log", "LIST", "log"],
+        },
+        Case {
+            name: "the same, its last step far back and without an id",
+            sessions: vec![
+                Session {
+                    replaced: Some("t"),
+                    ..S
+                },
+                far_without_id(OTHER_PREFIX, "t"),
             ],
             objects: vec![],
             requests: &["LIST", "log", "LIST", "log", "log", "log", "version.json"],
@@ -348,12 +375,12 @@ fn log_of(session: &Session) -> Vec<u8> {
         );
         log.push_str(&format!("{fence}\n"));
     }
-    if session.replaced {
+    if let Some(by) = session.replaced {
         let seal = event(
             "session_superseded",
             json!({
-                "by": name, "by_session_id": format!("id-{name}"), "replaced": true,
-                "place": {"prefix": OTHER_PREFIX, "name": name},
+                "by": by, "by_session_id": format!("id-{by}"), "replaced": true,
+                "place": {"prefix": OTHER_PREFIX, "name": by},
                 "actor": {"kind": "agent"}, "at": "2025-01-01T00:00:00Z",
             }),
         );

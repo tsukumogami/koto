@@ -2,13 +2,16 @@
 //! person's answer decides by.
 //!
 //! A session runs in the koto home that took its last step
-//! ([`crate::engine::step_home`]): its start, its import, or what
-//! `koto next` or `koto rewind` added to its log. Nothing else moves it.
+//! ([`crate::engine::step_home`]): its start, its import, `koto session
+//! replace`, or what `koto next` or `koto rewind` added to its log. An agent
+//! session's anchor runs where it was opened last. Nothing else moves it.
 //!
 //! The last step's line says which home that is. When it doesn't, because an
 //! older koto wrote it or its home had no usable id, an id on an earlier step
 //! is out of date and two older signs decide: the id of the machine that wrote
-//! the session's version record last, and the machine name in the log.
+//! the session's version record last, and the machine name in the log. After
+//! `koto session replace` only the first counts, since the log is a copy and
+//! names the machine of the session it replaced.
 //!
 //! This module only decides: it asks no store, and reads no file but for what
 //! this home is known by ([`ThisHome::now`]).
@@ -32,6 +35,8 @@ pub struct StepHome {
 pub enum LastStep {
     /// The home it names, or `None` when it names none.
     Found(Option<StepHome>),
+    /// It is a `koto session replace` that names no home.
+    ReplacedUnnamed,
     /// The part holds no step.
     NotInPart,
     /// A line after the last step that could be read isn't an event, so it
@@ -47,7 +52,10 @@ pub enum LastStep {
 /// and several events on the last line are those events.
 pub fn last_step(part: &[u8]) -> LastStep {
     match find_last_step(part) {
-        Ok(Some((_, home))) => LastStep::Found(home),
+        Ok(Some((_, step))) => match home_of(&step) {
+            None if step["type"] == "session_absorbed" => LastStep::ReplacedUnnamed,
+            home => LastStep::Found(home),
+        },
         Ok(None) => LastStep::NotInPart,
         Err(DamagedLine) => LastStep::Damaged,
     }
@@ -62,8 +70,8 @@ pub fn last_step_line(part: &[u8]) -> Option<&[u8]> {
 /// A line that isn't an event, where one that is was needed.
 struct DamagedLine;
 
-/// The last step's line and the home it names.
-type StepLine<'a> = (&'a [u8], Option<StepHome>);
+/// The last step's line and the step.
+type StepLine<'a> = (&'a [u8], Value);
 
 fn find_last_step(part: &[u8]) -> Result<Option<StepLine<'_>>, DamagedLine> {
     let Some(start) = part.iter().position(|&b| b == b'\n') else {
@@ -79,8 +87,8 @@ fn find_last_step(part: &[u8]) -> Result<Option<StepLine<'_>>, DamagedLine> {
             None if from_end == 0 => continue,
             _ => return Err(DamagedLine),
         };
-        if let Some(step) = events.iter().rev().find(|event| is_step_line(event)) {
-            return Ok(Some((line, home_of(step))));
+        if let Some(step) = events.into_iter().rev().find(is_step_line) {
+            return Ok(Some((line, step)));
         }
     }
     Ok(None)
@@ -228,6 +236,9 @@ pub enum Doubt {
     /// The log names this machine, and another one wrote the version record
     /// last.
     AnotherWroteLast,
+    /// It replaced another session, its log doesn't say in which home, and
+    /// there is no version record yet.
+    Replaced,
 }
 
 /// Where the session runs whose last step names `home`.
@@ -249,6 +260,15 @@ pub fn by_home(home: &StepHome, here: &ThisHome) -> Place {
         }
     };
     Place::Unknown(doubt)
+}
+
+/// Where the session runs whose last step is a replace that names no home: by
+/// its version record alone.
+pub fn by_version_record(record: &VersionRecord, here: &ThisHome) -> Place {
+    match record {
+        VersionRecord::Absent => Place::Unknown(Doubt::Replaced),
+        record => by_two_signs(record, None, here),
+    }
 }
 
 /// Where the session runs whose last step names no home: by its version
@@ -559,6 +579,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Only the replace's own line has its rule: a later step without an id
+    /// is any other step.
+    #[test]
+    fn a_replace_that_names_no_home_is_told_apart() {
+        let replaced = |home| line("session_absorbed", home);
+        let started = line("workflow_initialized", Some((A, "a")));
+        let last = |lines: &[String]| last_step(&log(lines));
+        assert_eq!(
+            last(&[started.clone(), replaced(None)]),
+            LastStep::ReplacedUnnamed
+        );
+        assert_eq!(last(&[started, replaced(Some((B, "b")))]), found(B, "b"));
+        assert_eq!(
+            last(&[replaced(None), line("transitioned", None)]),
+            LastStep::Found(None)
+        );
+        assert_eq!(
+            by_version_record(&VersionRecord::Absent, &this(HomeId::None)),
+            Place::Unknown(Doubt::Replaced)
+        );
     }
 
     #[test]

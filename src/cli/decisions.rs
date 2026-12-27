@@ -2174,7 +2174,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     let verified = pointer.as_ref().map(|pointer| {
         let fail = |c: prompt::Check| -> ! { refuse(COMMAND, &c.error(&pointer.display())) };
         let identity = crate::decisions::questions::identity(&question);
-        let expected = question_content(backend, &question)
+        let expected = question_content(backend, &question, name)
             .and_then(|bytes| prompt::Expected::from_content(&bytes, &identity, &question.time))
             .unwrap_or_else(|c| fail(c));
         let reused = answer_index(backend, name, &question, &answerer, &[])
@@ -2244,7 +2244,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }
         let text = match (&args.option, &words) {
             (Some(o), _) => {
-                let expected = question_content(backend, &question)
+                let expected = question_content(backend, &question, name)
                     .and_then(|b| prompt::Expected::from_content(&b, &identity, &question.time))
                     .unwrap_or_else(|_| fail(typed::Check::Content));
                 if !expected.labels.iter().any(|l| l == o) {
@@ -2668,13 +2668,15 @@ fn choose_option(
 /// `label` must be one of the labels its stored content offers, byte for
 /// byte, or the answer is refused on field `option`. The option is copied
 /// onto `subject` without a meaning, since koto knows none for it.
+/// `found_in` is [`stored_content`]'s.
 fn choose_content_option(
     backend: &Backend,
     subject: &mut std::collections::BTreeMap<String, serde_json::Value>,
     question: &DecisionBody,
+    found_in: &str,
     label: &str,
 ) -> Result<(), DecisionError> {
-    let labels = content_labels(backend, question).map_err(|fault| {
+    let labels = content_labels(backend, question, found_in).map_err(|fault| {
         DecisionError::invalid(
             "option",
             format!(
@@ -2951,7 +2953,7 @@ pub fn handle_program_answer(
             ),
         ),
         None => {
-            choose_content_option(backend, &mut picked, &question, &label)
+            choose_content_option(backend, &mut picked, &question, name, &label)
                 .unwrap_or_else(|e| refuse(COMMAND, &e));
             None
         }
@@ -4262,8 +4264,14 @@ impl ContentFault {
 
 /// The content stored for `question`: its `packet` subject's bytes from
 /// the raiser's `koto/packets/`, which must hash to that subject. The
-/// raiser is found by session id, since it may have been moved aside.
-fn stored_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, ContentFault> {
+/// raiser is found by session id, since it may have been moved aside. When it
+/// holds none here, `found_in` may, the session koto found the question in:
+/// a replacement under another name took the content over with the question.
+fn stored_content(
+    backend: &Backend,
+    question: &DecisionBody,
+    found_in: &str,
+) -> Result<Vec<u8>, ContentFault> {
     let packet = question
         .subject
         .get("packet")
@@ -4271,9 +4279,13 @@ fn stored_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>,
         .ok_or(ContentFault::Missing)?;
     let raiser =
         crate::decisions::read::holder_now(backend, &question.session.name, &question.session.id);
-    let bytes = packets::read(backend, &raiser, &question.id)
-        .map_err(ContentFault::Unreadable)?
-        .ok_or(ContentFault::Missing)?;
+    let read = |session: &str| {
+        packets::read(backend, session, &question.id).map_err(ContentFault::Unreadable)
+    };
+    let bytes = match read(&raiser)? {
+        Some(bytes) => bytes,
+        None => read(found_in)?.ok_or(ContentFault::Missing)?,
+    };
     if packets::hash(&bytes) != packet {
         return Err(ContentFault::Mismatch);
     }
@@ -4282,14 +4294,22 @@ fn stored_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>,
 
 /// [`stored_content`] for a check of a prompt or a typed reply, whose one
 /// refusal covers every fault.
-fn question_content(backend: &Backend, question: &DecisionBody) -> Result<Vec<u8>, prompt::Check> {
-    stored_content(backend, question).map_err(|_| prompt::Check::Content)
+fn question_content(
+    backend: &Backend,
+    question: &DecisionBody,
+    found_in: &str,
+) -> Result<Vec<u8>, prompt::Check> {
+    stored_content(backend, question, found_in).map_err(|_| prompt::Check::Content)
 }
 
 /// The option labels `question`'s stored content offers, at least one,
 /// read as the prompt check reads them ([`prompt::Expected::from_content`]).
-fn content_labels(backend: &Backend, question: &DecisionBody) -> Result<Vec<String>, ContentFault> {
-    let bytes = stored_content(backend, question)?;
+fn content_labels(
+    backend: &Backend,
+    question: &DecisionBody,
+    found_in: &str,
+) -> Result<Vec<String>, ContentFault> {
+    let bytes = stored_content(backend, question, found_in)?;
     let identity = crate::decisions::questions::identity(question);
     match prompt::Expected::from_content(&bytes, &identity, &question.time) {
         Ok(e) if e.labels.is_empty() => Err(ContentFault::NoOptions),

@@ -9,8 +9,8 @@
 //! more of it when that end holds no step. A last step that names no koto
 //! home takes the version record too.
 //!
-//! A session that was carried on by a newer one, or imported under another
-//! workspace, is looked up there, in the same way. Its own log is closed, so
+//! A session that was carried on or replaced by a newer one, or imported under
+//! another workspace, is looked up there, in the same way. Its own log is closed, so
 //! when the other session isn't found, koto can't tell the place. Neither can
 //! it when the store held the log and no longer does: the session was removed,
 //! and what this host has is only a copy.
@@ -26,8 +26,8 @@ use std::time::Instant;
 use crate::config::CloudConfig;
 use crate::decisions::body::DecisionBody;
 use crate::decisions::place::{
-    by_home, by_two_signs, last_step, last_step_line, machine_named, Doubt, LastStep, Place,
-    ThisHome, VersionRecord,
+    by_home, by_two_signs, by_version_record, last_step, last_step_line, machine_named, Doubt,
+    LastStep, Place, ThisHome, VersionRecord,
 };
 use crate::decisions::store;
 use crate::engine::persistence::{superseded_by_in_log, SupersedeFence};
@@ -270,7 +270,7 @@ impl From<FailureClass> for Unread {
 pub enum Followed {
     /// By `koto init --supersede`.
     Superseded,
-    /// By `koto session replace`, under the same name.
+    /// By `koto session replace`, under the same name or another.
     Replaced,
     /// By `koto session import`.
     Imported,
@@ -438,7 +438,7 @@ impl Copy {
             || match last_step(&self.log) {
                 LastStep::NotInPart => true,
                 LastStep::Damaged => false,
-                LastStep::Found(_) => self.last_step_shows_in(part),
+                LastStep::Found(_) | LastStep::ReplacedUnnamed => self.last_step_shows_in(part),
             }
     }
 
@@ -762,9 +762,9 @@ impl<S: Store> Reader<'_, S> {
     /// place open: it may run elsewhere with its log not in the store yet, or
     /// `koto init` broke off before creating it.
     ///
-    /// One that replaced this session under another name is passed over. `koto
-    /// session replace` refuses a session with an open question, so none is
-    /// left here to answer.
+    /// One that replaced this session took over its decisions, so its open
+    /// questions too, under whichever name. `koto session replace` refuses a
+    /// session with an open question only when this host has a copy of it.
     fn carried_on_by(
         &self,
         member: &Member,
@@ -774,14 +774,12 @@ impl<S: Store> Reader<'_, S> {
         let Some(fence) = fence else {
             return Ok(None);
         };
-        if fence.replaced && fence.by != member.name {
-            return Ok(None);
-        }
         let (how, found) = if fence.replaced {
-            let place = fence
-                .place
-                .as_ref()
-                .filter(|place| place.name == member.name && is_workspace_prefix(&place.prefix));
+            let place = fence.place.as_ref().filter(|place| {
+                place.name == fence.by
+                    && usable_name(&place.name)
+                    && is_workspace_prefix(&place.prefix)
+            });
             let found = match place {
                 Some(place) => self.at(&place.prefix, &place.name, &fence.by_session_id)?,
                 None => None,
@@ -827,7 +825,10 @@ impl<S: Store> Reader<'_, S> {
     }
 
     fn decide(&self, member: &Member, part: &Part) -> Result<Outcome, Unread> {
-        let place = match last_step(&part.bytes) {
+        let last = last_step(&part.bytes);
+        // A replacement's log is a copy: the machine it names isn't its own.
+        let names_its_machine = last != LastStep::ReplacedUnnamed;
+        let place = match last {
             LastStep::Damaged => return Err(Unread::Log),
             LastStep::NotInPart if !part.whole => {
                 return Err(Unread::TooFarBack {
@@ -835,6 +836,9 @@ impl<S: Store> Reader<'_, S> {
                 })
             }
             LastStep::Found(Some(home)) => by_home(&home, self.here),
+            LastStep::ReplacedUnnamed => {
+                by_version_record(&self.version_record(member)?, self.here)
+            }
             LastStep::Found(None) | LastStep::NotInPart => by_two_signs(
                 &self.version_record(member)?,
                 self.name_in_log(member, part)?.as_deref(),
@@ -848,7 +852,10 @@ impl<S: Store> Reader<'_, S> {
                 maybe_before_a_new_id,
             } => Ok(Outcome::Elsewhere {
                 machine,
-                log_names: self.name_already_read(member, part).flatten(),
+                log_names: self
+                    .name_already_read(member, part)
+                    .flatten()
+                    .filter(|_| names_its_machine),
                 may_tick_here: maybe_before_a_new_id && self.course(member, part) == Course::Ticks,
             }),
             Place::Unknown(doubt) => Err(Unread::Doubt {

@@ -687,9 +687,9 @@ fn a_log_s_start_is_read_once() {
     assert_eq!(&requests(&bucket)[2..], once);
 }
 
-/// `koto session replace` kept the name and gave the session a new place.
-fn seal(prefix: &str, name: &str) -> String {
-    let mut line: serde_json::Value = serde_json::from_str(&fence("s", true)).unwrap();
+/// `koto session replace` gave the session a new place, under the name `by`.
+fn seal(by: &str, prefix: &str, name: &str) -> String {
+    let mut line: serde_json::Value = serde_json::from_str(&fence(by, true)).unwrap();
     line["payload"]["by_session_id"] = json!("id-new");
     line["payload"]["place"] = json!({"prefix": prefix, "name": name});
     line.to_string()
@@ -697,31 +697,71 @@ fn seal(prefix: &str, name: &str) -> String {
 
 const NEW_PLACE: &str = "1111111111111111";
 
-/// The session that has the name now counts, at the place the seal gives,
-/// for a home with the copy from before the replace and for one with none.
+/// The session that replaced this one counts, at the place the seal gives and
+/// under its name or another, for a home with the copy from before the replace
+/// and for one with none.
 #[test]
-fn a_replaced_session_goes_by_the_one_that_has_its_name() {
-    let (bucket, a, b) = world(&[step(Some((A, "a"))), seal(NEW_PLACE, "s")]);
-    let mut new = serde_json::from_slice::<serde_json::Value>(
-        log("s", &[]).split(|&c| c == b'\n').next().unwrap(),
-    )
-    .unwrap();
-    new["session_id"] = json!("id-new");
-    let new_log = |step: String| format!("{new}\n{step}\n").into_bytes();
-    let key = log_key("s").replace(PREFIX, NEW_PLACE);
-    bucket.put(&key, new_log(step(Some((B, "b")))));
-    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
-    assert_eq!(
-        requests(&bucket),
-        ["list", "range log", "list", "range log"]
-    );
-    assert_eq!(b.look(&bucket, "s").session, "s");
-    assert_eq!(b.outcome(&bucket), Outcome::Record);
-    a.sync(&bucket);
-    assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
-    // The older step's id doesn't count for the new session.
-    bucket.put(&key, new_log(step(None)));
-    assert_eq!(b.outcome(&bucket), Outcome::Record);
+fn a_replaced_session_goes_by_the_one_that_replaced_it() {
+    for name in ["s", "t"] {
+        let (bucket, a, b) = world(&[step(Some((A, "a"))), seal(name, NEW_PLACE, name)]);
+        let new = json!({"schema_version": 1, "workflow": name, "session_id": "id-new"});
+        let new_log = |step: String| format!("{new}\n{step}\n").into_bytes();
+        let key = log_key(name).replace(PREFIX, NEW_PLACE);
+        bucket.put(&key, new_log(step(Some((B, "b")))));
+        assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
+        assert_eq!(
+            requests(&bucket),
+            ["list", "range log", "list", "range log"]
+        );
+        assert_eq!(b.look(&bucket, "s").session, name);
+        assert_eq!(b.outcome(&bucket), Outcome::Record);
+        a.sync(&bucket);
+        assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), None));
+        // The older step's id doesn't count for the new session.
+        bucket.put(&key, new_log(step(None)));
+        assert_eq!(b.outcome(&bucket), Outcome::Record);
+    }
+}
+
+/// A replacement whose own line names no home goes by the version record
+/// alone. The machine its log names is the replaced session's, so it's never
+/// asked for and never shown.
+#[test]
+fn a_replacement_without_an_id_goes_by_the_version_record_alone() {
+    let doubt = |doubt| {
+        Outcome::Unread(Unread::Doubt {
+            doubt,
+            course: Course::Ticks,
+            nothing_missing: true,
+            as_last_synced: false,
+        })
+    };
+    let record = |machine: &str| Some(version(machine, 1, 1));
+    let replaced = || event("session_absorbed", json!({})).to_string();
+    for named in [None, Some("a"), Some("b")] {
+        for (record, expected) in [
+            (record("id-of-a"), Outcome::Record),
+            (record("id-of-b"), elsewhere(None, None)),
+            (Some(b"{".to_vec()), doubt(Doubt::VersionRecord)),
+            (None, doubt(Doubt::Replaced)),
+        ] {
+            let (bucket, a, _) = world(&[start(named), step(Some((A, "a"))), replaced()]);
+            let mut expected_requests = vec!["list", "range log"];
+            if let Some(record) = &record {
+                bucket.put(&session_key("s", VERSION_FILE), record.clone());
+                expected_requests.push("get version.json");
+            }
+            assert_eq!(a.outcome(&bucket), expected, "{named:?} {record:?}");
+            assert_eq!(
+                requests(&bucket)[..expected_requests.len()],
+                expected_requests
+            );
+        }
+    }
+    // An anchor's line without an id leaves both signs in force.
+    let opened = event("anchor_started", json!({})).to_string();
+    let (bucket, a, _) = world(&[start(Some("a")), step(Some((B, "b"))), opened]);
+    assert_eq!(a.outcome(&bucket), Outcome::Record);
 }
 
 /// The place stays open: `s` was closed when the other session took its place,
@@ -755,20 +795,30 @@ fn a_fence_that_leads_nowhere_leaves_it_open() {
     expect(&bucket, &a, superseded());
     // A seal whose place is another name's, is no place, or holds nothing,
     // or another session than the one it gives.
-    for (prefix, name) in [(NEW_PLACE, "t"), ("../x", "s"), (NEW_PLACE, "s")] {
-        let (bucket, a, _) = world_with(seal(prefix, name));
-        expect(&bucket, &a, not_followed(Followed::Replaced, Some("s")));
+    for (by, prefix, name) in [
+        ("s", NEW_PLACE, "t"),
+        ("t", NEW_PLACE, "s"),
+        ("s", "../x", "s"),
+        ("t", "../x", "t"),
+        ("s", NEW_PLACE, "s"),
+        ("t", NEW_PLACE, "t"),
+    ] {
+        let (bucket, a, _) = world_with(seal(by, prefix, name));
+        expect(&bucket, &a, not_followed(Followed::Replaced, Some(by)));
         bucket.put(&log_key(name).replace(PREFIX, prefix), b_s("another"));
-        expect(&bucket, &a, not_followed(Followed::Replaced, Some("s")));
+        expect(&bucket, &a, not_followed(Followed::Replaced, Some(by)));
         // Only a place it can have is asked for.
         let asked = requests(&bucket).len() > 2 * 2;
-        assert_eq!(asked, (prefix, name) == (NEW_PLACE, "s"));
+        assert_eq!(asked, prefix == NEW_PLACE && by == name);
     }
-    // A session with another name replaced this one and took on none of its
-    // questions.
+    // A name no session can have, whose place isn't asked for either.
+    let (bucket, a, _) = world_with(seal("../t", NEW_PLACE, "../t"));
+    expect(&bucket, &a, not_followed(Followed::Replaced, None));
+    assert_eq!(requests(&bucket), ["list", "range log"]);
+    // A seal without a place, under another name.
     let (bucket, a, _) = world_with(fence("s-r2", true));
     bucket.put(&log_key("s-r2"), b_s("s-r2"));
-    expect(&bucket, &a, Outcome::Record);
+    expect(&bucket, &a, not_followed(Followed::Replaced, Some("s-r2")));
     assert_eq!(requests(&bucket), ["list", "range log"]);
 }
 

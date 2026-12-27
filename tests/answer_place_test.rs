@@ -93,6 +93,17 @@ struct Ask {
     header: String,
 }
 
+impl Ask {
+    /// The same question, asked for in the session that took it over.
+    fn in_session(&self, session: &str) -> Ask {
+        Ask {
+            session: session.to_string(),
+            id: self.id.clone(),
+            header: self.header.clone(),
+        }
+    }
+}
+
 /// One koto home on a machine of its own.
 struct Host {
     home: Home,
@@ -165,6 +176,28 @@ impl Host {
     /// this home the one that wrote to the session last.
     fn take(&self, session: &str) {
         self.ok(&["session", "resolve", session, "--keep", "remote"]);
+    }
+
+    /// Replace `session` from here, which reads the store's copy.
+    fn replace(&self, s3: &FakeS3, session: &str, flags: &[&str]) {
+        // A replace needs a version floor in effect; this build lowers the one
+        // it asks for.
+        let floor = "koto-floor.v1.0.1.0";
+        s3.put(floor, b"{}");
+        s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
+        let low = [("KOTO_TEST_REPLACE_FLOOR", "0.1.0")];
+        let args = [&["session", "replace", session][..], flags].concat();
+        let out = self.run_env(&low, &args);
+        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    }
+
+    /// Start or resume the agent session `harness` here; its anchor.
+    fn open_anchor(&self, harness: &str, source: &str) -> String {
+        let harness = format!("--harness-session={harness}");
+        let source = format!("--source={source}");
+        let out = self.ok(&["session", "anchor", "open", &harness, &source]);
+        let name = out.stdout.lines().find_map(|l| l.strip_prefix("anchor="));
+        name.unwrap().to_string()
     }
 
     fn add_key(&self, session: &str, key: &str) {
@@ -339,13 +372,19 @@ impl Host {
 
     /// Every way is refused because of `reason`; the message of the last.
     fn cant_tell(&self, s3: &FakeS3, asks: &[Ask], reason: &str) -> String {
+        self.cant_tell_of(s3, asks, RAISER, reason)
+    }
+
+    /// [`Host::cant_tell`], for the session `name` that took the place of the
+    /// one the question was raised in.
+    fn cant_tell_of(&self, s3: &FakeS3, asks: &[Ask], name: &str, reason: &str) -> String {
         let mut message = String::new();
         for (ask, way) in asks.iter().zip(WAYS) {
             let (code, refusal) = self.refuses(s3, ask, way, &[]);
             let what = format!("{way:?}: {refusal}");
             assert_eq!(refusal["code"], "session_place_unread", "{what}");
             assert_eq!(code, Some(3), "{what}");
-            assert_eq!(refusal["session"], RAISER, "{what}");
+            assert_eq!(refusal["session"], name, "{what}");
             assert_eq!(refusal["reason"], reason, "{what}");
             let said = refusal["error"].as_str().unwrap();
             assert!(message.is_empty() || message == said, "{what}");
@@ -672,6 +711,8 @@ fn a_refusal_names_no_command_when_the_store_has_another_session_of_the_name() {
         let said = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
         assert!(!said.contains("`koto "), "{said}");
         assert!(said.contains("the store holds another session"), "{said}");
+        let warns = "Run no command that writes to 'raiser' from this machine";
+        assert!(said.ends_with(warns), "{said}");
         assert!(!said.contains("CLI guide"), "{said}");
     }
 }
@@ -709,8 +750,8 @@ fn reading_a_session_elsewhere_doesnt_move_it() {
 
 /// A restart is the session's new start, so it runs where that was done, also
 /// for a home that still has the session from before, or has none. In a home
-/// without a usable id the new start names none and makes none. The one on the
-/// older steps no longer counts then, and the next tick says where it runs.
+/// without a usable id the new start names none and makes none. Then nobody
+/// records an answer, not even there, until the next tick says where it runs.
 #[test]
 fn a_restarted_session_runs_where_it_was_restarted() {
     for has_id in [true, false] {
@@ -727,14 +768,7 @@ fn a_restarted_session_runs_where_it_was_restarted() {
         if !has_id {
             std::fs::remove_file(b.id_file()).unwrap();
         }
-        // A replace needs a version floor in effect; this build lowers the one
-        // it asks for.
-        let floor = "koto-floor.v1.0.1.0";
-        s3.put(floor, b"{}");
-        s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
-        let low = [("KOTO_TEST_REPLACE_FLOOR", "0.1.0")];
-        let out = b.run_env(&low, &["session", "replace", RAISER, "--restart"]);
-        assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+        b.replace(&s3, RAISER, &["--restart"]);
         assert_eq!(b.id_file().exists(), has_id);
         let log = b
             .home
@@ -748,19 +782,264 @@ fn a_restarted_session_runs_where_it_was_restarted() {
             .map(|line| line["type"].as_str().unwrap().to_string())
             .collect();
         let steps: &[&str] = if has_id {
-            &["workflow_initialized", "transitioned"]
+            &["workflow_initialized", "transitioned", "session_absorbed"]
         } else {
             &[]
         };
         assert_eq!(named, steps);
-        b.records(&b.raise(Way::Prompt), Way::Prompt);
+        let asks = WAYS.map(|way| b.raise(way));
         if !has_id {
+            b.cant_tell(&s3, &asks, "unreadable");
             b.next(RAISER, "stay");
         }
+        b.records(&asks[0], WAYS[0]);
         let asks = WAYS.map(|way| b.raise(way));
         a.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
         c.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
         b.records(&asks[0], WAYS[0]);
+    }
+}
+
+/// Each way a replace can be asked for, and the name the new session gets.
+const REPLACES: [(&[&str], &str); 4] = [
+    (&[], RAISER),
+    (&["--restart"], RAISER),
+    (&["--as", "renamed"], "renamed"),
+    (&["--as", "renamed", "--restart"], "renamed"),
+];
+
+/// [`RAISER`] runs on `a` with a question open for each way of answering, and
+/// `b` works on the same sessions without a copy of it, so that nothing there
+/// says a question is open.
+fn scene_without_a_copy() -> Scene {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    a.init(RAISER);
+    for host in [&a, &b] {
+        host.init(&host.answerer());
+    }
+    let asks = WAYS.map(|way| a.raise(way)).into();
+    Scene {
+        _records: fx::Records::new(),
+        s3,
+        a,
+        b,
+        asks,
+    }
+}
+
+impl Scene {
+    /// The questions, as the session `name` holds them.
+    fn asks_in(&self, name: &str) -> Vec<Ask> {
+        self.asks.iter().map(|ask| ask.in_session(name)).collect()
+    }
+
+    /// Every way is recorded on `host`, for the questions `name` holds.
+    fn record_all_in(&self, host: &Host, name: &str) {
+        for (ask, way) in self.asks_in(name).iter().zip(WAYS) {
+            host.records(ask, way);
+        }
+    }
+
+    /// A tick of `session` on `host` tells it the person's answer to every
+    /// question.
+    fn sees_the_answers(&self, host: &Host, session: &str) {
+        let tick = host.ok(&["next", session]).json();
+        let told = tick["questions"].as_array().unwrap_or_else(|| {
+            panic!("{session} hears of no question: {tick}");
+        });
+        for ask in &self.asks {
+            let one = told
+                .iter()
+                .find(|q| q["identity"].as_str().unwrap().ends_with(&ask.id))
+                .unwrap_or_else(|| panic!("{} is missing: {tick}", ask.id));
+            assert_eq!(one["state"], "answered", "{one}");
+            assert_eq!(one["answer"]["decider"]["kind"], "person", "{one}");
+        }
+    }
+}
+
+/// A session that was replaced runs where the replace was run, whether or not
+/// the new one has its name or starts over, and before its first tick as
+/// after it. The answers given there reach the new session.
+#[test]
+fn a_replaced_session_runs_where_it_was_replaced() {
+    for (flags, name) in REPLACES {
+        for ticked in [false, true] {
+            let s = scene_without_a_copy();
+            s.b.replace(&s.s3, RAISER, flags);
+            if ticked {
+                s.b.next(name, "stay");
+            }
+            s.a.runs_elsewhere(&s.s3, &s.asks, name, json!("b"));
+            s.record_all_in(&s.b, name);
+            s.sees_the_answers(&s.b, name);
+        }
+    }
+}
+
+/// The content the new session holds counts only as the question was raised:
+/// changed there, it verifies neither a prompt nor a typed reply. Changed
+/// content in the old session stays an error too: the new one's is read only
+/// when the old one has none.
+#[test]
+fn changed_content_in_a_session_of_another_name_is_refused() {
+    for flags in [&["--as", "renamed"][..], &["--as", "renamed", "--restart"]] {
+        let s = scene_without_a_copy();
+        s.b.replace(&s.s3, RAISER, flags);
+        for (ask, way) in s.asks_in("renamed").iter().zip(WAYS).take(2) {
+            let files = s.b.everything(&s.s3).into_keys();
+            let mut files = files.filter(|f| {
+                f.starts_with('/')
+                    && f.contains("/renamed/")
+                    && f.contains("/packets/")
+                    && f.contains(&ask.id)
+            });
+            let file = files.next().unwrap();
+            assert_eq!(files.next(), None);
+            let content = std::fs::read_to_string(&file).unwrap();
+            let refused = || {
+                let out = s.b.answer_with(ask, way, &[]);
+                assert_eq!(out.code, Some(2), "{way:?}: {}", out.stdout);
+                let refusal = out.json();
+                let said = refusal["error"].as_str().unwrap();
+                assert!(said.contains("'content' check"), "{way:?}: {said}");
+            };
+            std::fs::write(&file, format!("{content} ")).unwrap();
+            refused();
+            std::fs::write(&file, &content).unwrap();
+            let old = file.replace("/renamed/", &format!("/{RAISER}/"));
+            std::fs::create_dir_all(Path::new(&old).parent().unwrap()).unwrap();
+            std::fs::write(&old, format!("{content} ")).unwrap();
+            refused();
+            std::fs::remove_file(&old).unwrap();
+            s.b.records(ask, way);
+        }
+    }
+}
+
+/// A replacement made in a home without a usable id, as an older koto makes
+/// every one, says nothing about where it runs: its log is a copy, so the
+/// machine it names is the one before. Until a machine has written to it since,
+/// nobody records an answer, not even where it was made.
+#[test]
+fn a_replacement_without_an_id_waits_for_its_first_tick() {
+    for (flags, name) in REPLACES {
+        let s = scene_without_a_copy();
+        s.b.damage_id();
+        s.b.replace(&s.s3, RAISER, flags);
+        let says = format!(
+            "koto can't tell where '{name}' runs: it replaced another session, and nothing says \
+             in which koto home yet. Nothing was recorded. "
+        );
+        let way_out =
+            format!("On the machine where it runs, run `koto next {name}` once, then answer there");
+        let on_a = s.a.cant_tell_of(&s.s3, &s.asks, name, "unreadable");
+        assert_eq!(on_a, format!("{says}{way_out}"));
+        let on_b =
+            s.b.cant_tell_of(&s.s3, &s.asks_in(name), name, "unreadable");
+        assert!(on_b.starts_with(&says), "{on_b}");
+        assert!(on_b.ends_with(&way_out), "{on_b}");
+        assert!(on_b.contains("home-id.json"), "{on_b}");
+        std::fs::remove_file(s.b.id_file()).unwrap();
+        s.b.next(name, "stay");
+        s.a.runs_elsewhere(&s.s3, &s.asks, name, json!("b"));
+        s.record_all_in(&s.b, name);
+        s.sees_the_answers(&s.b, name);
+    }
+}
+
+/// Once a machine has written to such a replacement, the version record says
+/// where it runs, whatever machine the copied log names.
+#[test]
+fn a_replacement_without_an_id_goes_by_its_version_record() {
+    for (flags, name) in REPLACES {
+        let s = scene_without_a_copy();
+        s.b.damage_id();
+        s.b.replace(&s.s3, RAISER, flags);
+        // It writes the version record and adds no step.
+        s.b.add_key(name, "note.md");
+        s.a.runs_elsewhere(&s.s3, &s.asks, name, Value::Null);
+        s.record_all_in(&s.b, name);
+        s.sees_the_answers(&s.b, name);
+    }
+}
+
+/// Replaced on `b` and then on `a` again, the session is back where it was.
+#[test]
+fn a_session_replaced_twice_runs_where_it_was_replaced_last() {
+    for (flags, name) in REPLACES {
+        let s = scene_without_a_copy();
+        s.b.replace(&s.s3, RAISER, flags);
+        s.a.runs_elsewhere(&s.s3, &s.asks, name, json!("b"));
+        // `a` has a copy from before, which would say that a question is open.
+        std::fs::remove_dir_all(s.a.home.home.join(".koto/sessions").join(RAISER)).unwrap();
+        // It follows the replace to the live session, which a replace doesn't.
+        s.a.ok(&["status", name]);
+        s.a.replace(&s.s3, name, &[]);
+        s.b.runs_elsewhere(&s.s3, &s.asks_in(name), name, json!("a"));
+        s.record_all_in(&s.a, name);
+        s.sees_the_answers(&s.a, name);
+    }
+}
+
+/// The log of the replaced session is closed for good, so it never counts,
+/// under whichever name its replacement is missing.
+#[test]
+fn a_replacement_that_isnt_found_is_no_reason_to_record_here() {
+    for (flags, name, says) in [
+        (&[][..], RAISER, "a new session of that name replaced it"),
+        (&["--as", "renamed"], "renamed", "'renamed' replaced it"),
+    ] {
+        let s = scene_without_a_copy();
+        s.b.replace(&s.s3, RAISER, flags);
+        let old = s.key(LOG);
+        let log = format!("/{name}/koto-{name}.state.jsonl");
+        let new = s.s3.keys().into_iter();
+        let new: Vec<_> = new.filter(|k| k.ends_with(&log) && *k != old).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        s.s3.remove(&new[0]);
+        let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert_eq!(
+            message,
+            format!(
+                "koto can't tell where 'raiser' runs: {says}, and koto didn't find that session. \
+                 Nothing was recorded. Raise the question again in another session"
+            )
+        );
+    }
+}
+
+/// An agent session runs where it was started or resumed last, and with it
+/// the questions its anchor raised. An open needs this home's copy of the
+/// anchor, which `take` gets.
+#[test]
+fn a_resumed_agent_session_runs_where_it_was_resumed() {
+    let _records = fx::Records::new();
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    for host in [&a, &b] {
+        host.init(&host.answerer());
+    }
+    let anchor = a.open_anchor("agent", "startup");
+    let ask = || WAYS.map(|way| a.raise_in(&anchor, way));
+    let (first, second) = (ask(), ask());
+    b.take(&anchor);
+    b.runs_elsewhere(&s3, &first, &anchor, json!("a"));
+
+    assert_eq!(b.open_anchor("agent", "resume"), anchor);
+    a.runs_elsewhere(&s3, &first, &anchor, json!("b"));
+    for (ask, way) in first.iter().zip(WAYS) {
+        b.records(ask, way);
+    }
+
+    a.take(&anchor);
+    assert_eq!(a.open_anchor("agent", "resume"), anchor);
+    b.runs_elsewhere(&s3, &second, &anchor, json!("a"));
+    for (ask, way) in second.iter().zip(WAYS) {
+        a.records(ask, way);
     }
 }
 
@@ -1072,7 +1351,7 @@ const LOG: &str = "koto-raiser.state.jsonl";
 /// What the refusal says when the store held the log and no longer does.
 const LOG_GONE: &str = "koto can't tell where 'raiser' runs: the store held its log and no \
                         longer does. Nothing was recorded. Raise the question again in another \
-                        session";
+                        session. Run no command that writes to 'raiser' from this machine";
 
 /// Another home removed the session. The copy still here says that the session
 /// runs here, and nothing in it tells that it's out of date.

@@ -78,9 +78,11 @@ Done.
 "#;
 
 /// The events that say a session was started, imported or carried on.
-const STEPS: [&str; 9] = [
+const STEPS: [&str; 11] = [
     "workflow_initialized",
     "session_imported",
+    "session_absorbed",
+    "anchor_started",
     "transitioned",
     "directed_transition",
     "rewound",
@@ -237,8 +239,8 @@ fn every_step_names_the_home_it_was_taken_in() {
     let events = h.events("s");
     let id = h.id().expect("the first step made the home's id");
     let seen = steps_in(&events, Some((&id, "a")));
-    let imported = "session_imported".to_string();
-    assert_eq!(seen, &kinds(&STEPS) - &BTreeSet::from([imported]));
+    let others = kinds(&["session_imported", "session_absorbed", "anchor_started"]);
+    assert_eq!(seen, &kinds(&STEPS) - &others);
     for other in ["context_added", "execution_dir_changed"] {
         assert!(events.iter().any(|e| e["type"] == other), "no {other}");
     }
@@ -299,7 +301,8 @@ fn the_other_starts_write_an_id_and_make_none() {
     let home = Some((id.as_str(), "a"));
     let started = kinds(&["workflow_initialized"]);
     let with = h.home_anchor("two");
-    assert!(steps_in(&h.events(&with), home).is_superset(&started));
+    let opened = kinds(&["workflow_initialized", "anchor_started"]);
+    assert!(steps_in(&h.events(&with), home).is_superset(&opened));
     assert!(steps_in(&start("r2", &with), home).is_superset(&started));
 }
 
@@ -346,6 +349,44 @@ fn a_step_goes_on_without_an_id_and_says_nothing() {
     let before = events.len();
     h.choose("s", "stay");
     steps_in(&h.events("s")[before..], Some((&id, "a")));
+}
+
+/// An agent session's hook opens its anchor, so that goes on without an id
+/// too, and says and makes nothing.
+#[test]
+fn an_anchor_opens_without_an_id_and_says_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let mut h = Host::new(&s3, "a");
+    h.init("s");
+    let id = h.id().unwrap();
+    let stored = std::fs::read_to_string(h.file()).unwrap();
+    let anchor = h.home_anchor("one");
+    let resume = |h: &Host| {
+        let before = h.events(&anchor).len();
+        let harness = "--harness-session=one";
+        let out = h.ok(&["session", "anchor", "open", harness, "--source=resume"]);
+        assert_eq!(out.stderr, "");
+        let events = h.events(&anchor);
+        assert!(events.len() > before);
+        events[before..].to_vec()
+    };
+    let named = kinds(&["anchor_started"]);
+    assert_eq!(steps_in(&resume(&h), Some((&id, "a"))), named);
+
+    let own = std::mem::replace(&mut h.system, "another machine".into());
+    assert_eq!(steps_in(&resume(&h), None), named);
+    h.system = own;
+    std::fs::write(h.file(), "{").unwrap();
+    assert_eq!(steps_in(&resume(&h), None), named);
+    std::fs::remove_file(h.file()).unwrap();
+    assert_eq!(steps_in(&resume(&h), None), named);
+    assert_eq!(h.id(), None);
+    std::fs::create_dir(h.file()).unwrap();
+    assert_eq!(steps_in(&resume(&h), None), named);
+
+    std::fs::remove_dir(h.file()).unwrap();
+    std::fs::write(h.file(), stored).unwrap();
+    assert_eq!(steps_in(&resume(&h), Some((&id, "a"))), named);
 }
 
 /// A koto root nothing can be written in costs a tick only the id: it

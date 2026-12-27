@@ -205,13 +205,19 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
         ),
         Unread::AnotherSession { .. } => (
             "the store holds another session of that name than this machine does".to_string(),
-            "Waiting doesn't help: raise the question again in another session".to_string(),
+            format!(
+                "Waiting doesn't help: raise the question again in another session. {}",
+                no_writes(session)
+            ),
         ),
         Unread::LogGone { .. } => (
             "the store held its log and no longer does".to_string(),
-            "Raise the question again in another session".to_string(),
+            format!(
+                "Raise the question again in another session. {}",
+                no_writes(session)
+            ),
         ),
-        Unread::NotFollowed { how, name } => not_followed(*how, name.as_deref()),
+        Unread::NotFollowed { how, name } => not_followed(session, *how, name.as_deref()),
         Unread::TwoPlaces {
             folder,
             folder_is_here,
@@ -253,12 +259,21 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
     format!("koto can't tell where '{session}' runs: {why}. Nothing was recorded. {what_helps}")
 }
 
+/// For a copy whose log isn't the one the store holds: a command that writes
+/// to it could put it in the place of another session's log.
+fn no_writes(session: &str) -> String {
+    format!("Run no command that writes to '{session}' from this machine")
+}
+
 /// The session that took this one's place isn't found.
-fn not_followed(how: Followed, name: Option<&str>) -> (String, String) {
+fn not_followed(session: &str, how: Followed, name: Option<&str>) -> (String, String) {
     let other = name.map_or("another session".to_string(), |name| format!("'{name}'"));
     let why = match how {
         Followed::Superseded => format!("{other} took its place"),
-        Followed::Replaced => "a new session of that name replaced it".to_string(),
+        Followed::Replaced if name == Some(session) => {
+            "a new session of that name replaced it".to_string()
+        }
+        Followed::Replaced => format!("{other} replaced it"),
         Followed::Imported => format!("it was imported as {other}"),
     };
     let mut what_helps = "Raise the question again in another session".to_string();
@@ -352,6 +367,16 @@ fn once_it_has_an_id(session: &str, course: Course) -> String {
     }
 }
 
+/// [`where_it_runs`], after what this home's own id needs first if it's
+/// damaged: a step taken here would carry none.
+fn after_a_repair(session: &str, course: Course, this: &ThisId) -> String {
+    let what_helps = where_it_runs(session, course);
+    if this.id == HomeId::Unreadable(None) {
+        return format!("{}. {what_helps}", this.unusable());
+    }
+    what_helps
+}
+
 /// Why koto can't tell, and what helps.
 fn in_doubt(
     session: &str,
@@ -404,16 +429,14 @@ fn in_doubt(
                 format!("Waiting doesn't help: see {GUIDE}")
             },
         ),
-        Doubt::LogNamesAnother { name } => {
-            let mut what_helps = where_it_runs(session, course);
-            if this.id == HomeId::Unreadable(None) {
-                what_helps = format!("{}. {what_helps}", this.unusable());
-            }
-            (
-                format!("this machine wrote to it last, but its log names '{name}'"),
-                what_helps,
-            )
-        }
+        Doubt::LogNamesAnother { name } => (
+            format!("this machine wrote to it last, but its log names '{name}'"),
+            after_a_repair(session, course, this),
+        ),
+        Doubt::Replaced => (
+            "it replaced another session, and nothing says in which koto home yet".to_string(),
+            after_a_repair(session, course, this),
+        ),
         Doubt::AnotherWroteLast if nothing_missing => {
             let carried_on = match course {
                 Course::Ticks => format!(
@@ -603,7 +626,8 @@ mod tests {
                 "unreadable",
                 &[],
                 "holds another session of that name than this machine does. Nothing was \
-                 recorded. Waiting doesn't help: raise the question again",
+                 recorded. Waiting doesn't help: raise the question again in another session. \
+                 Run no command that writes to 's' from this machine",
             ),
             (
                 Outcome::Unread(Unread::LogGone {
@@ -613,7 +637,8 @@ mod tests {
                 "unreadable",
                 &[],
                 "the store held its log and no longer does. Nothing was recorded. Raise the \
-                 question again in another session",
+                 question again in another session. Run no command that writes to 's' from this \
+                 machine",
             ),
             (
                 not_followed(Followed::Superseded, Some("t")),
@@ -637,6 +662,20 @@ mod tests {
                 "unreadable",
                 &[],
                 "a new session of that name replaced it, and koto didn't find that session",
+            ),
+            (
+                not_followed(Followed::Replaced, Some("t")),
+                &ok,
+                "unreadable",
+                &[],
+                "'t' replaced it, and koto didn't find that session",
+            ),
+            (
+                not_followed(Followed::Replaced, None),
+                &ok,
+                "unreadable",
+                &[],
+                "another session replaced it, and koto didn't find that session",
             ),
             (
                 not_followed(Followed::Imported, Some("t")),
@@ -781,6 +820,27 @@ mod tests {
             ),
             (
                 doubt(named(), Ticks, true),
+                &damaged,
+                "unreadable",
+                &next_and_new_id,
+                "/root/home-id.json",
+            ),
+            (
+                doubt(Doubt::Replaced, Ticks, true),
+                &ok,
+                "unreadable",
+                &only_next,
+                "it replaced another session",
+            ),
+            (
+                doubt(Doubt::Replaced, Ended, true),
+                &ok,
+                "unreadable",
+                &[],
+                "raise the question again",
+            ),
+            (
+                doubt(Doubt::Replaced, Ticks, true),
                 &damaged,
                 "unreadable",
                 &next_and_new_id,

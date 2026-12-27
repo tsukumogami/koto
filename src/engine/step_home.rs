@@ -1,8 +1,9 @@
 //! The koto home a session's steps were taken in, on the steps' own lines in
 //! the session log.
 //!
-//! A step is an event that says a session was started, imported, or carried
-//! on by `koto next` or `koto rewind` ([`is_step`]). Its line has two
+//! A step is an event that says a session was started, imported, replaced, or
+//! carried on by `koto next` or `koto rewind`, or that an agent session was
+//! started or resumed and opened its anchor ([`is_step`]). Its line has two
 //! optional fields beside `payload`: `home_id`, the id of the koto home whose
 //! koto wrote it ([`crate::home_id`]), and `home_machine`, that machine's
 //! name. Both are there or neither is.
@@ -62,6 +63,8 @@ pub fn is_step(event_type: &str, state: Option<&str>) -> bool {
     match event_type {
         "workflow_initialized"
         | "session_imported"
+        | "session_absorbed"
+        | "anchor_started"
         | "transitioned"
         | "directed_transition"
         | "rewound"
@@ -160,6 +163,8 @@ mod tests {
     fn a_note_about_a_request_is_no_step() {
         assert!(is_step("evidence_submitted", Some("work")));
         assert!(!is_step("evidence_submitted", Some("request_store.wake")));
+        assert!(is_step("session_absorbed", None));
+        assert!(is_step("anchor_started", None));
         for other in [
             "context_added",
             "execution_anchor_adopted",
