@@ -400,7 +400,9 @@ pub enum Command {
         /// Also remove the session from disk after cancelling. Without
         /// this flag, cancel leaves the state file in place so the
         /// history stays auditable; the name cannot be reused for a
-        /// fresh init until `koto session cleanup` runs.
+        /// fresh init until `koto session cleanup` runs. Leave it out for
+        /// a batch child: once its session is gone, the parent reports it
+        /// as missing and waits for it.
         #[arg(long)]
         cleanup: bool,
     },

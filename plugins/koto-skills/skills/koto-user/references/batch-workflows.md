@@ -92,7 +92,7 @@ A `running` entry can carry a `kept` object. A task it waits on failed or was sk
  "kept": {"code": "holds_question", "message": "child 'coord.task-2' keeps running and wasn't replaced with a skip marker, ...", "questions": [{"question": "<session id>/000000000002", "held": "raised"}]}}
 ```
 
-Read `kept.message`: it says what frees the child. An open question, raised or passed up by the child, frees it once it's withdrawn or the answer is recorded in another session. A person's answer recorded in the child itself keeps the child until it finishes: `--program` records it there for a question the child raised, `--in <child>` for one it passed up. So let the child's worker go on, and start one if it has none. Until then the tasks behind the child stay `blocked` and the parent's gate keeps waiting. A cancelled child that holds a person's answer can't go on: `koto next` refuses it, the parent goes on counting it as running, and the batch doesn't end. Either of these gets the work going again and leaves the answer in the child. If the rest of the batch isn't needed, override the parent's gate when it's `agent_actionable`, with `koto overrides record <parent> --gate <gate> --rationale "<why>"`: the parent goes on past the gate, the tasks behind the child don't run, and the parent's other running children go on until they finish or you cancel them. Without `--with-data`, and with no `override_default` for the gate in the template, the override reports `all_success: true` and `any_failed: false`, so a parent that routes on those goes on as if every task had succeeded. To give the real result, put the gate's `output` from `koto next <parent>` in a file, set `all_complete` to `true` in it, and add `--with-data @<file>`; unchanged, the output still says the batch isn't complete, and a parent that waits for that stays where it is. If the rest is needed, cancel the parent with `koto cancel <parent>` and start a new one under another name with the same tasks: it runs every task again, the finished ones too, and the old parent's other running children go on until they finish or you cancel them. Every `koto next` of the parent checks again, and the entry has no `kept` once nothing holds the child. Don't remove the child with `koto session cleanup --force`: the question would be gone, and the person it was put to isn't told. A person's answer in the child would be lost too, and the batch still wouldn't end.
+Read `kept.message`: it says what frees the child. An open question, raised or passed up by the child, frees it once it's withdrawn or the answer is recorded in another session. A person's answer recorded in the child itself keeps the child until it finishes: `--program` records it there for a question the child raised, `--in <child>` for one it passed up. So let the child's worker go on, and start one if it has none. Until then the tasks behind the child stay `blocked` and the parent's gate keeps waiting. If the child's work isn't needed any more, cancel it with `koto cancel <child>`, without `--cleanup`: it then counts as failed and the batch goes on (see "A cancelled child" below), and the question or the answer stays in the child. Every `koto next` of the parent checks again, and the entry has no `kept` once nothing holds the child. Don't remove the child with `koto session cleanup --force`: the question would be gone, and the person it was put to isn't told. A person's answer in the child would be lost too.
 
 A `pending` or `blocked` child has no session yet, so `koto context add` against it exits 2 and stores nothing. To give a child input before it starts, put it in the task entry's `vars`, or store it on the parent and have the child read it with `koto context get <parent> <key>`. Once the child's `outcome` is `running`, `context add` works as it does for any session.
 
@@ -142,6 +142,8 @@ Entry outcomes:
 | `any_spawn_failed` | ≥ 1 spawn failure | Fine-grained routing; folded into `needs_attention`. |
 
 Per-child entries in `output.children[]` mirror the data in `materialized_children` but from the gate-observer's perspective. Failed children carry a `reason` string, `reason_source` saying where it came from, and `failure_mode`, the name of the failure state the child ended in. `reason` is the child's `failure_reason` context key when the child wrote one during its current run (`reason_source: "failure_reason"`), and the failure state's name otherwise (`reason_source: "state_name"`, and then `reason` equals `failure_mode`). koto takes it when the child reaches its failure state, so a later write doesn't change it, and a reason written before a `retry_failed` or `koto rewind` restarted the child doesn't count. koto puts the text on one line, replacing each run of whitespace and line breaks with one space, and cuts anything longer than 500 characters to 500, the last three being `...`. Read `reason`: `batch_final_view` and `koto status` use the same name and value, so one reader works on all three. (`reason_source` is `skipped` or `not_spawned` on skipped and spawn-failed children, which carry no `reason`.)
+
+**A cancelled child** counts as failed. After `koto cancel <child>`, the parent's next `koto next` gives it `outcome: "failure"` with `reason` and `reason_source` both `cancelled`, and tasks that wait on it get what the batch's `failure_policy` gives tasks behind any failed child. `state` is the state it was cancelled in. There is no `failure_mode`, because it ended in no failure state, and its `result` is a failure with the summary `cancelled in state '<state>'`. Two cases differ. A child that had already finished keeps its own outcome. One whose session is removed before the batch has ended, with `koto cancel --cleanup` or `koto session cleanup`, is reported as `child_missing`, even if it was counted as failed before, and the parent waits for it. So keep its session until the batch has ended.
 
 ## Converging: reading child results
 
@@ -213,7 +215,7 @@ Each entry looks like this, with its `invocation` string left out (see the table
 | `action` | Canonical action name (`retry_failed` in v1). |
 | `label` | Short human-readable label. |
 | `description` | One-line summary. |
-| `applies_to` | Short task names to retry: children whose outcome is `failure`, `skipped`, or `spawn_failed`. In a state reached after the batch, only those that have a session on disk. |
+| `applies_to` | Short task names to retry: children whose outcome is `failure`, `skipped`, or `spawn_failed`. Never a cancelled child, or one skipped because of a cancelled child. In a state reached after the batch, only those that have a session on disk. |
 | `evidence` | The JSON object the retry submits, `{"retry_failed": {...}}`. Write it to a file and submit it, as below. |
 | `invocation` | The same submission as a POSIX-safe shell command, `koto next <parent>` with `evidence` passed to `--with-data` as single-quoted inline JSON. Kept for callers that run it as is; don't take it apart, read `evidence` instead. |
 
@@ -236,7 +238,7 @@ The `retry_failed` payload shape:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `children` | required | Short task names to retry. Each must exist on disk and have outcome `failure`, `skipped`, or `spawn_failed`. |
+| `children` | required | Short task names to retry. Each must exist on disk and have outcome `failure`, `skipped`, or `spawn_failed`, and must not have been cancelled. |
 | `include_skipped` | `true` | When `true`, propagates the retry to skipped dependents automatically. Set `false` to retry only the named children. |
 
 What happens:
@@ -247,9 +249,11 @@ What happens:
 4. For each skipped dependent (if `include_skipped`), the scheduler deletes the skip-marker state file and respawns a fresh child against the current task entry.
 5. The parent's advance loop resumes and follows the `evidence.retry_failed: present` transition back to the batched state.
 
-Rejection precedence (R10): `UnknownChildren → ChildIsBatchParent → ChildNotEligible → MixedWithOtherEvidence`. `MixedWithOtherEvidence` fires when the submission includes any non-`retry_failed` keys — retry is its own evidence channel.
+Rejection precedence (R10): `UnknownChildren → ChildIsBatchParent → ChildCancelled → ChildNotEligible → MixedWithOtherEvidence`. `MixedWithOtherEvidence` fires when the submission includes any non-`retry_failed` keys — retry is its own evidence channel.
 
 **Cross-level retry is rejected.** Naming a coordinator child (a child whose template declares a `materialize_children` hook) in `retry_failed.children` returns `InvalidRetryReason::ChildIsBatchParent`. Retry at the level where the failure occurred, then bubble up.
+
+**A cancelled child can't be retried.** If any child named in `retry_failed.children` was cancelled, the whole call is refused with `InvalidRetryReason::ChildCancelled` and nothing is written, for the other children either. The reason's `children` lists the cancelled ones. Leave them out to retry the rest. To run a cancelled task again, submit the same tasks to a parent with a new name.
 
 ## `sync_status` under the cloud backend
 
