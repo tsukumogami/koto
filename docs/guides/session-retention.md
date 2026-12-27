@@ -429,10 +429,15 @@ blocked and the parent's gate keeps waiting. Its entry in
 question and says what has to happen first. Every `koto next` of the parent
 checks again and replaces the child once nothing holds it. A child holding a
 person's verified answer stays until it finishes, so it has to be driven on.
-That goes for its own question too when the person's answer is recorded in the
-child itself, as one entered through a program is. The check looks at what the
-child itself holds: a child that is a batch parent is replaced even when one of
-its own children holds a question. A pin doesn't keep a running batch child.
+So answering the question a child is kept for doesn't free it when the answer is
+recorded in the child itself. `koto decisions answer --program` does that for a
+question the child raised, and `--in <child>` for one it passed up. To free the
+child, record the answer in another session, with `--in <that session>`. A child
+kept for an answer it gave to another session's question goes once that question
+is reversed or the session that asked is removed; the answer itself can't be
+reversed. The check looks at what the child itself holds: a child that is a batch
+parent is replaced even when one of its own children holds a question. A pin
+doesn't keep a running batch child.
 
 **Removing one by hand.** `koto session cleanup <name>` refuses a session an
 open question depends on: one that raised an open question, holds the answer

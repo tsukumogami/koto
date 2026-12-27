@@ -1710,8 +1710,14 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
         once.push(format!("{ids} {is} answered or withdrawn"));
     }
     if let Some(ids) = of(&[Held::Answer]) {
+        // koto reverses a question, never an answer.
+        let what = if ids.contains(" and ") {
+            format!("each of the questions {ids}")
+        } else {
+            format!("the question {ids}")
+        };
         once.push(format!(
-            "the answer to {ids} is reversed or the session that asked is removed"
+            "{what} is reversed or the session that asked is removed"
         ));
     }
     if let Some(ids) = of(&[Held::ContinuedAnswer]) {
@@ -1723,7 +1729,7 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
         ));
     }
     if !orphans.unreadable.is_empty() {
-        once.push("those decisions can be read".to_string());
+        once.push("those decisions can be read and hold nothing".to_string());
     }
     if orphans.copies.keeps() {
         once.push(orphans.copies.until(child));
@@ -1732,17 +1738,19 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
         "{why}. Every koto next of the parent checks again, and the child can be replaced once {}",
         once.join(", and ")
     );
-    // The two ways out above after which the child holds something else.
-    if of(&[Held::Raised]).is_some() {
+    let takes_over = !orphans.copies.orphaned.is_empty();
+    if takes_over {
         text.push_str(
-            ". If a person's answer is recorded in the child itself, as one entered through a \
-             program is, the child stays until it finishes; keep driving it",
+            ". An item the child takes over is its own from then on and has to be closed too",
         );
     }
-    if !orphans.copies.orphaned.is_empty() {
+    // Whatever closes a question holds the session it's recorded in by rules
+    // of its own, so this names no way of closing one: a list would have to
+    // follow every such way there is.
+    if takes_over || of(&[Held::Raised, Held::PassUp, Held::ContinuedPassUp]).is_some() {
         text.push_str(
-            ". An item the child takes over is its own from then on, and the child stays until \
-             that item is closed",
+            ". What closes a question can keep the child too when it's recorded in the child \
+             itself: a person's answer then does so until the child finishes, so keep driving it",
         );
     }
     text
@@ -5212,6 +5220,10 @@ mod tests {
         )
     }
 
+    const KEEPS_IN_TURN: &str = ". What closes a question can keep the child too when it's \
+                                 recorded in the child itself: a person's answer then does so \
+                                 until the child finishes, so keep driving it";
+
     #[test]
     fn a_kept_childs_message_says_what_ends_each_kind_of_hold() {
         use crate::decisions::questions::Held;
@@ -5220,7 +5232,7 @@ mod tests {
             (Held::PassUp, "once a/1 is answered or withdrawn"),
             (
                 Held::Answer,
-                "once the answer to a/1 is reversed or the session that asked is removed",
+                "once the question a/1 is reversed or the session that asked is removed",
             ),
             (Held::PersonAnswer, "It stays until the child finishes"),
             (
@@ -5236,10 +5248,10 @@ mod tests {
             assert!(text.starts_with("child 'p.B' keeps running"), "{text}");
             assert!(text.contains(ends), "{held:?}: {text}");
             assert!(!text.contains("--force"), "{text}");
-            // Only a question of the child's own can be answered in it.
+            // Said wherever closing a question is what frees the child.
             assert_eq!(
-                text.contains("recorded in the child itself"),
-                held == Held::Raised,
+                text.contains(KEEPS_IN_TURN),
+                matches!(held, Held::Raised | Held::PassUp | Held::ContinuedPassUp),
                 "{held:?}: {text}"
             );
             assert!(!text.contains("takes over"), "{held:?}: {text}");
@@ -5247,7 +5259,7 @@ mod tests {
         let text = kept_text(&[], &["the decisions of 'p.B' can't be read"]);
         assert!(
             text.contains("the decisions of 'p.B' can't be read")
-                && text.ends_with("once those decisions can be read"),
+                && text.ends_with("once those decisions can be read and hold nothing"),
             "{text}"
         );
     }
@@ -5260,18 +5272,16 @@ mod tests {
                 (Held::Raised, "a/1"),
                 (Held::Raised, "a/2"),
                 (Held::Answer, "b/1"),
+                (Held::Answer, "b/2"),
             ],
             &["c/1 can't be read"],
         );
-        assert!(
-            text.ends_with(
-                "once a/1 and a/2 are answered or withdrawn, and the answer to b/1 is reversed or \
-                 the session that asked is removed, and those decisions can be read. If a person's \
-                 answer is recorded in the child itself, as one entered through a program is, the \
-                 child stays until it finishes; keep driving it"
-            ),
-            "{text}"
+        let ends = format!(
+            "once a/1 and a/2 are answered or withdrawn, and each of the questions b/1 and b/2 is \
+             reversed or the session that asked is removed, and those decisions can be read and \
+             hold nothing{KEEPS_IN_TURN}"
         );
+        assert!(text.ends_with(&ends), "{text}");
         // Answering a/1 wouldn't free a child that holds a person's answer.
         let text = kept_text(&[(Held::Raised, "a/1"), (Held::PersonAnswer, "b/1")], &[]);
         assert!(text.contains("until the child finishes"), "{text}");
@@ -5305,14 +5315,11 @@ mod tests {
                 && text.contains("koto decisions dismiss gone/1 --in p.B"),
             "{text}"
         );
-        assert!(
-            text.ends_with(
-                ". An item the child takes over is its own from then on, and the child stays until \
-                 that item is closed"
-            ),
-            "{text}"
+        let ends = format!(
+            ". An item the child takes over is its own from then on and has to be closed \
+             too{KEEPS_IN_TURN}"
         );
-        assert!(!text.contains("recorded in the child itself"), "{text}");
+        assert!(text.ends_with(&ends), "{text}");
     }
 
     #[test]

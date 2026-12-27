@@ -3258,6 +3258,11 @@ impl Batch<'_> {
     }
 }
 
+/// What a kept child's message says of anything that closes a question.
+const KEEPS_IN_TURN: &str = "What closes a question can keep the child too when it's recorded \
+                             in the child itself: a person's answer then does so until the child \
+                             finishes";
+
 /// `kept`'s message names the question and says what ends the hold.
 fn assert_message_names(kept: &Value, identity: &str, way_out: &str) {
     let message = kept["message"].as_str().unwrap();
@@ -3325,12 +3330,7 @@ fn a_running_batch_child_answered_through_a_program_stays_until_it_finishes() {
     batch.fail_a_again();
     let kept = batch.assert_b_kept();
     assert_eq!(kept["questions"][0]["held"], "raised", "{kept:#}");
-    assert_message_names(
-        &kept,
-        &q.identity(),
-        "If a person's answer is recorded in the child itself, as one entered through a \
-         program is, the child stays until it finishes",
-    );
+    assert_message_names(&kept, &q.identity(), KEEPS_IN_TURN);
 
     let answer = env.program_answer(&q);
     assert_eq!(identities(&env.open("owner")), Vec::<String>::new());
@@ -3339,6 +3339,84 @@ fn a_running_batch_child_answered_through_a_program_stays_until_it_finishes() {
     assert_eq!(kept["questions"], json!([person_hold(&q, &answer)]));
     assert_message_names(&kept, &q.identity(), "It stays until the child finishes");
     batch.assert_b_finishes();
+}
+
+/// Another session's question, passed up in B to the person and answered in B:
+/// B then holds the person's answer in place of the pass-up, as its message
+/// says before.
+#[test]
+fn a_running_batch_child_answered_in_after_a_pass_up_stays_until_it_finishes() {
+    let _records = fx::Records::new();
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    env.init("asker", &[]);
+    let (q, header) = env.raise_for_person("asker", "q1", "session:p.B");
+    env.readdress(&q, "p.B", "person:owner");
+    batch.fail_a_again();
+    let kept = batch.assert_b_kept();
+    assert_eq!(
+        kept["questions"],
+        json!([{"question": q.identity(), "held": "pass_up"}])
+    );
+    assert_message_names(&kept, &q.identity(), "answered or withdrawn");
+    assert_message_names(&kept, &q.identity(), KEEPS_IN_TURN);
+
+    let answer = env.person_answer(&q, &header, "p.B");
+    assert_eq!(identities(&env.open("owner")), Vec::<String>::new());
+    let kept = batch.assert_b_kept();
+    let answer = answer_identity(&env, "p.B", &answer);
+    assert_eq!(kept["questions"], json!([person_hold(&q, &answer)]));
+    assert_message_names(&kept, &q.identity(), "It stays until the child finishes");
+    batch.assert_b_finishes();
+}
+
+/// koto reverses a question and never an answer, so the message names the
+/// question as what is reversed, and doing that frees B.
+#[test]
+fn a_running_batch_child_holding_an_answer_stays_until_the_question_is_reversed() {
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    env.init("asker", &[]);
+    let q = env.escalate("asker", "q1", "session:p.B");
+    let answer = env.answer(&q, "p.B", "yes");
+    batch.fail_a_again();
+    let kept = batch.assert_b_kept();
+    assert_eq!(
+        kept["questions"],
+        json!([{"question": q.identity(), "held": "answer"}])
+    );
+    assert_message_names(
+        &kept,
+        &q.identity(),
+        &format!(
+            "once the question {} is reversed or the session that asked is removed",
+            q.identity()
+        ),
+    );
+
+    let out = env.run(&[
+        "decisions",
+        "reverse",
+        "p.B",
+        &answer,
+        "--in",
+        "p.B",
+        "--by",
+        "session",
+    ]);
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    assert!(
+        format!("{}{}", out.stdout, out.stderr).contains("an answer isn't reversed"),
+        "{}\n{}",
+        out.stdout,
+        out.stderr
+    );
+    batch.assert_b_kept();
+
+    env.reverse(&q, "asker");
+    batch.assert_b_replaced();
 }
 
 #[test]
