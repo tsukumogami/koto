@@ -6,7 +6,9 @@
 //! above everything else koto writes here. With the limit's signal at its
 //! default action the process dies in the middle of the write; with the
 //! signal ignored the same write fails with an error, as on a full disk.
-//! Both work on Linux and macOS.
+//! Both work on Linux and macOS, except for an append, which macOS doesn't hold
+//! to the limit: there the file appended to lies on a small disk that is full
+//! (`support/full_volume.rs`).
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed.
@@ -15,6 +17,9 @@
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
+#[cfg(target_os = "macos")]
+#[path = "support/full_volume.rs"]
+mod full_volume;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
@@ -740,6 +745,13 @@ fn a_windows_add_without_room_for_its_journal_gives_its_own_error() {
     let line = "{\"op\":\"add\",\"key\":\"k.md\"}\n";
     std::fs::write(&journal, line.repeat(ROOM as usize / line.len() + 1)).unwrap();
     std::fs::write(f.host.ws.join("small.txt"), "small and new").unwrap();
+    #[cfg(target_os = "macos")]
+    let out = full_volume::with_room(&journal, 0, || {
+        let args = ["context", "add", "s", "k.md", "--from-file", "small.txt"];
+        let mut add = f.command(&f.host, &args);
+        add.env("KOTO_WRITE_WINDOW", "s").output().unwrap()
+    });
+    #[cfg(not(target_os = "macos"))]
     let out = f.stopped(
         Stop::NoRoom,
         &["context", "add", "s", "k.md", "--from-file", "small.txt"],

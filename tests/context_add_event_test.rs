@@ -11,7 +11,8 @@
 //! The log runs out of room for real: the command runs under a limit on the
 //! size of a file it writes (`RLIMIT_FSIZE`) at the log's own size, or a few
 //! bytes above it, with the limit's signal ignored, so the write fails with
-//! an error as on a full disk.
+//! an error as on a full disk. macOS doesn't hold an append to that limit, so
+//! there the log lies on a small disk that is full (`support/full_volume.rs`).
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed.
@@ -20,6 +21,9 @@
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
+#[cfg(target_os = "macos")]
+#[path = "support/full_volume.rs"]
+mod full_volume;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 #[allow(dead_code)]
@@ -110,6 +114,13 @@ impl Session {
     }
 
     /// The add of the new value, with room in the log for `bytes` more.
+    #[cfg(target_os = "macos")]
+    fn add_with_room(&self, bytes: u64, env: &[(&str, &str)]) -> Output {
+        full_volume::with_room(&self.log_path(), bytes, || self.run(ADD, env, None))
+    }
+
+    /// The add of the new value, with room in the log for `bytes` more.
+    #[cfg(not(target_os = "macos"))]
     fn add_with_room(&self, bytes: u64, env: &[(&str, &str)]) -> Output {
         let size = std::fs::metadata(self.log_path()).unwrap().len();
         self.run(ADD, env, Some(size + bytes))
