@@ -257,6 +257,13 @@ events:
         type: integer
         required: true
 
+  log_tail_seen:
+    tier: 2
+    fields:
+      cut_seq:
+        type: integer
+        required: true
+
   context_read:
     tier: 2
     fields:
@@ -1787,6 +1794,31 @@ takes back its own failed write leaves no event: its error says that nothing
 was added. The event is about this copy of the log, not about a step of the
 session, so it doesn't change where the session runs. A reader that doesn't
 know the type skips it, like any Tier 2 event.
+
+---
+
+#### `log_tail_seen`
+
+Records that a `koto next` on this session showed the missing piece a
+`log_tail_cut` event stands for: its answer carried `tail_cut`. Until this
+event names it, the mark keeps the session's path needed.
+
+```json
+{
+  "type": "log_tail_seen",
+  "payload": {
+    "cut_seq": 42
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `cut_seq` | integer | Yes | The `seq` of the `log_tail_cut` event that was shown. |
+
+No other command writes it: not one that adds to the log, and not a parent's
+`koto next`. A `koto next` that cuts a line in its own middle leaves the mark
+for the next one. Like the mark, the event is no step of the session.
 
 ---
 

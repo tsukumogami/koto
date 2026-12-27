@@ -10,8 +10,14 @@
 //! path releases it whatever that member's own standing, so a run taken over
 //! elsewhere, or one that finished elsewhere, stops holding its old
 //! directory. A later member with no recorded anchor releases nothing.
-//! Terminal and cancelled sessions never need a path, and a session anchored
+//! Terminal and cancelled sessions don't need a path, and a session anchored
 //! above the path doesn't count.
+//!
+//! A session whose log is missing a piece needs the path wherever it stands,
+//! until `koto next` on it has shown the piece
+//! ([`crate::session::lost_piece`]): the write that is gone may be one
+//! somebody counts on. A replaced or superseded session doesn't, since its
+//! successor carries the mark.
 //!
 //! Anything that can't be judged keeps the path: a session under it whose
 //! log or template can't be read, and a running one whose continues
@@ -173,6 +179,8 @@ enum Why {
     /// Running, and the bucket couldn't be asked about its later members,
     /// or couldn't answer.
     BucketUnchecked,
+    /// Its log is missing a piece no `koto next` has shown.
+    PieceMissing,
 }
 
 impl Why {
@@ -187,6 +195,9 @@ impl Why {
             Why::BucketUnchecked => {
                 "has an unfinished run, and its successors in the bucket can't be checked"
                     .to_string()
+            }
+            Why::PieceMissing => {
+                format!("has a log that is missing a piece; koto next {name} shows where")
             }
         }
     }
@@ -342,7 +353,12 @@ fn judge(
         if !under_dir(&dir, target) {
             continue;
         }
-        match inventory::inspect(base, name, &mut cache).status {
+        let inspected = inventory::inspect(base, name, &mut cache);
+        if inspected.missing_piece {
+            slots.push(Slot::Needs(name.clone(), Why::PieceMissing));
+            continue;
+        }
+        match inspected.status {
             SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {}
             SessionStatus::Unreadable => slots.push(Slot::Needs(name.clone(), Why::Unreadable)),
             SessionStatus::Running => {

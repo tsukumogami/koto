@@ -556,9 +556,20 @@ fn read_log_inner<H: LogHeader>(path: &Path, report: TailReport) -> anyhow::Resu
 /// the bytes it is about to push, such as the summary writer, so it never
 /// reads the log a second time.
 pub fn parse_state_log(bytes: &[u8]) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
+    parse_state_log_and_tail(bytes).map(|(header, events, _)| (header, events))
+}
+
+/// [`parse_state_log`], and whether its last line isn't an event and was
+/// dropped ([`LogBreak::TruncatedTail`]).
+pub fn parse_state_log_and_tail(
+    bytes: &[u8],
+) -> anyhow::Result<(StateFileHeader, Vec<Event>, bool)> {
     let content = log_text(bytes)
         .map_err(|e| EngineError::StateFileCorrupted(format!("state log is not UTF-8: {}", e)))?;
-    parse_log_content(&content, "the state log", TailReport::Quiet)
+    let prefix = parse_log_prefix(&content, "the state log", TailReport::Quiet)?;
+    let dropped = prefix.stop == Some(LogBreak::TruncatedTail);
+    let (header, events) = prefix.into_whole()?;
+    Ok((header, events, dropped))
 }
 
 /// Parse a state file's header from bytes that start at the file's first

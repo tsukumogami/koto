@@ -831,6 +831,13 @@ fn a_flush_whose_cut_finds_no_room_owes_nothing_new() {
     }
 }
 
+/// Whether permissions bind this process: root reads everything, so it can't
+/// have a log it may not read.
+fn permissions_bind() -> bool {
+    // SAFETY: geteuid takes no arguments and can't fail.
+    unsafe { libc::geteuid() != 0 }
+}
+
 fn chmod_log(s: &Session, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(s.log_path(), PermissionsExt::from_mode(mode)).unwrap();
@@ -840,6 +847,9 @@ fn chmod_log(s: &Session, mode: u32) {
 /// that all is well. A session with no log at all has nothing to look at.
 #[test]
 fn a_flush_of_a_log_that_can_not_be_read_fails() {
+    if !permissions_bind() {
+        return;
+    }
     for cloud in BOTH {
         let s = Session::new(cloud);
         s.end_in(HALF);
@@ -862,6 +872,9 @@ fn a_flush_of_a_log_that_can_not_be_read_fails() {
 /// stays owed is named with the log.
 #[test]
 fn a_flush_pushes_the_rest_beside_a_log_that_can_not_be_read() {
+    if !permissions_bind() {
+        return;
+    }
     let s = Session::new(true);
     s.f.s3.fail_all(503);
     assert_eq!(s.koto(ADD).status.code(), Some(3));
@@ -885,6 +898,9 @@ fn a_flush_pushes_the_rest_beside_a_log_that_can_not_be_read() {
 /// says what it cut.
 #[test]
 fn a_flush_that_fails_with_nothing_owed_names_its_cut() {
+    if !permissions_bind() {
+        return;
+    }
     let s = Session::new(true);
     let last = lines(&s.log()).last().unwrap()["seq"].clone();
     s.end_in(HALF);

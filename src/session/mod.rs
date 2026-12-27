@@ -22,6 +22,7 @@ pub mod inventory;
 pub(crate) mod lineage;
 pub mod links;
 pub mod local;
+pub(crate) mod lost_piece;
 pub mod mode;
 pub mod name_index;
 pub mod needed;

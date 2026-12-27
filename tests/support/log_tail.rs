@@ -225,7 +225,12 @@ impl Session {
         self.koto(&["session", "needed", self.f.host.ws.to_str().unwrap()])
     }
 
+    /// The session the fixture learns the bucket's prefix from is closed
+    /// first, since it stands under the same path.
     pub fn assert_not_needed(&self) {
+        if self.path_of("probe").exists() {
+            self.ok(&["cancel", "probe"]);
+        }
         let out = self.needed();
         assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
         assert_eq!(out.stdout, b"not needed\n", "{}", describe(&out));

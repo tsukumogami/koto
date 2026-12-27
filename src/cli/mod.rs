@@ -1318,7 +1318,9 @@ pub enum SessionCommand {
     /// (the sessions continuing it, theirs, and so on) is anchored outside
     /// it. Terminal and cancelled sessions don't need it, and a session
     /// anchored above PATH doesn't count. A session under PATH that can't
-    /// be read, or whose continues relation can't be read, keeps it.
+    /// be read, or whose continues relation can't be read, keeps it, and so
+    /// does one whose log is missing a piece, until `koto next` on it has
+    /// shown where.
     ///
     /// Exits 0 when PATH isn't needed, 1 when it is, printing one line of
     /// at most 200 bytes naming the session whose name sorts first and why,
@@ -6675,6 +6677,9 @@ pub(crate) mod finished_record_hooks {
 ///    `koto session prune` reclaims the session once its hierarchy is
 ///    released. Anything it can't read answers "edge" and keeps.
 /// 4. `--no-cleanup` keeps any other terminal.
+/// 5. A log that is missing a piece keeps it: one this tick's answer shows,
+///    whose `log_tail_seen` event is written only after this, or one the tick
+///    cut off itself and leaves to the next `koto next` to show.
 ///
 /// Otherwise the session is removed, as it always was: a lone session pays
 /// one header-level pass for the check, and the removal itself goes through
@@ -6774,6 +6779,10 @@ fn terminal_retention(
         (Some(next_types::RetentionReason::Hierarchy), guard)
     } else if no_cleanup {
         (Some(next_types::RetentionReason::NoCleanup), guard)
+    } else if crate::session::lost_piece::missing_in(
+        &session_dir.join(crate::session::state_file_name(name)),
+    ) {
+        (Some(next_types::RetentionReason::TailCut), guard)
     } else {
         let guard = guard_removal(backend, name);
         if kept_by(&guard).is_some() {
@@ -8056,6 +8065,30 @@ fn handle_next(
     #[cfg(unix)]
     hold_tick_lock(backend, &name);
 
+    // A log that ends in an unfinished line is cut now, not by the tick's
+    // first event, so that this answer can show it. A cloud session whose
+    // bucket copy can't be looked at first is left to that event. The marks
+    // are taken here, once: a line cut later in the tick, one its own command
+    // left, is for the next `koto next` to show.
+    let mut own_cut = None;
+    let state_path = backend
+        .session_dir(&name)
+        .join(crate::session::state_file_name(&name));
+    if crate::engine::persistence::has_unfinished_line(&state_path).unwrap_or(false) {
+        match backend.cut_unfinished_line(&name) {
+            Ok(cut) => own_cut = cut.map(|c| c.after_seq),
+            Err(e)
+                if e.downcast_ref::<crate::session::cloud::TailNotCompared>()
+                    .is_some() => {}
+            Err(e) => eprintln!("warning: the unfinished last line of the log stays: {e:#}"),
+        }
+        if let Ok(read) = backend.read_events_local(&name) {
+            (header, events) = read;
+        }
+    }
+    let lost = crate::session::lost_piece::unseen(&events);
+    crate::session::lost_piece::warn(&name, &lost, own_cut);
+
     if events.is_empty() {
         let ne = NextError {
             code: NextErrorCode::PersistenceError,
@@ -8088,8 +8121,13 @@ fn handle_next(
             message: "workflow has been cancelled".to_string(),
             details: vec![],
         };
-        let json = serde_json::json!({"error": err});
-        exit_with_error_code(json, err.code.exit_code());
+        // The one refusal that shows a missing piece and counts as having
+        // shown it: no `koto next` on a cancelled run gets any further.
+        let mut json = serde_json::Map::new();
+        json.insert("error".to_string(), serde_json::json!(err));
+        crate::session::lost_piece::attach(&mut json, &lost);
+        crate::session::lost_piece::record_seen(backend, &name, &lost);
+        exit_with_error_code(serde_json::Value::Object(json), err.code.exit_code());
     }
 
     // Detect the unclaimed-needs-agent case BEFORE derive_machine_state.
@@ -9204,7 +9242,11 @@ fn handle_next(
                     questions: Option<serde_json::Value>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     command_env_notice: Option<&'a str>,
+                    #[serde(flatten)]
+                    lost: serde_json::Map<String, serde_json::Value>,
                 }
+                let mut shown = serde_json::Map::new();
+                crate::session::lost_piece::attach(&mut shown, &lost);
                 let out = DirectedResponse {
                     resp: &resp,
                     reserved_actions: crate::cli::retry::synthesize_reserved_actions(
@@ -9212,6 +9254,7 @@ fn handle_next(
                     ),
                     questions: crate::decisions::questions::report(backend, &name),
                     command_env_notice: command_env_notice.as_deref(),
+                    lost: shown,
                 };
                 let printed = serde_json::to_string(&out)?;
                 // The rules the directive carries, recorded before
@@ -9253,6 +9296,7 @@ fn handle_next(
                         );
                     }
                 }
+                crate::session::lost_piece::record_seen(backend, &name, &lost);
                 journal_response(journal_root, backend, &name, &resp);
                 // The answer goes out through the output check, once the
                 // tick's writes are pushed.
@@ -11011,6 +11055,7 @@ fn handle_next(
                     serde_json::Value::String(notice.clone()),
                 );
             }
+            crate::session::lost_piece::attach(&mut envelope, &lost);
 
             // Issue #17: attach `batch.phase` and (on terminal
             // responses) `batch_final_view` from the most recent
@@ -11204,6 +11249,7 @@ fn handle_next(
                     );
                 }
             }
+            crate::session::lost_piece::record_seen(backend, &name, &lost);
             journal_response(journal_root, backend, &name, &resp);
             // The answer goes out through the output check, once the
             // tick's writes are pushed.

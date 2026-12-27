@@ -1296,14 +1296,33 @@ pub struct TailCut {
 /// would cut off. Only a look: a writer may be about to finish that line. A
 /// log that isn't there ends in none.
 pub(crate) fn has_unfinished_line(path: &Path) -> Result<bool, LogNotRead> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(tail_cut::find(&bytes, path).is_some()),
+    match read_unless_newline_ends(path) {
+        Ok(bytes) => Ok(bytes.is_some_and(|bytes| tail_cut::find(&bytes, path).is_some())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(LogNotRead {
             path: path.to_path_buf(),
             source,
         }),
     }
+}
+
+/// The bytes of the log at `path`, or `None` when its last one is a newline:
+/// then its last line is finished, and one byte says so.
+fn read_unless_newline_ends(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last == *b"\n" {
+            return Ok(None);
+        }
+        file.rewind()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 /// A session log that is there and can't be read, so how it ends is unknown.

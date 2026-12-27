@@ -200,6 +200,145 @@ fn the_tick_that_lifts_a_mark_keeps_the_finished_run() {
     assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1);
 }
 
+/// A tick that finds the unfinished line cuts it, shows it and lifts the mark
+/// in one go, whichever of its two answers it gives.
+#[test]
+fn a_tick_that_finds_the_line_shows_and_lifts_it() {
+    for cloud in BOTH {
+        for args in [
+            &["next", "s", "--no-cleanup"][..],
+            &["next", "s", "--no-cleanup", "--to", "middle"][..],
+        ] {
+            let s = Session::new(cloud);
+            let last = seq_of_last(&s.log());
+            s.end_in(HALF);
+            let out = s.ok(args);
+            let answer = only_object(&out);
+            assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+            assert_eq!(answer["tail_cut"]["bytes"], HALF.len(), "{answer}");
+            assert!(answer.get("tail_cuts").is_none(), "{answer}");
+            assert!(
+                stderr(&out).contains(&format!("seq {last}")),
+                "{}",
+                describe(&out)
+            );
+            let cut = of_type(&s.log(), "log_tail_cut");
+            let seen = of_type(&s.log(), "log_tail_seen");
+            assert_eq!((cut.len(), seen.len()), (1, 1), "{}", describe(&out));
+            assert_eq!(seen[0]["payload"]["cut_seq"], cut[0]["seq"]);
+
+            let answer = only_object(&s.ok(&["next", "s", "--no-cleanup"]));
+            assert!(answer.get("tail_cut").is_none(), "{answer}");
+        }
+    }
+}
+
+/// The run keeps its path until every mark in its log was shown, so the tick
+/// that lifts more than one names each.
+#[test]
+fn a_tick_names_every_mark_it_lifts() {
+    let s = Session::new(false);
+    let mut after = Vec::new();
+    for _ in 0..2 {
+        after.push(seq_of_last(&s.log()));
+        s.end_in(HALF);
+        s.ok(&["session", "flush", "s"]);
+    }
+    let out = s.ok(&["next", "s", "--no-cleanup"]);
+    for seq in &after {
+        let said = stderr(&out);
+        assert!(said.contains(&format!("seq {seq} ")), "{said}");
+    }
+    let answer = only_object(&out);
+    assert_eq!(answer["tail_cut"]["after_seq"], after[1], "{answer}");
+    let named: Vec<u64> = answer["tail_cuts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cut| cut["after_seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(named, after, "{answer}");
+    assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 2);
+}
+
+/// A tick that answers with an error showed nothing, so the mark stays.
+#[test]
+fn a_tick_that_fails_does_not_lift() {
+    let s = Session::new(false);
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+    let out = s.koto(&["next", "s", "--no-cleanup", "--to", "nowhere"]);
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(of_type(&s.log(), "log_tail_seen").is_empty());
+}
+
+/// A tick whose own command leaves the unfinished line cuts it with its next
+/// event. Its answer was about the log as it found it, so the mark stays, and
+/// the run with it, until the next `koto next` shows it.
+#[test]
+fn a_tick_that_cuts_in_its_own_middle_does_not_lift() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        s.ok(&["cancel", "s"]);
+        let ws = &s.f.host.ws;
+        let log = Fixture::session_dir_on(&s.f.host, "m").join("koto-m.state.jsonl");
+        std::fs::write(ws.join("half"), HALF).unwrap();
+        std::fs::write(
+            ws.join("tear.sh"),
+            format!(
+                "test -e torn && exit 0\ntouch torn\ncat half >> '{}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(ws.join("tear.md"), TEARS_ITS_LOG).unwrap();
+        s.ok(&["init", "m", "--template", "tear.md"]);
+
+        // It finishes the run, and nothing asks to keep it.
+        let answer = only_object(&s.ok(&["next", "m"]));
+        assert_eq!(answer["action"], "done", "{answer}");
+        assert!(answer.get("tail_cut").is_none(), "{answer}");
+        assert_eq!(answer["retention"]["reason"], "tail_cut", "{answer}");
+        let cut = of_type(&s.log_of("m"), "log_tail_cut");
+        assert_eq!(cut.len(), 1);
+        assert!(of_type(&s.log_of("m"), "log_tail_seen").is_empty());
+        s.assert_needed();
+
+        let answer = only_object(&s.ok(&["next", "m", "--no-cleanup"]));
+        assert_eq!(
+            answer["tail_cut"]["after_seq"], cut[0]["payload"]["after_seq"],
+            "{answer}"
+        );
+        assert_eq!(of_type(&s.log_of("m"), "log_tail_seen").len(), 1);
+        s.assert_not_needed();
+    }
+}
+
+const TEARS_ITS_LOG: &str = r#"---
+name: tear
+version: "1.0"
+initial_state: work
+states:
+  work:
+    gates:
+      tear:
+        type: command
+        command: sh tear.sh
+    transitions:
+      - target: done
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+"#;
+
 #[test]
 fn a_mark_keeps_the_path_when_the_owner_has_ended() {
     let s = finished(false, true);
@@ -233,7 +372,15 @@ fn a_replaced_runs_mark_moves_to_its_successor() {
         Some(2)
     );
     assert!(of_type(&s.log(), "log_tail_seen").is_empty());
-    s.assert_not_needed();
+    // What koto says of a path with a replaced session in it, mark or none.
+    let out = s.needed();
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    assert!(out.stdout.is_empty(), "{}", describe(&out));
+    assert!(
+        stderr(&out).contains("the session was replaced"),
+        "{}",
+        describe(&out)
+    );
 }
 
 /// A replace that was killed while it wrote the seal closed nothing: the run

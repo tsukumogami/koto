@@ -474,6 +474,10 @@ Body text.
                 "log_tail_cut",
                 r#"{"seq":1,"timestamp":"2024-01-01T00:00:00Z","type":"log_tail_cut","payload":{"bytes":12}}"#,
             ),
+            (
+                "log_tail_seen",
+                r#"{"seq":1,"timestamp":"2024-01-01T00:00:00Z","type":"log_tail_seen","payload":{}}"#,
+            ),
         ] {
             let log = write_temp(&format!("{}\n{}\n", anchored_header_line(), malformed));
             let result = validate_feed_with_spec(log.path().to_str().unwrap(), &shipped_spec());

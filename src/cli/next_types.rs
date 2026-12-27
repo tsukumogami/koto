@@ -784,6 +784,12 @@ pub enum RetentionReason {
     /// or this host's with part of the bucket's, are kept. A later
     /// `koto session cleanup` removes it.
     RemovalUnconfirmed,
+    /// The session's log is missing a piece
+    /// (`crate::session::lost_piece`): this answer is the first to show it,
+    /// or the tick itself cut it off and hasn't shown it. Kept so the
+    /// session can still be looked at. Checked last of what this host knows,
+    /// before the bucket is asked.
+    TailCut,
 }
 
 impl RetentionReason {
@@ -808,6 +814,7 @@ impl RetentionReason {
             RetentionReason::OrphanedCopy => "orphaned_copy",
             RetentionReason::OwedCopy => "owed_copy",
             RetentionReason::RemovalUnconfirmed => "removal_unconfirmed",
+            RetentionReason::TailCut => "tail_cut",
         }
     }
 }

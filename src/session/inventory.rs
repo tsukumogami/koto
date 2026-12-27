@@ -56,6 +56,11 @@ pub struct Inspection {
     /// cancel. `None` while it runs or can't be read. Unlike
     /// `finished_at`, a later read or context write doesn't move it.
     pub stopped_at: Option<String>,
+    /// Whether the log is missing a piece no `koto next` has shown: it ends
+    /// in an unfinished line, or holds the mark of one that was cut off.
+    /// False for a session that can't be read, and for one that was
+    /// superseded or replaced, whose successor carries the mark.
+    pub missing_piece: bool,
 }
 
 /// Compiled templates read so far, by path. A template that fails to read
@@ -200,6 +205,7 @@ fn read_session(
         failure: false,
         finished_at: None,
         stopped_at: None,
+        missing_piece: false,
     };
 
     let session_dir = base.join(name);
@@ -238,6 +244,7 @@ fn read_session(
 
     let (status, stopped_at) = status_of(&events, template_state.is_some_and(|s| s.terminal));
     let failure = status == SessionStatus::Terminal && template_state.is_some_and(|s| s.failure);
+    let missing_piece = crate::session::lost_piece::missing(&events, stop, &state_path);
 
     (
         Inspection {
@@ -246,6 +253,7 @@ fn read_session(
             failure,
             finished_at,
             stopped_at,
+            missing_piece,
         },
         Some(fields),
         Some((events, stop)),

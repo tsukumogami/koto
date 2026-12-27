@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engine::context_assign::outstanding_assignments;
 use crate::engine::errors::EngineError;
-use crate::engine::persistence::{parse_header_bytes, parse_state_log};
+use crate::engine::persistence::{parse_header_bytes, parse_state_log_and_tail};
 use crate::engine::types::{
     Event, StateFileHeader, PENDING_SCHEMA_VERSION, REPLACE_PENDING_MESSAGE,
 };
@@ -640,18 +640,28 @@ pub fn read_session_events(
     id: &str,
 ) -> Result<(StateFileHeader, Vec<Event>), SessionReadError> {
     read_session_events_capped(source, id, STATE_LOG_READ_CAP)
-        .map(|(header, events, _)| (header, events))
+        .map(|read| (read.header, read.events))
+}
+
+/// A session's log, as [`read_session_events_capped`] read it.
+pub(crate) struct CappedLog {
+    pub header: StateFileHeader,
+    pub events: Vec<Event>,
+    /// Whether the last line isn't an event and was dropped.
+    pub tail_dropped: bool,
+    /// The log's length in bytes.
+    pub len: u64,
 }
 
 /// [`read_session_events`] with a cap of `cap` bytes, at most
-/// [`STATE_LOG_READ_CAP`], and the log's length in bytes. A log over the
+/// [`STATE_LOG_READ_CAP`], and what else the read learned. A log over the
 /// cap is refused as [`SessionReadCategory::TooLarge`] at the `fstat`,
 /// before any of it is read.
 pub(crate) fn read_session_events_capped(
     source: &dyn SessionSource,
     id: &str,
     cap: u64,
-) -> Result<(StateFileHeader, Vec<Event>, u64), SessionReadError> {
+) -> Result<CappedLog, SessionReadError> {
     let path = source.session_dir(id).join(state_file_name(id));
     let refuse = |category| SessionReadError {
         category,
@@ -666,8 +676,14 @@ pub(crate) fn read_session_events_capped(
         },
     )
     .map_err(|e| refuse(log_read_category(&e)))?;
-    let (header, events) = parse_state_log(&bytes).map_err(|e| refuse(log_parse_category(&e)))?;
-    Ok((header, events, bytes.len() as u64))
+    let (header, events, tail_dropped) =
+        parse_state_log_and_tail(&bytes).map_err(|e| refuse(log_parse_category(&e)))?;
+    Ok(CappedLog {
+        header,
+        events,
+        tail_dropped,
+        len: bytes.len() as u64,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -854,6 +870,7 @@ pub fn read_context(session_dir: &Path, key: &str, events: Option<&[Event]>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::persistence::parse_state_log;
     use crate::koto_root::resolve_koto_root;
     use std::ffi::OsString;
 
