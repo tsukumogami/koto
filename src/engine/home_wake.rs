@@ -237,7 +237,8 @@ impl HomeWake {
     }
 
     /// A copy of a question, or of a change to one, was created in
-    /// `receiver`, carried up from `from` when that is given. `here` says
+    /// `receiver`, handed on by `from` when that is given: the session it was
+    /// carried up from, or the one `receiver` replaced. `here` says
     /// whether the copy is on this host's disk; when it isn't, the id this
     /// host has for the name can be another session's, so none is given.
     pub fn question_copied(&self, receiver: &str, here: bool, from: Option<&str>) {

@@ -621,10 +621,10 @@ A `question` line follows every change to a question: raised, its content
 stored, answered, withdrawn, settled, passed on, carried, or one of these taken
 back, and each copy of these that another session gets, the one above it or a
 successor. The kind is the same for all of them, and only a pass between two
-sessions and a copy carried up name more than the one session. So a line never
-says that a question was answered, or that a person is asked: a pass to or from
-a person has no `from` and no `to`. Ask koto what is so now, for example with
-`koto decisions open --at <session>`.
+sessions and a copy that one session handed on to another name more than the one
+session. So a line never says that a question was answered, or that a person is
+asked: a pass to or from a person has no `from` and no `to`. Ask koto what is so
+now, for example with `koto decisions open --at <session>`.
 
 ### What a reader may rely on
 

@@ -1,10 +1,12 @@
 //! The home wake file's `question` lines: which stored bytes change a
 //! question, and which sessions the line for them names.
 //!
-//! Every key of a question goes through one of two routines, and each tells
-//! this module once it created the key: [`super::store::publish_both`] for a
-//! record and a question's content, [`super::children::put_copy`] for a copy
-//! in another session. A key that was already there changed nothing.
+//! Every key a change to a question creates goes through one of two routines,
+//! and each tells this module once it created the key:
+//! [`super::store::publish_both`] for a record and a question's content,
+//! [`super::children::put_copy`] for a copy in another session. A key that was
+//! already there changed nothing. A pull, an import and `koto session replace`
+//! bring keys in another way and leave no line.
 //!
 //! A line names whose question it is, never who acted on it: an answer, a
 //! withdrawal, a settle and a pass to a person all leave the same line as
