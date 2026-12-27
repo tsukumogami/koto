@@ -42,9 +42,10 @@ Current
 
 Two things changed after this was built. From Claude Code 2.1.339 on the
 executable is compiled ahead of time and holds no source text, so the guard
-can't look at the file shape, the status words (a convention added later) or the
-directory there. It reports them `not checked` with a warning, and the rendered
-smoke check stands in. The hook input is probed in the types published in
+can't look at the file shape, the status words (a convention added later), the
+directory or the session variable there. It reports them `not checked` with a
+warning. The rendered smoke check stands in for a part of that; the guide says
+which. The hook input is probed in the types published in
 `@anthropic-ai/claude-agent-sdk` for the same release, which say what Claude Code
 declares it sends. The recorded release stays one with source text, so pull
 requests check every convention. The sections below describe the first form;
@@ -766,7 +767,8 @@ repository is public.
   nothing koto relies on, producing a red run that needs a maintainer to
   recalibrate.
 - On a release without source text a green weekly run says nothing about the
-  `/workflows` entry; only the smoke check does.
+  `/workflows` entry or the session variable. The smoke check covers one entry
+  with one status; the rest is covered by nothing automatic.
 - Each guard run downloads a package of a few hundred megabytes unpacked.
 - The smoke check depends on a maintainer's machine and login, so it runs only
   as often as maintainers run it.

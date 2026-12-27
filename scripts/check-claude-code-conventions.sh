@@ -9,14 +9,16 @@
 #
 # Up to 2.1.337 the executable holds JavaScript source text, whose string
 # literals and object keys the probes look for. From 2.1.339 on it is compiled
-# ahead of time and holds none, so the file shape, the status words and the
-# directory can't be looked at there. The guard then reports them `not checked`
-# with a warning and still exits 0; it never calls them ok. One thing it can
-# still see there: a file-shape name that stands nowhere in the executable any
-# more, which fails (`gone` in the expectations file). What stands in for
-# them is scripts/smoke-native-workflows-render.sh. A release that has source
-# text and lacks a name fails. The recorded release must have source text, so
-# the run a pull request makes always looks at every convention.
+# ahead of time and holds none, so the file shape, the status words, the
+# directory and the session variable can't be looked at there. The guard then
+# reports them `not checked` with a warning and still exits 0; it never calls
+# them ok. One thing it can still see there: a file-shape name that stands
+# nowhere in the executable any more, which fails (`gone` in the expectations
+# file). Nothing automatic covers the rest there.
+# scripts/smoke-native-workflows-render.sh, run by hand, shows only that one
+# entry with one status is drawn. A release that has source text and lacks a
+# name fails. The recorded release must have source text, so the run a pull
+# request makes always looks at every convention.
 #
 # The SDK version is the one whose `claudeCodeVersion` in the registry names
 # the release, and the downloaded package has to name the same one again.
@@ -50,7 +52,8 @@
 # the evidence first, so the run shows the guard failing on that convention by
 # name. The slugs are file-shape, status-words, directory, session-variable and
 # hook-input.
-# It combines with either source.
+# It combines with either source. On a release where that convention isn't
+# checked it exits 64, since it shows nothing there.
 #
 # --cache-dir <dir> keeps the downloaded tarballs in <dir>, an existing directory
 # outside the repository, under the names npm pack gives them, and nothing else:
@@ -63,14 +66,16 @@
 # --self-test takes no other flag and needs no network: it checks the probes
 # against synthetic evidence built from the expectations file alone, then
 # checks that each convention's demonstration mutation makes that convention
-# fail, and that a token in an unrelated place, an executable without source
-# text and a loss in such an executable each get the answer they should.
+# fail, and that a token in an unrelated place, a name that stands only inside a
+# longer one, an executable without source text and a loss there each get the
+# answer they should.
 #
 # Output: `checking Claude Code <version>` (or `checking Claude Code executable
 # <file>`), then one FAIL line per failing probe and one NOT CHECKED line per
 # convention that couldn't be looked at, then `<convention>: ok`, `FAIL` or
-# `not checked` for each convention, and a `warning:` line when one wasn't
-# checked. In GitHub Actions the warning is an annotation on the run.
+# `not checked` for each convention, and a `warning:` line when none
+# failed but one wasn't checked. In GitHub Actions the warning is an annotation
+# on the run.
 #
 # Exit statuses:
 #   0   every convention that could be checked holds (--self-test: every case
@@ -244,7 +249,7 @@ scan() {
     echo "check-claude-code-conventions: $RELEASE_FILE records $what, which can't be checked in full; record a release whose every convention can be" >&2
     exit 3
   fi
-  warning="$what: a convention reported 'not checked' was not looked at, so this run says nothing about it. scripts/smoke-native-workflows-render.sh stands in for the /workflows entry."
+  warning="$what: a convention reported 'not checked' was not looked at, so this run says nothing about it. docs/guides/native-workflows-verification.md says what else covers it."
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     echo "::warning title=Claude Code conventions not checked::$warning"
   else

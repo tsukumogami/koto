@@ -10,9 +10,10 @@ it, so a hostile file can at worst make a probe pass or fail wrongly.
 
 From 2.1.339 on the executable is compiled ahead of time and holds no
 JavaScript source text. Its names are still there, but stored once each, away
-from the code that uses them, so what stands near an anchor says nothing. A
-convention that needs an anchor in the executable is then `not checked`, never
-`ok`, and fails only when one of the names it lists under `gone` stands nowhere
+from the code that uses them, and one name can be stored as part of a longer
+one. So neither what stands near an anchor nor a name found alone says anything.
+A convention probed in the executable is then `not checked`, never `ok`, and
+fails only when one of the names it lists under `gone` stands nowhere
 in the file. That depends on the source text alone: a release that has it and lacks a
 name fails.
 
@@ -52,11 +53,11 @@ Subcommands:
       synthetic evidence from the expectations alone (each probe's anchor
       followed by its token), requires every convention to pass on it, then
       applies each convention's demonstration mutation in turn and requires
-      that convention to fail. Three planted cases follow: every token in an
-      unrelated place has to fail its probe; an executable without source text
-      has to leave the anchored conventions not checked; and on that same
-      executable a lost session variable, and each lost name a convention lists
-      under `gone`, still has to fail. Exits 1 when any
+      that convention to fail. Planted cases follow: every token in an unrelated
+      place has to fail its probe, and so does a name without an anchor that
+      stands only inside a longer one; an executable without source text has to
+      leave its conventions not checked, while each lost name one of them lists
+      under `gone`, and a loss in the types, still has to fail. Exits 1 when any
       of those doesn't hold, so a probe or a demonstration that no longer
       catches anything fails here before it can pass a real release silently.
 
@@ -104,9 +105,11 @@ SLUG_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 # A probe with no anchor passes on the token appearing anywhere, so the token
 # has to be distinctive on its own (CLAUDE_CODE_SESSION_ID is 22 bytes).
 MIN_UNANCHORED_TOKEN = 12
-MAX_WINDOW = 1_000_000
+# The widest window a probe may have. It is the widest one in use, so a window
+# can't be widened past it without a change here that a reviewer sees.
+MAX_WINDOW = 1_000
 # The farthest a block's end is looked for. BaseHookInput, the longest one
-# probed, is 2,217 bytes in the 2.1.358 types.
+# probed, is about 2,200 bytes in the 2.1.358 types.
 MAX_BLOCK = 100_000
 # Whether an executable holds JavaScript source text: minified source is full
 # of arrow functions with a body. Measured: 23,557 in 2.1.316 and 28,876 in
@@ -417,7 +420,10 @@ def evaluate(m, probe, anchor_cache):
     token = probe["token"].encode()
     anchor = probe.get("anchor")
     if anchor is None:
-        return None if m.find(token) != -1 else "not_found"
+        # The name has to stand by itself: CLAUDE_CODE_SESSION_ID is also the
+        # beginning of CLAUDE_CODE_SESSION_IDENTITY_TOKEN.
+        alone = rb"(?<![A-Za-z0-9_])" + re.escape(token) + rb"(?![A-Za-z0-9_])"
+        return None if re.search(alone, m) else "not_found"
     if anchor not in anchor_cache:
         anchor_cache[anchor] = find_all(m, anchor.encode(), MAX_ANCHOR_HITS)
     hits = anchor_cache[anchor]
@@ -507,9 +513,8 @@ def check(data, evidence):
     name, result) pair per convention, in file order. Every convention is
     evaluated, so one break never hides another.
 
-    An anchored probe in an executable without source text is not evaluated,
-    whether it would pass or not: neither answer would mean anything. A probe
-    without an anchor needs no source text and is always evaluated.
+    A probe in an executable without source text is not evaluated, whether it
+    would pass or not: neither answer would mean anything.
     """
     caches = {kind: {} for kind in evidence}
     source_text = EXECUTABLE in evidence and has_source_text(evidence[EXECUTABLE])
@@ -526,7 +531,7 @@ def check(data, evidence):
         skipped = False
         reported_anchors = set()
         for probe in conv["probes"]:
-            if kind == EXECUTABLE and probe.get("anchor") is not None and not source_text:
+            if kind == EXECUTABLE and not source_text:
                 skipped = True
                 continue
             reason = evaluate(evidence[kind], probe, caches[kind])
@@ -577,8 +582,7 @@ def synthetic_evidence(data, source_text=True, unrelated=False):
     parts = {kind: [] for kind in SOURCES}
     if source_text:
         parts[EXECUTABLE].append(SOURCE_MARK * MIN_SOURCE_MARKS)
-    windows = [p.get("window", 0) for c in data["conventions"] for p in c["probes"]]
-    gap = b"~" * (max(windows) + 1) if unrelated else b""
+    gap = b"~" * (MAX_WINDOW + 1) if unrelated else b""
     for conv in data["conventions"]:
         for probe in conv["probes"]:
             token = probe["token"].encode()
@@ -634,14 +638,28 @@ def self_test(data):
     passed = [want for want in anchored if not any(line.startswith(want) for line in lines)]
     expect(not passed, "every token in an unrelated place: each probe FAIL, as expected", passed)
 
-    # No source text: not checked where an anchor is needed, though every
-    # anchor and token is there, and unchanged everywhere else.
+    # A name without an anchor that stands only inside a longer one.
+    for conv in data["conventions"]:
+        for probe in conv["probes"]:
+            if probe.get("anchor") is None:
+                token = probe["token"].encode()
+                buf = base[conv["source"]].replace(token, token + b"ENTITY")
+                lines, results = check(data, {**base, conv["source"]: buf})
+                expect(
+                    dict(results)[conv["name"]] == FAILED,
+                    "%s only inside a longer name: %s FAIL, as expected"
+                    % (probe["item"], conv["name"]),
+                    lines,
+                )
+
+    # No source text: not checked in the executable, though every anchor and
+    # token is there, and unchanged in the types.
     compiled = synthetic_evidence(data, source_text=False)
     lines, results = check(data, compiled)
     needs_text = {
         conv["name"]
         for conv in data["conventions"]
-        if conv["source"] == EXECUTABLE and any(p.get("anchor") for p in conv["probes"])
+        if conv["source"] == EXECUTABLE
     }
     expect(
         all(r == (NOT_CHECKED if name in needs_text else OK) for name, r in results),
@@ -660,7 +678,7 @@ def self_test(data):
                 lines,
             )
 
-    # A loss that needs no source text to be seen still fails there.
+    # A loss in the types still fails there.
     for conv in data["conventions"]:
         if conv["name"] not in needs_text:
             lines, results = altered(compiled, conv)

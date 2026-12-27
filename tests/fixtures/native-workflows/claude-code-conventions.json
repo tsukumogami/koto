@@ -12,7 +12,7 @@
       "demo": {"from": "workflowName", "to": "workflowNamX"},
       "gone": {
         "names": ["workflowName", "phaseIndex", "promptPreview", "resultPreview"],
-        "why": "Without source text, one of these that stands nowhere in the executable is gone. In 2.1.339, 2.1.347 and 2.1.358 each has an entry of its own there. Left out: phaseTitle, workflowProgress, workflow_agent and workflow_phase, which stand only inside longer names (phaseTitles, say), and the other names, common words that stand there many times for other uses."
+        "why": "Without source text, one of these that stands nowhere in the executable is gone. In 2.1.339, 2.1.347 and 2.1.358 each has an entry of its own there. Left out: phaseTitle, workflowProgress, workflow_agent and workflow_phase, which stand only inside longer names (phaseTitles, say), and the other names, common words that stand there many times for other uses, as the status words and \"workflows\" do. workflowName also stands in one line of unrelated text, so losing only its own entry wouldn't show."
       },
       "probes": [
         {"item": "workflowName", "anchor": "Failed to parse workflow snapshot", "token": ".workflowName", "window": 1000},

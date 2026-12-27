@@ -78,9 +78,10 @@ never runs them, and searches their bytes for the probes in
 
 A probe is a stable literal (the anchor) and a name (the token) that has to
 appear within a number of bytes on either side of it (the window), or inside the
-block the anchor opens (the end). The session variable has no anchor: the name has to be
-somewhere in the executable. The release checked by default is the one recorded
-in `tests/fixtures/native-workflows/claude-code-release`.
+block the anchor opens (the end). The session variable has no anchor: its name has
+to stand somewhere in the executable by itself, not as part of a longer name such
+as `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`. The release checked by default is the one
+recorded in `tests/fixtures/native-workflows/claude-code-release`.
 
 ### What a pass doesn't say
 
@@ -90,16 +91,29 @@ and types disagree would pass. The guard takes the SDK version whose
 `claudeCodeVersion` in the registry names the release, and fails with exit 2
 when there is none or when the downloaded package names another release.
 
-**`/workflows` can't be looked at in newer releases.** Up to 2.1.337 the
+**Only the hook input can be looked at in newer releases.** Up to 2.1.337 the
 executable holds JavaScript source text. From 2.1.339 on it's compiled ahead of
 time and holds none: the names are still in it, but away from the code that uses
-them, so finding one proves nothing. The guard counts `=>{`, which minified
-source is full of. It takes 1,000 or more as source text; 2.1.316 has 23,557 and
-2.1.337 has 28,876, against 33 to 45 in the compiled releases measured. Without
-source text, the file shape, the status words and the directory are reported
-`not checked`, never `ok`, and the run ends with a warning and exit 0. In CI the
-warning is an annotation on the run's page. `scripts/smoke-native-workflows-render.sh`
-stands in for that part (see "The rendered smoke check" below).
+them, and one can be stored as part of a longer one, so finding a name proves
+nothing. The guard counts `=>{`, which minified source is full of. It takes 1,000
+or more as source text; 2.1.316 has 23,557 and 2.1.337 has 28,876, against 33 to
+45 in the compiled releases measured. Without source text, the file shape, the status words, the directory and the session
+variable are reported `not checked`, never `ok`, and the run ends with a warning
+and exit 0. In CI the warning is an annotation on the run's page.
+
+On such a release this is what else covers them:
+
+| Convention | What covers it |
+|------------|----------------|
+| Directory; file shape: `workflowName` | the rendered smoke check: it shows that one entry is found and drawn |
+| Status words | the smoke check, for the one word its entry has; the others only as far as someone drives a session through them by hand |
+| The other file-shape fields | the four names below, if one is gone; otherwise only a look at the screen by hand |
+| Session variable | only the manual check: its step 1 relies on the variable |
+
+The smoke check is a maintainer's to run, and "Manual (live Claude Code TUI)"
+below is done by hand, so apart from those four names nothing automatic covers
+any of these. Claude Code drops an entry whose status word it doesn't know,
+so a change to a word nobody tried would show only as missing entries.
 
 Whether a release has source text is decided by that count alone, not by the
 probes failing. A release that has it and lacks a name still fails.
@@ -108,9 +122,9 @@ A little of the file shape can still be seen without source text. Four names,
 `workflowName`, `phaseIndex`, `promptPreview` and `resultPreview`, are rare enough
 that one standing nowhere in the executable is gone, and that fails. Finding
 them doesn't count as `ok`. The expectations file lists them under `gone`, with
-why the other names aren't there. The guard fails too if a later build merely
-stores names another way, so check a `gone` failure with the smoke script before
-changing koto.
+why the other names, the status words and `workflows` aren't there. The guard
+fails too if a later build merely stores names another way, so check a `gone`
+failure with the smoke script before changing koto.
 
 ```bash
 scripts/check-claude-code-conventions.sh                       # the recorded release
@@ -145,9 +159,10 @@ the file), 64 a usage error.
 `--self-test` builds synthetic evidence from the expectations file alone,
 checks every convention passes on it, then checks each convention's
 demonstration mutation makes that convention fail. It also puts every token in
-an unrelated place, where each probe has to fail, and takes the source text
-away, where the anchored conventions have to read `not checked` and a lost
-session variable still has to fail. It exits 1 when any of these stops holding.
+an unrelated place, and the session variable inside a longer name, where each
+probe has to fail. Then it takes the source text away: the executable's
+conventions have to read `not checked`, and a `gone` name or a loss in the types
+still has to fail. It exits 1 when any of these stops holding.
 
 `--evidence` takes a Claude Code executable you already have, for iterating on
 probes offline, and `--types` an `sdk.d.ts` to go with it. Without `--types` the

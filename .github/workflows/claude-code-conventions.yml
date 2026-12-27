@@ -2,16 +2,16 @@ name: claude-code-conventions
 
 # Checks a Claude Code release against the five conventions koto depends on, by
 # reading the release's shipped executable and the types published for it,
-# without running either (scripts/check-claude-code-conventions.sh). Pull requests and
-# pushes that touch something those conventions decide check the release
+# without running either (scripts/check-claude-code-conventions.sh). Pull requests
+# and pushes that touch something those conventions decide check the release
 # recorded in tests/fixtures/native-workflows/claude-code-release. A weekly
 # schedule checks the newest release, so one that ships while koto sits still
 # is checked anyway, and a manual dispatch checks the release its `version`
 # input names (or the recorded one when it is empty).
 #
 # A green weekly run doesn't cover everything: the newest releases hold no
-# source text to look in for the /workflows conventions. The run then carries a
-# warning annotation that says so.
+# source text to look in, so only the hook input is checked there. The run then
+# carries a warning annotation that says so.
 #
 # The job runs no build, holds a read-only token and uses no secret, so a
 # fork's pull request that edits the guard or this file has nothing to take,
