@@ -189,7 +189,8 @@ pub(crate) fn append_event_tracked_held(
     payload: &EventPayload,
     timestamp: &str,
 ) -> anyhow::Result<CommitInfo> {
-    held.check(path)?;
+    held.check(path)
+        .map_err(|e| AppendFailed::nothing_written(e.to_string()))?;
     let (seq, prior_log) = append_under_lock::<StateFileHeader>(path, payload, timestamp)?;
     Ok(CommitInfo {
         seq,
@@ -243,13 +244,13 @@ fn append_under_lock<H: LogHeader>(
 fn write_event_line(path: &Path, event: &Event, unterminated: bool) -> anyhow::Result<()> {
     // No `create`: if the log disappeared since it was read, the open fails
     // rather than starting a new, headerless one.
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|e| AppendFailed {
-            left: LogLeft::Appendable,
-            message: format!("failed to open state file {}: {}", path.display(), e),
-        })?;
+    let mut file = OpenOptions::new().append(true).open(path).map_err(|e| {
+        AppendFailed::nothing_written(format!(
+            "failed to open state file {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
     write_event_to(&mut file, event, unterminated).map_err(|e| AppendFailed {
         left: e.left,
         message: format!("failed to write event to {}: {}", path.display(), e),
@@ -280,8 +281,10 @@ fn sync_event_line(file: &std::fs::File) -> std::io::Result<()> {
 pub(crate) enum LogLeft {
     /// Nothing of the event, and a log another append can go on.
     Appendable,
-    /// Nothing of the event: the log ends in a whole line and holds one that
-    /// can't be read, so every append is refused.
+    /// Nothing of the event, and a second append may be refused too: the log
+    /// holds a line that can't be read, or its last line holds two events and
+    /// the write that splits it failed. That write may have stopped part way,
+    /// so this doesn't say that the log ends in a newline.
     Unappendable,
     /// A last line that isn't whole, which refuses every later append: part
     /// of this event, or what an earlier writer left.
@@ -307,6 +310,16 @@ impl LogLeft {
 pub(crate) struct AppendFailed {
     pub(crate) left: LogLeft,
     message: String,
+}
+
+impl AppendFailed {
+    /// A failure that comes before anything is written to the log.
+    fn nothing_written(message: String) -> Self {
+        AppendFailed {
+            left: LogLeft::Appendable,
+            message,
+        }
+    }
 }
 
 impl std::fmt::Display for AppendFailed {
@@ -344,10 +357,8 @@ fn write_event_to(
     event: &Event,
     unterminated: bool,
 ) -> Result<(), AppendFailed> {
-    let line = crate::engine::step_home::event_line(event).map_err(|e| AppendFailed {
-        left: LogLeft::Appendable,
-        message: format!("failed to serialize event: {}", e),
-    })?;
+    let line = crate::engine::step_home::event_line(event)
+        .map_err(|e| AppendFailed::nothing_written(format!("failed to serialize event: {}", e)))?;
     let mut buf = String::with_capacity(line.len() + 2);
     if unterminated {
         buf.push('\n');
@@ -1644,8 +1655,9 @@ fn prepare_append<H: LogHeader>(path: &Path) -> anyhow::Result<AppendTail> {
 }
 
 /// The read [`prepare_append`] starts with: the log's text, or an error
-/// naming a log that doesn't exist. Bytes that aren't UTF-8 refuse every
-/// append, so their error is an [`AppendFailed`].
+/// naming a log that doesn't exist. Each error is an [`AppendFailed`]: bytes
+/// that aren't UTF-8 refuse every append, and any other failure says nothing
+/// about the next one.
 fn read_for_append(path: &Path) -> anyhow::Result<String> {
     match std::fs::read(path) {
         Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
@@ -1658,15 +1670,19 @@ fn read_for_append(path: &Path) -> anyhow::Result<String> {
             }
             .into()
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(anyhow::anyhow!(
-            "state file {} does not exist, so nothing was appended; a session's log is written when the session is created, never by an append",
-            path.display()
-        )),
-        Err(e) => Err(anyhow::anyhow!(
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(AppendFailed::nothing_written(format!(
+                "state file {} does not exist, so nothing was appended; a session's log is written when the session is created, never by an append",
+                path.display()
+            ))
+            .into())
+        }
+        Err(e) => Err(AppendFailed::nothing_written(format!(
             "failed to read state file {}: {}",
             path.display(),
             e
-        )),
+        ))
+        .into()),
     }
 }
 

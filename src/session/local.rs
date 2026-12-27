@@ -1505,12 +1505,8 @@ fn commit_context_add(
     let held = persistence::hold_log_lock(path, wait)?;
     persistence::read_header(path)?;
     store_write()?;
-    persistence::append_event_tracked_held(&held, path, event, timestamp).map_err(|e| {
-        if super::cloud::refused_before_append(&e) {
-            return e;
-        }
-        super::context_event::ContextEventFailed::wrap(id, event, e)
-    })
+    persistence::append_event_tracked_held(&held, path, event, timestamp)
+        .map_err(|e| super::context_event::ContextEventFailed::wrap(id, event, e))
 }
 
 /// The manifest locks each thread of this process holds, by the lock file's
