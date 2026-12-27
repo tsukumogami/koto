@@ -566,7 +566,16 @@ Context keys are compared one at a time when they're read. When this host's copy
 
 ### When a late write went up after another machine's
 
-Say another machine wrote last, and this one then writes with `--offline` or during an outage. The late write still goes up, with the next command or with `koto session flush`. The flush exits 0, which only means that this machine owes the bucket nothing. This machine's next online write or tick exits 3 with `session_conflict`, and so does every one after it until `koto session resolve`. The same happens when another machine writes while a write or a resolve of this one is on its way. A machine that works on a session alone doesn't see it.
+Say another machine wrote last, and this one then writes with `--offline` or during an outage. What happens when the late write goes up depends on what this machine had read before it wrote. The message on stderr tells the two cases apart, and they need different things from you:
+
+- "The version numbers don't say which side is newer": this machine's log had everything the other's has. See [the first case](#the-logs-agree).
+- "has diverged between this host's log (... events ...) and the bucket's copy": each log has something the other lacks. This is what you get when this machine hadn't read the other's writes. See [the second case](#each-log-has-something-the-other-lacks).
+
+A machine that works on a session alone sees neither.
+
+#### The logs agree
+
+This machine had read something from the session after the other one's last write. One read is enough to bring the other's log here. The late write goes up with the next command or with `koto session flush`, and the flush exits 0, which only means that this machine owes the bucket nothing. This machine's next online write or tick exits 3 with `session_conflict`, and so does every one after it until `koto session resolve`. The same happens when another machine writes while a write or a resolve of this one is on its way.
 
 ```
 session conflict: another machine wrote to this session before a write of this machine had fully reached the bucket. koto stopped here so that nothing more is overwritten unnoticed. Of a context key that both wrote, the bucket has only the value that arrived last. The version numbers don't say which side is newer: local version 6 (machine a1b2c3), remote version 6 (machine a1b2c3)
@@ -574,12 +583,33 @@ session conflict: another machine wrote to this session before a write of this m
 
 The two numbers, and the two machines, can be the same here: the record in the bucket is then this machine's own, sent over the other's. Reading the other machine's values, before or after, doesn't prevent the conflict or clear it, since koto can't tell from the version record what was read. What to do:
 
-1. Run `koto context list <name>`, then `koto context get <name> <key>` for each key. That brings the other machine's values here. For a key both machines wrote, you get the value the bucket has now; the other one is gone from the bucket.
-2. If a key has the wrong one of two values, find the right one, for example on the machine that wrote it.
-3. Run `koto session resolve <name> --keep local`. This machine's copy, with what you just read, becomes the bucket's.
-4. If you had to correct a value, add that key again.
+1. Leave the session alone on the other machines until you're done.
+2. Run `koto session flush <name>`. If it exits 3 with the other message, about the diverged log, stop here: the second case applies. When it exits 0, the bucket has all of this machine's log.
+3. Run `koto context list <name>`, then `koto context get <name> <key>` for each key. That brings the other machine's log and values here. For a key both machines wrote, you get the value the bucket has now; the other one is gone from the bucket.
+4. If a key has the wrong one of two values, find the right one, for example in the file it was added from.
+5. Run `koto session resolve <name> --keep local`. This machine's copy, with what you just read, becomes the bucket's.
+6. If you had to correct a value, add that key again.
 
 `--keep remote` takes the bucket's copy instead and drops what only this machine has.
+
+#### Each log has something the other lacks
+
+Here the flush itself exits 3 with `session_conflict`, and so does any other command that sends the late write. The message says that nothing was overwritten, but that holds for the log only. The late write's context keys, and this machine's list of keys, went up before the logs were compared. So in the bucket:
+
+- a key both machines wrote has this machine's value, and the other one is gone;
+- a key only the other machine wrote can be missing from the list, so other machines don't find it, although its content is still there.
+
+Neither side of the resolve undoes that. What each one drops for good is the rest of the other log:
+
+- `--keep local` drops every event only the bucket's log has: the other machine's ticks and evidence, so the run goes back to where this machine last saw it.
+- `--keep remote` drops every event only this machine's log has, its own ticks and evidence included, and the late write's `context_added` event.
+
+There is no side that's right in general. Leave the session alone on both machines apart from these steps:
+
+1. Run `koto status <name>` on both machines and compare how far each got.
+2. On the other machine, run `koto context list <name>`. It still lists the keys it wrote, and `koto context get <name> <key> --to-file <path>` saves them.
+3. Resolve on this machine, with the side whose ticks have to stay.
+4. Run `koto context list <name>` here and compare it with the list from step 2. Add every missing key again, and every key that has the wrong one of two values.
 
 ## Config reference
 

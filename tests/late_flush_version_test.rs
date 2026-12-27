@@ -1149,6 +1149,69 @@ fn reading_the_keys_before_keeping_this_side_keeps_both_hosts_writes() {
     hosts.add(&hosts.a, "other.md", "first");
 }
 
+/// The other conflict, which main has in the same way: `a` writes late without
+/// having read anything `b` wrote, so each log has an event the other lacks.
+/// The flush is refused, but `a`'s key and its list are in the bucket by then:
+/// `b`'s value of that key is gone there, and `b`'s other key is off the list.
+/// Neither side of the resolve undoes that. `--keep local` also drops `b`'s
+/// events, its tick among them.
+#[test]
+fn a_late_write_beside_an_unread_one_is_the_conflict_of_the_two_logs() {
+    for keep in ["local", "remote"] {
+        for held in [Held::Offline, Held::Unreachable] {
+            println!("{keep}, {held:?}");
+            let hosts = Hosts::new();
+            hosts.ok(&hosts.b, &["session", "resolve", "s", "--keep", "local"]);
+            hosts.add(&hosts.b, "k.md", "from b");
+            hosts.add(&hosts.b, "b.md", "from b");
+            let ticked = hosts.tick(&hosts.b);
+            assert!(ticked.status.success(), "{}", describe(&ticked));
+            let theirs = hosts.bucket_version();
+            hosts.a_writes_unsent(held);
+
+            let out = hosts.run(&hosts.a, FLUSH);
+            refused_with(&out, "session_conflict");
+            let told = String::from_utf8_lossy(&out.stderr);
+            assert!(told.contains("has diverged between this host's log"));
+            assert!(!told.contains("which side is newer"), "{told}");
+            assert_eq!(hosts.bucket_version(), theirs, "no record went up");
+            assert_eq!(hosts.object("k.md"), "from a", "the key did");
+
+            hosts.ok(&hosts.a, &["session", "resolve", "s", "--keep", keep]);
+            assert_eq!(hosts.a.owed(), []);
+            let log = hosts.s3.object(&hosts.at("koto-s.state.jsonl")).unwrap();
+            let log = String::from_utf8(log).unwrap();
+            assert_eq!(
+                log.contains("evidence_submitted"),
+                keep == "remote",
+                "{log}"
+            );
+            let fresh = hosts.new_host("d");
+            hosts.read(&fresh, "k.md");
+            let copy = std::fs::read_to_string(fresh.session().join("ctx/k.md"));
+            assert_eq!(copy.unwrap(), "from a");
+            let listed = |host: &Host| {
+                let out = hosts.ok(host, &["context", "list", "s"]);
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            assert!(!listed(&fresh).contains("b.md"), "{}", listed(&fresh));
+            assert_eq!(hosts.object("b.md"), "from b", "only the list lacks it");
+            // The host that wrote it still reads it.
+            let read = hosts.ok(&hosts.b, &["context", "get", "s", "b.md"]);
+            assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "from b");
+
+            // What's missing or wrong is added again.
+            hosts.add(&hosts.a, "b.md", "from b");
+            hosts.add(&hosts.a, "k.md", "from b");
+            let fresh = hosts.new_host("f");
+            for key in ["k.md", "b.md"] {
+                let read = hosts.ok(&fresh, &["context", "get", "s", key]);
+                assert_eq!(String::from_utf8_lossy(&read.stdout).trim(), "from b");
+            }
+        }
+    }
+}
+
 /// A flush leaves a record it can't read alone and names the way out, which
 /// works for either side.
 #[test]

@@ -503,8 +503,15 @@ the record. So another host's key and record can be in the bucket while the log
 there is still this host's, and a log that did arrive says nothing about a key
 sent without one. The price is a conflict for a host that did read the other's
 write before its own late one went up. A write sent at once meets the same
-conflict. An owed context key is still sent before any version check, as
-before.
+conflict.
+
+All this is about a host that had the other's log when it wrote. One that
+hadn't has an event the bucket's log lacks, and the other way round, so its
+flush ends in the `session conflict` about the diverged logs and no version
+record goes up. An owed context key is still sent before any check, and the key
+list with it. So the other host's value of that key is replaced by then and its
+other keys can be off the list, and neither side of `koto session resolve`
+undoes that. It was so before this change.
 
 ### Decision 6: Removal order and checks that couldn't finish
 
