@@ -1307,14 +1307,18 @@ pub(super) fn build(
     })
 }
 
+/// An event of the successor's log as its line. A step, as the
+/// `session_absorbed` event is, names the koto home it was taken in.
 fn event_line(seq: u64, at: &str, kind: &str, payload: Value) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&json!({
+    let event = json!({
         "seq": seq,
         "timestamp": at,
         "type": kind,
         "payload": payload,
-    }))
-    .unwrap();
+    });
+    let mut line = crate::engine::step_home::name_home(event.to_string(), kind, None)
+        .unwrap()
+        .into_bytes();
     line.push(b'\n');
     line
 }

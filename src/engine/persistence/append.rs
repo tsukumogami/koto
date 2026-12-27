@@ -344,7 +344,7 @@ fn write_event_to(
     event: &Event,
     unterminated: bool,
 ) -> Result<(), AppendFailed> {
-    let line = serde_json::to_string(event).map_err(|e| AppendFailed {
+    let line = crate::engine::step_home::event_line(event).map_err(|e| AppendFailed {
         left: LogLeft::Appendable,
         message: format!("failed to serialize event: {}", e),
     })?;

@@ -171,6 +171,14 @@ pub struct MaterializedChild {
     /// nested-batch progress without a recursive `batch_final_view`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subbatch_status: Option<BatchSummary>,
+    /// Why this child is still running although a task it waits on failed
+    /// or was skipped: it holds something its removal would lose, so it
+    /// wasn't replaced with a skip marker ([`kept_for`]). `code` is
+    /// `holds_question`, and the other fields are the ones a refused
+    /// `koto session cleanup` prints, without its `force_command`. Omitted
+    /// when nothing kept the child on this tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Role a [`MaterializedChild`] plays in the batch.
@@ -1067,6 +1075,10 @@ pub fn run_batch_scheduler_with(
     // tick; a child removed for a respawn below drops out of this map and
     // gets a fresh id.
 
+    // Running children this tick would have replaced with a skip marker and
+    // left alone, by task name, each with what it is kept for.
+    let mut kept: HashMap<String, serde_json::Map<String, serde_json::Value>> = HashMap::new();
+
     // Iterate tasks in topological order so a respawn that updates a
     // downstream's upstream outcome propagates within the same tick.
     for name in dag.topological_order.clone() {
@@ -1116,6 +1128,17 @@ pub fn run_batch_scheduler_with(
             // submission for the same task name observes `Some(None)`
             // in `existing_children_snapshot` and defers R8.
             let child_name = registration.name_of(parent_name, &task.name);
+            // A child at work may hold a question somebody still has to
+            // answer. It then stays Running, so the tasks behind it stay
+            // blocked, and nothing about it is stored: the next tick asks
+            // again. A stale skip marker isn't asked about: kept, it would
+            // count as skipped while its task still has to run.
+            if matches!(target, RespawnTarget::SkipMarker) {
+                if let Some(why) = kept_for(backend, &child_name) {
+                    kept.insert(task.name.clone(), why);
+                    continue;
+                }
+            }
             if let Err(e) = backend.cleanup(&child_name) {
                 errored.push(TaskSpawnError::new(
                     &child_name,
@@ -1310,6 +1333,7 @@ pub fn run_batch_scheduler_with(
             ready_to_drive,
             role: child_role,
             subbatch_status,
+            kept: kept.remove(task.name.as_str()),
         });
     }
 
@@ -1629,6 +1653,107 @@ fn sticky_coordinators_from_log(events: &[Event]) -> HashMap<String, ChildRole> 
         .iter()
         .any(|e| matches!(e.payload, EventPayload::SchedulerRan { .. }));
     HashMap::new()
+}
+
+/// What keeps the running child `child` from being replaced with a skip
+/// marker, as [`MaterializedChild::kept`] carries it, or `None` when it
+/// holds nothing: the check `koto session cleanup` refuses by, asked right
+/// before the removal. What can't be read keeps the child too.
+fn kept_for(
+    backend: &dyn SessionBackend,
+    child: &str,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let dir = backend.session_dir(child);
+    let base = dir.parent().unwrap_or(&dir);
+    let orphans = crate::cli::session::question_holds(backend, base, child);
+    if !orphans.refuses() {
+        return None;
+    }
+    let message = kept_message(child, &orphans);
+    let mut why = crate::cli::session::holds_error(child, &orphans, message);
+    // The entry names the child already, and forcing the removal isn't a way
+    // on that a parent's answer should offer.
+    why.remove("session");
+    why.remove("force_command");
+    Some(why)
+}
+
+/// Why `child` wasn't replaced, and what has to happen before it can be.
+fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> String {
+    use crate::decisions::questions::Held;
+    use crate::session::hierarchy::{display_text, sanitize};
+
+    let shown = display_text(child);
+    let why = format!(
+        "child '{shown}' keeps running and wasn't replaced with a skip marker, although a task \
+         it waits on failed or was skipped: {}",
+        crate::cli::session::holds_reasons(orphans)
+    );
+    if orphans.holds.iter().any(|h| h.held == Held::PersonAnswer) {
+        return format!(
+            "{why}. It stays until the child finishes: a person's answer is kept with the \
+             session that holds it"
+        );
+    }
+    let of = |kinds: &[Held]| -> Option<String> {
+        let ids: Vec<String> = orphans
+            .holds
+            .iter()
+            .filter(|h| kinds.contains(&h.held))
+            .map(|h| sanitize(&h.identity))
+            .collect();
+        (!ids.is_empty()).then(|| ids.join(" and "))
+    };
+    let mut once: Vec<String> = Vec::new();
+    if let Some(ids) = of(&[Held::Raised, Held::PassUp]) {
+        let is = if ids.contains(" and ") { "are" } else { "is" };
+        once.push(format!("{ids} {is} answered or withdrawn"));
+    }
+    if let Some(ids) = of(&[Held::Answer]) {
+        // koto reverses a question, never an answer.
+        let what = if ids.contains(" and ") {
+            format!("each of the questions {ids}")
+        } else {
+            format!("the question {ids}")
+        };
+        once.push(format!(
+            "{what} is reversed or the session that asked is removed"
+        ));
+    }
+    if let Some(ids) = of(&[Held::ContinuedAnswer]) {
+        once.push(format!("the session that raised {ids} is removed"));
+    }
+    if let Some(ids) = of(&[Held::ContinuedPassUp]) {
+        once.push(format!(
+            "the session that raised {ids} withdraws it or is removed"
+        ));
+    }
+    if !orphans.unreadable.is_empty() {
+        once.push("those decisions can be read and hold nothing".to_string());
+    }
+    if orphans.copies.keeps() {
+        once.push(orphans.copies.until(child));
+    }
+    let mut text = format!(
+        "{why}. Every koto next of the parent checks again, and the child can be replaced once {}",
+        once.join(", and ")
+    );
+    let takes_over = !orphans.copies.orphaned.is_empty();
+    if takes_over {
+        text.push_str(
+            ". An item the child takes over is its own from then on and has to be closed too",
+        );
+    }
+    // Whatever closes a question holds the session it's recorded in by rules
+    // of its own, so this names no way of closing one: a list would have to
+    // follow every such way there is.
+    if takes_over || of(&[Held::Raised, Held::PassUp, Held::ContinuedPassUp]).is_some() {
+        text.push_str(
+            ". What closes a question can keep the child too when it's recorded in the child \
+             itself: a person's answer then does so until the child finishes, so keep driving it",
+        );
+    }
+    text
 }
 
 /// Which shape to respawn a reclassified child into.
@@ -5029,6 +5154,7 @@ mod tests {
                 ready_to_drive: true,
                 role: Some(ChildRole::Worker),
                 subbatch_status: None,
+                kept: None,
             }],
             errored: vec![],
             warnings: vec![],
@@ -5062,8 +5188,138 @@ mod tests {
         // MaterializedChild.role + subbatch_status serialize correctly.
         let mc0 = &v["materialized_children"][0];
         assert_eq!(mc0["role"], "worker");
-        // subbatch_status: None is omitted.
+        // subbatch_status: None is omitted, and so is kept.
         assert!(mc0.get("subbatch_status").is_none());
+        assert!(mc0.get("kept").is_none());
+    }
+
+    /// The message of a child kept for `holds` and `unreadable`.
+    fn kept_text(
+        holds: &[(crate::decisions::questions::Held, &str)],
+        unreadable: &[&str],
+    ) -> String {
+        use crate::decisions::questions::{Held, Hold, Orphans};
+        let holds = holds
+            .iter()
+            .map(|(held, identity)| Hold {
+                identity: identity.to_string(),
+                held: *held,
+                raiser: "asker".to_string(),
+                answer: (*held == Held::PersonAnswer).then(|| "s/1".to_string()),
+                by: matches!(held, Held::ContinuedAnswer | Held::ContinuedPassUp)
+                    .then(|| "later".to_string()),
+            })
+            .collect();
+        kept_message(
+            "p.B",
+            &Orphans {
+                holds,
+                unreadable: unreadable.iter().map(|u| u.to_string()).collect(),
+                ..Default::default()
+            },
+        )
+    }
+
+    const KEEPS_IN_TURN: &str = ". What closes a question can keep the child too when it's \
+                                 recorded in the child itself: a person's answer then does so \
+                                 until the child finishes, so keep driving it";
+
+    #[test]
+    fn a_kept_childs_message_says_what_ends_each_kind_of_hold() {
+        use crate::decisions::questions::Held;
+        for (held, ends) in [
+            (Held::Raised, "once a/1 is answered or withdrawn"),
+            (Held::PassUp, "once a/1 is answered or withdrawn"),
+            (
+                Held::Answer,
+                "once the question a/1 is reversed or the session that asked is removed",
+            ),
+            (Held::PersonAnswer, "It stays until the child finishes"),
+            (
+                Held::ContinuedAnswer,
+                "once the session that raised a/1 is removed",
+            ),
+            (
+                Held::ContinuedPassUp,
+                "once the session that raised a/1 withdraws it or is removed",
+            ),
+        ] {
+            let text = kept_text(&[(held, "a/1")], &[]);
+            assert!(text.starts_with("child 'p.B' keeps running"), "{text}");
+            assert!(text.contains(ends), "{held:?}: {text}");
+            assert!(!text.contains("--force"), "{text}");
+            // Said wherever closing a question is what frees the child.
+            assert_eq!(
+                text.contains(KEEPS_IN_TURN),
+                matches!(held, Held::Raised | Held::PassUp | Held::ContinuedPassUp),
+                "{held:?}: {text}"
+            );
+            assert!(!text.contains("takes over"), "{held:?}: {text}");
+        }
+        let text = kept_text(&[], &["the decisions of 'p.B' can't be read"]);
+        assert!(
+            text.contains("the decisions of 'p.B' can't be read")
+                && text.ends_with("once those decisions can be read and hold nothing"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_kept_childs_message_names_every_condition_unless_one_never_ends() {
+        use crate::decisions::questions::Held;
+        let text = kept_text(
+            &[
+                (Held::Raised, "a/1"),
+                (Held::Raised, "a/2"),
+                (Held::Answer, "b/1"),
+                (Held::Answer, "b/2"),
+            ],
+            &["c/1 can't be read"],
+        );
+        let ends = format!(
+            "once a/1 and a/2 are answered or withdrawn, and each of the questions b/1 and b/2 is \
+             reversed or the session that asked is removed, and those decisions can be read and \
+             hold nothing{KEEPS_IN_TURN}"
+        );
+        assert!(text.ends_with(&ends), "{text}");
+        // Answering a/1 wouldn't free a child that holds a person's answer.
+        let text = kept_text(&[(Held::Raised, "a/1"), (Held::PersonAnswer, "b/1")], &[]);
+        assert!(text.contains("until the child finishes"), "{text}");
+        assert!(!text.contains("answered or withdrawn"), "{text}");
+    }
+
+    /// Taking over a removed child's item doesn't free the child: the item is
+    /// then its own open one.
+    #[test]
+    fn a_kept_childs_message_says_what_taking_over_an_item_does() {
+        use crate::decisions::children::orphaned::{HeldCopies, Orphaned};
+        use crate::decisions::questions::Orphans;
+        let copies = HeldCopies {
+            orphaned: vec![Orphaned {
+                identity: "gone/1".to_string(),
+                what: "question",
+                child: "p.B.x".to_string(),
+                child_prefix: String::new(),
+            }],
+            ..HeldCopies::EMPTY
+        };
+        let text = kept_message(
+            "p.B",
+            &Orphans {
+                copies,
+                ..Default::default()
+            },
+        );
+        assert!(
+            text.contains("koto decisions inherit gone/1 --in p.B")
+                && text.contains("koto decisions dismiss gone/1 --in p.B"),
+            "{text}"
+        );
+        let ends = format!(
+            ". An item the child takes over is its own from then on and has to be closed \
+             too{KEEPS_IN_TURN}"
+        );
+        assert!(text.ends_with(&ends), "{text}");
     }
 
     #[test]

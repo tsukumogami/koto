@@ -414,8 +414,35 @@ sweep of descendants keeps a child holding a person's verified answer, but
 it still removes a child holding the answer in effect, or a pass-up, for a
 question raised outside the parent's subtree, and that question then reads
 open again. Nor do these check for questions: the rollback that removes
-sessions koto has just created, the respawn of batch and retry children,
-and the removal of a migrated source.
+sessions koto has just created, the replacement of a batch child's skip
+marker, by `retry_failed` or once its task can run after all, and the removal
+of a migrated source. A failed child that `retry_failed` runs again isn't
+removed: it goes back to its first state and keeps its questions.
+
+**A running batch child.** When a task a running child waits on fails or is
+skipped, the parent's next tick replaces the child with a skip marker. It
+first makes the check `koto session cleanup` makes (below), against the
+sessions on this host. A child that holds something, or whose decisions can't
+be read, keeps running and nothing of it changes; the tasks behind it stay
+blocked and the parent's gate keeps waiting. Its entry in
+`scheduler.materialized_children` then has a `kept` object that names the
+question and says what has to happen first. Every `koto next` of the parent
+checks again and replaces the child once nothing holds it. A child holding a
+person's verified answer stays until it finishes, so it has to be driven on.
+So answering the question a child is kept for doesn't free it when the answer is
+recorded in the child itself. `koto decisions answer --program` does that for a
+question the child raised, and `--in <child>` for one it passed up. To free the
+child, record the answer in another session, with `--in <that session>`.
+A cancelled child that holds a person's answer can't be driven on: `koto next`
+refuses it, the parent goes on counting it as running, and the batch doesn't
+end. Cancel the parent then and start a new one under another name with the same
+tasks; the answer stays in the child. `koto session cleanup <child> --force`
+loses the answer, and the batch still doesn't end. A child
+kept for an answer it gave to another session's question goes once that question
+is reversed or the session that asked is removed; the answer itself can't be
+reversed. The check looks at what the child itself holds: a child that is a batch
+parent is replaced even when one of its own children holds a question. A pin
+doesn't keep a running batch child.
 
 **Removing one by hand.** `koto session cleanup <name>` refuses a session an
 open question depends on: one that raised an open question, holds the answer
@@ -453,11 +480,11 @@ koto refuses when it can't tell, too. If the session's own decisions can't
 be read, or a question one of its answers or pass-ups points at can't be read
 in the raiser's session, cleanup and `cancel --cleanup` refuse without
 `--force` with the same code, and the message names what couldn't be read.
-Only these explicit removals, and the same-name replace below, refuse on
-data they can't read. The removals that go by rule (the terminal tick,
-`koto session prune` and `koto workspace prune`) judge a session whose
-question file doesn't parse as holding nothing, so they don't keep it for
-its questions.
+Only these explicit removals, the same-name replace below and the replacement
+of a running batch child (above) keep a session whose data they can't read.
+The removals that go by rule (the terminal tick, `koto session prune` and
+`koto workspace prune`) judge a session whose question file doesn't parse as
+holding nothing, so they don't keep it for its questions.
 
 ```bash
 koto session cleanup A --force
