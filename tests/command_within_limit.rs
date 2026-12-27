@@ -31,14 +31,15 @@ use std::time::{Duration, Instant};
 /// `cargo test`, which gives them one process.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Shell that waits for the file `$1`, for about twenty seconds at most.
+/// Shell that waits for the file `$1`, for about ten seconds at most.
 const AWAIT: &str = "await() { i=0; while [ ! -e $1 ] && [ $i -lt 500 ]; do \
                      sleep 0.02; i=$((i+1)); done; }; ";
 
 /// A directory for one test's processes. Shell that runs in it has:
 ///
 /// - `sh $STAY <name>`: a process that writes its pid to `<name>.pid` and
-///   then sleeps for [`Processes::life`];
+///   then sleeps for [`Processes::life`], which it takes from its own file
+///   name, so the command line holds that number from the start;
 /// - `$AWAY <command>`: the command in a session, and so a group, of its own.
 ///   perl does it because macOS has no `setsid` command.
 ///
@@ -259,8 +260,7 @@ fn a_command_that_ends_in_time_gives_what_the_unlimited_one_gives() {
     }
 }
 
-/// A stable criterion's command keeps the gate's own limit, 30 seconds here,
-/// and not the 2 seconds an experimental one is to get.
+/// A stable criterion's command keeps the gate's own limit, 30 seconds here.
 #[test]
 fn a_stable_check_whose_command_takes_three_seconds_is_graded() {
     use decider_session::*;
@@ -294,7 +294,8 @@ mod linux {
 
     impl Processes {
         /// Start `script` below this process, before any limited command.
-        /// `sh -c "$SERVER" $LIFE` in it runs [`SERVER`].
+        /// `sh -c "$SERVER" $LIFE` in it runs [`SERVER`]. The last argument
+        /// only marks the shell's command line as this test's.
         fn start(&mut self, script: &str) {
             let child = Command::new("sh")
                 .args(["-c", &format!("{AWAIT}{script}"), &Self::life()])
@@ -368,6 +369,23 @@ mod linux {
         assert_eq!(p.alive(&["orphan", "left", "main"]), [""; 0]);
         assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
         assert_eq!(exited_child(), Some(0), "nothing waits to be reaped");
+    }
+
+    /// The parent leaves the group and loses its own parent before koto sees
+    /// it, so it's left alone. Its child is still in the group. Three of them,
+    /// since a look can come early enough to see one.
+    #[test]
+    fn a_group_member_below_a_process_left_alone_is_gone() {
+        let mut p = Processes::new();
+        p.start(SERVER);
+        p.pid("early");
+        let (out, _) = p.run(
+            "for i in 1 2 3; do ( ( (trap '' TERM; exec sh $STAY deaf$i) & \
+             exec $AWAY sh $STAY away$i ) & ); done; sh $STAY main",
+            1000,
+        );
+        assert_eq!(p.alive(&["deaf1", "deaf2", "deaf3", "main"]), [""; 0]);
+        assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
     }
 
     /// The starting script exits while the command runs, so koto adopts the

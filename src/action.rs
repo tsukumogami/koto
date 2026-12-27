@@ -685,10 +685,13 @@ pub fn run_shell_command_within(
     limit: Duration,
     env: &CommandEnv,
 ) -> CommandOutput {
+    // The limit counts from here, the first reading of `/proc` included;
+    // `started` below is for the duration that is reported.
     let called = std::time::Instant::now();
     #[cfg(target_os = "linux")]
     let _adopting = Adopting::start();
-    let others = read_processes().map(|all| !below_this_process(&all, |_| true).is_empty());
+    let others =
+        read_processes().map(|all| !below_this_process(&all, Vec::new(), |_| true).is_empty());
 
     let mut cmd = shell_command(command, working_dir, env);
     let started = std::time::Instant::now();
@@ -733,6 +736,7 @@ pub fn run_shell_command_within(
 
     // The last signal to the group is out, so the command's id may go now.
     let status = child.try_wait();
+    processes.read();
     processes.reap();
 
     // Slow looks at `/proc` come out of the readers' time, not on top of it.
@@ -742,6 +746,8 @@ pub fn run_shell_command_within(
     while !streams_ended() && ended.elapsed() < drain {
         std::thread::sleep(LIMIT_POLL.min(drain));
     }
+    // What only the last look killed has had that long to exit.
+    processes.reap();
 
     let (exit_code, failure_kind, note) = match in_time.and_then(|yes| Ok((yes, status?))) {
         Ok((true, Some(status))) => {
@@ -839,9 +845,10 @@ fn has_exited(pid: i32) -> std::io::Result<bool> {
 /// Which of the processes below koto belong to one limited command.
 ///
 /// With nothing below koto before the command, everything there is the
-/// command's. Otherwise a child of koto is the command's only if it is the
-/// command, is in its group, or was seen below it earlier; any other child is
-/// left alone with everything below it. Such a child was there before, or is an
+/// command's. Otherwise what is in the command's group is, with everything
+/// below it, and a child of koto outside that group only if it is the command
+/// or was seen to be the command's earlier; any other child is left alone with
+/// everything below it. Such a child was there before, or is an
 /// orphan koto adopted that may come from one that was, and an orphan of the
 /// command that was never seen below it can outlive the limit that way. A
 /// process that was there before needs no list of its own: it stays below such
@@ -862,12 +869,10 @@ impl CommandProcesses {
     fn read(&mut self) -> Option<Vec<Process>> {
         let others = self.others?;
         let me = std::process::id() as i32;
-        let ours = below_this_process(&read_processes()?, |p| {
-            !others
-                || p.ppid != me
-                || p.pid == self.command
-                || p.pgid == self.command
-                || self.seen.contains(&p.id())
+        let all = read_processes()?;
+        let group = all.iter().filter(|p| p.pgid == self.command);
+        let ours = below_this_process(&all, group.copied().collect(), |p| {
+            !others || p.ppid != me || p.pid == self.command || self.seen.contains(&p.id())
         });
         for p in &ours {
             if !self.seen.contains(&p.id()) {
@@ -904,9 +909,6 @@ impl CommandProcesses {
     /// first and nothing got SIGTERM. What it found counts as still there,
     /// since nobody looks again. So when looks are slow, the answer can be yes
     /// for a process that is gone a moment later.
-    ///
-    /// A process of the group whose parent is an orphan left alone isn't found
-    /// by any look. It gets what the group gets, and no look waits for it.
     fn end(&mut self) -> bool {
         // The first look comes before SIGTERM: a parent that ends on it would
         // leave an orphan nobody had seen.
@@ -944,12 +946,13 @@ impl CommandProcesses {
 
     /// Reap, by pid, the command's processes that koto adopted and that have
     /// exited. Any other child's status is left for its owner.
-    fn reap(&mut self) {
+    fn reap(&self) {
         let me = std::process::id() as i32;
-        for p in self.read().unwrap_or_default() {
-            if p.exited && p.ppid == me {
+        for id in &self.seen {
+            let now = Process::read(id.0);
+            if now.is_some_and(|p| p.id() == *id && p.exited && p.ppid == me) {
                 // SAFETY: waitpid with WNOHANG on one exited child.
-                unsafe { libc::waitpid(p.pid, std::ptr::null_mut(), libc::WNOHANG) };
+                unsafe { libc::waitpid(id.0, std::ptr::null_mut(), libc::WNOHANG) };
             }
         }
     }
@@ -1277,12 +1280,16 @@ fn read_processes() -> Option<Vec<Process>> {
     Some(pids.filter_map(Process::read).collect())
 }
 
-/// The processes below this one by parent links. One that `admit` refuses is
-/// left out with everything below it.
-fn below_this_process(all: &[Process], admit: impl Fn(&Process) -> bool) -> Vec<Process> {
+/// `found`, and the processes below those and below this one by parent links.
+/// One that `admit` refuses is left out with everything below it.
+fn below_this_process(
+    all: &[Process],
+    mut found: Vec<Process>,
+    admit: impl Fn(&Process) -> bool,
+) -> Vec<Process> {
     let me = std::process::id() as i32;
-    let mut found: Vec<Process> = Vec::new();
-    let mut frontier = vec![me];
+    let mut frontier: Vec<i32> = found.iter().map(|p| p.pid).collect();
+    frontier.push(me);
     while let Some(parent) = frontier.pop() {
         for p in all.iter().filter(|p| p.ppid == parent && p.pid != me) {
             if !found.iter().any(|f| f.pid == p.pid) && admit(p) {
@@ -1300,7 +1307,7 @@ fn below_this_process(all: &[Process], admit: impl Fn(&Process) -> bool) -> Vec<
 pub fn descendants() -> Vec<i32> {
     let mut all = read_processes().unwrap_or_default();
     all.retain(|p| !p.exited);
-    let below = below_this_process(&all, |_| true);
+    let below = below_this_process(&all, Vec::new(), |_| true);
     below.iter().map(|p| p.pid).collect()
 }
 
