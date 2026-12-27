@@ -23,14 +23,15 @@ stop() {
     exit 1
 }
 
-# The hook is a link to one checkout and serves its other worktrees too. A
-# branch from before the check has nothing to run; one that has it doesn't
-# lose it unnoticed.
+# A commit that removes the check would leave the later ones unchecked.
+if ! git diff --cached --quiet --no-renames --diff-filter=D -- "$CHECK"; then
+    stop "it removes $CHECK, which this hook runs; bring it back with 'git restore --staged --worktree $CHECK', or, to remove it on purpose, first take its call out of the hook that runs here, $0"
+fi
+
+# The hook is a link to one checkout and serves its other worktrees too, where
+# a branch from before the check has nothing to run.
 if [ ! -f "$CHECK" ]; then
     git cat-file -e "HEAD:$CHECK" 2>/dev/null || exit 0
-    if ! git diff --cached --quiet --no-renames --diff-filter=D -- "$CHECK"; then
-        stop "it removes $CHECK, which this hook runs; bring it back with 'git restore --staged --worktree $CHECK', or take its call out of scripts/pre-commit in the same commit"
-    fi
 fi
 
 # The files the rules read, renames and deletions included.
@@ -47,8 +48,9 @@ fi
 STAGED=$(mktemp -d "${TMPDIR:-/tmp}/pre-commit.XXXXXX") ||
     stop "mktemp could not make a folder for the staged test files; look at its message above, and at the space and permissions of ${TMPDIR:-/tmp}"
 trap 'rm -rf "$STAGED"' EXIT
-EMPTY=$(git hash-object -t tree /dev/null) &&
-    git diff --cached -z --name-only "$EMPTY" -- 'tests/*.rs' src/lib.rs >"$STAGED/list" ||
+EMPTY=$(git hash-object -t tree /dev/null) ||
+    stop "git hash-object could not name the empty tree; look at its message above, and try 'git status'"
+git diff --cached -z --name-only "$EMPTY" -- 'tests/*.rs' src/lib.rs >"$STAGED/list" ||
     stop "git diff could not list the staged test files; look at its message above, and try 'git status'"
 git checkout-index -z --stdin --prefix="$STAGED/" <"$STAGED/list" ||
     stop "git checkout-index could not write the staged test files to $STAGED; look at its message above, and at the space and permissions of ${TMPDIR:-/tmp}"

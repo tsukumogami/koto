@@ -7,14 +7,14 @@
 //! The first test reads every file under `tests/` and fails on one that
 //! builds a koto command any other way. `scripts/check-test-crate-rules.sh`
 //! says the same before any build, and the second test holds the two to one
-//! set of cases. Another runs this test binary again with a cloud backend in its environment, aimed at an in-process
-//! endpoint, and checks that the koto runs the helper built sent it nothing.
-//! Another checks that the helpers also remove every `HOST_SESSION_ENV`
-//! name, so a crate that only runs the binary can't hand the calling Claude
-//! Code session's identity to koto. The last runs this binary again in a
-//! temporary directory of its own and checks that the stand-in account home
-//! lasts until the process ends and is gone after it, also when a test
-//! panics.
+//! set of cases. Another runs this test binary again with a cloud backend in
+//! its environment, aimed at an in-process endpoint, and checks that the koto
+//! runs the helper built sent it nothing. Another checks that the helpers
+//! also remove every `HOST_SESSION_ENV` name, so a crate that only runs the
+//! binary can't hand the calling Claude Code session's identity to koto. The
+//! last runs this binary again in a temporary directory of its own and checks
+//! that the stand-in account home lasts until the process ends and is gone
+//! after it, also when a test panics.
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
@@ -27,8 +27,8 @@ mod koto_command;
 #[cfg(unix)]
 #[path = "support/rule_cases.rs"]
 mod rule_cases;
-// Also included by `host_session.rs` and `koto_command.rs`; the first copy to load redirects the home,
-// and the others find that done and do nothing.
+// Also included by `host_session.rs` and `koto_command.rs`; the first copy to
+// load redirects the home, and the others find that done and do nothing.
 #[allow(clippy::duplicate_mod)]
 #[path = "support/test_home.rs"]
 mod test_home;

@@ -50,6 +50,8 @@ fi
 cd "${1:-$SCRIPT_DIR/..}" || exit 2
 
 [ -d tests ] || { echo "check-test-crate-rules.sh: no tests/ directory under $PWD; nothing was read" >&2; exit 2; }
+# -L and ?*.rs pick the files the tests pick: they follow links, and to them a
+# file named only ".rs" has no extension.
 if ! FILES=$(find -L tests -type f -name '?*.rs' | LC_ALL=C sort); then
   echo "check-test-crate-rules.sh: listing $PWD/tests failed" >&2
   exit 2
@@ -79,7 +81,7 @@ if ! FOUND=$({ printf '%s\n\n' "$FILES"; squashed; } | LC_ALL=C awk '
     printf "%s: [koto-command] %s; build the command with koto_command::koto() or koto_command::koto_std() from tests/support/koto_command.rs, and pass a process that runs koto itself through koto_command::scrub()\n", file, what
   }
   function no_home(file, what) {
-    printf "%s: [test-home] %s; add these lines to it:\n%s    #[path = \"%s\"]\n    mod test_home;\n", file, what, (file == "src/lib.rs" ? "    #[cfg(test)]\n" : ""), line_for(file)
+    printf "%s: [test-home] %s; add these lines to it%s:\n%s    #[path = \"%s\"]\n    mod test_home;\n", file, what, (file ~ /^tests\/[^\/]*$/ ? ", or, if it runs koto, the same two for koto_command in place of test_home" : ""), (file == "src/lib.rs" ? "    #[cfg(test)]\n" : ""), line_for(file)
   }
   function line_for(file) {
     if (file == "src/lib.rs") return "../tests/support/test_home.rs"

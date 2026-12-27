@@ -6,8 +6,8 @@
 //! the module. `scripts/check-test-crate-rules.sh` says the same before any
 //! build, and the second test holds the two to one set of cases. The others,
 //! but for the one on the cloud credentials, run this test binary again with
-//! `HOME` and `XDG_CACHE_HOME` at an empty directory standing in for that user's home,
-//! where the probe writes a machine id in-process and runs `koto init`,
+//! `HOME` and `XDG_CACHE_HOME` at an empty directory standing in for that
+//! user's home, where the probe writes a machine id in-process and runs `koto init`,
 //! which compiles its template into the cache. The directory must stay
 //! empty. The control runs the same probe with the redirect marked as
 //! already done, so it keeps that `HOME`, and shows that the probe does

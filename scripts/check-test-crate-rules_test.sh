@@ -165,6 +165,7 @@ echo 'env!("CARGO_BIN_EXE_koto")' >"$tree/tests/case.rs"
 check "$tree"
 says "a missing include names the file" 'tests/case.rs: [test-home] '
 says "a missing include gives the line to add" '#[path = "support/test_home.rs"]'
+says "a missing include names the module for a file that runs koto" 'if it runs koto, the same two for koto_command'
 says "a bypass names the file" 'tests/case.rs: [koto-command] '
 says "a bypass names the helpers to use" 'koto_command::koto() or koto_command::koto_std()'
 echo '' >"$tree/src/lib.rs"
@@ -313,6 +314,9 @@ stopped "a commit the check can't check" 'could not check the staged test files'
 in_repo rm -q scripts/check-test-crate-rules.sh
 commit
 stopped "a commit that removes the check" 'it removes scripts/check-test-crate-rules.sh'
+in_repo rm -q --cached scripts/check-test-crate-rules.sh
+commit
+stopped "a commit that removes the check but keeps the file" 'it removes scripts/check-test-crate-rules.sh'
 
 unlink "$REPO/scripts/check-test-crate-rules.sh"
 echo '// again' >>"$REPO/tests/new.rs"
