@@ -1269,7 +1269,9 @@ pub(crate) fn has_unfinished_line(path: &Path) -> bool {
 /// Cut the unfinished last line off the session log at `path` and leave its
 /// mark, as an append does before it writes, with no event of its own to
 /// write. `None` when the log ends in no such line, which changes nothing.
-/// What refuses an append refuses the cut, and leaves the log as it was.
+/// What refuses an append refuses the cut, and leaves the log as it was. For
+/// `koto session flush` the command's own store guard refuses first; the
+/// check here holds for any other caller.
 pub(crate) fn cut_unfinished_line(
     held: &HeldLogLock,
     path: &Path,

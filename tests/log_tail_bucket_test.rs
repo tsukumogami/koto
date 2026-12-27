@@ -505,16 +505,171 @@ fn a_longer_bucket_copy_replaces_a_log_with_an_unfinished_line() {
     }
 }
 
-/// The flush cuts here without an answer from the bucket, and fails because
-/// the mark isn't in the bucket yet. Its answer names the cut and doesn't
-/// claim that nothing changed. A later flush sends the mark.
+/// The flush of `s` failed over its unfinished line alone: the log is still
+/// `torn`, nothing is owed for it, and the answer says what to do.
+#[track_caller]
+fn assert_tail_stays(s: &Session, torn: &[u8], out: &Output) {
+    assert_eq!(out.status.code(), Some(3), "{}", describe(out));
+    let answer = only_object(out);
+    assert_eq!(answer["command"], "session flush", "{answer}");
+    assert!(answer["code"].is_null(), "{answer}");
+    assert!(answer["tail_cut"].is_null(), "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unfinished line"), "{error}");
+    assert!(error.contains("`koto session flush s`"), "{error}");
+    assert_same_log(&s.log(), torn, &describe(out));
+    assert!(!s.log_is_owed(), "{}", describe(out));
+}
+
+/// With no answer from the bucket the flush leaves the log as it is, since
+/// another machine may have written meanwhile. A later flush cuts, and its
+/// mark goes up.
 #[test]
-fn a_flush_with_no_answer_from_the_bucket_cuts_and_stays_owed() {
+fn a_flush_with_no_answer_from_the_bucket_cuts_nothing() {
+    let s = Session::new(true);
+    s.end_in(HALF);
+    let torn = s.log();
+    s.f.s3.fail_all(503);
+    let out = s.koto(&["session", "flush", "s"]);
+    assert_tail_stays(&s, &torn, &out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("503").count(), 1, "{stderr}");
+
+    s.f.s3.clear_faults();
+    let out = s.ok(&["session", "flush", "s"]);
+    let answer = only_object(&out);
+    assert_eq!(answer["tail_cut"]["bytes"], HALF.len(), "{answer}");
+    assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+}
+
+/// Another machine wrote an event while this one couldn't reach the bucket.
+/// The later flush takes that copy, with no conflict and no mark.
+#[test]
+fn a_flush_after_an_outage_takes_another_machines_event() {
+    let s = Session::new(true);
+    let other = s.f.other_host("b");
+    let out = s.f.koto_on(&other, ADD, &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let theirs = s.f.bucket_log("s").unwrap();
+    s.end_in(HALF);
+    let torn = s.log();
+    s.f.s3.fail_all(503);
+    let out = s.koto(&["session", "flush", "s"]);
+    assert_tail_stays(&s, &torn, &out);
+
+    s.f.s3.clear_faults();
+    let out = s.ok(&["session", "flush", "s"]);
+    assert!(
+        only_object(&out)["tail_cut"].is_null(),
+        "{}",
+        describe(&out)
+    );
+    assert_same_log(&s.log(), &theirs, &describe(&out));
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &theirs, &describe(&out));
+}
+
+/// The bucket lists a newer copy but doesn't hand it over: the flush fails
+/// with the log as it was, and nothing is owed for it.
+#[test]
+fn a_flush_that_can_not_fetch_a_newer_copy_cuts_nothing() {
+    let s = Session::new(true);
+    let other = s.f.other_host("b");
+    let out = s.f.koto_on(&other, ADD, &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    s.end_in(HALF);
+    let torn = s.log();
+    s.f.s3.fail("GET", &s.f.log_key("s"), 503);
+    let out = s.koto(&["session", "flush", "s"]);
+    assert!(!out.status.success(), "{}", describe(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("run the command again"), "{stderr}");
+    assert_same_log(&s.log(), &torn, &describe(&out));
+    assert!(!s.log_is_owed(), "{}", describe(&out));
+}
+
+/// A command that a tick on the session runs doesn't fetch the bucket's copy,
+/// so a flush among them cuts nothing either.
+#[test]
+fn a_flush_inside_a_tick_of_the_session_cuts_nothing() {
+    let s = Session::new(true);
+    let other = s.f.other_host("b");
+    let out = s.f.koto_on(&other, ADD, &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let theirs = s.f.bucket_log("s").unwrap();
+    s.end_in(HALF);
+    let torn = s.log();
+    let out = s.koto_env(&["session", "flush", "s"], &[("KOTO_TICK_SESSION", "s")]);
+    assert_tail_stays(&s, &torn, &out);
+
+    let out = s.ok(&["session", "flush", "s"]);
+    assert_same_log(&s.log(), &theirs, &describe(&out));
+}
+
+/// The push's own failure decides the answer when both the push and the look
+/// at the bucket's copy failed: here the two copies have gone apart.
+#[test]
+fn a_conflict_stays_a_conflict_beside_an_unfinished_line() {
+    let s = Session::new(true);
+    let other = s.f.other_host("b");
+    let out = s.f.koto_on(&other, &["status", "s"], &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    s.f.s3.fail_all(503);
+    assert_eq!(s.koto(ADD).status.code(), Some(3));
+    s.f.s3.clear_faults();
+    let out = s.f.koto_on(&other, ADD, &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    s.end_in(HALF);
+    let torn = s.log();
+    let out = s.koto_env(&["session", "flush", "s"], &[("KOTO_TICK_SESSION", "s")]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let answer = only_object(&out);
+    assert_eq!(answer["code"], "session_conflict", "{answer}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("conflict"), "{stderr}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unfinished line"), "{error}");
+    assert_same_log(&s.log(), &torn, &describe(&out));
+}
+
+/// What an earlier command left owed is still named when the flush can't ask
+/// the bucket, and the answer speaks of the unfinished line as well.
+#[test]
+fn a_flush_with_no_answer_names_what_was_owed_and_the_unfinished_line() {
+    let s = Session::new(true);
+    s.f.s3.fail_all(503);
+    let out = s.koto(ADD);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert!(s.log_is_owed(), "{}", describe(&out));
+    s.end_in(HALF);
+    let torn = s.log();
+    let out = s.koto(&["session", "flush", "s"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let answer = only_object(&out);
+    assert_eq!(answer["code"], "push_owed", "{answer}");
+    assert_eq!(answer["applied"], false, "{answer}");
+    assert!(answer["tail_cut"].is_null(), "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("changed nothing"), "{error}");
+    assert!(error.contains("unfinished line"), "{error}");
+    assert_same_log(&s.log(), &torn, &describe(&out));
+
+    s.f.s3.clear_faults();
+    let out = s.ok(&["session", "flush", "s"]);
+    assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+}
+
+/// The bucket answers, the cut is made, and only then the push fails: the
+/// answer names the cut and doesn't claim that nothing changed. A later flush
+/// sends the mark.
+#[test]
+fn a_flush_whose_push_fails_after_the_cut_names_the_cut() {
     let s = Session::new(true);
     let whole = s.log();
     let last = lines(&whole).last().unwrap()["seq"].clone();
     s.end_in(HALF);
-    s.f.s3.fail_all(503);
+    s.f.s3.fail_writes(503);
     let out = s.koto(&["session", "flush", "s"]);
     assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
     let answer = only_object(&out);
@@ -539,31 +694,22 @@ fn a_flush_with_no_answer_from_the_bucket_cuts_and_stays_owed() {
     assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
 }
 
-/// Another machine wrote an event while this one couldn't reach the bucket
-/// and cut: the mark and that event have the same seq, so the next flush is a
-/// conflict, and the bucket's copy stays.
+/// The bucket answers that it has nothing of the session, so there is no
+/// other copy to look at: the flush cuts and sends the log.
 #[test]
-fn a_mark_beside_another_machines_event_is_a_conflict() {
+fn a_flush_cuts_a_log_the_bucket_has_no_copy_of() {
     let s = Session::new(true);
-    let other = s.f.other_host("b");
-    let out = s.f.koto_on(&other, ADD, &[]);
-    assert!(out.status.success(), "{}", describe(&out));
-    let theirs = s.f.bucket_log("s").unwrap();
     s.end_in(HALF);
-    s.f.s3.fail_all(503);
-    let out = s.koto(&["session", "flush", "s"]);
-    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
-
-    s.f.s3.clear_faults();
-    let out = s.koto(&["session", "flush", "s"]);
-    assert!(!out.status.success(), "{}", describe(&out));
-    assert_eq!(
-        only_object(&out)["code"],
-        "session_conflict",
-        "{}",
-        describe(&out)
-    );
-    assert_same_log(&s.f.bucket_log("s").unwrap(), &theirs, &describe(&out));
+    let log = s.f.log_key("s");
+    let folder = &log[..=log.rfind('/').unwrap()];
+    for key in s.f.s3.keys_under(folder) {
+        s.f.s3.remove(&key);
+    }
+    assert_eq!(s.f.s3.object(&log), None);
+    let out = s.ok(&["session", "flush", "s"]);
+    let answer = only_object(&out);
+    assert_eq!(answer["tail_cut"]["bytes"], HALF.len(), "{answer}");
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
 }
 
 /// Where a write is refused the flush cuts nothing: a session of the bucket

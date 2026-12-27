@@ -6047,9 +6047,11 @@ impl CloudBackend {
     ///
     /// The bucket's copy comes first: when it holds more events, among them
     /// perhaps the very one this host has part of, the pull takes that copy
-    /// and leaves nothing to cut. A bucket that can't be reached doesn't stop
-    /// the cut; its copy may then hold an event with the mark's seq, which
-    /// the push reports as a conflict.
+    /// and leaves nothing to cut. When that copy can't be looked at, nothing
+    /// is cut ([`TailNotCompared`]): it may hold an event with the seq the
+    /// mark would get, which is a conflict a person has to settle, and a
+    /// flush has no event of its own that needs the cut now. An append does,
+    /// and cuts without an answer.
     pub(crate) fn cut_unfinished_line(
         &self,
         id: &str,
@@ -6062,12 +6064,29 @@ impl CloudBackend {
         }
         self.refuse_if_read_only(&format!("cutting the log of '{}'", id))?;
         self.check_not_migrated_to_write(id)?;
+        // The pull leaves the bucket alone for a session this process writes
+        // with no request, and for a command a tick on it runs.
+        if offline(id) || reentrancy::runs_inside_tick_of(id) {
+            return Err(anyhow::Error::new(TailNotCompared::new(id)));
+        }
+        // It also goes on with this host's copy after a listing that failed.
+        // It asks for no other listing than this one, whose failure stops the
+        // cut.
+        self.probe_for(id, false)
+            .map_err(|e| e.context(TailNotCompared::new(id)))?;
         self.pull_state(id, None)?;
         let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;
         // Its writer may have finished the line by now, or the pull brought
         // it whole.
         if !persistence::has_unfinished_line(&path) {
             return Ok(None);
+        }
+        // Another process opened a batch since the flush closed the last
+        // one, and with a batch open the pull fetches nothing. A batch the
+        // pull pushed itself is closed by now: that push went up only over
+        // the copy this host last synced, which holds nothing more.
+        if self.journal(id).is_open() {
+            return Err(anyhow::Error::new(TailNotCompared::new(id)));
         }
         let dir = self.local.session_dir(id);
         // Before the cut, so a process stopped after it leaves the log listed.
@@ -11047,6 +11066,37 @@ impl std::fmt::Display for ListingFailed {
 
 impl std::error::Error for ListingFailed {}
 
+/// `koto session flush` left the unfinished last line of a session's log in
+/// place, because it couldn't look at the bucket's copy first
+/// ([`CloudBackend::cut_unfinished_line`]). The log is as it was. Its message
+/// is fixed text: nothing the bucket or the endpoint said is in it.
+#[derive(Debug)]
+pub(crate) struct TailNotCompared {
+    session: String,
+}
+
+impl TailNotCompared {
+    fn new(session: &str) -> Self {
+        TailNotCompared {
+            session: session.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for TailNotCompared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the log of session '{0}' ends in an unfinished line, which wasn't cut because the \
+             bucket couldn't be asked for a longer copy; the log is as it was, so run `koto \
+             session flush {0}` again later",
+            self.session
+        )
+    }
+}
+
+impl std::error::Error for TailNotCompared {}
+
 /// A listing of `prefix`, split at `delimiter` when there is one, asked up
 /// to [`LIST_ATTEMPTS`] times while it fails with a
 /// [transient](is_transient) error, waiting [`LIST_BACKOFF`], doubled each
@@ -14003,6 +14053,33 @@ mod tests {
         assert_eq!(mark["type"], "log_tail_cut");
         assert_eq!(mark["payload"]["bytes"], 15);
         assert_eq!(mark["payload"]["after_seq"], 0);
+    }
+
+    /// While a batch another process opened holds the session's writes, the
+    /// pull fetches nothing, so the cut a flush makes waits: the log is as it
+    /// was and nothing more is owed for it.
+    #[test]
+    fn a_flush_cuts_nothing_beside_another_writers_open_batch() {
+        let tmp = TempDir::new().unwrap();
+        let mut torn = seed_session(tmp.path(), "wf", None);
+        torn.extend_from_slice(br#"{"seq":1,"times"#);
+        let state = tmp.path().join("wf").join(state_file_name("wf"));
+        fs::write(&state, &torn).unwrap();
+        let endpoint = serve(Vec::new());
+        let other = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        drop(other.open_batch("wf").unwrap().unwrap());
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        let _guard = backend.defer_writes_to("wf");
+        let owed = owed::pending(&tmp.path().join("wf"), OwedClass::StateLog);
+
+        let e = backend.cut_unfinished_line("wf").unwrap_err();
+
+        assert!(e.downcast_ref::<TailNotCompared>().is_some(), "{e:#}");
+        assert_eq!(fs::read(&state).unwrap(), torn);
+        assert_eq!(
+            owed::pending(&tmp.path().join("wf"), OwedClass::StateLog),
+            owed
+        );
     }
 
     // -- session.cloud.path_style --

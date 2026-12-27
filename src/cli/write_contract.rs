@@ -670,16 +670,25 @@ fn check_excepted(exception: &Exception) {
     }));
 }
 
+/// What a flush did about an unfinished last line of the log.
+pub(super) enum Tail {
+    /// The log ends in none, or the cut failed for a reason of its own.
+    Whole,
+    /// It was cut, which stands whatever came of the push.
+    Cut(crate::engine::persistence::TailCut),
+    /// It is still there, for the reason given.
+    Stays(String),
+}
+
 /// Exit 3 with the push object for `session`, `applied: false`: what
 /// `koto session flush` prints while `owed` lists anything, required or
-/// optional. `error` is the push's own failure, when it returned one. `cut`
-/// is the unfinished line this flush cut off the log, which stands whatever
-/// came of the push.
+/// optional. `error` is the flush's own failure, when it returned one, and
+/// `tail` what became of the log's unfinished line.
 pub(super) fn exit_owed(
     backend: &Backend,
     session: &str,
     error: Option<&anyhow::Error>,
-    cut: Option<crate::engine::persistence::TailCut>,
+    tail: Tail,
     owed: &[OwedObject],
 ) -> ! {
     if let Some(e) = error {
@@ -687,15 +696,19 @@ pub(super) fn exit_owed(
     }
     let failure = error.and_then(failure_in);
     let mut object = push_object(session, backend.local_base_dir(), false, failure, owed);
-    if let Some(cut) = cut {
-        let error = object["error"].as_str().unwrap_or_default();
-        object["error"] = error
-            .replace(
-                CHANGED_NOTHING,
-                "this command only cut an unfinished line off the log",
-            )
-            .into();
-        object["tail_cut"] = serde_json::json!(cut);
+    let error = object["error"].as_str().unwrap_or_default();
+    match tail {
+        Tail::Whole => {}
+        Tail::Cut(cut) => {
+            object["error"] = error
+                .replace(
+                    CHANGED_NOTHING,
+                    "this command only cut an unfinished line off the log",
+                )
+                .into();
+            object["tail_cut"] = serde_json::json!(cut);
+        }
+        Tail::Stays(why) => object["error"] = format!("{error}. Also, {why}").into(),
     }
     finish_with(object);
 }

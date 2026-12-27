@@ -4103,8 +4103,9 @@ fn run_command(app: App) -> Result<()> {
                     //
                     // An unfinished last line of the log is cut between the
                     // batch, whose push leaves it out, and the settle, which
-                    // sends the log with the cut's mark. A cut that fails
-                    // doesn't keep the whole lines from going up.
+                    // sends the log with the cut's mark. A cut that fails,
+                    // or that waits for the bucket's answer, doesn't keep
+                    // the whole lines from going up.
                     let owed_before = backend.owed(&name);
                     let was_open = backend.flush_window(&name);
                     let cut = match &was_open {
@@ -4119,14 +4120,33 @@ fn run_command(app: App) -> Result<()> {
                         backend.settle_optional(&name);
                     }
                     let left = backend.owed(&name);
+                    let not_compared = cut
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<crate::session::cloud::TailNotCompared>());
+                    // The answer names an uncut line by itself, so a push
+                    // that failed too is the failure it reports.
                     let failed = was_open
                         .as_ref()
                         .err()
-                        .or(cut.as_ref().err())
+                        .or(cut.as_ref().err().filter(|_| not_compared.is_none()))
                         .or(settled.as_ref().err());
                     if !left.is_empty() {
-                        let cut = cut.as_ref().ok().copied().flatten();
-                        write_contract::exit_owed(&backend, &name, failed, cut, &left);
+                        let tail = match (&cut, not_compared) {
+                            (_, Some(e)) => write_contract::Tail::Stays(e.to_string()),
+                            (Ok(Some(cut)), _) => write_contract::Tail::Cut(*cut),
+                            _ => write_contract::Tail::Whole,
+                        };
+                        write_contract::exit_owed(&backend, &name, failed, tail, &left);
+                    }
+                    if let Some(e) = not_compared {
+                        exit_with_error_code(
+                            serde_json::json!({
+                                "error": e.to_string(),
+                                "command": "session flush",
+                            }),
+                            EXIT_INFRASTRUCTURE,
+                        );
                     }
                     // A refusal that left nothing owed (the session
                     // imported elsewhere, say) is reported as it is.
