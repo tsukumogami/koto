@@ -282,19 +282,21 @@ commit
 went_through "a good commit beside such a file marked with git add -N"
 in_repo reset -q
 
-# A git that can't write the staged files out.
+# A git of which one command fails: the message names that one.
 REAL_GIT=$(command -v git)
 cat >"$WORKDIR/bin/git" <<EOF
 #!/bin/sh
-[ "\$1" = checkout-index ] && exit 1
+[ "\$1" = "\$BROKEN" ] && exit 128
 exec "$REAL_GIT" "\$@"
 EOF
 chmod +x "$WORKDIR/bin/git"
-echo '// more' >>"$REPO/tests/new.rs"
-in_repo add tests/new.rs
-OUT=$(cd "$REPO" && PATH="$WORKDIR/bin:$PATH" sh .git/hooks/pre-commit 2>&1)
-RC=$?
-stopped "a commit whose files can't be written out" 'git checkout-index could not write the staged test files'
+for broken in diff hash-object checkout-index; do
+  echo '// more' >>"$REPO/tests/new.rs"
+  in_repo add tests/new.rs
+  OUT=$(cd "$REPO" && BROKEN=$broken PATH="$WORKDIR/bin:$PATH" sh .git/hooks/pre-commit 2>&1)
+  RC=$?
+  stopped "a commit where git $broken fails" "commit stopped: git $broken could not"
+done
 unlink "$WORKDIR/bin/git"
 
 # From here on the check itself is one that can only fail, so a commit goes

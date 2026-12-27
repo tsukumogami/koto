@@ -24,8 +24,10 @@ stop() {
 }
 
 # A commit that removes the check would leave the later ones unchecked.
-if ! git diff --cached --quiet --no-renames --diff-filter=D -- "$CHECK"; then
-    stop "it removes $CHECK, which this hook runs; bring it back with 'git restore --staged --worktree $CHECK', or, to remove it on purpose, first take its call out of the hook that runs here, $0"
+REMOVED=$(git diff --cached --name-only --no-renames --diff-filter=D -- "$CHECK") ||
+    stop "git diff could not read what is staged; look at its message above, and try 'git status'"
+if [ -n "$REMOVED" ]; then
+    stop "it removes $CHECK, which this hook runs; bring it back with 'git restore --staged --worktree $CHECK', or, to remove it on purpose, first take everything about it, this stop included, out of the hook that runs here, $0"
 fi
 
 # The hook is a link to one checkout and serves its other worktrees too, where
