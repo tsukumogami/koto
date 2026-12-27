@@ -59,7 +59,7 @@ fn loopback_requests_bypass_proxy_env() {
     for url in [stub.url(), stub.localhost_url()] {
         // Settings resolved from an explicit env map, not the process env.
         let env: HashMap<&str, String> = [
-            ("KOTO_DECIDER", "shadow".to_string()),
+            ("KOTO_CLASSIFIER_STABILITY", "stable".to_string()),
             ("KOTO_DECIDER_API_KEY", KEY.to_string()),
             ("KOTO_DECIDER_ENDPOINT", url.clone()),
         ]

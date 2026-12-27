@@ -1,7 +1,7 @@
 ---
 name: compat-decider-checks
 version: "1.0"
-description: A veto decider check the compat job fails, overrides, and leaves behind, then a shadow routing consultation.
+description: A stable decider check the compat job fails, overrides, and leaves behind, then a stable routing question whose answers are only recorded.
 initial_state: review
 variables:
   WORK_NOTE:
@@ -21,7 +21,7 @@ states:
             pass: "Each comment says why."
             fail: "A comment restates the code."
             escape: "No comment, or it can't be judged."
-            mode: veto
+            stability: stable
     transitions:
       - target: work
   work:
@@ -31,9 +31,10 @@ states:
         required: true
         description: Is the work finished?
         decider:
+          stability: stable
           answers:
-            true: {description: "The work is finished."}
-            false: {description: "More work remains."}
+            true: {description: "The work is finished.", mode: never}
+            false: {description: "More work remains.", mode: never}
           inputs:
             - {var: WORK_NOTE, label: note}
     transitions:

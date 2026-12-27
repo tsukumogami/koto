@@ -19,7 +19,7 @@ use super::record::round_recorded;
 use super::stability::{use_policy, ClassifierSetting, UsePolicy};
 use super::types::{
     check_choice_probabilities, Answer, AnswerOption, DecisionRequest, DecisionResponse,
-    ErrorClass, GlobalMode, LabelledInput, Question, QuestionKind, SettingOrigin,
+    ErrorClass, LabelledInput, Question, QuestionKind, SettingOrigin,
 };
 
 /// Why a consultation produced no verdict. A checker fault, never a
@@ -203,32 +203,14 @@ impl RecordedOutcome {
     }
 }
 
-/// The mode a criterion that names no level acts in: `veto` only when the
-/// template says `veto`
-/// and the user's effective decider mode, after any project limit, is
-/// `auto`. Blocking is acting, and `shadow` means "consult and record, never
-/// act".
-pub fn effective_check_mode(template: CheckMode, effective_global: GlobalMode) -> CheckMode {
-    match (template, effective_global) {
-        (CheckMode::Veto, GlobalMode::Auto) => CheckMode::Veto,
-        _ => CheckMode::Shadow,
-    }
-}
-
-/// The mode `criterion` is graded in. One that names a level reaches a
-/// grading only when the user's setting lets it be asked, and then a stable
-/// one blocks on a fail and an experimental one never does; one that names
-/// none follows [`effective_check_mode`].
-pub fn criterion_mode(criterion: &CheckCriterion, effective_global: GlobalMode) -> CheckMode {
-    match criterion.stability {
-        Some(level) => match use_policy(ClassifierSetting::Experimental, level) {
-            UsePolicy::Act => CheckMode::Veto,
-            UsePolicy::Record | UsePolicy::NotAsked => CheckMode::Shadow,
-        },
-        None => effective_check_mode(
-            criterion.mode.unwrap_or(CheckMode::DEFAULT),
-            effective_global,
-        ),
+/// The mode `criterion` is graded in. It reaches a grading only when the
+/// user's setting lets it be asked, and then a stable one blocks on a fail
+/// and an experimental one never does. One that names no level is
+/// experimental, whatever older mode it declares.
+pub fn criterion_mode(criterion: &CheckCriterion) -> CheckMode {
+    match use_policy(ClassifierSetting::Experimental, criterion.stability) {
+        UsePolicy::Act => CheckMode::Veto,
+        UsePolicy::Record | UsePolicy::NotAsked => CheckMode::Shadow,
     }
 }
 
@@ -631,6 +613,7 @@ pub fn confidence_bp(probabilities: &BTreeMap<String, f64>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::template::decider::Stability;
 
     fn criterion() -> CheckCriterion {
         CheckCriterion {
@@ -787,19 +770,19 @@ mod tests {
     }
 
     #[test]
-    fn veto_needs_an_effective_global_auto() {
-        assert_eq!(
-            effective_check_mode(CheckMode::Veto, GlobalMode::Auto),
-            CheckMode::Veto
-        );
-        assert_eq!(
-            effective_check_mode(CheckMode::Veto, GlobalMode::Shadow),
-            CheckMode::Shadow
-        );
-        assert_eq!(
-            effective_check_mode(CheckMode::Shadow, GlobalMode::Auto),
-            CheckMode::Shadow
-        );
+    fn only_a_stable_criterion_blocks_whatever_older_mode_it_declares() {
+        let graded = |stability, mode| {
+            criterion_mode(&CheckCriterion {
+                stability,
+                mode,
+                ..criterion()
+            })
+        };
+        let (veto, shadow) = (CheckMode::Veto, CheckMode::Shadow);
+        assert_eq!(graded(Some(Stability::Stable), None), veto);
+        assert_eq!(graded(Some(Stability::Experimental), None), shadow);
+        assert_eq!(graded(None, Some(veto)), shadow);
+        assert_eq!(graded(None, Some(shadow)), shadow);
     }
 
     #[test]

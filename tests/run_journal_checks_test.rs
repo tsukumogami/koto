@@ -173,6 +173,7 @@ impl Env {
             "XDG_CONFIG_HOME",
             "KOTO_WORKFLOWS_DIR",
             "KOTO_DECIDER",
+            "KOTO_CLASSIFIER_STABILITY",
             "KOTO_DECIDER_API_KEY",
             "KOTO_DECIDER_ENDPOINT",
             "KOTO_ANCHOR",
@@ -2441,8 +2442,8 @@ fn route_answer(model: &str, usage: Value) -> Reply {
 const MODEL_A: &str = "jev-test-1.2.3";
 const MODEL_B: &str = "jev-test-2.0.0";
 
-/// One decider-check criterion, `id`, in `mode`.
-fn decider_criterion(id: &str, mode: &str) -> String {
+/// One decider-check criterion, `id`, of `level`.
+fn decider_criterion(id: &str, level: &str) -> String {
     format!(
         r#"          "{id}":
             rule_ref: "https://example.org/rules/planted-ref-5e1f"
@@ -2450,18 +2451,18 @@ fn decider_criterion(id: &str, mode: &str) -> String {
             pass: "Every comment says why."
             fail: "A comment restates the code."
             escape: "No comment, or can't tell."
-            mode: {mode}"#
+            stability: {level}"#
     )
 }
 
 /// `review` holds the decider check `comments` over `slice.txt`, with
-/// criteria `a` (veto), `s` (shadow) and `b` (veto), and moves to `done`
-/// once nothing blocks. With `routing`, the session starts in `triage`,
+/// the given criteria and their levels, and moves to `done` once nothing
+/// blocks. With `routing`, the session starts in `triage`,
 /// whose evidence the decider answers, and `go` leads to `review`.
 fn decider_template(routing: bool, criteria: &[(&str, &str)]) -> String {
     let criteria: Vec<String> = criteria
         .iter()
-        .map(|(id, mode)| decider_criterion(id, mode))
+        .map(|(id, level)| decider_criterion(id, level))
         .collect();
     let triage = if routing {
         r#"  triage:
@@ -2472,8 +2473,9 @@ fn decider_template(routing: bool, criteria: &[(&str, &str)]) -> String {
         required: true
         description: Go?
         decider:
+          stability: stable
           answers:
-            go: {description: "Yes.", mode: auto}
+            go: {description: "Yes."}
             stop: {description: "No.", mode: never}
           escape: {value: unclear, description: "Unknown."}
           inputs:
@@ -2528,17 +2530,16 @@ Done.
     )
 }
 
-/// The three criteria of the decider-check scenario: a veto criterion that
-/// fails, a shadow criterion, and a veto criterion left unanswered.
-const SCENARIO_CRITERIA: &[(&str, &str)] = &[("a", "veto"), ("s", "shadow"), ("b", "veto")];
+/// The three criteria of the decider-check scenario: one that fails, one
+/// that passes, and one left unanswered.
+const SCENARIO_CRITERIA: &[(&str, &str)] = &[("a", "stable"), ("s", "stable"), ("b", "stable")];
 
 /// Queue the stub's answers to [`SCENARIO_CRITERIA`], in the order koto
-/// asks: `a` fails on [`MODEL_A`], `s` fails on [`MODEL_B`] (a shadow
-/// verdict never blocks), and `b` gets a status koto doesn't retry, so it
-/// stays unanswered.
+/// asks: `a` fails on [`MODEL_A`], `s` passes on [`MODEL_B`], and `b` gets
+/// a status koto doesn't retry, so it stays unanswered.
 fn queue_scenario_answers(stub: &DeciderStub) {
     stub.push(criterion_answer("a", "fail", MODEL_A, (100, 3)));
-    stub.push(criterion_answer("s", "fail", MODEL_B, (40, 2)));
+    stub.push(criterion_answer("s", "pass", MODEL_B, (40, 2)));
     stub.push(Reply::status(401));
 }
 
@@ -2624,8 +2625,8 @@ fn hold_decider_lock(env: &Env, name: &str) -> std::fs::File {
     f
 }
 
-/// With a stub decider, one decider check has a veto criterion that fails,
-/// a shadow criterion and a veto criterion left unanswered. Three
+/// With a stub decider, one decider check has a criterion that fails, one
+/// that passes and one left unanswered. Three
 /// `decider_checked` records come before the gate's `check_evaluated`,
 /// which is `failed` with one unanswered criterion and one `check_rule`.
 ///
@@ -2718,7 +2719,7 @@ fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluatio
         modes,
         vec![
             ("a", "veto", "fail", true),
-            ("s", "shadow", "fail", false),
+            ("s", "veto", "pass", false),
             ("b", "veto", "unanswered", false),
         ]
     );
@@ -2809,6 +2810,42 @@ fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluatio
     assert_eq!(line_holding(&raw, "0.95"), None);
 }
 
+/// A criterion on trial that fails beside one that blocks: its
+/// `decider_checked` says `shadow` and that it held nothing.
+#[test]
+#[ignore = "needs experimental uses to be asked"]
+fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
+    let env = Env::for_decider();
+    let stub = DeciderStub::start();
+    let criteria = [("a", "stable"), ("s", "experimental")];
+    let dir = decider_dir(&env, "trial", &decider_template(false, &criteria));
+    env.ok_in(&dir, &["init", "trial", "--template", "template.md"]);
+    stub.push(criterion_answer("a", "fail", MODEL_A, (100, 3)));
+    stub.push(criterion_answer("s", "fail", MODEL_B, (40, 2)));
+    let out = env
+        .cmd(&dir)
+        .env("KOTO_CLASSIFIER_STABILITY", "experimental")
+        .env("KOTO_DECIDER_API_KEY", DECIDER_KEY)
+        .env("KOTO_DECIDER_ENDPOINT", stub.url())
+        .args(["next", "trial", "--no-cleanup"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let checked = decider_records(&env, "trial");
+    assert_eq!(kinds(&checked), vec!["decider_checked", "decider_checked"]);
+    assert_eq!(checked[1]["koto.rule.id"], "s");
+    assert_eq!(checked[1]["koto.decider.mode"], "shadow");
+    assert_eq!(checked[1]["koto.decider.outcome"], "fail");
+    assert_eq!(checked[1]["koto.decider.blocked"], false);
+    let rules: Vec<Value> = env
+        .check_records("trial")
+        .into_iter()
+        .filter(|r| r["kind"] == "check_rule")
+        .collect();
+    assert_eq!(rules.len(), 1, "only the blocking one: {rules:?}");
+    assert_eq!(rules[0]["koto.rule.id"], "a");
+}
+
 /// The first line of the journal text `raw` that holds `text` in a field
 /// other than `at`, its time: in a number, or inside a string, however deep.
 fn line_holding<'a>(raw: &'a str, text: &str) -> Option<&'a str> {
@@ -2859,11 +2896,11 @@ fn reused_verdicts_write_no_decider_checked() {
     let dir = decider_dir(
         &env,
         "reuse",
-        &decider_template(false, &[("a", "veto"), ("s", "shadow")]),
+        &decider_template(false, &[("a", "stable"), ("s", "stable")]),
     );
     env.ok_in(&dir, &["init", "reuse", "--template", "template.md"]);
     stub.push(criterion_answer("a", "fail", MODEL_A, (100, 3)));
-    stub.push(criterion_answer("s", "fail", MODEL_B, (40, 2)));
+    stub.push(criterion_answer("s", "pass", MODEL_B, (40, 2)));
     let next = || {
         let out = decider_in(&env, &dir, &stub, &["next", "reuse", "--no-cleanup"]);
         assert_eq!(out.journal_warnings(), 0, "{}", out.stderr);
@@ -2968,7 +3005,7 @@ fn a_consultation_writes_decider_consulted_with_the_events_values() {
         ("unbilled", serde_json::json!({})),
     ] {
         let stub = DeciderStub::start();
-        let dir = decider_dir(&env, name, &decider_template(true, &[("a", "veto")]));
+        let dir = decider_dir(&env, name, &decider_template(true, &[("a", "stable")]));
         env.ok_in(&dir, &["init", name, "--template", "template.md"]);
         stub.push(route_answer(MODEL_B, usage.clone()));
         stub.push(criterion_answer("a", "pass", MODEL_A, (100, 3)));
@@ -3031,7 +3068,7 @@ fn an_odd_criterion_id_is_written_as_its_digest() {
     let env = Env::for_decider();
     let stub = DeciderStub::start();
     let odd = "no reason [x]";
-    let dir = decider_dir(&env, "oddc", &decider_template(false, &[(odd, "veto")]));
+    let dir = decider_dir(&env, "oddc", &decider_template(false, &[(odd, "stable")]));
     env.ok_in(&dir, &["init", "oddc", "--template", "template.md"]);
     stub.push(criterion_answer(odd, "fail", MODEL_A, (100, 3)));
     decider_in(&env, &dir, &stub, &["next", "oddc", "--no-cleanup"]);
@@ -3214,7 +3251,7 @@ fn a_decider_check_override_is_one_record_and_its_join_names_the_failed_criterio
     assert_eq!(
         ids,
         vec!["a"],
-        "the failed criterion, not the shadow or unanswered one"
+        "the failed criterion, not the passed or unanswered one"
     );
 }
 

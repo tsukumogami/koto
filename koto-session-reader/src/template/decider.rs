@@ -37,8 +37,8 @@ pub const DEFAULT_MAX_BYTES: u32 = 8192;
 /// Per-answer mode, as declared by the template.
 ///
 /// `never` is template-only: the value may be consulted and recorded but is
-/// never applied. The ordering used to combine this with the user's and the
-/// project's configured modes belongs to the engine, not to this type.
+/// never applied. What the user's setting makes of it is
+/// `decider::stability::answer_mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeciderMode {

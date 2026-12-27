@@ -572,9 +572,10 @@ states:
         required: true
         description: Clear?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Yes.", mode: shadow}
-            exit: {description: "No.", mode: shadow}
+            proceed: {description: "Yes.", mode: never}
+            exit: {description: "No.", mode: never}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -712,7 +713,7 @@ d
     fn default_endpoint_settings() -> crate::config::resolve::DeciderSettings {
         let mut cfg = DeciderConfig::default();
         apply_decider_env(&mut cfg, |k| match k {
-            "KOTO_DECIDER" => Some("shadow".to_string()),
+            "KOTO_CLASSIFIER_STABILITY" => Some("stable".to_string()),
             "KOTO_DECIDER_API_KEY" => Some("k".to_string()),
             _ => None,
         });

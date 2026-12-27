@@ -92,7 +92,7 @@ fn assert_fell_back(
 
 /// `n` declared states `s1..sn` chained on `proceed`, each with `exit` in
 /// `never` routing to `rethink`; `sn` routes `proceed` to `last`.
-fn chain(n: usize, proceed_mode: &str) -> String {
+fn chain(n: usize) -> String {
     let mut s = String::from(
         "---\nname: chain\nversion: \"1.0\"\ninitial_state: s1\nvariables:\n  PLAN_DOC:\n    description: plan\n    default: docs/plan-7c1e.md\nstates:\n",
     );
@@ -111,8 +111,9 @@ fn chain(n: usize, proceed_mode: &str) -> String {
         required: true
         description: Step {i} clear?
         decider:
+          stability: stable
           answers:
-            proceed: {{description: "Yes.", mode: {proceed_mode}}}
+            proceed: {{description: "Yes."}}
             exit: {{description: "No.", mode: never}}
           escape: {{value: unclear, description: "Unknown."}}
           inputs:
@@ -230,9 +231,10 @@ fn gate_routed_chain() -> String {
         required: true
         description: Clear?
         decider:
+          stability: stable
           answers:
-            proceed: {{description: "Yes.", mode: shadow}}
-            exit: {{description: "No.", mode: shadow}}
+            proceed: {{description: "Yes.", mode: never}}
+            exit: {{description: "No.", mode: never}}
           escape: {{value: unclear, description: "Unknown."}}
           inputs:
             - {{var: PLAN_DOC, label: plan_path}}
@@ -291,7 +293,7 @@ fn the_warning_is_printed_once_per_invocation() {
     // A valid configuration prints no decider warning.
     let h = Harness::new(&gate_routed_chain());
     h.init();
-    let out = h.next_mode("shadow");
+    let out = h.next_mode("auto");
     let err = stderr(&out);
     assert!(!err.contains("decider"), "{}", err);
     assert!(!err.contains("KOTO_DECIDER"), "{}", err);
@@ -299,24 +301,22 @@ fn the_warning_is_printed_once_per_invocation() {
 
 #[test]
 fn project_config_can_only_lower_the_mode() {
-    // User auto, project shadow: consulted, not applied.
+    // User auto, project shadow: not consulted, since shadow means `none`.
     let h = ready(&standard("auto", "never"), vec![go()]);
     h.project_config("[decider]\nmode = \"shadow\"\n");
     let out = h.next_mode("auto");
     assert!(out.status.success(), "{}", describe(&out));
     assert_eq!(json_out(&out)["state"], "review");
-    assert_eq!(h.stub.request_count(), 1);
-    let c = h.consultations();
-    assert_eq!(c[0]["outcome"], "not_applied");
-    assert_eq!(c[0]["fields"]["verdict"]["modes"]["proceed"], "shadow");
+    assert_eq!(h.stub.request_count(), 0);
+    assert!(h.consultations().is_empty());
 
     // User shadow, project auto: the project can't raise it.
     let h = ready(&standard("auto", "never"), vec![go()]);
     h.project_config("[decider]\nmode = \"auto\"\n");
     let out = h.next_mode("shadow");
     assert_eq!(json_out(&out)["state"], "review");
-    assert_eq!(h.stub.request_count(), 1);
-    assert_eq!(h.consultations()[0]["outcome"], "not_applied");
+    assert_eq!(h.stub.request_count(), 0);
+    assert!(h.consultations().is_empty());
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn status_makes_no_request() {
 #[test]
 fn an_undeclared_state_makes_no_request() {
     // `work` declares nothing.
-    let h = ready(&standard("shadow", "shadow"), vec![]);
+    let h = ready(&standard("never", "never"), vec![]);
     h.next_mode("off");
     let out = h.next_with("off", r#"{"verdict": "proceed"}"#);
     assert_eq!(json_out(&out)["state"], "work");
@@ -349,7 +349,11 @@ fn an_undeclared_state_makes_no_request() {
 
 #[test]
 fn all_values_off_makes_no_request() {
-    let h = ready(&standard("off", "off"), vec![go()]);
+    // `off` is a word of questions without a level.
+    let tpl = standard("never", "never")
+        .replace("          stability: stable\n", "")
+        .replace("mode: never", "mode: off");
+    let h = ready(&tpl, vec![go()]);
     let out = h.next_mode("auto");
     assert_eq!(json_out(&out)["state"], "review");
     assert_eq!(h.stub.request_count(), 0);
@@ -359,7 +363,7 @@ fn all_values_off_makes_no_request() {
 #[test]
 fn a_failed_gate_defers_the_consultation_until_it_passes() {
     // `review` carries a legacy pass/block gate on ready.md.
-    let tpl = standard("shadow", "shadow").replace(
+    let tpl = standard("never", "never").replace(
         "  review:\n    accepts:",
         "  review:\n    gates:\n      ready:\n        type: context-exists\n        key: ready.md\n    accepts:",
     );
@@ -367,16 +371,16 @@ fn a_failed_gate_defers_the_consultation_until_it_passes() {
     h.init_with(&["--allow-legacy-gates"]);
     h.context_add("outline.md", OUTLINE);
     h.stub.push(go());
-    let out = h.next_mode("shadow");
+    let out = h.next_mode("auto");
     assert_eq!(json_out(&out)["state"], "review");
     assert_eq!(h.stub.request_count(), 0);
     assert!(h.consultations().is_empty());
 
     h.context_add("ready.md", "ok");
-    let out = h.next_mode("shadow");
+    let out = h.next_mode("auto");
     assert_eq!(json_out(&out)["state"], "review");
     assert_eq!(h.stub.request_count(), 1);
-    let out = h.next_mode("shadow");
+    let out = h.next_mode("auto");
     assert!(out.status.success());
     assert_eq!(h.stub.request_count(), 1);
     assert_eq!(h.consultations().len(), 1);
@@ -389,9 +393,9 @@ fn a_failed_gate_defers_the_consultation_until_it_passes() {
 #[test]
 fn one_request_per_visit_across_calls() {
     // Answered.
-    let h = ready(&standard("shadow", "shadow"), vec![go(), go(), go()]);
+    let h = ready(&standard("never", "never"), vec![go(), go(), go()]);
     for _ in 0..3 {
-        let out = h.next_mode("shadow");
+        let out = h.next_mode("auto");
         assert_eq!(json_out(&out)["state"], "review");
     }
     assert_eq!(h.stub.request_count(), 1);
@@ -399,12 +403,12 @@ fn one_request_per_visit_across_calls() {
 
     // Timed out.
     let h = ready(
-        &standard("shadow", "shadow"),
+        &standard("never", "never"),
         vec![go().delay(Duration::from_millis(1500)), go(), go()],
     );
     h.user_config("[decider]\ntimeout_ms = 200\n");
     for _ in 0..3 {
-        h.next_mode("shadow");
+        h.next_mode("auto");
     }
     assert_eq!(h.stub.request_count(), 1);
     let c = h.consultations();
@@ -412,13 +416,13 @@ fn one_request_per_visit_across_calls() {
     assert_eq!(c[0]["error_class"], "timeout");
 
     // Stopped at input_unavailable: nothing sent, recorded once.
-    let tpl = standard("shadow", "shadow").replace(
+    let tpl = standard("never", "never").replace(
         "- {context: outline.md, label: outline_item}",
         "- {context: outline.md, label: outline_item, max_bytes: 8}",
     );
     let h = ready(&tpl, vec![go()]);
     for _ in 0..3 {
-        h.next_mode("shadow");
+        h.next_mode("auto");
     }
     assert_eq!(h.stub.request_count(), 0);
     let c = h.consultations();
@@ -429,46 +433,46 @@ fn one_request_per_visit_across_calls() {
 #[test]
 fn a_rewind_and_a_self_loop_each_start_a_new_visit() {
     // Rewind: review -> work (agent) -> rewind -> review.
-    let h = ready(&standard("shadow", "shadow"), vec![go(), go()]);
-    h.next_mode("shadow");
+    let h = ready(&standard("never", "never"), vec![go(), go()]);
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
-    let out = h.next_with("shadow", r#"{"verdict": "proceed"}"#);
+    let out = h.next_with("auto", r#"{"verdict": "proceed"}"#);
     assert_eq!(json_out(&out)["state"], "work");
     let out = h.koto().args(["rewind", WF]).output().unwrap();
     assert!(out.status.success(), "{}", describe(&out));
-    let out = h.next_mode("shadow");
+    let out = h.next_mode("auto");
     assert_eq!(json_out(&out)["state"], "review");
     assert_eq!(h.stub.request_count(), 2);
-    h.next_mode("shadow");
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 2);
     let c = h.consultations();
     assert_ne!(c[0]["visit_seq"], c[1]["visit_seq"]);
 
     // Self-loop: `exit` routes review back to review.
-    let tpl = standard("shadow", "shadow").replace(
+    let tpl = standard("never", "never").replace(
         "      - target: rethink\n        when:\n          verdict: exit",
         "      - target: review\n        when:\n          verdict: exit",
     );
     let h = ready(&tpl, vec![go(), go()]);
-    h.next_mode("shadow");
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
-    let out = h.next_with("shadow", r#"{"verdict": "exit"}"#);
+    let out = h.next_with("auto", r#"{"verdict": "exit"}"#);
     assert_eq!(json_out(&out)["state"], "review");
     assert_eq!(h.stub.request_count(), 2);
-    h.next_mode("shadow");
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 2);
 }
 
 #[test]
 fn the_lock_fails_fast_and_the_loser_records_nothing() {
-    let h = ready(&standard("shadow", "shadow"), vec![]);
+    let h = ready(&standard("never", "never"), vec![]);
     // Reach review with the decider off, so the visit is open and
     // unconsulted.
     assert_eq!(json_out(&h.next_mode("off"))["state"], "review");
     h.user_config("[decider]\ntimeout_ms = 10000\n");
     h.stub.push(go().delay(Duration::from_secs(3)));
 
-    let mut first = h.koto_mode("shadow");
+    let mut first = h.koto_mode("auto");
     first
         .args(["next", WF])
         .stdout(Stdio::piped())
@@ -481,7 +485,7 @@ fn the_lock_fails_fast_and_the_loser_records_nothing() {
     let log_before = h.raw_log();
 
     let started = Instant::now();
-    let second = h.next_mode("shadow");
+    let second = h.next_mode("auto");
     let elapsed = started.elapsed();
     let count_at_exit = h.stub.request_count();
     assert!(second.status.success(), "{}", describe(&second));
@@ -513,7 +517,7 @@ fn the_lock_fails_fast_and_the_loser_records_nothing() {
     assert_eq!(h.consultations().len(), 1);
 
     // A later tick on the same visit makes no request.
-    h.next_mode("shadow");
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
     assert_eq!(h.consultations().len(), 1);
 }
@@ -668,9 +672,10 @@ states:
         required: true
         description: Clear?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Yes.", mode: shadow}
-            exit: {description: "No.", mode: shadow}
+            proceed: {description: "Yes.", mode: never}
+            exit: {description: "No.", mode: never}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -719,7 +724,7 @@ fn a_batch_scoped_tick_consults_once_without_a_lock_error() {
     h.init_with(&["--allow-legacy-gates"]);
     h.stub.push(go());
     let out = h.next_with(
-        "shadow",
+        "auto",
         r#"{"tasks": [{"name": "t1", "waits_on": []}], "finalize": "yes"}"#,
     );
     assert!(out.status.success(), "{}", describe(&out));
@@ -759,8 +764,8 @@ fn a_batch_scoped_tick_consults_once_without_a_lock_error() {
 
 #[test]
 fn a_crash_between_the_record_and_the_evidence_is_not_consulted_again() {
-    let h = ready(&standard("shadow", "shadow"), vec![go(), go()]);
-    h.next_mode("shadow");
+    let h = ready(&standard("never", "never"), vec![go(), go()]);
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
     // Rewrite the record as `applied` with no evidence after it.
     let log = h
@@ -808,8 +813,8 @@ fn shadow_changes_nothing_the_agent_sees() {
             assert_eq!(json_out(&a), json_out(&b), "answer {:?}", answer);
         }
         assert_eq!(transitions(&shadow), transitions(&off));
-        assert_eq!(shadow.stub.request_count(), 1);
-        assert_eq!(shadow.consultations().len(), 1);
+        assert_eq!(shadow.stub.request_count(), 0);
+        assert!(shadow.consultations().is_empty());
     }
 }
 
@@ -892,9 +897,10 @@ states:
         required: true
         description: Clear?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Yes.", mode: auto}
-            exit: {description: "No.", mode: auto}
+            proceed: {description: "Yes."}
+            exit: {description: "No."}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -904,9 +910,10 @@ states:
         required: true
         description: How big?
         decider:
+          stability: stable
           answers:
-            small: {description: "One file.", mode: auto}
-            large: {description: "Many files.", mode: auto}
+            small: {description: "One file."}
+            large: {description: "Many files."}
           escape: {value: unknown, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -994,9 +1001,10 @@ states:
         required: true
         description: The change is ready.
         decider:
+          stability: stable
           answers:
-            true: {description: "Ready.", mode: auto, threshold: 0.9}
-            false: {description: "Not ready.", mode: auto, threshold: 0.9}
+            true: {description: "Ready.", threshold: 0.9}
+            false: {description: "Not ready.", threshold: 0.9}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
     transitions:
@@ -1118,8 +1126,9 @@ GATES    accepts:
         required: true
         description: Is the item clear?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Clear.", mode: auto}
+            proceed: {description: "Clear."}
             exit: {description: "Vague.", mode: never}
           escape: {value: unclear, description: "Cannot tell."}
           inputs:
@@ -1459,7 +1468,7 @@ fn a_short_timeout_bounds_the_whole_tick() {
 
 #[test]
 fn five_chained_states_make_at_most_four_requests() {
-    let h = Harness::new(&chain(5, "auto"));
+    let h = Harness::new(&chain(5));
     h.init();
     for _ in 0..5 {
         h.stub.push(go());
@@ -1474,7 +1483,7 @@ fn five_chained_states_make_at_most_four_requests() {
 #[test]
 fn an_answer_routing_to_a_state_visited_this_call_is_not_applied() {
     // s1 -> s2 -> s3, and s3's `proceed` leads back to s2.
-    let tpl = chain(3, "auto").replacen("      - target: last\n", "      - target: s2\n", 1);
+    let tpl = chain(3).replacen("      - target: last\n", "      - target: s2\n", 1);
     let h = Harness::new(&tpl);
     h.init();
     for _ in 0..3 {
@@ -1532,9 +1541,10 @@ states:
         required: true
         description: Clear?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Yes.", mode: shadow}
-            exit: {description: "No.", mode: shadow}
+            proceed: {description: "Yes.", mode: never}
+            exit: {description: "No.", mode: never}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {context: outline.md, label: outline_item}
@@ -1573,7 +1583,7 @@ fn context_variables_and_captures_reach_the_payload() {
     let h = Harness::new(ACTION_INPUTS);
     h.init();
     h.stub.push(go());
-    let out = h.next_mode("shadow");
+    let out = h.next_mode("auto");
     assert!(out.status.success(), "{}", describe(&out));
     assert_eq!(json_out(&out)["state"], "review");
     assert_eq!(h.stub.request_count(), 1);
@@ -1591,11 +1601,11 @@ fn context_variables_and_captures_reach_the_payload() {
 #[test]
 fn the_default_budget_is_8192_bytes() {
     for (size, requests, outcome) in [(8192, 1, "not_applied"), (8193, 0, "input_unavailable")] {
-        let h = Harness::new(&standard("shadow", "shadow"));
+        let h = Harness::new(&standard("never", "never"));
         h.init();
         h.context_add("outline.md", &"x".repeat(size));
         h.stub.push(go());
-        h.next_mode("shadow");
+        h.next_mode("auto");
         assert_eq!(h.stub.request_count(), requests, "{} bytes", size);
         assert_eq!(h.consultations()[0]["outcome"], outcome, "{} bytes", size);
     }
@@ -1623,11 +1633,11 @@ fn jsonl(path: &std::path::Path) -> Vec<Value> {
 
 #[test]
 fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
-    let h = Harness::new(&standard("shadow", "shadow"));
+    let h = Harness::new(&standard("never", "never"));
     h.init();
     h.context_add("outline.md", &"x".repeat(8193));
     h.stub.push(go());
-    h.next_mode("shadow");
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 0);
 
     let c = &h.consultations()[0];
@@ -1656,7 +1666,7 @@ fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
     assert_eq!(r["koto.decider.input_bytes"], 8193);
     assert_eq!(r["koto.decider.field"], "verdict");
     assert_eq!(r["koto.decider.answer"], "no_answer");
-    assert_eq!(r["koto.decider.mode"], "shadow");
+    assert_eq!(r["koto.decider.mode"], "never");
     assert!(r.get("koto.decider.threshold_met").is_none(), "{r}");
     // The context key (which `context_reads` names on its own records) and
     // the input's content stay out of the consultation's record.
@@ -1669,10 +1679,10 @@ fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
 
 #[test]
 fn the_agents_answer_after_a_shadow_consultation_pairs_in_the_journal() {
-    let h = ready(&standard("shadow", "shadow"), vec![go()]);
-    h.next_mode("shadow");
+    let h = ready(&standard("never", "never"), vec![go()]);
+    h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
-    let out = h.next_with("shadow", r#"{"verdict": "exit"}"#);
+    let out = h.next_with("auto", r#"{"verdict": "exit"}"#);
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 
     let journal = jsonl(&journal_path(&h));
@@ -1688,7 +1698,7 @@ fn the_agents_answer_after_a_shadow_consultation_pairs_in_the_journal() {
     let (c, a) = (consulted[0], answered[0]);
     assert_eq!(c["koto.decider.field"], "verdict");
     assert_eq!(c["koto.decider.answer"], "proceed");
-    assert_eq!(c["koto.decider.mode"], "shadow");
+    assert_eq!(c["koto.decider.mode"], "never");
     assert_eq!(c["koto.decider.threshold_met"], true);
     assert_eq!(a["koto.decider.field"], "verdict");
     assert_eq!(a["koto.decider.agent_answer"], "exit");
@@ -1699,11 +1709,11 @@ fn the_agents_answer_after_a_shadow_consultation_pairs_in_the_journal() {
 
 #[test]
 fn the_payload_holds_only_the_question_and_its_inputs() {
-    let h = ready(&standard("shadow", "shadow"), vec![go()]);
+    let h = ready(&standard("never", "never"), vec![go()]);
     // Another context key and a template variable that aren't declared as
     // inputs must not travel.
     h.context_add("secret-notes.md", "UNDECLARED-CONTEXT-33aa");
-    h.next_mode("shadow");
+    h.next_mode("auto");
     let req = h.stub.last_request().unwrap();
     assert_eq!(
         req.json(),
@@ -1738,20 +1748,20 @@ fn the_payload_holds_only_the_question_and_its_inputs() {
 
 #[test]
 fn identical_inputs_hash_identically() {
-    let a = ready(&standard("shadow", "shadow"), vec![go()]);
-    a.next_mode("shadow");
-    let b = ready(&standard("shadow", "shadow"), vec![go()]);
-    b.next_mode("shadow");
+    let a = ready(&standard("never", "never"), vec![go()]);
+    a.next_mode("auto");
+    let b = ready(&standard("never", "never"), vec![go()]);
+    b.next_mode("auto");
     let ha = a.consultations()[0]["input_sha256"].clone();
     let hb = b.consultations()[0]["input_sha256"].clone();
     assert!(ha.as_str().unwrap().len() == 64);
     assert_eq!(ha, hb);
 
-    let c = Harness::new(&standard("shadow", "shadow"));
+    let c = Harness::new(&standard("never", "never"));
     c.init();
     c.context_add("outline.md", "a different outline");
     c.stub.push(go());
-    c.next_mode("shadow");
+    c.next_mode("auto");
     assert_ne!(c.consultations()[0]["input_sha256"], ha);
 }
 
@@ -1761,7 +1771,7 @@ fn identical_inputs_hash_identically() {
 
 #[test]
 fn directive_bytes_match_what_the_agent_would_have_received() {
-    let tpl = standard("shadow", "shadow").replace(
+    let tpl = standard("never", "never").replace(
         "Review the outline item for {{PLAN_DOC}} and decide whether it is clear.\n",
         "Review the outline item for {{PLAN_DOC}} and decide whether it is clear.\n\n<!-- details -->\n\nRead {{PLAN_DOC}} first, then compare it with the outline.\n",
     );
@@ -1773,7 +1783,7 @@ fn directive_bytes_match_what_the_agent_would_have_received() {
     let expected = resp["directive"].as_str().unwrap().len() + details.len();
 
     let h = ready(&tpl, vec![go()]);
-    let out = json_out(&h.next_mode("shadow"));
+    let out = json_out(&h.next_mode("auto"));
     assert_eq!(out, resp);
     assert_eq!(
         h.consultations()[0]["directive_bytes"].as_u64().unwrap() as usize,
@@ -1783,13 +1793,13 @@ fn directive_bytes_match_what_the_agent_would_have_received() {
 
 #[test]
 fn endpoint_origin_names_where_the_endpoint_came_from() {
-    let h = ready(&standard("shadow", "shadow"), vec![go()]);
-    h.next_mode("shadow");
+    let h = ready(&standard("never", "never"), vec![go()]);
+    h.next_mode("auto");
     assert_eq!(h.consultations()[0]["endpoint_origin"], "env");
 
-    let h = ready(&standard("shadow", "shadow"), vec![go()]);
+    let h = ready(&standard("never", "never"), vec![go()]);
     h.user_config(&format!(
-        "[decider]\nmode = \"shadow\"\napi_key = \"{}\"\nendpoint = \"{}\"\n",
+        "[decider]\nmode = \"auto\"\napi_key = \"{}\"\nendpoint = \"{}\"\n",
         KEY,
         h.stub.url()
     ));
@@ -1801,20 +1811,20 @@ fn endpoint_origin_names_where_the_endpoint_came_from() {
 
 #[test]
 fn provider_and_model_are_recorded() {
-    let h = ready(&standard("shadow", "shadow"), vec![go()]);
-    h.next_mode("shadow");
+    let h = ready(&standard("never", "never"), vec![go()]);
+    h.next_mode("auto");
     let c = &h.consultations()[0];
     assert_eq!(c["provider"], "jev");
     assert_eq!(c["model"], "jev-test-1.2.3");
 
     let h = ready(
-        &standard("shadow", "shadow"),
+        &standard("never", "never"),
         vec![Reply::json(
             &json!({"answers": {"verdict": {"type": "choice",
             "probabilities": {"proceed": 0.95, "exit": 0.03, "unclear": 0.02}}}}),
         )],
     );
-    h.next_mode("shadow");
+    h.next_mode("auto");
     assert_eq!(h.consultations()[0]["model"], "unknown");
 }
 
@@ -1869,8 +1879,8 @@ fn routing_counts_every_billed_answer_with_its_provider_and_model() {
         (Reply::status(503), None, 0, "unknown", Some("http_status")),
     ];
     for (reply, tokens, unread, model, error_class) in cases {
-        let h = ready(&standard("shadow", "shadow"), vec![reply]);
-        h.next_mode("shadow");
+        let h = ready(&standard("never", "never"), vec![reply]);
+        h.next_mode("auto");
         let c = &h.consultations()[0];
         let label = c.to_string();
         assert_eq!(c["provider"], "jev", "{}", label);
@@ -1997,7 +2007,7 @@ fn the_record_holds_no_input_key_or_response_text() {
 #[test]
 fn with_data_cannot_set_source() {
     // An undeclared `source` key is refused by accepts validation.
-    let h = ready(&standard("shadow", "shadow"), vec![]);
+    let h = ready(&standard("never", "never"), vec![]);
     h.next_mode("off");
     let out = h.next_with("off", r#"{"source": "decider", "verdict": "proceed"}"#);
     assert!(!out.status.success());
@@ -2007,7 +2017,7 @@ fn with_data_cannot_set_source() {
         .all(|e| e["payload"].get("source").is_none()));
 
     // A declared `source` field lands in `fields`, never on the event.
-    let tpl = standard("shadow", "shadow").replace(
+    let tpl = standard("never", "never").replace(
         "    transitions:\n      - target: work\n",
         "      source:\n        type: string\n        required: false\n        description: where\n    transitions:\n      - target: work\n",
     );

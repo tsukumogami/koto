@@ -1389,7 +1389,7 @@ pub fn judge(input: &JudgeInput<'_>, results: Vec<CaseResult>) -> FixtureReport 
                 .answers
                 .get(v)
                 .map_or(DeciderMode::DEFAULT, |a| match field.decider.stability {
-                    Some(level) => declared_mode(level, a),
+                    Some(level) => declared_mode(Some(level), a),
                     None => a.mode.unwrap_or(DeciderMode::DEFAULT),
                 });
             FixtureValue {

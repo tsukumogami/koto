@@ -6,7 +6,7 @@ pub mod validate;
 
 use serde::{Deserialize, Serialize};
 
-use crate::decider::SettingOrigin;
+use crate::decider::{ClassifierSetting, GlobalMode, SettingOrigin};
 
 /// Top-level koto configuration.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
@@ -30,6 +30,11 @@ pub struct KotoConfig {
     /// exactly as before.
     #[serde(default, skip_serializing_if = "DeciderConfig::is_empty")]
     pub decider: DeciderConfig,
+    /// How far koto may go with a classifier use. `resolve::load_config`
+    /// puts the setting in effect here, whichever place it came from, so
+    /// `koto config get`, `list` and `list --json` all show that one.
+    #[serde(default, skip_serializing_if = "ClassifierConfig::is_empty")]
+    pub classifier: ClassifierConfig,
     /// Where the secret settings came from, and every secret value a config
     /// file set, in any layer. Filled by `resolve::load_config`,
     /// never serialized; read by [`redaction_keys`].
@@ -140,8 +145,13 @@ pub fn redaction_keys(config: &KotoConfig) -> Vec<(String, String)> {
 ///
 /// Parsing is lenient: a wrong-typed value or unknown key never fails the
 /// whole file. The bad value is treated as unset and a warning is kept in
-/// `warnings`, which [`resolve::resolve_decider`] returns to the caller.
-/// Nothing here is interpreted until `resolve_decider` runs.
+/// `warnings`, which [`resolve::resolve_decider`] returns to the caller. The
+/// one exception is a `mode` koto can't read, which counts as `off`.
+///
+/// `mode` and `project_mode` are what `koto config get decider.mode` shows.
+/// What koto does with a classifier use comes from `env`, `user` and
+/// `project`, which keep each place's old and new setting apart until
+/// `resolve_decider` weighs them.
 #[derive(Clone, Default, Serialize)]
 pub struct DeciderConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,10 +165,19 @@ pub struct DeciderConfig {
     /// Mode from project config. Can only lower the effective mode.
     #[serde(skip)]
     pub project_mode: Option<String>,
-    /// `KOTO_CLASSIFIER_STABILITY` as given: how far uses that name a
-    /// stability level may go. No config file sets it.
+    /// What the environment says about classifier uses.
     #[serde(skip)]
-    pub classifier_stability: Option<String>,
+    pub(crate) env: ClassifierPlace,
+    /// What the user's file says about them.
+    #[serde(skip)]
+    pub(crate) user: ClassifierPlace,
+    /// What a trusted project file says about them.
+    #[serde(skip)]
+    pub(crate) project: ClassifierPlace,
+    /// The file has a `mode` that isn't a string, or a `decider` that isn't a
+    /// table, so its `mode` counts as `off`.
+    #[serde(skip)]
+    pub(crate) mode_unusable: bool,
     /// Layer `mode` came from (`User` or `Env`; `Default` when unset).
     #[serde(skip)]
     pub mode_origin: SettingOrigin,
@@ -172,6 +191,17 @@ pub struct DeciderConfig {
     /// Never contains a key value.
     #[serde(skip)]
     pub warnings: Vec<String>,
+}
+
+/// What one place (the environment, the user's file or a project file) says
+/// about classifier uses. A value koto can't read is already the lowest one
+/// here: `off` for the old setting, `none` for the new.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ClassifierPlace {
+    /// `KOTO_DECIDER` or `decider.mode`.
+    pub(crate) old: Option<GlobalMode>,
+    /// `KOTO_CLASSIFIER_STABILITY` or `classifier.stability`.
+    pub(crate) new: Option<ClassifierSetting>,
 }
 
 impl DeciderConfig {
@@ -199,7 +229,10 @@ impl std::fmt::Debug for DeciderConfig {
             )
             .field("timeout_ms", &self.timeout_ms)
             .field("project_mode", &self.project_mode)
-            .field("classifier_stability", &self.classifier_stability)
+            .field("env", &self.env)
+            .field("user", &self.user)
+            .field("project", &self.project)
+            .field("mode_unusable", &self.mode_unusable)
             .field("mode_origin", &self.mode_origin)
             .field("api_key_origin", &self.api_key_origin)
             .field("endpoint_origin", &self.endpoint_origin)
@@ -227,8 +260,12 @@ impl DeciderConfig {
         let table = match raw.as_table() {
             Some(t) => t,
             None => {
-                out.warnings
-                    .push("[decider] must be a table; ignoring it".to_string());
+                out.mode_unusable = true;
+                out.warnings.push(
+                    "decider must be a table, with mode one of off, shadow, auto; \
+                     mode counts as off"
+                        .to_string(),
+                );
                 return out;
             }
         };
@@ -242,6 +279,14 @@ impl DeciderConfig {
                             "api_key" => out.api_key = s,
                             _ => out.endpoint = s,
                         }
+                    }
+                    None if k == "mode" => {
+                        out.mode_unusable = true;
+                        out.warnings.push(resolve::not_one_of(
+                            "decider.mode",
+                            resolve::OLD_MODES,
+                            "off",
+                        ));
                     }
                     None => out
                         .warnings
@@ -260,6 +305,64 @@ impl DeciderConfig {
             }
         }
         out
+    }
+}
+
+/// The `[classifier]` table.
+///
+/// Parsing is as lenient as [`DeciderConfig`]'s: nothing in it fails the
+/// whole file. A `stability` koto can't read counts as `none`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ClassifierConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stability: Option<String>,
+    /// The file has a `stability` that isn't a string, or a `classifier` that
+    /// isn't a table.
+    #[serde(skip)]
+    pub(crate) unusable: bool,
+    /// Problems found while parsing. Never contains a value.
+    #[serde(skip)]
+    pub(crate) warnings: Vec<String>,
+}
+
+impl ClassifierConfig {
+    /// True when there is nothing to show.
+    pub fn is_empty(&self) -> bool {
+        self.stability.is_none()
+    }
+}
+
+impl<'de> Deserialize<'de> for ClassifierConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = toml::Value::deserialize(deserializer)?;
+        let mut out = ClassifierConfig::default();
+        let names = ClassifierSetting::NAMES.join(", ");
+        let Some(table) = raw.as_table() else {
+            out.unusable = true;
+            out.warnings.push(format!(
+                "classifier must be a table, with stability one of {names}; \
+                 stability counts as none"
+            ));
+            return Ok(out);
+        };
+        for (k, v) in table {
+            match (k.as_str(), v.as_str()) {
+                ("stability", Some(s)) => out.stability = Some(s.to_string()),
+                ("stability", None) => {
+                    out.unusable = true;
+                    out.warnings
+                        .push(resolve::not_one_of("classifier.stability", &names, "none"));
+                }
+                (other, _) => out.warnings.push(format!(
+                    "unknown key classifier.{}; ignoring it",
+                    sanitize_key_name(other)
+                )),
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -606,6 +709,8 @@ pub fn get_value(config: &KotoConfig, key: &str) -> Option<String> {
             .as_deref()
             .map(validate::display_decider_endpoint),
         "decider.timeout_ms" => config.decider.timeout_ms.map(|n| n.to_string()),
+        // The setting in effect, once `load_config` has worked it out.
+        "classifier.stability" => config.classifier.stability.clone(),
         _ => None,
     }
 }
@@ -804,6 +909,19 @@ pub fn set_value_in_toml(doc: &mut toml::Value, key: &str, value: &str) -> Resul
             let decider_table = decider.as_table_mut().ok_or("decider is not a table")?;
             decider_table.insert(field.to_string(), toml_value);
         }
+        "classifier.stability" => {
+            let setting = validate::validate_classifier_stability_value(value)?;
+            let classifier = table
+                .entry("classifier")
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            let classifier_table = classifier
+                .as_table_mut()
+                .ok_or("classifier is not a table")?;
+            classifier_table.insert(
+                "stability".to_string(),
+                toml::Value::String(setting.to_string()),
+            );
+        }
         "machine.name" => {
             crate::session::version::validate_machine_name(value)
                 .map_err(|rule| format!("invalid machine.name: {}", rule))?;
@@ -924,6 +1042,14 @@ pub fn unset_value_in_toml(doc: &mut toml::Value, key: &str) -> Result<bool, Str
             }
             Ok(false)
         }
+        "classifier.stability" => {
+            if let Some(classifier) = table.get_mut("classifier") {
+                if let Some(t) = classifier.as_table_mut() {
+                    return Ok(t.remove("stability").is_some());
+                }
+            }
+            Ok(false)
+        }
         "machine.name" => {
             if let Some(machine) = table.get_mut("machine") {
                 if let Some(t) = machine.as_table_mut() {
@@ -969,6 +1095,7 @@ pub const ALL_KEYS: &[&str] = &[
     "decider.api_key",
     "decider.endpoint",
     "decider.timeout_ms",
+    "classifier.stability",
     "machine.name",
 ];
 

@@ -4,8 +4,7 @@
 //! loop asks a [`DeciderPort`] whether an opted-in decider can answer
 //! instead (DESIGN-jev-decision-offload.md, Decision 2). This module holds
 //! the port interface, the choice of each value's mode
-//! ([`DeciderPolicy::mode_for`]) with the rule for questions that name no
-//! level ([`effective_mode`]), the visit boundary ([`visit_start_index`],
+//! ([`DeciderPolicy::mode_for`]), the visit boundary ([`visit_start_index`],
 //! [`prior_consultation`]), and the pure decision of whether an answer
 //! applies.
 //!
@@ -25,9 +24,7 @@ use crate::decider::record::{
 };
 use crate::decider::request::{declared_fields, DeclaredField};
 use crate::decider::stability::{answer_mode, use_policy, ClassifierSetting, UsePolicy};
-use crate::decider::types::{
-    DeciderError, DecisionResponse, GlobalMode, SettingOrigin, UsageTally,
-};
+use crate::decider::types::{DeciderError, DecisionResponse, SettingOrigin, UsageTally};
 use crate::engine::advance::{conditional_match_indices, AdvanceError};
 use crate::engine::evidence::validate_evidence;
 use crate::engine::persistence::{any_entry_index, derive_state_from_log};
@@ -49,101 +46,31 @@ const UNKNOWN_MODEL: &str = "unknown";
 // Modes
 // ---------------------------------------------------------------------------
 
-/// The mode of one declared value of a question that names no level, after
-/// every layer has had its say. A question that names a level gets its modes
-/// from [`answer_mode`] instead; [`DeciderPolicy::mode_for`] picks between
-/// the two.
-///
-/// The minimum of the user mode, the project mode (absent means no project
-/// limit), and the template's per-value mode, in the order
-/// `off < shadow < auto`. A template `never` ranks as `shadow` for deciding
-/// whether to consult, and is returned as [`DeciderMode::Never`] whenever
-/// the result isn't `off`, so it is recorded as `never` and never applied.
-///
-/// This is the only definition of that rule. Config, the CLI, and the
-/// decider module call it rather than re-deriving such a mode.
-pub fn effective_mode(
-    user: GlobalMode,
-    project: Option<GlobalMode>,
-    template: DeciderMode,
-) -> DeciderMode {
-    fn rank_global(m: GlobalMode) -> u8 {
-        match m {
-            GlobalMode::Off => 0,
-            GlobalMode::Shadow => 1,
-            GlobalMode::Auto => 2,
-        }
-    }
-    let template_rank = match template {
-        DeciderMode::Off => 0,
-        DeciderMode::Shadow | DeciderMode::Never => 1,
-        DeciderMode::Auto => 2,
-    };
-    let rank = rank_global(user)
-        .min(project.map_or(2, rank_global))
-        .min(template_rank);
-    match (rank, template) {
-        (0, _) => DeciderMode::Off,
-        (_, DeciderMode::Never) => DeciderMode::Never,
-        (1, _) => DeciderMode::Shadow,
-        _ => DeciderMode::Auto,
-    }
-}
-
-/// The effective global mode: [`effective_mode`] with no template limit,
-/// as a [`GlobalMode`]. What `resolve_decider` reports as the user's mode
-/// after the project minimum.
-pub fn effective_global_mode(user: GlobalMode, project: Option<GlobalMode>) -> GlobalMode {
-    match effective_mode(user, project, DeciderMode::Auto) {
-        DeciderMode::Off => GlobalMode::Off,
-        DeciderMode::Shadow | DeciderMode::Never => GlobalMode::Shadow,
-        DeciderMode::Auto => GlobalMode::Auto,
-    }
-}
-
-/// The settings a port consults under: the classifier setting for the uses
-/// that name a level, the user and project modes for those that name none.
+/// The setting a port consults under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeciderPolicy {
-    /// How far uses that name a level may go.
+    /// How far koto may go with a use.
     pub setting: ClassifierSetting,
-    /// `KOTO_DECIDER` or user `decider.mode`.
-    pub user: GlobalMode,
-    /// Project `decider.mode`; `None` when the project sets none.
-    pub project: Option<GlobalMode>,
 }
 
 impl DeciderPolicy {
     pub fn from_settings(settings: &DeciderSettings) -> Self {
         DeciderPolicy {
             setting: settings.classifier(),
-            user: settings.user_mode(),
-            project: settings.project_mode(),
         }
     }
 
-    /// The mode `answer`, one of `question`'s, is evaluated in. A question
-    /// that names a level never follows the user and project modes.
+    /// The mode `answer`, one of `question`'s, is evaluated in.
     pub fn mode_for(&self, question: &FieldDecider, answer: &DeciderAnswer) -> DeciderMode {
-        match question.stability {
-            Some(level) => answer_mode(use_policy(self.setting, level), answer),
-            None => effective_mode(
-                self.user,
-                self.project,
-                answer.mode.unwrap_or(DeciderMode::DEFAULT),
-            ),
-        }
+        answer_mode(use_policy(self.setting, question.stability), answer)
     }
 
-    /// Whether a run asks `question` at all. Only a level's answer is given
-    /// here: a question that names none is left out by its modes, all `off`.
-    /// `Record` isn't asked either, on purpose. Its answer could never count
-    /// ([`answer_mode`] keeps it in `shadow`), but a run would wait for it
-    /// like for any other: there is no time limit or record of its own.
+    /// Whether a run asks `question` at all. `Record` isn't asked, on
+    /// purpose. Its answer could never count ([`answer_mode`] never puts it
+    /// above `shadow`), but a run would wait for it like for any other: there
+    /// is no time limit or record of its own.
     fn asks(&self, question: &FieldDecider) -> bool {
-        question
-            .stability
-            .is_none_or(|level| use_policy(self.setting, level) == UsePolicy::Act)
+        use_policy(self.setting, question.stability) == UsePolicy::Act
     }
 }
 
@@ -660,45 +587,31 @@ mod tests {
     use crate::decider::types::ErrorClass;
     use crate::engine::types::Event;
 
-    // -- effective_mode ---------------------------------------------------
-
-    use DeciderMode as D;
-    use GlobalMode as G;
-
     #[test]
-    fn per_value_mode_is_the_minimum_of_the_three() {
-        // User lowest.
-        assert_eq!(effective_mode(G::Shadow, Some(G::Auto), D::Auto), D::Shadow);
-        assert_eq!(effective_mode(G::Off, Some(G::Auto), D::Auto), D::Off);
-        // Project lowest.
-        assert_eq!(effective_mode(G::Auto, Some(G::Shadow), D::Auto), D::Shadow);
-        assert_eq!(effective_mode(G::Auto, Some(G::Off), D::Auto), D::Off);
-        // Template lowest.
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Shadow), D::Shadow);
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Off), D::Off);
-        // All auto, and no project limit.
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Auto), D::Auto);
-        assert_eq!(effective_mode(G::Auto, None, D::Auto), D::Auto);
-    }
-
-    #[test]
-    fn never_is_consulted_as_shadow_and_recorded_as_never() {
-        // Under user and project auto: consulted (not off), recorded never.
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Never), D::Never);
-        assert_eq!(effective_mode(G::Auto, None, D::Never), D::Never);
-        assert_eq!(effective_mode(G::Shadow, None, D::Never), D::Never);
-        // Off anywhere still wins.
-        assert_eq!(effective_mode(G::Off, None, D::Never), D::Off);
-        assert_eq!(effective_mode(G::Auto, Some(G::Off), D::Never), D::Off);
-    }
-
-    #[test]
-    fn effective_global_mode_is_the_user_project_minimum() {
-        assert_eq!(effective_global_mode(G::Auto, None), G::Auto);
-        assert_eq!(effective_global_mode(G::Auto, Some(G::Shadow)), G::Shadow);
-        assert_eq!(effective_global_mode(G::Shadow, Some(G::Auto)), G::Shadow);
-        assert_eq!(effective_global_mode(G::Auto, Some(G::Off)), G::Off);
-        assert_eq!(effective_global_mode(G::Off, Some(G::Auto)), G::Off);
+    fn a_values_mode_follows_the_setting_the_level_and_never() {
+        use crate::template::decider::Stability;
+        use ClassifierSetting as S;
+        use DeciderMode as D;
+        let tpl = chain_with(&[("s1", "last")], true, "");
+        let field = &tpl.states["s1"].accepts.as_ref().unwrap()["verdict"];
+        let mut question = field.question().unwrap().clone();
+        // `go` is marked never and `hold` isn't.
+        for (setting, level, go, hold) in [
+            (S::None, Some(Stability::Stable), D::Off, D::Off),
+            (S::Stable, Some(Stability::Stable), D::Never, D::Auto),
+            (S::Experimental, Some(Stability::Stable), D::Never, D::Auto),
+            (S::Stable, None, D::Off, D::Off),
+            (S::Experimental, None, D::Never, D::Shadow),
+        ] {
+            question.stability = level;
+            let policy = DeciderPolicy { setting };
+            let mode = |v: &str| policy.mode_for(&question, &question.answers[v]);
+            assert_eq!(
+                (mode("go"), mode("hold")),
+                (go, hold),
+                "{setting:?} {level:?}"
+            );
+        }
     }
 
     // -- visit boundary ---------------------------------------------------
@@ -929,12 +842,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("compile: {:#}\n{}", e, src))
     }
 
-    const DECIDER: &str = r#"{answers: {go: {description: "Yes.", mode: GO_MODE}, hold: {description: "No.", mode: auto}}, escape: {value: unclear, description: "Unknown."}, inputs: [{var: NOTE, label: note}]}"#;
+    const DECIDER: &str = r#"{stability: stable, answers: {go: {description: "Yes."GO_NEVER}, hold: {description: "No."}}, escape: {value: unclear, description: "Unknown."}, inputs: [{var: NOTE, label: note}]}"#;
 
-    /// Declared states `(name, go_target)`, each with `verdict` (`go` in
-    /// `go_mode`, `hold` in auto) routing `go` to its target and `hold` to
+    fn decider(go_never: bool) -> String {
+        DECIDER.replace("GO_NEVER", if go_never { ", mode: never" } else { "" })
+    }
+
+    /// Declared states `(name, go_target)`, each with a stable `verdict` (`go`
+    /// marked never when `go_never`) routing `go` to its target and `hold` to
     /// `parked`. `last` and `parked` are undeclared, non-terminal stops.
-    fn chain_with(states: &[(&str, &str)], go_mode: &str, gates: &str) -> CompiledTemplate {
+    fn chain_with(states: &[(&str, &str)], go_never: bool, gates: &str) -> CompiledTemplate {
         let mut src = format!(
             "---\nname: chain\nversion: \"1.0\"\ninitial_state: {}\nvariables:\n  NOTE:\n    description: n\n    default: x\nstates:\n",
             states[0].0
@@ -942,7 +859,7 @@ mod tests {
         for (name, target) in states {
             src.push_str(&format!(
                 "  {name}:\n{gates}    accepts:\n      verdict:\n        type: enum\n        values: [go, hold]\n        required: true\n        description: \"Go on?\"\n        decider: {decider}\n    transitions:\n      - target: {target}\n        when:\n          verdict: go\n      - target: parked\n        when:\n          verdict: hold\n",
-                decider = DECIDER.replace("GO_MODE", go_mode),
+                decider = decider(go_never),
             ));
         }
         src.push_str(
@@ -956,7 +873,7 @@ mod tests {
     }
 
     fn chain(states: &[(&str, &str)]) -> CompiledTemplate {
-        chain_with(states, "auto", "")
+        chain_with(states, false, "")
     }
 
     enum Scripted {
@@ -994,20 +911,12 @@ mod tests {
 
     impl FakePort {
         fn new(replies: Vec<Scripted>) -> Self {
-            Self::with_policy(replies, GlobalMode::Auto, None)
+            Self::with_setting(replies, ClassifierSetting::Stable)
         }
 
-        fn with_policy(
-            replies: Vec<Scripted>,
-            user: GlobalMode,
-            project: Option<GlobalMode>,
-        ) -> Self {
+        fn with_setting(replies: Vec<Scripted>, setting: ClassifierSetting) -> Self {
             FakePort {
-                policy: DeciderPolicy {
-                    setting: ClassifierSetting::Stable,
-                    user,
-                    project,
-                },
+                policy: DeciderPolicy { setting },
                 replies: replies.into(),
                 calls: 0,
                 appended: Rc::new(Cell::new(0)),
@@ -1149,7 +1058,7 @@ mod tests {
     fn value_routed_decider() -> CompiledTemplate {
         let src = format!(
             "---\nname: vr\nversion: \"1.0\"\ninitial_state: s1\nvariables:\n  NOTE:\n    description: n\n    default: x\n  MODE:\n    description: m\n    values: [auto, interactive]\n    default: interactive\nstates:\n  s1:\n    accepts:\n      verdict:\n        type: enum\n        values: [go, hold]\n        required: true\n        description: \"Go on?\"\n        decider: {decider}\n    transitions:\n      - target: last\n        when:\n          verdict: go\n          vars.MODE: auto\n      - target: parked\n        when:\n          verdict: go\n          vars.MODE: interactive\n      - target: parked\n        when:\n          verdict: hold\n  parked:\n    accepts:\n      ok:\n        type: boolean\n        required: true\n        description: ok\n    transitions:\n      - target: done\n        when:\n          ok: true\n  last:\n    accepts:\n      ok:\n        type: boolean\n        required: true\n        description: ok\n    transitions:\n      - target: done\n        when:\n          ok: true\n  done:\n    terminal: true\n---\n\n## s1\n\ns\n\n## parked\n\np\n\n## last\n\nl\n\n## done\n\nd\n",
-            decider = DECIDER.replace("GO_MODE", "auto"),
+            decider = decider(false),
         );
         compile_src(&src)
     }
@@ -1388,7 +1297,7 @@ mod tests {
     fn a_failed_gate_skips_the_consultation() {
         let tpl = chain_with(
             &[("s1", "last")],
-            "auto",
+            false,
             "    gates:\n      ci:\n        type: command\n        command: \"true\"\n",
         );
         let mut port = FakePort::new(vec![]);
@@ -1405,9 +1314,9 @@ mod tests {
     }
 
     #[test]
-    fn all_values_off_skips_the_consultation() {
+    fn the_setting_none_skips_the_consultation() {
         let tpl = chain(&[("s1", "last")]);
-        let mut port = FakePort::with_policy(vec![], GlobalMode::Auto, Some(GlobalMode::Off));
+        let mut port = FakePort::with_setting(vec![], ClassifierSetting::None);
         let (r, _) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
         assert_eq!(port.calls, 0);
         assert!(is_evidence_required(&r));
@@ -1527,7 +1436,7 @@ mod tests {
 
     #[test]
     fn never_is_consulted_recorded_and_not_applied() {
-        let tpl = chain_with(&[("s1", "last")], "never", "");
+        let tpl = chain_with(&[("s1", "last")], true, "");
         let mut port = FakePort::new(vec![GO]);
         let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
         assert_eq!(port.calls, 1);
@@ -1543,19 +1452,32 @@ mod tests {
     }
 
     #[test]
-    fn project_shadow_or_user_shadow_is_not_applied() {
-        let tpl = chain(&[("s1", "last")]);
-        for (user, project) in [
-            (GlobalMode::Auto, Some(GlobalMode::Shadow)),
-            (GlobalMode::Shadow, Some(GlobalMode::Auto)),
-        ] {
-            let mut port = FakePort::with_policy(vec![GO], user, project);
-            let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
-            assert_eq!(port.calls, 1);
-            assert_eq!(r.final_state, "s1");
-            let c = consultation(&events);
-            assert_eq!(c.outcome, ConsultationOutcome::NotApplied);
-            assert_eq!(c.fields["verdict"].modes["go"], DeciderMode::Shadow);
+    fn only_a_stable_question_is_asked() {
+        use crate::template::decider::Stability;
+        for level in [None, Some(Stability::Experimental)] {
+            let mut tpl = chain(&[("s1", "last")]);
+            let accepts = tpl.states.get_mut("s1").unwrap().accepts.as_mut().unwrap();
+            let field = accepts.get_mut("verdict").unwrap();
+            let mut question = field.classifier.take().unwrap();
+            question.stability = level;
+            for answer in question.answers.values_mut() {
+                answer.mode = level.is_none().then_some(DeciderMode::Auto);
+            }
+            match level {
+                None => field.decider = Some(question),
+                Some(_) => field.classifier = Some(question),
+            }
+            for setting in [
+                ClassifierSetting::None,
+                ClassifierSetting::Stable,
+                ClassifierSetting::Experimental,
+            ] {
+                let mut port = FakePort::with_setting(vec![], setting);
+                let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
+                assert_eq!(port.calls, 0, "{:?} on {:?}", level, setting);
+                assert_eq!(r.final_state, "s1");
+                assert!(events.is_empty());
+            }
         }
     }
 

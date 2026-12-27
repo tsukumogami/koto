@@ -37,9 +37,7 @@ use crate::decider::check::{
 };
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::decider::stability::{use_policy, ClassifierSetting, UsePolicy};
-use crate::decider::types::{
-    Decider, DecisionRequest, ErrorClass, GlobalMode, SettingOrigin, UsageTally,
-};
+use crate::decider::types::{Decider, DecisionRequest, ErrorClass, SettingOrigin, UsageTally};
 use crate::engine::decider::MAX_CONSULTATIONS_PER_CALL;
 use crate::engine::persistence::{arrival_index, derive_state_from_log};
 use crate::engine::types::{Event, EventPayload};
@@ -251,19 +249,16 @@ pub fn declares_checks(compiled: &crate::template::types::CompiledTemplate) -> b
         .any(|g| g.gate_type == GATE_TYPE_DECIDER_CHECK)
 }
 
-/// The template as this user's settings let koto run it: a criterion that
-/// names a level is kept only when `setting` lets it act (one that would only
-/// be recorded is left out on purpose, as for questions), and one that names
-/// none only when `global`, the effective mode, isn't `off`. A check left
-/// with no criterion is removed, so its command doesn't run and the state
-/// behaves exactly as if it weren't declared (DESIGN-koto-decider-checks.md,
-/// Decision 4). For a user who can't consult, pass `None` and `Off`. Only
-/// called when the template declares a check. The template hash is computed
-/// from the file, not from this view.
+/// The template as this user's setting lets koto run it: a criterion is kept
+/// only when `setting` lets it act. One that would only be recorded is left
+/// out on purpose, as for questions. A check left with no criterion is
+/// removed, so its command doesn't run and the state behaves exactly as if it
+/// weren't declared (DESIGN-koto-decider-checks.md, Decision 4). For a user
+/// who can't consult, pass `None`. Only called when the template declares a
+/// check. The template hash is computed from the file, not from this view.
 pub fn for_setting(
     mut compiled: crate::template::types::CompiledTemplate,
     setting: ClassifierSetting,
-    global: GlobalMode,
 ) -> crate::template::types::CompiledTemplate {
     for state in compiled.states.values_mut() {
         state.gates.retain(|_, g| {
@@ -271,15 +266,11 @@ pub fn for_setting(
                 return true;
             }
             let Some(spec) = g.decider_check.as_mut() else {
-                return global != GlobalMode::Off;
+                return setting != ClassifierSetting::None;
             };
-            if global == GlobalMode::Off {
-                spec.criteria.clear();
+            for criteria in [&mut spec.criteria, &mut spec.levelled] {
+                criteria.retain(|c| use_policy(setting, c.stability) == UsePolicy::Act);
             }
-            spec.levelled.retain(|c| {
-                c.stability
-                    .is_some_and(|level| use_policy(setting, level) == UsePolicy::Act)
-            });
             spec.uses().next().is_some()
         });
     }
@@ -450,9 +441,6 @@ pub struct CliCheckEvaluator<'a> {
     backend: &'a dyn SessionBackend,
     session: &'a str,
     decider: Box<dyn Decider>,
-    /// The user's effective decider mode after any project limit: veto
-    /// needs `auto` on a criterion that names no level.
-    global: GlobalMode,
     endpoint_origin: SettingOrigin,
     budget: ConsultBudget,
     /// Unit-mode consultations this call; never shared with the routing
@@ -472,7 +460,6 @@ impl<'a> CliCheckEvaluator<'a> {
         backend: &'a dyn SessionBackend,
         session: &'a str,
         decider: Box<dyn Decider>,
-        global: GlobalMode,
         endpoint_origin: SettingOrigin,
         budget: ConsultBudget,
         working_dir: &'a Path,
@@ -482,7 +469,6 @@ impl<'a> CliCheckEvaluator<'a> {
             backend,
             session,
             decider,
-            global,
             endpoint_origin,
             budget,
             unit_budget: UnitBudget::new(),
@@ -615,7 +601,7 @@ impl<'a> CliCheckEvaluator<'a> {
             ))
         }) else {
             drop(lock);
-            return unreadable_log_result(name, spec, self.global, duration_ms);
+            return unreadable_log_result(name, spec, duration_ms);
         };
         let visit = Visit::of(events, state);
 
@@ -706,7 +692,7 @@ impl<'a> CliCheckEvaluator<'a> {
             ))
         }) else {
             drop(lock);
-            return unreadable_log_result(name, spec, self.global, duration_ms);
+            return unreadable_log_result(name, spec, duration_ms);
         };
         let visit = Visit::of(events, state);
 
@@ -836,7 +822,7 @@ impl<'a> CliCheckEvaluator<'a> {
         // The labels go only beside a unit.
         let unit_labels = unit.and(labels).cloned();
         let (take, spent) = budget;
-        let mode = criterion_mode(criterion, self.global);
+        let mode = criterion_mode(criterion);
         let sha = input.map(|(sha, _)| sha.as_str());
         let reused = match early {
             None => sha.and_then(|s| reusable(visit, name, &criterion.rule_id, &hash, s, unit)),
@@ -1083,13 +1069,12 @@ fn pass_result(error: &str, duration_ms: Option<u64>) -> StructuredGateResult {
 fn unreadable_log_result(
     gate: &str,
     spec: &DeciderCheckSpec,
-    global: GlobalMode,
     duration_ms: Option<u64>,
 ) -> StructuredGateResult {
     let all: Vec<&str> = spec.uses().map(|c| c.rule_id.as_str()).collect();
     let veto: Vec<&str> = spec
         .uses()
-        .filter(|c| criterion_mode(c, global) == CheckMode::Veto)
+        .filter(|c| criterion_mode(c) == CheckMode::Veto)
         .map(|c| c.rule_id.as_str())
         .collect();
     let finding = Finding {
@@ -1420,6 +1405,7 @@ mod tests {
     use crate::decider::types::{DecisionRequest, DecisionResponse};
     use crate::engine::types::StateFileHeader;
     use crate::session::local::LocalBackend;
+    use crate::template::decider::Stability;
     use crate::template::decider_check::CheckCriterion;
     use std::sync::Arc;
 
@@ -1438,7 +1424,8 @@ mod tests {
         }
     }
 
-    /// A decider check over a fixed slice, one criterion per `(id, mode)`.
+    /// A decider check over a fixed slice, one criterion per `(id, mode)`:
+    /// stable for the mode that blocks, experimental for the one that doesn't.
     fn check_gate(criteria: &[(&str, CheckMode)]) -> Gate {
         let mut gate: Gate = serde_json::from_value(serde_json::json!({
             "type": GATE_TYPE_DECIDER_CHECK,
@@ -1448,7 +1435,8 @@ mod tests {
         gate.decider_check = Some(DeciderCheckSpec {
             max_bytes: 2560,
             label: "comments".into(),
-            criteria: criteria
+            criteria: Vec::new(),
+            levelled: criteria
                 .iter()
                 .map(|(id, mode)| CheckCriterion {
                     rule_id: id.to_string(),
@@ -1458,17 +1446,19 @@ mod tests {
                     fail: "no".into(),
                     escape: "can't tell".into(),
                     threshold: 0.9,
-                    mode: Some(*mode),
+                    mode: None,
                     summary: None,
                     rule_text: None,
-                    stability: None,
+                    stability: Some(match mode {
+                        CheckMode::Veto => Stability::Stable,
+                        CheckMode::Shadow => Stability::Experimental,
+                    }),
                 })
                 .collect(),
             units: None,
             max_units: None,
             unit_document: None,
             unit_section: None,
-            levelled: Vec::new(),
         });
         gate
     }
@@ -1510,7 +1500,6 @@ mod tests {
             backend,
             "wf",
             Box::new(Shared(decider.clone())),
-            GlobalMode::Auto,
             SettingOrigin::Default,
             ConsultBudget::new(),
             dir,
@@ -1576,7 +1565,6 @@ mod tests {
                 sink: Arc::clone(&sink),
                 seen: Arc::clone(&seen),
             }),
-            GlobalMode::Auto,
             SettingOrigin::Default,
             ConsultBudget::new(),
             tmp.path(),
@@ -1603,7 +1591,6 @@ mod tests {
             &backend,
             "wf",
             Box::new(Shared(Arc::new(ScriptedDecider::new()))),
-            GlobalMode::Auto,
             SettingOrigin::Default,
             ConsultBudget::new(),
             tmp.path(),
@@ -1627,7 +1614,6 @@ mod tests {
             &backend,
             "wf",
             Box::new(Shared(decider.clone())),
-            GlobalMode::Auto,
             SettingOrigin::Default,
             ConsultBudget::new(),
             tmp.path(),
@@ -1718,7 +1704,7 @@ mod tests {
                     unit_labels: None,
                 };
                 let graded = vec![Graded {
-                    criterion: &spec.criteria[0],
+                    criterion: &spec.levelled[0],
                     mode,
                     outcome: CheckOutcome::Unanswered(reason),
                     agent: None,
@@ -1972,7 +1958,7 @@ mod tests {
     #[test]
     fn a_waiting_finding_puts_the_command_first_and_quotes_odd_names() {
         let mut gate = check_gate(&[("r", CheckMode::Veto)]);
-        let c = &mut gate.decider_check.as_mut().unwrap().criteria[0];
+        let c = &mut gate.decider_check.as_mut().unwrap().levelled[0];
         c.rule_id = "odd id".into();
         c.question = "Q?".into();
         let f = waiting_finding("wf", "comments", c, UnansweredReason::OverBudget, None);

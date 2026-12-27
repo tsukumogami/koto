@@ -72,7 +72,7 @@ fn criterion_yaml(id: &str) -> String {
             pass: "It names one observable outcome a tester can check."
             fail: "It needs judgment, or names no observable outcome."
             escape: "It isn't an acceptance criterion."
-            mode: veto
+            stability: stable
 "#
     )
 }

@@ -37,96 +37,6 @@ type Settings = fn(&Harness) -> Command;
 // templates
 // ---------------------------------------------------------------------------
 
-/// A template: `states` is the YAML of its states before the terminal
-/// `finished`, and every name in `names` gets a directive.
-fn template(initial: &str, states: &str, names: &[&str]) -> String {
-    let mut out = format!(
-        "---\nname: stability\nversion: \"1.0\"\ninitial_state: {initial}\nvariables:\n  \
-         PLAN_DOC:\n    description: Plan path\n    default: docs/plan-7c1e.md\nstates:\n\
-         {states}  finished:\n    terminal: true\n---\n"
-    );
-    for name in names.iter().chain(&["finished"]) {
-        out.push_str(&format!("\n## {name}\n\nDirective of {name}.\n"));
-    }
-    out
-}
-
-/// A `level` line at `indent`, or nothing for a use that names none.
-fn level(indent: &str, level: Option<&str>) -> String {
-    level.map_or(String::new(), |l| format!("{indent}stability: {l}\n"))
-}
-
-/// The field `verdict`; `proceed` carries `proceed_mode` when given.
-fn verdict_field(stability: Option<&str>, proceed_mode: &str) -> String {
-    format!(
-        r#"      verdict:
-        type: enum
-        values: [proceed, stop]
-        required: true
-        description: Is the change ready?
-        decider:
-{}          answers:
-            proceed: {{description: "The change is ready."{proceed_mode}}}
-            stop: {{description: "The change isn't ready.", mode: never}}
-          escape: {{value: unclear, description: "Can't tell."}}
-          inputs:
-            - {{var: PLAN_DOC, label: plan_path}}
-"#,
-        level("          ", stability)
-    )
-}
-
-/// The field `size`, with `mode` on both answers when given.
-fn size_field(stability: Option<&str>, mode: &str) -> String {
-    format!(
-        r#"      size:
-        type: enum
-        values: [small, large]
-        required: true
-        description: How big is the change?
-        decider:
-{}          answers:
-            small: {{description: "One file, one idea."{mode}}}
-            large: {{description: "Several parts that need a plan."{mode}}}
-          escape: {{value: unclear, description: "Can't tell."}}
-          inputs:
-            - {{var: PLAN_DOC, label: plan_path}}
-"#,
-        level("          ", stability)
-    )
-}
-
-fn criterion(id: &str, stability: Option<&str>) -> String {
-    format!(
-        r#"          {id}:
-            rule_ref: "https://example.org/rules/{id}"
-            question: "Is the text good on {id}?"
-            pass: "It is."
-            fail: "It isn't."
-            escape: "Can't tell."
-{}"#,
-        level("            ", stability)
-    )
-}
-
-/// The state `name`, with a check over `slice.txt` that marks each
-/// extraction in `extracted.txt`, moving on to `finished`. `gates` holds the
-/// YAML of any gate beside the check, and `when` what the transition tests.
-fn check_state(name: &str, (gates, when): (&str, &str), criteria: &str) -> String {
-    format!(
-        r#"  {name}:
-    gates:
-{gates}      comments:
-        type: decider-check
-        command: "echo x >> extracted.txt; cat slice.txt"
-        label: comments
-        criteria:
-{criteria}    transitions:
-      - target: finished
-{when}"#
-    )
-}
-
 /// The two-question workflow, with the levels of its four uses named.
 ///
 /// `work` also waits for the context key `change.md`, and its slice is empty
@@ -170,45 +80,9 @@ fn workflow() -> String {
     template("review", &states, &["review", "rework", "scope", "work"])
 }
 
-/// A template whose one state holds `fields`; `verdict: proceed` moves on.
-fn one_state(fields: &str) -> String {
-    let states = format!(
-        r#"  review:
-    accepts:
-{fields}    transitions:
-      - target: work
-        when: {{verdict: proceed}}
-      - target: rework
-        when: {{verdict: stop}}
-{OTHER_STATES}"#
-    );
-    template("review", &states, &["review", "work", "rework"])
-}
-
-/// Two states that wait for the agent, for a question to route to.
-const OTHER_STATES: &str = r#"  work:
-    accepts:
-      done: {type: boolean, required: true, description: Done?}
-    transitions:
-      - target: finished
-        when: {done: true}
-  rework:
-    accepts:
-      again: {type: boolean, required: true, description: Again?}
-    transitions:
-      - target: review
-        when: {again: true}
-"#;
-
 // ---------------------------------------------------------------------------
 // replies and harness helpers
 // ---------------------------------------------------------------------------
-
-/// The stand-in's answer to a two-value question: `first` at `p`.
-fn choice(field: &str, first: (&str, f64), second: &str) -> Value {
-    json!({field: {"type": "choice", "choice": first.0,
-        "probabilities": {first.0: first.1, second: 0.99 - first.1, "unclear": 0.01}}})
-}
 
 fn proceed(p: f64) -> Reply {
     answers(choice("verdict", ("proceed", p), "stop"))
@@ -221,13 +95,6 @@ fn stop(p: f64) -> Reply {
 /// The stand-in's answer to the criterion `reasons` alone.
 fn reasons_only(verdict: &str) -> Reply {
     answers(json!({"reasons": graded(verdict)}))
-}
-
-/// A confident `verdict` on one criterion.
-fn graded(verdict: &str) -> Value {
-    let mut p = json!({"pass": 0.02, "fail": 0.02, "unclear": 0.02});
-    p[verdict] = json!(0.96);
-    json!({"type": "choice", "choice": verdict, "probabilities": p})
 }
 
 /// Confident answers to everything the workflow could ask next, so a use
@@ -252,22 +119,6 @@ fn do_the_work(h: &Harness) {
     h.context_add("change.md", "done");
 }
 
-fn write_slice(h: &Harness) {
-    std::fs::write(h.dir.join("slice.txt"), "// add a and b\n").unwrap();
-}
-
-/// Whether the check's command ran.
-fn extracted(h: &Harness) -> bool {
-    h.dir.join("extracted.txt").exists()
-}
-
-/// A command with the key and `KOTO_CLASSIFIER_STABILITY=setting`.
-fn koto_setting(h: &Harness, setting: &str) -> Command {
-    let mut cmd = h.koto_key();
-    cmd.env(SETTING, setting);
-    cmd
-}
-
 /// `koto next` as `cmd`, keeping a finished session for the assertions.
 fn next(h: &Harness, cmd: Command, data: Option<&str>) -> Value {
     let mut cmd = cmd;
@@ -280,31 +131,11 @@ fn next(h: &Harness, cmd: Command, data: Option<&str>) -> Value {
     json_out(&out)
 }
 
-fn state(out: &Value) -> &str {
-    out["state"].as_str().unwrap_or_default()
-}
-
 /// The states the log entered, in order.
 fn states(h: &Harness) -> Vec<String> {
     h.events_of("transitioned")
         .iter()
         .map(|e| e["payload"]["to"].as_str().unwrap().to_string())
-        .collect()
-}
-
-/// The names of the questions each request asked.
-fn asked(h: &Harness) -> Vec<Vec<String>> {
-    h.stub
-        .requests()
-        .iter()
-        .map(|r| {
-            r.json()["questions"]
-                .as_object()
-                .unwrap_or_else(|| panic!("no questions: {}", r.body_str()))
-                .keys()
-                .cloned()
-                .collect()
-        })
         .collect()
 }
 
@@ -395,7 +226,7 @@ fn with_only_a_key_a_stable_answer_routes_and_an_experimental_question_is_not_as
 #[test]
 fn stable_named_outright_gives_the_same_run_as_no_setting() {
     let (_h, unset) = walk(|h| h.koto_key());
-    let (h, stable) = walk(|h| koto_setting(h, "stable"));
+    let (h, stable) = walk(|h| h.koto_setting("stable"));
     assert_eq!(states(&h), ["review", "scope", "work"]);
     assert_eq!(unset, stable);
 }
@@ -413,8 +244,8 @@ fn without_a_key_nothing_is_asked_and_the_run_waits_in_review() {
 
 #[test]
 fn experimental_and_an_old_auto_give_the_same_run_as_stable() {
-    let (_h, stable) = walk(|h| koto_setting(h, "stable"));
-    let (h, experimental) = walk(|h| koto_setting(h, "experimental"));
+    let (_h, stable) = walk(|h| h.koto_setting("stable"));
+    let (h, experimental) = walk(|h| h.koto_setting("experimental"));
     assert_eq!(states(&h), ["review", "scope", "work"]);
     assert_eq!(experimental, stable, "experimental");
     let (h, auto) = walk(|h| h.koto_mode("auto"));
@@ -570,11 +401,13 @@ fn a_stable_criterion_without_a_verdict_waits_for_the_agent_and_an_experimental_
 
 /// A run on `tpl`, whose first state holds only a check, goes past it
 /// without a request or an extraction.
-fn assert_check_left_out(tpl: &str) {
+fn assert_check_left_out(tpl: &str, cmd: Settings) {
     let h = harness(tpl);
     write_slice(&h);
-    h.stub.set_default(everything_ready("fail"));
-    let out = next(&h, h.koto_key(), None);
+    let mut all = json!({"plain": graded("fail"), "tone": graded("fail")});
+    all["reasons"] = graded("fail");
+    h.stub.set_default(answers(all));
+    let out = next(&h, cmd(&h), None);
     assert_eq!(state(&out), "finished", "{out}");
     assert!(!extracted(&h), "the extraction command ran");
     assert_eq!(h.stub.request_count(), 0);
@@ -583,7 +416,7 @@ fn assert_check_left_out(tpl: &str) {
 #[test]
 fn a_check_with_only_an_experimental_criterion_does_not_run() {
     let work = check_state("work", ("", ""), &criterion("tone", Some("experimental")));
-    assert_check_left_out(&template("work", &work, &["work"]));
+    assert_check_left_out(&template("work", &work, &["work"]), |h| h.koto_key());
 }
 
 // ---------------------------------------------------------------------------
@@ -593,7 +426,7 @@ fn a_check_with_only_an_experimental_criterion_does_not_run() {
 #[test]
 fn none_and_an_old_off_ask_nothing_and_still_show_the_descriptions() {
     let cases: [(&str, Settings); 2] = [
-        ("none", |h| koto_setting(h, "none")),
+        ("none", |h| h.koto_setting("none")),
         ("KOTO_DECIDER=off", |h| h.koto_mode("off")),
     ];
     for (name, cmd) in cases {
@@ -737,52 +570,63 @@ fn a_stable_question_shares_its_state_with_no_other_kind_of_question() {
 #[test]
 fn an_experimental_question_beside_one_without_a_level_is_left_out_of_the_request() {
     let fields = verdict_field(None, ", mode: auto") + &size_field(Some("experimental"), "");
-    let h = harness(&one_state(&fields));
-    h.stub.set_default(proceed(0.95));
-    let out = next(&h, h.koto_mode("auto"), None);
-    assert_eq!(asked(&h), [["verdict"]], "{out}");
+    let cases: [Settings; 2] = [|h| h.koto_mode("auto"), |h| h.koto_setting("experimental")];
+    for cmd in cases {
+        let h = harness(&one_state(&fields));
+        h.stub.set_default(proceed(0.95));
+        let out = next(&h, cmd(&h), None);
+        assert_eq!(h.stub.request_count(), 0, "neither is asked: {out}");
+        assert_eq!(state(&out), "review", "{out}");
+        assert_eq!(out["action"], "evidence_required", "{out}");
+    }
 }
 
 // ---------------------------------------------------------------------------
 // uses that name no level
 // ---------------------------------------------------------------------------
 
-#[test]
-fn a_use_without_a_level_still_follows_the_old_mode() {
-    let question = one_state(&verdict_field(None, ", mode: auto"));
-    let h = harness(&question);
-    h.stub.set_default(proceed(0.95));
-    let out = next(&h, h.koto_key(), None);
-    assert_eq!(state(&out), "review", "{out}");
-    assert_eq!(h.stub.request_count(), 0, "a key alone asks nothing");
-    let out = next(&h, h.koto_mode("auto"), None);
-    assert_eq!(state(&out), "work", "{out}");
-    assert_eq!(h.stub.request_count(), 1);
+/// The settings a use without a level could be asked on, were it not
+/// experimental.
+const ASKING: [(&str, Settings); 4] = [
+    ("a key alone", |h| h.koto_key()),
+    ("stable", |h| h.koto_setting("stable")),
+    ("experimental", |h| h.koto_setting("experimental")),
+    ("KOTO_DECIDER=auto", |h| h.koto_mode("auto")),
+];
 
-    let work = check_state("work", ("", ""), &criterion("plain", None));
-    assert_check_left_out(&template("work", &work, &["work"]));
+#[test]
+fn a_use_without_a_level_is_experimental_and_not_asked() {
+    for (name, cmd) in ASKING {
+        for modes in [", mode: auto", ", mode: shadow", ""] {
+            let h = harness(&one_state(&verdict_field(None, modes)));
+            h.stub.set_default(proceed(0.95));
+            let out = next(&h, cmd(&h), None);
+            assert_eq!(state(&out), "review", "{name}{modes}: {out}");
+            assert_eq!(h.stub.request_count(), 0, "{name}{modes}");
+        }
+        for mode in ["", "            mode: veto\n"] {
+            let plain = criterion("plain", None) + mode;
+            let work = check_state("work", ("", ""), &plain);
+            assert_check_left_out(&template("work", &work, &["work"]), cmd);
+        }
+    }
 }
 
 #[test]
-fn a_check_that_mixes_named_and_unnamed_criteria_asks_each_by_its_own_setting() {
-    let criteria = criterion("plain", None) + &criterion("reasons", Some("stable"));
+fn a_check_that_mixes_named_and_unnamed_criteria_asks_only_the_stable_one() {
+    let criteria = criterion("plain", None)
+        + "            mode: veto\n"
+        + &criterion("reasons", Some("stable"));
     let tpl = template("work", &check_state("work", ("", ""), &criteria), &["work"]);
-    let cases: [(Settings, &[&str]); 2] = [
-        (|h| h.koto_key(), &["reasons"]),
-        (|h| h.koto_mode("auto"), &["plain", "reasons"]),
-    ];
-    for (cmd, expected) in cases {
+    for (name, cmd) in ASKING {
         let h = harness(&tpl);
         write_slice(&h);
-        for id in expected {
-            h.stub.push(answers(json!({*id: graded("fail")})));
-        }
+        h.stub.set_default(reasons_only("fail"));
         let out = next(&h, cmd(&h), None);
-        assert_eq!(asked(&h).concat(), expected, "{out}");
-        // The unnamed one is in shadow by default, so only `reasons` holds.
-        assert_eq!(state(&out), "work", "{out}");
+        assert_eq!(asked(&h).concat(), ["reasons"], "{name}: {out}");
+        assert_eq!(state(&out), "work", "{name}: {out}");
         let failed = &out["blocking_conditions"][0]["output"]["failed"];
-        assert_eq!(failed, &json!(["reasons"]), "{out}");
+        assert_eq!(failed, &json!(["reasons"]), "{name}: {out}");
     }
 }
 
@@ -791,7 +635,7 @@ fn a_check_that_mixes_named_and_unnamed_criteria_asks_each_by_its_own_setting() 
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_fixture_run_judges_a_question_that_names_a_level_with_only_a_key() {
+fn a_fixture_run_judges_a_question_of_any_level_with_only_a_key() {
     let case = json!({"id": "one", "inputs": {"plan_path": "docs/plan.md"}, "expected": "proceed"});
     let run = |stability: Option<&str>, mode: &str, cmd: Settings| {
         let h = Harness::new(&one_state(&verdict_field(stability, mode)));
@@ -803,10 +647,15 @@ fn a_fixture_run_judges_a_question_that_names_a_level_with_only_a_key() {
         let out = cmd.output().unwrap();
         (out, h.stub.request_count())
     };
-    for (level, act) in [("stable", "auto"), ("experimental", "shadow")] {
-        let (out, requests) = run(Some(level), "", |h| h.koto_key());
-        assert!(out.status.success(), "{level}: {}", describe(&out));
-        assert_eq!(requests, 1, "{level}");
+    // `template_mode` is what the template says, so an older mode stays.
+    for (level, mode, act) in [
+        (Some("stable"), "", "auto"),
+        (Some("experimental"), "", "shadow"),
+        (None, ", mode: auto", "auto"),
+    ] {
+        let (out, requests) = run(level, mode, |h| h.koto_key());
+        assert!(out.status.success(), "{level:?}: {}", describe(&out));
+        assert_eq!(requests, 1, "{level:?}");
         let values = &json_out(&out)["fixtures"]["values"];
         let modes: Vec<(&str, &str)> = values
             .as_array()
@@ -819,13 +668,12 @@ fn a_fixture_run_judges_a_question_that_names_a_level_with_only_a_key() {
                 )
             })
             .collect();
-        assert_eq!(modes, [("proceed", act), ("stop", "never")], "{level}");
+        assert_eq!(modes, [("proceed", act), ("stop", "never")], "{level:?}");
     }
-    // Refused: no older mode for a question without a level, and a setting
-    // of `none` for one with a level, also when an older mode made it so.
+    // Refused on a setting of `none`, also when an older mode made it so.
     let refused: [(Option<&str>, &str, Settings); 4] = [
-        (None, "KOTO_DECIDER", |h| h.koto_key()),
-        (Some("stable"), SETTING, |h| koto_setting(h, "none")),
+        (None, SETTING, |h| h.koto_setting("none")),
+        (Some("stable"), SETTING, |h| h.koto_setting("none")),
         (Some("stable"), "KOTO_DECIDER", |h| h.koto_mode("shadow")),
         (Some("stable"), "KOTO_DECIDER", |h| h.koto_mode("off")),
     ];

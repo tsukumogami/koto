@@ -42,6 +42,15 @@ impl ClassifierSetting {
             _ => None,
         }
     }
+
+    /// The setting as [`ClassifierSetting::parse`] reads it.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ClassifierSetting::None => "none",
+            ClassifierSetting::Stable => "stable",
+            ClassifierSetting::Experimental => "experimental",
+        }
+    }
 }
 
 /// What koto does with one use.
@@ -55,11 +64,11 @@ pub enum UsePolicy {
     Act,
 }
 
-/// What `setting` allows a use at `level`. A use whose author names no
-/// level doesn't come here: it follows the older modes, and may act on
-/// `auto` or `veto`.
-pub fn use_policy(setting: ClassifierSetting, level: Stability) -> UsePolicy {
-    match (setting, level) {
+/// What `setting` allows a use at `level`. A use whose author names no level
+/// counts as experimental, so an older `auto` or `veto` in a template never
+/// acts by itself.
+pub fn use_policy(setting: ClassifierSetting, level: Option<Stability>) -> UsePolicy {
+    match (setting, level.unwrap_or(Stability::Experimental)) {
         (ClassifierSetting::None, _) => UsePolicy::NotAsked,
         (_, Stability::Stable) => UsePolicy::Act,
         (ClassifierSetting::Stable, Stability::Experimental) => UsePolicy::NotAsked,
@@ -67,12 +76,13 @@ pub fn use_policy(setting: ClassifierSetting, level: Stability) -> UsePolicy {
     }
 }
 
-/// The mode one answer of a question that names its level is evaluated in.
-/// An answer marked `never` is recorded under every policy that asks, and
-/// applied under none.
+/// The mode one answer of a question is evaluated in. An answer marked
+/// `never` is recorded under every policy that asks, and applied under none.
+/// One a question without a level declares `off` stays `off`.
 pub fn answer_mode(policy: UsePolicy, answer: &DeciderAnswer) -> DeciderMode {
     match policy {
         UsePolicy::NotAsked => DeciderMode::Off,
+        _ if answer.mode == Some(DeciderMode::Off) => DeciderMode::Off,
         _ if answer.is_never() => DeciderMode::Never,
         UsePolicy::Record => DeciderMode::Shadow,
         UsePolicy::Act => DeciderMode::Auto,
@@ -81,7 +91,7 @@ pub fn answer_mode(policy: UsePolicy, answer: &DeciderAnswer) -> DeciderMode {
 
 /// The mode `answer`, one of a question at `level`, has where every level is
 /// asked. The report judges a question by it, whatever the user's setting.
-pub fn declared_mode(level: Stability, answer: &DeciderAnswer) -> DeciderMode {
+pub fn declared_mode(level: Option<Stability>, answer: &DeciderAnswer) -> DeciderMode {
     answer_mode(use_policy(ClassifierSetting::Experimental, level), answer)
 }
 
@@ -98,8 +108,12 @@ mod tests {
             (S::Stable, P::Act, P::NotAsked),
             (S::Experimental, P::Act, P::Record),
         ] {
-            assert_eq!(use_policy(setting, Stability::Stable), stable);
-            assert_eq!(use_policy(setting, Stability::Experimental), experimental);
+            assert_eq!(use_policy(setting, Some(Stability::Stable)), stable);
+            assert_eq!(
+                use_policy(setting, Some(Stability::Experimental)),
+                experimental
+            );
+            assert_eq!(use_policy(setting, None), experimental, "no level");
         }
     }
 
@@ -122,6 +136,28 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_with_an_older_mode_never_goes_beyond_its_policy() {
+        use DeciderMode as M;
+        for (older, record, act) in [
+            (M::Off, M::Off, M::Off),
+            (M::Shadow, M::Shadow, M::Auto),
+            (M::Auto, M::Shadow, M::Auto),
+            (M::Never, M::Never, M::Never),
+        ] {
+            let answer = DeciderAnswer {
+                description: "d".to_string(),
+                mode: Some(older),
+                threshold: 0.9,
+                never: false,
+            };
+            assert_eq!(answer_mode(UsePolicy::NotAsked, &answer), M::Off);
+            assert_eq!(answer_mode(UsePolicy::Record, &answer), record);
+            assert_eq!(answer_mode(UsePolicy::Act, &answer), act);
+            assert_eq!(declared_mode(None, &answer), record);
+        }
+    }
+
+    #[test]
     fn settings_parse_exactly_and_order_by_what_they_allow() {
         let parsed = ClassifierSetting::NAMES.map(|name| ClassifierSetting::parse(name).unwrap());
         assert_eq!(
@@ -132,6 +168,7 @@ mod tests {
                 ClassifierSetting::Experimental
             ]
         );
+        assert_eq!(parsed.map(|s| s.as_str()), ClassifierSetting::NAMES);
         for other in ["", "Stable", "auto", "off"] {
             assert_eq!(ClassifierSetting::parse(other), None, "{other}");
         }

@@ -8406,14 +8406,11 @@ fn handle_next(
         None
     };
     let compiled = if has_decider_checks {
-        let (setting, mode) = match check_provider {
-            Some(_) => (decider_settings.classifier(), decider_settings.mode()),
-            None => (
-                crate::decider::ClassifierSetting::None,
-                crate::decider::GlobalMode::Off,
-            ),
+        let setting = match check_provider {
+            Some(_) => decider_settings.classifier(),
+            None => crate::decider::ClassifierSetting::None,
         };
-        crate::cli::check_evaluator::for_setting(compiled, setting, mode)
+        crate::cli::check_evaluator::for_setting(compiled, setting)
     } else {
         compiled
     };
@@ -8557,10 +8554,6 @@ fn handle_next(
             backend,
             &name,
             provider,
-            crate::engine::decider::effective_global_mode(
-                decider_settings.user_mode(),
-                decider_settings.project_mode(),
-            ),
             decider_settings.endpoint_origin(),
             consult_budget.clone(),
             &execution_dir,

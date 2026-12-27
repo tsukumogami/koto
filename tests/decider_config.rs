@@ -15,6 +15,7 @@ const KEY: &str = "sk-cli-DISTINCTIVE-4c3b2a";
 
 const DECIDER_ENV: &[&str] = &[
     "KOTO_DECIDER",
+    "KOTO_CLASSIFIER_STABILITY",
     "KOTO_DECIDER_API_KEY",
     "KOTO_DECIDER_ENDPOINT",
 ];
@@ -101,6 +102,7 @@ fn list_without_decider_has_no_decider_key() {
     assert_eq!(
         v.as_object().unwrap().keys().cloned().collect::<Vec<_>>(),
         vec![
+            "classifier",
             "origins",
             "project_config",
             "request_store",

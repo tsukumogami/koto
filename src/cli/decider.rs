@@ -9,9 +9,8 @@
 //!
 //! A fixture run may send something only when
 //! [`crate::decider::build_decider`], which asks
-//! `DeciderSettings::opted_in()`, returns a client, and the setting that
-//! governs the question allows it: the classifier setting for one that names
-//! a level, the older mode for one that names none.
+//! `DeciderSettings::opted_in()`, returns a client. It judges a question of
+//! any level, on `stable` and on `experimental` alike.
 //!
 //! Exit codes: 0 when the report printed (whether or not any value is
 //! eligible); 2 for a caller problem (not opted in, a bad template, state,
@@ -28,8 +27,7 @@ use crate::decider::report::{
     JudgeInput, LedgerRead, Report, ReportOptions,
 };
 use crate::decider::request::{declared_fields, DeclaredField};
-use crate::decider::{build_decider, declared_mode, ClassifierSetting, EffectiveModes, GlobalMode};
-use crate::engine::decider::DeciderPolicy;
+use crate::decider::{build_decider, declared_mode, EffectiveModes};
 use crate::template::decider::declaration_hash;
 
 use super::{EXIT_CALLER_ERROR, EXIT_INFRASTRUCTURE};
@@ -204,37 +202,21 @@ fn fixture_run(
     for w in &warnings {
         eprintln!("warning: {}", w);
     }
-    // A question that names a level is judged whatever the level, since the
-    // run is the user's own request, but not when the user's setting is
-    // `none`. One that names no level needs the older mode.
-    let allowed = match field.decider.stability {
-        Some(_) => settings.classifier() != ClassifierSetting::None,
-        None => settings.mode() != GlobalMode::Off,
-    };
-    let Some(decider) = build_decider(&settings).filter(|_| allowed) else {
-        let setting = match field.decider.stability {
-            Some(_) => {
-                "set KOTO_CLASSIFIER_STABILITY to stable or experimental, remove an off or shadow \
-                 from KOTO_DECIDER and decider.mode"
-            }
-            None => "set KOTO_DECIDER (or decider.mode in ~/.koto/config.toml) to shadow or auto",
-        };
+    // A question is judged whatever its level, since the run is the user's
+    // own request, but not when the user's setting is `none`.
+    let Some(decider) = build_decider(&settings) else {
         fail(
             EXIT_CALLER_ERROR,
-            format!(
-                "fixture runs need an opted-in decider: {setting}, provide an API key, and use \
-                 an endpoint from the key's own layer or the default; nothing was sent"
-            ),
+            "fixture runs need an opted-in decider: set KOTO_CLASSIFIER_STABILITY to stable or \
+             experimental, remove an off or shadow from KOTO_DECIDER and decider.mode, provide \
+             an API key, and use an endpoint from the key's own layer or the default; nothing \
+             was sent",
         );
     };
 
-    let policy = DeciderPolicy::from_settings(&settings);
     let mut modes = EffectiveModes::new();
     for (value, answer) in &field.decider.answers {
-        let mode = match field.decider.stability {
-            Some(level) => declared_mode(level, answer),
-            None => policy.mode_for(field.decider, answer),
-        };
+        let mode = declared_mode(field.decider.stability, answer);
         modes.set(field.name, value.as_str(), mode);
     }
 

@@ -68,7 +68,7 @@ fn review_state(units_line: &str, rest: &str) -> String {
             pass: "It names one observable outcome a tester can check."
             fail: "It needs judgment, or names no observable outcome."
             escape: "It isn't an acceptance criterion."
-            mode: veto
+            stability: stable
 {rest}"#
     )
 }
@@ -277,8 +277,9 @@ fn units_then_routing() -> String {
         required: true
         description: Go?
         decider:
+          stability: stable
           answers:
-            go: {description: "Yes.", mode: auto}
+            go: {description: "Yes."}
             stop: {description: "No.", mode: never}
           escape: {value: unclear, description: "Unknown."}
           inputs:
