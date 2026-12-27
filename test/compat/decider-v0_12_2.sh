@@ -436,5 +436,5 @@ grep -q '"source":"decider"' "$LOG_FILE" \
 pass "applied session log holds evidence_submitted with source decider"
 floor_reads applied build
 
-[ -s "$STUB_DIR/requests.jsonl" ] || fail "stub: recorded no requests"
+[ "$(count_events "$STUB_DIR/requests.jsonl" '.status == 200')" -ge 1 ] || fail "stub: answered no requests"
 pass "all checks passed"

@@ -261,9 +261,9 @@ fn every_script_that_runs_koto_clears_its_settings_first() {
             wrong.push(format!("{path} is in EXEMPT but not in scope"));
         }
     }
-    // The seven scripts of test/compat alone make this many. Fewer means the
+    // The eight scripts of test/compat alone make this many. Fewer means the
     // search for scripts, or for the word koto, is broken.
-    assert!(checked >= 7, "only {checked} scripts were checked");
+    assert!(checked >= 8, "only {checked} scripts were checked");
     assert!(
         wrong.is_empty(),
         "these scripts can run koto with the caller's KOTO_HOME and KOTO_SESSION_* \
