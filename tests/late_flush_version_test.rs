@@ -624,6 +624,10 @@ fn a_batch_whose_record_went_up_without_an_answer_meets_no_conflict() {
 /// A batch counts its first write only. So a write added after the batch's
 /// record went up without its answer has the number that is in the bucket
 /// already, and a host that took that number as its base would miss it.
+///
+/// Fails without either half of the rule: a flush that doesn't know its own
+/// record meets a conflict with itself, and one that knows it and doesn't
+/// raise the number leaves both writes at one.
 #[test]
 fn two_writes_with_the_same_number_are_told_apart() {
     let hosts = Hosts::new();
@@ -705,6 +709,70 @@ fn a_command_stopped_between_two_tries_still_raises_the_version() {
     }
 }
 
+/// A raised number that never got to the bucket is no number this host has
+/// seen there: another host that takes it has written something new.
+#[test]
+fn a_raised_number_that_never_arrived_hides_no_write_of_another_host() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    hosts.add_in_window(&hosts.a, "other.md", "first");
+    let stored = hosts.a_flushes_without_an_answer();
+    let key = hosts.at("version.json");
+    hosts.s3.fail("PUT", &key, 500);
+    let out = hosts.run(&hosts.a, FLUSH);
+    refused_with(&out, "push_owed");
+    hosts.s3.clear_faults();
+    assert!(number(&hosts.a.version()) > number(&stored), "raised here");
+    assert_eq!(hosts.bucket_version(), stored, "and not there");
+
+    let c = hosts.new_host("c");
+    hosts.read(&c, "k.md");
+    hosts.add(&c, "k.md", "from b");
+    assert_eq!(
+        hosts.bucket_version()["version"],
+        hosts.a.version()["version"]
+    );
+
+    let out = hosts.run(&hosts.a, FLUSH);
+    refused_with(&out, "session_conflict");
+    assert_eq!(hosts.object("k.md"), "from b");
+}
+
+/// Stopped while a raised number is on its way in a command that owed
+/// nothing before: the next flush still sends it.
+#[test]
+fn a_resolve_stopped_between_two_tries_owes_its_record() {
+    let hosts = Hosts::new();
+    hosts.a_writes_unsent(Held::Offline);
+    hosts.a_sends(Sent::ByFlush);
+    let version = number(&hosts.bucket_version()) + 3;
+    let record = json!({
+        "version": version,
+        "last_sync_base": version,
+        "machine_id": hosts.a.id,
+    });
+    let key = hosts.at("version.json");
+    let theirs = serde_json::to_vec(&record).unwrap();
+    hosts.s3.put_after("GET", &key, &key, &theirs);
+    hosts.s3.stall("PUT", &key, Duration::from_secs(2));
+    hosts.s3.clear_requests();
+    let resolve = ["session", "resolve", "s", "--keep", "local"];
+    let mut command = hosts.start(&hosts.b, &resolve);
+    wait_until("an upload after the refused one", || {
+        let asked = hosts.version_requests();
+        let looks = asked.iter().filter(|r| *r == "GET").count();
+        looks == 2 && asked.last().is_some_and(|r| r == "PUT")
+    });
+    command.kill().unwrap();
+    command.wait().unwrap();
+    assert!(number(&hosts.b.version()) > version, "raised here");
+    let owed = hosts.b.owed();
+    assert!(
+        owed.contains(&OwedObject::class(OwedClass::VersionRecord)),
+        "{owed:?}"
+    );
+}
+
 #[test]
 fn a_flush_that_owes_nothing_raises_nothing() {
     let hosts = Hosts::new();
@@ -739,6 +807,24 @@ fn a_store_without_conditional_writes_gets_the_raised_record() {
         describe(&out)
     );
     hosts.a_raised(&before);
+}
+
+/// The bucket lists the record and answers 404 for it. It is sent without a
+/// condition, as it always was, and the command says so.
+#[test]
+fn a_record_that_is_listed_and_cant_be_read_is_replaced_with_a_warning() {
+    let hosts = Hosts::new();
+    hosts.a_writes_unsent(Held::Offline);
+    hosts.s3.fail("GET", &hosts.at("version.json"), 404);
+    let out = hosts.ok(&hosts.a, FLUSH);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("answers 404") && stderr.contains("the version record"),
+        "{}",
+        describe(&out)
+    );
+    assert_eq!(hosts.bucket_version(), hosts.a.version());
+    assert_eq!(hosts.a.owed(), []);
 }
 
 /// `b` meets the conflict and settles it while `a` writes again: the number

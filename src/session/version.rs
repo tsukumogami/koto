@@ -41,6 +41,16 @@ impl SessionVersion {
         }
     }
 
+    /// Take this record's version as its base when `remote`, the bucket's
+    /// record, is this host's own at that version: a PUT went through and
+    /// its answer, or the save after it, didn't, so the bucket isn't ahead
+    /// of this host.
+    pub fn recognize_own(&mut self, remote: Option<&SessionVersion>) {
+        if remote.is_some_and(|r| r.version == self.version && r.machine_id == self.machine_id) {
+            self.last_sync_base = self.version;
+        }
+    }
+
     /// Read a `SessionVersion` from a JSON file. Returns `None` if the file
     /// does not exist.
     pub fn load(path: &Path) -> Result<Option<Self>> {
@@ -572,6 +582,26 @@ mod tests {
         assert_eq!(v.version, 0);
         assert_eq!(v.last_sync_base, 0);
         assert_eq!(v.machine_id, "machine1");
+    }
+
+    #[test]
+    fn only_this_hosts_own_record_at_this_version_is_recognized() {
+        let record = |version, last_sync_base, machine: &str| SessionVersion {
+            version,
+            last_sync_base,
+            machine_id: machine.to_string(),
+        };
+        for (remote, base) in [
+            (Some(record(5, 5, "m1")), 5),
+            (Some(record(5, 5, "m2")), 3),
+            (Some(record(6, 6, "m1")), 3),
+            (Some(record(4, 4, "m1")), 3),
+            (None, 3),
+        ] {
+            let mut local = record(5, 3, "m1");
+            local.recognize_own(remote.as_ref());
+            assert_eq!(local, record(5, base, "m1"), "{remote:?}");
+        }
     }
 
     // -- Conflict detection --

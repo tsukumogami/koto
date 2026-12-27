@@ -466,6 +466,17 @@ second object and a fallback for stores that answer 501; the lock removes
 the same-host race, and cross-host races still surface through the log's
 conditional PUT.
 
+*Since then (koto#1374):* the PUT is conditional after all. A write that was
+held back, offline or by an unreachable bucket, went up with the number this
+host had counted before other hosts wrote, so the bucket's version stayed or
+fell and the next host wrote over it without a conflict. `confirm_version`
+now reads the bucket's record, sends the number after it when that is higher
+than this host's own, and does so on `If-Match`. No stamp is kept: an online
+write passes on the ETag its version check read, and a late one reads the
+record itself. A refused PUT counts anew, four times in all, and then the
+record stays owed. A store that answers 501 or names no ETag gets a plain PUT
+and a warning, and so does a record the bucket lists and answers 404 for.
+
 ### Decision 6: Removal order and checks that couldn't finish
 
 Resolved inline.

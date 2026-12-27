@@ -1045,6 +1045,20 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A write that reaches the bucket late is no longer overwritten unseen
+  ([koto#1374](https://github.com/tsukumogami/koto/issues/1374)).** Under the
+  cloud backend, a write made with `--offline` or while the bucket couldn't be
+  reached went up later with the version number its host had counted before
+  other hosts wrote. The bucket's number stayed or fell, so another host that
+  hadn't read the write put its own over it with exit 0. The number now goes
+  past the bucket's, and that host gets a `session_conflict`. When other hosts
+  keep writing the version record at the same moment, koto counts again up to
+  four times, then exits 3 with `push_owed`, and the next push finishes it.
+  A flush whose answer got lost no longer ends in a conflict with this host's
+  own write. After a lost answer, a host that wrote nothing in between can
+  meet one conflict it didn't need. Hosts with an older koto still send their
+  own number, so all machines that share a store should be updated soon after
+  each other.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the
