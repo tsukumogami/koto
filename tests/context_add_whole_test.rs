@@ -6,9 +6,9 @@
 //! above everything else koto writes here. With the limit's signal at its
 //! default action the process dies in the middle of the write; with the
 //! signal ignored the same write fails with an error, as on a full disk.
-//! Both work on Linux and macOS, except for an append, which macOS doesn't hold
-//! to the limit: there the file appended to lies on a small disk that is full
-//! (`support/full_volume.rs`).
+//! Both work on Linux and macOS, except for an append, which macOS counts
+//! against the limit from 0, not from the file's end: there the file appended
+//! to lies on a small disk that is full (`support/full_volume.rs`).
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed.

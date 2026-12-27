@@ -1,10 +1,10 @@
 //! A file that has room for exactly so many bytes more, on macOS (koto#1403).
 //!
 //! Elsewhere a test stops a write with a limit on the size of a file
-//! (`RLIMIT_FSIZE`). macOS doesn't hold a file opened with `O_APPEND` to it,
-//! so an append goes through. Here the file is put on a disk that is really
-//! full: a small image, mounted for one command, with a symbolic link at the
-//! file's own path. The append fails with `ENOSPC`.
+//! (`RLIMIT_FSIZE`). macOS counts an append against it from 0, not from the
+//! file's end, so the append goes through. Here the file is put on a disk that
+//! is really full: a small image, mounted for one command, with a symbolic
+//! link at the file's own path. The append fails with `ENOSPC`.
 //!
 //! The image is APFS, as a Mac's own disk is, when the file has no room at
 //! all. APFS refuses such an append whole and leaves the file as it was, its
@@ -22,9 +22,9 @@
 //! A shell started beside the test detaches the image and removes the folder.
 //! It waits for the end of a pipe that only the test holds, so it does that
 //! also when the test fails or is killed. A detach that fails fails the test,
-//! which names the mount point. If the shell is killed too, the image stays:
-//! `hdiutil info` lists it under `koto-full-volume-`, and
-//! `hdiutil detach <mount point>` detaches it.
+//! which names the mount point. Nothing here ends an `hdiutil` that hangs. If
+//! the shell is killed too, the image stays: `hdiutil info` lists it under
+//! `koto-full-volume-`, and `hdiutil detach <mount point>` detaches it.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStringExt;
@@ -52,7 +52,7 @@ const HFS: Format = Format {
 
 /// Mount an image on `$1/mnt`, say so, wait for stdin to end, and undo it.
 /// The other arguments are [`Format::create`]. The two files made on the
-/// image keep macOS from writing its own there.
+/// image ask macOS not to write its own there, as a precaution.
 const KEEPER: &str = r#"
 trap '' HUP INT TERM PIPE
 exec 2>&1
@@ -125,8 +125,8 @@ impl Volume {
         self.dir.join("mnt").join(name)
     }
 
-    /// Write until nothing more fits. A sync can free some blocks again, so
-    /// it is full once a round after a sync adds nothing.
+    /// Write until nothing more fits. After one round an append still went
+    /// through at times, so it is full once a round after a sync adds nothing.
     fn fill(&self) {
         let mut filler = std::fs::File::create(self.path("filler")).unwrap();
         loop {
@@ -160,7 +160,8 @@ impl Drop for Volume {
             return;
         }
         let left = format!(
-            "the image at {} wasn't detached; run: hdiutil detach -force {0}\n{said}",
+            "the image at {} wasn't detached, or its folder wasn't removed; \
+             if it's still mounted, run: hdiutil detach -force {0}\n{said}",
             self.dir.join("mnt").display()
         );
         if std::thread::panicking() {

@@ -11,8 +11,9 @@
 //! The log runs out of room for real: the command runs under a limit on the
 //! size of a file it writes (`RLIMIT_FSIZE`) at the log's own size, or a few
 //! bytes above it, with the limit's signal ignored, so the write fails with
-//! an error as on a full disk. macOS doesn't hold an append to that limit, so
-//! there the log lies on a small disk that is full (`support/full_volume.rs`).
+//! an error as on a full disk. macOS counts an append against that limit from 0,
+//! not from the file's end, so there the log lies on a small disk that is full
+//! (`support/full_volume.rs`).
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed.
