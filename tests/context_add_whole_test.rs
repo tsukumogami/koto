@@ -193,8 +193,7 @@ impl Fixture {
         f
     }
 
-    /// A host with a home of its own, on the workspace path every other
-    /// host here has, so they share the session's place in the bucket.
+    /// A host with a home of its own, in the fixture's workspace.
     fn host_at(root: &Path, name: &str) -> Host {
         let home = root.join(format!("home-{name}"));
         std::fs::create_dir_all(&home).unwrap();
@@ -707,6 +706,41 @@ fn a_window_whose_only_add_was_killed_leaves_the_buckets_manifest() {
     assert_eq!(f.bucket_lists(), ["first.md", "k.md"]);
 }
 
+/// An add in a window that finds no room leaves the window with nothing to
+/// send for its key: a value another host put there stays, also for a key
+/// this host has an older copy of.
+#[test]
+fn a_windows_failed_add_never_sends_the_older_copy_here() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    let at = f.ctx_key("k.md");
+    f.s3().put(&at, b"another host's value");
+    f.stopped(
+        Stop::NoRoom,
+        &["context", "add", "s", "k.md", "--from-file", "new.txt"],
+        &[("KOTO_WRITE_WINDOW", "s")],
+    );
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("k.md")), "another host's value");
+}
+
+/// A key a window added and a later command removed, while the window's
+/// writes couldn't be pushed, is gone from the bucket after the flush.
+#[test]
+fn a_removal_beside_an_open_window_reaches_the_bucket() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    let args = ["context", "add", "s", "k.md", "--from-file", "old.txt"];
+    let mut add = f.command(&f.host, &args);
+    let added = add.env("KOTO_WRITE_WINDOW", "s").output().unwrap();
+    assert!(added.status.success(), "{}", describe(&added));
+    f.ok(&["--offline", "context", "remove", "s", "k.md"]);
+    assert!(f.bucket_value("k.md").is_some(), "nothing was pushed yet");
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("k.md")), "no value");
+    assert_eq!(f.bucket_lists(), Vec::<String>::new());
+}
+
 /// Part of a line in a window's journal, as an older koto that was killed
 /// left it, at the end or in front of its next line: the flush gets past it
 /// and sends every write that was made.
@@ -743,7 +777,57 @@ fn a_window_flushes_past_half_a_line_in_its_journal() {
     assert_eq!(f.bucket_lists(), ["a.md", "b.md"]);
 }
 
-/// A failed add counts no write: the version record, which the next command
+/// The manifest of `s`, grown past [`ROOM`] by many keys, so that a command
+/// without room stops at the manifest and at nothing before it.
+fn grow_the_manifest(f: &Fixture) -> PathBuf {
+    let ctx = f.session_dir().join("ctx");
+    let path = ctx.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entry = manifest["keys"]["k.md"].clone();
+    for n in 0..300 {
+        let key = format!("one-of-many-{n}.md");
+        std::fs::copy(ctx.join("k.md"), ctx.join(&key)).unwrap();
+        manifest["keys"][key] = entry.clone();
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > ROOM);
+    path
+}
+
+/// An add whose content fits and whose manifest doesn't changes neither.
+#[test]
+fn an_add_without_room_for_the_manifest_changes_nothing() {
+    let f = Fixture::local();
+    f.add("k.md", "old.txt");
+    let manifest = grow_the_manifest(&f);
+    let before = std::fs::read(&manifest).unwrap();
+    std::fs::write(f.host.ws.join("small.txt"), "small and new").unwrap();
+    let out = f.stopped(
+        Stop::NoRoom,
+        &["context", "add", "s", "k.md", "--from-file", "small.txt"],
+        &[],
+    );
+    assert_eq!(shown(f.get("k.md")), OLD);
+    assert!(std::fs::read(&manifest).unwrap() == before, "the manifest");
+    assert_own_error(&out);
+    assert_eq!(f.temporary_files(), Vec::<PathBuf>::new());
+}
+
+/// A removal that can't write the manifest leaves the key and its value.
+#[test]
+fn a_removal_without_room_for_the_manifest_changes_nothing() {
+    let f = Fixture::local();
+    f.add("k.md", "old.txt");
+    let manifest = grow_the_manifest(&f);
+    let before = std::fs::read(&manifest).unwrap();
+    f.stopped(Stop::NoRoom, &["context", "remove", "s", "k.md"], &[]);
+    assert_eq!(shown(f.get("k.md")), OLD);
+    assert!(std::fs::read(&manifest).unwrap() == before, "the manifest");
+    assert_eq!(f.temporary_files(), Vec::<PathBuf>::new());
+}
+
+/// A failed add counts no write:the version record, which the next command
 /// compares with the bucket's, is as it was.
 #[test]
 fn a_failed_add_counts_no_write() {

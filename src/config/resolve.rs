@@ -1305,12 +1305,17 @@ pub fn write_user_toml_value(path: &Path, value: &toml::Value) -> Result<()> {
 /// (one mounted on its own), is written in place, since it could be written
 /// before. So is one another user owns, which keeps its owner that way: a
 /// `sudo koto config set` must not leave a user's config to root. Running
-/// out of room is never answered that way: it would cut the file short.
+/// out of room is never answered that way: it would cut the file short. The
+/// file keeps its group, and one made read-only is refused, as before.
 pub(super) fn write_config_file(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
     let real = follow_links(path)?;
     let Ok(held) = fs::metadata(&real) else {
         return replace_beside(&real, bytes, mode);
     };
+    if mode == FileMode::Keep {
+        // A rename needs no right to write the file itself.
+        fs::OpenOptions::new().write(true).open(&real)?;
+    }
     if !owned_by_another(&held) {
         match replace_beside(&real, bytes, mode) {
             Err(e) if needs_writing_in_place(&e) => {}
@@ -1328,7 +1333,13 @@ pub(super) fn write_config_file(path: &Path, bytes: &[u8], mode: FileMode) -> st
 fn replace_beside(real: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
     let name = real.file_name().unwrap_or_default().to_string_lossy();
     let tmp = real.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    atomic_fs::stage(real, &tmp, bytes, mode, Flush::ContentAndName)?.publish()
+    let staged = atomic_fs::stage(real, &tmp, bytes, mode, Flush::ContentAndName)?;
+    #[cfg(unix)]
+    if let Ok(held) = fs::metadata(real) {
+        use std::os::unix::fs::MetadataExt;
+        std::os::unix::fs::chown(&tmp, None, Some(held.gid()))?;
+    }
+    staged.publish()
 }
 
 /// The file `path` names, through any links, whether it exists or not.
@@ -2585,6 +2596,46 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_project_config_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and can't fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root may write it
+        }
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "a = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        let refused = write_config_file(&path, b"a = 2\n", FileMode::Keep).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 1\n");
+    }
+
+    /// A config file a team shares through its group stays with the group.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_keeps_its_group() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "a = 1\n").unwrap();
+        let own = fs::metadata(&path).unwrap().gid();
+        let mut groups = [0; 64];
+        // SAFETY: the buffer holds as many entries as the call is told.
+        let n = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        let other = groups[..n.max(0) as usize]
+            .iter()
+            .find(|g| **g != own && std::os::unix::fs::chown(&path, None, Some(**g)).is_ok());
+        let Some(other) = other else {
+            return; // this user is in one group only
+        };
+        write_config_file(&path, b"a = 2\n", FileMode::Keep).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
+        assert_eq!(fs::metadata(&path).unwrap().gid(), *other);
     }
 
     /// Serializes the tests that change the process-wide cwd and env.

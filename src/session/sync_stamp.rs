@@ -139,7 +139,9 @@ pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<Str
 
 /// Undo [`mark_owed`] of `key` at `hash` after the write it preceded
 /// changed nothing: the key is owed as it was `before`, or not at all. An
-/// entry for another hash, which another writer made since, stays.
+/// entry for another hash, which another writer made since, stays. One for
+/// the same hash can't be told apart, so the caller holds the session's
+/// version lock from the mark to here, as every context add does.
 pub fn take_back_owed(
     dir: &Path,
     key: &str,

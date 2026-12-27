@@ -5322,7 +5322,7 @@ impl CloudBackend {
     /// and so does a version another one counted.
     ///
     /// A mark that can't be taken back is a warning. It costs a later push
-    /// of a copy that is whole, and loses nothing.
+    /// of the copy held here, which is whole.
     fn take_back_marks(&self, session: &str, key: &str, marks: &WriteMarks) {
         use crate::session::version::SessionVersion;
 
@@ -6175,6 +6175,31 @@ impl CloudBackend {
         journal.close(&lock)
     }
 
+    /// Record a removal of `key` that isn't deferred in a batch that
+    /// couldn't be flushed before it. Without that line the batch's flush
+    /// would take a key it added for an add that was never made, and leave
+    /// its object in the bucket. A removal that is refused after this costs
+    /// nothing: the flush sends a key that is still here.
+    fn note_removal_in_open_batch(&self, id: &str, key: &str) -> anyhow::Result<()> {
+        let journal = self.journal(id);
+        if !journal.is_open() {
+            return Ok(());
+        }
+        let Some(lock) = journal.lock()? else {
+            return Ok(());
+        };
+        // Another process may have flushed it while this one waited.
+        if journal.is_open() {
+            journal.record(
+                &lock,
+                &batch::Op::Remove {
+                    key: key.to_string(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Before a write that pushes at once: flush a batch another process
     /// left open, since the manifest this write pushes names the batch's
     /// keys too. A migration marker or a version conflict refuses the
@@ -6792,7 +6817,8 @@ impl CloudBackend {
             anyhow::ensure!(
                 self.local.manifest_bytes(id)? == manifest_before,
                 "the context of session '{id}' changed on this host while the bucket's copy was \
-                 fetched; nothing was written. Run the command again"
+                 fetched; nothing was written. Running the command again replaces that change \
+                 too: save its value first if you need it"
             );
             if let Some(bytes) = state {
                 let state_path = session_dir.join(state_file_name(id));
@@ -7994,13 +8020,20 @@ impl CloudBackend {
                 let Some((journal, lock)) = self.open_batch(session)? else {
                     return Ok(false);
                 };
-                journal.record(
+                let line = journal.record(
                     &lock,
                     &batch::Op::Add {
                         key: key.to_string(),
                     },
                 )?;
-                write()?;
+                if let Err(e) = write() {
+                    // The flush would send the older copy here, over one
+                    // another host may have put there since.
+                    if e.is::<crate::session::local::ContentNotStored>() {
+                        journal.take_back(&lock, line);
+                    }
+                    return Err(e);
+                }
                 Ok(true)
             })?;
             if batched {
@@ -8497,6 +8530,7 @@ impl ContextStore for CloudBackend {
             }
         }
         self.settle_batch(session)?;
+        self.note_removal_in_open_batch(session, key)?;
         // Checked before the local removal, under the version lock held to
         // the version PUT, as a context add's write is.
         let _version_lock = self.lock_version(session)?;

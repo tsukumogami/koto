@@ -469,7 +469,9 @@ Pick a key outside `koto/`. To record a dispatcher, run `koto session link`.
 {"error":"failed to write content file: /home/u/.koto/sessions/review/ctx/k.md: No space left on device (os error 28)","command":"context add"}
 ```
 
-Make room and run the same `context add` again. The same holds for a `context add` that is killed before it stored the content: the old value stays.
+The cause stands at the end of the message. When it's a full disk, make room and run the same `context add` again.
+
+A `context add` that is killed before it stored the content leaves the old value too. Under the cloud backend that value can then be sent to the bucket once more, whole.
 
 ---
 

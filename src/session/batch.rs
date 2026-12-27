@@ -241,7 +241,9 @@ impl Journal {
     /// Append one write to the open batch, durably. Part of a line that a
     /// stopped writer left at the end is cut off first, and one this write
     /// leaves when it fails is cut off too, so each line stands on its own.
-    pub fn record(&self, _lock: &BatchLock, op: &Op) -> anyhow::Result<()> {
+    ///
+    /// Returns where the line starts, for [`Journal::take_back`].
+    pub fn record(&self, _lock: &BatchLock, op: &Op) -> anyhow::Result<u64> {
         let mut line = serde_json::to_string(op)?;
         line.push('\n');
         let path = self.path();
@@ -269,7 +271,26 @@ impl Journal {
         if created {
             sync_dir(&self.dir)?;
         }
-        Ok(())
+        Ok(whole as u64)
+    }
+
+    /// Undo [`Journal::record`] of the line that starts at `at`, after the
+    /// write it was for changed nothing. The caller has held the lock since,
+    /// so it is the last line. The batch stays open, as the marker in the
+    /// bucket says.
+    ///
+    /// Best-effort: a line that stays costs a push of the copy held here.
+    pub fn take_back(&self, _lock: &BatchLock, at: u64) {
+        let cut = fs::OpenOptions::new()
+            .write(true)
+            .open(self.path())
+            .and_then(|file| file.set_len(at));
+        if let Err(e) = cut {
+            eprintln!(
+                "warning: cloud sync: taking back a write that wasn't made from {} failed: {e}",
+                self.path().display()
+            );
+        }
     }
 
     /// Drop a batch that was begun and never opened, once its marker is
