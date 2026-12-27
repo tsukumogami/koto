@@ -22,7 +22,8 @@ use fake_s3::FakeS3;
 use koto::session::owed::{self, OwedClass, OwedObject};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const BUCKET: &str = "koto-late-flush";
 
@@ -86,6 +87,10 @@ Start here.
 
 Done.
 "#;
+
+/// A tick that hands in evidence and stays in its state.
+const TICK: &[&str] = &["next", "s", "--with-data", r#"{"choice":"stay"}"#];
+const FLUSH: &[&str] = &["session", "flush", "s"];
 
 /// An endpoint nothing listens on.
 const GONE: &str = "http://127.0.0.1:1";
@@ -160,7 +165,7 @@ impl Hosts {
         let ws = root.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("demo.md"), TEMPLATE).unwrap();
-        for value in ["first", "from a", "from b"] {
+        for value in ["first", "from a", "from a again", "from b"] {
             std::fs::write(ws.join(value), value).unwrap();
         }
         let hosts = Hosts {
@@ -178,6 +183,11 @@ impl Hosts {
         hosts.read(&hosts.a, "two.md");
         assert_eq!(hosts.bucket_version()["machine_id"], hosts.b.id.as_str());
         hosts
+    }
+
+    /// A host that has never seen the session.
+    fn new_host(&self, name: &str) -> Host {
+        Host::new(self.ws.parent().unwrap(), name)
     }
 
     fn command(&self, host: &Host, args: &[&str]) -> Command {
@@ -220,14 +230,27 @@ impl Hosts {
         assert!(out.status.success(), "adding {key}: {}", describe(&out));
     }
 
+    /// An add inside a write window: it stays here until the next flush.
+    fn add_in_window(&self, host: &Host, key: &str, value: &str) {
+        let args = ["context", "add", "s", key, "--from-file", value];
+        let mut cmd = self.command(host, &args);
+        let out = cmd.env("KOTO_WRITE_WINDOW", "s").output().unwrap();
+        assert!(out.status.success(), "adding {key}: {}", describe(&out));
+    }
+
+    /// Start a command, for a test that stops it part way.
+    fn start(&self, host: &Host, args: &[&str]) -> Child {
+        let mut cmd = self.command(host, args);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.spawn().unwrap()
+    }
+
     fn read(&self, host: &Host, key: &str) {
         self.ok(host, &["context", "get", "s", key]);
     }
 
-    /// A tick that hands in evidence and stays in its state.
     fn tick(&self, host: &Host) -> Output {
-        let args = ["next", "s", "--with-data", r#"{"choice":"stay"}"#];
-        self.run(host, &args)
+        self.run(host, TICK)
     }
 
     /// `a` writes `k.md`, and nothing of it reaches the bucket.
@@ -249,14 +272,48 @@ impl Hosts {
         assert_eq!(self.object("k.md"), "first");
     }
 
+    /// `a` writes `k.md` and sends it late, so the bucket's record is `a`'s
+    /// and `a` may write at once again.
+    fn a_wrote_last(&self) {
+        self.a_writes_unsent(Held::Offline);
+        self.a_sends(Sent::ByFlush);
+        assert_eq!(self.a.version(), self.bucket_version());
+    }
+
+    /// `a` flushes, its version record goes up, and the answer to that is
+    /// lost. Returns the record.
+    fn a_flushes_without_an_answer(&self) -> Value {
+        self.s3.fail_after_storing(&self.at("version.json"), 500);
+        let out = self.run(&self.a, FLUSH);
+        refused_with(&out, "push_owed");
+        self.s3.clear_faults();
+        let stored = self.bucket_version();
+        assert_eq!(stored["machine_id"], self.a.id.as_str());
+        stored
+    }
+
     fn a_sends(&self, sent: Sent) {
         match sent {
             Sent::ByFlush => {
-                self.ok(&self.a, &["session", "flush", "s"]);
+                self.ok(&self.a, FLUSH);
             }
             Sent::ByNextAdd => self.add(&self.a, "other.md", "first"),
         }
         assert_eq!(self.a.owed(), []);
+    }
+
+    /// `a`'s next command after one that was cut short. A write in a window
+    /// checks the version without sending what is owed first.
+    fn a_goes_on(&self, next: &str) {
+        match next {
+            "flush" => self.a_sends(Sent::ByFlush),
+            "add" => self.a_sends(Sent::ByNextAdd),
+            "window" => {
+                self.add_in_window(&self.a, "other.md", "first");
+                self.a_sends(Sent::ByFlush);
+            }
+            _ => panic!("no next command '{next}'"),
+        }
     }
 
     /// The bucket key of `rest` in session `s`.
@@ -322,6 +379,15 @@ impl Hosts {
                 None => (r.key == key).then(|| r.method.clone()),
             })
             .collect()
+    }
+}
+
+/// Wait for what a command started before brings about.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "still waiting: {what}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -423,7 +489,7 @@ fn two_flushes_at_the_same_moment_write_two_numbers() {
     // send once it has read that write and added one.
     hosts.a_writes_unsent(Held::Offline);
     hosts.s3.fail("PUT", &key, 500);
-    let out = hosts.run(&hosts.a, &["session", "flush", "s"]);
+    let out = hosts.run(&hosts.a, FLUSH);
     refused_with(&out, "push_owed");
     hosts.read(&hosts.b, "k.md");
     let out = hosts.try_add(&hosts.b, "six.md", "first");
@@ -436,7 +502,7 @@ fn two_flushes_at_the_same_moment_write_two_numbers() {
 
     let flushes = [&hosts.a, &hosts.b].map(|host| {
         hosts
-            .command(host, &["session", "flush", "s"])
+            .command(host, FLUSH)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -469,7 +535,7 @@ fn a_record_that_keeps_changing_stays_owed_and_the_command_says_so() {
         let key = hosts.at("version.json");
         hosts.s3.put_in_turn("GET", &key, &copies);
 
-        let out = hosts.run(&hosts.a, &["session", "flush", "s"]);
+        let out = hosts.run(&hosts.a, FLUSH);
         refused_with(&out, "push_owed");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("kept changing"), "{}", describe(&out));
@@ -522,27 +588,119 @@ fn a_tick_whose_record_keeps_changing_leaves_only_the_record_owed() {
     assert_eq!(hosts.a.owed(), []);
 }
 
-/// The record went up and only its answer was lost. The next command can't
-/// tell that from another write at the same number, so it raises again.
+/// The record went up at a raised number and only its answer was lost. The
+/// next command knows the number as this host's own, meets no conflict, and
+/// raises again.
 #[test]
 fn a_record_whose_answer_was_lost_is_raised_again() {
+    for next in ["flush", "add", "window"] {
+        println!("{next}");
+        let hosts = Hosts::new();
+        hosts.a_writes_unsent(Held::Offline);
+        let stored = hosts.a_flushes_without_an_answer();
+        hosts.a_goes_on(next);
+        hosts.a_raised(&stored);
+        hosts.b_is_refused();
+    }
+}
+
+/// The same for the flush of a batch, which stays open then: the next flush
+/// finds this host's own number in the bucket. The second one raised it.
+#[test]
+fn a_batch_whose_record_went_up_without_an_answer_meets_no_conflict() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    let before = hosts.bucket_version();
+    hosts.add_in_window(&hosts.a, "other.md", "first");
+    let first = hosts.a_flushes_without_an_answer();
+    assert!(number(&first) > number(&before), "{before}, then {first}");
+    let second = hosts.a_flushes_without_an_answer();
+    assert!(number(&second) > number(&first), "{first}, then {second}");
+    hosts.a_sends(Sent::ByFlush);
+    hosts.a_raised(&second);
+    hosts.b_is_refused();
+}
+
+/// A batch counts its first write only. So a write added after the batch's
+/// record went up without its answer has the number that is in the bucket
+/// already, and a host that took that number as its base would miss it.
+#[test]
+fn two_writes_with_the_same_number_are_told_apart() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    let c = hosts.new_host("c");
+    hosts.read(&c, "k.md");
+    hosts.add_in_window(&hosts.a, "other.md", "first");
+    let stored = hosts.a_flushes_without_an_answer();
+    hosts.add_in_window(&c, "k.md", "from b");
+    assert_eq!(c.version()["last_sync_base"], stored["version"]);
+
+    hosts.add_in_window(&hosts.a, "k.md", "from a again");
+    assert_eq!(number(&hosts.a.version()), number(&stored), "one number");
+    hosts.a_sends(Sent::ByFlush);
+    hosts.a_raised(&stored);
+
+    let out = hosts.run(&c, FLUSH);
+    refused_with(&out, "session_conflict");
+    assert_eq!(hosts.object("k.md"), "from a again");
+}
+
+/// Stopped after the record is in the bucket and before that is noted here.
+#[test]
+fn a_command_stopped_after_its_record_went_up_meets_no_conflict() {
+    for (stopped, nexts) in [
+        (FLUSH, &["flush", "add", "window"][..]),
+        (TICK, &["flush", "add"]),
+    ] {
+        for next in nexts {
+            println!("{stopped:?}, then {next}");
+            let hosts = Hosts::new();
+            if stopped == TICK {
+                hosts.a_wrote_last();
+            } else {
+                hosts.a_writes_unsent(Held::Offline);
+            }
+            let before = hosts.bucket_version();
+            let key = hosts.at("version.json");
+            hosts.s3.hold("PUT", &key, Duration::from_secs(30));
+            let mut command = hosts.start(&hosts.a, stopped);
+            wait_until("the record is up", || hosts.bucket_version() != before);
+            command.kill().unwrap();
+            command.wait().unwrap();
+            let stored = hosts.bucket_version();
+            assert_eq!(stored["machine_id"], hosts.a.id.as_str());
+
+            hosts.a_goes_on(next);
+            hosts.a_raised(&stored);
+            hosts.b_is_refused();
+        }
+    }
+}
+
+/// Stopped after the bucket refused the record, because `b`'s got there
+/// first: the number saved here is then one that `b` has.
+#[test]
+fn a_command_stopped_between_two_tries_still_raises_the_version() {
     for next in ["flush", "add"] {
         println!("{next}");
         let hosts = Hosts::new();
         hosts.a_writes_unsent(Held::Offline);
+        let theirs = hosts.after_writes_of_b(1);
         let key = hosts.at("version.json");
-        hosts.s3.fail_after_storing(&key, 500);
-        let out = hosts.run(&hosts.a, &["session", "flush", "s"]);
-        refused_with(&out, "push_owed");
-        let stored = hosts.bucket_version();
-        assert_eq!(stored["machine_id"], hosts.a.id.as_str());
-        hosts.s3.clear_faults();
+        hosts.s3.put_after("GET", &key, &key, &theirs);
+        hosts.s3.hold("PUT", &key, Duration::from_secs(30));
+        hosts.s3.clear_requests();
+        let mut command = hosts.start(&hosts.a, FLUSH);
+        wait_until("an upload of the record", || {
+            hosts.version_requests().iter().any(|r| r == "PUT")
+        });
+        command.kill().unwrap();
+        command.wait().unwrap();
+        let theirs: Value = serde_json::from_slice(&theirs).unwrap();
+        assert_eq!(hosts.bucket_version(), theirs, "the upload was refused");
 
-        match next {
-            "flush" => hosts.a_sends(Sent::ByFlush),
-            _ => hosts.a_sends(Sent::ByNextAdd),
-        }
-        hosts.a_raised(&stored);
+        hosts.a_goes_on(next);
+        hosts.a_raised(&theirs);
         hosts.b_is_refused();
     }
 }
@@ -553,7 +711,7 @@ fn a_flush_that_owes_nothing_raises_nothing() {
     let bucket = hosts.bucket_version();
     for host in [&hosts.a, &hosts.b] {
         let here = host.version();
-        hosts.ok(host, &["session", "flush", "s"]);
+        hosts.ok(host, FLUSH);
         assert_eq!(host.version(), here);
     }
     assert_eq!(hosts.bucket_version(), bucket);
@@ -572,7 +730,7 @@ fn a_store_without_conditional_writes_gets_the_raised_record() {
     hosts
         .s3
         .fail_times("PUT", &hosts.at("version.json"), 501, 2);
-    let out = hosts.ok(&hosts.a, &["session", "flush", "s"]);
+    let out = hosts.ok(&hosts.a, FLUSH);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("doesn't support conditional writes")
