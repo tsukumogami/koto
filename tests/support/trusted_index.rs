@@ -4,9 +4,8 @@
 //! koto gives a session a witness only when its state log hasn't changed for
 //! two seconds (`RACY_MARGIN_NS` in `src/session/path_index.rs`). For a
 //! session without one, `koto session needed` opens the log and answers from
-//! that. It says nothing about it: the "full scan" notice doesn't appear, so
-//! a test that built its index too early would pass without having asked the
-//! index at all.
+//! that. It says so only when the log's header can't be read, so a test that
+//! built its index too early would pass though the index vouched for nothing.
 //!
 //! [`build`] sleeps only until the store's youngest log is old enough. A test
 //! with several independent stores that sets all of them up before it asks
@@ -58,7 +57,7 @@ pub fn build(env: &Env, envs: &[(&str, &str)], unvouched: &[&str]) {
         }
         wrong.push(match log {
             _ if found => format!("{session}: vouched for, though the test expects it not to be"),
-            None => format!("{session}: it has no log"),
+            None => format!("{session}: its log is missing or can't be looked at"),
             Some(log) => {
                 let age = (started - log.2) / 1_000_000;
                 let why = if age < 2000 {
