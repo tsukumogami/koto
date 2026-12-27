@@ -566,12 +566,13 @@ Context keys are compared one at a time when they're read. When this host's copy
 
 ### When a late write went up after another machine's
 
-Say another machine wrote last, and this one then writes with `--offline` or during an outage. What happens when the late write goes up depends on what this machine had read before it wrote. The message on stderr tells the two cases apart, and they need different things from you:
+Say another machine wrote last, and this one then writes with `--offline` or during an outage. What happens when the late write goes up depends on what this machine had read before it wrote. The message on stderr tells three cases apart, and they need different things from you:
 
 - "The version numbers don't say which side is newer": this machine's log had everything the other's has. See [the first case](#the-logs-agree).
 - "has diverged between this host's log (... events ...) and the bucket's copy": each log has something the other lacks. This is what you get when this machine hadn't read the other's writes. See [the second case](#each-log-has-something-the-other-lacks).
+- Only "session conflict: local version ... (machine ...), remote version ... (machine ...)", without either of those: koto saw the other machine's number before it sent anything. You get this from an online write, and from a flush of a write window that was still open. See [the third case](#nothing-went-up).
 
-A machine that works on a session alone sees neither.
+A machine that works on a session alone sees none of them.
 
 #### The logs agree
 
@@ -585,12 +586,14 @@ The two numbers, and the two machines, can be the same here: the record in the b
 
 1. Leave the session alone on the other machines until you're done.
 2. Run `koto session flush <name>`. If it exits 3 with the other message, about the diverged log, stop here: the second case applies. When it exits 0, the bucket has all of this machine's log.
-3. Run `koto context list <name>`, then `koto context get <name> <key>` for each key. That brings the other machine's log and values here. For a key both machines wrote, you get the value the bucket has now; the other one is gone from the bucket.
+3. Run `koto context list <name>`, then `koto context get <name> <key>` for every key it lists. Leave none out: `--keep local` in step 5 makes this machine's copy the bucket's, so a key you haven't read here can go up with an older value, or drop off the list. If the other machine is at hand, compare with `koto context list <name>` there. The reads bring the other machine's log and values here. For a key both machines wrote, you get the value the bucket has now; the other one is gone from the bucket.
 4. If a key has the wrong one of two values, find the right one, for example in the file it was added from.
 5. Run `koto session resolve <name> --keep local`. This machine's copy, with what you just read, becomes the bucket's.
 6. If you had to correct a value, add that key again.
 
 `--keep remote` takes the bucket's copy instead and drops what only this machine has.
+
+Until the resolve, `koto session prune` keeps such a session, because koto can't tell whether the bucket has something this machine never read. `koto session resolve` is the way out there too.
 
 #### Each log has something the other lacks
 
@@ -610,6 +613,16 @@ There is no side that's right in general. Leave the session alone on both machin
 2. On the other machine, run `koto context list <name>`. It still lists the keys it wrote, and `koto context get <name> <key> --to-file <path>` saves them.
 3. Resolve on this machine, with the side whose ticks have to stay.
 4. Run `koto context list <name>` here and compare it with the list from step 2. Add every missing key again, and every key that has the wrong one of two values.
+
+#### Nothing went up
+
+The command exits 3 with `session_conflict`, and the bucket still has the other machine's values. This machine's own are here and still owed, so `koto context get` on this machine shows its own value of a key both wrote, not the other one.
+
+1. Leave the session alone on the other machines until you're done.
+2. For each key both machines wrote, run `koto context get <name> <key> --to-file <path>` on both, so that you have the two values.
+3. Compare `koto status <name>` on both machines, as in the second case: `--keep local` drops the events only the bucket's log has, `--keep remote` those only this machine's log has.
+4. Resolve on this machine. `--keep local` puts this machine's value of such a key over the other one, `--keep remote` takes the other one here.
+5. Run `koto context list <name>` and `koto context get <name> <key>`, and add again what's missing or has the wrong value.
 
 ## Config reference
 

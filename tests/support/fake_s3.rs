@@ -563,9 +563,12 @@ enum TurnAct {
     /// Answer every later request of the same method for the key with this
     /// status.
     Fail(u16),
+    /// Store the next request's body and answer it with this status.
+    LoseAnswer(u16),
 }
 
-/// See [`FakeS3::put_in_turn`] and [`FakeS3::fail_later`].
+/// See [`FakeS3::put_in_turn`], [`FakeS3::fail_later`] and
+/// [`FakeS3::lose_answer_later`].
 #[derive(Debug, Clone)]
 struct Turn {
     method: String,
@@ -594,6 +597,20 @@ impl FakeS3 {
         self.push_turn(method, key, handled, TurnAct::Fail(status));
     }
 
+    /// Answer the next `handled` PUTs to exactly `key` as usual, then store
+    /// one and answer it with `status`. A client that repeats a failed
+    /// request meets what it wrote itself. `handled` is 1 or more;
+    /// [`FakeS3::lose_answer`] starts with the next PUT.
+    pub fn lose_answer_later(&self, key: &str, status: u16, handled: usize) {
+        self.push_turn("PUT", key, handled, TurnAct::LoseAnswer(status));
+    }
+
+    /// Store the next PUT to exactly `key`, and that one only, and answer it
+    /// with `status`.
+    pub fn lose_answer(&self, key: &str, status: u16) {
+        lock(&self.state).faults.push(answer_lost(key, status));
+    }
+
     fn push_turn(&self, method: &str, key: &str, left: usize, act: TurnAct) {
         lock(&self.state).turns.push(Turn {
             method: method.to_string(),
@@ -601,6 +618,17 @@ impl FakeS3 {
             left,
             act,
         });
+    }
+}
+
+fn answer_lost(key: &str, status: u16) -> Fault {
+    Fault {
+        method: "PUT".to_string(),
+        key: Some(key.to_string()),
+        status,
+        store: true,
+        garble: false,
+        remaining: Some(1),
     }
 }
 
@@ -640,6 +668,7 @@ fn take_turns(req: &Incoming, bucket: &str, state: &Mutex<State>) {
                 garble: false,
                 remaining: None,
             }),
+            TurnAct::LoseAnswer(status) => st.faults.push(answer_lost(key, status)),
         }
     }
 }

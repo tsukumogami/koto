@@ -487,6 +487,12 @@ or remove can recognize. The flush of an open window recognizes no record of
 its own: it would send the window's keys again, over whatever another host put
 there meanwhile, so it ends in a `session conflict` as before.
 
+A refused PUT can have arrived: the S3 client repeats a failed request, and the
+repeat meets the record the first one stored. So a bucket record that is
+exactly what the refused try sent, number, base and machine, counts as sent.
+No other own record is recognized after a refusal. Saving a raised base for a
+PUT that then fails would let a window's next flush send its keys again.
+
 And the number sent becomes the base only when no other host's write turned
 up. Another host's record above the base, or any that turned up during a try,
 is one this host may not have read. The number goes up over it all the same,

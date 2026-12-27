@@ -776,6 +776,29 @@ fn a_raised_number_that_never_arrived_hides_no_write_of_another_host() {
     a_learns_of_c(&hosts);
 }
 
+/// `a` counted several writes, so its number is above `b`'s already and
+/// isn't raised. That it goes over `b`'s write is still saved before the
+/// upload, or a lost answer would hide it.
+#[test]
+fn a_number_that_needs_no_raise_hides_no_write_of_another_host() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    for _ in 0..3 {
+        let args = ["context", "add", "s", "k.md", "--from-file", "from a"];
+        let args: Vec<&str> = std::iter::once("--offline").chain(args).collect();
+        hosts.ok(&hosts.a, &args);
+    }
+    let theirs = hosts.after_writes_of_b(1);
+    hosts.s3.put(&hosts.at("version.json"), &theirs);
+    let counted = hosts.a.version();
+    assert!(number(&counted) > number(&hosts.bucket_version()));
+
+    let stored = hosts.a_flushes_without_an_answer();
+    assert_eq!(stored["version"], counted["version"], "not raised");
+    let out = hosts.try_add(&hosts.a, "k.md", "from a again");
+    refused_with(&out, "session_conflict");
+}
+
 /// Stopped while a raised number is on its way in a command that owed
 /// nothing before: the next flush still sends it.
 #[test]
@@ -958,6 +981,155 @@ fn a_window_flushed_again_leaves_a_value_whose_log_never_came() {
         assert_eq!(hosts.object("k.md"), "from b", "{}", describe(&out));
         refused_with(&out, "session_conflict");
     }
+}
+
+/// `a`'s flush stores its record, is told that it failed, and can't upload
+/// another. Then `c` writes the same key, and only the key arrives. `a`'s
+/// next flush may not send its own value again.
+#[test]
+fn a_flush_after_a_refused_repeat_leaves_another_hosts_value() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    hosts.add_in_window(&hosts.a, "k.md", "from a again");
+    let key = hosts.at("version.json");
+    hosts.s3.lose_answer(&key, 500);
+    hosts.s3.fail_later("PUT", &key, 500, 2);
+    hosts.run(&hosts.a, FLUSH);
+    hosts.s3.clear_faults();
+    let c = hosts.new_host("c");
+    c_writes_without_its_log(&hosts, &c, true);
+    let out = hosts.run(&hosts.a, FLUSH);
+    assert_eq!(hosts.object("k.md"), "from b", "{}", describe(&out));
+}
+
+/// The record of `a`'s flush is stored, its answer is a failure, and the S3
+/// client's own repeat of the PUT is refused, since the bucket's record has
+/// changed: it is `a`'s now. That is no reason to send anything again. Nor
+/// may the batch stay open with a base it can be flushed from, since `c`'s
+/// value is there by then and neither the record nor the log shows it.
+#[test]
+fn a_record_that_arrived_and_was_refused_on_the_repeat_is_sent() {
+    for then in ["goes well", "the next upload fails", "the next look fails"] {
+        println!("{then}");
+        let hosts = Hosts::new();
+        hosts.a_wrote_last();
+        let before = hosts.bucket_version();
+        hosts.add_in_window(&hosts.a, "k.md", "from a again");
+        let key = hosts.at("version.json");
+        hosts.s3.lose_answer(&key, 500);
+        match then {
+            "the next upload fails" => hosts.s3.fail_later("PUT", &key, 500, 2),
+            "the next look fails" => hosts.s3.fail_later("GET", &key, 500, 1),
+            _ => {}
+        }
+        hosts.s3.clear_requests();
+        let out = hosts.run(&hosts.a, FLUSH);
+        hosts.s3.clear_faults();
+        assert_eq!(number(&hosts.bucket_version()), number(&before) + 1);
+        let looked = then != "the next look fails";
+        if looked {
+            assert!(out.status.success(), "{}", describe(&out));
+            let asked = ["LIST", "GET", "PUT", "PUT", "LIST", "GET"];
+            assert_eq!(hosts.version_requests(), asked);
+            hosts.a_raised(&before);
+            assert_eq!(hosts.a.owed(), []);
+        } else {
+            refused_with(&out, "push_owed");
+        }
+
+        let c = hosts.new_host("c");
+        c_writes_without_its_log(&hosts, &c, true);
+        let out = hosts.run(&hosts.a, FLUSH);
+        assert_eq!(hosts.object("k.md"), "from b", "{}", describe(&out));
+        if looked {
+            assert!(out.status.success(), "{}", describe(&out));
+        } else {
+            refused_with(&out, "session_conflict");
+        }
+    }
+}
+
+/// The same, once an earlier try of the flush had met a write of `b`: the
+/// record is up, and what `a` hasn't read stays noted.
+#[test]
+fn a_record_that_arrived_and_was_refused_keeps_the_note() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    hosts.add_in_window(&hosts.a, "k.md", "from a again");
+    let key = hosts.at("version.json");
+    let theirs = hosts.after_writes_of_b(1);
+    hosts.s3.put_after("GET", &key, &key, &theirs);
+    // The first try and its repeat are refused. The second is stored.
+    hosts.s3.lose_answer_later(&key, 500, 2);
+    hosts.s3.fail_later("PUT", &key, 500, 4);
+    let theirs: Value = serde_json::from_slice(&theirs).unwrap();
+
+    hosts.ok(&hosts.a, FLUSH);
+    hosts.s3.clear_faults();
+    assert_eq!(hosts.a.owed(), []);
+    assert_eq!(number(&hosts.bucket_version()), number(&theirs) + 1);
+    hosts.a_raised_over_news(&theirs);
+    let out = hosts.try_add(&hosts.a, "k.md", "from a");
+    refused_with(&out, "session_conflict");
+    assert_eq!(hosts.object("k.md"), "from a again");
+}
+
+/// The same in a resolve, which otherwise clears the note: the write that
+/// turned up in its first try came after what it settled.
+#[test]
+fn a_resolve_whose_record_arrived_and_was_refused_keeps_the_note() {
+    for keep in ["local", "remote"] {
+        println!("{keep}");
+        let hosts = Hosts::new();
+        hosts.a_writes_unsent(Held::Offline);
+        hosts.a_sends(Sent::ByFlush);
+        let version = number(&hosts.bucket_version()) + 1;
+        let record = json!({
+            "version": version,
+            "last_sync_base": version,
+            "machine_id": hosts.a.id,
+        });
+        let key = hosts.at("version.json");
+        let theirs = serde_json::to_vec(&record).unwrap();
+        hosts.s3.put_after("GET", &key, &key, &theirs);
+        // The first try and its repeat are refused. The second is stored.
+        hosts.s3.lose_answer_later(&key, 500, 2);
+        hosts.s3.fail_later("PUT", &key, 500, 4);
+
+        hosts.ok(&hosts.b, &["session", "resolve", "s", "--keep", keep]);
+        hosts.s3.clear_faults();
+        assert_eq!(number(&hosts.bucket_version()), version + 1);
+        hosts.has_news(&hosts.b, &hosts.bucket_version());
+        let out = hosts.try_add(&hosts.b, "k.md", "from b");
+        refused_with(&out, "session_conflict");
+    }
+}
+
+/// Refused by a record of its own that isn't the one it sent, `a` takes no
+/// new base from it: the upload after that fails, and the batch may not be
+/// flushed from there.
+#[test]
+fn a_refused_record_that_isnt_the_one_sent_gives_no_base() {
+    let hosts = Hosts::new();
+    hosts.a_wrote_last();
+    hosts.add_in_window(&hosts.a, "k.md", "from a again");
+    let key = hosts.at("version.json");
+    let mut like_it = hosts.a.version();
+    let base = like_it["last_sync_base"].clone();
+    like_it["last_sync_base"] = json!(0);
+    let like_it = serde_json::to_vec(&like_it).unwrap();
+    hosts.s3.put_after("GET", &key, &key, &like_it);
+    hosts.s3.fail_later("PUT", &key, 500, 2);
+    let out = hosts.run(&hosts.a, FLUSH);
+    hosts.s3.clear_faults();
+    refused_with(&out, "push_owed");
+    assert_eq!(hosts.a.version()["last_sync_base"], base);
+
+    let c = hosts.new_host("c");
+    c_writes_without_its_log(&hosts, &c, true);
+    let out = hosts.run(&hosts.a, FLUSH);
+    refused_with(&out, "session_conflict");
+    assert_eq!(hosts.object("k.md"), "from b");
 }
 
 /// `c` writes between `a`'s log and `a`'s record, and nobody is stopped. All
@@ -1355,6 +1527,40 @@ fn a_resolve_during_another_hosts_write_doesnt_turn_the_version_back() {
         hosts.ok(&hosts.b, &["session", "resolve", "s", "--keep", keep]);
         hosts.add(&hosts.b, "k.md", "from b");
     }
+}
+
+/// Another host takes the very number a resolve of `b` was about to send, and
+/// the upload over it fails. An older koto on `b` then drops the note, so the
+/// numbers alone have to say that the other host wrote.
+#[test]
+fn a_failed_resolve_shows_another_hosts_write_without_the_note() {
+    let hosts = Hosts::new();
+    hosts.a_writes_unsent(Held::Offline);
+    hosts.a_sends(Sent::ByFlush);
+    let version = number(&hosts.bucket_version()) + 1;
+    let record = json!({
+        "version": version,
+        "last_sync_base": version,
+        "machine_id": hosts.a.id,
+    });
+    let key = hosts.at("version.json");
+    let record = serde_json::to_vec(&record).unwrap();
+    hosts.s3.put_after("GET", &key, &key, &record);
+    // The first try and its repeat are refused, the second try fails.
+    hosts.s3.fail_later("PUT", &key, 500, 2);
+    let resolve = ["session", "resolve", "s", "--keep", "local"];
+    let out = hosts.run(&hosts.b, &resolve);
+    hosts.s3.clear_faults();
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert_eq!(number(&hosts.bucket_version()), version);
+
+    let path = hosts.b.session().join("version.json");
+    let mut here = hosts.b.version();
+    assert_eq!(here["unread"], json!(true));
+    here.as_object_mut().unwrap().remove("unread");
+    std::fs::write(&path, here.to_string()).unwrap();
+    let out = hosts.try_add(&hosts.b, "k.md", "from b");
+    refused_with(&out, "session_conflict");
 }
 
 /// A write that is sent at once takes the record the check before it read:

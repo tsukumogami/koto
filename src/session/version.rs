@@ -29,11 +29,12 @@ pub struct SessionVersion {
     pub last_sync_base: u64,
     /// Identifier for the machine that last modified this version file.
     pub machine_id: String,
-    /// Whether this host sent its record over one of another host it hadn't
-    /// read. The bucket's record is this host's own then, so its number and
-    /// its machine no longer show the other write; this does, until
-    /// `koto session resolve` settles it. Only in this host's file, never in
-    /// the bucket's record. An older koto drops it.
+    /// Whether this host sent its record over one of another host that it may
+    /// not have read, or was about to: it is saved before the upload, so the
+    /// bucket may still have the other host's. Once the bucket has this
+    /// host's own, its number and its machine no longer show the other write;
+    /// this does, until `koto session resolve` settles it. Only in this
+    /// host's file, never in the bucket's record. An older koto drops it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
 }

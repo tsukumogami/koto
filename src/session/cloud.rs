@@ -5327,6 +5327,19 @@ impl CloudBackend {
     /// that the bucket's record is still the one read. A PUT that condition
     /// refuses reads the record again and counts anew.
     ///
+    /// Unless the bucket then has the very record this try sent, its number,
+    /// its base and its machine: the PUT arrived, its answer said otherwise,
+    /// and the S3 client's own repeat of it met this host's record. That
+    /// counts as sent. The number is above the one the condition named, and
+    /// this host's version lock is held, so only this try can have written
+    /// it. The exception is a PUT of a command killed earlier that sent the
+    /// same number and arrives only now. A host that reads between the two
+    /// then takes this number for one it knows, as it does when each PUT
+    /// goes up without a condition. After a refusal this host's own record is
+    /// recognized in no other way: a base raised and saved for a PUT that
+    /// fails next would let an open batch send its keys again, over another
+    /// host's.
+    ///
     /// Another host's record above this host's base, or one that turned up
     /// during a try, is a write this host may not have read: a read of its
     /// keys leaves no trace here to go by. The record goes up all
@@ -5379,9 +5392,17 @@ impl CloudBackend {
         self.refuse_if_read_only(&format!("S3 PUT of {}", key))
             .and_then(|()| self.refuse_if_offline(&key))
             .inspect_err(left_owed)?;
-        let mut refused = false;
+        // What the last try sent, when the bucket's record had changed.
+        let mut refused: Option<SessionVersion> = None;
         // Whether these tries met another host's write.
         let mut met = false;
+        let arrived = |sent: &SessionVersion, local: &SessionVersion, met: bool, seen| {
+            let has_unread = met || (local.unread && !chosen);
+            let here = if has_unread { local } else { sent };
+            here.save(&path).inspect_err(left_owed)?;
+            owed::confirm(&dir, OwedClass::VersionRecord, seen);
+            Ok(VersionSent::Synced)
+        };
         for _ in 0..VERSION_PUT_TRIES {
             let bucket = match known.take() {
                 Some(known) => known,
@@ -5396,6 +5417,12 @@ impl CloudBackend {
                     read => read.inspect_err(left_owed)?,
                 },
             };
+            if let Some(sent) = refused
+                .as_ref()
+                .filter(|r| bucket.record.as_ref() == Some(*r))
+            {
+                return arrived(sent, &local, met, seen);
+            }
             let synced_here = seen.is_none() && local.version == local.last_sync_base;
             if synced_here && bucket.record.as_ref() == Some(&local) {
                 return Ok(VersionSent::Synced);
@@ -5403,14 +5430,17 @@ impl CloudBackend {
             let saved = local.clone();
             if let Some(theirs) = &bucket.record {
                 let another = theirs.machine_id != local.machine_id;
-                if another && (refused || theirs.version > local.last_sync_base) {
+                if another && (refused.is_some() || theirs.version > local.last_sync_base) {
                     met = true;
                     local.unread = true;
                     // A resolve starts with its base at its own number,
-                    // which another host may have taken since.
+                    // which another host may have taken since. Here the note
+                    // says so. An older koto that drops the note finds it in
+                    // the numbers, as long as the bucket has the other
+                    // host's record.
                     let below = theirs.version.saturating_sub(1);
                     local.last_sync_base = local.last_sync_base.min(below);
-                } else {
+                } else if refused.is_none() {
                     local.recognize_own(Some(theirs));
                 }
                 local.version = local.version.max(theirs.version.saturating_add(1));
@@ -5429,14 +5459,8 @@ impl CloudBackend {
             version.unread = false;
             let data = serde_json::to_vec_pretty(&version)?;
             match self.put_version_over(id, &key, &data, &bucket) {
-                Ok(()) => {
-                    let has_unread = met || (local.unread && !chosen);
-                    let here = if has_unread { &local } else { &version };
-                    here.save(&path).inspect_err(left_owed)?;
-                    owed::confirm(&dir, OwedClass::VersionRecord, seen);
-                    return Ok(VersionSent::Synced);
-                }
-                Err(e) if is_changed_since(&e) => refused = true,
+                Ok(()) => return arrived(&version, &local, met, seen),
+                Err(e) if is_changed_since(&e) => refused = Some(version),
                 Err(e) => {
                     let e = anyhow::Error::new(e).context(format!("S3 PUT failed for key: {key}"));
                     left_owed(&e);
