@@ -320,14 +320,14 @@ How the systems differ: on Linux koto finds processes that left the group throug
 How it ends a command, from the design:
 
 1. Before the start, on Linux: read the subreaper value, set it, and note every descendant by pid and start time (field 22 of `stat`, counted after the last `)`). This first list also holds children that have exited and weren't reaped yet, so koto never takes the exit status another part of it waits for. The start time and parent come from one shared reader of `/proc`; `descendants` keeps its signature and result.
-2. While the command runs, and only when the first list wasn't empty, look at regular intervals and remember, by pid and start time, each process seen below the command. Without this a process that becomes an orphan later can't be told from the server's. When the list was empty, every descendant is the command's and no such look is needed. The report says how long one look takes here.
-3. The limit has passed when the command is still running, or when it has exited and a stream is still open. Signal the group and each target: SIGTERM at once, SIGKILL from 50 ms on, a new look each time, until nothing is left or 100 ms have passed.
-4. A target is a descendant that isn't on the first list and isn't below one on it. If that list wasn't empty, an adopted orphan is a target only when it was seen below the command before.
-5. Reap by pid only the command and what was adopted from it, never `waitpid(-1)`; no wait blocks. Deliver both streams with `deliver`, without joining a stuck reader. Restore the subreaper value on every way out, a failed spawn included.
+2. While the command runs, and only when the first list wasn't empty, look at regular intervals and remember, by pid and start time, each process seen below the command, below a process remembered earlier, or in the command's group (field 5 of `stat`). A process in the group is the command's even when its parent has exited before the first look. Without this a process that becomes an orphan later can't be told from the server's. When the list was empty, every descendant is the command's and no such look is needed. The report says how long one look takes here.
+3. The limit has passed when the command is still running, or when it has exited and a stream is still open. Signal the group and each target: SIGTERM at once, SIGKILL from 50 ms on, a new look each time, until two looks in a row find nothing or 100 ms have passed; one reading of `/proc` isn't a snapshot. The command itself is reaped only after the last signal to its group (`waitid` with `WNOWAIT` tells that it has exited), so the group's id can't belong to someone else by then. Processes that have exited and only wait to be reaped, the command among them, don't count as something left.
+4. A target is a descendant that isn't on the first list and isn't below one on it. If that list wasn't empty, an orphan koto adopted is a target only when it was remembered under point 2, and with an orphan that isn't one, everything below it is left alone as well. So a process koto adopts from a server's starting script keeps its children, and one that left the command's group before koto saw it can outlive the limit, which the design accepts.
+5. Reap by pid the command and every remembered process koto adopted, those of the command's group included, or the group never reads as empty; when the first list was empty, that's every child koto has now. Never `waitpid(-1)`, and no wait blocks. Then give the readers up to 100 ms more to reach the end of both streams and deliver what they have with `deliver`, without joining a stuck one. Restore the subreaper value on every way out, a failed spawn included.
 
 It doesn't call `telemetry::flush`; it does call `note_command_started`, as `run_shell_command` does. The outcome is `FailureKind::TimedOut` with a note that names the limit in milliseconds, and says so when something was still present at the end.
 
-The design doesn't mention a command that exits in time, with both streams closed, and leaves a process running in the background. That's a normal result, and the process is left alone, as `run_shell_command` does today: the limit is what ends processes, and it hasn't passed.
+The design doesn't mention a command that exits in time, with both streams closed, and leaves a process running in the background. That's a normal result, and the process is left alone, as `run_shell_command` does today: the limit is what ends processes, and it hasn't passed. Such a process can become koto's child, and the next command then starts with a first list that isn't empty and the more careful rules.
 
 **Acceptance Criteria**:
 
@@ -335,11 +335,12 @@ The design doesn't mention a command that exits in time, with both streams close
 - [ ] On Linux, with nothing below koto at the start, none of these is alive when the function returns: a background child in the group, a grandchild, a process that left with `setsid` and whose parent has exited, one that ignores SIGTERM, and one that does both. (R20)
 - [ ] On macOS no process of the command's group is alive, one that ignores SIGTERM included. The test for processes that left the group is Linux only and says why. (R20)
 - [ ] A server started below koto before the command, and its child process, are alive afterwards, and so is a child the server starts while the command runs. The command's own group is gone, and so is a process that left the group and was seen below the command before its parent exited. (R20)
-- [ ] A server whose starting script was below koto before the command and exits while it runs, so that koto adopts the server, is alive afterwards with its child process. The same holds for any other orphan koto adopts beside a server and never saw below the command. (R20)
+- [ ] A server whose starting script was below koto before the command and exits while it runs, so that koto adopts the server, is alive afterwards with its child process. It holds also when the script starts the server only after the command has started, and the server its child after that. (R20)
+- [ ] Beside a server, a background child in the command's group whose parent has exited before koto's first look, as in `(sleep 60 &); sleep 60`, is gone and reaped, and the note doesn't say that something is left. (R20)
 - [ ] A command that gets SIGTERM and removes its own lock file within 50 ms has removed it. (R20)
 - [ ] A command that exits at once but leaves a process holding its output returns `TimedOut` within the limit and 200 ms, with what was written; on Linux that process is gone. Where it lives on (macOS, or an orphan left alone), the stream is marked as truncated.
 - [ ] A command that ends in time gives the same exit code, output and failure kind as `run_shell_command`, for success, a non-zero exit, a failed spawn and output over the size limit.
-- [ ] Afterwards the subreaper value is what it was, for a value of 0 and of 1, after success, a limit and a failed spawn. No zombie of the command is left below koto, and the exit status of another child of the process can still be read by its owner.
+- [ ] Afterwards the subreaper value is what it was, for a value of 0 and of 1, after success, a limit and a failed spawn. No zombie of the command is left below koto when nothing was below it at the start, and beside a server none of a process koto remembered; and the exit status of another child of the process can still be read by its owner.
 - [ ] A stable check whose extraction command takes three seconds is graded, through the koto binary and the stand-in, and `check_evaluator.rs` still calls `run_shell_command`. (R20)
 - [ ] The tests of `run_shell_command` and `run_background_command` pass unchanged.
 
@@ -356,15 +357,15 @@ The design doesn't mention a command that exits in time, with both streams close
 - `scripts/check-test-crate-rules.sh`
 - `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
 
-The new test file runs 20 times in a row without a failure, since it depends on time. This machine shows Linux only; the macOS criterion is read from the hosted run on the pushed head.
+The new test file runs 20 times in a row without a failure, since it depends on time. This machine shows Linux only. The hosted macOS job runs a fixed list of test files, so `command_within_limit` is added to it, or that job would be green without the macOS criterion; the criterion is read from its output on the pushed head, by the names of the tests that ran.
 
 Two things the tests need. The function looks at every descendant of its process and the subreaper value belongs to the whole process, so two of these tests may not run at once under `cargo test`: a lock as in `tests/background_output.rs`. And every process a test starts ends by itself after a while and is killed by a guard, passed or failed. A test that finds 200 ms exceeded on a busy machine may try again, at most three times; "nothing is left" must hold on every try.
 
-**Size**: about 200 lines of code and 250 of tests, without blank lines and comments. Work stops at one and a half times either number, 300 or 375, or when another source file is needed, and the plan's owner is told.
+**Size**: about 200 lines of code and 250 of tests, without blank lines and comments. Work stops at one and a half times either number, 300 or 375, or when a file under `src/` besides `src/action.rs` is needed, and the plan's owner is told.
 
 **Dependencies**: Step 6
 
-**Files**: `src/action.rs`, and a new `tests/command_within_limit.rs` that includes `tests/support/koto_command.rs`, and for the stable check the stand-in from `tests/support/decider_stub.rs`
+**Files**: `src/action.rs`, `.github/workflows/validate.yml` (the macOS job's list of test files and the comment above it), and a new `tests/command_within_limit.rs` that includes `tests/support/koto_command.rs`, and for the stable check the stand-in from `tests/support/decider_stub.rs`
 
 ### Step 8: on the experimental setting a question is asked and recorded while the agent decides
 
@@ -397,7 +398,7 @@ The PRD's sample workflow, run in a throwaway home with a key once with nothing 
 ## Implementation Sequence
 
 Steps 1 to 13 run in order and need nothing that isn't on `main` today. Steps 5, 6
-and 7 don't need each other, and step 7 needs no other step. Step 14 waits for the
+and 7 don't need each other, and step 7 needs nothing from an earlier step; it's built after step 6 because the steps run one at a time. Step 14 waits for the
 second plan.
 
 Step 3 and the later ones are one line each. The plan's owner details each when
@@ -498,7 +499,7 @@ without blank lines and comments:
 
 | Part | Files | Code | Tests |
 |---|---|---|---|
-| Step 7, ending processes | 2: `src/action.rs` and one test file | about 200 lines | about 250 lines |
+| Step 7, ending processes | 3: `src/action.rs`, one test file and its name in the macOS job's list | about 200 lines | about 250 lines |
 
 Work on a part stops when its code or its tests pass one and a half times their
 number, or when it needs a source file that isn't listed. The plan's owner is told
