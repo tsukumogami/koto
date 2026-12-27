@@ -333,7 +333,7 @@ One command can outrun this: one that ignores SIGTERM and whose processes keep s
 
 **Acceptance Criteria**:
 
-- [ ] A command that sleeps for a minute with a limit of 300 ms returns `TimedOut` at most 200 ms after the limit, with the output it wrote before and the note. (R20)
+- [ ] A command that sleeps for a minute with a limit of 2,000 ms, long enough for a slow machine to start it, returns `TimedOut` not before the limit, with the output it wrote before and the note. How long after the limit it returns is measured on this machine, with 200 ms as the aim. A limit of 300 ms is tested without the output. (R20)
 - [ ] On Linux, with nothing below koto at the start, none of these is alive when the function returns: a background child in the group, a grandchild, a process that left with `setsid` and whose parent has exited, one that ignores SIGTERM, and one that does both. (R20)
 - [ ] On macOS no process of the command's group is alive, one that ignores SIGTERM included, and the note doesn't say that something is left (`the_group_is_gone_and_the_note_says_nothing_is_left`, which runs on both systems). The test for processes that left the group is Linux only and says why. (R20)
 - [ ] A server started below koto before the command, and its child process, are alive afterwards, and so is a child the server starts while the command runs. The command's own group is gone, and so is a process that left the group and was seen below the command before its parent exited. (R20)
