@@ -41,14 +41,13 @@ impl SessionVersion {
         }
     }
 
-    /// Take this record's version as its base when `remote`, the bucket's
-    /// record, is this host's own at that version: a PUT went through and
-    /// its answer, or the save after it, didn't, so the bucket isn't ahead
-    /// of this host.
-    pub fn recognize_own(&mut self, remote: Option<&SessionVersion>) {
-        if remote.is_some_and(|r| r.version == self.version && r.machine_id == self.machine_id) {
-            self.last_sync_base = self.version;
-        }
+    /// Whether `remote`, the bucket's record, is this very write of this
+    /// host, and past its base all the same: a PUT went through and its
+    /// answer, or the save after it, didn't, or it went up over another
+    /// host's write this one hasn't seen.
+    pub fn is_own_past_base(&self, remote: Option<&SessionVersion>) -> bool {
+        self.last_sync_base < self.version
+            && remote.is_some_and(|r| r.version == self.version && r.machine_id == self.machine_id)
     }
 
     /// Read a `SessionVersion` from a JSON file. Returns `None` if the file
@@ -591,16 +590,16 @@ mod tests {
             last_sync_base,
             machine_id: machine.to_string(),
         };
-        for (remote, base) in [
-            (Some(record(5, 5, "m1")), 5),
-            (Some(record(5, 5, "m2")), 3),
-            (Some(record(6, 6, "m1")), 3),
-            (Some(record(4, 4, "m1")), 3),
-            (None, 3),
+        for (base, remote, own) in [
+            (3, Some(record(5, 5, "m1")), true),
+            (5, Some(record(5, 5, "m1")), false),
+            (3, Some(record(5, 5, "m2")), false),
+            (3, Some(record(6, 6, "m1")), false),
+            (3, Some(record(4, 4, "m1")), false),
+            (3, None, false),
         ] {
-            let mut local = record(5, 3, "m1");
-            local.recognize_own(remote.as_ref());
-            assert_eq!(local, record(5, base, "m1"), "{remote:?}");
+            let local = record(5, base, "m1");
+            assert_eq!(local.is_own_past_base(remote.as_ref()), own, "{remote:?}");
         }
     }
 

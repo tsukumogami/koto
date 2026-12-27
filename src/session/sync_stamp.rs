@@ -308,6 +308,12 @@ pub struct Stamp {
     /// The bucket's ETag for the state file, as of the stamped bytes.
     #[serde(default)]
     pub state_etag: Option<String>,
+    /// The ETag the state file got when this host itself last sent it. A
+    /// pull keeps it, so while the bucket's state file still has it, no
+    /// other host has written since. Absent from an older release's stamp,
+    /// and dropped by one: nothing is known then.
+    #[serde(default)]
+    pub sent_etag: Option<String>,
     /// Length of the stamped bytes.
     #[serde(default)]
     pub state_len: u64,
@@ -367,13 +373,14 @@ impl Stamp {
     }
 
     /// A stamp for `bytes`, stored under `state_key` with `etag`, keeping the
-    /// cached manifest's ETag and whether the copy is indexed when the key
-    /// is the same.
+    /// cached manifest's ETag, the ETag last sent and whether the copy is
+    /// indexed when the key is the same.
     pub fn for_bytes(previous: Option<&Stamp>, state_key: &str, etag: &str, bytes: &[u8]) -> Self {
         let same = previous.filter(|p| p.state_key == state_key);
         Stamp {
             state_key: state_key.to_string(),
             state_etag: Some(etag.to_string()),
+            sent_etag: same.and_then(|p| p.sent_etag.clone()),
             state_len: bytes.len() as u64,
             state_sha256: sha256_hex(bytes),
             manifest_etag: same.and_then(|p| p.manifest_etag.clone()),

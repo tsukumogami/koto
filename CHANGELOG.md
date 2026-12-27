@@ -1054,11 +1054,16 @@ to `0.9.x`).
   past the bucket's, and that host gets a `session_conflict`. When other hosts
   keep writing the version record at the same moment, koto counts again up to
   four times, then exits 3 with `push_owed`, and the next push finishes it.
-  A flush whose answer got lost no longer ends in a conflict with this host's
-  own write. After a lost answer, a host that wrote nothing in between can
-  meet one conflict it didn't need. Hosts with an older koto still send their
-  own number, so all machines that share a store should be updated soon after
-  each other.
+  A host whose record goes up after another host wrote gets the
+  `session_conflict` at its own next write, so both learn of each other. A
+  flush whose answer got lost no longer ends in a conflict with this host's
+  own write. After a lost answer, a host whose first write was counted from
+  the number in the bucket, and hasn't been sent yet, can meet one conflict it
+  didn't need; `koto session resolve` settles it. A flush no longer replaces a
+  version record in the bucket that doesn't parse: it exits 3, and its message
+  names `koto session resolve`, which does. Hosts with an older koto still
+  send their own number, so all machines that share a store should be updated
+  soon after each other.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

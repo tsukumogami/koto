@@ -771,6 +771,193 @@ fn a_resolve_stopped_between_two_tries_owes_its_record() {
         owed.contains(&OwedObject::class(OwedClass::VersionRecord)),
         "{owed:?}"
     );
+
+    hosts.ok(&hosts.b, FLUSH);
+    assert_eq!(hosts.b.owed(), []);
+    let now = hosts.bucket_version();
+    assert!(number(&now) > version, "{version} before, {now} now");
+    assert_eq!(hosts.b.version(), now);
+}
+
+/// `a` flushes a window, and between its log and its record host `c` reads
+/// that log and writes the same key. Returns `a`'s command, which waits for
+/// the answer to its log, and `c`.
+fn c_writes_during_a_flush_of_a(hosts: &Hosts) -> (Child, Host) {
+    hosts.a_wrote_last();
+    hosts.add_in_window(&hosts.a, "k.md", "from a again");
+    let before = hosts.bucket_version();
+    let log = hosts.at("koto-s.state.jsonl");
+    let unwritten = hosts.s3.object(&log);
+    hosts.s3.hold("PUT", &log, Duration::from_secs(10));
+    let command = hosts.start(&hosts.a, FLUSH);
+    wait_until("a's log is up", || hosts.s3.object(&log) != unwritten);
+    let c = hosts.new_host("c");
+    c_writes(hosts, &c);
+    assert_eq!(number(&hosts.bucket_version()), number(&before) + 1);
+    (command, c)
+}
+
+/// `c` reads `k.md` and writes it.
+fn c_writes(hosts: &Hosts, c: &Host) {
+    hosts.read(c, "k.md");
+    hosts.add(c, "k.md", "from b");
+    assert_eq!(hosts.bucket_version()["machine_id"], c.id.as_str());
+}
+
+/// `c` writes during a flush of `a`. `a`'s record then goes up above `c`'s
+/// and `a` is stopped, with its window still open.
+fn a_is_stopped_after_c_wrote(hosts: &Hosts) {
+    let (mut command, _) = c_writes_during_a_flush_of_a(hosts);
+    let key = hosts.at("version.json");
+    hosts.s3.stall("PUT", &key, Duration::from_secs(3));
+    wait_until("a's record is up", || {
+        hosts.bucket_version()["machine_id"] == hosts.a.id.as_str()
+    });
+    command.kill().unwrap();
+    command.wait().unwrap();
+    assert_eq!(hosts.object("k.md"), "from b");
+}
+
+/// `a`'s record kept changing, so only that is owed.
+fn a_owes_its_record_only(hosts: &Hosts) {
+    hosts.a_writes_unsent(Held::Offline);
+    let copies: Vec<_> = (1..=4).map(|n| Some(hosts.after_writes_of_b(n))).collect();
+    hosts
+        .s3
+        .put_in_turn("GET", &hosts.at("version.json"), &copies);
+    let out = hosts.run(&hosts.a, FLUSH);
+    refused_with(&out, "push_owed");
+    let record = [OwedObject::class(OwedClass::VersionRecord)];
+    assert_eq!(hosts.a.owed(), record);
+}
+
+/// `a` is told of `c`'s write instead of writing over it.
+fn a_learns_of_c(hosts: &Hosts) {
+    let out = hosts.try_add(&hosts.a, "k.md", "from a again");
+    assert_eq!(hosts.object("k.md"), "from b", "{}", describe(&out));
+    refused_with(&out, "session_conflict");
+}
+
+/// The number in the bucket is `a`'s own, but not all that is in the bucket
+/// is known to `a`.
+#[test]
+fn a_window_flushed_again_never_sends_a_key_over_another_hosts_value() {
+    let hosts = Hosts::new();
+    a_is_stopped_after_c_wrote(&hosts);
+    let out = hosts.run(&hosts.a, FLUSH);
+    assert_eq!(hosts.object("k.md"), "from b", "{}", describe(&out));
+    refused_with(&out, "session_conflict");
+}
+
+/// The same after commands of `a` that read: with its window open they keep
+/// `a`'s own log and fetch none.
+#[test]
+fn a_read_with_a_window_open_brings_no_other_log() {
+    let hosts = Hosts::new();
+    a_is_stopped_after_c_wrote(&hosts);
+    let log = || std::fs::read(hosts.a.session().join("koto-s.state.jsonl")).unwrap();
+    let own = log();
+    hosts.run(&hosts.a, &["context", "get", "s", "two.md"]);
+    hosts.run(&hosts.a, &["status", "s"]);
+    assert!(log() == own, "a has its own log");
+    let out = hosts.run(&hosts.a, FLUSH);
+    assert_eq!(hosts.object("k.md"), "from b", "{}", describe(&out));
+    refused_with(&out, "session_conflict");
+}
+
+/// `c` writes between `a`'s log and `a`'s record, and nobody is stopped. All
+/// of `a`'s flush is up, so it succeeds; `a`'s next write meets `c`'s.
+#[test]
+fn a_write_during_a_flush_is_news_to_the_host_that_flushed() {
+    let hosts = Hosts::new();
+    let (mut command, _) = c_writes_during_a_flush_of_a(&hosts);
+    let theirs = hosts.bucket_version();
+    assert!(command.wait().unwrap().success());
+    assert_eq!(hosts.a.owed(), []);
+    let now = hosts.bucket_version();
+    assert!(number(&now) > number(&theirs), "{theirs} before, {now} now");
+    a_learns_of_c(&hosts);
+}
+
+/// What another host writes while `a` owes only its record is news to `a`,
+/// whatever number that record then gets.
+#[test]
+fn a_record_sent_late_hides_no_write_from_its_own_host() {
+    let hosts = Hosts::new();
+    a_owes_its_record_only(&hosts);
+    c_writes(&hosts, &hosts.new_host("c"));
+    a_learns_of_c(&hosts);
+}
+
+/// The record goes up all the same, so `c` learns of `a`'s write too, and
+/// nothing is owed any more. A read of `a` in between changes nothing.
+#[test]
+fn a_record_sent_late_tells_both_hosts() {
+    for reads in [false, true] {
+        println!("a reads in between: {reads}");
+        let hosts = Hosts::new();
+        a_owes_its_record_only(&hosts);
+        let c = hosts.new_host("c");
+        c_writes(&hosts, &c);
+        let theirs = hosts.bucket_version();
+        if reads {
+            hosts.read(&hosts.a, "two.md");
+            let log = |host: &Host| std::fs::read(host.session().join("koto-s.state.jsonl"));
+            assert_eq!(log(&hosts.a).unwrap(), log(&c).unwrap(), "a has c's log");
+        }
+        hosts.ok(&hosts.a, FLUSH);
+        assert_eq!(hosts.a.owed(), []);
+        let now = hosts.bucket_version();
+        assert!(number(&now) > number(&theirs), "{theirs} before, {now} now");
+        hosts.s3.clear_requests();
+        hosts.ok(&hosts.a, FLUSH);
+        assert_eq!(hosts.version_requests(), [""; 0], "nothing is owed");
+        a_learns_of_c(&hosts);
+        refused_with(&hosts.try_add(&c, "k.md", "from b"), "session_conflict");
+    }
+}
+
+/// A flush leaves a record it can't read alone and names the way out, which
+/// works for either side.
+#[test]
+fn a_record_that_doesnt_parse_is_left_alone_and_a_resolve_replaces_it() {
+    for keep in ["local", "remote"] {
+        println!("{keep}");
+        let hosts = Hosts::new();
+        hosts.a_writes_unsent(Held::Offline);
+        let key = hosts.at("version.json");
+        hosts.s3.put(&key, b"not a record");
+        let out = hosts.run(&hosts.a, FLUSH);
+        let object = refused_with(&out, "push_owed");
+        assert_eq!(object["push_command"], "koto session flush s");
+        let told = String::from_utf8_lossy(&out.stderr);
+        assert!(told.contains("koto session resolve"), "{}", describe(&out));
+        assert_eq!(hosts.s3.object(&key).unwrap(), b"not a record");
+
+        hosts.ok(&hosts.a, &["session", "resolve", "s", "--keep", keep]);
+        assert_eq!(hosts.bucket_version()["machine_id"], hosts.a.id.as_str());
+        assert_eq!(hosts.object("k.md"), "from a");
+        assert_eq!(hosts.a.owed(), []);
+        hosts.add(&hosts.a, "other.md", "first");
+    }
+}
+
+/// The record went up without its answer, and the next flush couldn't send
+/// the number after it. The bucket's number is still `a`'s own.
+#[test]
+fn a_lost_answer_and_a_failed_upload_leave_no_conflict_with_oneself() {
+    let hosts = Hosts::new();
+    hosts.a_writes_unsent(Held::Offline);
+    let stored = hosts.a_flushes_without_an_answer();
+    hosts.s3.fail("PUT", &hosts.at("version.json"), 500);
+    let out = hosts.run(&hosts.a, FLUSH);
+    refused_with(&out, "push_owed");
+    hosts.s3.clear_faults();
+    assert!(number(&hosts.a.version()) > number(&stored));
+
+    hosts.a_goes_on("window");
+    hosts.a_raised(&stored);
+    hosts.b_is_refused();
 }
 
 #[test]
@@ -828,15 +1015,30 @@ fn a_record_that_is_listed_and_cant_be_read_is_replaced_with_a_warning() {
 }
 
 /// `b` meets the conflict and settles it while `a` writes again: the number
-/// the resolve chose is below the bucket's by the time it goes up.
+/// the resolve chose is `a`'s or below it by the time it goes up, or still
+/// above it when `b` had counted writes of its own. A `b` that put its own log
+/// there last holds all there is. One that took the bucket's side can't know
+/// what `a` wrote after that, so its next write is refused.
 #[test]
 fn a_resolve_during_another_hosts_write_doesnt_turn_the_version_back() {
-    for keep in ["local", "remote"] {
-        println!("{keep}");
+    for (keep, writes, unsent) in [
+        ("local", 1, 0),
+        ("local", 3, 0),
+        ("local", 1, 4),
+        ("remote", 1, 0),
+        ("remote", 3, 0),
+        ("remote", 1, 4),
+    ] {
+        println!("{keep}, {writes}, {unsent}");
         let hosts = Hosts::new();
+        for _ in 0..unsent {
+            let add = ["context", "add", "s", "other.md", "--from-file", "first"];
+            let args: Vec<&str> = std::iter::once("--offline").chain(add).collect();
+            hosts.ok(&hosts.b, &args);
+        }
         hosts.a_writes_unsent(Held::Offline);
         hosts.a_sends(Sent::ByFlush);
-        let version = number(&hosts.bucket_version()) + 3;
+        let version = number(&hosts.bucket_version()) + writes;
         let record = json!({
             "version": version,
             "last_sync_base": version,
@@ -849,7 +1051,19 @@ fn a_resolve_during_another_hosts_write_doesnt_turn_the_version_back() {
         hosts.ok(&hosts.b, &["session", "resolve", "s", "--keep", keep]);
         let now = hosts.bucket_version();
         assert!(number(&now) > version, "{version} before, {now} now");
-        assert_eq!(hosts.b.version(), now);
+        assert_eq!(number(&hosts.b.version()), number(&now));
+        // The bucket's side leaves what this host still owed marked as owed.
+        if keep == "local" || unsent == 0 {
+            assert_eq!(hosts.b.owed(), []);
+        }
+        let out = hosts.try_add(&hosts.b, "k.md", "from b");
+        if keep == "local" {
+            assert!(out.status.success(), "{}", describe(&out));
+        } else {
+            refused_with(&out, "session_conflict");
+            hosts.ok(&hosts.b, &["session", "resolve", "s", "--keep", keep]);
+            hosts.add(&hosts.b, "k.md", "from b");
+        }
     }
 }
 

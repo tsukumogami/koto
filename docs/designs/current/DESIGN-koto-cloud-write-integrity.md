@@ -471,11 +471,27 @@ held back, offline or by an unreachable bucket, went up with the number this
 host had counted before other hosts wrote, so the bucket's version stayed or
 fell and the next host wrote over it without a conflict. `confirm_version`
 now reads the bucket's record, sends the number after it when that is higher
-than this host's own, and does so on `If-Match`. No stamp is kept: an online
-write passes on the ETag its version check read, and a late one reads the
-record itself. A refused PUT counts anew, four times in all, and then the
-record stays owed. A store that answers 501 or names no ETag gets a plain PUT
-and a warning, and so does a record the bucket lists and answers 404 for.
+than this host's own, and does so on `If-Match`. No stamp of the record is
+kept: an online write passes on the ETag its version check read, and a late
+one reads the record itself. A refused PUT counts anew, four times in all, and
+then the record stays owed. A store that answers 501 or names no ETag gets a
+plain PUT and a warning, and so does a record the bucket lists and answers 404
+for. A record that doesn't parse is left alone by every push;
+`koto session resolve` replaces it.
+
+Three more things differ from the text above. This host's own record in the
+bucket is raised too, since a write window counts only its first write and two
+writes could share a number. The raised number is saved here, with the base it
+had, before the PUT, so a lost answer leaves a number this host can recognize.
+And the number sent becomes the base only when nothing in the bucket is news
+to this host. When the bucket's record is past the base, or changed under a
+try, that takes a listing: the state log there must still have the ETag it got
+when this host itself last sent it, which `cloud-sync.json` keeps apart from
+the ETag a pull notes. With another log there, an open window's flush ends in a
+`session conflict` and sends nothing. A record that is all this host owes goes
+up without becoming the base, so the other host sees this write and this
+host's next write meets the other's. An owed context key is still sent before
+any version check, as before.
 
 ### Decision 6: Removal order and checks that couldn't finish
 
@@ -988,8 +1004,9 @@ the bucket is therefore the ability to run commands on every host that
 attaches to its sessions. This design doesn't change that, and doesn't
 widen it: it pulls the same objects on the same occasions, plus the session
 directory it now creates on a fresh host. It is stated here because the pull
-paths are touched. The same trust covers `version.json`, whose PUT stays
-unconditional: a party that can write to the bucket can set it back. The
+paths are touched. The same trust covers `version.json`: its PUT is
+conditional since koto#1374, but that guards against another host's push, not
+against a party that can write to the bucket, which can still set it back. The
 parsers this design adds are one event type, read by the existing event
 deserializer, and the local owed record.
 
