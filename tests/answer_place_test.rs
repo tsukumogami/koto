@@ -25,6 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use fake_s3::FakeS3;
 use fleet_home::{Home, Out, BUCKET};
+use koto::session::owed;
 use prompt_fixture as fx;
 use serde_json::{json, Value};
 
@@ -75,6 +76,9 @@ Done.
 
 const RAISER: &str = "raiser";
 const OWNER: &str = "person:owner";
+
+/// What a failed command says on stderr when its session owes a push.
+const OWES: &str = "still owes its bucket a push";
 
 /// How a person gives an answer.
 #[derive(Debug, Clone, Copy)]
@@ -347,7 +351,8 @@ impl Host {
         assert_eq!(out.json()["decision"]["decider"]["kind"], "person");
     }
 
-    /// The answer is refused, and nothing changes here or in the store.
+    /// The answer is refused, and nothing changes here or in the store. The
+    /// refusal says nothing of a push the session may owe.
     fn refuses(&self, s3: &FakeS3, ask: &Ask, way: Way, flags: &[&str]) -> (Option<i32>, Value) {
         let before = self.everything(s3);
         let out = self.answer_with(ask, way, flags);
@@ -356,7 +361,10 @@ impl Host {
         let mut names: Vec<_> = before.keys().chain(after.keys()).collect();
         names.retain(|name| before.get(*name) != after.get(*name));
         assert!(names.is_empty(), "{way:?} wrote {names:?}: {}", out.stdout);
-        (out.code, out.json())
+        let refusal = out.json();
+        assert!(refusal.get("applied").is_none(), "{way:?}: {refusal}");
+        assert!(!out.stderr.contains(OWES), "{way:?}: {}", out.stderr);
+        (out.code, refusal)
     }
 
     /// Every way is refused because `session` runs elsewhere, on `machine`.
@@ -637,6 +645,51 @@ fn an_offline_step_after_a_takeover_waits_for_the_store() {
         s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
         s.b.records(&s.asks[1], Way::Typed);
         s.b.records(&s.asks[2], Way::Program);
+    }
+}
+
+/// A push that another command still owes doesn't take the place of a refusal
+/// and adds nothing to it, whether that command still runs or not. Another
+/// command that fails here afterwards does tell of the push. It comes last
+/// because it compares the two logs, and then koto can tell the place.
+#[test]
+fn a_push_another_command_owes_doesnt_change_a_refusal() {
+    for (elsewhere, running) in [(true, true), (true, false), (false, true), (false, false)] {
+        let s = scene();
+        if elsewhere {
+            s.s3.fail_writes(403);
+            let file = s.b.write("note.txt", "from b");
+            let add = ["context", "add", RAISER, "note.txt", "--from-file", &file];
+            let out = s.b.run_env(&[], &add);
+            assert_eq!(out.code, Some(3), "{}", out.stdout);
+            assert_eq!(out.json()["code"], "push_owed", "{}", out.stdout);
+        } else {
+            s.b.take(RAISER);
+            carry_on(&s.b, "tick", &["--offline"]);
+            s.s3.fail_writes(403);
+        }
+        let folder = s.b.home.home.join(".koto/sessions").join(RAISER);
+        let _writer = running.then(|| {
+            let (hold, _) = owed::hold_writer(&folder).unwrap();
+            hold.share();
+            hold
+        });
+        if elsewhere {
+            s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("a"));
+        } else {
+            s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        }
+
+        let wrong = json!({ "choice": "neither" }).to_string();
+        let other = s.b.run_env(&[], &["next", RAISER, "--with-data", &wrong]);
+        let said = format!("{}\n{}", other.stdout, other.stderr);
+        if running {
+            assert!(other.stderr.contains(OWES), "{said}");
+        } else {
+            assert_eq!(other.code, Some(3), "{said}");
+            assert_eq!(other.json()["code"], "push_owed", "{said}");
+            assert_eq!(other.json()["applied"], false, "{said}");
+        }
     }
 }
 
