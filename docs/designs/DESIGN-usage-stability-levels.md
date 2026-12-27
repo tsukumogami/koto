@@ -980,7 +980,9 @@ behave on those versions as they do today.
 **Ending processes.** When a trial's time runs out, koto ends processes with
 SIGTERM and then SIGKILL. It must hit only those the extraction command started,
 so it leaves out every process that was there before and everything below one, and
-an orphan that may have come from one. Such an orphan can outlive the limit. A
+an orphan that may have come from one. Such an orphan can outlive the limit. The
+one exception is a process of an earlier command that koto cut off and that hasn't
+disappeared yet: koto remembers it by process id and start time and ends it too. A
 process id could be reused between the reading and the signal; the start time is
 compared to make that unlikely, and koto can only reach processes the user may
 already signal. On macOS a process that leaves its group survives, as it does
