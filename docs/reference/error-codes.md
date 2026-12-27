@@ -886,7 +886,7 @@ E-CLASSIFIER-STABILITY: state "review" field "verdict" value "proceed": mode aut
 
 Fix: write one of the two levels, and remove the mode beside it. To keep one answer of a stable question from acting, set that answer's mode to `never`. For questions on one state, make them all `stable` or none of them.
 
-**E-CLASSIFIER-NEVER-ACTS (error)**: a question is `stable`, but an answer that isn't marked `never` could never act, because no conditional transition accepts it. A `when` that names the field is compared by type, as when the workflow runs: on a boolean field `ready: true` accepts the answer `true`, and `ready: "true"` accepts none. A transition without a `when` doesn't count, because an answer never acts through one.
+**E-CLASSIFIER-NEVER-ACTS (error)**: a question is `stable`, but an answer that isn't marked `never` could never act, because no conditional transition accepts it or because each one that does breaks a safety rule. A `when` that names the field is compared by type, as when the workflow runs: on a boolean field `ready: true` accepts the answer `true`, and `ready: "true"` accepts none. A transition without a `when` doesn't count, because an answer never acts through one.
 
 ```
 E-CLASSIFIER-NEVER-ACTS: state "review" field "verdict" value "exit": the question is stable, but no transition with a when accepts this answer, so it can never act
@@ -900,7 +900,12 @@ E-CLASSIFIER-NEVER-ACTS: state "review" field "ready" value "true": the question
   remedy: set this value's mode to never, add a transition whose when accepts it, or call the question experimental
 ```
 
-A transition whose `when` doesn't name the field, `evidence.<field>: present` included, accepts every answer. If it's an answer's only route and leads where `E-DECIDER-FLOOR` forbids, the template compiles, but the answer never acts: koto applies that rule when the workflow runs, and the agent decides.
+A transition whose `when` doesn't name the field, `evidence.<field>: present` included, accepts every answer. When each transition that accepts an answer breaks a rule of `E-DECIDER-FLOOR`, the answer can't act either:
+
+```
+E-CLASSIFIER-NEVER-ACTS: state "review" field "verdict" value "proceed": the question is stable, but every transition that accepts this answer breaks a safety rule, so it can never act; on the first one, to "done", the target is a terminal state
+  remedy: set this value's mode to never, give it a transition that breaks no safety rule, or call the question experimental
+```
 
 A stable question whose every answer is `never` is refused too:
 
@@ -909,7 +914,7 @@ E-CLASSIFIER-NEVER-ACTS: state "review" field "verdict": the question is stable,
   remedy: call the question experimental
 ```
 
-Fix: follow the remedy line, but look for a misspelled `when` value first: this error comes before the one that says a value isn't among the allowed ones. A question that should only be recorded is `experimental`. If its state holds other stable questions, make those `experimental` too or move the question to another state, since a stable question shares its state only with stable ones.
+Fix: follow the remedy line, but on an enum field look for a misspelled `when` value first: this error comes before the one that says a value isn't among the allowed ones. A question that should only be recorded is `experimental`. If its state holds other stable questions, make those `experimental` too or move the question to another state, since a stable question shares its state only with stable ones.
 
 #### decider-check diagnostic codes
 

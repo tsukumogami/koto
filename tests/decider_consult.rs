@@ -212,7 +212,8 @@ fn never_and_bogus_env_modes_warn_and_do_nothing() {
 }
 
 /// Three declared states that route on a passing gate, so a single tick
-/// passes through all three.
+/// passes through all three. An answer can't act along a route that tests a
+/// gate, so `proceed` has another one, closed because the variable is set.
 fn gate_routed_chain() -> String {
     let mut s = String::from(
         "---\nname: gated\nversion: \"1.0\"\ninitial_state: a\nvariables:\n  PLAN_DOC:\n    description: plan\n    default: docs/plan-7c1e.md\nstates:\n",
@@ -242,10 +243,15 @@ fn gate_routed_chain() -> String {
       - target: {next}
         when:
           gates.ci.exit_code: 0
+          vars.PLAN_DOC: {{is_set: true}}
       - target: last
         when:
           verdict: exit
           gates.ci.exit_code: 1
+      - target: last
+        when:
+          verdict: proceed
+          vars.PLAN_DOC: {{is_set: false}}
 "#
         ));
     }
@@ -1220,8 +1226,14 @@ g
 f
 "#;
 
-/// The gate-conditioned fixture: `proceed` reaches `work` only through
-/// `evidence.verdict: present` plus a `gates.*` key.
+/// The route of `proceed` that breaks no safety rule, without which the
+/// floor templates wouldn't compile. It never matches here, because the
+/// variable is set.
+const CLOSED_ROUTE: &str =
+    "      - target: rethink\n        when: {verdict: proceed, vars.PLAN_DOC: {is_set: false}}";
+
+/// The gate-conditioned fixture: with the variable set, `proceed` reaches
+/// `work` only through `evidence.verdict: present` plus a `gates.*` key.
 fn floor_gate() -> String {
     FLOOR_BASE
         .replace(
@@ -1230,7 +1242,7 @@ fn floor_gate() -> String {
         )
         .replace(
             "ROUTES",
-            "      - target: work\n        when: {evidence.verdict: present, gates.ci.exit_code: 0}\n      - target: rethink\n        when: {verdict: exit, gates.ci.exit_code: 1}",
+            &format!("      - target: work\n        when: {{evidence.verdict: present, gates.ci.exit_code: 0, vars.PLAN_DOC: {{is_set: true}}}}\n      - target: rethink\n        when: {{verdict: exit, gates.ci.exit_code: 1}}\n{CLOSED_ROUTE}"),
         )
 }
 
@@ -1240,7 +1252,7 @@ fn floor_via_vars(target: &str) -> String {
     FLOOR_BASE.replace("GATES", "").replace(
         "ROUTES",
         &format!(
-            "      - target: {}\n        when: {{evidence.verdict: present, vars.PLAN_DOC: {{is_set: true}}}}\n      - target: rethink\n        when: {{verdict: exit, vars.PLAN_DOC: {{is_set: false}}}}",
+            "      - target: {}\n        when: {{evidence.verdict: present, vars.PLAN_DOC: {{is_set: true}}}}\n      - target: rethink\n        when: {{verdict: exit, vars.PLAN_DOC: {{is_set: false}}}}\n{CLOSED_ROUTE}",
             target
         ),
     )

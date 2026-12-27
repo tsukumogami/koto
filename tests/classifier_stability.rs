@@ -346,31 +346,31 @@ fn an_answer_that_may_not_act_leaves_the_agent_to_decide() {
 
 #[test]
 fn a_confident_stable_answer_never_breaks_a_rule_that_shows_only_at_run_time() {
-    let present = "vars.PLAN_DOC: {is_set: true}";
-    let absent = "vars.PLAN_DOC: {is_set: false}";
-    // The gates of `review`, the target of `verdict`, and what its transition
-    // and the other one test beside the field.
+    // The gates of `review`, the target of the route that matches at run time
+    // and what else that route tests. `proceed` compiles because it also has
+    // a route that breaks no rule; that one is closed, the variable being set.
     let cases = [
-        ("a terminal target", "", "finished", present, absent),
-        ("a confirmed target", "", "guarded", present, absent),
+        ("a terminal target", "", "finished", ""),
+        ("a confirmed target", "", "guarded", ""),
         (
             "a gate in the when",
             CI_GATE,
             "work",
-            "gates.ci.exit_code: 0",
-            "gates.ci.exit_code: 1",
+            ", gates.ci.exit_code: 0",
         ),
-        ("an ordinary target", "", "work", present, absent),
+        ("an ordinary target", "", "work", ""),
     ];
-    for (name, gates, target, when, otherwise) in cases {
+    for (name, gates, target, tested) in cases {
         let states = format!(
             r#"  review:
 {gates}    accepts:
 {}    transitions:
       - target: {target}
-        when: {{evidence.verdict: present, {when}}}
+        when: {{evidence.verdict: present, vars.PLAN_DOC: {{is_set: true}}{tested}}}
       - target: rework
-        when: {{verdict: stop, {otherwise}}}
+        when: {{verdict: proceed, vars.PLAN_DOC: {{is_set: false}}}}
+      - target: rework
+        when: {{verdict: stop, vars.PLAN_DOC: {{is_set: false}}}}
 {OTHER_STATES}{GUARDED}"#,
             verdict_field(Some("stable"), "")
         );
@@ -392,7 +392,7 @@ fn an_answer_never_acts_through_an_unconditional_transition() {
     // `stop` may act and one `when` accepts it, but the variable is set, so
     // that route never matches and only the unconditional one is left.
     let routes = to("work", "verdict: proceed, vars.PLAN_DOC: {is_set: true}")
-        + &to("guarded", "vars.PLAN_DOC: {is_set: false}")
+        + &to("work", "vars.PLAN_DOC: {is_set: false}")
         + &to("rework", "");
     let tpl = reviewed("", &both_act(Some("stable")), &routes);
     let h = harness(&tpl);
@@ -703,6 +703,55 @@ fn a_when_that_does_not_name_the_field_accepts_every_answer() {
         compile(&reviewed("", &fields, &to("work", when)))
             .unwrap_or_else(|e| panic!("{when}: {e}"));
     }
+}
+
+#[test]
+fn a_stable_answer_whose_every_route_breaks_a_safety_rule_does_not_compile() {
+    let set = "vars.PLAN_DOC: {is_set: true}";
+    let unset = "vars.PLAN_DOC: {is_set: false}";
+    let by_evidence = format!("evidence.verdict: present, {set}");
+    let by_gate = format!("{set}, gates.ci.exit_code: 0");
+    for (gates, target, when, rule) in [
+        (
+            "",
+            "finished",
+            by_evidence.as_str(),
+            "the target is a terminal state",
+        ),
+        ("", "guarded", set, "has requires_confirmation: true"),
+        (CI_GATE, "work", by_gate.as_str(), "gates.ci.exit_code"),
+    ] {
+        let only = to(target, when) + &to("rework", &format!("verdict: stop, {unset}"));
+        let tpl = |fields: &str, routes: &str| reviewed(gates, fields, routes);
+        let says = [
+            "review",
+            "verdict",
+            "proceed",
+            "every transition that accepts this answer breaks a safety rule",
+            target,
+            rule,
+            "mode to never",
+            "a transition that breaks no safety rule",
+            "call the question experimental",
+        ];
+        let stable = both_act(Some("stable"));
+        let err = refused(&tpl(&stable, &only), NEVER_ACTS, &says);
+        assert!(!err.contains("no transition"), "{err}");
+
+        let good = to("work", &format!("verdict: proceed, {unset}"));
+        for routes in [only.clone() + &good, good + &only] {
+            compile(&tpl(&stable, &routes)).expect("another route that breaks no rule");
+        }
+        compile(&tpl(&only_stop_acts(Some("stable")), &only)).expect("`proceed` marked never");
+        compile(&tpl(&both_act(Some("experimental")), &only)).expect("an experimental question");
+    }
+
+    // A route that names the field may break no rule, whatever else there is.
+    let routes = to("finished", &format!("verdict: proceed, {set}"))
+        + &to("work", &format!("verdict: proceed, {unset}"))
+        + &to("rework", "verdict: stop");
+    let tpl = reviewed("", &both_act(Some("stable")), &routes);
+    refused(&tpl, "E-DECIDER-FLOOR", &["proceed", "finished"]);
 }
 
 #[test]

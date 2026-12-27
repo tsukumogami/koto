@@ -153,9 +153,8 @@ fn answer_as_evidence(schema: &FieldSchema, answer: &str) -> serde_json::Value {
 /// through one. A `when` that names the field is compared as the engine
 /// compares it, by type, so the text `"true"` doesn't accept the boolean
 /// `true`. One that doesn't name it accepts every answer: what else it tests
-/// is known only at run time. That includes a route the floor bans, since
-/// `floor_violations` sees only transitions that name the field; the engine
-/// checks the floor again on the transition an answer matched.
+/// is known only at run time. Accepting isn't enough to act: the transition
+/// must also break no floor rule, which the caller checks.
 fn accepts_answer(transition: &Transition, field: &str, evidence: &serde_json::Value) -> bool {
     transition
         .when
@@ -1820,38 +1819,60 @@ impl ValidateSteps for CompiledTemplate {
                 }
 
                 // E-CLASSIFIER-NEVER-ACTS, one answer
+                if !stable {
+                    continue;
+                }
                 let evidence = answer_as_evidence(schema, value);
-                if stable
-                    && !state
-                        .transitions
-                        .iter()
-                        .any(|t| accepts_answer(t, field_name, &evidence))
-                {
-                    // A `when` with the answer's text in another type looks
-                    // right to its author, so say why it doesn't count.
-                    let other_type = state
-                        .transitions
-                        .iter()
-                        .filter_map(|t| t.when.as_ref()?.get(*field_name))
-                        .find(|v| when_value_matches_answer(v, value))
-                        .map(|v| {
-                            let kind = if evidence.is_boolean() {
-                                "boolean"
-                            } else {
-                                "string"
-                            };
-                            format!("; the when value {} is not the {} {}", v, kind, evidence)
-                        })
-                        .unwrap_or_default();
+                // For each transition that accepts the answer, the first floor
+                // rule it breaks. One that breaks a rule doesn't name the field
+                // here: E-DECIDER-FLOOR refused any that does.
+                let accepting: Vec<_> = state
+                    .transitions
+                    .iter()
+                    .filter(|t| accepts_answer(t, field_name, &evidence))
+                    .map(|t| (t, self.transition_floor_violations(t).into_iter().next()))
+                    .collect();
+                if accepting.iter().any(|(_, broken)| broken.is_none()) {
+                    continue;
+                }
+                if let Some((transition, Some(broken))) = accepting.first() {
                     return Err(format!(
                         "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?} value {:?}: the question \
-                         is stable, but no transition with a when accepts this answer, so it can \
-                         never act{}\n  \
-                         remedy: set this value's mode to never, add a transition whose when \
-                         accepts it, or call the question experimental",
-                        state_name, field_name, value, other_type
+                         is stable, but every transition that accepts this answer breaks a safety \
+                         rule, so it can never act; on the first one, to {:?}, {}\n  \
+                         remedy: set this value's mode to never, give it a transition that breaks \
+                         no safety rule, or call the question experimental",
+                        state_name,
+                        field_name,
+                        value,
+                        transition.target,
+                        broken.describe()
                     ));
                 }
+                // A `when` with the answer's text in another type looks
+                // right to its author, so say why it doesn't count.
+                let other_type = state
+                    .transitions
+                    .iter()
+                    .filter_map(|t| t.when.as_ref()?.get(*field_name))
+                    .find(|v| when_value_matches_answer(v, value))
+                    .map(|v| {
+                        let kind = if evidence.is_boolean() {
+                            "boolean"
+                        } else {
+                            "string"
+                        };
+                        format!("; the when value {} is not the {} {}", v, kind, evidence)
+                    })
+                    .unwrap_or_default();
+                return Err(format!(
+                    "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?} value {:?}: the question \
+                     is stable, but no transition with a when accepts this answer, so it can \
+                     never act{}\n  \
+                     remedy: set this value's mode to never, add a transition whose when \
+                     accepts it, or call the question experimental",
+                    state_name, field_name, value, other_type
+                ));
             }
         }
 
