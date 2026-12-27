@@ -43,8 +43,9 @@
 # only ones; there the equal compile results show that the block is gone.
 #
 # COMPAT_MUTATION breaks things on purpose, to show the checks bite. See
-# mutations() for the list and for the message each has to end in. A template
-# mutation changes what the older koto gets and what the last check reads.
+# mutations() for the list and for the message each has to end in. The two
+# mutations question-level and criterion-level change what the older koto gets
+# and what the last check reads.
 # --self-test runs the script clean, then once per mutation, and passes only
 # if the clean run passes and every mutated run fails with its message.
 #
@@ -441,6 +442,8 @@ else
 fi
 
 forget_requests
+# A copy of its own: the mutation question-level takes the level off
+# question-stable, and that has to show in the last check, not here.
 edited question control .
 start control control
 out="$(new_koto next control --no-cleanup 2>"$SCRATCH/err")" \

@@ -1358,9 +1358,10 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
          doesn't, and in STABLE_FIXTURES or LEVELLED if a stable use of it does"
     );
 
-    // The two stable ones ask on the settings that allow it, which is their
-    // job. An old `off` or `shadow` still turns them off, and without their
-    // levels they ask on no setting, like the rest.
+    // The two in STABLE_FIXTURES ask on the settings that allow it, which is
+    // their job. An old `off` or `shadow` still turns them off, and without
+    // their levels they ask on no setting, like those in UNLEVELLED. What the
+    // ones in LEVELLED ask is the next test's.
     for path in STABLE_FIXTURES {
         let named = repo_file(path);
         assert!(named.contains("stability: stable"), "{path}");
@@ -1486,7 +1487,7 @@ fn past_every_use(
     (asked(&h), answered)
 }
 
-/// The fixtures that mix levels send the stable uses alone, and only on a
+/// The fixtures in LEVELLED send their stable uses alone, and only on a
 /// setting that allows them. This asserts nothing on `experimental`, the
 /// setting meant for the uses left out here.
 #[test]

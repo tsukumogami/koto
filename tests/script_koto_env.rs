@@ -436,7 +436,9 @@ fn run_script(run: &Run, text: &str) -> Outcome {
     }
     let bash = system_tool("bash").expect("bash is installed");
     // The stand-in answers `version` as the release the script asks for, and
-    // refuses everything else, so a script ends soon after its first calls.
+    // refuses everything else, so a script ends soon after its first calls. A
+    // script that takes several releases (FLOOR_VERSIONS) gets 0.0.0 and ends
+    // at its version check, so only its `version` calls are seen here.
     let version = regex::Regex::new(r#"(?m)^FLOOR_VERSION="([0-9.]+)""#)
         .unwrap()
         .captures(text)

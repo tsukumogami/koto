@@ -11,8 +11,9 @@ sharing 0.05. Proposition ("noul") questions are answered with 0.5, which
 no threshold accepts. Every answer carries `"usage": {}` (unreadable), or,
 with --usage IN,OUT, those input and output token counts.
 
-Every POST is appended to --log as one JSON line before it is answered, a
-refused one too, so an empty log means that no POST reached it: `path`,
+Every POST it can read to the end is appended to --log as one JSON line
+before it is answered, a refused one too. So an empty log means that no whole
+POST reached it. The line holds `path`,
 `status` (200, 401 for a wrong key, 400 for a body it can't answer),
 `questions` (the sorted question names, empty when the body can't be read)
 and `body`, the text as it came. The key is never written.
