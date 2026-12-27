@@ -581,9 +581,11 @@ pub fn handle_retry_failed(
 //  Per-path helpers
 // ---------------------------------------------------------------------
 
-/// What to add to the message of a retry whose parent's push failed over
-/// context keys the bucket hasn't got: the keys, and the flush that sends
-/// them. Empty for any other failure. Names no text of the bucket's answer,
+/// What to add to the message of a retry whose parent's push failed with
+/// context keys still recorded as owed: the keys, and the flush that sends
+/// what is owed. In a write window a named key can be up already, when it
+/// was the log that failed; the flush is the right command then too. Empty
+/// for any other failure. Names no text of the bucket's answer,
 /// which could carry credentials.
 fn stuck_keys_advice(parent: &str, e: &SessionError) -> String {
     let owed = match e {

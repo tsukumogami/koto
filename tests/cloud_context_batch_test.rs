@@ -624,6 +624,13 @@ fn a_tick_killed_mid_batch_leaves_the_bucket_consistent_and_an_import_refuses() 
         "{}",
         out.describe()
     );
+    // It names a command that pushes the writes; a read wouldn't.
+    let message = out.json()["error"]["message"].to_string();
+    assert!(
+        message.contains(&format!("run `koto session flush {NAME}`"))
+            && !message.contains("koto status"),
+        "{message}"
+    );
     assert!(s3.object(&a.key("migrated.json")).is_none());
 
     // A writing koto command on the source's host pushes the batch; a
@@ -1909,6 +1916,59 @@ fn a_key_the_bucket_refuses_for_good_can_be_removed_or_replaced() {
                 std::fs::read(h.session_dir().join(&state)).ok(),
                 "{case}: the bucket has the whole log"
             );
+        }
+    }
+}
+
+/// The way out for a key whose content the bucket never takes, without
+/// `--offline`: a remove, or an add with other content, in a write window,
+/// and the window's flush. It works for a key that never reached the bucket
+/// and for one the bucket has with older content, while the bucket goes on
+/// refusing the content that got stuck.
+#[test]
+fn a_window_gets_a_key_the_bucket_never_takes_out_of_the_way() {
+    for older in [false, true] {
+        for remove in [true, false] {
+            let case = format!("older content {older}, remove {remove}");
+            let s3 = FakeS3::start(BUCKET);
+            let h = Host::new(&s3);
+            h.init("true");
+            assert!(h.add("b.md", b"beta").ok(), "{case}");
+            if older {
+                assert!(h.add("a.md", b"older").ok(), "{case}");
+            }
+            let object = h.key("ctx/a.md");
+            s3.refuse_content(&object, b"stuck", 413);
+            let out = h.add("a.md", b"stuck");
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+            let out = h.flush();
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+
+            let out = if remove {
+                h.in_window(&["context", "remove", NAME, "a.md"])
+            } else {
+                h.add_in_window("a.md", b"small")
+            };
+            assert!(out.ok(), "{case}: {}", out.describe());
+            let out = h.flush();
+            assert!(out.ok(), "{case}: {}", out.describe());
+
+            let (want, content): (&[&str], _) = if remove {
+                (&["b.md"], None)
+            } else {
+                (&["a.md", "b.md"], Some(b"small".to_vec()))
+            };
+            assert_eq!(assert_remote_consistent(&s3, &h), want, "{case}");
+            assert_eq!(s3.object(&object), content, "{case}");
+            let (sent, kept) = logs_of(&s3, &h, NAME);
+            assert_eq!(sent, kept, "{case}: the bucket has the whole log");
+            assert_eq!(owed_classes(&h), "", "{case}: nothing is owed");
+            assert!(owed_keys(&h).is_empty(), "{case}");
+            assert!(s3.object(&h.key("batch-open.json")).is_none(), "{case}");
+            // The session takes plain writes again, with nothing cleared in
+            // the bucket.
+            let out = h.add("c.md", b"gamma");
+            assert!(out.ok(), "{case}: {}", out.describe());
         }
     }
 }

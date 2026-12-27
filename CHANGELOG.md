@@ -1062,7 +1062,9 @@ to `0.9.x`).
   `koto session resolve --keep local`, still sends the log when a key
   can't go up. `koto init --replace-terminal` and a child's retry in a write
   window, which need the log in the bucket before they go on, fail until that
-  key is up; flush the session first. The list of keys goes up again after any
+  key is up; flush the session first. An import refused because the source has
+  unpushed writes now names that flush, where it named `koto status`, which
+  pushes nothing. The list of keys goes up again after any
   key that was owed, so a flush that exits 0 leaves no such key off it. A
   record of owed keys that can't be read no longer stops the flush of a tick
   or window that wrote a key: koto writes it anew first.

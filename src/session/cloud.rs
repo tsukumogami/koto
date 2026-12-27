@@ -3369,9 +3369,10 @@ impl CloudBackend {
 
     /// An error naming the first key `log` records that `id` still owes the
     /// bucket at the hash the event gives. The record is this host's own, so
-    /// this sends no request. A key owed at another hash is one a write
-    /// running now has marked and not logged yet; a withheld key waits for
-    /// its back-reference, not for the bucket. A record that can't be read
+    /// this sends no request. A key owed at another hash is one a write has
+    /// marked and not logged: a write running now, or one cut off in between.
+    /// It doesn't hold the log back. A withheld key waits for its
+    /// back-reference, not for the bucket. A record that can't be read
     /// is the manifest settle's error.
     fn refuse_stuck_key(&self, id: &str, log: &[u8]) -> anyhow::Result<()> {
         let dir = self.local.session_dir(id);
@@ -9976,9 +9977,9 @@ impl CloudBackend {
                 SourceUnpushed,
                 format!(
                     "session '{}' in workspace {} has writes its host hasn't pushed to the \
-                     bucket yet (a `koto next` stopped before it pushed them); run any koto \
-                     command on the session in that workspace, such as `koto status {}`, to \
-                     push them, then import again",
+                     bucket yet (a `koto next` stopped before it pushed them, or a write window \
+                     is open); run `koto session flush {}` in that workspace to push them, then \
+                     import again",
                     name, workspace, name
                 ),
             ));
