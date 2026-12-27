@@ -24,7 +24,8 @@
 # Like those tests, it reads each file with its whitespace taken out, so an
 # attribute or a call that rustfmt split over lines still counts, and it reads
 # text, not Rust: a match in a comment counts too. Only ASCII whitespace is
-# taken out here.
+# taken out here, as awk knows no other: a call split by another kind, which
+# rustfmt never writes, is refused by the tests only.
 #
 # Usage:
 #   scripts/check-test-crate-rules.sh          the repository's own tree
@@ -78,7 +79,7 @@ if ! FOUND=$({ printf '%s\n\n' "$FILES"; squashed; } | LC_ALL=C awk '
     printf "%s: [koto-command] %s; build the command with koto_command::koto() or koto_command::koto_std() from tests/support/koto_command.rs, and pass a process that runs koto itself through koto_command::scrub()\n", file, what
   }
   function no_home(file, what) {
-    printf "%s: [test-home] %s; add these lines to it:\n    #[path = \"%s\"]\n    mod test_home;\n", file, what, line_for(file)
+    printf "%s: [test-home] %s; add these lines to it:\n%s    #[path = \"%s\"]\n    mod test_home;\n", file, what, (file == "src/lib.rs" ? "    #[cfg(test)]\n" : ""), line_for(file)
   }
   function line_for(file) {
     if (file == "src/lib.rs") return "../tests/support/test_home.rs"

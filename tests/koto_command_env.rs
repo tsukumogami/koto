@@ -85,6 +85,10 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// the helper's path straight to a `Command`. Matched on the file with its
 /// whitespace removed, so a call rustfmt split across lines still counts.
 /// The literals are split so this file doesn't match itself.
+///
+/// `scripts/check-test-crate-rules.sh` has the same patterns. Change both,
+/// with a case in `tests/fixtures/test-crate-rules.txt` that shows the
+/// difference.
 fn bypasses() -> Vec<(regex::Regex, &'static str)> {
     vec![
         (
@@ -156,9 +160,21 @@ fn every_test_builds_its_koto_command_through_the_helper() {
 #[cfg(unix)]
 #[test]
 fn the_fast_check_agrees_on_what_bypasses_the_helper() {
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
     rule_cases::agree("koto-command", |root| {
-        bypassing(root).into_iter().map(|(file, _)| file).collect()
+        let found = bypassing(root);
+        seen.borrow_mut()
+            .extend(found.iter().map(|(_, what)| *what));
+        found.into_iter().map(|(file, _)| file).collect()
     });
+    for (pattern, what) in bypasses() {
+        assert!(
+            seen.borrow().contains(what),
+            "no case of tests/fixtures/test-crate-rules.txt matches {pattern}, so \
+             nothing shows that scripts/check-test-crate-rules.sh refuses it too; \
+             add one"
+        );
+    }
 }
 
 /// The probe that [`a_cloud_backend_in_the_environment_never_reaches_the_helpers_commands`]

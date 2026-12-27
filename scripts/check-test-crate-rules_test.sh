@@ -156,8 +156,8 @@ fi
 
 # --- what it says -------------------------------------------------------------
 
-says() { # <label> <text the output must hold>
-  if grep -q -F -- "$2" <<<"$OUT"; then pass "$1"; else fail "$1: not in [$OUT]"; fi
+says() { # <label> <text the output must hold, one line or more>
+  if [[ "$OUT" == *"$2"* ]]; then pass "$1"; else fail "$1: not in [$OUT]"; fi
 }
 tree="$WORKDIR/says"
 cp -R "$WORKDIR/cases/1/tree" "$tree"
@@ -167,6 +167,10 @@ says "a missing include names the file" 'tests/case.rs: [test-home] '
 says "a missing include gives the line to add" '#[path = "support/test_home.rs"]'
 says "a bypass names the file" 'tests/case.rs: [koto-command] '
 says "a bypass names the helpers to use" 'koto_command::koto() or koto_command::koto_std()'
+echo '' >"$tree/src/lib.rs"
+check "$tree"
+says "src/lib.rs is told to include the module for tests only" '    #[cfg(test)]
+    #[path = "../tests/support/test_home.rs"]'
 
 # --- trees and arguments it can't check ---------------------------------------
 
@@ -270,6 +274,28 @@ in_repo add tests/new.rs
 commit
 went_through "a good commit beside an unstaged file that breaks a rule"
 
+in_repo add -N tests/unfinished.rs
+echo '// more' >>"$REPO/tests/new.rs"
+in_repo add tests/new.rs
+commit
+went_through "a good commit beside such a file marked with git add -N"
+in_repo reset -q
+
+# A git that can't write the staged files out.
+REAL_GIT=$(command -v git)
+cat >"$WORKDIR/bin/git" <<EOF
+#!/bin/sh
+[ "\$1" = checkout-index ] && exit 1
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$WORKDIR/bin/git"
+echo '// more' >>"$REPO/tests/new.rs"
+in_repo add tests/new.rs
+OUT=$(cd "$REPO" && PATH="$WORKDIR/bin:$PATH" sh .git/hooks/pre-commit 2>&1)
+RC=$?
+stopped "a commit whose files can't be written out" 'git checkout-index could not write the staged test files'
+unlink "$WORKDIR/bin/git"
+
 # From here on the check itself is one that can only fail, so a commit goes
 # through only when the hook doesn't start it.
 echo 'echo "stand-in check ran"; exit 2' >"$REPO/scripts/check-test-crate-rules.sh"
@@ -282,7 +308,27 @@ if [ -s "$HOOK_LOG" ]; then fail "hook: a commit with no Rust file ran cargo"; e
 echo '// again' >>"$REPO/tests/new.rs"
 in_repo add tests/new.rs
 commit
-stopped "a commit the check can't check" 'could not check the test files'
+stopped "a commit the check can't check" 'could not check the staged test files'
+
+in_repo rm -q scripts/check-test-crate-rules.sh
+commit
+stopped "a commit that removes the check" 'it removes scripts/check-test-crate-rules.sh'
+
+unlink "$REPO/scripts/check-test-crate-rules.sh"
+echo '// again' >>"$REPO/tests/new.rs"
+in_repo add tests/new.rs
+commit
+stopped "a test commit with the check gone from the work tree" 'is missing from the work tree'
+
+# A branch from before the check, made without the hook.
+unlink "$REPO/.git/hooks/pre-commit"
+in_repo rm -q scripts/check-test-crate-rules.sh
+in_repo commit -q -m "a branch without the check"
+cp "$SCRIPT_DIR/pre-commit" "$REPO/.git/hooks/pre-commit"
+echo '// again' >>"$REPO/tests/new.rs"
+in_repo add tests/new.rs
+commit
+went_through "a test commit on a branch without the check"
 
 echo
 echo "Results: $PASS_COUNT passed, $FAIL_COUNT failed"

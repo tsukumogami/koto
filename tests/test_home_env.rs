@@ -81,6 +81,10 @@ fn includes_test_home(root: &Path, file: &str) -> bool {
 }
 
 /// The test crates under `root` that don't get the module.
+///
+/// `scripts/check-test-crate-rules.sh` accepts the same three modules. Change
+/// both, with a case in `tests/fixtures/test-crate-rules.txt` that shows the
+/// difference.
 fn crates_without_test_home(root: &Path) -> Vec<String> {
     let mut crates: Vec<PathBuf> = std::fs::read_dir(root.join("tests"))
         .unwrap()

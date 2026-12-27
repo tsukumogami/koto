@@ -16,7 +16,7 @@
 #                                None means every file passes both rules.
 #   == file: <path>
 #
-# The paths end in .rs only here, so the rules don't read this file itself.
+# This file isn't named *.rs, so the rules don't read the text of its cases.
 
 == case: base
 == file: src/lib.rs
