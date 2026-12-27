@@ -174,15 +174,23 @@ impl Drop for Volume {
 
 /// `run`, while the file at `path` has room for `room` bytes more. The file
 /// holds what it held before, and afterwards also what `run` wrote to it.
-/// `run` must add to the file at once more than `room` bytes.
+/// `run` must add to the file at once more than `room` bytes, and `room` must
+/// be less than a block.
 ///
 /// While `run` runs, the first line of the file ends in spaces that bring the
-/// file's end to `room` bytes before the end of a block.
+/// file's end to `room` bytes before the end of a block. So the file must
+/// hold a whole line, and its lines must be JSON, which spaces don't change.
+/// What `run` copies from the file has the spaces too.
 pub fn with_room<T>(path: &Path, room: u64, run: impl FnOnce() -> T) -> T {
     let held = std::fs::read(path).unwrap();
     let mode = std::fs::metadata(path).unwrap().permissions();
     let format = if room == 0 { APFS } else { HFS };
-    let line = held.iter().position(|b| *b == b'\n').unwrap();
+    assert!(
+        (room as usize) < format.block,
+        "room must be less than a block, not {room} bytes"
+    );
+    let line = held.iter().position(|b| *b == b'\n');
+    let line = line.expect("the file holds no whole line");
     let spaces =
         (held.len() + room as usize).next_multiple_of(format.block) - held.len() - room as usize;
     let padded = [&held[..line], &vec![b' '; spaces], &held[line..]].concat();
@@ -199,7 +207,7 @@ pub fn with_room<T>(path: &Path, room: u64, run: impl FnOnce() -> T) -> T {
 
     assert!(path.is_symlink(), "the file was replaced, not written to");
     let mut now = std::fs::read(&there).unwrap();
-    assert!(now.starts_with(&padded), "the file was only added to");
+    assert!(now.starts_with(&padded), "what the file held was changed");
     now.drain(line..line + spaces);
     std::fs::remove_file(path).unwrap();
     std::fs::write(path, now).unwrap();
