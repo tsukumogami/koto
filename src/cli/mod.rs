@@ -2100,12 +2100,14 @@ pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // passed; past it the read-deadline error is the only output.
     crate::read_deadline::settle();
     // A write this command applied before it failed is still owed: the
-    // push object says so in place of the error, exit 3.
+    // push object says so in place of the error, exit 3. What only other
+    // commands owe leaves the error as it is, with a line on stderr.
     write_contract::before_print(&error);
     // A replaced name this command couldn't follow to its live session is
     // the caller's to settle, exit 2, whatever text the command made of it.
     let (error, code) = with_follow_refusal(error, code);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
+    write_contract::print_owed_line();
     crate::exit::exit(code);
 }
 
@@ -2408,12 +2410,21 @@ pub(super) fn tick_lock_wait() -> std::time::Duration {
     TICK_LOCK_WAIT
 }
 
-/// Whether a tick has to read its log again after the wake pass, which runs
-/// after the tick's first read: when the pass reports emissions, and when it
-/// fails, since a batch appends its event before the steps that can fail it
-/// and an error carries no count of what already landed.
+/// Whether the wake pass wrote to the tick's log, or may have. The tick then
+/// has to read its log again, since the pass runs after its first read, and
+/// has to answer for the write if it fails later.
+///
+/// The events it reports count. Its recoveries don't: one only rings the
+/// requester again and writes to no log. A pass that failed counts, since a
+/// batch appends its event before the steps that can fail it and an error
+/// carries no count of what landed. It may have written nothing, and a tick
+/// that fails after it then says `applied: true` for nothing. That is the
+/// lesser harm: the caller is told to look before it repeats the command,
+/// where the other answer would hide a write.
 #[cfg(any(unix, test))]
-fn wake_pass_needs_reread(pass: &anyhow::Result<crate::engine::wake::WakeEmissionOutcome>) -> bool {
+fn wake_pass_may_have_written(
+    pass: &anyhow::Result<crate::engine::wake::WakeEmissionOutcome>,
+) -> bool {
     match pass {
         Ok(outcome) => outcome.events_emitted > 0,
         Err(_) => true,
@@ -2532,6 +2543,13 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
     if let Some(code) = write_contract::on_failure(e) {
         return code;
     }
+    let code = report_own_error(e);
+    write_contract::print_owed_line();
+    code
+}
+
+/// [`report_failure`] for an error that stands as the command's answer.
+fn report_own_error(e: &anyhow::Error) -> i32 {
     if let Some(refused) = crate::session::cloud::follow_refused(e) {
         eprintln!("{refused}");
         return EXIT_CALLER_ERROR;
@@ -5172,6 +5190,9 @@ pub(crate) fn create_session(
         }
     }
 
+    // The session `--supersede` fenced before it came here.
+    let fenced = session_id.and(continues).map(|target| target.pred.as_str());
+
     // Best-effort pre-check for "already exists". The atomic
     // `init_state_file` inside the helper is the authoritative
     // collision detector (handles the racers case), but emitting the
@@ -5179,6 +5200,9 @@ pub(crate) fn create_session(
     // common path and avoids paying compile cost when we already know
     // the session exists.
     if exists_or_refuse(backend, name, "init") {
+        if let Some(pred) = fenced {
+            init_supersede::refuse_name_taken(name, pred);
+        }
         let base = format!(
             "workflow '{}' already exists; run `koto session cleanup {}` to reuse the name, \
              or `koto cancel --cleanup {}` to stop a running workflow first",
@@ -5205,6 +5229,7 @@ pub(crate) fn create_session(
     // R8 spawn-time immutability snapshot is populated only by the
     // future batch scheduler, which calls this helper directly with
     // `Some(..)`.
+    let registered = std::cell::Cell::new(false);
     let created = match (parent, session_id) {
         // A child registers in its parent's log, under the parent's lock,
         // before it exists, and isn't created when that write fails
@@ -5218,7 +5243,11 @@ pub(crate) fn create_session(
             &mut cache,
             execution_dir,
             legacy_environment,
-            &|| crate::cli::child_list::register_unbatched(backend, parent_name, name),
+            &|| {
+                let id = crate::cli::child_list::register_unbatched(backend, parent_name, name)?;
+                registered.set(true);
+                Ok(id)
+            },
         ),
         (None, Some(id)) => init_child::init_session_with_id(
             backend,
@@ -5253,7 +5282,21 @@ pub(crate) fn create_session(
                     // is appended via the same shared helper the pre-check
                     // uses, so the clause itself is identical between the
                     // two paths even though their base messages differ.
-                    let base = format!("workflow '{}' already exists", name);
+                    if let Some(pred) = fenced {
+                        init_supersede::refuse_name_taken(name, pred);
+                    }
+                    let mut base = format!("workflow '{}' already exists", name);
+                    if let Some(parent_name) = parent.filter(|_| registered.get()) {
+                        // This command wrote to the parent's log only, and
+                        // nothing to `name`: the child's registration, after
+                        // those of older children the parent didn't list yet.
+                        crate::session::store_context::error_names_own_writes();
+                        base.push_str(&format!(
+                            "; another command created it while this one ran, and the log of \
+                             parent '{}' keeps the child registration this command wrote for it",
+                            parent_name
+                        ));
+                    }
                     let error = match stale_template_source_dir_clause(backend, name) {
                         Some(clause) => format!("{}{}", base, clause),
                         None => base,
@@ -8143,7 +8186,7 @@ fn handle_next(
     // Wake runs BEFORE the discovery scan (which happens later in the
     // function) so a terminal child's wake emission and its parent's
     // directive build observe consistent state; the log is read again when
-    // the pass may have appended to it (see `wake_pass_needs_reread`).
+    // the pass may have appended to it (see `wake_pass_may_have_written`).
     if let Some(koto_root) = crate::koto_home::koto_home() {
         let coord_state_path = koto_root
             .join("sessions")
@@ -8180,7 +8223,10 @@ fn handle_next(
                     eprintln!("warning: wake-candidates pass failed: {}", e);
                 }
             }
-            if wake_pass_needs_reread(&pass) {
+            if wake_pass_may_have_written(&pass) {
+                // The pass writes to the log itself, past the backend, so
+                // nothing has noted its write yet.
+                crate::session::store_context::note_own_write(&backend.session_dir(&name));
                 match backend.read_events(&name) {
                     Ok((_, reread)) => events = reread,
                     Err(err) => {
@@ -12678,9 +12724,9 @@ mod tests {
             sidecars_released: 0,
             recoveries_fired: 0,
         };
-        assert!(!wake_pass_needs_reread(&Ok(outcome(0))));
-        assert!(wake_pass_needs_reread(&Ok(outcome(2))));
-        assert!(wake_pass_needs_reread(&Err(anyhow::anyhow!(
+        assert!(!wake_pass_may_have_written(&Ok(outcome(0))));
+        assert!(wake_pass_may_have_written(&Ok(outcome(2))));
+        assert!(wake_pass_may_have_written(&Err(anyhow::anyhow!(
             "append RequesterWoken, then fail"
         ))));
     }

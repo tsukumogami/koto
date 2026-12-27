@@ -54,7 +54,7 @@ A cloud bucket can carry a minimum koto version, its floor: keys `koto-floor.v1.
 {"error":"version_floor_unmet: this koto is 0.57.2 and bucket team-sessions only accepts writes from 0.58.0 or later; nothing was written. Upgrade koto and run the command again (koto session floor show prints the floor); reads still work","code":"version_floor_unmet","applied":false,"running":"0.57.2","floor":"0.58.0","bucket":"team-sessions","upgrade":"curl -fsSL https://raw.githubusercontent.com/tsukumogami/koto/main/install.sh | bash"}
 ```
 
-`applied` is `false` when the refusal came before the command wrote anything, which is the usual case. A floor raised while the command ran is caught when the command pushes: then `applied` is `true`, this host keeps what it wrote, and nothing reached the bucket. A koto at or above the floor pushes it later. Running the same koto again only meets the same refusal.
+`applied` is `false` when the refusal came before the command wrote anything, which is the usual case. A floor raised while the command ran is caught when the command pushes. If the command had written something by then, `applied` is `true`, this host keeps what it wrote, nothing of it reached the bucket, and a koto at or above the floor pushes it later. If it had written nothing, `applied` is `false`. Running the same koto again only meets the same refusal.
 
 A host reads the floor once per process and remembers it for five minutes in `cloud-floor.json` in the koto home, so a raised floor reaches every host within that window. When the floor listing gets no answer, nothing is refused: the command runs on this host, holds back every bucket write and ends `push_owed`, exit 3, as on an unreachable bucket. Under `--offline` only the remembered floor is read; the command is refused only when it says this koto is below the floor.
 
@@ -77,7 +77,9 @@ Under the cloud backend a write lands on this host first and is pushed to the bu
 {"error":"another host wrote the bucket's copy of session 'coord' since this one last read it, so this command changed nothing; run resolve_command to choose which copy stands","code":"session_conflict","applied":false,"session":"coord","state":"review","owed":[{"object":"state_log"},{"object":"version_record"}],"resolve_command":"koto session resolve coord --keep <local|remote>"}
 ```
 
-The `error` text is fixed: nothing the bucket or the endpoint said is in it, so no endpoint URL, key or signature reaches stdout. The cause is printed on stderr. Optional objects (the summary, the name-index entry and pin records) may be listed in `owed`, but they never fail a command on their own; `koto status` lists them, and `koto session flush` pushes them. `koto session flush` exits 3 with `push_owed` while anything, required or optional, is still owed, and exits 0 with `"flushed": false` when nothing was.
+The `error` text is fixed: nothing the bucket or the endpoint said is in it, so no endpoint URL, key or signature reaches stdout. The cause is printed on stderr, except that `koto next` prints none when only the push it makes just before its answer fails. Optional objects (the summary, the name-index entry and pin records) may be listed in `owed`, but they never fail a command on their own; `koto status` lists them, and `koto session flush` pushes them. `koto session flush` exits 3 with `push_owed` while anything, required or optional, is still owed, and exits 0 with `"flushed": false` when nothing was.
+
+A command that fails with an error of its own prints a `push_owed` object in its place only when it may have written something first; a tick that ran one of the workflow's commands counts as having written. A command that wrote nothing prints its own error with that error's exit code, whatever other commands left owed on the session. If the session still owes a push then, one line on stderr says so: `koto: session '<name>' still owes its bucket a push; run koto session flush <name>`. When `reason` would be `refused`, the line names no command, since a flush can't send that push. The line is left out when the command prints `session_conflict`, when the bucket refuses this koto's version, when a push was refused because the session was imported, rebound or superseded elsewhere, under `--offline`, and when `--allow-store-mismatch` let the command write a session of another store. A command that wrote nothing and met another host's write prints `session_conflict` with `applied: false`. A command that succeeded still prints the object whenever a required object is owed at its end, also one another command left.
 
 A last tick whose push failed keeps the session on this host instead of removing it, so nothing owed is lost.
 
@@ -140,6 +142,8 @@ A last tick run with `--offline` or `--allow-store-mismatch` sends no request, s
 ```
 
 Rename the workflow or delete the existing state file.
+
+With `--parent`, another command can take the name after this one registered the child in the parent's log. The message then adds that the parent's log keeps that registration, and names the parent.
 
 **Invalid template** — the template file can't be compiled:
 
@@ -462,6 +466,16 @@ Pick a session that has started. For a batch child, wait until its `outcome` is 
 Pick a key outside `koto/`. To record a dispatcher, run `koto session link`.
 
 **Corrupt state file (exit code 3)** -- same as `next` above, including a log with no header. Nothing is written.
+
+**The content couldn't be stored (exit code 3)** -- `context add` couldn't write the content on this host, because the disk is full for example. The key keeps the value it had, or stays absent, and nothing is sent to the bucket or left owed for this write:
+
+```json
+{"error":"failed to write content file: /home/u/.koto/sessions/review/ctx/k.md: No space left on device (os error 28)","command":"context add"}
+```
+
+The cause stands at the end of the message. When it's a full disk, make room and run the same `context add` again. In a write window or a tick's command, a full disk can also stop the file that opens the batch, and the message then names that file.
+
+A `context add` that is killed before it stored the content leaves the old value too. Under the cloud backend that value can then be sent to the bucket once more, whole. If this host had only read the session until then, that can replace a newer value from another host.
 
 ---
 

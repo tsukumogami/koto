@@ -6,13 +6,15 @@ description: >-
 
 # The one install path for tool downloads in koto's CI. A command download
 # (a `run:` step) goes through retry-download.sh beside this file: up to
-# three attempts, pausing 5 then 10 seconds. A `uses:` step can't loop, so an
+# three attempts, pausing 10 then 60 seconds, so a server that is down for
+# about a minute doesn't fail the job. A `uses:` step can't loop, so an
 # action download here is a guarded pair: a guard that fails on purpose when
 # CI_INJECT_DOWNLOAD_FAILURE is `true`, attempt 1, a pause, attempt 2 only if
 # the guard or attempt 1 failed, and a closing step that fails the job with
-# the download's name when attempt 2 failed too. The guard is what lets a
-# hand-triggered run show the retry working; the workflow sets the switch
-# only on a workflow_dispatch that asks for it.
+# the download's name when attempt 2 failed too. The pair has only the one
+# pause, so it is as long as the helper's last, 60 seconds. The guard is what
+# lets a hand-triggered run show the retry working; the workflow sets the
+# switch only on a workflow_dispatch that asks for it.
 #
 # The install steps carry the workflow's token, so a tool that lists releases
 # through the GitHub API isn't on the anonymous allowance the runner's address
@@ -65,8 +67,8 @@ runs:
       if: inputs.setup-tsuku == 'true' && (steps.inject-tsuku.outcome == 'failure' || steps.tsuku-1.outcome == 'failure')
       shell: bash
       run: |
-        echo "::warning title=download::tsuku 0.15.6: attempt 1 of 2 failed; retrying in 10s"
-        sleep 10
+        echo "::warning title=download::tsuku 0.15.6: attempt 1 of 2 failed; retrying in 60s"
+        sleep 60
 
     - name: Install tsuku (second and last attempt)
       id: tsuku-2
@@ -119,8 +121,8 @@ runs:
         CARGO_TOOLS: ${{ inputs.cargo-tools }}
       run: |
         tools=${CARGO_TOOLS//%/%25}; tools=${tools//$'\r'/%0D}; tools=${tools//$'\n'/%0A}
-        echo "::warning title=download::cargo-tools ${tools}: attempt 1 of 2 failed; retrying in 10s"
-        sleep 10
+        echo "::warning title=download::cargo-tools ${tools}: attempt 1 of 2 failed; retrying in 60s"
+        sleep 60
 
     - name: Install cargo tools (second and last attempt)
       id: cargo-2

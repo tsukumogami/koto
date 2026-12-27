@@ -397,6 +397,39 @@ fn a_floor_raised_mid_command_refuses_the_push() {
     assert_eq!(writes(&s3), Vec::<String>::new(), "no write sent");
 }
 
+/// The same refusal for a tick that wrote nothing: what it pushes on its way
+/// out is another writer's open batch, so the refusal says this command kept
+/// no write.
+#[test]
+fn a_floor_refusal_without_an_own_write_says_not_applied() {
+    let s3 = FakeS3::start(BUCKET);
+    let host = Host::new();
+    init(&host, &s3);
+    std::fs::write(host.ws.join("note.txt"), "note").unwrap();
+    // Another writer of the session: its write waits in an open window, and
+    // it still runs.
+    let mut window = cloud_env(&s3);
+    window.push(("KOTO_WRITE_WINDOW", "s".to_string()));
+    let add = ["context", "add", "s", "other.md", "--from-file", "note.txt"];
+    let out = host.koto(&add, &window);
+    assert!(out.status.success(), "window: {}", describe(&out));
+    let dir = host.sessions().join("s");
+    let (other, _alone) = koto::session::owed::hold_writer(&dir).expect("the writers lock");
+    other.share();
+
+    s3.put_after("LIST", "koto-floor.", HIGH, b"{}");
+    s3.clear_requests();
+    let out = host.koto(
+        &["next", "s", "--with-data", r#"{"choice":"neither"}"#],
+        &cold_env(&s3),
+    );
+    assert_unmet("nothing written", &out, false);
+    assert_eq!(writes(&s3), Vec::<String>::new(), "no write sent");
+    // The flush that line names would be refused too.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("still owes its bucket"), "{stderr}");
+}
+
 #[test]
 fn raise_refuses_a_floor_above_this_build() {
     let s3 = FakeS3::start(BUCKET);

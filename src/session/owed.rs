@@ -215,13 +215,40 @@ fn fresh_mark() -> u64 {
 /// `context` keys are recorded in their own file
 /// ([`crate::session::sync_stamp::mark_owed`]); marking the class here
 /// records nothing.
+///
+/// The write is this process's own, and is noted as one
+/// ([`crate::session::store_context::note_own_write`]) once the mark is
+/// recorded: a mark that fails stops the write, so there is none to note.
+/// [`mark_for_push`] marks a class and notes nothing.
 pub fn mark(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
+    mark_for_push(dir, class)?;
+    crate::session::store_context::note_own_write(dir);
+    Ok(())
+}
+
+/// [`mark`] without noting a write: for an object owed because a push of it
+/// failed, for a push of what this host already holds, and before a write
+/// that notes itself when it is made.
+pub fn mark_for_push(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
+    mark_new(dir, class).map(|_| ())
+}
+
+/// [`mark_for_push`], returning the mark it made when `class` wasn't owed
+/// before, for a write that fails to take back with [`confirm`]: that leaves
+/// a mark another writer set after this one. `None` when the class was owed
+/// already, which a failed write changes nothing about.
+pub fn mark_new(dir: &Path, class: OwedClass) -> anyhow::Result<Option<u64>> {
     if class == OwedClass::Context {
-        return Ok(());
+        return Ok(None);
     }
+    let mut made = None;
     change(dir, |record| {
-        record.owed.insert(class, fresh_mark());
-    })
+        let mark = fresh_mark();
+        if record.owed.insert(class, mark).is_none() {
+            made = Some(mark);
+        }
+    })?;
+    Ok(made)
 }
 
 /// [`mark`] after a push that failed, which has its own error to report: a
@@ -230,7 +257,7 @@ pub fn mark_failed(dir: &Path, class: OwedClass) {
     if !dir.is_dir() {
         return;
     }
-    if let Err(e) = mark(dir, class) {
+    if let Err(e) = mark_for_push(dir, class) {
         eprintln!("warning: cloud sync: recording what the bucket is owed failed: {e:#}");
     }
 }
@@ -329,10 +356,10 @@ pub fn rewrite_damaged(dir: &Path, keys: &[(String, String)]) -> anyhow::Result<
         std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
     }
     for (key, hash) in keys {
-        crate::session::sync_stamp::mark_owed(dir, key, hash)?;
+        crate::session::sync_stamp::mark_owed_for_push(dir, key, hash)?;
     }
     // The manifest that lists them goes up after them.
-    mark(dir, OwedClass::ContextManifest)?;
+    mark_for_push(dir, OwedClass::ContextManifest)?;
     Ok(true)
 }
 
@@ -567,5 +594,23 @@ mod tests {
     fn a_mark_into_a_missing_directory_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         assert!(mark(&dir.path().join("gone"), OwedClass::StateLog).is_err());
+    }
+
+    /// A mark precedes a write of this process's own; what a push marks
+    /// again, or a repaired record stands for, is somebody's older write.
+    #[test]
+    fn only_a_mark_before_a_write_is_noted_as_one() {
+        use crate::session::store_context::{forget_own_writes_for_test, own_writes_for_test};
+        let dir = tempfile::tempdir().unwrap();
+        forget_own_writes_for_test();
+        mark_for_push(dir.path(), OwedClass::StateLog).unwrap();
+        mark_failed(dir.path(), OwedClass::Template);
+        std::fs::write(dir.path().join(OWED_RECORD_FILE), b"{not json").unwrap();
+        let held = [("a.md".to_string(), "h".to_string())];
+        assert!(rewrite_damaged(dir.path(), &held).unwrap());
+        assert!(any_required(&owed(dir.path())));
+        assert_eq!(own_writes_for_test(dir.path()), (0, false));
+        mark(dir.path(), OwedClass::StateLog).unwrap();
+        assert_eq!(own_writes_for_test(dir.path()), (1, false));
     }
 }

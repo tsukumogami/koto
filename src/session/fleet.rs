@@ -942,6 +942,8 @@ pub fn ensure(backend: &Backend) {
         return;
     };
     ONCE.call_once(|| {
+        // Pointers of anchors opened before, whatever command runs now.
+        let _older = crate::session::store_context::push_older_writes();
         migrate(backend);
         let prefix = cloud.workspace_prefix();
         for anchor in owed::anchors() {

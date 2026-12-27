@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::validate::{self, ProjectLayer};
+use crate::engine::atomic_fs::FileMode;
 
 /// The grant store's file name, in the koto root.
 pub const TRUST_FILE: &str = "trust.toml";
@@ -867,12 +868,8 @@ fn write_and_grant(base: EditBase, doc: &toml::Value) -> Result<()> {
         }
         EditBase::Existing { cwd, root, .. } => {
             let path = cwd.join(project_config_path());
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&path)
+            super::resolve::write_config_file(&path, bytes, FileMode::Keep)
                 .with_context(|| format!("writing {}", path.display()))?;
-            file.write_all(bytes)?;
             (cwd, root)
         }
     };

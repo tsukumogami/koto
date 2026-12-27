@@ -1030,6 +1030,37 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A command that wrote nothing reports its own error, not another's push
+  ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
+  cloud backend, a command that failed before it wrote anything, such as a
+  `koto context add` refused because the state log was busy or a
+  `koto context remove` given a key koto can't store, printed
+  `push_owed` with `applied: true` when another command's push of the same
+  session was still pending. It now prints its own error with its own exit
+  code. If the session still owes a push, one line on stderr says so and
+  names the `koto session flush` that sends it. A write the bucket refused
+  isn't counted as made, and neither is the push of something an earlier
+  command left owed. A `koto init` refused because another one took its name
+  while it ran says that the session already exists; with `--parent` or
+  `--supersede` it names the session whose log keeps an entry it wrote before
+  that. A command that
+  failed after it may have written still prints `push_owed`, and so does one
+  that succeeded while another command's push is owed.
+- **A `koto context add` that is killed or runs out of disk keeps the old value
+  ([koto#375](https://github.com/tsukumogami/koto/issues/375)).** The add wrote
+  over the key's file in place, so one that stopped half way left the key empty
+  or cut short, and under the cloud backend the next push could put that in the
+  bucket, or delete a value another host had written. An ordinary `koto next`
+  whose action ran the add was affected too, not only a write window. The new
+  content now goes to a temporary file that replaces the old one whole, and an
+  add that fails takes back what it had recorded as owed. It exits 3 with its
+  own error and no longer advises a flush. `koto session resolve --keep remote`
+  and `koto config set` and `unset` replace their files the same way, and the
+  resolve refuses, writing nothing, when a context key changed on this host
+  while it read the bucket. A flush gets past half a line that a stopped write
+  left in a write window's record. An add takes up to about twice as long as
+  before on a local store, since it now flushes the content to disk once. After
+  a power loss the old value can come back.
 - **A push that keeps losing races is owed, not a conflict
   ([koto#1325](https://github.com/tsukumogami/koto/issues/1325)).** When the
   bucket's copy of the state log moved twice under one push, koto reported a
