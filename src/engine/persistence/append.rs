@@ -1296,9 +1296,20 @@ pub struct TailCut {
 /// would cut off. Only a look: a writer may be about to finish that line. A
 /// log that isn't there ends in none.
 pub(crate) fn has_unfinished_line(path: &Path) -> Result<bool, LogNotRead> {
+    unfinished_line(path).map(|found| found.is_some())
+}
+
+/// The unfinished line [`has_unfinished_line`] looks for: what cutting it off
+/// now would report.
+pub(crate) fn unfinished_line(path: &Path) -> Result<Option<TailCut>, LogNotRead> {
     match read_unless_newline_ends(path) {
-        Ok(bytes) => Ok(bytes.is_some_and(|bytes| tail_cut::find(&bytes, path).is_some())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(bytes) => Ok(bytes
+            .and_then(|bytes| tail_cut::find(&bytes, path))
+            .map(|found| TailCut {
+                bytes: found.bytes,
+                after_seq: found.after_seq,
+            })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(LogNotRead {
             path: path.to_path_buf(),
             source,

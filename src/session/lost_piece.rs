@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::engine::persistence::{self, LogBreak};
 use crate::engine::types::{now_iso8601, Event, EventPayload};
-use crate::session::SessionBackend;
+use crate::session::{state_file_name, SessionBackend};
 
 /// A `log_tail_cut` event no `koto next` has shown yet, as an answer's
 /// `tail_cut` prints it.
@@ -34,6 +34,13 @@ pub(crate) fn unseen(events: &[Event]) -> Vec<LostPiece> {
     if persistence::superseded_by(events).is_some() {
         return Vec::new();
     }
+    unseen_in_any(events)
+}
+
+/// [`unseen`], for the command that opens a successor starting afresh: the
+/// marks `events` hold are its to show, whether or not the seal that names
+/// the successor is in them already.
+pub(crate) fn unseen_in_any(events: &[Event]) -> Vec<LostPiece> {
     let seen: BTreeSet<u64> = events
         .iter()
         .filter_map(|e| match e.payload {
@@ -79,6 +86,60 @@ pub(crate) fn missing_in(path: &Path) -> bool {
     }
 }
 
+/// Whether session `name` stays when a rule would remove it, because its log
+/// is [`missing`] a piece. An anchor and its close session don't: `koto next`
+/// ticks neither, so nothing could ever lift their marks. Nor does a session
+/// that was imported elsewhere, whose moved copy goes on.
+pub(crate) fn keeps(backend: &dyn SessionBackend, name: &str) -> bool {
+    let path = backend.session_dir(name).join(state_file_name(name));
+    missing_in(&path)
+        && !persistence::read_header(&path).is_ok_and(|h| h.session_kind().is_koto_owned())
+        && !backend.is_migrated_source(name)
+}
+
+/// What a report says about session `name`, which [`keeps`] keeps.
+pub(crate) fn kept_text(name: &str) -> String {
+    let name = crate::session::hierarchy::sanitize(name);
+    format!("kept: its log is missing a piece; koto next {name} shows where")
+}
+
+/// What the log at `path` is missing, a line for each piece, for the warning
+/// of a removal somebody asked for by name ([`warn_removed`]). Read before
+/// the removal, since nothing says it afterwards.
+pub(crate) fn describe_in(path: &Path) -> Vec<String> {
+    let Ok(prefix) = persistence::read_events_prefix(path) else {
+        return Vec::new();
+    };
+    let mut said: Vec<String> = unseen(&prefix.events)
+        .iter()
+        .map(|piece| {
+            format!(
+                "{} bytes after the event with seq {} were an unfinished line and were cut off",
+                piece.bytes, piece.after_seq
+            )
+        })
+        .collect();
+    if persistence::superseded_by(&prefix.events).is_none() {
+        if let Ok(Some(line)) = persistence::unfinished_line(path) {
+            said.push(format!(
+                "its last {} bytes, after the event with seq {}, were an unfinished line",
+                line.bytes, line.after_seq
+            ));
+        }
+    }
+    said
+}
+
+/// Say on stderr what the log of session `name`, just removed, was missing.
+pub(crate) fn warn_removed(name: &str, missing: &[String]) {
+    for piece in missing {
+        eprintln!(
+            "warning: the log of session '{name}', now removed, was missing a piece: {piece}; \
+             check whether the last command before that did its work"
+        );
+    }
+}
+
 /// Say each of `lost` on stderr, for session `name`, but for the one this
 /// command cut itself (`own`, by its `after_seq`), which the cut has said.
 pub(crate) fn warn(name: &str, lost: &[LostPiece], own: Option<u64>) {
@@ -109,6 +170,11 @@ pub(crate) fn attach(answer: &mut serde_json::Map<String, serde_json::Value>, lo
 /// Record that the answer about to be printed shows `lost`, one
 /// `log_tail_seen` event for each. An event that can't be written leaves its
 /// mark standing, and the next `koto next` shows it again.
+///
+/// The event goes in before the answer is out, on purpose: it is one of the
+/// tick's own writes, which an answer comes after. A tick killed in between
+/// has lifted the mark with no answer printed; its warning on stderr
+/// ([`warn`]) came before the event.
 pub(crate) fn record_seen(backend: &dyn SessionBackend, name: &str, lost: &[LostPiece]) {
     for piece in lost {
         let payload = EventPayload::LogTailSeen { cut_seq: piece.seq };
@@ -159,5 +225,33 @@ mod tests {
         assert_eq!(seqs(&[cut(2), seen(3, 2)]), [0u64; 0]);
         assert_eq!(seqs(&[cut(2), cut(3), seen(4, 2)]), [3]);
         assert_eq!(seqs(&[cut(2), seen(3, 1)]), [2]);
+    }
+
+    /// An unfinished line keeps a workflow's session, but no anchor and no
+    /// close session, which `koto next` never ticks.
+    #[test]
+    fn only_a_session_next_can_tick_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = crate::session::local::LocalBackend::with_base_dir(tmp.path().to_path_buf());
+        for (name, kind, kept) in [
+            ("run", None, true),
+            ("anchor-1", Some("anchor"), false),
+            ("anchor-1-close", Some("anchor-close"), false),
+        ] {
+            let mut header = serde_json::json!({
+                "schema_version": 1,
+                "workflow": name,
+                "template_hash": "abc",
+                "created_at": "2026-12-27T00:00:00.000Z",
+            });
+            if let Some(kind) = kind {
+                header["kind"] = kind.into();
+            }
+            let path = tmp.path().join(name).join(state_file_name(name));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{header}\n{{\"seq\":1,\"ti")).unwrap();
+            assert!(missing_in(&path), "{name}");
+            assert_eq!(keeps(&backend, name), kept, "{name}");
+        }
     }
 }

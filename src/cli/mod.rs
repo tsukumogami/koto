@@ -6500,6 +6500,14 @@ fn finish_terminal_tick(
                 forget_finished_record(backend, name);
                 print(None);
             }
+            Ok(crate::session::pin::Removal::KeptByLostPiece) => {
+                eprintln!(
+                    "warning: session {name} is {}",
+                    crate::session::lost_piece::kept_text(name)
+                );
+                forget_finished_record(backend, name);
+                print(Some(next_types::RetentionReason::TailCut));
+            }
             Err(e) => {
                 // The tick's own write is confirmed, so a removal that
                 // failed doesn't fail it: it exits 0 and reports the
@@ -12737,6 +12745,11 @@ fn handle_cancel(
     // them so the caller has the same visibility regardless of --cleanup.
     let live = cleanup.then(|| session::live_members(backend, sessions_base, name));
     let cleaned = if cleanup {
+        let missing = crate::session::lost_piece::describe_in(
+            &backend
+                .session_dir(name)
+                .join(crate::session::state_file_name(name)),
+        );
         match crate::session::pin::remove_guarded(backend, name) {
             Ok(crate::session::pin::Removal::Kept(guard)) => {
                 // Pinned since the check above: the cancel stands, the
@@ -12753,11 +12766,15 @@ fn handle_cancel(
                 // finished record, including one a crash left behind.
                 #[cfg(unix)]
                 forget_finished_record(backend, name);
+                crate::session::lost_piece::warn_removed(name, &missing);
                 true
             }
-            // An explicit removal: the relation never stops it, so the
-            // guard never answers this.
-            Ok(crate::session::pin::Removal::KeptByRelation(_)) => false,
+            // An explicit removal: neither the relation nor a missing piece
+            // of the log stops it, so the guard never answers these.
+            Ok(
+                crate::session::pin::Removal::KeptByRelation(_)
+                | crate::session::pin::Removal::KeptByLostPiece,
+            ) => false,
             Err(e) => {
                 // The cancel event is already persisted; surface the
                 // cleanup failure without rolling back.

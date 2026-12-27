@@ -26,7 +26,7 @@ use log_tail::*;
 use push_fixture::*;
 use serde_json::Value;
 use std::process::Output;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// One second of retention, so a test can wait it out.
 const FAST: &[(&str, &str)] = &[
@@ -421,19 +421,59 @@ fn a_fresh_successor_is_told_of_the_lost_piece() {
         ],
     ];
     for args in opens {
-        let s = Session::new(false);
-        let last = seq_of_last(&s.log());
-        s.end_in(HALF);
-        s.ok(&["session", "flush", "s"]);
-        let out = s.ok(args);
-        let answer = only_object(&out);
-        assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
-        assert!(
-            stderr(&out).contains(&format!("seq {last}")),
-            "{}",
-            stderr(&out)
-        );
+        for cloud in BOTH {
+            let s = Session::new(cloud);
+            let last = seq_of_last(&s.log());
+            s.end_in(HALF);
+            s.ok(&["session", "flush", "s"]);
+            // The version floor a replace under the cloud backend needs, in
+            // effect for an hour.
+            let floor = "koto-floor.v1.0.1.0";
+            s.f.s3.put(floor, b"{}");
+            let raised = SystemTime::now() - Duration::from_secs(3600);
+            s.f.s3.set_last_modified(floor, raised);
+            let out = s.koto_env(args, &[("KOTO_TEST_REPLACE_FLOOR", "0.1.0")]);
+            assert!(out.status.success(), "{args:?}: {}", describe(&out));
+            let answer = only_object(&out);
+            assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+            assert!(
+                stderr(&out).contains(&format!("seq {last}")),
+                "{}",
+                stderr(&out)
+            );
+        }
     }
+}
+
+/// So does a supersede whose own seal cuts the unfinished line off, and one
+/// over a whole log says nothing.
+#[test]
+fn a_supersede_is_told_of_the_line_its_own_seal_cuts() {
+    let supersede = [
+        "init",
+        "t",
+        "--template",
+        "demo.md",
+        "--continues",
+        "s",
+        "--supersede",
+    ];
+    let s = Session::new(false);
+    let last = seq_of_last(&s.log());
+    s.end_in(HALF);
+    let out = s.ok(&supersede);
+    let answer = only_object(&out);
+    assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+    assert!(
+        stderr(&out).contains(&format!("seq {last}")),
+        "{}",
+        stderr(&out)
+    );
+
+    let s = Session::new(false);
+    let out = s.ok(&supersede);
+    assert!(only_object(&out).get("tail_cut").is_none());
+    assert!(!stderr(&out).contains("missing"), "{}", stderr(&out));
 }
 
 /// The refusal names the command that gets past it.
@@ -456,30 +496,39 @@ fn a_replace_over_an_unfinished_line_names_the_flush() {
 
 /// Neither prune takes the run, and both previews list it as kept, for a mark
 /// and for a line nobody has cut yet. After the look it goes like any other.
+/// The short retention is confirmed throughout, so nothing else keeps it.
 #[test]
 fn a_prune_keeps_a_run_whose_log_is_missing_a_piece() {
+    let confirmed = "--confirm-short-retention";
+    let apply = &["session", "prune", "--all", "--apply", confirmed][..];
+    let why = "its log is missing a piece; koto next s shows where";
     for (cloud, cut) in [(false, true), (false, false), (true, true), (true, false)] {
         let s = finished(cloud, cut);
         settle();
-        for args in [
-            &["session", "prune", "--all"][..],
-            &["session", "prune", "--all", "--apply"][..],
-        ] {
+        for args in [&["session", "prune", "--all"][..], apply] {
             let out = s.koto_env(args, FAST);
             assert!(out.status.success(), "{}", describe(&out));
-            let answer = only_object(&out);
+            let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
             let kept = answer["kept"].as_array().unwrap();
-            assert!(kept.iter().any(|k| k["session"] == "s"), "{answer}");
+            let entry = kept
+                .iter()
+                .find(|k| k["name"] == "s")
+                .unwrap_or_else(|| panic!("not kept: {answer}"));
+            assert_eq!(entry["rule"], "l", "{answer}");
+            assert_eq!(entry["detail"], format!("kept: {why}"), "{answer}");
             assert!(s.log_path().exists());
         }
         for last in ["--dry-run", "--yes"] {
-            let out = s.koto_env(&["workspace", "prune", "--root", "s", last], FAST);
+            let args = ["workspace", "prune", "--root", "s", confirmed, last];
+            let out = s.koto_env(&args, FAST);
+            assert!(out.status.success(), "{last}: {}", describe(&out));
+            assert!(describe(&out).contains(why), "{last}: {}", describe(&out));
             assert!(s.log_path().exists(), "{last}: {}", describe(&out));
         }
 
         s.ok(&["next", "s", "--no-cleanup"]);
         settle();
-        let out = s.koto_env(&["session", "prune", "--all", "--apply"], FAST);
+        let out = s.koto_env(apply, FAST);
         assert!(out.status.success(), "{}", describe(&out));
         assert!(!s.log_path().exists(), "{}", describe(&out));
     }
@@ -507,6 +556,56 @@ fn a_prune_of_the_tree_keeps_a_marked_child() {
     assert_eq!(of_type(&s.log_of("s.child"), "log_tail_cut").len(), 1);
 }
 
+/// The sweep of a finished run's children keeps one whose log is missing a
+/// piece, cut or not, and the answer lists it.
+#[test]
+fn a_sweep_of_the_children_keeps_a_marked_one() {
+    for cut in [true, false] {
+        let s = Session::new(false);
+        s.ok(&["init", "s.child", "--template", "demo.md", "--parent", "s"]);
+        for _ in 0..2 {
+            s.ok(&["next", "s.child", "--no-cleanup", "--with-data", GO]);
+        }
+        s.end_log_in("s.child", HALF);
+        if cut {
+            s.ok(&["session", "flush", "s.child"]);
+        }
+        s.finish();
+        settle();
+        let out = s.koto_env(
+            &["init", "s", "--template", "demo.md", "--replace-terminal"],
+            FAST,
+        );
+        assert!(out.status.success(), "{}", describe(&out));
+        let answer = only_object(&out);
+        let kept = answer["kept_children"].as_array().unwrap();
+        assert!(
+            kept.iter()
+                .any(|k| k["name"] == "s.child" && k["reason"] == "tail_cut"),
+            "{answer}"
+        );
+        assert!(s.names().contains(&"s.child".to_string()), "{answer}");
+    }
+}
+
+/// `koto cancel --cleanup` removes the run, and says what was missing.
+#[test]
+fn a_cancel_with_cleanup_says_what_was_missing() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        let last = seq_of_last(&s.log());
+        s.end_in(HALF);
+        s.ok(&["session", "flush", "s"]);
+        let out = s.ok(&["cancel", "s", "--cleanup"]);
+        assert!(!s.log_path().exists(), "{}", describe(&out));
+        assert!(
+            stderr(&out).contains(&format!("seq {last}")),
+            "{}",
+            stderr(&out)
+        );
+    }
+}
+
 /// A new run under the same name starts, and the old one moves aside instead
 /// of going away, still marked. The path stays needed for it under its new
 /// name, until the `koto next` that stderr names.
@@ -514,7 +613,18 @@ fn a_prune_of_the_tree_keeps_a_marked_child() {
 fn a_new_run_of_the_same_name_moves_a_marked_one_aside() {
     for cut in [true, false] {
         let s = finished(false, cut);
-        let out = s.ok(&["init", "s", "--template", "demo.md", "--replace-terminal"]);
+        // Past its retention, so nothing but its log keeps the old run.
+        settle();
+        let out = s.koto_env(
+            &["init", "s", "--template", "demo.md", "--replace-terminal"],
+            FAST,
+        );
+        assert!(out.status.success(), "{}", describe(&out));
+        let answer = only_object(&out);
+        assert_eq!(
+            answer["moved_reason"], "its log is missing a piece",
+            "{answer}"
+        );
         let aside = s
             .names()
             .into_iter()
