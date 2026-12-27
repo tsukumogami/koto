@@ -2038,10 +2038,14 @@ fn close_one<S: ContextStore + SessionBackend>(
                         target.display()
                     )
                 })?;
+                store.home_wake().session_changed(anchor);
                 return Ok(true);
             }
             match crate::engine::atomic_fs::atomic_rename_dir(&staged, &target) {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    store.home_wake().session_changed(anchor);
+                    return Ok(true);
+                }
                 Err(crate::engine::atomic_fs::AtomicCreateError::Collision) => continue,
                 Err(crate::engine::atomic_fs::AtomicCreateError::Io(e)) => {
                     return Err(anyhow::Error::new(e).context(format!(
