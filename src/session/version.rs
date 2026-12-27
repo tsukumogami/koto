@@ -29,6 +29,13 @@ pub struct SessionVersion {
     pub last_sync_base: u64,
     /// Identifier for the machine that last modified this version file.
     pub machine_id: String,
+    /// Whether this host sent its record over one of another host it hadn't
+    /// read. The bucket's record is this host's own then, so its number and
+    /// its machine no longer show the other write; this does, until
+    /// `koto session resolve` settles it. Only in this host's file, never in
+    /// the bucket's record. An older koto drops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 impl SessionVersion {
@@ -38,16 +45,19 @@ impl SessionVersion {
             version: 0,
             last_sync_base: 0,
             machine_id,
+            unread: false,
         }
     }
 
-    /// Whether `remote`, the bucket's record, is this very write of this
-    /// host, and past its base all the same: a PUT went through and its
-    /// answer, or the save after it, didn't, or it went up over another
-    /// host's write this one hasn't seen.
-    pub fn is_own_past_base(&self, remote: Option<&SessionVersion>) -> bool {
-        self.last_sync_base < self.version
-            && remote.is_some_and(|r| r.version == self.version && r.machine_id == self.machine_id)
+    /// Take this version as its own base when `remote`, the bucket's record,
+    /// is this host's at this very version: a PUT went through, and its
+    /// answer or the save after it didn't, so the bucket isn't ahead. Not
+    /// while something is unread: the record went up over it.
+    pub fn recognize_own(&mut self, remote: Option<&SessionVersion>) {
+        let own = |r: &SessionVersion| r.version == self.version && r.machine_id == self.machine_id;
+        if !self.unread && remote.is_some_and(own) {
+            self.last_sync_base = self.version;
+        }
     }
 
     /// Read a `SessionVersion` from a JSON file. Returns `None` if the file
@@ -256,14 +266,15 @@ pub fn check_sync(local: &SessionVersion, remote: Option<&SessionVersion>) -> Sy
     let l = local.version;
     let b = local.last_sync_base;
 
-    if r <= b {
+    if r <= b && !local.unread {
         // Remote hasn't advanced past our sync base (or regressed). Safe.
         SyncCheck::Safe
-    } else if l == b {
+    } else if l == b && !local.unread {
         // Remote is newer but we haven't made local changes since last sync.
         SyncCheck::RemoteNewer
     } else {
-        // Both sides advanced: conflict.
+        // Both sides advanced, or this one went over a write it hasn't
+        // read, whatever the numbers say: conflict.
         SyncCheck::Conflict {
             local_version: l,
             remote_version: r,
@@ -274,12 +285,31 @@ pub fn check_sync(local: &SessionVersion, remote: Option<&SessionVersion>) -> Sy
 }
 
 /// Format a conflict error message for display.
+///
+/// With `unread` ([`SessionVersion::unread`]) the numbers prove nothing: the
+/// bucket can hold this host's own record at its own number, over a write of
+/// another host. The message says so rather than let them be compared. It
+/// doesn't promise that nothing is lost: a key that both hosts wrote is one
+/// object, and either value can be the one that came last.
 pub fn conflict_message(
     local_version: u64,
     remote_version: u64,
     local_machine: &str,
     remote_machine: &str,
+    unread: bool,
 ) -> String {
+    if unread {
+        return format!(
+            "session conflict: another machine wrote to this session before a write of this \
+             machine had fully reached the bucket. koto stopped here so that nothing more is \
+             overwritten unnoticed. Of a context key that both wrote, the bucket has only the \
+             value that arrived last. The version numbers don't say which side is newer: \
+             local version {} (machine {}), remote version {} (machine {})\n\
+             Read the session's context keys, then run `koto session resolve --keep local` \
+             or `--keep remote` to resolve.",
+            local_version, local_machine, remote_version, remote_machine
+        );
+    }
     format!(
         "session conflict: local version {} (machine {}), remote version {} (machine {})\n\
          Run `koto session resolve --keep local` or `--keep remote` to resolve.",
@@ -289,6 +319,7 @@ pub fn conflict_message(
 
 /// Compute the resolved version after conflict resolution.
 /// Sets version to `max(local, remote) + 1` with `last_sync_base` equal to the new version.
+/// What is unread stays so until the resolve has sent this version.
 pub fn resolved_version(
     local: &SessionVersion,
     remote: &SessionVersion,
@@ -299,6 +330,7 @@ pub fn resolved_version(
         version: max_version + 1,
         last_sync_base: max_version + 1,
         machine_id: machine_id.to_string(),
+        unread: local.unread,
     }
 }
 
@@ -562,6 +594,7 @@ mod tests {
             version: 5,
             last_sync_base: 3,
             machine_id: "abc123".to_string(),
+            unread: true,
         };
         v.save(&path).unwrap();
 
@@ -589,18 +622,52 @@ mod tests {
             version,
             last_sync_base,
             machine_id: machine.to_string(),
+            unread: false,
         };
-        for (base, remote, own) in [
-            (3, Some(record(5, 5, "m1")), true),
-            (5, Some(record(5, 5, "m1")), false),
-            (3, Some(record(5, 5, "m2")), false),
-            (3, Some(record(6, 6, "m1")), false),
-            (3, Some(record(4, 4, "m1")), false),
-            (3, None, false),
+        for (remote, unread, base) in [
+            (Some(record(5, 5, "m1")), false, 5),
+            (Some(record(5, 5, "m1")), true, 3),
+            (Some(record(5, 5, "m2")), false, 3),
+            (Some(record(6, 6, "m1")), false, 3),
+            (Some(record(4, 4, "m1")), false, 3),
+            (None, false, 3),
         ] {
-            let local = record(5, base, "m1");
-            assert_eq!(local.is_own_past_base(remote.as_ref()), own, "{remote:?}");
+            let mut local = record(5, 3, "m1");
+            local.unread = unread;
+            local.recognize_own(remote.as_ref());
+            assert_eq!(local.last_sync_base, base, "{remote:?}");
         }
+    }
+
+    /// A host that went over a write it hasn't read has a conflict with any
+    /// record in the bucket, until a resolve has sent its own.
+    #[test]
+    fn an_unread_write_is_a_conflict_whatever_the_numbers_say() {
+        let mut local = SessionVersion::new("m1".to_string());
+        local.version = 5;
+        local.last_sync_base = 5;
+        for version in [4, 5, 6] {
+            let mut remote = local.clone();
+            remote.version = version;
+            local.unread = true;
+            let checked = check_sync(&local, Some(&remote));
+            assert!(matches!(checked, SyncCheck::Conflict { .. }), "{version}");
+            assert!(resolved_version(&local, &remote, "m1").unread);
+            local.unread = false;
+            assert!(!resolved_version(&local, &remote, "m1").unread);
+        }
+    }
+
+    /// The record looks as it did before there was anything to note, so an
+    /// older koto and the bucket see no new field.
+    #[test]
+    fn only_a_record_with_something_unread_says_so() {
+        let mut local = SessionVersion::new("m1".to_string());
+        let old = r#"{"version":0,"last_sync_base":0,"machine_id":"m1"}"#;
+        assert_eq!(serde_json::to_string(&local).unwrap(), old);
+        assert_eq!(serde_json::from_str::<SessionVersion>(old).unwrap(), local);
+        local.unread = true;
+        assert!(serde_json::to_string(&local).unwrap().contains("unread"));
     }
 
     // -- Conflict detection --
@@ -617,11 +684,13 @@ mod tests {
             version: 5,
             last_sync_base: 3,
             machine_id: "m1".to_string(),
+            unread: false,
         };
         let remote = SessionVersion {
             version: 3,
             last_sync_base: 3,
             machine_id: "m2".to_string(),
+            unread: false,
         };
         assert_eq!(check_sync(&local, Some(&remote)), SyncCheck::Safe);
     }
@@ -632,11 +701,13 @@ mod tests {
             version: 5,
             last_sync_base: 4,
             machine_id: "m1".to_string(),
+            unread: false,
         };
         let remote = SessionVersion {
             version: 2,
             last_sync_base: 2,
             machine_id: "m2".to_string(),
+            unread: false,
         };
         assert_eq!(check_sync(&local, Some(&remote)), SyncCheck::Safe);
     }
@@ -647,11 +718,13 @@ mod tests {
             version: 3,
             last_sync_base: 3,
             machine_id: "m1".to_string(),
+            unread: false,
         };
         let remote = SessionVersion {
             version: 5,
             last_sync_base: 5,
             machine_id: "m2".to_string(),
+            unread: false,
         };
         assert_eq!(check_sync(&local, Some(&remote)), SyncCheck::RemoteNewer);
     }
@@ -662,11 +735,13 @@ mod tests {
             version: 5,
             last_sync_base: 3,
             machine_id: "m1".to_string(),
+            unread: false,
         };
         let remote = SessionVersion {
             version: 6,
             last_sync_base: 6,
             machine_id: "m2".to_string(),
+            unread: false,
         };
         assert_eq!(
             check_sync(&local, Some(&remote)),
@@ -687,11 +762,13 @@ mod tests {
             version: 7,
             last_sync_base: 5,
             machine_id: "m1".to_string(),
+            unread: false,
         };
         let remote = SessionVersion {
             version: 6,
             last_sync_base: 6,
             machine_id: "m2".to_string(),
+            unread: false,
         };
         let resolved = resolved_version(&local, &remote, "m1");
         assert_eq!(resolved.version, 8);
@@ -705,11 +782,13 @@ mod tests {
             version: 3,
             last_sync_base: 2,
             machine_id: "m1".to_string(),
+            unread: false,
         };
         let remote = SessionVersion {
             version: 10,
             last_sync_base: 10,
             machine_id: "m2".to_string(),
+            unread: false,
         };
         let resolved = resolved_version(&local, &remote, "m1");
         assert_eq!(resolved.version, 11);
@@ -720,12 +799,30 @@ mod tests {
 
     #[test]
     fn conflict_message_includes_versions_and_machines() {
-        let msg = conflict_message(7, 6, "a1b2c3", "d4e5f6");
+        let msg = conflict_message(7, 6, "a1b2c3", "d4e5f6", false);
         assert!(msg.contains("local version 7"));
         assert!(msg.contains("remote version 6"));
         assert!(msg.contains("machine a1b2c3"));
         assert!(msg.contains("machine d4e5f6"));
         assert!(msg.contains("koto session resolve"));
+        assert!(!msg.contains("don't say which side"), "{msg}");
+    }
+
+    /// Both numbers and both machines can be the same then.
+    #[test]
+    fn conflict_message_over_something_unread_says_the_numbers_prove_nothing() {
+        let msg = conflict_message(6, 6, "a1b2c3", "a1b2c3", true);
+        assert!(
+            msg.starts_with("session conflict: another machine wrote"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("stopped here so that nothing more is overwritten"),
+            "{msg}"
+        );
+        assert!(msg.contains("only the value that arrived last"), "{msg}");
+        assert!(msg.contains("don't say which side is newer"), "{msg}");
+        assert!(msg.contains("koto session resolve"), "{msg}");
     }
 
     // -- Version increment --

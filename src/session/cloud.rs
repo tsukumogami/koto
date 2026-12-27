@@ -2624,33 +2624,12 @@ impl CloudBackend {
             // fetches the state file.
             None => Stamp {
                 state_key: self.state_key(id),
-                sent_etag: previous.as_ref().and_then(|p| p.sent_etag.clone()),
                 manifest_etag: previous.and_then(|p| p.manifest_etag),
                 ..Stamp::default()
             },
         };
         stamp.indexed = indexed || carried;
         stamp.save(&dir);
-    }
-
-    /// Note that the bucket's state file under `etag` is the one this host
-    /// just sent, in the stamp [`CloudBackend::record_synced`] wrote.
-    fn note_log_sent(&self, id: &str, etag: Option<&str>) {
-        if let Some(mut stamp) = self.stamp(id) {
-            stamp.sent_etag = etag.filter(|e| !e.is_empty()).map(str::to_string);
-            stamp.save(&self.local.session_dir(id));
-        }
-    }
-
-    /// Whether the bucket's state file is still the one this host itself
-    /// last sent, so no other host has written since: each write sends its
-    /// log before its version record. Asked of the bucket each time, never
-    /// of a kept listing. `false` when this host noted no ETag.
-    fn log_is_as_sent(&self, id: &str) -> anyhow::Result<bool> {
-        let Some(sent) = self.stamp(id).and_then(|s| s.sent_etag) else {
-            return Ok(false);
-        };
-        Ok(self.listed_etag(&self.state_key(id))? == Some(sent))
     }
 
     /// Make sure the name-index entry of `id`'s copy is in the bucket
@@ -2871,7 +2850,6 @@ impl CloudBackend {
         self.forget_probe(id);
         let etag = response_etag(&response);
         self.record_synced(id, etag.as_deref(), data, indexed);
-        self.note_log_sent(id, etag.as_deref());
         self.put_summary(id, data, etag.as_deref());
         Ok(())
     }
@@ -3046,7 +3024,6 @@ impl CloudBackend {
         self.forget_probe(id);
         let etag = response_etag(&response);
         self.record_synced(id, etag.as_deref(), data, indexed);
-        self.note_log_sent(id, etag.as_deref());
         self.put_summary(id, data, etag.as_deref());
         Ok(())
     }
@@ -3127,24 +3104,12 @@ impl CloudBackend {
     /// absent costs one request and no sleep. `Err` means the listing
     /// itself failed: the caller can't tell either way.
     fn object_listed(&self, key: &str) -> anyhow::Result<bool> {
-        Ok(self.listed_etag(key)?.is_some())
-    }
-
-    /// The ETag a listing names for the object at `key`, empty when it names
-    /// none; `None` when there is no such object. One request, as
-    /// [`CloudBackend::object_listed`] says.
-    fn listed_etag(&self, key: &str) -> anyhow::Result<Option<String>> {
         let results = self.bucket.list(key.to_string(), None).map_err(|e| {
             BucketRequestFailed::error(&e, format!("listing {} failed: {}", key, e))
         })?;
         Ok(results
             .iter()
-            .flat_map(|page| page.contents.iter())
-            .find(|obj| obj.key == key)
-            .map(|obj| {
-                let etag = obj.e_tag.as_deref();
-                etag.map(sync_stamp::normalize_etag).unwrap_or_default()
-            }))
+            .any(|page| page.contents.iter().any(|obj| obj.key == key)))
     }
 
     /// GET an object expected to exist, telling a missing one (`Ok(None)`)
@@ -5362,18 +5327,21 @@ impl CloudBackend {
     /// that the bucket's record is still the one read. A PUT that condition
     /// refuses reads the record again and counts anew.
     ///
-    /// The number sent becomes this host's base only when nothing in the
-    /// bucket is news to it. A record at or below its base is none, unless
-    /// it changed under a try; for any other, the bucket's log has to be the
-    /// one this host last sent ([`CloudBackend::log_is_as_sent`]). When it
-    /// isn't, the record goes up all the same, so the other hosts learn of
-    /// this host's writes, and the base stays below what they wrote, so this
-    /// host's next write is refused with a `session conflict`.
+    /// Another host's record above this host's base, or one that turned up
+    /// during a try, is a write this host may not have read: a read of its
+    /// keys leaves no trace here to go by. The record goes up all
+    /// the same, so the other hosts learn of this host's writes. But the
+    /// number sent doesn't become this host's base then, and the local record
+    /// says that there is something unread
+    /// ([`SessionVersion::unread`](crate::session::version::SessionVersion)),
+    /// so the next check of the version here is a `session conflict`. Only a
+    /// resolve that got its record up (`chosen`) takes that back.
     ///
-    /// A number that goes up is saved here before it is sent, with the base
-    /// it had: a PUT that arrived without its answer, or a stop before the
-    /// save that follows it, leaves the bucket at a number this host can
-    /// then know as its own ([`CloudBackend::recognize_own`]).
+    /// What goes up is saved here before it is sent, with the base it had: a
+    /// PUT that arrived without its answer, or a stop before the save that
+    /// follows it, leaves the bucket at a number this host's next add or
+    /// remove can know as its own ([`CloudBackend::count_version`]). The
+    /// flush of an open batch doesn't.
     ///
     /// The bucket's record can also be this host's own at that number, from
     /// such a PUT. The number goes up all the same, since two writes can
@@ -5412,6 +5380,8 @@ impl CloudBackend {
             .and_then(|()| self.refuse_if_offline(&key))
             .inspect_err(left_owed)?;
         let mut refused = false;
+        // Whether these tries met another host's write.
+        let mut met = false;
         for _ in 0..VERSION_PUT_TRIES {
             let bucket = match known.take() {
                 Some(known) => known,
@@ -5430,32 +5400,38 @@ impl CloudBackend {
             if synced_here && bucket.record.as_ref() == Some(&local) {
                 return Ok(VersionSent::Synced);
             }
-            let theirs = bucket.record.as_ref().map(|r| r.version);
-            let news = theirs.filter(|r| refused || *r > local.last_sync_base);
-            let knows_all = news.is_none() || self.log_is_as_sent(id).inspect_err(left_owed)?;
-            if let Some(theirs) = news.filter(|_| !knows_all) {
-                // A resolve starts with its base at its own number, which
-                // another host may have taken since.
-                local.last_sync_base = local.last_sync_base.min(theirs.saturating_sub(1));
-            } else if local.is_own_past_base(bucket.record.as_ref()) {
-                local.last_sync_base = local.version;
+            let saved = local.clone();
+            if let Some(theirs) = &bucket.record {
+                let another = theirs.machine_id != local.machine_id;
+                if another && (refused || theirs.version > local.last_sync_base) {
+                    met = true;
+                    local.unread = true;
+                    // A resolve starts with its base at its own number,
+                    // which another host may have taken since.
+                    let below = theirs.version.saturating_sub(1);
+                    local.last_sync_base = local.last_sync_base.min(below);
+                } else {
+                    local.recognize_own(Some(theirs));
+                }
+                local.version = local.version.max(theirs.version.saturating_add(1));
             }
-            let after_theirs = theirs.map(|r| r.saturating_add(1));
-            if let Some(raised) = after_theirs.filter(|n| *n > local.version) {
+            if local != saved {
                 // Owed before it is saved: a stop from here on leaves a
                 // record that nothing else would send.
                 if seen.is_none() {
                     seen = owed::mark_new(&dir, OwedClass::VersionRecord)?;
                 }
-                local.version = raised;
                 local.save(&path)?;
             }
+            // The note is this host's own and no part of what goes up.
             let mut version = local.clone();
             version.last_sync_base = version.version;
+            version.unread = false;
             let data = serde_json::to_vec_pretty(&version)?;
             match self.put_version_over(id, &key, &data, &bucket) {
                 Ok(()) => {
-                    let here = if knows_all { &version } else { &local };
+                    let has_unread = met || (local.unread && !chosen);
+                    let here = if has_unread { &local } else { &version };
                     here.save(&path).inspect_err(left_owed)?;
                     owed::confirm(&dir, OwedClass::VersionRecord, seen);
                     return Ok(VersionSent::Synced);
@@ -5470,24 +5446,6 @@ impl CloudBackend {
         }
         owed::mark_failed(&dir, OwedClass::VersionRecord);
         Ok(VersionSent::KeptChanging)
-    }
-
-    /// Take `local`'s version as its base when `remote`, the bucket's
-    /// record, is this host's own at that version and the bucket's log is
-    /// the one this host last sent: the bucket isn't ahead of this host
-    /// then. With another log there, another host has written since, and the
-    /// record reads as the conflict it is. `Err` when the bucket couldn't be
-    /// asked.
-    fn recognize_own(
-        &self,
-        id: &str,
-        local: &mut crate::session::version::SessionVersion,
-        remote: Option<&crate::session::version::SessionVersion>,
-    ) -> anyhow::Result<()> {
-        if local.is_own_past_base(remote) && self.log_is_as_sent(id)? {
-            local.last_sync_base = local.version;
-        }
-        Ok(())
     }
 
     /// PUT the version record `data` at `key` on the condition that the
@@ -5550,7 +5508,7 @@ impl CloudBackend {
         let path = self.local_version_path(id);
         let existing = SessionVersion::load(&path)?;
         let given_up = crate::session::store_context::push_given_up(id);
-        let mut remote = if given_up {
+        let remote = if given_up {
             None
         } else {
             match self.fetch_remote_version(id) {
@@ -5573,11 +5531,9 @@ impl CloudBackend {
                 local
             }
         };
-        // The write counted below still gets a number the bucket hasn't had.
-        if let Err(e) = self.recognize_own(id, &mut local, remote.as_ref()) {
-            self.withhold_pushes(id, &e, "the bucket's state log couldn't be checked");
-            remote = None;
-        }
+        // The bucket holds this host's own record at this version: a PUT
+        // went through and the local save after it didn't.
+        local.recognize_own(remote.as_ref());
         match check_sync(&local, remote.as_ref()) {
             SyncCheck::Safe => {}
             SyncCheck::RemoteNewer | SyncCheck::Conflict { .. } => {
@@ -5594,7 +5550,8 @@ impl CloudBackend {
                         local.version,
                         remote.version,
                         &local.machine_id,
-                        &remote.machine_id
+                        &remote.machine_id,
+                        local.unread
                     )
                 );
             }
@@ -6461,10 +6418,11 @@ impl CloudBackend {
             local.version += 1;
         }
         let remote = self.fetch_remote_version(id)?;
-        // An earlier flush of this batch may have got its record up and no
-        // answer: the bucket's is then this host's, and no conflict, unless
-        // another host wrote in the meantime.
-        self.recognize_own(id, &mut local, remote.as_ref())?;
+        // The bucket's record can be this host's own, from an earlier flush
+        // of this batch that got no answer. That is a conflict too: this
+        // flush would send the batch's keys again, and another host's value
+        // can be there by now with nothing to show for it, since every host
+        // sends its keys before its log.
         if let SyncCheck::Conflict {
             local_version,
             remote_version,
@@ -6478,7 +6436,8 @@ impl CloudBackend {
                     local_version,
                     remote_version,
                     &local_machine,
-                    &remote_machine
+                    &remote_machine,
+                    local.unread
                 )
             );
         }
@@ -12918,6 +12877,7 @@ mod tests {
             version,
             last_sync_base: 3,
             machine_id: "m".to_string(),
+            unread: false,
         };
         let owed_manifest = || {
             owed::owed(&dir)

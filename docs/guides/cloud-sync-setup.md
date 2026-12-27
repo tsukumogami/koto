@@ -548,7 +548,7 @@ koto session resolve <name> --keep remote  # download the bucket's version
 
 The resolve works from any directory on the host that holds the session's copy. It doesn't first push a batch that a failed push left open: `--keep local` uploads that batch's writes with the rest of the session, and `--keep remote` drops them.
 
-A host learns from the bucket's version number that another host wrote. A write that reaches the bucket late, because it was made with `--offline` or while the bucket couldn't be reached, raises that number past the bucket's when it goes up. So a host that hasn't read it gets the conflict at its next write instead of writing over it. If other hosts write the version record at the same moment, koto counts again, up to four times. After that the record stays owed and the command exits 3 with `push_owed`: what it wrote is in the bucket, but the number doesn't show it yet, and the next command that pushes sends it. If another host wrote in the meantime, that host then gets the conflict at its next write, and so does this one. A `koto session resolve` that ends this way while a failed push's batch is open has to be run again.
+A host learns from the bucket's version number that another host wrote. A write that reaches the bucket late, because it was made with `--offline` or while the bucket couldn't be reached, raises that number past the bucket's when it goes up. So a host that hasn't read it gets the conflict at its next write instead of writing over it. What this host meets when another one wrote first is [below](#when-a-late-write-went-up-after-another-machines). If other hosts write the version record at the same moment, koto counts again, up to four times. After that the record stays owed and the command exits 3 with `push_owed`: what it wrote is in the bucket, but the number doesn't show it yet, and the next command that pushes sends it. A `koto session resolve` that ends this way while a failed push's batch is open has to be run again.
 
 A version record in the bucket that doesn't parse says nothing about who wrote last, so no push writes over it. Commands exit 3 with `push_owed` and `koto session flush` as the `push_command`, but a flush can't clear this; the message on stderr names `koto session resolve <name>`, which replaces the record with either side.
 
@@ -563,6 +563,23 @@ session conflict: session 'review' has diverged between this host's log (14 even
 Resolve it with `koto session resolve` as above. A push that refuses this way after an append leaves the event in this host's log, and the command exits non-zero.
 
 Context keys are compared one at a time when they're read. When this host's copy of a key differs from the home's, the read keeps whichever is newer. Which one that is comes from the hash this host last synced for the key, kept beside the session in `cloud-ctx-synced.json` and never uploaded: a local copy still at that hash means the home moved on, and the home's copy is pulled; a home still at it means this host's copy moved on. Only a key that changed on both sides since, or that this host never synced with this home, falls back to the manifests' write times, which come from each host's clock. A read that keeps this host's copy, or finds a key the home's manifest doesn't list, pushes the copy and then says on stderr whether the push went up or failed, and why. A key the home lacks because another host removed it after this host synced it isn't pushed back.
+
+### When a late write went up after another machine's
+
+Say another machine wrote last, and this one then writes with `--offline` or during an outage. The late write still goes up, with the next command or with `koto session flush`. The flush exits 0, which only means that this machine owes the bucket nothing. This machine's next online write or tick exits 3 with `session_conflict`, and so does every one after it until `koto session resolve`. The same happens when another machine writes while a write or a resolve of this one is on its way. A machine that works on a session alone doesn't see it.
+
+```
+session conflict: another machine wrote to this session before a write of this machine had fully reached the bucket. koto stopped here so that nothing more is overwritten unnoticed. Of a context key that both wrote, the bucket has only the value that arrived last. The version numbers don't say which side is newer: local version 6 (machine a1b2c3), remote version 6 (machine a1b2c3)
+```
+
+The two numbers, and the two machines, can be the same here: the record in the bucket is then this machine's own, sent over the other's. Reading the other machine's values, before or after, doesn't prevent the conflict or clear it, since koto can't tell from the version record what was read. What to do:
+
+1. Run `koto context list <name>`, then `koto context get <name> <key>` for each key. That brings the other machine's values here. For a key both machines wrote, you get the value the bucket has now; the other one is gone from the bucket.
+2. If a key has the wrong one of two values, find the right one, for example on the machine that wrote it.
+3. Run `koto session resolve <name> --keep local`. This machine's copy, with what you just read, becomes the bucket's.
+4. If you had to correct a value, add that key again.
+
+`--keep remote` takes the bucket's copy instead and drops what only this machine has.
 
 ## Config reference
 

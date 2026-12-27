@@ -479,19 +479,32 @@ plain PUT and a warning, and so does a record the bucket lists and answers 404
 for. A record that doesn't parse is left alone by every push;
 `koto session resolve` replaces it.
 
-Three more things differ from the text above. This host's own record in the
+Four more things differ from the text above. This host's own record in the
 bucket is raised too, since a write window counts only its first write and two
 writes could share a number. The raised number is saved here, with the base it
-had, before the PUT, so a lost answer leaves a number this host can recognize.
-And the number sent becomes the base only when nothing in the bucket is news
-to this host. When the bucket's record is past the base, or changed under a
-try, that takes a listing: the state log there must still have the ETag it got
-when this host itself last sent it, which `cloud-sync.json` keeps apart from
-the ETag a pull notes. With another log there, an open window's flush ends in a
-`session conflict` and sends nothing. A record that is all this host owes goes
-up without becoming the base, so the other host sees this write and this
-host's next write meets the other's. An owed context key is still sent before
-any version check, as before.
+had, before the PUT, so a lost answer leaves a number that this host's next add
+or remove can recognize. The flush of an open window recognizes no record of
+its own: it would send the window's keys again, over whatever another host put
+there meanwhile, so it ends in a `session conflict` as before.
+
+And the number sent becomes the base only when no other host's write turned
+up. Another host's record above the base, or any that turned up during a try,
+is one this host may not have read. The number goes up over it all the same,
+so the other host sees this write. The base stays below, and this host's
+`version.json` says `unread`, a field that never goes into the bucket and that
+an older koto drops. While it stands, every check of the version against a
+record in the bucket is a `session conflict`, whatever the two numbers say:
+the bucket's record can be this host's own by then. Only a `koto session
+resolve` that got its record up clears it.
+
+The state log can't take the place of that field. An add sends its key, then
+the record, then the log; a window's flush sends its keys, then the log, then
+the record. So another host's key and record can be in the bucket while the log
+there is still this host's, and a log that did arrive says nothing about a key
+sent without one. The price is a conflict for a host that did read the other's
+write before its own late one went up. A write sent at once meets the same
+conflict. An owed context key is still sent before any version check, as
+before.
 
 ### Decision 6: Removal order and checks that couldn't finish
 
