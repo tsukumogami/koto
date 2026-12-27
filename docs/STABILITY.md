@@ -604,7 +604,7 @@ One JSON object, ended by a newline:
 | `session` | The session the change happened in, by `name` and `id`. On a `question` line, the session that raised the question or got the copy, whoever acted. No `id` means koto doesn't know it here |
 | `parent` | On a `session` line, the session it was linked to or moved under, by `name` |
 | `old_parent` | On a `session` line, the session it was unlinked from or moved away from, by `name` |
-| `from`, `to` | On a `question` line, the sessions the question was passed from and to, by `name`. On a line for a copy, `from` alone: the session the copy was carried up from |
+| `from`, `to` | On a `question` line, the sessions the question was passed from and to, by `name`. On a line for a copy, `from` alone: the session that handed the copy on, which is the one it was carried up from or the one a successor replaced |
 | `token` | Makes every line different from every other. It has no other meaning |
 
 `parent`, `old_parent`, `from` and `to` give a name and no `id`, since koto
@@ -660,6 +660,8 @@ These changes write no line:
   run and its children aside
 - `koto session replace`
 - a session, link or question this host pulled from the bucket or imported
+- a question's change taken back, or a copy of that, when koto can no longer
+  read the record that was taken back
 
 Neither does anything that isn't a change to a step, a session or a question: a
 judgment or another record that is no question, a context write or read, a

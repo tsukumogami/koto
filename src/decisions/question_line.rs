@@ -82,11 +82,13 @@ fn content_of(key: &str) -> Option<&str> {
 }
 
 /// The copy `bytes` was created in `receiver`: a line naming `receiver`, and
-/// for a carried copy the session it was carried up from.
+/// for a carried copy the session that handed it on: the one below, or the
+/// one `receiver` replaced.
 ///
-/// Under the cloud backend the copy is in the bucket alone, and the line
-/// follows it there: a read of the receiver's copies misses it until then,
-/// and nothing after it would say to look again.
+/// The copy is sent after the line of the change itself, so a program that
+/// reads the receiver on that line can miss it, and only this one says to look
+/// again. Under the cloud backend the copy is in the bucket alone, and the
+/// line follows it there.
 pub(super) fn copied(backend: &Backend, receiver: &Place, kind: Kind, bytes: &[u8]) {
     let (bundle, from) = match kind {
         Kind::Bundle => (parse_bundle(bytes), None),
@@ -116,8 +118,9 @@ fn changed_by(backend: &Backend, body: &DecisionBody, left: Option<&Recipient>) 
     }
     // A reversal doesn't say what it reverses, and it changes a question
     // when that is one or closed or moved one. The other line's ends would
-    // say nothing true of it. An original that can't be read leaves no line,
-    // since it could be no question at all.
+    // say nothing true of it. An original that can't be read leaves no line:
+    // it could be no question at all, and a record that is none must leave
+    // none.
     let target = body.target.as_ref()?;
     let original = |remote: bool| {
         super::read::read_session_with(backend, &target.name, remote)

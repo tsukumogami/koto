@@ -968,12 +968,19 @@ fn a_question_carried_to_a_successor_leaves_a_line_naming_both() {
     let id = h.raise("w", "lane");
     h.supersede("lane2", "lane");
     let carry = ["carry", "w", &id, "--in", "w", "--to", "session:lane2"];
+    let mut record = String::new();
     let added = h.added(|| {
-        h.decide(&[&carry[..], &["--reason", "r"]].concat());
+        record = id_of(&h.decide(&[&carry[..], &["--reason", "r"]].concat()));
     });
     let line = passed(h.named("w"), "lane", "lane2");
     assert_eq!(added[0], line, "{added:?}");
     assert!(!added[1..].contains(&line), "{added:?}");
+
+    // Taken back, the question is where it was, and the line names no pass.
+    let added = h.added(|| {
+        h.decide(&["reverse", "w", &record, "--in", "w", "--reason", "r"]);
+    });
+    assert_eq!(added[0], question(h.named("w")), "{added:?}");
 }
 
 #[test]
@@ -1128,6 +1135,7 @@ fn a_question_copied_to_a_successor_leaves_a_line_naming_it() {
         let added = questions(h.added(|| h.supersede("mid2", "mid")));
         let named: Vec<_> = added.iter().map(|l| &l["session"]).collect();
         assert_eq!(named, [&receiving(&h, "mid2")], "{added:?}");
+        assert_eq!(added[0]["from"], json!({"name": "mid"}), "{added:?}");
     }
 }
 
