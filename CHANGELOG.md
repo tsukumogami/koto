@@ -1030,6 +1030,18 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A parent no longer removes a running batch child that holds an open
+  question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
+  When a task that a running child waits on failed or was skipped, the
+  parent's next `koto next` replaced the child with a skip marker without
+  looking at what it held. An open question raised in it was gone, and nobody
+  was told. The parent now makes the check `koto session cleanup` makes. A
+  child that holds a question, an answer or a pass-up, or whose decisions
+  can't be read, keeps running, the tasks behind it stay blocked, and its
+  entry in `scheduler.materialized_children` has a new `kept` object that
+  names the question and says what frees the child. Every later `koto next`
+  of the parent checks again. `retry_failed` and the replacement of a skip
+  marker still don't check.
 - **A command that wrote nothing reports its own error, not another's push
   ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
   cloud backend, a command that failed before it wrote anything, such as a

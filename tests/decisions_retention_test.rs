@@ -23,7 +23,7 @@ mod prompt_fixture;
 
 use prompt_fixture as fx;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -3171,8 +3171,13 @@ impl Batch<'_> {
             .unwrap_or_else(|| panic!("{task} isn't listed: {tick:#}"))
     }
 
+    /// B's files, without the two in which the cloud backend notes when this
+    /// host last looked at the bucket: every tick of the parent writes them.
     fn files_of_b(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        snapshot_dir(&self.base.join("p.B"))
+        let mut files = snapshot_dir(&self.base.join("p.B"));
+        files.remove(Path::new("cloud-sync.json"));
+        files.remove(Path::new("cloud-check.json"));
+        files
     }
 
     /// Tick the parent and assert that it left B as it was, that B's entry
@@ -3181,10 +3186,16 @@ impl Batch<'_> {
     fn assert_b_kept(&self) -> Value {
         let before = self.files_of_b();
         let v = self.tick();
+        let after = self.files_of_b();
+        let changed: BTreeSet<&PathBuf> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|f| before.get(*f) != after.get(*f))
+            .collect();
         assert!(
-            self.files_of_b() == before,
+            changed.is_empty(),
             "a parent doesn't remove a child that holds an open question or anything else \
-             a person waits on, but this one removed or changed B: {v:#}"
+             a person waits on, but this one changed B's {changed:?}: {v:#}"
         );
         assert_eq!(v["state"], "plan", "{v:#}");
         assert_eq!(v["scheduler"]["spawned_this_tick"], json!([]), "{v:#}");

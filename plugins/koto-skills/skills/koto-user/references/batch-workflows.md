@@ -85,6 +85,15 @@ The canonical worker-dispatch filter:
 | `skipped` | Child terminal with `skipped_marker: true` (dependency failed). | always `false` (terminal) |
 | `spawn_failed` | Scheduler couldn't create the state file (compile error, collision, I/O). | always `false` |
 
+A `running` entry can carry a `kept` object. A task it waits on failed or was skipped, so the child would have been replaced with a skip marker, but it holds an open question, an answer or something koto can't read, and removing it would lose that:
+
+```json
+{"name": "coord.task-2", "task": "task-2", "outcome": "running", "state": "working", "waits_on": ["task-1"], "ready_to_drive": true,
+ "kept": {"code": "holds_question", "message": "child 'coord.task-2' keeps running and wasn't replaced with a skip marker, ...", "questions": [{"question": "<session id>/000000000002", "held": "raised"}]}}
+```
+
+The child needs no new worker. Read `kept.message`: it says what frees the child, for an open question its answer or its withdrawal. Until then the tasks behind the child stay `blocked` and the parent's gate keeps waiting. Every `koto next` of the parent checks again, and the entry has no `kept` once nothing holds the child. Don't remove the child with `koto session cleanup --force`: the question would be gone, and nobody is told.
+
 A `pending` or `blocked` child has no session yet, so `koto context add` against it exits 2 and stores nothing. To give a child input before it starts, put it in the task entry's `vars`, or store it on the parent and have the child read it with `koto context get <parent> <key>`. Once the child's `outcome` is `running`, `context add` works as it does for any session.
 
 ## `feedback.entries`: what happened to each submitted task

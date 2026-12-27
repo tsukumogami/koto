@@ -414,8 +414,21 @@ sweep of descendants keeps a child holding a person's verified answer, but
 it still removes a child holding the answer in effect, or a pass-up, for a
 question raised outside the parent's subtree, and that question then reads
 open again. Nor do these check for questions: the rollback that removes
-sessions koto has just created, the respawn of batch and retry children,
-and the removal of a migrated source.
+sessions koto has just created, `retry_failed` when it removes the children
+it runs again, the replacement of a batch child's skip marker once its task
+can run after all, and the removal of a migrated source.
+
+**A running batch child.** When a task a running child waits on fails or is
+skipped, the parent's next tick replaces the child with a skip marker. It
+first makes the check `koto session cleanup` makes (below), against the
+sessions on this host. A child that holds something, or whose decisions can't
+be read, keeps running and nothing of it changes; the tasks behind it stay
+blocked and the parent's gate keeps waiting. Its entry in
+`scheduler.materialized_children` then has a `kept` object that names the
+question and says what has to happen first. Every `koto next` of the parent
+checks again and replaces the child once nothing holds it. A child holding a
+person's verified answer stays until it finishes. A pin doesn't keep a
+running batch child.
 
 **Removing one by hand.** `koto session cleanup <name>` refuses a session an
 open question depends on: one that raised an open question, holds the answer
