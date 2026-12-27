@@ -1693,9 +1693,10 @@ pub struct AnswerArgs {
     pub prompt: Option<String>,
     /// The turn a person typed their answer in, as <harness session
     /// id>/<turn id>: the latest turn of this harness session's record,
-    /// typed by a person after the session's opening turn. Goes with
-    /// --by person:<handle>, --digest and one of --option or --words, and
-    /// only for a question open and waiting on that person
+    /// after its opening turn, typed by a person or, as the program hosting
+    /// the session states, sent by one. Goes with --by person:<handle>,
+    /// --digest and one of --option or --words, and only for a question open
+    /// and waiting on that person
     #[arg(long, value_name = "HARNESS/TURN", conflicts_with = "text")]
     pub typed: Option<String>,
     /// With --typed, the SHA-256 of the turn's typed text, as sha256:<hex>
@@ -1966,11 +1967,13 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // harness records on a turn it labels `sdk` (`typed::stated`). Any other
     // turn, and one that can't be found or read, gets this refusal, whichever
     // later check it would also fail. A stated turn goes on to those checks.
+    // The refusal's text doesn't name the statement: callers know this
+    // refusal, and it stays as it was before stated turns counted.
     //
-    // A turn labelled `typed` or `queued` stays refused even where its
-    // `origin` says a person: a prompt another program delivers into such a
-    // run (a retask, a resume) carries those labels too, so reading `origin`
-    // alone would take it for the person's reply.
+    // A turn labelled `typed`, `queued` or `suggestion_accepted` stays
+    // refused even where its `origin` says a person: a prompt another program
+    // delivers into such a run (a retask, a resume) carries a typed label
+    // too, so reading `origin` alone would take it for the person's reply.
     //
     // `CLAUDE_CODE_SESSION_ATTENDED=0` marks a background session, as shirabe
     // reads it, even where koto's run mode is unset and reads unknown. A

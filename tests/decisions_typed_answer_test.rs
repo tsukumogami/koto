@@ -956,7 +956,8 @@ fn an_unattended_run_refuses_a_typed_reply() {
 fn a_harness_session_marked_unattended_refuses_a_typed_reply() {
     // A dispatched worker with no KOTO_RUN_MODE reads koto's run mode as
     // unknown; the harness's own CLAUDE_CODE_SESSION_ATTENDED=0 still marks
-    // it as a background session, so no turn in it is the owner's reply.
+    // it as a background session, so no turn labelled typed in it is the
+    // owner's reply.
     let env = Env::new();
     let id = env.raise();
     install(&[env.header(&id)], &[turn("P2", 2, REPLY, typed_labels())]);

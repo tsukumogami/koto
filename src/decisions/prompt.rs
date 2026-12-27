@@ -23,8 +23,9 @@
 //! The record's format is observed, not a documented contract: the fields
 //! read here are listed in [`FIELDS_READ`], each with its path in a captured
 //! record, and a record in any other shape is refused rather than guessed
-//! at. No refusal message carries text from the record: each names the one
-//! check that failed and the pointer the caller handed in.
+//! at. No refusal message carries text from the record: each names the
+//! pointer the caller handed in and the one check that failed, or says that
+//! the prompt ended without an answer.
 
 use std::path::{Path, PathBuf};
 
@@ -57,7 +58,7 @@ pub const TAG_HEX: usize = 11;
 
 /// The record fields koto reads, as paths into a captured record: the call
 /// line first, then the result line. `[]` steps into an array; `{q}` is the
-/// answers map's key, the question text. A path marked optional may be
+/// question text, the key of the answers and annotations maps. A path marked optional may be
 /// absent from an accepted record.
 pub const FIELDS_READ: &[(&str, bool)] = &[
     ("call: type", false),
@@ -218,6 +219,7 @@ impl Check {
             Check::QuestionText => "the question text shown differs from the stored question",
             Check::Options => "the option labels shown differ from the stored question's",
             Check::Result => "the call's result did not come from the user's reply",
+            // `message` tells this one in its own words, so this isn't printed.
             Check::Unanswered => "the question prompt ended without an answer to this question",
             Check::Shape => "the record's shape is not recognized",
             Check::CallPositionReused => "an earlier answer already cites this call position",
