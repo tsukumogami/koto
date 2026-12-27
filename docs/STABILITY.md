@@ -666,14 +666,29 @@ is for a copy, or that this host doesn't hold the question. On a line for a copy
 any entries found are the receiver's own questions, not the copied one. A line
 without an `id` can't be looked up this way.
 
-After `koto init --replace-terminal` moves a run aside, a question that a session
-above had closed with `koto decisions moot`, `dismiss` or `inherit` can read as
-open again, a child's question included
-([koto#1405](https://github.com/tsukumogami/koto/issues/1405)).
-So before you ask anybody a question of a session that was moved aside, look at
-`koto decisions history <identity>`. It still lists the closing entry, now with
-`"counted": false`. An entry that never counted can look the same, so it tells you
-to check whether the question was closed, not that it was.
+After `koto init --replace-terminal` moves a run aside, a question that the run or
+a session below it raised can read in the wrong state, in both directions
+([koto#1405](https://github.com/tsukumogami/koto/issues/1405)):
+
+- A question that a session above had closed with `koto decisions moot`, `dismiss`,
+  `inherit` or `settle-on-intent` can read as open again.
+- An open question of a child can read as closed, once the new run starts a child
+  with the old child's name. A closing entry that didn't count before can count
+  then.
+
+So before you start a run again under its old name, run
+`koto decisions raised <name>` for the run and for every session below it, and note
+each question's `identity` and `state`. An open question still shows as open then.
+Afterwards the old names belong to the new sessions, if to any, and
+`koto decisions raised` under a moved session's new name can show the wrong state.
+
+`koto decisions history <identity>` shows which closing entries were written, by
+which session and when. If it lists one, it can't show after a move aside whether
+the question is open. koto works out `counted` again at each read, so an entry
+that counted can show `"counted": false`, and one that never counted can show
+`"counted": true`. If you have only the history, take a closing entry as a reason
+to check with whoever closed the question: before you ask anybody the question
+again, and before you treat it as closed.
 
 koto refuses to replace a session while a question it raised is open.
 `koto init --replace-terminal` refuses the same for the session it names, but
