@@ -126,9 +126,10 @@ Done.
 
 /// The step's action: its add is killed half way (`ulimit -f` counts blocks
 /// of 512 or 1,024 bytes, both below the new content's size), and the action
-/// goes on, and waits while the file `hold` is there.
+/// goes on, and waits while the file `hold` is there. The add's coverage
+/// profile goes nowhere, as in [`limit_file_size`].
 const ACT: &str = r#"
-(ulimit -c 0; ulimit -f 30; exec "$KOTO" context add s k.md --from-file new.txt)
+(ulimit -c 0; ulimit -f 30; LLVM_PROFILE_FILE=/dev/null exec "$KOTO" context add s k.md --from-file new.txt)
 echo $? >add-ended.tmp
 mv add-ended.tmp add-ended
 i=0
@@ -356,8 +357,13 @@ impl Fixture {
 }
 
 /// Run `cmd` with no file able to grow past [`ROOM`] bytes.
+///
+/// Under coverage, an instrumented koto writes its profile on exit. The
+/// limit would cut that file off too, and one corrupt profile fails the
+/// whole report's merge, so `cmd` sends its profile nowhere.
 fn limit_file_size(cmd: &mut std::process::Command, stop: Stop) {
     use std::os::unix::process::CommandExt;
+    cmd.env("LLVM_PROFILE_FILE", "/dev/null");
     let limit = libc::rlimit {
         rlim_cur: ROOM as libc::rlim_t,
         rlim_max: ROOM as libc::rlim_t,
