@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Checks that no older koto asks a classifier use that names a stability
-# level (DESIGN-usage-stability-levels.md), whatever its old setting says.
+# Checks on four older releases that koto asks no classifier use that names a
+# stability level (DESIGN-usage-stability-levels.md). The releases between
+# them aren't run.
 #
 #   KOTO_FLOOR_BIN=/abs/path/to/an/older/koto \
 #   KOTO_NEW_BIN=/abs/path/to/target/release/koto \
@@ -8,21 +9,21 @@
 #
 # KOTO_FLOOR_BIN is one of the releases in FLOOR_VERSIONS; the script asks it
 # which one it is. Every koto runs with a throwaway home, an invented key and
-# the address of the loopback stub (decider_stub.py). The stub logs each
-# request before it answers, a refused one too, so its log decides whether
-# anything was asked. It answers a question with its first value and a
+# the address of the loopback stub (decider_stub.py). The stub logs each POST
+# before it answers, a refused one too, so its log decides whether anything
+# was asked. It answers a question with its first value and a
 # criterion with "fail", both at 0.95.
 #
 # For every release, on KOTO_DECIDER=auto:
 #   - a template with a level on a question and one with a level on a
-#     criterion, for both levels, send no request. From 0.13.0 on, a question
-#     is refused with an error naming `stability`; 0.12.2 drops the block,
-#     compiles the template to the same path as without it, and lets the
-#     agent answer. From 0.59.1 on, a criterion is refused the same way. The
-#     two before it have no decider-check gate and refuse any template with
-#     one: 0.12.2 names the gate's type, 0.13.0 its key `criteria`.
-#   - a release that knows the setting sends one request for a question
-#     without a level.
+#     criterion, for both levels, send no request. 0.13.0, 0.59.1 and 0.63.0
+#     refuse a question with an error naming `stability`; 0.12.2 drops the
+#     block, compiles the template to the same path as without it, and lets
+#     the agent answer. 0.59.1 and 0.63.0 refuse a criterion the same way.
+#     0.12.2 and 0.13.0 have no decider-check gate and refuse any template
+#     with one: 0.12.2 names the gate's type, 0.13.0 its key `criteria`.
+#   - a question without a level gets one request from 0.13.0, 0.59.1 and
+#     0.63.0, and none from 0.12.2, which doesn't know the setting.
 #
 # For 0.59.1 and 0.63.0, on KOTO_DECIDER=auto and on shadow, with sessions
 # this branch's koto started:
@@ -36,9 +37,10 @@
 #   - `koto status` reports the state this branch's koto reports, before and
 #     after this branch's koto asked a stable question.
 #
-# Two controls keep an empty log from meaning a stub nobody reaches: this
+# Two more controls keep an empty log from meaning a stub nobody reaches: this
 # branch's koto sends one request for the stable question with only a key set,
-# and a request with a wrong key is logged as refused.
+# and a request with a wrong key is logged as refused. For 0.12.2 they are the
+# only ones; there the equal compile results show that the block is gone.
 #
 # COMPAT_MUTATION breaks things on purpose, to show the checks bite. See
 # mutations() for the list and for the message each has to end in. A template
@@ -118,8 +120,7 @@ for version in $FLOOR_VERSIONS; do
 done
 [ -n "$FLOOR" ] || fail "floor version: expected one of $FLOOR_VERSIONS, got '$floor_version'"
 
-# What each release does, read from its source; the checks below hold the
-# binary to it.
+# What each release does; the checks below hold the binary to it.
 #   QUESTION   refused, or dropped with the rest of the block
 #   CRITERION  the words its refusal has to hold
 #   KNOWS      whether it knows KOTO_DECIDER
@@ -194,7 +195,7 @@ echo "new koto: $new_version"
 
 # --- scratch space and the stub ----------------------------------------------
 
-SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/koto-compat-stability.XXXXXX")"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/koto-compat-levels.XXXXXX")"
 STUB_PID=""
 cleanup() {
   if [ -n "$STUB_PID" ]; then
@@ -270,10 +271,10 @@ expect_asked() {
   got="$(jq -r '.body | fromjson | .questions | keys | join(",")' "$REQUESTS")" \
     || fail "$label: a request's body can't be read"
   if grep -qF "$MARKER" "$REQUESTS" || [ "$got" != "${got//,/}" ]; then
-    fail "$label: a request holds more than the unnamed use: $(printf '%s' "$got" | tr '\n' ' ')"
+    fail "$label: a request holds more than the one use: $(printf '%s' "$got" | tr '\n' ' ')"
   fi
   [ "$got" = "$want" ] || fail "$label: expected requests for '$*', got '$(printf '%s' "$got" | tr '\n' ' ')'"
-  pass "$label: the bodies hold $(printf '%s\n' "$got" | tr '\n' ' ')and nothing of a use with a level"
+  pass "$label: each request holds one use alone: $(printf '%s' "$got" | tr '\n' ' ')"
 }
 
 # --- sessions ----------------------------------------------------------------
@@ -368,24 +369,34 @@ esac
 
 # --- the older koto gets a template with a level -----------------------------
 
+# expect_words LABEL WORDS: what koto printed to $SCRATCH/out holds WORDS. The
+# scratch path is taken out first, since a folder's name could hold them. koto
+# prints an error as a JSON string, where a quote is escaped.
+expect_words() {
+  local out
+  out="$(cat "$SCRATCH/out")"
+  out="${out//"$SCRATCH"/}"
+  case "${out//\\\"/\"}" in
+    *"$2"*) ;;
+    *) fail "$1: refused without naming '$2': $out" ;;
+  esac
+}
+
 # refused NAME WORDS: the older koto won't compile it or start a session on
-# it, says WORDS, and sends nothing.
+# it, says WORDS both times, and sends nothing.
 refused() {
   local name="$1" words="$2" out
   forget_requests
   if floor_koto template compile "$TPL_DIR/$name.md" >"$SCRATCH/out" 2>&1; then
     fail "$name: compiled, expected a refusal naming '$words'"
   fi
+  expect_words "$name" "$words"
   out="$(cat "$SCRATCH/out")"
-  # koto prints the error as a JSON string, where a quote is escaped.
-  case "${out//\\\"/\"}" in
-    *"$words"*) ;;
-    *) fail "$name: refused without naming '$words': $out" ;;
-  esac
-  if floor_koto init "refused-$name" --template "$TPL_DIR/$name.md" >/dev/null 2>&1; then
+  if floor_koto init "refused-$name" --template "$TPL_DIR/$name.md" >"$SCRATCH/out" 2>&1; then
     fail "$name: koto init started a session on it"
   fi
-  pass "$name: koto $FLOOR refuses it: $out"
+  expect_words "$name, koto init" "$words"
+  pass "$name: koto $FLOOR refuses it, koto init too: $out"
   expect_requests "$name" 0
 }
 
@@ -418,13 +429,15 @@ done
 
 # --- controls ----------------------------------------------------------------
 
+forget_requests
+out="$(floor_koto init unnamed --template "$TPL_DIR/question-unnamed.md" 2>&1)" \
+  || fail "unnamed question: koto init failed: $out"
+reaches "unnamed question" review floor next unnamed
 if [ "$KNOWS" = yes ]; then
-  forget_requests
-  out="$(floor_koto init unnamed --template "$TPL_DIR/question-unnamed.md" 2>&1)" \
-    || fail "unnamed question: koto init failed: $out"
-  reaches "unnamed question" review floor next unnamed
   expect_requests "unnamed question" 1
   expect_asked "unnamed question" verdict
+else
+  expect_requests "unnamed question" 0
 fi
 
 forget_requests
