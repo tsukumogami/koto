@@ -8082,7 +8082,7 @@ impl CloudBackend {
                 None => self.local.add(session, key, content),
             }
             .inspect_err(|e| {
-                if e.is::<crate::session::local::ContentNotStored>() {
+                if e.is::<crate::session::local::ContentNotStored>() || session_id_changed(e) {
                     take_back_own_write(&dir);
                 }
             })

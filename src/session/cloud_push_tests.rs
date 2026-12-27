@@ -971,6 +971,46 @@ fn a_key_that_clashes_with_a_folder_or_a_file_is_not_a_write() {
     assert_eq!(wrong, [], "noted as writes");
 }
 
+/// An add that finds another session under its name stores nothing and is no
+/// write. What this command stored before it stays one.
+#[test]
+fn an_add_refused_because_its_session_was_replaced_is_not_a_write() {
+    /// Give the log of `s` under `dir` the session id `id`.
+    fn set_id(dir: &Path, id: &str) {
+        let log = dir.join("s").join(state_file_name("s"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (header, events) = text.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["session_id"] = id.into();
+        std::fs::write(&log, format!("{header}\n{events}")).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for deferred in [false, true] {
+        for stored in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cloud, _s3) = noting(dir.path());
+            set_id(dir.path(), "first");
+            cloud.local().read_header("s").unwrap();
+            let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+            if stored == 1 {
+                cloud.add("s", "stored.md", b"x").unwrap();
+            }
+            set_id(dir.path(), "second");
+
+            let refused = cloud.add("s", "refused.md", b"x").expect_err("replaced");
+
+            assert!(session_id_changed(&refused), "{refused:#}");
+            let session = dir.path().join("s");
+            assert!(!session.join("ctx/refused.md").exists());
+            let noted = own_writes_for_test(&session).0;
+            if noted != stored {
+                wrong.push((deferred, stored, noted));
+            }
+        }
+    }
+    assert_eq!(wrong, [], "(deferred, stored before, noted)");
+}
+
 /// A decision is its record. The pointer that goes up ahead of an aimed one
 /// and the probe of conditional writes are not, and a record the bucket
 /// refused isn't there.
