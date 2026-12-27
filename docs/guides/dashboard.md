@@ -42,9 +42,10 @@ which keys exist only in the cloud (see "How it loads" for what that costs).
 
 The top block lists the session's state, directive, anchor (the directory it
 was created in), execution directory, store origin, intent, template, session
-id and creation time. A field the session doesn't record prints its name
-followed by a dash, for example `Intent: —`, so a missing value is never a
-blank. The directive is shown behind a gutter, up to four lines. A long value,
+id, creation time and machine. A field the session doesn't record prints its
+name followed by a dash, for example `Intent: —`, so a missing value is never a
+blank; a missing machine reads `Machine: unknown`.
+The directive is shown behind a gutter, up to four lines. A long value,
 such as a store path, wraps onto indented continuation lines instead of being
 cut at the pane edge; a value that would take more than six lines ends in
 `…[cut]`.
@@ -96,23 +97,34 @@ is cut with `…[cut]`. A migrated session has no key table.
 
 ### How it loads
 
-The tab does its reading on the dashboard's normal 50 ms tick, with no
-background thread. The snapshot of facts and key metadata loads when you enter
-the tab and again whenever the session's state file changes. A preview is one
-bounded read of the focused key, cached until you move to another key or the
-state file changes, so a session with thousands of keys doesn't slow the
-refresh loop. The key table builds rows only for the part on screen.
+The tab reads in the background, so a slow read never holds up the screen or
+your keys. While the tab is showing, it loads the facts and key metadata of the
+focused session, and loads them again whenever the session's state file
+changes. The preview is a second, bounded read of the focused key, kept until
+you move to another key or the state file changes, so a session with thousands
+of keys doesn't slow the refresh. The key table builds rows only for the part
+on screen.
+
+Until a session's first load is back, the tab says `Loading session`; until a
+preview is back, its pane says `loading`. When a session you're looking at
+changes, the tab keeps showing what it last read until the new load is back,
+and doesn't mark it as older. Reads run one at a time, so a slow one also
+delays the next session you open. Meanwhile you can move around, switch tabs or
+quit.
 
 The state file is the only trigger. Every koto command that writes a key also
 appends to the state file, so the tab normally keeps up; but a change made to
 the context store directly, outside koto, doesn't show until the session's
 next event.
 
-Because the reads are synchronous, a session on a hung network filesystem
-stalls the dashboard the same way the History tab would. The same holds for a
-cloud-backed session whose bucket is unreachable: the snapshot's manifest read
-runs on the dashboard's own loop, so the whole dashboard can stop responding
-for up to the storage client's request timeout each time the snapshot loads,
-and a failed read is not cached, so it is retried on the next load. Moving the
-snapshot off the UI loop and caching a failed manifest read is tracked in
+On a cloud-backed session, a load waits for the two remote reads. An unreachable
+bucket delays the tab's content until those requests time out. The tab then
+shows the local copy, without saying that `remote-only` keys may be missing.
+The migration check runs once per session while the dashboard is open, but a
+failed manifest read isn't remembered, so the session's next load waits for it
+again. Remembering it for a while is tracked in
 [koto#337](https://github.com/tsukumogami/koto/issues/337).
+
+The session list and the other tabs' data aren't read in the background: the
+dashboard reads them from local files on the loop that draws the screen, so a
+file system that hangs can still stall all of it.
