@@ -846,6 +846,52 @@ fn a_removal_without_room_for_the_manifest_changes_nothing() {
     assert_eq!(f.temporary_files(), Vec::<PathBuf>::new());
 }
 
+/// The same in a window, which has nothing to send for the key then: a
+/// value another host put there stays.
+#[test]
+fn a_windows_failed_removal_never_sends_the_older_copy_here() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    grow_the_manifest(&f);
+    f.s3().put(&f.ctx_key("k.md"), b"another host's value");
+    f.stopped(
+        Stop::NoRoom,
+        &["context", "remove", "s", "k.md"],
+        &[("KOTO_WRITE_WINDOW", "s")],
+    );
+    assert_eq!(shown(f.get("k.md")), OLD);
+    let out = f.ok(&["session", "flush", "s"]);
+    let said: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(said["flushed"], true, "{said}");
+    assert_eq!(shown(f.bucket_value("k.md")), "another host's value");
+}
+
+/// A failed removal takes back its own line only: what the window added
+/// before it still goes up.
+#[test]
+fn a_windows_failed_removal_keeps_what_the_window_added() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    std::fs::write(f.host.ws.join("small.txt"), "small and new").unwrap();
+    let args = ["context", "add", "s", "k.md", "--from-file", "small.txt"];
+    let mut add = f.command(&f.host, &args);
+    let added = add.env("KOTO_WRITE_WINDOW", "s").output().unwrap();
+    assert!(added.status.success(), "{}", describe(&added));
+    grow_the_manifest(&f);
+    let journal = f.session_dir().join("cloud-batch.jsonl");
+    let recorded = std::fs::read_to_string(&journal).unwrap();
+    assert!(recorded.contains("k.md"), "{recorded}");
+    f.stopped(
+        Stop::NoRoom,
+        &["context", "remove", "s", "k.md"],
+        &[("KOTO_WRITE_WINDOW", "s")],
+    );
+    assert_eq!(shown(f.get("k.md")), "small and new");
+    assert_eq!(std::fs::read_to_string(&journal).unwrap(), recorded);
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("k.md")), "small and new");
+}
+
 /// A failed add counts no write: the version record, which the next command
 /// compares with the bucket's, is as it was.
 #[test]
