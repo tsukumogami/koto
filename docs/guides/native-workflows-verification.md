@@ -109,7 +109,7 @@ On such a release this is what else covers them:
 | Directory; file shape: `workflowName` | the rendered smoke check: it shows that one entry is found and drawn |
 | Status words | the smoke check, for the one word its entry has; the others only as far as someone drives a session through them by hand |
 | The other file-shape fields | the four names below, if one is gone; otherwise only a look at the screen by hand |
-| Session variable | nothing automatic, and not the smoke check, which chooses the session's id itself and takes the directory from the hook; before each release someone looks inside a session whether it's set (`.claude/shirabe-extensions/release.md`), and step 1 of the manual check relies on it |
+| Session variable | nothing automatic, and not the smoke check, which chooses the session's id itself and takes the directory from the hook; before each release someone looks inside a session whether it's set and shaped like a session id, and the release waits if not (`.claude/shirabe-extensions/release.md`), and step 1 of the manual check relies on it |
 
 The smoke check is a maintainer's to run, and "Manual (live Claude Code TUI)"
 below is done by hand, so apart from those four names nothing automatic covers
