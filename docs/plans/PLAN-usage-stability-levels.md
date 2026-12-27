@@ -49,8 +49,9 @@ criterion. An experimental answer never acts at any point.
 
 **One part has a plan of its own.** Writing a trial's record into the session's
 log, in the same write as the tick's own event, isn't in this plan. It
-needs the first part of koto#1199, which is on `main` (koto#1366), and koto#1319,
-and it's planned once that is on `main` too. Until it's built, koto asks trials and keeps no record of them. So nothing with the
+builds on the first part of koto#1199 (koto#1366) and on koto#1319. Both are on
+`main` and merged into this branch, so it's planned next, against that code. Until
+it's built, koto asks trials and keeps no record of them. So nothing with the
 `experimental` setting can be released without it, and step 14, the final sample
 run, waits for it. Both plans land in one pull request, which stays a draft until
 then.
@@ -305,6 +306,25 @@ which shows that a line goes into the local ledger only for a record that was
 written. The second plan replaces the method's body in the local and the cloud
 store, takes the variable out, and changes no caller. The same tests then have to
 pass without it.
+
+**Which log events count as a session's step.** Since koto#1319 a log line that
+says a session was started, moved or carried on also names the koto home it was
+written in, as `home_id` and `home_machine` beside `payload`. `is_step` in
+`src/engine/step_home.rs` lists those event types, and every other type is no
+step. This change adds no event type, so far or later. It changes or writes these:
+
+| Event | What this change does with it | A step? | Why |
+|---|---|---|---|
+| `decider_consulted` | names the level for each question; later also written for a trial | no | It records what the classifier was asked and said. The session stays where it is. |
+| `decider_checked` | names the level (step 6); later also written for a trial | no | It records a verdict on a criterion. Whether the run waits or moves is in the events that follow. |
+| `decider_fallback` | names the level (step 6) | no | It hands a criterion to the agent, and the state doesn't change. |
+| `decider_check_answered` | nothing; only its exported record gains the level | no | It's the agent's answer to a criterion. The move it allows is a `transitioned` event. |
+| `context_read` | nothing; later also written for what a trial read | no | It records that a key was read. |
+| `evidence_submitted` with the source `decider` | written for a stable answer that acts, and never for a trial | yes, as before | It's evidence, and the run is routed on it, whoever gave it. |
+
+So `is_step` stays as it is, and a trial never writes a step. The second plan
+judges any event it adds in the same way. A test that compares the logs of two
+koto homes leaves out `home_id` and `home_machine` and nothing else.
 
 **What moved to the second plan**, because nothing before it can show it:
 
