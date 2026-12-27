@@ -4,10 +4,11 @@
 //! The files in `tests/fixtures/classifier-log-v0.63.0/` hold one session:
 //! the classifier's answer to the question `verdict` may not act and the
 //! agent answers it, the criterion `wording` passes, and `reasons` gets no
-//! verdict, falls back to the agent and is passed by the agent. No release
-//! ran to make them. A later build wrote the session, and what 0.63.0 doesn't
-//! write was taken out; ids, names and figures are invented. `@ROOT@` stands
-//! for the test's own folder.
+//! verdict, falls back to the agent and is passed by the agent. The release
+//! 0.63.0 wrote them, on a made-up template and with a local stand-in for the
+//! classifier, whose answers and token counts are invented. Changed by hand
+//! are only the folders and the machine's name. `@ROOT@` stands for the test's
+//! own folder.
 //!
 //! The template's file name and the log's `template_hash` are the SHA-256 of
 //! the template's bytes, so it can't be edited or reformatted on its own. In
