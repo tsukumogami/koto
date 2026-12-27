@@ -1,9 +1,9 @@
 //! What the user's and the repository's settings let the classifier do,
 //! driven through the real `koto` binary against the `std::net` stand-in.
 //!
-//! docs/plans/PLAN-usage-stability-levels.md, steps 2 and 3: an old setting,
-//! a repository's file or a use without a level never lets more through than
-//! it did before, and someone whose key isn't used is told why.
+//! An old setting, a repository's file or a use without a level never lets
+//! more through than it did before, and someone whose key isn't used is told
+//! why.
 //!
 //! The repository's cargo settings force `KOTO_DECIDER=off` on every test,
 //! so the harness removes that variable and `KOTO_CLASSIFIER_STABILITY` from
@@ -1487,9 +1487,8 @@ fn past_every_use(
 }
 
 /// The fixtures that mix levels send the stable uses alone, and only on a
-/// setting that allows them. This says nothing of `experimental`, on which
-/// the questions left out here will be asked from step 8 of the plan on, and
-/// the criteria from step 9 on.
+/// setting that allows them. This asserts nothing on `experimental`, the
+/// setting meant for the uses left out here.
 #[test]
 fn a_fixture_with_a_stable_use_asks_that_use_alone() {
     for fixture in &LEVELLED {
