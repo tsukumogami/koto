@@ -10,8 +10,8 @@ workspace on this machine, and under the cloud backend those other machines
 pushed to the bucket too, each marked `@<machine>`. Each row shows the
 session's intent and current state. A narrow list leaves the state out, as it
 does beside the right pane on a terminal of 80 to 96 columns. An intent is
-whatever was written about the work. That matters on a shared screen, a screen share or a
-recording, where a launch shows all of it at once. See
+whatever was written about the work. That matters on a shared screen, a screen
+share or a recording, where a launch shows all of it at once. See
 [What the dashboard reads](cloud-sync-setup.md#what-the-dashboard-reads) for
 the remote rows. When a listing reaches one of the ceilings that section names,
 `koto dashboard --once` still exits 0, and only its `listing truncated` notice
