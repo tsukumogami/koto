@@ -1252,6 +1252,58 @@ const STABLE_FIXTURES: [&str; 2] = [
     "test/compat/fixtures-decider-checks/decider-units.md",
 ];
 
+/// A template of `test/compat/classifier-stability.sh` that holds a stable
+/// use, so it does send a request on the settings that allow stable ones.
+struct Levelled {
+    path: &'static str,
+    /// The stable uses, in the order a run asks them, each alone.
+    asked: &'static [&'static str],
+    /// The uses that are experimental or name no level.
+    left: &'static [&'static str],
+    /// The states that hold a use, with the agent's answer in each that waits
+    /// for one.
+    holding: &'static [(&'static str, Option<&'static str>)],
+    /// Where the run stops once it is past every use.
+    ends: &'static str,
+}
+
+const PROCEED: Option<&str> = Some(r#"{"verdict":"proceed"}"#);
+
+const LEVELLED: [Levelled; 4] = [
+    Levelled {
+        path: "test/compat/fixtures-classifier-stability/question.md",
+        asked: &["verdict"],
+        left: &[],
+        holding: &[("review", PROCEED)],
+        ends: "wrap",
+    },
+    Levelled {
+        path: "test/compat/fixtures-classifier-stability/check.md",
+        asked: &["reasons"],
+        left: &[],
+        holding: &[("work", None)],
+        ends: "done",
+    },
+    Levelled {
+        path: "test/compat/fixtures-classifier-stability/levelled.md",
+        asked: &["verdict", "reasons"],
+        left: &["size", "tone"],
+        holding: &[
+            ("review", PROCEED),
+            ("scope", Some(r#"{"size":"small"}"#)),
+            ("work", None),
+        ],
+        ends: "wrap",
+    },
+    Levelled {
+        path: "test/compat/fixtures-classifier-stability/mixed.md",
+        asked: &["reasons"],
+        left: &["urgency", "size", "links", "tone"],
+        holding: &[("scope", Some(r#"{"urgency":"high"}"#)), ("work", None)],
+        ends: "wrap",
+    },
+];
+
 const SHIPPED: &str = "plugins/koto-skills/skills/koto-author/koto-templates/koto-author.md";
 
 fn declares_a_use(text: &str) -> bool {
@@ -1297,10 +1349,13 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
     found.sort();
     let mut listed: Vec<&str> = UNLEVELLED.iter().map(|(p, ..)| *p).collect();
     listed.extend(STABLE_FIXTURES);
+    listed.extend(LEVELLED.iter().map(|l| l.path));
     listed.sort();
     assert_eq!(
         found, listed,
-        "a fixture with a classifier use isn't covered here"
+        "a fixture with a classifier use isn't covered here: decide whether it \
+         sends a request on any setting, then list it in UNLEVELLED if it \
+         doesn't, and in STABLE_FIXTURES or LEVELLED if a stable use of it does"
     );
 
     // The two stable ones ask on the settings that allow it, which is their
@@ -1309,11 +1364,7 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
     for path in STABLE_FIXTURES {
         let named = repo_file(path);
         assert!(named.contains("stability: stable"), "{path}");
-        let unnamed: String = named
-            .lines()
-            .filter(|l| l.trim() != "stability: stable")
-            .map(|l| format!("{l}\n"))
-            .collect();
+        let unnamed = without_stable(&named);
         assert!(!unnamed.contains("stability:"), "{path}");
         let started = |tpl: &str| {
             let h = started(tpl);
@@ -1383,6 +1434,111 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
         h.init_with(&["--var", "MODE=new"]);
         assert_eq!(state(&next(with_env(&h, env))), "compile_validation");
         assert_eq!(h.stub.request_count(), 0, "{SHIPPED}, {env:?}");
+    }
+}
+
+/// `tpl` without the level of its stable uses.
+fn without_stable(tpl: &str) -> String {
+    tpl.lines()
+        .filter(|l| l.trim() != "stability: stable")
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// Runs `tpl`, a copy of `fixture`, past its uses on `env`, the agent
+/// answering where the run waits for it. Returns what each request asked and
+/// the states the agent answered in.
+fn past_every_use(
+    fixture: &Levelled,
+    tpl: &str,
+    env: &str,
+    replies: &[&str],
+) -> (Vec<Vec<String>>, Vec<&'static str>) {
+    let case = format!("{}, {env:?}", fixture.path);
+    let h = Harness::new(tpl);
+    write_slice(&h);
+    for name in replies {
+        h.stub.push(answers(match *name {
+            "verdict" => choice("verdict", ("proceed", 0.96), "stop"),
+            check => json!({ check: graded("pass") }),
+        }));
+    }
+    h.init();
+    let mut out = next(with_env(&h, env));
+    let mut answered = Vec::new();
+    for (name, data) in fixture.holding {
+        let Some(data) = data.filter(|_| state(&out) == *name) else {
+            continue;
+        };
+        let mut cmd = with_env(&h, env);
+        cmd.args(["next", WF, "--no-cleanup", "--with-data", data]);
+        let ran = cmd.output().unwrap();
+        assert!(ran.status.success(), "{case}: {}", describe(&ran));
+        out = json_out(&ran);
+        answered.push(*name);
+    }
+    // A run that stopped early would ask nothing of the uses it never reached.
+    assert_eq!(state(&out), fixture.ends, "{case}: {out}");
+    let visited = visited(&h);
+    for (name, _) in fixture.holding {
+        assert!(visited.iter().any(|v| v == name), "{case}: {visited:?}");
+    }
+    (asked(&h), answered)
+}
+
+/// The fixtures that mix levels send the stable uses alone, and only on a
+/// setting that allows them. This says nothing of `experimental`, on which
+/// the questions left out here will be asked from step 8 of the plan on, and
+/// the criteria from step 9 on.
+#[test]
+fn a_fixture_with_a_stable_use_asks_that_use_alone() {
+    for fixture in &LEVELLED {
+        let path = fixture.path;
+        let tpl = repo_file(path);
+        let uses = tpl
+            .lines()
+            .filter(|l| l.trim() == "decider:" || l.trim().starts_with("rule_ref:"))
+            .count();
+        let levels = tpl.lines().filter(|l| l.trim() == "stability: stable");
+        assert_eq!(uses, fixture.asked.len() + fixture.left.len(), "{path}");
+        assert_eq!(levels.count(), fixture.asked.len(), "{path}");
+        for name in fixture.asked.iter().chain(fixture.left) {
+            let key = format!("{name}:");
+            assert!(tpl.lines().any(|l| l.trim() == key), "{path}: {name}");
+        }
+
+        // The states that wait for the agent when no answer acts, and those
+        // left once `verdict`, the one stable question, is answered.
+        let waits: Vec<&str> = fixture
+            .holding
+            .iter()
+            .filter(|(_, data)| data.is_some())
+            .map(|(name, _)| *name)
+            .collect();
+        let still: Vec<&str> = waits.iter().copied().filter(|s| *s != "review").collect();
+
+        for env in ["", "new=stable", "old=auto"] {
+            let (sent, answered) = past_every_use(fixture, &tpl, env, fixture.asked);
+            let each: Vec<Vec<&str>> = fixture.asked.iter().map(|n| vec![*n]).collect();
+            assert_eq!(sent, each, "{path}, {env:?}");
+            for name in fixture.left {
+                let was = sent.iter().flatten().any(|n| n == name);
+                assert!(!was, "{path}, {env:?}: {name} was sent");
+            }
+            assert_eq!(answered, still, "{path}, {env:?}");
+
+            let (sent, answered) = past_every_use(fixture, &without_stable(&tpl), env, &[]);
+            assert!(
+                sent.is_empty(),
+                "{path} with no stable use, {env:?}: {sent:?}"
+            );
+            assert_eq!(answered, waits, "{path} with no stable use, {env:?}");
+        }
+        for env in ["new=none", "old=off", "old=shadow"] {
+            let (sent, answered) = past_every_use(fixture, &tpl, env, &[]);
+            assert!(sent.is_empty(), "{path}, {env:?}: {sent:?}");
+            assert_eq!(answered, waits, "{path}, {env:?}");
+        }
     }
 }
 
