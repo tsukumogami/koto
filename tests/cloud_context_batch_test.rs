@@ -1804,6 +1804,115 @@ fn a_window_flush_leaves_an_owed_key_out_of_the_bucket_manifest() {
     assert!(owed_keys(&h).is_empty());
 }
 
+/// The bucket's log never names a key whose object can't go up yet, also
+/// when the key was added offline and a window's flush is the first push
+/// after it: with a key of its own in the window, and with only events.
+#[test]
+fn a_window_flush_holds_the_log_back_while_an_older_key_is_still_owed() {
+    for with_a_key in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3);
+        h.init("true");
+        std::fs::write(h.ws.join("a.txt"), "alpha").unwrap();
+        let add = ["--offline", "context", "add", NAME, "a.md", "--from-file"];
+        let out = h.koto(&[&add[..], &["a.txt"]].concat());
+        assert!(out.ok(), "add a.md offline: {}", out.describe());
+
+        s3.fail("PUT", &h.key("ctx/a.md"), 500);
+        let out = if with_a_key {
+            h.add_in_window("b.md", b"beta")
+        } else {
+            h.in_window(&["next", NAME])
+        };
+        assert!(out.ok(), "write in the window: {}", out.describe());
+        let log = h.key(&format!("koto-{NAME}.state.jsonl"));
+        let before = s3.object(&log);
+        let out = h.flush();
+        assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+        assert_eq!(out.json()["code"], "push_owed", "{}", out.describe());
+        assert!(owes_key(&out.json(), "a.md"), "{}", out.describe());
+        assert_remote_consistent(&s3, &h);
+        assert_eq!(s3.object(&log), before, "the log waits for a.md");
+
+        s3.clear_faults();
+        let out = h.flush();
+        assert!(out.ok(), "flush again: {}", out.describe());
+        let keys = assert_remote_consistent(&s3, &h);
+        assert!(keys.contains(&"a.md".to_string()), "{keys:?}");
+        assert_eq!(keys.contains(&"b.md".to_string()), with_a_key, "{keys:?}");
+        let sent = s3.object(&log).unwrap();
+        let kept = h.session_dir().join(format!("koto-{NAME}.state.jsonl"));
+        assert_eq!(sent, std::fs::read(kept).unwrap());
+    }
+}
+
+/// A key the bucket refuses for good doesn't hold a session up for ever:
+/// removing it here, or adding content the bucket takes, lets the next flush
+/// finish, and the later events reach the bucket. Until then the flush names
+/// the key. A writing command outside a window settles what is owed first
+/// and stops there, so either way goes through `--offline` or a window.
+#[test]
+fn a_key_the_bucket_refuses_for_good_can_be_removed_or_replaced() {
+    for remove in [true, false] {
+        for offline in [true, false] {
+            let case = format!("remove {remove}, offline {offline}");
+            let s3 = FakeS3::start(BUCKET);
+            let h = Host::new(&s3);
+            h.init("true");
+            s3.fail("PUT", &h.key("ctx/a.md"), 413);
+            let out = h.add("a.md", b"alpha");
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+            let out = h.add_in_window("b.md", b"beta");
+            assert!(out.ok(), "{case}: {}", out.describe());
+            let out = h.flush();
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+            assert!(out.stderr.contains("'a.md'"), "{case}: {}", out.describe());
+            assert!(owes_key(&out.json(), "a.md"), "{case}: {}", out.describe());
+
+            for args in [
+                &["context", "remove", NAME, "a.md"][..],
+                &["context", "add", NAME, "a.md", "--from-file", "a.txt"],
+            ] {
+                std::fs::write(h.ws.join("a.txt"), "small").unwrap();
+                let out = h.koto(args);
+                assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+                assert_eq!(out.json()["applied"], false, "{case}: {}", out.describe());
+                assert!(out.stderr.contains("'a.md'"), "{case}: {}", out.describe());
+            }
+
+            std::fs::write(h.ws.join("a.txt"), "small").unwrap();
+            let mut args = if remove {
+                vec!["context", "remove", NAME, "a.md"]
+            } else {
+                vec!["context", "add", NAME, "a.md", "--from-file", "a.txt"]
+            };
+            let out = if offline {
+                args.insert(0, "--offline");
+                h.koto(&args)
+            } else {
+                h.in_window(&args)
+            };
+            assert!(out.ok(), "{case}: {}", out.describe());
+            // The bucket takes the new content; the old is never sent again.
+            if !remove {
+                s3.clear_faults();
+            }
+            let out = h.flush();
+            assert!(out.ok(), "{case}: {}", out.describe());
+            assert!(owed_keys(&h).is_empty(), "{case}");
+            let keys = assert_remote_consistent(&s3, &h);
+            let want: &[&str] = if remove { &["b.md"] } else { &["a.md", "b.md"] };
+            assert_eq!(keys, want, "{case}");
+            let state = format!("koto-{NAME}.state.jsonl");
+            assert_eq!(
+                s3.object(&h.key(&state)),
+                std::fs::read(h.session_dir().join(&state)).ok(),
+                "{case}: the bucket has the whole log"
+            );
+        }
+    }
+}
+
 /// A window key whose own upload fails fails the flush, and the bucket's
 /// manifest doesn't name it; the next flush pushes it.
 #[test]

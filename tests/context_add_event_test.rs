@@ -192,11 +192,17 @@ impl Session {
 
 /// How many events of `log` add [`KEY`]; a line that doesn't parse is none.
 fn events(log: &[u8]) -> usize {
+    hashes(log).len()
+}
+
+/// The content hash of each event of `log` that adds [`KEY`], in order.
+fn hashes(log: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(log)
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|e| e["type"] == "context_added" && e["payload"]["key"] == KEY)
-        .count()
+        .map(|e| e["payload"]["hash"].as_str().unwrap().to_string())
+        .collect()
 }
 
 /// Run `cmd` with no file able to grow past `room` bytes; a write past it
@@ -490,4 +496,120 @@ fn an_add_whose_push_failed_is_applied_and_owed() {
     s.f.s3.clear_faults();
     s.ok(&["session", "flush", "s"]);
     assert_eq!(events(&s.f.bucket_log("s").unwrap()), 1);
+}
+
+/// The bucket refuses the content, or the list that names it, for a new key
+/// and for one that already has a value (koto#1369). The event is in this
+/// host's log all the same, both answers name the flush, and the flush
+/// finishes the add with that one event.
+#[test]
+fn an_add_whose_upload_was_refused_is_finished_by_the_flush_it_names() {
+    for replaces in [false, true] {
+        for (object, status) in [
+            ("ctx/mine.md", 500),
+            ("ctx/mine.md", 403),
+            ("ctx/manifest.json", 500),
+        ] {
+            let s = Session::new(Store::Cloud, replaces);
+            let before = events(&s.log());
+            s.f.s3.fail("PUT", &s.f.key("s", object), status);
+            let out = s.run(ADD, &[], None);
+            let text = format!("{object} {status}, replaces {replaces}: {}", describe(&out));
+
+            assert_eq!(out.status.code(), Some(3), "{text}");
+            let answer = only_object(&out);
+            assert_eq!(answer["code"], "push_owed", "{text}");
+            assert_eq!(answer["applied"], true, "{text}");
+            assert_eq!(answer["push_command"], "koto session flush s", "{text}");
+            assert_eq!(s.stored(), NEW, "{text}");
+            let logged = events(&s.log());
+            assert_eq!(logged, before + 1, "the event is never written: {text}");
+            // No event for content the bucket's list doesn't name.
+            assert_eq!(events(&s.f.bucket_log("s").unwrap()), before, "{text}");
+
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("`koto session flush s`"), "{text}");
+            assert!(!stderr.contains("run the command again"), "{text}");
+
+            s.f.s3.clear_faults();
+            s.ok(&["session", "flush", "s"]);
+            assert_eq!(
+                s.f.s3.object(&s.f.key("s", "ctx/mine.md")).as_deref(),
+                Some(NEW.as_bytes()),
+                "{text}"
+            );
+            assert_eq!(s.f.bucket_log("s").unwrap(), s.log(), "{text}");
+            assert_eq!(events(&s.log()), before + 1, "{text}");
+            assert_eq!(s.owed(), [], "{text}");
+        }
+    }
+}
+
+/// While the content still can't go up, no push sends the event ahead of it.
+#[test]
+fn a_flush_that_fails_again_keeps_the_event_of_a_refused_upload_here() {
+    let s = Session::new(Store::Cloud, false);
+    let sent = s.f.bucket_log("s").unwrap();
+    s.f.s3.fail("PUT", &s.f.key("s", "ctx/mine.md"), 500);
+    for args in [ADD, &["session", "flush", "s"], &["session", "flush", "s"]] {
+        let out = s.run(args, &[], None);
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        assert_eq!(events(&s.log()), 1, "{}", describe(&out));
+        assert_eq!(s.f.bucket_log("s").unwrap(), sent, "{}", describe(&out));
+    }
+}
+
+/// The same add once more before any flush, as the older advice had it. While
+/// the bucket still refuses the content, the second add writes nothing. Once
+/// it answers, that add is a write of its own and logs its own event, exactly
+/// as a repeat of an add that went through does: the log has one event for
+/// each add that was applied, and both name the content that is stored.
+#[test]
+fn the_same_add_again_before_the_flush_logs_like_any_repeated_add() {
+    let through = Session::new(Store::Cloud, false);
+    through.ok(ADD);
+    through.ok(ADD);
+    let repeated = hashes(&through.log());
+    assert_eq!(repeated.len(), 2);
+    assert_eq!(repeated[0], repeated[1]);
+
+    let s = Session::new(Store::Cloud, false);
+    s.f.s3.fail("PUT", &s.f.key("s", "ctx/mine.md"), 500);
+    let out = s.run(ADD, &[], None);
+    assert_eq!(only_object(&out)["applied"], true, "{}", describe(&out));
+    let after_first = s.log();
+    assert_eq!(events(&after_first), 1);
+
+    let out = s.run(ADD, &[], None);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert_eq!(only_object(&out)["applied"], false, "{}", describe(&out));
+    assert_eq!(s.log(), after_first, "{}", describe(&out));
+
+    s.f.s3.clear_faults();
+    s.ok(ADD);
+    assert_eq!(hashes(&s.log()), repeated);
+    assert_eq!(s.f.bucket_log("s").unwrap(), s.log());
+    assert_eq!(s.stored(), NEW);
+    assert_eq!(s.owed(), []);
+}
+
+/// The upload is refused and the log has no room for the event: nothing
+/// calls that applied, and the same add again writes the one event and sends
+/// the content.
+#[test]
+fn a_refused_upload_whose_event_does_not_fit_is_not_applied() {
+    let s = Session::new(Store::Cloud, false);
+    s.f.s3.fail("PUT", &s.f.key("s", "ctx/mine.md"), 500);
+    let out = s.add_with_room(0, &[]);
+    s.assert_event_missing(&out, "failed to write event to ");
+    assert_eq!(events(&s.log()), 0);
+    s.f.s3.clear_faults();
+    s.ok(ADD);
+    assert_eq!(events(&s.log()), 1);
+    assert_eq!(s.f.bucket_log("s").unwrap(), s.log());
+    assert_eq!(
+        s.f.s3.object(&s.f.key("s", "ctx/mine.md")).as_deref(),
+        Some(NEW.as_bytes())
+    );
+    assert_eq!(s.owed(), []);
 }

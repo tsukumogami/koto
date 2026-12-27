@@ -180,6 +180,7 @@ fn context_writes_fail_when_their_objects_fail() {
         vec![
             OwedObject::context(key),
             class(OwedClass::ContextManifest),
+            class(OwedClass::StateLog),
             class(OwedClass::VersionRecord),
         ]
     };
