@@ -1530,8 +1530,9 @@ fn a_resolve_during_another_hosts_write_doesnt_turn_the_version_back() {
 }
 
 /// Another host takes the very number a resolve of `b` was about to send, and
-/// the upload over it fails. An older koto on `b` then drops the note, so the
-/// numbers alone have to say that the other host wrote.
+/// the upload over it fails. With the note gone, as after an older koto that
+/// sent nothing, this koto still finds the other host's write in the numbers.
+/// An older koto itself isn't stopped by them, and isn't run here.
 #[test]
 fn a_failed_resolve_shows_another_hosts_write_without_the_note() {
     let hosts = Hosts::new();

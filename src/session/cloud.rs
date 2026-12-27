@@ -5435,9 +5435,10 @@ impl CloudBackend {
                     local.unread = true;
                     // A resolve starts with its base at its own number,
                     // which another host may have taken since. Here the note
-                    // says so. An older koto that drops the note finds it in
-                    // the numbers, as long as the bucket has the other
-                    // host's record.
+                    // says so. The numbers say so too, in case an older koto
+                    // dropped the note. They don't stop an older koto
+                    // itself: its next add sends the owed record first and
+                    // goes through.
                     let below = theirs.version.saturating_sub(1);
                     local.last_sync_base = local.last_sync_base.min(below);
                 } else if refused.is_none() {
