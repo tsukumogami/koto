@@ -330,9 +330,9 @@ jobs:
   # koto's macOS-only code (`cfg(target_os = "macos")`, and everything a Linux
   # build leaves out) compiles nowhere else before a release, so without this
   # job a pull request could break the macOS build and still pass. It also
-  # runs the host pool and background tests, whose process handling differs
-  # there; koto's other tests don't run on macOS. macos-latest is the runner
-  # release.yml builds the macOS binaries on.
+  # runs the host pool and background tests and those of a command's limit,
+  # whose process handling differs there; koto's other tests don't run on
+  # macOS. macos-latest is the runner release.yml builds the macOS binaries on.
   macos-build:
     name: macOS build and clippy
     runs-on: macos-latest
@@ -358,11 +358,11 @@ jobs:
         with:
           cargo-tools: cargo-nextest@0.9.150
 
-      # The seven targets that exercise pools and background actions. The tests
-      # among them that read /proc or need a child subreaper are compiled on
-      # Linux only.
+      # The seven targets that exercise pools and background actions, and the
+      # one about ending a command past its limit. The tests among them that
+      # read /proc or need a child subreaper are compiled on Linux only.
       - name: Host pool and background tests
-        run: cargo nextest run --locked --profile ci -p koto --test pool_skeleton --test pool_background --test pool_queue --test pool_crash --test pool_status --test pool_compat --test background_output
+        run: cargo nextest run --locked --profile ci -p koto --test pool_skeleton --test pool_background --test pool_queue --test pool_crash --test pool_status --test pool_compat --test background_output --test command_within_limit
 
       # The same command as the `clippy` entry of scripts/ci/static-checks.list,
       # which lints the Linux side; change both together.
