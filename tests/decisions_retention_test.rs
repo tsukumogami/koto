@@ -443,6 +443,17 @@ impl Env {
         out.json()["id"].as_str().unwrap().to_string()
     }
 
+    /// The person answers `q` through a program, by the first option of the
+    /// content [`Env::raise_for_person`] stored; the answer's id.
+    fn program_answer(&self, q: &Rec) -> String {
+        let (_, labels) = fx::shown(&fx::lines("accepted"), 1);
+        let args = ["decisions", "answer", &q.session, &q.id];
+        let person = ["--by", "person:owner", "--program", "owner-app"];
+        let option = ["--option", &labels[0]];
+        let out = self.ok(&[&args[..], &person, &option].concat());
+        out.json()["id"].as_str().unwrap().to_string()
+    }
+
     /// `q`'s raiser withdraws it, recorded in `in_session`.
     fn withdraw(&self, q: &Rec, in_session: &str, reason: &str) {
         self.ok(&[
@@ -3234,6 +3245,17 @@ impl Batch<'_> {
             "{v:#}"
         );
     }
+
+    /// End B well and assert that the parent didn't replace it, and that C
+    /// runs after it.
+    fn assert_b_finishes(&self) {
+        self.drive("B", "done");
+        let v = self.tick();
+        let b = self.entry(&v, "B");
+        assert_eq!(b["outcome"], "success", "{b:#}");
+        assert!(b.get("kept").is_none(), "{b:#}");
+        assert_eq!(self.entry(&v, "C")["outcome"], "running", "{v:#}");
+    }
 }
 
 /// `kept`'s message names the question and says what ends the hold.
@@ -3288,14 +3310,35 @@ fn a_running_batch_child_holding_the_persons_answer_stays_until_it_finishes() {
     let answer = answer_identity(&env, "p.B", &answer);
     assert_eq!(kept["questions"], json!([person_hold(&q, &answer)]));
     assert_message_names(&kept, &q.identity(), "until the child finishes");
+    batch.assert_b_finishes();
+}
 
-    // B finishes: it isn't replaced, and C runs after it.
-    batch.drive("B", "done");
-    let v = batch.tick();
-    let b = batch.entry(&v, "B");
-    assert_eq!(b["outcome"], "success", "{b:#}");
-    assert!(b.get("kept").is_none(), "{b:#}");
-    assert_eq!(batch.entry(&v, "C")["outcome"], "running", "{v:#}");
+/// An answer entered through a program is recorded in the session that asked,
+/// so answering B's question that way doesn't free B, as its message says
+/// before.
+#[test]
+fn a_running_batch_child_answered_through_a_program_stays_until_it_finishes() {
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    let (q, _) = env.raise_for_person("p.B", "q1", "person:owner");
+    batch.fail_a_again();
+    let kept = batch.assert_b_kept();
+    assert_eq!(kept["questions"][0]["held"], "raised", "{kept:#}");
+    assert_message_names(
+        &kept,
+        &q.identity(),
+        "If a person's answer is recorded in the child itself, as one entered through a \
+         program is, the child stays until it finishes",
+    );
+
+    let answer = env.program_answer(&q);
+    assert_eq!(identities(&env.open("owner")), Vec::<String>::new());
+    let kept = batch.assert_b_kept();
+    let answer = answer_identity(&env, "p.B", &answer);
+    assert_eq!(kept["questions"], json!([person_hold(&q, &answer)]));
+    assert_message_names(&kept, &q.identity(), "It stays until the child finishes");
+    batch.assert_b_finishes();
 }
 
 #[test]

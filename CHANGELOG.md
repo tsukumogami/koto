@@ -1040,8 +1040,8 @@ to `0.9.x`).
   can't be read, keeps running, the tasks behind it stay blocked, and its
   entry in `scheduler.materialized_children` has a new `kept` object that
   names the question and says what frees the child. Every later `koto next`
-  of the parent checks again. `retry_failed` and the replacement of a skip
-  marker still don't check.
+  of the parent checks again. Replacing a skip marker, by `retry_failed` or
+  once its task can run after all, still doesn't check.
 - **A command that wrote nothing reports its own error, not another's push
   ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
   cloud backend, a command that failed before it wrote anything, such as a

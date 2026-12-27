@@ -1728,10 +1728,24 @@ fn kept_message(child: &str, orphans: &crate::decisions::questions::Orphans) -> 
     if orphans.copies.keeps() {
         once.push(orphans.copies.until(child));
     }
-    format!(
+    let mut text = format!(
         "{why}. Every koto next of the parent checks again, and the child can be replaced once {}",
         once.join(", and ")
-    )
+    );
+    // The two ways out above after which the child holds something else.
+    if of(&[Held::Raised]).is_some() {
+        text.push_str(
+            ". If a person's answer is recorded in the child itself, as one entered through a \
+             program is, the child stays until it finishes; keep driving it",
+        );
+    }
+    if !orphans.copies.orphaned.is_empty() {
+        text.push_str(
+            ". An item the child takes over is its own from then on, and the child stays until \
+             that item is closed",
+        );
+    }
+    text
 }
 
 /// Which shape to respawn a reclassified child into.
@@ -5222,6 +5236,13 @@ mod tests {
             assert!(text.starts_with("child 'p.B' keeps running"), "{text}");
             assert!(text.contains(ends), "{held:?}: {text}");
             assert!(!text.contains("--force"), "{text}");
+            // Only a question of the child's own can be answered in it.
+            assert_eq!(
+                text.contains("recorded in the child itself"),
+                held == Held::Raised,
+                "{held:?}: {text}"
+            );
+            assert!(!text.contains("takes over"), "{held:?}: {text}");
         }
         let text = kept_text(&[], &["the decisions of 'p.B' can't be read"]);
         assert!(
@@ -5245,7 +5266,9 @@ mod tests {
         assert!(
             text.ends_with(
                 "once a/1 and a/2 are answered or withdrawn, and the answer to b/1 is reversed or \
-                 the session that asked is removed, and those decisions can be read"
+                 the session that asked is removed, and those decisions can be read. If a person's \
+                 answer is recorded in the child itself, as one entered through a program is, the \
+                 child stays until it finishes; keep driving it"
             ),
             "{text}"
         );
@@ -5253,6 +5276,43 @@ mod tests {
         let text = kept_text(&[(Held::Raised, "a/1"), (Held::PersonAnswer, "b/1")], &[]);
         assert!(text.contains("until the child finishes"), "{text}");
         assert!(!text.contains("answered or withdrawn"), "{text}");
+    }
+
+    /// Taking over a removed child's item doesn't free the child: the item is
+    /// then its own open one.
+    #[test]
+    fn a_kept_childs_message_says_what_taking_over_an_item_does() {
+        use crate::decisions::children::orphaned::{HeldCopies, Orphaned};
+        use crate::decisions::questions::Orphans;
+        let copies = HeldCopies {
+            orphaned: vec![Orphaned {
+                identity: "gone/1".to_string(),
+                what: "question",
+                child: "p.B.x".to_string(),
+                child_prefix: String::new(),
+            }],
+            ..HeldCopies::EMPTY
+        };
+        let text = kept_message(
+            "p.B",
+            &Orphans {
+                copies,
+                ..Default::default()
+            },
+        );
+        assert!(
+            text.contains("koto decisions inherit gone/1 --in p.B")
+                && text.contains("koto decisions dismiss gone/1 --in p.B"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(
+                ". An item the child takes over is its own from then on, and the child stays until \
+                 that item is closed"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("recorded in the child itself"), "{text}");
     }
 
     #[test]
