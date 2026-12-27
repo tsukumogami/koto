@@ -8,10 +8,12 @@ Session. It needs a terminal at least 80 columns wide to show both panes.
 The dashboard gathers every workspace's sessions on one screen: those of every
 workspace on this machine, and under the cloud backend those other machines
 pushed to the bucket too, each marked `@<machine>`. Each row shows the
-session's intent and current state. A narrow list leaves the state out, as it
-does beside the right pane on a terminal of 80 to 96 columns. An intent is
-whatever was written about the work. That matters on a shared screen, a screen
-share or a recording, where a launch shows all of it at once. See
+session's intent and current state. A narrow list leaves the State column out,
+as it does beside the right pane on a terminal of 80 to 96 columns. A session
+without an intent is named after its template and state, so its state can still
+show there. An intent is whatever was written about the work. That matters on a
+shared screen, a screen share or a recording, where a launch shows all of it at
+once. See
 [What the dashboard reads](cloud-sync-setup.md#what-the-dashboard-reads) for
 the remote rows. When a listing reaches one of the ceilings that section names,
 `koto dashboard --once` still exits 0, and only its `listing truncated` notice
@@ -95,9 +97,9 @@ the tab shows whichever session is focused.
 
 ### Migrated sessions
 
-If the session was moved to another workspace, the tab shows the facts the
-local copy still has, except the state and the directive, which always show a
-dash. It also shows a banner:
+If the session was moved to another workspace, the tab shows the facts it can
+still read from the local copy, and a dash for the others. The state and the
+directive always show a dash. It also shows a banner:
 
 ```
 migrated to session "<target>" in workspace "<workspace>"
@@ -145,7 +147,7 @@ again. Remembering it for a while is tracked in
 
 The preview of a `remote-only` key can wait on the bucket too: its size and
 hash come from the remote manifest, which koto fetches first if it has no
-current copy saved. Meanwhile its pane says `loading`.
+current copy. Meanwhile its pane says `loading`.
 
 This machine's rows in the session list, and the other tabs' data, aren't read
 in the background. The dashboard reads them from local files between two draws
