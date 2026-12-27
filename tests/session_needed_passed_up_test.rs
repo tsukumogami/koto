@@ -431,6 +431,7 @@ fn a_carry_that_cant_be_judged_doesnt_release_the_path() {
         finish(&env, "worker");
         (damaged, env, q)
     });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
     for (damaged, env, _) in &stores {
         assert_eq!(needed(env, "worker").0, 1, "{damaged}");
     }
@@ -520,6 +521,7 @@ fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
         finish(&env, "worker");
         (broken, env, q, old)
     });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
     for (broken, env, ..) in &stores {
         assert_eq!(needed(env, "worker").0, 1, "{broken}");
     }
@@ -703,6 +705,7 @@ fn a_carry_that_rests_on_a_successor_that_cant_be_read_doesnt_release_the_path()
         };
         files.iter().map(store).collect::<Vec<_>>()
     });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
     for (file, m) in stores.iter().flatten() {
         assert_eq!(needed(&m.env, "worker").0, 1, "{file} before");
     }
@@ -736,6 +739,7 @@ fn a_carry_that_rests_on_a_successor_counts_while_everything_reads() {
         m.answer_late();
         m
     });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
     for m in &stores {
         assert!(history_open(&m.env, &m.q), "{}", m.now);
         assert_eq!(needed(&m.env, "worker").0, 1, "{}", m.now);
@@ -2491,6 +2495,7 @@ fn an_unchecked_answer_leaves_a_copied_question_undecided() {
         let (first, q) = copy_settled_on_an_answer(&env, true);
         (how, env, first, q)
     });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
     for (how, env, _, q) in &stores {
         let (code, text) = needed(env, "boss");
         assert_eq!(code, 1, "{how}: {text}");

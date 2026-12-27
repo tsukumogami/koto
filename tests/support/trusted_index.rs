@@ -10,7 +10,12 @@
 //! [`build`] sleeps only until the store's youngest log is old enough. A test
 //! with several independent stores that sets all of them up before it asks
 //! about the first waits about once, and a change to a file that isn't a log
-//! needs no wait of its own.
+//! needs no wait of its own. That's why such a test takes each step for all
+//! its stores before the next step: in one loop per store the waits would add
+//! up again, with every test still passing.
+//!
+//! `koto session path-index status` counts the sessions without a witness but
+//! names none, so [`build`] reads the index's rows itself.
 //!
 //! Include it beside `question_env.rs`:
 //!
@@ -27,9 +32,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::question_env::Env;
 use serde_json::Value;
 
-/// How old the youngest log is when the index is built: koto's two seconds,
-/// and a margin for a file system and a clock that don't tick alike.
-const OLD_ENOUGH: Duration = Duration::from_millis(2300);
+/// koto's `RACY_MARGIN_NS`, in milliseconds.
+const KOTO_MARGIN_MS: u64 = 2000;
+
+/// How old the youngest log is when the index is built: koto's margin, and
+/// some more for a file system and a clock that don't tick alike.
+const OLD_ENOUGH: Duration = Duration::from_millis(KOTO_MARGIN_MS + 300);
 
 /// What the index and a log are compared by: device, inode, change time in
 /// nanoseconds, and size.
@@ -60,7 +68,7 @@ pub fn build(env: &Env, envs: &[(&str, &str)], unvouched: &[&str]) {
             None => format!("{session}: its log is missing or can't be looked at"),
             Some(log) => {
                 let age = (started - log.2) / 1_000_000;
-                let why = if age < 2000 {
+                let why = if age < i128::from(KOTO_MARGIN_MS) {
                     "wasn't old enough to be vouched for"
                 } else {
                     "was old enough, but has no witness that matches it"
@@ -92,7 +100,7 @@ fn nanos(at: SystemTime) -> i128 {
 }
 
 /// The sessions in `store`, each with its log as it is now, or `None` when
-/// it has none.
+/// that can't be looked at.
 fn logs(store: &Path) -> BTreeMap<String, Option<Seen>> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(store).unwrap() {
