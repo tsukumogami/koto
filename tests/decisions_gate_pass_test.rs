@@ -346,3 +346,53 @@ fn disputes_and_with_data_choices_also_record_judgments_with_unchanged_output() 
     assert_eq!(judgments.len(), 2);
     assert!(judgments.iter().any(|j| j["subject"]["what"] == "retry"));
 }
+
+/// koto alone writes the surfaces `hosted` and `program`: every command that
+/// takes `--surface` refuses them, and writes nothing. (`koto decider answer`
+/// has its own test beside its harness.)
+#[test]
+fn no_command_takes_a_surface_only_koto_writes() {
+    let env = Env::new();
+    env.blocked("s");
+    let judged = [
+        "decisions",
+        "record",
+        "s",
+        "--kind",
+        "judgment",
+        "--outcome",
+        "settled",
+        "--subject",
+        "what=x",
+        "--by",
+        "session",
+    ];
+    let id = env.ok(&[HARNESS], &judged).json()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let commands = [
+        judged[..judged.len() - 2].to_vec(),
+        vec!["decisions", "reverse", "s", &id, "--in", "s"],
+        override_args("s"),
+        vec!["next", "s", "--to", "done", "--no-cleanup"],
+    ];
+    let log = std::fs::read(env.log_path("s")).unwrap();
+    let stored = files_in(&env.decision_dir("s"));
+    for command in commands {
+        for surface in ["hosted", "program"] {
+            let mut args = command.clone();
+            args.extend(["--by", "person:dana", "--surface", surface]);
+            let out = env.run(&[HARNESS], &args);
+            assert_eq!(out.code, 2, "{args:?}: {}", out.stdout);
+            assert!(
+                out.stdout
+                    .contains("--surface takes terminal, forge or relay"),
+                "{args:?}: {}",
+                out.stdout
+            );
+            assert_eq!(std::fs::read(env.log_path("s")).unwrap(), log, "{args:?}");
+            assert_eq!(files_in(&env.decision_dir("s")), stored, "{args:?}");
+        }
+    }
+}

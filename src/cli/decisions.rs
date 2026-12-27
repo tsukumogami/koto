@@ -1989,14 +1989,15 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
 
     let flags = Flags {
         by: args.by.clone(),
-        // A question prompt is shown in the harness's terminal.
+        // Where a person answers unless the harness's record, read below,
+        // shows a program hosting the session.
         surface: person.then(|| "terminal".to_string()),
         link: None,
         agent: args.agent.clone(),
         run_mode: args.run_mode.clone(),
     };
     let observed = Observed::from_env(backend);
-    let decider =
+    let mut decider =
         decider::resolve(&answerer, &flags, &observed).unwrap_or_else(|e| refuse(COMMAND, &e));
     if matches!(decider, decider::Decider::Check { .. }) {
         refuse(
@@ -2244,6 +2245,8 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         (!in_the_asker).then(read).flatten().and_then(|s| s.driver)
     };
 
+    // Whether the harness's record shows a program hosting the session.
+    let mut hosted = false;
     // A person's answer: check the prompt against the harness's record and
     // take the answer text from the call's result.
     let verified = pointer.as_ref().map(|pointer| {
@@ -2261,7 +2264,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         }
         let root = prompt::projects_root();
         let recorded = recorded_driver();
-        let text = prompt::verify(
+        let picked = prompt::verify(
             root.as_deref(),
             observed.harness.as_deref(),
             recorded.as_deref(),
@@ -2274,6 +2277,8 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             check_opened_for(backend, name, &pointer.harness, "prompt", &what)
                 .unwrap_or_else(|e| refuse(COMMAND, &e));
         }
+        hosted = picked.hosted;
+        let text = picked.text;
         if text.trim().is_empty() || text.len() > body::MAX_REASON_BYTES {
             refuse(
                 COMMAND,
@@ -2320,6 +2325,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             check_opened_for(backend, name, &t.harness, "typed", &what)
                 .unwrap_or_else(|e| refuse(COMMAND, &e));
         }
+        hosted = found.hosted;
         if typed::holds_secret(&found.text) {
             fail(typed::Check::Secret);
         }
@@ -2365,6 +2371,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         subject.insert("text".to_string(), serde_json::Value::String(text));
         Some(t.verified(&found))
     });
+    if hosted {
+        if let decider::Decider::Person { surface, .. } = &mut decider {
+            *surface = koto_session_reader::decisions::decider::HOSTED_SURFACE.to_string();
+        }
+    }
 
     // A person's answer to a need with options records the option it chose
     // and the meaning the need gives it, copied from the need: no flag sets

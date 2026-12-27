@@ -154,6 +154,7 @@ impl Host {
 /// the answering session's directory.
 struct Answer {
     id: String,
+    question: String,
     rel: PathBuf,
 }
 
@@ -161,6 +162,12 @@ struct Answer {
 /// install the accepted fixture as harness A's record and record a person's
 /// answer from the answerer citing it.
 fn record_verified_answer(host: &Host, ws: &Path) -> Answer {
+    record_verified_answer_after(host, ws, "")
+}
+
+/// [`record_verified_answer`], with `before` ahead of the card's lines in the
+/// record.
+fn record_verified_answer_after(host: &Host, ws: &Path, before: &str) -> Answer {
     for name in [RAISER, ANSWERER] {
         host.ok(ws, None, &["init", name, "--template", TEMPLATE_FILE]);
     }
@@ -235,7 +242,7 @@ fn record_verified_answer(host: &Host, ws: &Path) -> Answer {
     let header = written["prompt_header"].as_str().unwrap();
     fx::install(
         &fx::harness(),
-        &fx::render(&lines, &fx::harness(), &[header]),
+        &format!("{before}{}", fx::render(&lines, &fx::harness(), &[header])),
     );
     let pointer = format!("{}/{}/1", fx::harness(), fx::CALL);
     let answer = host.ok(
@@ -261,6 +268,7 @@ fn record_verified_answer(host: &Host, ws: &Path) -> Answer {
     assert_eq!(shown["decision"]["prompt"]["mark"]["source"], "observed");
     Answer {
         id,
+        question: answer["question"].as_str().unwrap().to_string(),
         rel: PathBuf::from("ctx/koto/aimed")
             .join(qsid)
             .join(answer["id"].as_str().unwrap()),
@@ -393,4 +401,59 @@ fn a_pulled_copy_reads_remote_and_the_recording_host_still_reads_verified() {
     let shown = first.ok(&ws, None, &["decisions", "show", ANSWERER, &answer.id]);
     assert_eq!(shown["reading"], "verified");
     assert_eq!(shown["decision"]["prompt"]["mark"]["value"], "verified");
+}
+
+/// An answer from a hosted session reads and closes on the recording host and
+/// in a second home that pulled both sessions exactly as one from a terminal.
+#[test]
+fn a_hosted_answer_reads_like_one_from_a_terminal_from_a_second_home() {
+    let reads = ["terminal", "hosted"].map(|surface| {
+        let _records = fx::Records::new();
+        let before = match surface {
+            "hosted" => format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "isSidechain": false,
+                    "sessionId": fx::harness(),
+                    "promptSource": "sdk",
+                    "message": {"role": "user", "content": "go on"},
+                })
+            ),
+            _ => String::new(),
+        };
+        let s3 = FakeS3::start(BUCKET);
+        let shared = tempfile::TempDir::new().unwrap();
+        let ws = workspace(shared.path().join("ws"));
+        let first = Host::new(&s3);
+        let answer = record_verified_answer_after(&first, &ws, &before);
+        let second = Host::new(&s3);
+        for name in [RAISER, ANSWERER] {
+            let pulled = second.run(&ws, None, &["session", "resolve", name, "--keep", "remote"]);
+            assert_eq!(pulled.code, Some(0), "{}\n{}", pulled.stdout, pulled.stderr);
+        }
+        [&first, &second].map(|host| {
+            let shown = host.ok(&ws, None, &["decisions", "show", ANSWERER, &answer.id]);
+            assert_eq!(shown["decision"]["decider"]["surface"], surface, "{shown}");
+            let history = host.ok(&ws, None, &["decisions", "history", &answer.question]);
+            let open = host.ok(&ws, None, &["decisions", "open", "--person", "owner"]);
+            serde_json::json!({
+                "reading": shown["reading"],
+                "open": history["open"],
+                "outcome": history["answer"]["outcome"],
+                "settled_by": history["answer"]["settled_by"],
+                "listed_open": open["questions"].as_array().unwrap().len(),
+            })
+        })
+    });
+    let [terminal, hosted] = reads;
+    assert_eq!(terminal[0]["reading"], "verified", "{}", terminal[0]);
+    assert_eq!(terminal[0]["open"], false, "{}", terminal[0]);
+    assert_eq!(terminal[0]["listed_open"], 0, "{}", terminal[0]);
+    assert_eq!(
+        terminal[1]["reading"], "a remote session's answer",
+        "{}",
+        terminal[1]
+    );
+    assert_eq!(hosted, terminal);
 }

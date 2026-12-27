@@ -1027,6 +1027,118 @@ fn a_reply_its_host_states_a_person_sent_is_recorded() {
     }
 }
 
+/// The stored surface follows the label of the reply's own message. The
+/// session's first message is labelled as typed in every row.
+#[test]
+fn a_reply_through_a_hosting_program_is_stored_as_hosted() {
+    for (source, surface) in [
+        (json!("sdk"), "hosted"),
+        (json!("typed"), "terminal"),
+        (json!("queued"), "terminal"),
+        (json!("suggestion_accepted"), "terminal"),
+        (Value::Null, "terminal"),
+    ] {
+        let env = Env::new();
+        let id = env.raise();
+        let reply = turn("P2", 2, REPLY, stated_with("promptSource", source.clone()));
+        install(&[env.header(&id)], &[reply]);
+        let out = pick(&env, &id, &[], &[]);
+        assert_eq!(out.code, 0, "{source}: {}", out.all());
+        let answer = out.json();
+        let decider = &answer["decision"]["decider"];
+        assert_eq!(decider["surface"], surface, "{source}");
+        let id = answer["id"].as_str().unwrap();
+        let shown = env.ok(&["decisions", "show", ANSWERER, id]).json();
+        assert_eq!(shown["decision"]["decider"], *decider, "{source}");
+    }
+}
+
+/// A person's decider as a koto that doesn't know the surface `hosted` reads
+/// it: the field is any string.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum DeciderBefore {
+    Person { surface: String },
+}
+
+/// Two answers in one store, one typed in a terminal and one handed in by the
+/// hosting program: every read says the same of both, an older koto reads the
+/// surface, and recording the second leaves the first as it was stored.
+#[test]
+fn a_hosted_answer_reads_counts_and_closes_like_one_from_a_terminal() {
+    let env = Env::new();
+    let (one, two) = (env.raise(), env.raise());
+    let headers = [env.header(&one), env.header(&two)];
+    // Every stored answer of the answering session, by file.
+    let stored = || {
+        let aimed = env.root.join("sessions").join(ANSWERER);
+        let mut files = std::collections::BTreeMap::new();
+        for raiser in std::fs::read_dir(aimed.join("ctx/koto/aimed")).unwrap() {
+            for file in std::fs::read_dir(raiser.unwrap().path()).unwrap() {
+                let path = file.unwrap().path();
+                files.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+        files
+    };
+    // What the reads say of `answer`, less its ids and times.
+    let read = |answer: &Value| {
+        let id = answer["id"].as_str().unwrap();
+        let shown = env.ok(&["decisions", "show", ANSWERER, id]).json();
+        let question = answer["question"].as_str().unwrap();
+        let history = env.ok(&["decisions", "history", question]).json();
+        assert_eq!(history["answer"]["id"], answer["id"], "{history}");
+        assert_eq!(history["open"], false, "{history}");
+        json!([
+            shown["reading"],
+            shown["evidence"],
+            history["answer"]["outcome"],
+            history["answer"]["settled_by"],
+            history["answer"]["reading"],
+        ])
+    };
+
+    assert_eq!(env.open_to_owner(), 2);
+    let typed = turn("P2", 2, REPLY, typed_labels());
+    install(&headers, &[typed]);
+    let out = pick(&env, &one, &[], &[]);
+    assert_eq!(out.code, 0, "{}", out.all());
+    let terminal = out.json();
+    assert_eq!(env.open_to_owner(), 1);
+    let before = stored();
+    assert_eq!(before.len(), 1, "{:?}", before.keys());
+
+    let hosted = turn("P3", 3, REPLY, stated_labels());
+    install(&headers, &[hosted]);
+    let out = env.answer(
+        &two,
+        "person:owner",
+        "P3",
+        &digest(REPLY),
+        &["--option", "Defer it"],
+    );
+    assert_eq!(out.code, 0, "{}", out.all());
+    let hosted = out.json();
+    assert_eq!(env.open_to_owner(), 0);
+
+    let after = stored();
+    assert_eq!(after.len(), 2, "{:?}", after.keys());
+    let (path, bytes) = before.iter().next().unwrap();
+    assert_eq!(&after[path], bytes, "the earlier answer changed");
+    let surfaces: Vec<String> = [&terminal, &hosted]
+        .map(|a| {
+            let id = a["id"].as_str().unwrap();
+            let (_, bytes) = after.iter().find(|(p, _)| p.ends_with(id)).unwrap();
+            let body: Value = serde_json::from_slice(bytes).unwrap();
+            let DeciderBefore::Person { surface } =
+                serde_json::from_value(body["decider"].clone()).unwrap();
+            surface
+        })
+        .to_vec();
+    assert_eq!(surfaces, ["terminal", "hosted"]);
+    assert_eq!(read(&hosted), read(&terminal));
+}
+
 #[test]
 fn a_hosted_reply_without_the_statement_is_refused() {
     for labels in [

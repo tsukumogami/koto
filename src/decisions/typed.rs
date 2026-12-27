@@ -47,20 +47,15 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 use super::prompt::{find_record, open_plain, MAX_RECORD_BYTES, MAX_RECORD_LINE_BYTES};
-use crate::transcript::{BoundedLines, LineError};
+use crate::transcript::{
+    source_hosted, BoundedLines, LineError, HOSTED_PROMPT_SOURCE, TYPED_PROMPT_SOURCES,
+};
 
 /// How long before the answering command the typed turn may have started.
 pub const TURN_WINDOW: Duration = Duration::from_secs(15 * 60);
 
 /// How far ahead of this host's clock the turn's time may sit.
 pub const CLOCK_SKEW: Duration = Duration::from_secs(60);
-
-/// The prompt sources a captured record shows on text a person entered:
-/// typed, typed while a turn ran, and an accepted suggestion.
-const TYPED_PROMPT_SOURCES: [&str; 3] = ["typed", "queued", "suggestion_accepted"];
-
-/// The prompt source of a message the program hosting the session handed in.
-const HOSTED_PROMPT_SOURCE: &str = "sdk";
 
 /// The turn labels a captured record shows on turns no person typed.
 const NOT_TYPED_TURN_ORIGINS: [&str; 4] = ["task_notification", "scheduled", "peer", "system"];
@@ -413,6 +408,8 @@ pub struct Found {
     pub text: String,
     /// The session's message the person replied to.
     pub replied: String,
+    /// Whether the program hosting the session handed the reply in.
+    pub hosted: bool,
 }
 
 /// Check `pointer` for a person's answer recorded by a command running in
@@ -503,6 +500,7 @@ pub fn verify(
         at: at.to_string(),
         text,
         replied: replied.clone(),
+        hosted: source_hosted(start) == Some(true),
     })
 }
 
