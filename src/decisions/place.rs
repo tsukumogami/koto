@@ -9,9 +9,10 @@
 //! The last step's line says which home that is. When it doesn't, because an
 //! older koto wrote it or its home had no usable id, an id on an earlier step
 //! is out of date and two older signs decide: the id of the machine that wrote
-//! the session's version record last, and the machine name in the log. After
-//! `koto session replace` only the first counts, since the log is a copy and
-//! names the machine of the session it replaced.
+//! the session's version record last, and the machine name in the log. After a
+//! `koto session replace` without an id neither counts until the next step: the
+//! log is a copy and names the machine of the session it replaced, and a
+//! machine that only adds a context key writes the version record too.
 //!
 //! This module only decides: it asks no store, and reads no file but for what
 //! this home is known by ([`ThisHome::now`]).
