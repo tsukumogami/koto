@@ -557,8 +557,8 @@ A failing veto criterion is also one of its gate's error rules, so the
 gate's `check_evaluated` that follows has a `check_rule` for it under the
 same `koto.rule.id`.
 
-A check runs on trial when its criterion is `experimental` and its verdict
-has no effect on the run. Should a record hold such a verdict, the thing to
+A criterion runs on trial when it is `experimental` and its verdict has no
+effect on the run. Should a record hold such a verdict, the thing to
 compare it with is what happened next in the run, not a decision of the agent:
 nobody asked the agent the same thing. That is weaker evidence than a
 question's, whose answer stands beside the agent's own.

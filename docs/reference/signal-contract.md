@@ -308,7 +308,7 @@ the authority a session was dispatched with, so a reader takes
 the decision record supplies it.
 
 A question's answer can be compared with a decision: the agent's own answer
-to the same question. A check runs on trial when its criterion is
+to the same question. A criterion runs on trial when it is
 `experimental` and its verdict has no effect on the run. Should a record hold
 such a verdict, no decision of the agent stands beside it, so it is compared
 with what happened next in the run. That is weaker evidence than a
