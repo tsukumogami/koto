@@ -923,13 +923,28 @@ fn a_question_taken_from_a_person_leaves_a_line_like_any_other() {
 #[test]
 fn a_question_passed_to_a_person_leaves_a_line_like_any_other() {
     let h = asker();
-    let id = h.raise_to_a_person("w");
-    let own = h.undecided("w", Some(&format!("w:{id}")));
-    let pass = ["readdress", "w", &id, "--in", "w", "--to", "person:other"];
-    let added = h.added(|| {
-        h.decide(&[&pass[..], &["--basis", &own]].concat());
-    });
-    assert_eq!(added, [question(h.named("w"))]);
+    let packet = h.content("the whole question");
+    let raising = Hosts::raising("w", "recipient=session:m", &["--subject", &packet]);
+    let id = id_of(&h.decide(&raising));
+    h.decide(&["content", "write", "w", &id, "--file", "content"]);
+    // From the session it waited on, and then from a person.
+    for (by, to) in [("m", "person:owner"), ("w", "person:other")] {
+        let own = h.undecided(by, Some(&format!("w:{id}")));
+        let added = h.added(|| {
+            h.decide(&[
+                "readdress",
+                "w",
+                &id,
+                "--in",
+                by,
+                "--to",
+                to,
+                "--basis",
+                &own,
+            ]);
+        });
+        assert_eq!(added, [question(h.named("w"))], "{to}");
+    }
 }
 
 #[test]
