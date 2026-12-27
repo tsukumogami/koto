@@ -16,9 +16,10 @@
 # nowhere in the executable any more, which fails (`gone` in the expectations
 # file). Nothing automatic covers the rest there.
 # scripts/smoke-native-workflows-render.sh, run by hand, shows only that one
-# entry with one status is drawn. A release that has source text and lacks a
-# name fails. The recorded release must have source text, so the run a pull
-# request makes always looks at every convention.
+# entry with one status is drawn, and never looks at the session variable. A
+# release that has source text and lacks a name fails. The recorded release must
+# have source text, so the run a pull request makes always looks at every
+# convention.
 #
 # The SDK version is the one whose `claudeCodeVersion` in the registry names
 # the release, and the downloaded package has to name the same one again.
@@ -249,7 +250,7 @@ scan() {
     echo "check-claude-code-conventions: $RELEASE_FILE records $what, which can't be checked in full; record a release whose every convention can be" >&2
     exit 3
   fi
-  warning="$what: a convention reported 'not checked' was not looked at, so this run says nothing about it. docs/guides/native-workflows-verification.md says what else covers it."
+  warning="$what: a convention reported 'not checked' was not looked at, so this run says nothing about it. For the /workflows conventions, scripts/smoke-native-workflows-render.sh stands in, for one entry with one status; nothing automatic stands in for the session variable. See docs/guides/native-workflows-verification.md."
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     echo "::warning title=Claude Code conventions not checked::$warning"
   else

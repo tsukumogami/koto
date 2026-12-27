@@ -97,9 +97,10 @@ time and holds none: the names are still in it, but away from the code that uses
 them, and one can be stored as part of a longer one, so finding a name proves
 nothing. The guard counts `=>{`, which minified source is full of. It takes 1,000
 or more as source text; 2.1.316 has 23,557 and 2.1.337 has 28,876, against 33 to
-45 in the compiled releases measured. Without source text, the file shape, the status words, the directory and the session
-variable are reported `not checked`, never `ok`, and the run ends with a warning
-and exit 0. In CI the warning is an annotation on the run's page.
+45 in the compiled releases measured. Without source text, the file shape, the
+status words, the directory and the session variable are reported `not checked`,
+never `ok`, and the run ends with a warning and exit 0. In CI the warning is an
+annotation on the run's page.
 
 On such a release this is what else covers them:
 
@@ -108,7 +109,7 @@ On such a release this is what else covers them:
 | Directory; file shape: `workflowName` | the rendered smoke check: it shows that one entry is found and drawn |
 | Status words | the smoke check, for the one word its entry has; the others only as far as someone drives a session through them by hand |
 | The other file-shape fields | the four names below, if one is gone; otherwise only a look at the screen by hand |
-| Session variable | only the manual check: its step 1 relies on the variable |
+| Session variable | nothing automatic, and not the smoke check, which chooses the session's id itself and takes the directory from the hook; only the manual check, whose step 1 relies on the variable |
 
 The smoke check is a maintainer's to run, and "Manual (live Claude Code TUI)"
 below is done by hand, so apart from those four names nothing automatic covers
