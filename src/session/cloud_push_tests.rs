@@ -1119,7 +1119,7 @@ fn the_version_record_of_an_unsent_write_is_not_a_write() {
     seed_session(dir.path(), id, None);
     seed_version(&cloud, id);
     forget_own_writes_for_test();
-    cloud.check_and_increment_version(id).unwrap();
+    cloud.count_version(id, &mut WriteMarks::default()).unwrap();
     let session = dir.path().join(id);
     assert!(owed::pending(&session, OwedClass::VersionRecord).is_some());
     assert_eq!(own_writes_for_test(&session), (0, false));

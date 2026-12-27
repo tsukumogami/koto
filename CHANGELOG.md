@@ -1046,6 +1046,21 @@ to `0.9.x`).
   that. A command that
   failed after it may have written still prints `push_owed`, and so does one
   that succeeded while another command's push is owed.
+- **A `koto context add` that is killed or runs out of disk keeps the old value
+  ([koto#375](https://github.com/tsukumogami/koto/issues/375)).** The add wrote
+  over the key's file in place, so one that stopped half way left the key empty
+  or cut short, and under the cloud backend the next push could put that in the
+  bucket, or delete a value another host had written. An ordinary `koto next`
+  whose action ran the add was affected too, not only a write window. The new
+  content now goes to a temporary file that replaces the old one whole, and an
+  add that fails takes back what it had recorded as owed. It exits 3 with its
+  own error and no longer advises a flush. `koto session resolve --keep remote`
+  and `koto config set` and `unset` replace their files the same way, and the
+  resolve refuses, writing nothing, when a context key changed on this host
+  while it read the bucket. A flush gets past half a line that a stopped write
+  left in a write window's record. An add takes up to about twice as long as
+  before on a local store, since it now flushes the content to disk once. After
+  a power loss the old value can come back.
 - **A push that keeps losing races is owed, not a conflict
   ([koto#1325](https://github.com/tsukumogami/koto/issues/1325)).** When the
   bucket's copy of the state log moved twice under one push, koto reported a

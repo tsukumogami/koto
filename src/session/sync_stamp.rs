@@ -83,7 +83,8 @@ pub const OWED_LOCK_FILE: &str = "cloud-ctx-owed.lock";
 /// The context keys this host holds whose object the bucket hasn't
 /// confirmed, each with the SHA-256 of the bytes owed. A key is marked
 /// before its local write on a push that goes up at once, and cleared once
-/// the bucket confirms that very copy, so neither a push from another
+/// the bucket confirms that very copy or the write fails with nothing
+/// stored ([`take_back_owed`]), so neither a push from another
 /// process between the write and the upload nor a process stopped during
 /// the upload can send a manifest naming an object the bucket lacks.
 ///
@@ -127,20 +128,52 @@ impl OwedKeys {
 /// directory is `dir` at `hash`. An error when the record can't be
 /// written, or `dir` doesn't exist: the write it precedes must not go on.
 ///
+/// Returns the hash the key was owed at before, for
+/// [`take_back_owed`] when that write fails.
+///
 /// The write is this process's own, and is noted as one
 /// ([`crate::session::store_context::note_own_write`]).
 /// [`mark_owed_for_push`] marks a key and notes nothing.
-pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<()> {
-    mark_owed_for_push(dir, key, hash)?;
+pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<String>> {
+    let before = mark_owed_for_push(dir, key, hash)?;
     crate::session::store_context::note_own_write(dir);
-    Ok(())
+    Ok(before)
 }
 
 /// [`mark_owed`] without noting a write: for the push of a copy this host
 /// already holds, and before a write that notes itself when it is made.
-pub fn mark_owed_for_push(dir: &Path, key: &str, hash: &str) -> anyhow::Result<()> {
+/// Returns the earlier hash too.
+pub fn mark_owed_for_push(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<String>> {
+    let mut before = None;
     change_owed(dir, |owed| {
-        owed.keys.insert(key.to_string(), hash.to_string());
+        before = owed.keys.insert(key.to_string(), hash.to_string());
+    })?;
+    Ok(before)
+}
+
+/// Undo [`mark_owed`] of `key` at `hash` after the write it preceded
+/// changed nothing: the key is owed as it was `before`, or not at all. An
+/// entry for another hash, which another writer made since, stays. One for
+/// the same hash can't be told apart, so the caller holds the session's
+/// version lock from the mark to here, as every context add does. A resolve
+/// marks a key whose upload failed without that lock; it fails then, naming
+/// the key, and stays to be run again.
+pub fn take_back_owed(
+    dir: &Path,
+    key: &str,
+    hash: &str,
+    before: Option<&str>,
+) -> anyhow::Result<()> {
+    if !dir.join(OWED_FILE).exists() {
+        return Ok(());
+    }
+    change_owed(dir, |owed| {
+        if owed.keys.get(key).is_some_and(|h| h == hash) {
+            match before {
+                Some(before) => owed.keys.insert(key.to_string(), before.to_string()),
+                None => owed.keys.remove(key),
+            };
+        }
     })
 }
 
@@ -528,7 +561,10 @@ fn write_replacing(dir: &Path, name: &str, bytes: &[u8]) {
         return;
     }
     let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, dir.join(name)).is_err() {
+    if std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, dir.join(name)))
+        .is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -536,10 +572,11 @@ fn write_replacing(dir: &Path, name: &str, bytes: &[u8]) {
 /// [`write_replacing`] for a file whose write must not fail silently.
 fn write_replacing_strictly(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, dir.join(name)))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 #[cfg(test)]

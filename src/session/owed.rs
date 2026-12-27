@@ -221,9 +221,6 @@ fn fresh_mark() -> u64 {
 /// recorded: a mark that fails stops the write, so there is none to note.
 /// [`mark_for_push`] marks a class and notes nothing.
 pub fn mark(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
-    if class == OwedClass::Context {
-        return Ok(());
-    }
     mark_for_push(dir, class)?;
     crate::session::store_context::note_own_write(dir);
     Ok(())
@@ -233,12 +230,25 @@ pub fn mark(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
 /// failed, for a push of what this host already holds, and before a write
 /// that notes itself when it is made.
 pub fn mark_for_push(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
+    mark_new(dir, class).map(|_| ())
+}
+
+/// [`mark_for_push`], returning the mark it made when `class` wasn't owed
+/// before, for a write that fails to take back with [`confirm`]: that leaves
+/// a mark another writer set after this one. `None` when the class was owed
+/// already, which a failed write changes nothing about.
+pub fn mark_new(dir: &Path, class: OwedClass) -> anyhow::Result<Option<u64>> {
     if class == OwedClass::Context {
-        return Ok(());
+        return Ok(None);
     }
+    let mut made = None;
     change(dir, |record| {
-        record.owed.insert(class, fresh_mark());
-    })
+        let mark = fresh_mark();
+        if record.owed.insert(class, mark).is_none() {
+            made = Some(mark);
+        }
+    })?;
+    Ok(made)
 }
 
 /// [`mark`] after a push that failed, which has its own error to report: a

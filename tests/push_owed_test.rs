@@ -1150,6 +1150,29 @@ fn a_refused_context_add_reports_its_own_error_not_another_writers_push() {
     assert_eq!(owed, others, "only the other writer owes anything");
 }
 
+/// An add whose content couldn't be put in place, here because a folder of
+/// keys has its name, gives that as its answer, and still says on stderr
+/// what another writer owes.
+#[test]
+fn a_context_add_that_stored_nothing_reports_its_own_error_and_what_is_owed() {
+    let f = Fixture::new();
+    f.init("s");
+    f.ok(&["context", "add", "s", "n/x.md", "--from-file", "note.txt"]);
+    let _other = OtherWriter::start(&f, "s");
+    let out = f.koto(&["context", "add", "s", "n", "--from-file", "note.txt"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert_failed_with(&out, "failed to write content file");
+    assert_eq!(only_object(&out)["command"], "context add");
+    assert_owed_line_last(&out, "s");
+    let dir = Fixture::session_dir_on(&f.host, "s");
+    assert_eq!(std::fs::read(dir.join("ctx/n/x.md")).unwrap(), b"note");
+    let mut owed = f.owed("s");
+    owed.sort();
+    let mut others = OtherWriter::owes();
+    others.sort();
+    assert_eq!(owed, others, "only the other writer owes anything");
+}
+
 /// The same for an add that waited out the state log's lock. The wait has
 /// no shorter setting, so this test takes its ten seconds.
 #[test]

@@ -29,6 +29,7 @@ use s3::error::S3Error;
 use s3::{Bucket, Region};
 
 use crate::config::CloudConfig;
+use crate::engine::atomic_fs::StagedFile;
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
@@ -5238,7 +5239,10 @@ impl CloudBackend {
     /// host's base is a conflict whether or not this host moved since: a
     /// push would write over what it lacks. A host with no local record
     /// takes the bucket's as its base.
-    pub fn check_and_increment_version(&self, id: &str) -> anyhow::Result<()> {
+    ///
+    /// `marks` notes what it changed here, for a write that fails to take
+    /// back ([`CloudBackend::take_back_marks`]).
+    fn count_version(&self, id: &str, marks: &mut WriteMarks) -> anyhow::Result<()> {
         use crate::session::version::{
             check_sync, conflict_message, get_or_create_machine_id, SessionVersion, SyncCheck,
         };
@@ -5258,6 +5262,7 @@ impl CloudBackend {
                 }
             }
         };
+        let recorded_before = existing.is_some();
         let mut local = match existing {
             Some(local) => local,
             None => {
@@ -5300,11 +5305,61 @@ impl CloudBackend {
         if crate::session::store_context::push_given_up(id) {
             // Nothing of this write is sent: the record that counts it is
             // owed with it, for the settle that pushes the write.
-            owed::mark_for_push(&self.local.session_dir(id), OwedClass::VersionRecord)?;
+            marks.version_record =
+                owed::mark_new(&self.local.session_dir(id), OwedClass::VersionRecord)?;
         }
+        let uncounted = recorded_before.then(|| local.clone());
         local.version += 1;
         local.save(&path)?;
+        marks.version = Some((uncounted, local));
         Ok(())
+    }
+
+    /// Undo what a context write of `key` recorded ahead of itself, once it
+    /// failed with its content not in place: this host then owes the bucket
+    /// what it owed before the write, and counts no write it didn't make.
+    /// The caller still holds the version lock the marks were made under.
+    /// Only the write's own marks go: one another writer set since stays,
+    /// and so does a version another one counted.
+    ///
+    /// A mark that can't be taken back is a warning. It costs a later push
+    /// of the copy held here, which is whole.
+    fn take_back_marks(&self, session: &str, key: &str, marks: &WriteMarks) {
+        use crate::session::version::SessionVersion;
+
+        let dir = self.local.session_dir(session);
+        let warn = |what: &str, e: anyhow::Error| {
+            eprintln!(
+                "warning: cloud sync: taking back {what} after a write that wasn't made \
+                 failed: {e:#}"
+            );
+        };
+        if let Some((hash, before)) = &marks.key {
+            if let Err(e) = sync_stamp::take_back_owed(&dir, key, hash, before.as_deref()) {
+                warn(&format!("the owed mark of '{key}'"), e);
+            }
+        }
+        owed::confirm(&dir, OwedClass::ContextManifest, marks.manifest);
+        if let Some((uncounted, counted)) = &marks.version {
+            let path = self.local_version_path(session);
+            let taken_back = SessionVersion::load(&path).and_then(|now| {
+                if now.as_ref() != Some(counted) {
+                    return Ok(());
+                }
+                match uncounted {
+                    Some(version) => version.save(&path),
+                    // This host had no record before the write: without one,
+                    // the next write starts from the bucket's again.
+                    None => std::fs::remove_file(&path)
+                        .with_context(|| format!("removing {}", path.display())),
+                }
+            });
+            if let Err(e) = taken_back {
+                warn("the version it counted", e);
+                return;
+            }
+        }
+        owed::confirm(&dir, OwedClass::VersionRecord, marks.version_record);
     }
 
     /// Treat what `id`'s bucket holds as unknown for the rest of this
@@ -5348,11 +5403,16 @@ impl CloudBackend {
     /// The version check before a write: a conflict, a bucket ahead of this
     /// host, or a version lock held past its wait refuses the write before
     /// it lands. A bucket whose record can't be read keeps the write here
-    /// with nothing sent ([`CloudBackend::check_and_increment_version`]).
+    /// with nothing sent ([`CloudBackend::count_version`]).
     /// Anything else that stops the check (the local record unreadable,
     /// say) is a warning and the write goes on.
     fn version_guard(&self, id: &str) -> anyhow::Result<()> {
-        if let Err(e) = self.check_and_increment_version(id) {
+        self.version_guard_noting(id, &mut WriteMarks::default())
+    }
+
+    /// [`CloudBackend::version_guard`], noting in `marks` what it changed.
+    fn version_guard_noting(&self, id: &str, marks: &mut WriteMarks) -> anyhow::Result<()> {
+        if let Err(e) = self.count_version(id, marks) {
             if is_hard_sync_error(&e)
                 || e.downcast_ref::<crate::session::version::VersionLocked>()
                     .is_some()
@@ -6071,12 +6131,20 @@ impl CloudBackend {
             local.save(&version_path)?;
         }
 
-        let manifest = self.local.read_manifest(id).unwrap_or_default();
+        // One that can't be read says nothing about which keys are here, so
+        // it stops the flush with the batch still open.
+        let manifest = self.local.read_manifest(id)?;
         // A continues relation whose pointer isn't confirmed stays out, as
         // the pin records do.
         let withheld = self.withheld_keys(id);
-        let (present, gone): (Vec<&String>, Vec<&String>) = pending
+        // The recorded keys the batch did write: one it only began to add,
+        // and that this host doesn't have, is left as the bucket has it.
+        let wrote: Vec<&String> = pending
             .keys
+            .iter()
+            .filter(|key| pending.wrote(key, manifest.keys.contains_key(key.as_str())))
+            .collect();
+        let (present, gone): (Vec<&String>, Vec<&String>) = wrote
             .iter()
             .filter(|key| !is_host_local_key(key) && !withheld.contains(key))
             .partition(|key| manifest.keys.contains_key(key.as_str()));
@@ -6091,7 +6159,7 @@ impl CloudBackend {
             self.put_object(&ctx_key(key), &data)?;
             sync_stamp::clear_owed(&session_dir, key, &sync_stamp::sha256_hex(&data))
         })?;
-        if !pending.keys.is_empty() {
+        if !wrote.is_empty() {
             // The objects of keys owed from earlier pushes go first, and the
             // manifest leaves out any still owed (koto#646); those are
             // warnings, since this window's own keys all went up.
@@ -6143,6 +6211,33 @@ impl CloudBackend {
         self.delete_object(&self.batch_marker_key(id))
             .with_context(|| format!("deleting the batch-open marker of '{}'", id))?;
         journal.close(&lock)
+    }
+
+    /// Record a removal of `key` that isn't deferred in a batch that
+    /// couldn't be flushed before it, when the batch has a line for `key`,
+    /// also one of an add that was killed before it stored anything. Without
+    /// the removal's line the key would count as an add that was never made:
+    /// a read here would fetch it again, and the flush would leave its
+    /// object in the bucket. A key the batch has no line for isn't its
+    /// flush's business, and gets none.
+    fn note_removal_in_open_batch(&self, id: &str, key: &str) -> anyhow::Result<()> {
+        let journal = self.journal(id);
+        if !journal.is_open() {
+            return Ok(());
+        }
+        let Some(lock) = journal.lock()? else {
+            return Ok(());
+        };
+        // Another process may have flushed it while this one waited.
+        if journal.pending()?.is_some_and(|p| p.keys.contains(key)) {
+            journal.record(
+                &lock,
+                &batch::Op::Remove {
+                    key: key.to_string(),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Before a write that pushes at once: flush a batch another process
@@ -6205,6 +6300,14 @@ impl CloudBackend {
                 None
             }
         }
+    }
+
+    /// Whether an open batch wrote `key` of `session`, so that the local copy
+    /// answers a read of it ([`CloudBackend::pending_keys`]). A key whose add
+    /// stopped before it was made is read from the bucket like any other.
+    fn batch_wrote(&self, session: &str, key: &str) -> bool {
+        self.pending_keys(session)
+            .is_some_and(|pending| pending.wrote(key, self.local.meta(session, key).is_some()))
     }
 
     /// Resolve a version conflict by keeping local or remote state.
@@ -6481,14 +6584,20 @@ impl CloudBackend {
         }
     }
 
-    /// Overwrite the local state file with the given bytes, creating
-    /// the session directory if needed.
+    /// Replace the local state file with the given bytes, whole or not at
+    /// all and under its append lock, creating the session directory if
+    /// needed. A line appended since the caller read the log is lost: it
+    /// isn't read again here.
     fn write_local_state_bytes(&self, id: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        use crate::engine::persistence::{
+            replace_log_bytes, with_log_replace_lock, LOG_REPLACE_LOCK_WAIT,
+        };
         let dir = self.local.session_dir(id);
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(state_file_name(id));
-        std::fs::write(&path, bytes)?;
-        Ok(())
+        with_log_replace_lock(&path, LOG_REPLACE_LOCK_WAIT, || {
+            replace_log_bytes(&path, bytes)
+        })
     }
 
     /// PUT the local state file to S3. Unlike `sync_push_state` this
@@ -6607,7 +6716,7 @@ impl CloudBackend {
                     let why = without_url_userinfo(&e.to_string());
                     Err(
                         match sync_stamp::mark_owed_for_push(&session_dir, name, &hash) {
-                            Ok(()) => anyhow::anyhow!("{why}"),
+                            Ok(_) => anyhow::anyhow!("{why}"),
                             Err(m) => {
                                 anyhow::anyhow!(
                                     "{why}; recording the key as owed failed too: {m:#}"
@@ -6679,9 +6788,11 @@ impl CloudBackend {
     /// and when any did the pull returns [`ObjectsNotMoved`] naming them
     /// with this host's copy untouched. Skipping one silently would leave
     /// a copy that reads as the bucket's while missing part of it, and the
-    /// resolve that follows would record it settled.
+    /// resolve that follows would record it settled. A context write made
+    /// here during the fetch refuses the pull too, with nothing written.
     fn force_pull_session(&self, id: &str) -> anyhow::Result<()> {
         let session_dir = self.local.session_dir(id);
+        let manifest_before = self.local.manifest_bytes(id)?;
         let mut failed: Vec<String> = Vec::new();
 
         let state_key = self.state_key(id);
@@ -6742,52 +6853,76 @@ impl CloudBackend {
             placed.push((path, key, data));
         }
 
-        std::fs::create_dir_all(&session_dir)?;
-        if let Some(bytes) = state {
-            let state_path = session_dir.join(state_file_name(id));
-            // Under the log's append lock, replaced by temp file and
-            // rename, as `sync_pull_state` replaces it (koto#239).
-            crate::engine::persistence::with_log_replace_lock(
-                &state_path,
-                crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
-                || {
-                    refuse_cross_import_pull(id, &state_path, &bytes)?;
-                    crate::engine::persistence::replace_log_bytes(&state_path, &bytes)
-                },
-            )?;
-        }
+        // The manifest lock and then the log's append lock, the order every
+        // context write takes them in. No request is made under either.
+        self.local.with_manifest_lock(id, || {
+            // A context write that landed while the bucket was read isn't in
+            // what was fetched, and would be lost under it.
+            anyhow::ensure!(
+                self.local.manifest_bytes(id)? == manifest_before,
+                "the context of session '{id}' changed on this host while the bucket's copy was \
+                 fetched; nothing was written. Running the command again replaces that change \
+                 too: save its value first if you need it"
+            );
+            if let Some(bytes) = state {
+                let state_path = session_dir.join(state_file_name(id));
+                // Under the log's append lock, replaced by temp file and
+                // rename, as `sync_pull_state` replaces it (koto#239).
+                crate::engine::persistence::with_log_replace_lock(
+                    &state_path,
+                    crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
+                    || {
+                        refuse_cross_import_pull(id, &state_path, &bytes)?;
+                        crate::engine::persistence::replace_log_bytes(&state_path, &bytes)
+                    },
+                )?;
+            }
 
-        let kept: Vec<(String, crate::session::context::KeyMeta)> = self
-            .local
-            .read_manifest(id)
-            .map(|m| {
-                m.keys
-                    .into_iter()
-                    .filter(|(key, _)| is_host_local_key(key))
-                    .collect()
-            })
-            .unwrap_or_default();
-        std::fs::create_dir_all(&ctx_dir)?;
-        // The path index learns of each lineage key the pull brings before
-        // it is written, under the shared index lock held across the loop.
-        let _index = crate::session::path_index::record_lineage(self.local.base_dir(), &rows);
-        for (local_path, file_name, mut data) in placed {
-            if let Some(parent) = local_path.parent() {
-                std::fs::create_dir_all(parent)?;
+            let kept: Vec<(String, crate::session::context::KeyMeta)> = self
+                .local
+                .read_manifest(id)
+                .map(|m| {
+                    m.keys
+                        .into_iter()
+                        .filter(|(key, _)| is_host_local_key(key))
+                        .collect()
+                })
+                .unwrap_or_default();
+            // The path index learns of each lineage key the pull brings
+            // before it is written, under the shared index lock held across
+            // the loop.
+            let _index = crate::session::path_index::record_lineage(self.local.base_dir(), &rows);
+            // Each key is replaced whole, and the manifest that lists them
+            // goes last: a pull that stops part way leaves no key cut short
+            // and none listed that isn't here, and the resolve, which isn't
+            // recorded settled, can be run again.
+            let mut manifest = None;
+            for (local_path, file_name, data) in placed {
+                if file_name == "manifest.json" {
+                    manifest = Some(data);
+                    continue;
+                }
+                if let Some(parent) = local_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                // Decisions and the supersede marker are write-once: a pull
+                // never overwrites one.
+                if crate::decisions::is_write_once_key(&file_name) {
+                    pull_decision_copy(&session_dir, &local_path, &data)?;
+                    continue;
+                }
+                self.local
+                    .stage_content(id, &file_name, &data)
+                    .and_then(StagedFile::publish)
+                    .with_context(|| format!("writing {}", local_path.display()))?;
             }
-            // Decisions and the supersede marker are write-once: a pull
-            // never overwrites one.
-            if crate::decisions::is_write_once_key(&file_name) {
-                pull_decision_copy(&session_dir, &local_path, &data)?;
-                continue;
+            match manifest {
+                Some(data) => self
+                    .local
+                    .replace_manifest_bytes(id, &with_host_local_keys(data, &kept)),
+                None => Ok(()),
             }
-            if file_name == "manifest.json" {
-                data = with_host_local_keys(data, &kept);
-            }
-            std::fs::write(&local_path, data)?;
-        }
-
-        Ok(())
+        })
     }
 }
 
@@ -7830,17 +7965,15 @@ impl CloudBackend {
     /// Mark `key` of `session` owed before a write that pushes at once
     /// ([`CloudBackend::store_key`]): at the hash of `content`, or, for a
     /// push of the copy this host holds (`None`), of that copy. A key with
-    /// no copy here has nothing to push and is not marked.
+    /// no copy here has nothing to push and is not marked. The mark is noted
+    /// in `marks`. `key` is one the write takes, which the caller checked.
     fn mark_owed_before_write(
         &self,
         session: &str,
         key: &str,
         content: Option<&[u8]>,
+        marks: &mut WriteMarks,
     ) -> anyhow::Result<()> {
-        // Refused here as the write would refuse it, so no key that isn't
-        // one is ever recorded, nor read back by a later push.
-        crate::session::validate::validate_context_key(key)?;
-        object_names::check_stored_key(session, key)?;
         let dir = self.local.session_dir(session);
         let hash = match content {
             // The write that follows makes the session's directory when it
@@ -7856,12 +7989,58 @@ impl CloudBackend {
                 Err(e) => return Err(e).with_context(|| format!("reading context key '{}'", key)),
             },
         };
-        sync_stamp::mark_owed_for_push(&dir, key, &hash).with_context(|| {
+        let before = sync_stamp::mark_owed_for_push(&dir, key, &hash).with_context(|| {
             format!(
                 "recording context key '{}' as owed to the bucket before writing it",
                 key
             )
-        })
+        })?;
+        marks.key = Some((hash, before));
+        Ok(())
+    }
+
+    /// Everything [`CloudBackend::store_key`] records before it writes `key`:
+    /// the write counted in the version record, and the key and the manifest
+    /// owed. Each is noted in `marks` as it is made.
+    fn record_before_write(
+        &self,
+        session: &str,
+        key: &str,
+        content: Option<&[u8]>,
+        marks: &mut WriteMarks,
+    ) -> anyhow::Result<()> {
+        self.version_guard_noting(session, marks)?;
+        // Owed before it is written (koto#646): until the bucket confirms
+        // the object, no manifest koto uploads names the key, whether this
+        // process uploads it or another one pushes between this write and
+        // the upload, and a process stopped during the upload leaves it
+        // owed. The push clears it once the object is confirmed; a mark
+        // that can't be written refuses the write.
+        if is_pin_record_key(key) {
+            return Ok(());
+        }
+        let not_stored = |e| match content {
+            Some(_) => self.local.not_stored(session, key, e),
+            None => e,
+        };
+        self.mark_owed_before_write(session, key, content, marks)
+            .map_err(not_stored)?;
+        // The manifest that will list the key is owed with it; a key
+        // with no copy here, which the mark above skipped, has a
+        // manifest that may still need to drop it.
+        let dir = self.local.session_dir(session);
+        if dir.is_dir() {
+            marks.manifest = owed::mark_new(&dir, OwedClass::ContextManifest)
+                .with_context(|| {
+                    format!(
+                        "recording the manifest of '{}' as owed to the bucket before writing \
+                         '{}'",
+                        session, key
+                    )
+                })
+                .map_err(not_stored)?;
+        }
+        Ok(())
     }
 
     /// [`CloudBackend::add_as`], saying how the key went up. With `write`
@@ -7902,8 +8081,8 @@ impl CloudBackend {
                 Some(w) => self.local.add_with_writer(session, key, content, w),
                 None => self.local.add(session, key, content),
             }
-            .inspect_err(|_| {
-                if key_cannot_be_a_file(&dir, key) {
+            .inspect_err(|e| {
+                if e.is::<crate::session::local::ContentNotStored>() {
                     take_back_own_write(&dir);
                 }
             })
@@ -7928,13 +8107,22 @@ impl CloudBackend {
                 let Some((journal, lock)) = self.open_batch(session)? else {
                     return Ok(false);
                 };
-                journal.record(
-                    &lock,
-                    &batch::Op::Add {
-                        key: key.to_string(),
-                    },
-                )?;
-                write()?;
+                let line = journal
+                    .record(
+                        &lock,
+                        &batch::Op::Add {
+                            key: key.to_string(),
+                        },
+                    )
+                    .map_err(|e| self.local.not_stored(session, key, e))?;
+                if let Err(e) = write() {
+                    // The flush would send the older copy here, over one
+                    // another host may have put there since.
+                    if e.is::<crate::session::local::ContentNotStored>() {
+                        journal.take_back(&lock, line);
+                    }
+                    return Err(e);
+                }
                 Ok(true)
             })?;
             if batched {
@@ -7948,30 +8136,24 @@ impl CloudBackend {
         // nothing written, and a bucket whose record can't be read keeps
         // the write here with nothing sent.
         let _version_lock = self.lock_version(session)?;
-        self.version_guard(session)?;
-        // Owed before it is written (koto#646): until the bucket confirms
-        // the object, no manifest koto uploads names the key, whether this
-        // process uploads it or another one pushes between this write and
-        // the upload, and a process stopped during the upload leaves it
-        // owed. The push clears it once the object is confirmed; a mark
-        // that can't be written refuses the write.
-        if !is_pin_record_key(key) {
-            self.mark_owed_before_write(session, key, content)?;
-            // The manifest that will list the key is owed with it; a key
-            // with no copy here, which the mark above skipped, has a
-            // manifest that may still need to drop it.
-            let dir = self.local.session_dir(session);
-            if dir.is_dir() {
-                owed::mark_for_push(&dir, OwedClass::ContextManifest).with_context(|| {
-                    format!(
-                        "recording the manifest of '{}' as owed to the bucket before writing \
-                         '{}'",
-                        session, key
-                    )
-                })?;
+        // Refused here as the write would refuse it, so no key that isn't
+        // one is ever recorded, nor read back by a later push.
+        crate::session::validate::validate_context_key(key)?;
+        object_names::check_stored_key(session, key)?;
+        let mut marks = WriteMarks::default();
+        let written = self
+            .record_before_write(session, key, content, &mut marks)
+            .and_then(|()| write());
+        if let Err(e) = written {
+            // Nothing of the write is here, so nothing of it is owed. Any
+            // other failure can have left the new content in place, which
+            // the marks then stand for, or found another session's directory
+            // under the name, whose records aren't this write's to change.
+            if e.is::<crate::session::local::ContentNotStored>() {
+                self.take_back_marks(session, key, &marks);
             }
+            return Err(e);
         }
-        write()?;
 
         // The bucket's version couldn't be read, or an earlier push of this
         // command failed: the key stays here, owed, and nothing is sent.
@@ -8147,6 +8329,26 @@ impl CloudBackend {
     }
 }
 
+/// What a context write recorded on this host before it wrote, so that
+/// [`CloudBackend::take_back_marks`] can undo it when the write fails. What
+/// was there before the write isn't in it: that stays.
+#[derive(Debug, Default)]
+struct WriteMarks {
+    /// The version record as it was read, `None` when there was none, and
+    /// as it was saved with this write counted.
+    version: Option<(
+        Option<crate::session::version::SessionVersion>,
+        crate::session::version::SessionVersion,
+    )>,
+    /// The mark on the version record, when it wasn't owed already.
+    version_record: Option<u64>,
+    /// The hash the key was marked owed at, and the one it was owed at
+    /// before.
+    key: Option<(String, Option<String>)>,
+    /// The mark on the context manifest, when it wasn't owed already.
+    manifest: Option<u64>,
+}
+
 /// How a context key this host holds went to the session's home
 /// ([`CloudBackend::store_key`]).
 enum KeyPush {
@@ -8214,11 +8416,7 @@ impl CloudBackend {
         self.check_not_migrated(session)?;
         // A key an open batch wrote is read as the batch left it, and a
         // host-local key only ever lives here.
-        if is_host_local_key(key)
-            || self
-                .pending_keys(session)
-                .is_some_and(|pending| pending.touches(key))
-        {
+        if is_host_local_key(key) || self.batch_wrote(session, key) {
             return self.local.get(session, key);
         }
         // A session with no home is read as this host holds it, never pulled
@@ -8328,10 +8526,7 @@ impl ContextStore for CloudBackend {
         if !crate::session::context_log::loggable_key(key) || is_host_local_key(key) {
             return None;
         }
-        if self
-            .pending_keys(session)
-            .is_some_and(|pending| pending.touches(key))
-        {
+        if self.batch_wrote(session, key) {
             return None;
         }
         // A session with no home has no manifest here to merge (koto#457).
@@ -8361,11 +8556,7 @@ impl ContextStore for CloudBackend {
         if self.local.ctx_exists(session, key) {
             return true;
         }
-        if is_host_local_key(key)
-            || self
-                .pending_keys(session)
-                .is_some_and(|pending| pending.touches(key))
-        {
+        if is_host_local_key(key) || self.batch_wrote(session, key) {
             return false;
         }
         // A session with no home has no manifest here to merge (koto#457).
@@ -8451,6 +8642,7 @@ impl ContextStore for CloudBackend {
             }
         }
         self.settle_batch(session)?;
+        self.note_removal_in_open_batch(session, key)?;
         // Checked before the local removal, under the version lock held to
         // the version PUT, as a context add's write is.
         let _version_lock = self.lock_version(session)?;
@@ -8565,7 +8757,7 @@ impl ContextStore for CloudBackend {
             );
         }
         for k in remote.into_iter().flatten() {
-            if !keys.contains(&k) && !pending.touches(&k) {
+            if !keys.contains(&k) && !pending.removed.contains(&k) {
                 keys.push(k);
             }
         }
@@ -11425,20 +11617,6 @@ fn unchanged_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)
     before.is_some() && file_stamp(path) == before
 }
 
-/// Whether context key `key` can't be stored in the session at `dir`
-/// because a folder is where its content would go, or a file is where one of
-/// its folders would: a write of it then stores nothing.
-fn key_cannot_be_a_file(dir: &Path, key: &str) -> bool {
-    let ctx = dir.join("ctx");
-    let content = ctx.join(key);
-    content.is_dir()
-        || content
-            .ancestors()
-            .skip(1)
-            .take_while(|folder| *folder != ctx)
-            .any(Path::is_file)
-}
-
 /// Whether `e` refused an append before its line went in: the log holds a
 /// fence, or its header names another session or another store. Any other
 /// failure of an append may have left the line there.
@@ -12345,6 +12523,84 @@ mod tests {
             crate::engine::types::unsettled_background_run(&events[..2]),
             None
         );
+    }
+
+    /// What a failed add takes back is what it recorded itself. What another
+    /// writer recorded after it stays: its marks, for the same key and for
+    /// the manifest, and the write it counted.
+    #[test]
+    fn a_failed_add_takes_back_its_own_marks_and_no_others() {
+        use crate::session::version::SessionVersion;
+        let tmp = TempDir::new().unwrap();
+        let backend = test_cloud_backend(tmp.path());
+        let dir = tmp.path().join("s");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = backend.local_version_path("s");
+        let version = |version| SessionVersion {
+            version,
+            last_sync_base: 3,
+            machine_id: "m".to_string(),
+        };
+        let owed_manifest = || {
+            owed::owed(&dir)
+                .iter()
+                .any(|o| o.object == OwedClass::ContextManifest)
+        };
+        let owed_keys = || sync_stamp::OwedKeys::load(&dir).unwrap();
+        // An add of `k` as far as its content.
+        let begin = || {
+            version(4).save(&path).unwrap();
+            let before = sync_stamp::mark_owed(&dir, "k", "mine").unwrap();
+            WriteMarks {
+                version: Some((Some(version(3)), version(4))),
+                version_record: None,
+                key: Some(("mine".to_string(), before)),
+                manifest: owed::mark_new(&dir, OwedClass::ContextManifest).unwrap(),
+            }
+        };
+
+        let marks = begin();
+        backend.take_back_marks("s", "k", &marks);
+        assert!(!owed_manifest());
+        assert!(!owed_keys().owes("k"));
+        assert_eq!(SessionVersion::load(&path).unwrap(), Some(version(3)));
+
+        let marks = begin();
+        sync_stamp::mark_owed(&dir, "k", "theirs").unwrap();
+        owed::mark(&dir, OwedClass::ContextManifest).unwrap();
+        version(5).save(&path).unwrap();
+        backend.take_back_marks("s", "k", &marks);
+        assert!(owed_manifest());
+        assert!(owed_keys().owes("k"));
+        assert_eq!(SessionVersion::load(&path).unwrap(), Some(version(5)));
+
+        // The next failed add finds `k` owed at theirs, and leaves it so.
+        let marks = begin();
+        backend.take_back_marks("s", "k", &marks);
+        assert!(owed_manifest());
+        assert_eq!(
+            sync_stamp::mark_owed(&dir, "k", "x").unwrap().unwrap(),
+            "theirs"
+        );
+    }
+
+    /// The log is replaced, not rewritten: a reader that has it open keeps
+    /// the whole of what it was, and a write that stops leaves it.
+    #[test]
+    fn local_state_bytes_replace_the_log_whole() {
+        use std::io::Read;
+        let tmp = TempDir::new().unwrap();
+        let backend = test_cloud_backend(tmp.path());
+        backend
+            .write_local_state_bytes("s", b"the old log\n")
+            .unwrap();
+        let path = tmp.path().join("s").join(state_file_name("s"));
+        let mut reader = std::fs::File::open(&path).unwrap();
+        backend.write_local_state_bytes("s", b"new\n").unwrap();
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, "the old log\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
     }
 
     /// Create a CloudBackend backed by a temp directory and a bucket pointing

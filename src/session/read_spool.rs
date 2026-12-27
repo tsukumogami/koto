@@ -842,55 +842,101 @@ mod tests {
     /// takes its lines out: every read is taken once or still there. Each
     /// opens the file and the directory for itself, so threads stand for
     /// processes here.
+    ///
+    /// The writers go on until a sum was seen in the file, then a take returned
+    /// reads, then a sum was seen again, whichever thread gets its turn when.
+    /// While a sum is awaited nothing is taken, and a take's lines go out only
+    /// after more reads were appended. After that each writer makes `EACH` more
+    /// reads, with sums and takes as they come.
     #[cfg(unix)]
     #[test]
     fn appends_beside_sums_and_takes_lose_and_repeat_nothing() {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
         const WRITERS: u64 = 4;
         const EACH: u64 = 1_000;
+        /// What has to happen, in this order, while the writers go on.
+        const STEPS: [&str; 3] = ["a sum", "a take after a sum", "a sum after a take"];
+        /// How long they go on for that before the test fails.
+        const STEPS_WAIT: Duration = Duration::from_secs(30);
         let dir = tempfile::TempDir::new().unwrap();
-        let (dir, done, sums) = (dir.path(), AtomicBool::new(false), AtomicU64::new(0));
+        let dir = dir.path();
+        // `step` counts the steps that have happened.
+        let (done, step) = (&AtomicBool::new(false), &AtomicUsize::new(0));
         let count = |taken: &Taken| taken.reads.iter().map(|(_, r)| r.reads).sum::<u64>();
+        let (started, appended) = (Instant::now(), &AtomicU64::new(0));
         let mut taken = 0;
         std::thread::scope(|s| {
             let writers: Vec<_> = (0..WRITERS)
                 .map(|w| {
                     s.spawn(move || {
-                        for _ in 0..EACH {
-                            let key = format!("k{w}");
+                        let key = format!("k{w}");
+                        let mut more = EACH;
+                        while more > 0 {
                             append(dir, "2026-10-23T10:00:00.000Z", &read_payload(&key)).unwrap();
+                            appended.fetch_add(1, Ordering::SeqCst);
+                            let all = step.load(Ordering::SeqCst) == STEPS.len();
+                            if all || started.elapsed() >= STEPS_WAIT {
+                                more -= 1;
+                            } else {
+                                // Keeps the file small until then.
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
                         }
                     })
                 })
                 .collect();
             s.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
+                    let now = step.load(Ordering::SeqCst);
                     sum_lines(dir).unwrap();
                     let text = std::fs::read_to_string(dir.join(SPOOL_FILE)).unwrap_or_default();
-                    sums.fetch_add(u64::from(text.contains(READS_SUM)), Ordering::Relaxed);
+                    if (now == 0 || now == 2) && text.contains(READS_SUM) {
+                        step.store(now + 1, Ordering::SeqCst);
+                    }
                 }
             });
             let taker = s.spawn(|| {
                 let mut n = 0;
                 while !done.load(Ordering::Relaxed) {
-                    if let Some(t) = take(dir, END) {
-                        let reads = count(&t);
-                        t.clear().unwrap();
-                        n += reads;
+                    let now = step.load(Ordering::SeqCst);
+                    if now == 1 || now == 3 {
+                        if let Some(t) = take(dir, END) {
+                            let reads = count(&t);
+                            // Each writer has one append under way at most, so one more
+                            // than that was begun after the take.
+                            let enough = appended.load(Ordering::SeqCst) + WRITERS + 1;
+                            while appended.load(Ordering::SeqCst) < enough
+                                && !done.load(Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            t.clear().unwrap();
+                            n += reads;
+                            if now == 1 && reads > 0 {
+                                step.store(2, Ordering::SeqCst);
+                            }
+                        }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 n
             });
-            for w in writers {
-                w.join().unwrap();
-            }
+            let ended: Result<Vec<()>, _> = writers.into_iter().map(|w| w.join()).collect();
+            // Before the unwrap, or a writer's panic leaves the others looping.
             done.store(true, Ordering::Relaxed);
+            ended.unwrap();
             taken = taker.join().unwrap();
         });
-        assert!(sums.into_inner() > 0, "the file was summed on the way");
         let left = take(dir, END).map_or(0, |t| count(&t));
-        assert_eq!(taken + left, WRITERS * EACH, "{taken} taken, {left} left");
+        assert_eq!(
+            taken + left,
+            appended.load(Ordering::SeqCst),
+            "reads lost or repeated: {taken} taken, {left} left"
+        );
+        if let Some(missing) = STEPS.get(step.load(Ordering::SeqCst)) {
+            panic!("the writers went on for {STEPS_WAIT:?} without {missing}");
+        }
     }
 
     /// Summing twice, with single reads added in between, gives the counts,
