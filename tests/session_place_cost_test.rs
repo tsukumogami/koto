@@ -50,6 +50,8 @@ struct Session {
     newer: Option<&'static str>,
     /// The name it was replaced under, in the other workspace's place.
     replaced: Option<&'static str>,
+    /// Whether its last step is the replace that made it, not a tick.
+    is_replacement: bool,
     /// Whether the store no longer has it.
     removed: bool,
 }
@@ -65,6 +67,7 @@ const S: Session = Session {
     version: Some("another-machine"),
     newer: None,
     replaced: None,
+    is_replacement: false,
     removed: false,
 };
 
@@ -286,6 +289,22 @@ fn cases() -> Vec<Case> {
             requests: &["LIST", "log", "LIST", "log", "log", "log", "version.json"],
         },
         Case {
+            name: "the same, the replace itself without an id",
+            sessions: vec![
+                Session {
+                    replaced: Some("s"),
+                    ..S
+                },
+                no_id(Session {
+                    prefix: OTHER_PREFIX,
+                    is_replacement: true,
+                    ..S
+                }),
+            ],
+            objects: vec![],
+            requests: &["LIST", "log", "LIST", "log", "summary.json"],
+        },
+        Case {
             name: "replaced under another name",
             sessions: vec![
                 Session {
@@ -357,7 +376,11 @@ fn log_of(session: &Session) -> Vec<u8> {
     let name = session.name;
     let header = json!({"schema_version": 1, "workflow": name, "session_id": format!("id-{name}")});
     let start = event("workflow_initialized", json!({"machine": "another"}));
-    let mut step = event("transitioned", json!({"to": "y"}));
+    let mut step = if session.is_replacement {
+        event("session_absorbed", json!({}))
+    } else {
+        event("transitioned", json!({"to": "y"}))
+    };
     if session.step_has_id {
         step["home_id"] = ANOTHER_HOME.into();
         step["home_machine"] = "another".into();

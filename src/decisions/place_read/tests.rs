@@ -342,19 +342,21 @@ fn a_step_too_far_back_leaves_it_open_and_says_how_the_session_goes_on() {
     assert_eq!(a.look(&bucket, "anchor-1").outcome, too_far(Course::Anchor));
 }
 
+/// Koto can't tell, seen from a home without a copy.
+fn doubt(doubt: Doubt) -> Outcome {
+    Outcome::Unread(Unread::Doubt {
+        doubt,
+        course: Course::Ticks,
+        nothing_missing: false,
+        as_last_synced: false,
+    })
+}
+
 /// The two signs, once the last step names no home. An id on an earlier step
 /// is out of date.
 #[test]
 fn a_last_step_without_an_id_goes_by_the_version_record_and_the_name() {
     let record = |machine: &str| Some(version(machine, 1, 1));
-    let doubt = |doubt| {
-        Outcome::Unread(Unread::Doubt {
-            doubt,
-            course: Course::Ticks,
-            nothing_missing: true,
-            as_last_synced: false,
-        })
-    };
     for (named, record, expected) in [
         (Some("a"), record("id-of-a"), Outcome::Record),
         (Some("b"), record("id-of-b"), elsewhere(None, Some("b"))),
@@ -453,6 +455,12 @@ fn a_step_the_changed_store_lacks_leaves_it_open() {
     assert_eq!(a.outcome(&bucket), elsewhere(Some("b"), Some("a")));
 }
 
+/// `log` without its session id.
+fn without_id(log: Vec<u8>) -> Vec<u8> {
+    let log = String::from_utf8(log).unwrap();
+    log.replacen("\"session_id\"", "\"no_id\"", 1).into_bytes()
+}
+
 /// The store's log of the name is another session's, whether or not a step
 /// waits here: no place is told by it. It takes one request more at most.
 #[test]
@@ -464,10 +472,6 @@ fn another_session_of_the_name_tells_nothing_of_the_one_here() {
         step(Some((B, "b"))),
     ];
     let theirs = || elsewhere(Some("b"), Some("a"));
-    let without_id = |log: Vec<u8>| {
-        let log = String::from_utf8(log).unwrap();
-        log.replacen("\"session_id\"", "\"no_id\"", 1).into_bytes()
-    };
     // The unsent step here, the store's new log and its requests.
     for (unsent, new, asked) in [
         (false, &short[..], &["list", "range log"][..]),
@@ -509,6 +513,55 @@ fn another_session_of_the_name_tells_nothing_of_the_one_here() {
         a.write("s", &file, &without_id(here));
         std::fs::remove_file(a.folder("s").join("cloud-sync.json")).unwrap();
         assert_eq!(a.outcome(&bucket), open(false), "{unsent}");
+    }
+}
+
+/// One of the two logs has no id and they share no step, so the name may have
+/// been used again. No doubt suggests a command then that would put one log in
+/// the place of the other.
+#[test]
+fn logs_that_may_be_two_sessions_suggest_no_command() {
+    let first = event("transitioned", json!({"from": "w", "to": "x"})).to_string();
+    let found = |here_has_id: bool, store_has_id: bool, last: String, record: &str, id: HomeId| {
+        let with = |has_id, log| if has_id { log } else { without_id(log) };
+        let before = log("s", &[start(Some("a")), first.clone()]);
+        let (bucket, mut a, _) = world(&[]);
+        a.this.id = id;
+        bucket.put(&log_key("s"), with(here_has_id, before));
+        a.sync(&bucket);
+        let after = log("s", &[start(Some("a")), last]);
+        bucket.put(&log_key("s"), with(store_has_id, after));
+        bucket.put(&session_key("s", VERSION_FILE), version(record, 4, 4));
+        a.outcome(&bucket)
+    };
+    let ok = || HomeId::Ok(A.to_string());
+    let copied = || HomeId::Copied(A.to_string());
+    let replaced = || event("session_absorbed", json!({})).to_string();
+    for (here_has_id, store_has_id) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let one_session = here_has_id && store_has_id;
+        for (doubt, last, record, id) in [
+            (Doubt::AnotherWroteLast, step(None), "id-of-b", ok()),
+            (Doubt::Replaced, replaced(), "id-of-b", ok()),
+            (Doubt::CopiedHome, step(Some((A, "a"))), "id-of-b", copied()),
+        ] {
+            let expected = Outcome::Unread(Unread::Doubt {
+                doubt,
+                course: if one_session {
+                    Course::Ticks
+                } else {
+                    Course::Unsure
+                },
+                nothing_missing: one_session,
+                as_last_synced: false,
+            });
+            assert_eq!(found(here_has_id, store_has_id, last, record, id), expected);
+        }
+        let last = step(Some((B, "a")));
+        match found(here_has_id, store_has_id, last, "id-of-b", ok()) {
+            Outcome::Elsewhere { may_tick_here, .. } => assert_eq!(may_tick_here, one_session),
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -596,7 +649,6 @@ fn a_log_in_two_places_leaves_it_open_and_names_the_folder() {
             session: "s".to_string(),
             folder: folder.to_path_buf(),
             folder_is_here,
-            course: Course::Ticks,
         };
         let found = a.look_under(&bucket, "s", &places);
         assert_eq!(found.outcome, Outcome::Unread(two_places));
@@ -648,7 +700,6 @@ fn a_newer_session_in_two_places_isnt_decided_by_the_older_one() {
             session: "s-r2".to_string(),
             folder: a.dir.path().to_path_buf(),
             folder_is_here: true,
-            course: Course::Ticks,
         };
         assert_eq!(found.outcome, Outcome::Unread(two_places));
     }
@@ -723,39 +774,28 @@ fn a_replaced_session_goes_by_the_one_that_replaced_it() {
     }
 }
 
-/// A replacement whose own line names no home goes by the version record
-/// alone. The machine its log names is the replaced session's, so it's never
-/// asked for and never shown.
+/// A replacement whose own line names no home stays open, whoever wrote the
+/// version record, which isn't asked for: a context key writes it too.
 #[test]
-fn a_replacement_without_an_id_goes_by_the_version_record_alone() {
-    let doubt = |doubt| {
-        Outcome::Unread(Unread::Doubt {
-            doubt,
-            course: Course::Ticks,
-            nothing_missing: true,
-            as_last_synced: false,
-        })
-    };
+fn a_replacement_without_an_id_stays_open_whatever_the_version_record_says() {
     let record = |machine: &str| Some(version(machine, 1, 1));
     let replaced = || event("session_absorbed", json!({})).to_string();
     for named in [None, Some("a"), Some("b")] {
-        for (record, expected) in [
-            (record("id-of-a"), Outcome::Record),
-            (record("id-of-b"), elsewhere(None, None)),
-            (Some(b"{".to_vec()), doubt(Doubt::VersionRecord)),
-            (None, doubt(Doubt::Replaced)),
+        for record in [
+            record("id-of-a"),
+            record("id-of-b"),
+            Some(b"{".to_vec()),
+            None,
         ] {
-            let (bucket, a, _) = world(&[start(named), step(Some((A, "a"))), replaced()]);
-            let mut expected_requests = vec!["list", "range log"];
+            let (bucket, a, b) = world(&[start(named), step(Some((A, "a"))), replaced()]);
             if let Some(record) = &record {
                 bucket.put(&session_key("s", VERSION_FILE), record.clone());
-                expected_requests.push("get version.json");
             }
-            assert_eq!(a.outcome(&bucket), expected, "{named:?} {record:?}");
-            assert_eq!(
-                requests(&bucket)[..expected_requests.len()],
-                expected_requests
-            );
+            for home in [&a, &b] {
+                let found = home.outcome(&bucket);
+                assert_eq!(found, doubt(Doubt::Replaced), "{named:?} {record:?}");
+                assert_eq!(requests(&bucket), ["list", "range log"]);
+            }
         }
     }
     // An anchor's line without an id leaves both signs in force.

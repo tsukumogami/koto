@@ -26,8 +26,8 @@ use std::time::Instant;
 use crate::config::CloudConfig;
 use crate::decisions::body::DecisionBody;
 use crate::decisions::place::{
-    by_home, by_two_signs, by_version_record, last_step, last_step_line, machine_named, Doubt,
-    LastStep, Place, ThisHome, VersionRecord,
+    by_home, by_two_signs, last_step, last_step_line, machine_named, Doubt, LastStep, Place,
+    ThisHome, VersionRecord,
 };
 use crate::decisions::store;
 use crate::engine::persistence::{superseded_by_in_log, SupersedeFence};
@@ -176,8 +176,8 @@ pub enum Unread {
     Doubt {
         doubt: Doubt,
         course: Course,
-        /// Whether the store has everything the copy here has, so taking
-        /// over the store's copy loses nothing.
+        /// Whether there is a copy here and the store has everything it has,
+        /// so taking over the store's copy loses nothing.
         nothing_missing: bool,
         /// Whether the store still holds the log and the list of context keys
         /// this host last synced.
@@ -227,7 +227,6 @@ pub enum Unread {
         folder: PathBuf,
         /// Whether this machine has that folder.
         folder_is_here: bool,
-        course: Course,
     },
     /// The question is on this host, and its session's log is neither here
     /// nor in the store where this host would look for it.
@@ -285,6 +284,9 @@ pub enum Course {
     Ended,
     /// It is an agent session's own record, which no `koto next` runs.
     Anchor,
+    /// Not known: the store's log may be another session's than the copy
+    /// here, so a command that writes to the name could replace one of them.
+    Unsure,
 }
 
 /// Look up where `session`, which raised `question`, runs, seen from this
@@ -378,6 +380,9 @@ struct Copy {
 struct Part {
     bytes: Vec<u8>,
     whole: bool,
+    /// Whether it may be another session's log than the copy here: one of the
+    /// two has no session id, and they share no step.
+    may_be_another: bool,
 }
 
 impl Member {
@@ -512,7 +517,7 @@ impl<S: Store> Reader<'_, S> {
         }
         let holding = members.iter().filter(|m| m.log().is_some()).count();
         if holding > 1 {
-            return Err(self.two_places(&members));
+            return Err(Self::two_places(&members));
         }
         let at = members
             .iter()
@@ -533,7 +538,7 @@ impl<S: Store> Reader<'_, S> {
     /// Why koto can't tell when more than one of `members`, a session's
     /// possible places, holds its log. Only a copy here whose header names a
     /// folder has more than one.
-    fn two_places(&self, members: &[Member]) -> Unread {
+    fn two_places(members: &[Member]) -> Unread {
         let member_and_copy = members.iter().find_map(|m| Some((m, m.local.as_ref()?)));
         let Some((member, copy)) = member_and_copy else {
             return Unread::Log;
@@ -541,15 +546,10 @@ impl<S: Store> Reader<'_, S> {
         let Some(folder) = folder_in_header(&copy.log) else {
             return Unread::Log;
         };
-        let part = Part {
-            bytes: copy.log.clone(),
-            whole: true,
-        };
         Unread::TwoPlaces {
             session: member.name.clone(),
             folder_is_here: folder.is_dir(),
             folder,
-            course: self.course(member, &part),
         }
     }
 
@@ -634,6 +634,7 @@ impl<S: Store> Reader<'_, S> {
         let here = |copy: &Copy| Part {
             bytes: copy.log.clone(),
             whole: true,
+            may_be_another: false,
         };
         let stored = match (member.log(), &member.local) {
             (None, Some(_)) if self.held(member) => {
@@ -650,6 +651,7 @@ impl<S: Store> Reader<'_, S> {
         let mut part = Part {
             bytes: self.store.range(&stored.key, from, None)?,
             whole: from == 0,
+            may_be_another: false,
         };
         if !part.whole && last_step(&part.bytes) == LastStep::NotInPart {
             let further = stored.size.saturating_sub(FURTHEST_READ);
@@ -658,6 +660,7 @@ impl<S: Store> Reader<'_, S> {
             part = Part {
                 bytes,
                 whole: further == 0,
+                may_be_another: false,
             };
         }
         let Some(copy) = &member.local else {
@@ -669,6 +672,7 @@ impl<S: Store> Reader<'_, S> {
             return Err(Unread::AnotherSession { session });
         }
         if copy.last_step_is_in(&stored.key, &part) {
+            part.may_be_another = same.is_none();
             return Ok(part);
         }
         Err(Unread::BothChanged {
@@ -825,10 +829,7 @@ impl<S: Store> Reader<'_, S> {
     }
 
     fn decide(&self, member: &Member, part: &Part) -> Result<Outcome, Unread> {
-        let last = last_step(&part.bytes);
-        // A replacement's log is a copy: the machine it names isn't its own.
-        let names_its_machine = last != LastStep::ReplacedUnnamed;
-        let place = match last {
+        let place = match last_step(&part.bytes) {
             LastStep::Damaged => return Err(Unread::Log),
             LastStep::NotInPart if !part.whole => {
                 return Err(Unread::TooFarBack {
@@ -836,9 +837,7 @@ impl<S: Store> Reader<'_, S> {
                 })
             }
             LastStep::Found(Some(home)) => by_home(&home, self.here),
-            LastStep::ReplacedUnnamed => {
-                by_version_record(&self.version_record(member)?, self.here)
-            }
+            LastStep::ReplacedUnnamed => Place::Unknown(Doubt::Replaced),
             LastStep::Found(None) | LastStep::NotInPart => by_two_signs(
                 &self.version_record(member)?,
                 self.name_in_log(member, part)?.as_deref(),
@@ -852,16 +851,15 @@ impl<S: Store> Reader<'_, S> {
                 maybe_before_a_new_id,
             } => Ok(Outcome::Elsewhere {
                 machine,
-                log_names: self
-                    .name_already_read(member, part)
-                    .flatten()
-                    .filter(|_| names_its_machine),
+                log_names: self.name_already_read(member, part).flatten(),
                 may_tick_here: maybe_before_a_new_id && self.course(member, part) == Course::Ticks,
             }),
             Place::Unknown(doubt) => Err(Unread::Doubt {
                 course: self.course(member, part),
-                nothing_missing: nothing_missing(member),
-                as_last_synced: doubt == Doubt::VersionRecord && self.as_last_synced(member),
+                nothing_missing: !part.may_be_another && nothing_missing(member),
+                as_last_synced: doubt == Doubt::VersionRecord
+                    && !part.may_be_another
+                    && self.as_last_synced(member),
                 doubt,
             }),
         }
@@ -941,6 +939,9 @@ impl<S: Store> Reader<'_, S> {
     /// How the member goes on. Only a refusal's text needs it, so a store
     /// that can't tell leaves it at `koto next`.
     fn course(&self, member: &Member, part: &Part) -> Course {
+        if part.may_be_another {
+            return Course::Unsure;
+        }
         if member.name.starts_with(ANCHOR_PREFIX) {
             return Course::Anchor;
         }
@@ -991,12 +992,13 @@ impl<S: Store> Reader<'_, S> {
     }
 }
 
-/// Whether this host's copy, if there is one, holds nothing the store lacks,
-/// by this host's files alone: the log is the one last synced, no later write
-/// is numbered, and nothing required is owed.
+/// Whether this host has a copy and it holds nothing the store lacks, by this
+/// host's files alone: the log is the one last synced, no later write is
+/// numbered, and nothing required is owed. With no copy here the name may be
+/// another session's on this host, which koto doesn't look into.
 fn nothing_missing(member: &Member) -> bool {
     let Some(copy) = &member.local else {
-        return true;
+        return false;
     };
     let key = member.key(&state_file_name(&member.name));
     copy.stamp_for(&key)

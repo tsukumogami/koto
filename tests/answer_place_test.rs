@@ -921,8 +921,8 @@ fn changed_content_in_a_session_of_another_name_is_refused() {
 
 /// A replacement made in a home without a usable id, as an older koto makes
 /// every one, says nothing about where it runs: its log is a copy, so the
-/// machine it names is the one before. Until a machine has written to it since,
-/// nobody records an answer, not even where it was made.
+/// machine it names is the one before. Until its first tick nobody records an
+/// answer, not even where it was made.
 #[test]
 fn a_replacement_without_an_id_waits_for_its_first_tick() {
     for (flags, name) in REPLACES {
@@ -950,19 +950,39 @@ fn a_replacement_without_an_id_waits_for_its_first_tick() {
     }
 }
 
-/// Once a machine has written to such a replacement, the version record says
-/// where it runs, whatever machine the copied log names.
+/// A context key writes the version record and doesn't move the session, so a
+/// machine that added one to such a replacement isn't told by it as the one
+/// where the session runs: neither the one the replace was run on nor another.
 #[test]
-fn a_replacement_without_an_id_goes_by_its_version_record() {
+fn a_write_to_a_replacement_without_an_id_doesnt_tell_where_it_runs() {
     for (flags, name) in REPLACES {
-        let s = scene_without_a_copy();
-        s.b.damage_id();
-        s.b.replace(&s.s3, RAISER, flags);
-        // It writes the version record and adds no step.
-        s.b.add_key(name, "note.md");
-        s.a.runs_elsewhere(&s.s3, &s.asks, name, Value::Null);
-        s.record_all_in(&s.b, name);
-        s.sees_the_answers(&s.b, name);
+        for on_a in [false, true] {
+            // `a` has the replaced session under the same name, which koto
+            // doesn't let it write to.
+            if on_a && name == RAISER {
+                continue;
+            }
+            let s = scene_without_a_copy();
+            s.b.damage_id();
+            s.b.replace(&s.s3, RAISER, flags);
+            std::fs::remove_file(s.b.id_file()).unwrap();
+            let writer = if on_a { &s.a } else { &s.b };
+            writer.add_key(name, "note.md");
+            let says = format!(
+                "koto can't tell where '{name}' runs: it replaced another session, and nothing \
+                 says in which koto home yet. Nothing was recorded. On the machine where it \
+                 runs, run `koto next {name}` once, then answer there"
+            );
+            let to_a = s.a.cant_tell_of(&s.s3, &s.asks, name, "unreadable");
+            assert_eq!(to_a, says, "{flags:?} {on_a}");
+            let to_b =
+                s.b.cant_tell_of(&s.s3, &s.asks_in(name), name, "unreadable");
+            assert_eq!(to_b, says, "{flags:?} {on_a}");
+            s.b.next(name, "stay");
+            s.a.runs_elsewhere(&s.s3, &s.asks, name, json!("b"));
+            s.record_all_in(&s.b, name);
+            s.sees_the_answers(&s.b, name);
+        }
     }
 }
 
@@ -1856,8 +1876,10 @@ fn synced_at(s3: &FakeS3, host: &Host, session: &str, prefix: &str) {
 }
 
 /// A log in two places of the store leaves the place open from any folder but
-/// the session's own. The refusal names that folder, where the answer can be
-/// given at once, and the `koto next` there that settles it for every folder.
+/// the session's own. The refusal names that folder alone, where the answer can
+/// be given at once. A `koto next` there settles it for every folder, but isn't
+/// named: if the name was used again there, it could take over another session's
+/// log.
 #[test]
 fn a_log_in_two_places_is_refused_until_the_session_s_own_folder_settles_it() {
     let mut s = scene();
@@ -1876,8 +1898,7 @@ fn a_log_in_two_places_is_refused_until_the_session_s_own_folder_settles_it() {
         message,
         format!(
             "koto can't tell where 'raiser' runs: its log is in two places of the store. Nothing \
-             was recorded. On the machine where it runs, go to {own} and answer there, or run \
-             `koto next raiser` there once and then answer from any folder"
+             was recorded. On the machine where it runs, go to {own} and answer there"
         )
     );
     s.a.records(&there, Way::Prompt);
@@ -1890,8 +1911,8 @@ fn a_log_in_two_places_is_refused_until_the_session_s_own_folder_settles_it() {
 }
 
 /// The folder a refusal names may be gone, or on another machine. The message
-/// says so. Made again, even empty, it takes the answer, and from there the
-/// session gets another folder.
+/// says so. Made again, even empty, it takes the answer. From there the session
+/// can get another folder too.
 #[test]
 fn a_log_in_two_places_whose_folder_is_gone_says_what_to_do() {
     let mut s = scene();
@@ -1910,9 +1931,8 @@ fn a_log_in_two_places_whose_folder_is_gone_says_what_to_do() {
         format!(
             "koto can't tell where 'raiser' runs: its log is in two places of the store. Nothing \
              was recorded. There is no folder {} on this machine. If this is the machine where it \
-             runs, make that folder again, even an empty one, and answer there, or run `koto \
-             session update raiser --execution-dir <new folder>` there once and then answer from \
-             any folder. If it runs on another machine, answer there, in that folder",
+             runs, make that folder again, even an empty one, and answer there. If it runs on \
+             another machine, answer there, in that folder",
             own.display()
         )
     );
@@ -1929,10 +1949,9 @@ fn a_log_in_two_places_whose_folder_is_gone_says_what_to_do() {
     });
 }
 
-/// A session that has ended takes no `koto next`, so none is suggested. Its
-/// own folder still takes the answer.
+/// The folder of a session that has ended still takes the answer.
 #[test]
-fn a_log_of_an_ended_session_in_two_places_sends_to_its_folder_alone() {
+fn a_log_of_an_ended_session_in_two_places_sends_to_its_folder_too() {
     let mut s = scene();
     s.a.take(RAISER);
     for _ in 0..2 {

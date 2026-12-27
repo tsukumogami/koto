@@ -236,8 +236,9 @@ pub enum Doubt {
     /// The log names this machine, and another one wrote the version record
     /// last.
     AnotherWroteLast,
-    /// It replaced another session, its log doesn't say in which home, and
-    /// there is no version record yet.
+    /// It replaced another session, and its log doesn't say in which home. The
+    /// version record doesn't tell either: a machine that only added a context
+    /// key writes it too.
     Replaced,
 }
 
@@ -260,15 +261,6 @@ pub fn by_home(home: &StepHome, here: &ThisHome) -> Place {
         }
     };
     Place::Unknown(doubt)
-}
-
-/// Where the session runs whose last step is a replace that names no home: by
-/// its version record alone.
-pub fn by_version_record(record: &VersionRecord, here: &ThisHome) -> Place {
-    match record {
-        VersionRecord::Absent => Place::Unknown(Doubt::Replaced),
-        record => by_two_signs(record, None, here),
-    }
 }
 
 /// Where the session runs whose last step names no home: by its version
@@ -596,10 +588,6 @@ mod tests {
         assert_eq!(
             last(&[replaced(None), line("transitioned", None)]),
             LastStep::Found(None)
-        );
-        assert_eq!(
-            by_version_record(&VersionRecord::Absent, &this(HomeId::None)),
-            Place::Unknown(Doubt::Replaced)
         );
     }
 

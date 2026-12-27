@@ -221,11 +221,10 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
         Unread::TwoPlaces {
             folder,
             folder_is_here,
-            course,
             ..
         } => (
             "its log is in two places of the store".to_string(),
-            in_its_folder(session, folder, *folder_is_here, *course),
+            in_its_folder(folder, *folder_is_here),
         ),
         Unread::NoLog { raised_on } => (
             "the question is on this machine, but the session's log is neither here nor in the \
@@ -259,8 +258,8 @@ fn place_unread(session: &str, unread: &Unread, this: &ThisId) -> String {
     format!("koto can't tell where '{session}' runs: {why}. Nothing was recorded. {what_helps}")
 }
 
-/// For a copy whose log isn't the one the store holds: a command that writes
-/// to it could put it in the place of another session's log.
+/// For a copy whose log isn't the one the store holds, or may not be: a command
+/// that writes to it could put it in the place of another session's log.
 fn no_writes(session: &str) -> String {
     format!("Run no command that writes to '{session}' from this machine")
 }
@@ -322,35 +321,29 @@ fn where_it_runs(session: &str, course: Course) -> String {
             "It has ended: raise the question again in a session that is still running".to_string()
         }
         Course::Anchor => "Answer on the machine where this agent session runs".to_string(),
+        Course::Unsure => format!(
+            "The store's log may be another session's than the copy here, so raise the question \
+             again in another session. {}",
+            no_writes(session)
+        ),
     }
 }
 
 /// How to answer from the session's own folder, where koto knows which of two
 /// places in the store is the session's. It knows by the folder's path, so one
-/// made again will do, and every command from elsewhere is refused before.
-fn in_its_folder(session: &str, folder: &Path, is_here: bool, course: Course) -> String {
+/// made again will do. No command is named: nothing was read of the two logs,
+/// and if the name was used again, one that writes there could take over
+/// another session's.
+fn in_its_folder(folder: &Path, is_here: bool) -> String {
     let folder = folder.display();
     if is_here {
-        let mut way = format!("On the machine where it runs, go to {folder} and answer there");
-        if course == Course::Ticks {
-            way.push_str(&format!(
-                ", or run `koto next {session}` there once and then answer from any folder"
-            ));
-        }
-        return way;
+        return format!("On the machine where it runs, go to {folder} and answer there");
     }
-    let mut way = format!(
+    format!(
         "There is no folder {folder} on this machine. If this is the machine where it runs, make \
-         that folder again, even an empty one, and answer there"
-    );
-    if course == Course::Ticks {
-        way.push_str(&format!(
-            ", or run `koto session update {session} --execution-dir <new folder>` there once and \
-             then answer from any folder"
-        ));
-    }
-    way.push_str(". If it runs on another machine, answer there, in that folder");
-    way
+         that folder again, even an empty one, and answer there. If it runs on another machine, \
+         answer there, in that folder"
+    )
 }
 
 /// What follows a repair of this home's id: the steps before it name another
@@ -361,7 +354,7 @@ fn once_it_has_an_id(session: &str, course: Course) -> String {
             ". Then, only if the session runs here, run `koto next {session}` here once and \
              answer again"
         ),
-        Course::Ended | Course::Anchor => {
+        Course::Ended | Course::Anchor | Course::Unsure => {
             format!(". {}", where_it_runs(session, course))
         }
     }
@@ -444,7 +437,9 @@ fn in_doubt(
                      answer there"
                 ),
                 Course::Ended => String::new(),
-                Course::Anchor => format!(". {}", where_it_runs(session, course)),
+                Course::Anchor | Course::Unsure => {
+                    format!(". {}", where_it_runs(session, course))
+                }
             };
             (
                 "its log names this machine, but another one wrote to it last".to_string(),
@@ -456,7 +451,7 @@ fn in_doubt(
         }
         Doubt::AnotherWroteLast => (
             "its log names this machine, but another one wrote to it last".to_string(),
-            format!("Both copies may have changed: see {GUIDE}"),
+            format!("Both copies may have changed, or this machine has none: see {GUIDE}"),
         ),
     }
 }
@@ -527,19 +522,18 @@ mod tests {
     /// can help are named.
     #[test]
     fn a_place_that_cant_be_read_names_what_helps_and_nothing_else() {
-        use Course::{Anchor, Ended, Ticks};
+        use Course::{Anchor, Ended, Ticks, Unsure};
         let ok = this(HomeId::None, false);
         let closed = this(HomeId::Unreadable(None), true);
         let damaged = this(HomeId::Unreadable(None), false);
         let store = |class| Outcome::Unread(Unread::Store(class));
         let far = |course| Outcome::Unread(Unread::TooFarBack { course });
         let named = || Doubt::LogNamesAnother { name: "b".into() };
-        let two_places = |folder_is_here, course| {
+        let two_places = |folder_is_here| {
             Outcome::Unread(Unread::TwoPlaces {
                 session: "s".to_string(),
                 folder: PathBuf::from("/work"),
                 folder_is_here,
-                course,
             })
         };
         let no_log = |raised_on: Option<&str>| {
@@ -557,9 +551,12 @@ mod tests {
         let remote = "`koto session resolve s --keep remote`";
         let flush = "`koto session flush s`";
         let commands = [next, new_id, update, local, remote, flush];
-        let (only_next, only_new_id, only_update) = ([next], [new_id], [update]);
+        let (only_next, only_new_id) = ([next], [new_id]);
         let (only_local, only_remote, only_flush) = ([local], [remote], [flush]);
         let (next_and_new_id, next_and_remote) = ([next, new_id], [next, remote]);
+        let may_be_two = "The store's log may be another session's than the copy here, so raise \
+                          the question again in another session. Run no command that writes to 's' \
+                          from this machine";
         type Row<'a> = (Outcome, &'a ThisId, &'a str, &'a [&'a str], &'a str);
         let rows: Vec<Row> = vec![
             (
@@ -685,46 +682,19 @@ mod tests {
                 "it was imported as 't', and koto didn't find that session",
             ),
             (
-                two_places(true, Ticks),
-                &ok,
-                "unreadable",
-                &only_next,
-                "go to /work and answer there, or run `koto next s` there once and then",
-            ),
-            (
-                two_places(true, Ended),
+                two_places(true),
                 &ok,
                 "unreadable",
                 &[],
-                "go to /work and answer there",
+                "On the machine where it runs, go to /work and answer there",
             ),
             (
-                two_places(true, Anchor),
+                two_places(false),
                 &ok,
                 "unreadable",
                 &[],
-                "go to /work and answer there",
-            ),
-            (
-                two_places(false, Ticks),
-                &ok,
-                "unreadable",
-                &only_update,
-                "no folder /work on this machine. If this is the machine where it runs",
-            ),
-            (
-                two_places(false, Ended),
-                &ok,
-                "unreadable",
-                &[],
-                "even an empty one, and answer there. If it runs on another machine",
-            ),
-            (
-                two_places(false, Anchor),
-                &ok,
-                "unreadable",
-                &[],
-                "even an empty one, and answer there. If it runs on another machine",
+                "no folder /work on this machine. If this is the machine where it runs, make that \
+                 folder again, even an empty one, and answer there. If it runs on another machine",
             ),
             (
                 no_log(Some("b")),
@@ -754,6 +724,35 @@ mod tests {
                 "unreadable",
                 &[],
                 "where this agent session runs",
+            ),
+            (far(Unsure), &ok, "unreadable", &[], may_be_two),
+            (
+                doubt(Doubt::Replaced, Unsure, false),
+                &ok,
+                "unreadable",
+                &[],
+                may_be_two,
+            ),
+            (
+                doubt(named(), Unsure, false),
+                &ok,
+                "unreadable",
+                &[],
+                may_be_two,
+            ),
+            (
+                doubt(Doubt::CopiedHome, Unsure, false),
+                &ok,
+                "copied_home",
+                &only_new_id,
+                may_be_two,
+            ),
+            (
+                doubt(Doubt::HomeIdFile, Unsure, false),
+                &damaged,
+                "unreadable",
+                &only_new_id,
+                may_be_two,
             ),
             (
                 doubt(Doubt::CopiedHome, Ticks, true),
