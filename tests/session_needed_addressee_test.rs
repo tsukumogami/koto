@@ -19,6 +19,8 @@ mod mode_guard;
 mod prompt_fixture;
 #[path = "support/question_env.rs"]
 mod question_env;
+#[path = "support/trusted_index.rs"]
+mod trusted_index;
 
 use std::path::{Path, PathBuf};
 
@@ -96,18 +98,21 @@ fn index(env: &Env) -> PathBuf {
     env.sessions().join(".path-index.jsonl")
 }
 
-/// Build an index `needed` trusts for the store as it is now.
-fn build_index(env: &Env) {
-    // A witness is written only for a log whose ctime is 2 seconds old.
-    std::thread::sleep(std::time::Duration::from_millis(2300));
-    let out = env.run_env(&[FSTYPE], &["session", "path-index", "rebuild"]);
-    assert_eq!(out.code, 0, "{}", out.all());
+/// Build an index that vouches for every session of the store as it is now
+/// but those in `logless`, whose logs the test took away.
+fn build_index(env: &Env, logless: &[&str]) {
+    trusted_index::build(env, &[FSTYPE], logless);
 }
 
 /// Whether `session`'s directory is needed: the exit code and line, the
 /// same from a trusted path index and from a full scan.
 fn needed(env: &Env, session: &str) -> (i32, String) {
-    build_index(env);
+    needed_without_logs(env, session, &[])
+}
+
+/// [`needed`] in a store where the sessions in `logless` have no log.
+fn needed_without_logs(env: &Env, session: &str, logless: &[&str]) -> (i32, String) {
+    build_index(env, logless);
     let indexed = ask(env, session, &[]);
     assert!(
         !indexed.stderr.contains("full scan"),
@@ -130,12 +135,21 @@ fn needed(env: &Env, session: &str) -> (i32, String) {
 }
 
 fn assert_not_needed(env: &Env, session: &str) {
-    assert_eq!(needed(env, session), (0, "not needed".to_string()));
+    assert_not_needed_without_logs(env, session, &[]);
+}
+
+fn assert_not_needed_without_logs(env: &Env, session: &str, logless: &[&str]) {
+    let answer = needed_without_logs(env, session, logless);
+    assert_eq!(answer, (0, "not needed".to_string()));
 }
 
 /// `session`'s directory is needed for `q`, which waits on it.
 fn assert_needed(env: &Env, session: &str, q: &Q) {
-    let (code, text) = needed(env, session);
+    assert_needed_without_logs(env, session, q, &[]);
+}
+
+fn assert_needed_without_logs(env: &Env, session: &str, q: &Q, logless: &[&str]) {
+    let (code, text) = needed_without_logs(env, session, logless);
     assert_eq!(code, 1, "{text}");
     let want = format!(
         "needed: session {session} has undecided question {}",
@@ -147,7 +161,11 @@ fn assert_needed(env: &Env, session: &str, q: &Q) {
 /// Nothing is decided about `session`'s directory, and the line says so
 /// starting with `why`.
 fn assert_undecided(env: &Env, session: &str, why: &str) {
-    let (code, text) = needed(env, session);
+    assert_undecided_without_logs(env, session, why, &[]);
+}
+
+fn assert_undecided_without_logs(env: &Env, session: &str, why: &str, logless: &[&str]) {
+    let (code, text) = needed_without_logs(env, session, logless);
     assert_eq!(code, 2, "{text}");
     assert!(
         text.starts_with(&format!("can't decide: {why}")),
@@ -441,7 +459,7 @@ fn a_run_whose_replaced_member_lacks_its_question_counts() {
 /// asked, or a withdrawal only the successor holds.
 #[test]
 fn a_question_closed_since_the_replace_isnt_open_for_ever() {
-    for withdrawn in [false, true] {
+    let stores = [false, true].map(|withdrawn| {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
         let closing = if withdrawn {
@@ -452,24 +470,28 @@ fn a_question_closed_since_the_replace_isnt_open_for_ever() {
         std::fs::create_dir_all(dir(&env, "next")).unwrap();
         at(&env, "next", &["session", "replace", "asker"]);
         finish_in(&env, "asker", "next");
+        (withdrawn, env, q, closing)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (withdrawn, env, q, closing) in &stores {
         // The file of the record that closes the question, in `holder`.
         let file = |holder: &str| {
-            let aimed = env.aimed(holder, &q, &closing);
+            let aimed = env.aimed(holder, q, closing);
             if aimed.is_file() {
                 aimed
             } else {
-                own(&env, holder).join(&closing)
+                own(env, holder).join(closing)
             }
         };
-        if withdrawn {
+        if *withdrawn {
             std::fs::remove_file(file("asker_r1")).unwrap();
         }
-        std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
-        assert_not_needed(&env, "target");
-        assert_not_needed(&env, "next");
-        let holder = if withdrawn { "asker" } else { "target" };
+        std::fs::remove_file(own(env, "asker").join(&q.id)).unwrap();
+        assert_not_needed(env, "target");
+        assert_not_needed(env, "next");
+        let holder = if *withdrawn { "asker" } else { "target" };
         std::fs::remove_file(file(holder)).unwrap();
-        assert_needed(&env, "target", &q);
+        assert_needed(env, "target", q);
     }
 }
 
@@ -553,21 +575,25 @@ fn a_damaged_record_of_a_replaced_raiser_left_behind_counts() {
 /// as before: koto follows `ctx`, and takes no link for `koto`.
 #[test]
 fn a_link_to_nothing_hides_what_a_session_asked() {
-    for part in ["ctx", "ctx/koto"] {
+    let stores = ["ctx", "ctx/koto"].map(|part| {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
-        assert_needed(&env, "target", &q);
+        (part, env, q)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (part, env, q) in &stores {
+        assert_needed(env, "target", q);
         let at = env.sessions().join("asker").join(part);
         let away = env.root.join("away");
         std::fs::rename(&at, &away).unwrap();
         std::os::unix::fs::symlink(&away, &at).unwrap();
-        if part == "ctx" {
-            assert_needed(&env, "target", &q);
+        if *part == "ctx" {
+            assert_needed(env, "target", q);
         } else {
-            assert_undecided(&env, "target", &unlisted("asker"));
+            assert_undecided(env, "target", &unlisted("asker"));
         }
         std::fs::rename(&away, env.root.join("gone")).unwrap();
-        assert_undecided(&env, "target", &unlisted("asker"));
+        assert_undecided(env, "target", &unlisted("asker"));
     }
 }
 
@@ -589,12 +615,17 @@ fn a_link_to_nothing_under_the_path_counts() {
 /// asked, so one that did and one that didn't count alike.
 #[test]
 fn a_link_to_an_empty_folder_counts_whoever_asked() {
-    for linked in ["asker", "other"] {
+    let stores = ["asker", "other"].map(|linked| {
         let env = strangers();
         if linked == "asker" {
             env.raise("asker", "q1", "session:target", &[]);
-        } else {
-            assert_not_needed(&env, "target");
+        }
+        (linked, env)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (linked, env) in &stores {
+        if *linked == "other" {
+            assert_not_needed(env, "target");
         }
         let at = env.sessions().join(linked).join("ctx/koto");
         if at.exists() {
@@ -604,7 +635,7 @@ fn a_link_to_an_empty_folder_counts_whoever_asked() {
         let empty = env.root.join("empty");
         std::fs::create_dir(&empty).unwrap();
         std::os::unix::fs::symlink(&empty, &at).unwrap();
-        assert_undecided(&env, "target", &unlisted(linked));
+        assert_undecided(env, "target", &unlisted(linked));
     }
 }
 
@@ -672,9 +703,10 @@ fn passed_up_from_a_session_dispatched_elsewhere() {
 
 #[test]
 fn passed_up_from_a_session_below_the_one_it_reached() {
-    for owner in ["director", "manager"] {
-        let (env, q) = passed_up(Some(owner));
-        let (code, text) = needed(&env, "director");
+    let stores = ["director", "manager"].map(|owner| (owner, passed_up(Some(owner))));
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (owner, (env, q)) in &stores {
+        let (code, text) = needed(env, "director");
         assert_eq!(code, 1, "{owner}: {text}");
         assert!(text.contains(&q.identity()), "{owner}: {text}");
     }
@@ -720,13 +752,15 @@ fn passed_up_but_the_question_is_missing() {
 /// question addressed to the session directly is lost the same way.
 #[test]
 fn a_raiser_that_is_gone_keeps_nothing() {
-    let (env, q) = passed_up(None);
-    assert_needed(&env, "director", &q);
-    std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
-    assert_not_needed(&env, "director");
-
+    let (passed_on, passed_on_q) = passed_up(None);
     let env = strangers();
     let q = env.raise("asker", "q1", "session:target", &[]);
+
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    assert_needed(&passed_on, "director", &passed_on_q);
+    std::fs::remove_dir_all(passed_on.sessions().join("worker")).unwrap();
+    assert_not_needed(&passed_on, "director");
+
     assert_needed(&env, "target", &q);
     std::fs::remove_dir_all(env.sessions().join("asker")).unwrap();
     assert_not_needed(&env, "target");
@@ -822,12 +856,12 @@ fn a_refused_copy_of_a_pass_up_outside_the_path_counts() {
 fn passed_up_from_a_session_with_no_log_and_a_damaged_question() {
     let (env, q) = passed_up(None);
     std::fs::remove_file(env.sessions().join("worker/koto-worker.state.jsonl")).unwrap();
-    assert_needed(&env, "director", &q);
+    assert_needed_without_logs(&env, "director", &q, &["worker"]);
     let path = own(&env, "worker").join(&q.id);
     let mut b = body(&path);
     b.as_object_mut().unwrap().remove("time");
     put(&path, &b);
-    assert_undecided(&env, "director", &astray("worker", &q));
+    assert_undecided_without_logs(&env, "director", &astray("worker", &q), &["worker"]);
 }
 
 /// What the line says of a session that holds `q` where koto can't take it.
@@ -863,23 +897,23 @@ fn passed_up_from_a_session_whose_log_gives_another_id() {
 /// still there to be seen.
 #[test]
 fn passed_up_from_a_replaced_session_with_a_damaged_log() {
-    for gone in [true, false] {
+    let stores = [Log::Gone, Log::AnotherId].map(|log| {
         let (env, q) = passed_up(None);
         // koto replaces no session with an open question.
         let answer = env.say_ok(&q, "director", "yes");
         env.ok(&["session", "replace", "worker"]);
         std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
-        assert_not_needed(&env, "director");
-        std::fs::remove_file(env.aimed("director", &q, &answer)).unwrap();
-        assert_needed(&env, "director", &q);
-        if gone {
-            let log = env.sessions().join("worker_r1/koto-worker_r1.state.jsonl");
-            std::fs::remove_file(log).unwrap();
-        } else {
-            give_another_id(&env, "worker_r1");
-        }
-        assert_undecided(&env, "director", &astray("worker_r1", &q));
-        assert_not_needed(&env, "lead");
+        (log, env, q, answer)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (log, env, q, answer) in &stores {
+        assert_not_needed(env, "director");
+        std::fs::remove_file(env.aimed("director", q, answer)).unwrap();
+        assert_needed(env, "director", q);
+        damage(env, "worker_r1", *log);
+        let logless = without_log("worker_r1", *log);
+        assert_undecided_without_logs(env, "director", &astray("worker_r1", q), &logless);
+        assert_not_needed_without_logs(env, "lead", &logless);
     }
 }
 
@@ -903,7 +937,7 @@ fn a_record_of_the_same_number_from_another_session_isnt_the_question() {
     assert!(same.exists(), "not the same number");
     assert_not_needed(&env, "director");
     damage(&env, "solo_r1", Log::Gone);
-    assert_not_needed(&env, "director");
+    assert_not_needed_without_logs(&env, "director", &["solo_r1"]);
 
     // A record of that number that says who made it, copied from another
     // session, doesn't speak for the one that doesn't.
@@ -913,7 +947,7 @@ fn a_record_of_the_same_number_from_another_session_isnt_the_question() {
     let mut b = body(&same);
     b.as_object_mut().unwrap().remove("session");
     put(&same, &b);
-    assert_undecided(&env, "director", &astray("solo_r1", &q));
+    assert_undecided_without_logs(&env, "director", &astray("solo_r1", &q), &["solo_r1"]);
 }
 
 /// Seal `session` by a replace that stops before its successor is in place.
@@ -992,6 +1026,11 @@ fn damage(env: &Env, session: &str, log: Log) {
     }
 }
 
+/// `session`, when [`damage`] took its log away.
+fn without_log(session: &str, log: Log) -> Vec<&str> {
+    (log == Log::Gone).then_some(session).into_iter().collect()
+}
+
 /// Replace `session`, with the flags in `new`, by a successor anchored in
 /// `next`, a directory of its own. `unfinished` names it unless `session` had
 /// finished. Its open question was answered by `answerer`, since koto replaces
@@ -1025,8 +1064,10 @@ fn expected((log, held): (Log, bool)) -> i32 {
     }
 }
 
-fn assert_code(env: &Env, session: &str, cell: (Log, bool), code: i32) {
-    let (got, text) = needed(env, session);
+/// The answer about `session` has the exit code `code`, in the store where
+/// `damaged`'s log is in the state `cell` gives.
+fn assert_code(env: &Env, session: &str, damaged: &str, cell: (Log, bool), code: i32) {
+    let (got, text) = needed_without_logs(env, session, &without_log(damaged, cell.0));
     assert_eq!(got, code, "{cell:?}, asked about {session}: {text}");
 }
 
@@ -1034,7 +1075,7 @@ fn assert_code(env: &Env, session: &str, cell: (Log, bool), code: i32) {
 /// successor's directory.
 #[test]
 fn every_state_of_a_replaced_sessions_own_question() {
-    for cell in CELLS {
+    let stores = CELLS.map(|cell| {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
         replaced_with_an_open_question(&env, "asker", &q, "target", &[], Some("asker"));
@@ -1042,8 +1083,12 @@ fn every_state_of_a_replaced_sessions_own_question() {
             std::fs::remove_file(own(&env, "asker").join(&q.id)).unwrap();
         }
         damage(&env, "asker_r1", cell.0);
-        assert_code(&env, "target", cell, expected(cell));
-        assert_code(&env, "next", cell, expected(cell));
+        (cell, env)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (cell, env) in &stores {
+        assert_code(env, "target", "asker_r1", *cell, expected(*cell));
+        assert_code(env, "next", "asker_r1", *cell, expected(*cell));
     }
 }
 
@@ -1052,7 +1097,7 @@ fn every_state_of_a_replaced_sessions_own_question() {
 /// so with its log gone koto still takes them for its own.
 #[test]
 fn every_state_of_a_question_whose_successor_has_another_name() {
-    for cell in CELLS {
+    let stores = CELLS.map(|cell| {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
         let new = ["--as", "heir"];
@@ -1061,28 +1106,36 @@ fn every_state_of_a_question_whose_successor_has_another_name() {
             std::fs::remove_file(own(&env, "heir").join(&q.id)).unwrap();
         }
         damage(&env, "asker", cell.0);
+        (cell, env)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (cell, env) in &stores {
         let code = if cell.0 == Log::Gone {
             1
         } else {
-            expected(cell)
+            expected(*cell)
         };
-        assert_code(&env, "target", cell, code);
-        assert_code(&env, "next", cell, code);
+        assert_code(env, "target", "asker", *cell, code);
+        assert_code(env, "next", "asker", *cell, code);
     }
 }
 
 /// Its question, passed on by the session it asked.
 #[test]
 fn every_state_of_a_replaced_sessions_question_that_was_passed_on() {
-    for cell in CELLS {
+    let stores = CELLS.map(|cell| {
         let (env, q) = passed_up(None);
         replaced_with_an_open_question(&env, "worker", &q, "director", &[], None);
         if !cell.1 {
             std::fs::remove_file(own(&env, "worker").join(&q.id)).unwrap();
         }
         damage(&env, "worker_r1", cell.0);
-        assert_code(&env, "director", cell, expected(cell));
-        assert_not_needed(&env, "lead");
+        (cell, env)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (cell, env) in &stores {
+        assert_code(env, "director", "worker_r1", *cell, expected(*cell));
+        assert_not_needed_without_logs(env, "lead", &without_log("worker_r1", cell.0));
     }
 }
 
@@ -1090,7 +1143,7 @@ fn every_state_of_a_replaced_sessions_question_that_was_passed_on() {
 /// newer koto may take for one that opens it again.
 #[test]
 fn every_state_of_a_replaced_sessions_record_of_unknown_kind() {
-    for cell in CELLS {
+    let stores = CELLS.map(|cell| {
         let env = strangers();
         let q = env.raise("asker", "q1", "session:target", &[]);
         let answer = env.say_ok(&q, "target", "yes");
@@ -1111,8 +1164,12 @@ fn every_state_of_a_replaced_sessions_record_of_unknown_kind() {
             env.plant(holder, &q, "000000000005", &b);
         }
         damage(&env, "asker_r1", cell.0);
-        assert_code(&env, "target", cell, 2);
-        assert_code(&env, "next", cell, 2);
+        (cell, env)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (cell, env) in &stores {
+        assert_code(env, "target", "asker_r1", *cell, 2);
+        assert_code(env, "next", "asker_r1", *cell, 2);
     }
 }
 
@@ -1128,10 +1185,10 @@ fn a_session_without_its_log_doesnt_keep_its_own_directory() {
     let (code, text) = needed(&env, "asker");
     assert_eq!(code, 1, "{text}");
     damage(&env, "asker", Log::Gone);
-    assert_not_needed(&env, "asker");
-    assert_needed(&env, "target", &q);
+    assert_not_needed_without_logs(&env, "asker", &["asker"]);
+    assert_needed_without_logs(&env, "target", &q, &["asker"]);
     damage(&env, "target", Log::Gone);
-    assert_not_needed(&env, "target");
+    assert_not_needed_without_logs(&env, "target", &["asker", "target"]);
 }
 
 // What the index route reads.
@@ -1142,7 +1199,7 @@ fn a_session_without_its_log_doesnt_keep_its_own_directory() {
 fn an_index_without_the_question_still_finds_it() {
     let env = strangers();
     let q = env.raise("asker", "q1", "session:target", &[]);
-    build_index(&env);
+    build_index(&env, &[]);
     let text = std::fs::read_to_string(index(&env)).unwrap();
     let is_wait = |l: &&str| serde_json::from_str::<Value>(l).unwrap()["t"] == "waits";
     assert!(text.lines().any(|l| is_wait(&l)), "no row to drop: {text}");
@@ -1165,7 +1222,7 @@ fn only_sessions_holding_records_are_read() {
     let env = strangers();
     start(&env, "quiet", None);
     env.raise("asker", "q1", "session:other", &[]);
-    build_index(&env);
+    build_index(&env, &[]);
     let out = ask(&env, "target", &[("KOTO_TEST_NEEDED_READ_PROBE", "1")]);
     assert_eq!(out.code, 0, "{}", out.all());
     let mut read: Vec<&str> = out
