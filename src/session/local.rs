@@ -1445,17 +1445,6 @@ impl ContextStore for LocalBackend {
         let mut held = None;
         self.with_manifest_lock(session, || {
             crate::session::id_check::check_id_log(session, &self.state_path(session))?;
-            // A key the manifest doesn't list leaves it as it is. A deferred
-            // cloud removal takes this lock in a session with no ctx
-            // directory, creating one, and an empty manifest written here
-            // would go up over the bucket's at the next push. The manifest
-            // without the key is on disk before its file goes, so running
-            // out of room removes nothing.
-            let mut manifest = self.read_manifest(session)?;
-            let staged = match manifest.keys.remove(key) {
-                Some(_) => Some(self.stage_manifest(session, &manifest)?),
-                None => None,
-            };
             if content_path.exists() {
                 if self.home_wake.tells_of_removing(key) {
                     held = fs::read(&content_path).ok();
@@ -1465,10 +1454,16 @@ impl ContextStore for LocalBackend {
                 })?;
             }
             let _ = fs::remove_file(&key_lock_path);
-            match staged {
-                Some(staged) => self.publish_manifest(session, staged),
-                None => Ok(()),
+
+            // A key the manifest doesn't list leaves it as it is. A deferred
+            // cloud removal takes this lock in a session with no ctx
+            // directory, creating one, and an empty manifest written here
+            // would go up over the bucket's at the next push.
+            let mut manifest = self.read_manifest(session)?;
+            if manifest.keys.remove(key).is_none() {
+                return Ok(());
             }
+            self.write_manifest(session, &manifest)
         })?;
         if let Some(content) = held {
             self.home_wake.removed(session, key, &content);

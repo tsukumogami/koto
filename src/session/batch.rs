@@ -30,8 +30,8 @@
 //! are separate processes:
 //!
 //! - `cloud-batch.jsonl`: one line per deferred context write, in order,
-//!   recorded before the write is made; one that fails and leaves the key
-//!   as it was takes its line back.
+//!   recorded before the write is made; an add that fails takes its line
+//!   back, a removal that fails leaves it.
 //!   A removal that isn't deferred adds a line too, when the batch wrote the
 //!   key and couldn't be flushed first. Half a line, which a stopped writer
 //!   left, is passed over.

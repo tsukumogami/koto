@@ -8513,21 +8513,13 @@ impl ContextStore for CloudBackend {
                 let Some((journal, lock)) = self.open_batch(session)? else {
                     return Ok(false);
                 };
-                let line = journal.record(
+                journal.record(
                     &lock,
                     &batch::Op::Remove {
                         key: key.to_string(),
                     },
                 )?;
-                if let Err(e) = self.local.remove(session, key) {
-                    // As for an add: a key that is still here would go up,
-                    // over one another host may have put there since. One
-                    // whose file is gone keeps the line.
-                    if self.local.ctx_exists(session, key) {
-                        journal.take_back(&lock, line);
-                    }
-                    return Err(e);
-                }
+                self.local.remove(session, key)?;
                 forget_owed();
                 Ok(true)
             })?;
