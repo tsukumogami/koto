@@ -619,12 +619,18 @@ none that names its parent. One command can write several lines.
 
 A `question` line follows every change to a question: raised, its content
 stored, answered, withdrawn, settled, passed on, carried, or one of these taken
-back, and each copy of these that another session gets, the one above it or a
-successor. The kind is the same for all of them, and only a pass between two
-sessions and a copy that one session handed on to another name more than the one
-session. So a line never says that a question was answered, or that a person is
-asked: a pass to or from a person has no `from` and no `to`. Ask koto what is so
-now, for example with `koto decisions open --at <session>`.
+back, and each copy of these that another session gets: the one above the
+session that recorded the change, or a successor. The kind is the same for all
+of them, and only a pass between two sessions and a copy that one session handed
+on to another name more than the one session. So a line never says that a
+question was answered, or that a person is asked: a pass to or from a person has
+no `from` and no `to`. The names in two lines together, one for a change and one
+for its copy, can hint that a session other than the raiser acted; no line says
+so. Ask koto what is so now, for example with
+`koto decisions open --at <session>`.
+
+After `koto session replace`, a line for a question raised before it gives the
+raiser's old `id` beside a name that its successor usually has now.
 
 ### What a reader may rely on
 

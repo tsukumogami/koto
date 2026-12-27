@@ -8,9 +8,12 @@
 //! already there changed nothing. A pull, an import and `koto session replace`
 //! bring keys in another way and leave no line.
 //!
-//! A line names whose question it is, never who acted on it: an answer, a
-//! withdrawal, a settle and a pass to a person all leave the same line as
-//! the raise did. Only a pass between two sessions names more.
+//! The line for a change names whose question it is, whoever acted on it: an
+//! answer, a withdrawal, a settle and a pass to a person all leave the same
+//! line as the raise did. Only a pass between two sessions names more. The
+//! line for a copy names the session that got it: the one above whoever
+//! recorded the change, or a successor. So two lines together can hint that
+//! another session acted. No line says so.
 
 use koto_session_reader::decisions::entry::Entry;
 use koto_session_reader::decisions::questions::{is_lifecycle, is_question, recipient_of};
@@ -138,7 +141,19 @@ fn changed_by(backend: &Backend, body: &DecisionBody, left: Option<&Recipient>) 
         Backend::Local(_) => None,
         Backend::Cloud(_) => original(true),
     })?;
-    named_by(&original, None).map(|c| Changed { passed: None, ..c })
+    let changed = named_by(&original, None)?;
+    // A session moved aside by `--replace-terminal` has a new name, and what
+    // it stored still holds the one that is now another session's.
+    let session = if changed.id == target.id {
+        target.name.clone()
+    } else {
+        changed.session
+    };
+    Some(Changed {
+        session,
+        passed: None,
+        ..changed
+    })
 }
 
 /// [`changed_by`] for a record that says itself which question it is about.

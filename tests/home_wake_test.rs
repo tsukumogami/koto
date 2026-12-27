@@ -880,6 +880,48 @@ fn a_withdrawal_taken_back_leaves_a_line_for_its_question() {
     assert_eq!(added, [question(h.named("r"))]);
 }
 
+/// A finished session whose name went to a new one keeps its questions under
+/// the name it was moved to; what it stored still holds the old one.
+#[test]
+fn a_change_taken_back_after_a_move_aside_names_the_session_moved() {
+    let h = Hosts::local();
+    h.init("p", &[]);
+    h.init("w", &["--dispatched-by", "p"]);
+    let id = h.raise("w", "p");
+    // Only a session with no open question is moved aside.
+    let withdrawn = id_of(&h.decide(&["moot", "w", &id, "--in", "w", "--reason", "r"]));
+    let raiser = h.named("w");
+    h.ok(&["cancel", "w"]);
+    h.init("w", &["--replace-terminal", "--dispatched-by", "p"]);
+    let moved = h.named("w_r1");
+    assert_eq!(moved["id"], raiser["id"]);
+    assert_ne!(h.named("w")["id"], raiser["id"]);
+    // The withdrawal, and then the question it opened again.
+    for record in [&withdrawn, &id] {
+        let added = h.added(|| {
+            h.decide(&["reverse", "w_r1", record, "--in", "p", "--reason", "r"]);
+        });
+        assert_eq!(added, [question(moved.clone())], "{record}");
+    }
+}
+
+/// This host holds nothing of the session whose question is taken back.
+#[test]
+fn a_question_taken_back_on_another_host_is_read_from_the_bucket() {
+    let h = Hosts::cloud();
+    h.init("m", &[]);
+    h.init("w", &[]);
+    // Above `w` is a session koto can't find, so `m` may take it back.
+    h.ok(&["session", "link", "w", "--dispatched-by", "elsewhere"]);
+    let id = h.raise("w", "m");
+    h.ok_on(2, &["status", "m"]);
+    let reverse = ["decisions", "reverse", "w", &id, "--in", "m"];
+    let why = ["--reason", "r", "--by", "session"];
+    h.ok_on(2, &[&reverse[..], &why].concat());
+    assert!(!h.session_file(2, "w", "").exists());
+    assert_eq!(h.lines_on(2), [question(h.named("w"))]);
+}
+
 #[test]
 fn a_question_passed_between_sessions_leaves_a_line_naming_both() {
     let h = asker();
@@ -1168,6 +1210,8 @@ fn a_question_the_bucket_refused_leaves_no_line() {
         let args = [&["decisions"], &raising[..]].concat();
         let out = h.command(1, &args).output().unwrap();
         assert!(!out.status.success(), "{out:?}");
+        let refused: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(refused["code"], "decision_write_failed", "{refused}");
     });
     let stored = h.session_file(1, "w", "ctx/koto/decisions/000000000001");
     assert!(!stored.exists());
