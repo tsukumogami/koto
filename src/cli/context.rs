@@ -74,9 +74,10 @@ pub fn handle_add(
     // local copy holds writes the bucket doesn't have yet.)
     //
     // The store write is confirmed: under the cloud backend an upload the
-    // bucket doesn't confirm fails the command, naming the key, and returns
-    // before the `context_added`, so the bucket's log never names a key its
-    // manifest leaves out (koto#646).
+    // bucket doesn't confirm fails the command, naming the key. The
+    // `context_added` is then written on this host (koto#1369) and not sent,
+    // so the bucket's log never names a key its manifest leaves out
+    // (koto#646).
     backend
         .add_context_locked(
             session,

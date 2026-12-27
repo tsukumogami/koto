@@ -1045,6 +1045,18 @@ to `0.9.x`).
 
 ### Fixed
 
+- **The flush finishes a `koto context add` whose upload failed
+  ([koto#1369](https://github.com/tsukumogami/koto/issues/1369)).** Under the
+  cloud backend, an add whose content the bucket didn't take stopped before it
+  wrote the `context_added` event, but printed `push_owed` with
+  `applied: true` and named a flush. The flush sent the content and exited 0,
+  and the event was never written. The add now writes the event to this host's
+  log, and the flush sends the content, the list of keys and the log, in that
+  order. The line on stderr names the flush too. It used to say to run the add
+  again, which would now write a second event. The flush of a write window or
+  a tick also holds the log back while the content of an older key is still
+  owed: before, it sent the log, and after a `koto --offline context add` that
+  log could name a key the bucket's list left out.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

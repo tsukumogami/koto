@@ -83,3 +83,31 @@ impl std::fmt::Display for ContextEventFailed {
 }
 
 impl std::error::Error for ContextEventFailed {}
+
+/// `koto context add` stored `key` of `session` on this host, and the bucket
+/// didn't confirm its upload, for `cause` (koto#1369).
+///
+/// The add goes on to write its event and then fails with this error, so it
+/// only surfaces once the whole write is on this host. That's why it names
+/// the flush: a second add would write a second event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContextUploadFailed {
+    pub(crate) session: String,
+    pub(crate) key: String,
+    pub(crate) cause: String,
+}
+
+impl std::fmt::Display for ContextUploadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cloud sync: context key '{}' of session '{}' and its context_added event are \
+             stored on this host, but its upload to the bucket failed and the bucket's manifest \
+             leaves it out until a later push uploads it; run `koto session flush {}` once the \
+             bucket answers: {}",
+            self.key, self.session, self.session, self.cause
+        )
+    }
+}
+
+impl std::error::Error for ContextUploadFailed {}
