@@ -70,6 +70,13 @@ poll-forge-neutral | pr,push | * | - | scripts/check-poll-forge-neutral.sh && sc
 # test runs the check on the tree first, then on its fixtures.
 inline-evidence | pr,push | * | - | bash scripts/check-inline-evidence_test.sh
 
+# Every test crate includes the test-home module, and no test builds a koto
+# command without the koto_command helpers. The tests in tests/test_home_env.rs
+# and tests/koto_command_env.rs decide both; this says the same without a
+# build, as scripts/pre-commit does. It runs the check on the tree first, then
+# on the cases it shares with those tests, then from the hook. Needs git.
+test-crate-rules | pr,push | * | - | bash scripts/check-test-crate-rules_test.sh
+
 # scripts/run-tests.sh's cargo test fallback runs every test binary after one
 # fails (--no-fail-fast). The test builds a throwaway two-binary crate
 # offline with nextest hidden, so it needs cargo, which the job installs.

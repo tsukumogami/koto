@@ -63,6 +63,10 @@
     "run-tests-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests_test.sh"], "timeout_secs": 600, "max_procs": 2048,
       "hosted": [
         {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/run-tests_test.sh"}
+      ]},
+    "test-crate-rules": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-test-crate-rules_test.sh"],
+      "hosted": [
+        {"workflow": ".github/workflows/validate.yml", "job": "static-checks", "runs": "bash scripts/check-test-crate-rules_test.sh"}
       ]}
   },
   "entries": [
@@ -89,6 +93,10 @@
     {
       "paths": ["scripts/run-tests.sh", "scripts/run-tests_test.sh"],
       "commands": ["run-tests-test"]
+    },
+    {
+      "paths": ["scripts/check-test-crate-rules.sh", "scripts/check-test-crate-rules_test.sh", "scripts/pre-commit", "tests/fixtures/test-crate-rules.txt"],
+      "commands": ["test-crate-rules"]
     }
   ],
   "default": ["cargo-test", "doctests", "stability-tests", "fmt", "clippy"],

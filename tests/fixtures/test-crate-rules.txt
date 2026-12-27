@@ -1,0 +1,269 @@
+# What the two test-crate rules accept and refuse, one small tree per case.
+#
+# Three readers hold themselves to it: scripts/check-test-crate-rules_test.sh,
+# which runs scripts/check-test-crate-rules.sh on each tree, and
+# tests/test_home_env.rs and tests/koto_command_env.rs, which run both their own
+# rule and that script on each. A pattern changed on one side only fails there,
+# as long as a case shows the difference: add one with every change.
+#
+# Format. A line starting with "== " is an instruction, every other line after
+# a "== file:" is that file's text, and what stands before the first case is
+# comment. The first case, "base", is the tree every later case starts from;
+# a file a case names replaces the one in the base.
+#
+#   == case: <name>
+#   == refused: <rule> <path>    a file the rule must refuse; repeat for more.
+#                                None means every file passes both rules.
+#   == file: <path>
+#
+# The paths end in .rs only here, so the rules don't read this file itself.
+
+== case: base
+== file: src/lib.rs
+#[cfg(test)]
+#[path = "../tests/support/test_home.rs"]
+mod test_home;
+== file: tests/support/test_home.rs
+pub const TEST_HOME_ENV: &str = "X";
+== file: tests/support/host_session.rs
+#[path = "test_home.rs"]
+mod test_home;
+== file: tests/support/koto_command.rs
+#[path = "test_home.rs"]
+mod test_home;
+pub fn koto_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_koto"))
+}
+pub fn koto_std() -> Command {
+    Command::new(koto_bin())
+}
+== file: tests/other.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+== file: tests/third.rs
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+== case: home-direct
+== file: tests/case.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+
+== case: home-through-koto-command
+== file: tests/case.rs
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+== case: home-through-host-session
+== file: tests/case.rs
+#[path = "support/host_session.rs"]
+mod host_session;
+
+== case: home-attribute-split-over-lines
+== file: tests/case.rs
+#[path
+    =
+	"support/test_home.rs"
+]
+mod test_home;
+
+== case: home-path-through-the-tests-folder
+== file: tests/case.rs
+#[path = "../tests/support/test_home.rs"]
+mod test_home;
+
+== case: home-path-without-the-support-folder
+== file: tests/case.rs
+#[path = "test_home.rs"]
+mod test_home;
+
+== case: home-after-other-modules
+== file: tests/case.rs
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/host_session.rs"]
+mod host_session;
+
+== case: home-missing
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+#[test]
+fn works() {}
+
+== case: home-missing-in-an-empty-crate
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+
+== case: home-missing-with-another-module
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+
+== case: home-module-with-a-longer-name
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+#[path = "support/test_home_probe.rs"]
+mod test_home_probe;
+#[path = "support/my_koto_command.rs"]
+mod my_koto_command;
+
+== case: home-path-through-another-folder
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+#[path = "helpers/test_home.rs"]
+mod test_home;
+#[path = "../support/host_session.rs"]
+mod host_session;
+
+== case: home-module-named-but-not-included
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+// See support/test_home.rs.
+mod test_home;
+use koto_command::koto;
+
+== case: home-missing-in-two-crates
+== refused: test-home tests/case.rs
+== refused: test-home tests/other.rs
+== file: tests/case.rs
+fn a() {}
+== file: tests/other.rs
+fn b() {}
+
+== case: home-not-asked-of-a-file-below-a-folder
+== file: tests/support/helper.rs
+pub fn help() {}
+== file: tests/big/main.rs
+fn a() {}
+
+== case: home-dropped-by-koto-command
+== refused: test-home tests/support/koto_command.rs
+== file: tests/support/koto_command.rs
+pub fn koto() {}
+
+== case: home-dropped-by-host-session
+== refused: test-home tests/support/host_session.rs
+== file: tests/support/host_session.rs
+#[path = "koto_command.rs"]
+mod koto_command;
+
+== case: home-dropped-by-the-library
+== refused: test-home src/lib.rs
+== file: src/lib.rs
+pub mod engine;
+
+== case: command-through-the-helpers
+== file: tests/case.rs
+#[path = "support/koto_command.rs"]
+mod koto_command;
+fn a() {
+    koto_command::koto().arg("version");
+    koto_command::koto_std().arg(koto_command::koto_bin());
+    koto_command::scrub(&mut Command::new("sh")).arg("-c");
+}
+
+== case: command-assert-cmd-lookup
+== refused: koto-command tests/case.rs
+== file: tests/case.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+fn a() {
+    assert_cmd::Command::cargo_bin("koto").unwrap();
+}
+
+== case: command-assert-cmd-lookup-split-over-lines
+== refused: koto-command tests/case.rs
+== file: tests/case.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+fn a() {
+    Command::cargo_bin(
+        "koto"
+    )
+    .unwrap();
+}
+
+== case: command-assert-cmd-lookup-of-another-binary
+== file: tests/case.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+fn a() {
+    Command::cargo_bin("koto-session-list").unwrap();
+}
+
+== case: command-cargo-path-variable
+== refused: koto-command tests/case.rs
+== file: tests/case.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+const KOTO: &str = env!("CARGO_BIN_EXE_koto");
+
+== case: command-cargo-path-variable-of-another-binary
+== file: tests/case.rs
+#[path = "support/test_home.rs"]
+mod test_home;
+const LIST: &str = env!("CARGO_BIN_EXE_session_list");
+
+== case: command-on-the-helper-path
+== refused: koto-command tests/case.rs
+== file: tests/case.rs
+#[path = "support/koto_command.rs"]
+mod koto_command;
+fn a() {
+    std::process::Command::new(koto_command::koto_bin()).arg("version");
+}
+
+== case: command-on-the-helper-path-by-reference
+== refused: koto-command tests/case.rs
+== file: tests/case.rs
+#[path = "support/koto_command.rs"]
+mod koto_command;
+fn a() {
+    Command::new(&koto_command::koto_bin()).arg("version");
+}
+
+== case: command-on-the-helper-path-from-the-crate-root
+== refused: koto-command tests/support/helper.rs
+== file: tests/support/helper.rs
+fn a() {
+    Command::new(crate::koto_command::koto_bin()).arg("version");
+}
+
+== case: command-on-the-helper-path-split-over-lines
+== refused: koto-command tests/support/helper.rs
+== file: tests/support/helper.rs
+fn a() {
+    Command::new(
+        &crate::koto_command::koto_bin(),
+    )
+    .arg("version");
+}
+
+== case: command-on-another-path
+== file: tests/case.rs
+#[path = "support/koto_command.rs"]
+mod koto_command;
+fn a() {
+    Command::new(koto_command::test_account_home()).arg("version");
+}
+
+== case: command-below-a-folder
+== refused: koto-command tests/big/deep/part.rs
+== file: tests/big/deep/part.rs
+const KOTO: &str = env!("CARGO_BIN_EXE_koto");
+
+== case: command-in-another-file-named-like-the-helper
+== refused: koto-command tests/big/koto_command.rs
+== file: tests/big/koto_command.rs
+const KOTO: &str = env!("CARGO_BIN_EXE_koto");
+
+== case: command-in-a-file-that-is-not-rust
+== file: tests/fixtures/notes.txt
+env!("CARGO_BIN_EXE_koto")
+
+== case: both-rules-in-one-crate
+== refused: koto-command tests/case.rs
+== refused: test-home tests/case.rs
+== file: tests/case.rs
+const KOTO: &str = env!("CARGO_BIN_EXE_koto");

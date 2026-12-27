@@ -3,8 +3,10 @@
 //! or the `~/.cache/koto` of the user running the suite.
 //!
 //! The first test reads the test crates and fails on one that doesn't get
-//! the module. The others run this test binary again with `HOME` and
-//! `XDG_CACHE_HOME` at an empty directory standing in for that user's home,
+//! the module. `scripts/check-test-crate-rules.sh` says the same before any
+//! build, and the second test holds the two to one set of cases. The others,
+//! but for the one on the cloud credentials, run this test binary again with
+//! `HOME` and `XDG_CACHE_HOME` at an empty directory standing in for that user's home,
 //! where the probe writes a machine id in-process and runs `koto init`,
 //! which compiles its template into the cache. The directory must stay
 //! empty. The control runs the same probe with the redirect marked as
@@ -15,6 +17,9 @@
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[cfg(unix)]
+#[path = "support/rule_cases.rs"]
+mod rule_cases;
 #[allow(clippy::duplicate_mod)]
 #[path = "support/test_home.rs"]
 mod test_home;
@@ -65,23 +70,18 @@ fn includes(path: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn every_test_crate_gets_the_test_home_module() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for carrier in ["koto_command", "host_session"] {
-        assert!(
-            includes(&root.join(format!("tests/support/{carrier}.rs")))
-                .contains(&"test_home".to_string()),
-            "tests/support/{carrier}.rs no longer includes test_home.rs, so the \
-             tests that include it run with the real HOME"
-        );
-    }
-    assert!(
-        includes(&root.join("src/lib.rs")).contains(&"test_home".to_string()),
-        "src/lib.rs no longer includes tests/support/test_home.rs under \
-         #[cfg(test)], so the unit tests run with the real HOME"
-    );
+/// The modules that bring `test_home.rs` to the crates that include them.
+const CARRIERS: [&str; 2] = [
+    "tests/support/koto_command.rs",
+    "tests/support/host_session.rs",
+];
 
+fn includes_test_home(root: &Path, file: &str) -> bool {
+    includes(&root.join(file)).contains(&"test_home".to_string())
+}
+
+/// The test crates under `root` that don't get the module.
+fn crates_without_test_home(root: &Path) -> Vec<String> {
     let mut crates: Vec<PathBuf> = std::fs::read_dir(root.join("tests"))
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -89,7 +89,7 @@ fn every_test_crate_gets_the_test_home_module() {
         .collect();
     crates.sort();
     assert!(crates.len() > 1, "found no test crate under tests/");
-    let missing: Vec<String> = crates
+    crates
         .iter()
         .filter(|file| {
             !includes(file)
@@ -97,7 +97,26 @@ fn every_test_crate_gets_the_test_home_module() {
                 .any(|m| ["test_home", "koto_command", "host_session"].contains(&m.as_str()))
         })
         .map(|file| file.strip_prefix(root).unwrap().display().to_string())
-        .collect();
+        .collect()
+}
+
+#[test]
+fn every_test_crate_gets_the_test_home_module() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for carrier in CARRIERS {
+        assert!(
+            includes_test_home(root, carrier),
+            "{carrier} no longer includes test_home.rs, so the \
+             tests that include it run with the real HOME"
+        );
+    }
+    assert!(
+        includes_test_home(root, "src/lib.rs"),
+        "src/lib.rs no longer includes tests/support/test_home.rs under \
+         #[cfg(test)], so the unit tests run with the real HOME"
+    );
+
+    let missing = crates_without_test_home(root);
     assert!(
         missing.is_empty(),
         "these test crates run with the HOME of the user running the suite; \
@@ -105,6 +124,24 @@ fn every_test_crate_gets_the_test_home_module() {
          #[path = \"support/test_home.rs\"]\nmod test_home;\n\nin each of:\n  {}",
         missing.join("\n  ")
     );
+}
+
+/// The rule above and `scripts/check-test-crate-rules.sh` refuse the same
+/// files, so neither passes a crate the other rejects.
+#[cfg(unix)]
+#[test]
+fn the_fast_check_agrees_on_what_gets_the_test_home_module() {
+    rule_cases::agree("test-home", |root| {
+        let mut refused = crates_without_test_home(root);
+        refused.extend(
+            CARRIERS
+                .into_iter()
+                .chain(["src/lib.rs"])
+                .filter(|file| !includes_test_home(root, file))
+                .map(str::to_string),
+        );
+        refused
+    });
 }
 
 /// The module that clears the cloud credentials holds the test for it too, so
