@@ -36,6 +36,10 @@ pub trait LogHeader: DeserializeOwned {
     /// The highest `schema_version` this build can read for this log
     /// family. Each family versions independently.
     fn max_supported_schema_version() -> u32;
+    /// Whether an append to this log family cuts off an unfinished last line
+    /// and leaves a `log_tail_cut` event in its place. A family that repairs
+    /// its logs in its own way says no.
+    const CUTS_UNFINISHED_LINE: bool = false;
 }
 
 impl LogHeader for StateFileHeader {
@@ -44,6 +48,40 @@ impl LogHeader for StateFileHeader {
     }
     fn max_supported_schema_version() -> u32 {
         CURRENT_SCHEMA_VERSION
+    }
+    const CUTS_UNFINISHED_LINE: bool = true;
+}
+
+/// A log's bytes as text. A last line without its newline that isn't UTF-8,
+/// as a write stopped inside a character leaves it, ends in a replacement
+/// character there, so it reads as the unfinished line it is. Such bytes in a
+/// finished line are an error.
+fn log_text(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, std::str::Utf8Error> {
+    use std::borrow::Cow;
+    let err = match std::str::from_utf8(bytes) {
+        Ok(text) => return Ok(Cow::Borrowed(text)),
+        Err(e) => e,
+    };
+    let valid = &bytes[..err.valid_up_to()];
+    // The header, the first line, has to be whole.
+    if !valid.contains(&b'\n') || bytes[valid.len()..].contains(&b'\n') {
+        return Err(err);
+    }
+    let mut text = std::str::from_utf8(valid)?.to_string();
+    text.push(char::REPLACEMENT_CHARACTER);
+    Ok(Cow::Owned(text))
+}
+
+/// Read the log at `path` as [`log_text`].
+fn read_log_text(path: &Path) -> std::io::Result<String> {
+    let mut bytes = Vec::new();
+    crate::fs_read::open_plain(path)?.read_to_end(&mut bytes)?;
+    match log_text(&bytes) {
+        Ok(text) => Ok(text.into_owned()),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
     }
 }
 
@@ -156,11 +194,7 @@ pub fn superseded_by_in_log(content: &str) -> Option<SupersedeFence> {
 /// The fence in the log at `path`, read without a lock. A log that doesn't
 /// exist has none.
 pub fn read_fence(path: &Path) -> anyhow::Result<Option<SupersedeFence>> {
-    let read = crate::fs_read::open_plain(path).and_then(|mut file| {
-        let mut content = String::new();
-        file.read_to_string(&mut content).map(|_| content)
-    });
-    match read {
+    match read_log_text(path) {
         Ok(content) => Ok(superseded_by_in_log(&content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::anyhow!(
@@ -511,11 +545,7 @@ pub fn read_log_quiet<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event
 /// The one open of a log file, shared by the whole-log readers and
 /// [`read_events_prefix`]: the log read as far as its events can be read.
 fn read_log_inner<H: LogHeader>(path: &Path, report: TailReport) -> anyhow::Result<LogPrefix<H>> {
-    let content = crate::fs_read::open_plain(path)
-        .and_then(|mut file| {
-            let mut content = String::new();
-            file.read_to_string(&mut content).map(|_| content)
-        })
+    let content = read_log_text(path)
         .map_err(|e| anyhow::anyhow!("failed to open state file {}: {}", path.display(), e))?;
     parse_log_prefix(&content, &path.display().to_string(), report)
 }
@@ -526,9 +556,9 @@ fn read_log_inner<H: LogHeader>(path: &Path, report: TailReport) -> anyhow::Resu
 /// the bytes it is about to push, such as the summary writer, so it never
 /// reads the log a second time.
 pub fn parse_state_log(bytes: &[u8]) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
-    let content = std::str::from_utf8(bytes)
+    let content = log_text(bytes)
         .map_err(|e| EngineError::StateFileCorrupted(format!("state log is not UTF-8: {}", e)))?;
-    parse_log_content(content, "the state log", TailReport::Quiet)
+    parse_log_content(&content, "the state log", TailReport::Quiet)
 }
 
 /// Parse a state file's header from bytes that start at the file's first
@@ -564,10 +594,10 @@ pub fn parse_state_log_at(
     bytes: &[u8],
     path: &Path,
 ) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
-    let content = std::str::from_utf8(bytes).map_err(|e| {
+    let content = log_text(bytes).map_err(|e| {
         EngineError::StateFileCorrupted(format!("state log {} is not UTF-8: {}", path.display(), e))
     })?;
-    parse_log_content(content, &path.display().to_string(), TailReport::Warn)
+    parse_log_content(&content, &path.display().to_string(), TailReport::Warn)
 }
 
 /// Where a [`LogPrefix`] read stopped short of the end of its log.

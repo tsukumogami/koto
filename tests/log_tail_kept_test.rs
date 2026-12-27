@@ -433,18 +433,25 @@ fn session_workflows_is_not_complete_over_an_unfinished_line() {
     assert_eq!(read(&s)["complete"], true);
 }
 
-/// Changing the header rewrites the whole log: it cuts first, so the line
-/// can't grow into the next event.
+/// Changing the header replaces the whole log, and cuts in the same step: the
+/// unfinished line gets no newline that would make it a finished one.
 #[test]
-fn a_header_change_cuts_the_unfinished_line_first() {
-    for cloud in BOTH {
-        for tail in [HALF, HALF_CHARACTER] {
-            let s = Session::new(cloud);
-            s.end_in(tail);
-            let ws = s.f.host.ws.to_str().unwrap().to_string();
-            s.ok(&["session", "update", "s", "--execution-dir", &ws]);
-            assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
-        }
+fn a_header_change_cuts_the_unfinished_line() {
+    use koto::engine::persistence::read_header;
+    for tail in [HALF, HALF_CHARACTER] {
+        let s = Session::new(false);
+        let events = s.log();
+        s.end_in(tail);
+        koto::engine::claim::rewrite_header_atomically(&s.log_path(), |mut h| {
+            h.workflow = "other".to_string();
+            h
+        })
+        .unwrap();
+        assert_eq!(read_header(&s.log_path()).unwrap().workflow, "other");
+        let log = lines(&s.log());
+        assert_eq!(log[1..log.len() - 1], lines(&events)[1..]);
+        assert_eq!(log[log.len() - 1]["type"], "log_tail_cut");
+        assert_eq!(log[log.len() - 1]["payload"]["bytes"], tail.len());
     }
 }
 

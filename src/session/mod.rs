@@ -694,21 +694,16 @@ pub struct PrefixRead {
 /// mechanism, so a crash between acquisition and drop cannot strand
 /// the parent state file.
 ///
-/// The guard owns the open `File`. Callers should hold it for the
-/// duration of the critical section and let it drop at the end of
-/// scope; there is no explicit `release` method because the guard's
-/// entire job is to tie the lock lifetime to the Rust scope.
+/// Callers should hold it for the duration of the critical section and
+/// let it drop at the end of scope; there is no explicit `release` method
+/// because the guard's entire job is to tie the lock lifetime to the Rust
+/// scope.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct SessionLock {
-    // The field is intentionally read-only and unused outside the
-    // Drop impl: its sole purpose is to keep the file descriptor open
-    // so the kernel-level flock remains held.
-    _file: std::fs::File,
-    // Debug builds record the holder so an idempotent append on the same
-    // thread and file panics instead of deadlocking (see `lock_state_file`).
-    #[cfg(debug_assertions)]
-    _held: crate::engine::persistence::held_state_locks::Held,
+    // Never read: it holds the lock until it is dropped, and lets a write of
+    // the same thread know whose lock it meets.
+    _lock: crate::engine::persistence::StateLock,
 }
 
 /// Non-Unix fallback. koto does not support Windows today; this stub

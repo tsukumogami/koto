@@ -30,7 +30,7 @@ use s3::{Bucket, Region};
 
 use crate::config::CloudConfig;
 use crate::engine::atomic_fs::StagedFile;
-use crate::engine::persistence::LogLeft;
+use crate::engine::persistence::{AppendFailed, LogLeft};
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
@@ -5606,10 +5606,12 @@ impl CloudBackend {
     /// [`CloudBackend::mark_log_owed`] just marked. An append refused before
     /// its line went in, by a fence, another session under the name or
     /// another store, wrote nothing, and neither did one that failed with the
-    /// log as it was: its note is taken back, so the command answers with the
-    /// error. A log that changed may hold the line or part of it, and keeps
-    /// the note. The log stays marked, which costs a push; only
-    /// [`CloudBackend::add_context_steps`] takes back the mark it made.
+    /// log as it was or says that nothing of the event is there: its note is
+    /// taken back, so the command answers with the error. A repair of the
+    /// log's end is no write of the event. Any other log that changed may
+    /// hold the line or part of it, and keeps the note. The log stays marked,
+    /// which costs a push; only [`CloudBackend::add_context_steps`] takes back
+    /// the mark it made.
     fn commit_noted_event(
         &self,
         id: &str,
@@ -5623,7 +5625,10 @@ impl CloudBackend {
         self.local
             .commit_event_held(id, held, payload, timestamp)
             .inspect_err(|e| {
-                if refused_before_append(e) || unchanged_since(&log, before) {
+                let nothing_there = e
+                    .downcast_ref::<AppendFailed>()
+                    .is_some_and(|f| matches!(f.left, LogLeft::Appendable | LogLeft::Unappendable));
+                if refused_before_append(e) || nothing_there || unchanged_since(&log, before) {
                     take_back_own_write(&self.local.session_dir(id));
                 }
             })
@@ -5755,17 +5760,15 @@ impl CloudBackend {
             .commit_logged_held(id, event, timestamp, held, begun.batch)
             .map_err(|e| {
                 let e = ContextEventFailed::wrap(id, event, e);
-                // The log's push is owed only for what this add put there. A
-                // flush can't write the event, and it would send the bucket
-                // a line that isn't whole.
+                // The log's push is owed for what this add put there, which
+                // can be a repair of the log's end without the event: a cut,
+                // a split or a newline.
                 let owes_nothing = e
                     .downcast_ref::<ContextEventFailed>()
                     .is_some_and(|f| match f.left {
-                        Some(LogLeft::Whole) => false,
-                        Some(LogLeft::Unfinished) => true,
-                        Some(LogLeft::Appendable | LogLeft::Unappendable) | None => {
-                            unchanged_since(&log, before)
-                        }
+                        Some(LogLeft::Whole | LogLeft::Unfinished) => false,
+                        Some(LogLeft::Appendable) => taken_back_since(&log, before),
+                        Some(LogLeft::Unappendable) | None => unchanged_since(&log, before),
                     });
                 if owes_nothing {
                     owed::confirm(&self.local.session_dir(id), OwedClass::StateLog, begun.made);
@@ -11732,6 +11735,15 @@ fn unchanged_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)
     before.is_some() && file_stamp(path) == before
 }
 
+/// Whether the log at `path`, to which nobody else has written since `before`
+/// was read from it ([`file_stamp`]), holds the same bytes again: an append
+/// that failed took back what it wrote, which leaves another time. Any repair
+/// of the log's end makes it longer or puts another file there.
+fn taken_back_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)>) -> bool {
+    let place = |stamp: Option<(u64, _, u64)>| stamp.map(|(len, _, inode)| (len, inode));
+    before.is_some() && place(file_stamp(path)) == place(before)
+}
+
 /// Whether a sync failure must stop the command rather than warn: the
 /// session was imported elsewhere, or another host's writes conflict with
 /// this one's. Everything else (an unreachable bucket, a refused request)
@@ -13823,6 +13835,39 @@ mod tests {
             ("GET", false),
             "the read made no GET of the state file it pushed"
         );
+    }
+
+    /// What goes up after a header rewrite is the log as it was cut: whole
+    /// lines and the mark.
+    #[test]
+    fn rewrite_header_pushes_no_unfinished_last_line() {
+        let tmp = TempDir::new().unwrap();
+        let mut torn = seed_session(tmp.path(), "wf", None);
+        torn.extend_from_slice(br#"{"seq":1,"times"#);
+        let state = tmp.path().join("wf").join(state_file_name("wf"));
+        fs::write(&state, torn).unwrap();
+        let endpoint = serve(Vec::new());
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+
+        backend
+            .rewrite_header("wf", &|mut h| {
+                h.execution_dir = Some(tmp.path().join("anchor"));
+                h
+            })
+            .unwrap();
+
+        let pushed = endpoint
+            .last_put(&state_key_suffix("wf"))
+            .expect("the rewrite pushed the state file");
+        assert_eq!(pushed, fs::read(&state).unwrap());
+        let pushed = String::from_utf8(pushed).unwrap();
+        assert!(pushed.ends_with('\n'), "{pushed}");
+        let lines: Vec<&str> = pushed.lines().collect();
+        assert_eq!(lines.len(), 2, "{pushed}");
+        let mark: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(mark["type"], "log_tail_cut");
+        assert_eq!(mark["payload"]["bytes"], 15);
+        assert_eq!(mark["payload"]["after_seq"], 0);
     }
 
     // -- session.cloud.path_style --

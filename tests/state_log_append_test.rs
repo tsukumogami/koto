@@ -438,10 +438,10 @@ fn a_merged_last_line_is_split_by_the_next_write() {
     assert_one_event_per_line(&log);
 }
 
-/// A genuinely truncated last line behaves as it did: reads recover with
-/// the truncated-line warning, and a write is refused with the same error.
+/// Reads recover from a truncated last line with a warning and leave it
+/// where it is, and a write cuts it off and says so in the log.
 #[test]
-fn a_truncated_last_line_behaves_as_before() {
+fn a_write_cuts_a_truncated_last_line_that_a_read_leaves() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
     setup(dir);
@@ -452,18 +452,23 @@ fn a_truncated_last_line_behaves_as_before() {
 
     let out = run_ok(dir, &["status", "s"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("warning: truncated final line"));
-
-    let out = koto(dir)
-        .args(["context", "add", "s", "after", "--from-file", "note.txt"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("failed to parse last event line"),
-        "{stdout}"
-    );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), truncated);
+
+    run_ok(
+        dir,
+        &["context", "add", "s", "after", "--from-file", "note.txt"],
+    );
+    let whole = &truncated[..truncated.rfind('\n').unwrap() + 1];
+    let written = std::fs::read_to_string(&log).unwrap();
+    let added: Vec<serde_json::Value> = written
+        .strip_prefix(whole)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let types: Vec<_> = added.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["log_tail_cut", "context_added"]);
+    assert_one_event_per_line(&log);
 }
 
 /// The background children and grandchildren of a command that timed out

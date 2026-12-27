@@ -929,6 +929,33 @@ fn a_log_is_unchanged_only_when_it_is_the_same_file_as_it_was() {
     assert!(!unchanged_since(&log, before), "another file is there");
 }
 
+/// A write cut back off the log leaves its bytes as they were, at another
+/// time. A repair that stays, or another file in the log's place, doesn't.
+#[test]
+fn a_log_is_taken_back_only_when_it_holds_what_it_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    assert!(!taken_back_since(&log, file_stamp(&log)), "no file");
+    std::fs::write(&log, b"one").unwrap();
+    let before = file_stamp(&log);
+    let append = || std::fs::File::options().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut append(), b"\npart").unwrap();
+    append().set_len(3).unwrap();
+    append()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(!unchanged_since(&log, before));
+    assert!(taken_back_since(&log, before));
+
+    append().set_len(4).unwrap();
+    assert!(!taken_back_since(&log, before), "a repair stays");
+
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"two").unwrap();
+    std::fs::rename(&other, &log).unwrap();
+    assert!(!taken_back_since(&log, before), "another file is there");
+}
+
 /// A folder of keys is no key: neither a removal of it nor an add under its
 /// name changes anything, and no more does an add below a key.
 #[test]

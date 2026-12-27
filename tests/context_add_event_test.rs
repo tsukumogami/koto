@@ -242,7 +242,7 @@ fn an_add_whose_log_cannot_be_opened_says_so() {
 }
 
 /// What another command owes the bucket stays owed and keeps its line, for
-/// an add whose event doesn't fit and for one that left half a line.
+/// an add whose event doesn't fit at all and for one that wrote half of it.
 #[test]
 fn another_commands_owed_push_keeps_its_line() {
     for room in [0, 40] {
@@ -250,11 +250,7 @@ fn another_commands_owed_push_keeps_its_line() {
         let _other = OtherWriter::start(&s.f, "s");
         owed::mark(&s.dir(), OwedClass::StateLog).unwrap();
         let out = s.add_with_room(room, &[]);
-        if room == 0 {
-            s.assert_event_missing(&out, "failed to write event to ");
-        } else {
-            s.assert_line_unfinished(&out);
-        }
+        s.assert_event_missing(&out, "failed to write event to ");
         assert_owed_line_last(&out, "s");
         let owed = s.owed();
         assert!(
@@ -264,26 +260,49 @@ fn another_commands_owed_push_keeps_its_line() {
     }
 }
 
-/// Part of the line is left at the end of the log: the add promises nothing
-/// about a second run and sends nothing, and the second run says the same.
+/// Part of the line went in: the add takes it back, so the log is as it was,
+/// and the same add again writes one event.
+#[test]
+fn an_add_that_writes_half_a_line_takes_it_back() {
+    for store in BOTH {
+        let s = Session::new(store, false);
+        let before = s.log();
+        let out = s.add_with_room(40, &[]);
+        s.assert_event_missing(&out, "failed to write event to ");
+        s.assert_owes_nothing(&out);
+        assert_eq!(s.log(), before);
+
+        s.ok(ADD);
+        assert_eq!(events(&s.log()), 1);
+        assert!(!String::from_utf8_lossy(&s.log()).contains("log_tail_cut"));
+    }
+}
+
+/// Without the log's lock nothing is taken back or cut, since another writer
+/// may be at work: the half line stays, the add promises nothing about a
+/// second run, and the second run names the lock.
 #[test]
 fn an_add_that_leaves_half_a_line_promises_nothing() {
     for store in BOTH {
         let s = Session::new(store, false);
+        let lock = s.dir().join(koto::engine::persistence::APPEND_LOCK_FILE);
+        let _ = std::fs::remove_file(&lock);
+        std::fs::create_dir(&lock).unwrap();
         let before = s.log();
-        let sent = (store == Store::Cloud).then(|| s.f.bucket_log("s").unwrap());
         let out = s.add_with_room(40, &[]);
         s.assert_line_unfinished(&out);
-        s.assert_owes_nothing(&out);
-        assert_eq!(s.log().len(), before.len() + 40);
-        assert_eq!(events(&s.log()), 0);
+        let torn = s.log();
+        assert_eq!(torn.len(), before.len() + 40);
+        assert_eq!(events(&torn), 0);
 
         let out = s.run(ADD, &[], None);
-        s.assert_line_unfinished(&out);
-        s.assert_owes_nothing(&out);
-        if let Some(sent) = sent {
-            assert_eq!(s.f.bucket_log("s").unwrap(), sent, "nothing was sent");
-        }
+        let error = s.own_error(&out);
+        assert!(error.contains(lock.to_str().unwrap()), "{error}");
+        assert_eq!(s.log(), torn);
+
+        std::fs::remove_dir(&lock).unwrap();
+        s.ok(ADD);
+        assert_eq!(events(&s.log()), 1);
     }
 }
 
@@ -317,17 +336,16 @@ fn an_add_to_a_log_with_an_unreadable_last_line_promises_nothing() {
     }
 }
 
-/// The log holds bytes that aren't UTF-8, so no event can follow: the add
+/// A finished line holds bytes that aren't UTF-8, so no event can follow: the add
 /// never promises that a second run adds the event, and the second run
 /// answers the same. The cloud store reads the whole log before it stores the
 /// content, so there nothing is stored.
 #[test]
 fn an_add_to_a_log_that_is_not_utf8_promises_nothing() {
-    let cut = &b"{\"seq\":2,\"note\":\"caf\xc3"[..];
     let ended = &b"{\"seq\":2,\"note\":\"caf\xc3\n"[..];
     let earlier = &b"{\"seq\":2,\"note\":\"caf\xc3\"}\n{\"seq\":3}\n"[..];
     for store in BOTH {
-        for (tail, unfinished) in [(cut, true), (ended, false), (earlier, false)] {
+        for tail in [ended, earlier] {
             let s = Session::new(store, false);
             let before = [&s.log()[..], tail].concat();
             std::fs::write(s.log_path(), &before).unwrap();
@@ -342,8 +360,6 @@ fn an_add_to_a_log_that_is_not_utf8_promises_nothing() {
                     assert!(error.starts_with("failed to read state file "), "{text}");
                     assert!(object.get("applied").is_none(), "{text}");
                     assert!(!s.dir().join("ctx").join(KEY).exists(), "{text}");
-                } else if unfinished {
-                    s.assert_line_unfinished(&out);
                 } else {
                     let error = s.own_error(&out);
                     assert!(
