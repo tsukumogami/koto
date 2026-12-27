@@ -608,7 +608,8 @@ fn lower_decider(
             return Err(anyhow!(
                 "validation error: E-CLASSIFIER-STABILITY: state {:?} field {:?} value {:?}: \
                  mode {} beside a stability; the level decides whether answers act\n  \
-                 remedy: remove the mode, or write never for an answer that must not act",
+                 remedy: remove the mode; stable lets the answers act and experimental doesn't, \
+                 and mode never keeps a single answer from acting",
                 state_name,
                 field_name,
                 value,
@@ -1821,10 +1822,12 @@ fn compile_decider_check(
                     return Err(err(
                         "E-CLASSIFIER-STABILITY",
                         format!(
-                            "{}: mode beside a stability; the level decides whether a fail blocks",
-                            at
+                            "{}: mode {} beside a stability; the level decides whether a fail \
+                             blocks",
+                            at,
+                            mode.as_str()
                         ),
-                        "remove the mode",
+                        "remove the mode; stable lets a fail block and experimental doesn't",
                     ));
                 }
                 let place = if stability.is_some() {

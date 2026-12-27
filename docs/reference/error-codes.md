@@ -856,14 +856,51 @@ E-DECIDER-SIBLING-REQUIRED: state "review" field "rationale": the state declares
 
 Fix: make the sibling optional, or declare it too.
 
-**E-DECIDER-FLOOR (error)**: an answer in `auto` can take a transition that targets a terminal state, targets a state whose `default_action` has `requires_confirmation: true`, or has a `when` clause that also tests a `gates.*` key. Every transition whose `when` tests the field at that value is checked, and on a boolean field `"true"` and `true` count alike. The message names the target state and the rule, and the gate key in the gate case. Only `auto` answers are checked.
+**E-DECIDER-FLOOR (error)**: an answer that may act, which is one in `auto` or one of a `stable` question that isn't marked `never`, can take a transition that targets a terminal state, targets a state whose `default_action` has `requires_confirmation: true`, or has a `when` clause that also tests a `gates.*` key. Every transition whose `when` tests the field at that value is checked, and on a boolean field `"true"` and `true` count alike. The message names the target state and the rule, and the gate key in the gate case. Answers that can't act aren't checked: those in `off`, `shadow` or `never`, and every answer of an `experimental` question.
 
 ```
 E-DECIDER-FLOOR: state "review" field "verdict" value "proceed": mode auto is not allowed on the transition to "done": the target is a terminal state
   remedy: set this value's mode to shadow or never; an auto answer can't route to a terminal state, to a state whose default_action requires confirmation, or along a when clause that tests a gate
 ```
 
-Fix: set the answer's mode to `shadow` or `never`. Nothing else in the template suppresses this error.
+On a stable question the message reads:
+
+```
+E-DECIDER-FLOOR: state "review" field "verdict" value "proceed": a stable answer that may act is not allowed on the transition to "done": the target is a terminal state
+  remedy: set this value's mode to never, or call the question experimental; an answer that acts can't route to a terminal state, to a state whose default_action requires confirmation, or along a when clause that tests a gate
+```
+
+Fix: on a question without a level, set the answer's mode to `shadow` or `never`. On a stable question, set it to `never` or call the question `experimental`. Nothing else in the template suppresses this error.
+
+**E-CLASSIFIER-STABILITY (error)**: a `stability` level is unknown, or stands beside something it can't be combined with. The level is `stable` or `experimental`, on a question's `decider` block or on a criterion of a `decider-check` gate. These are refused:
+
+- a level that is neither of the two
+- `mode: off`, `shadow` or `auto` on an answer of a question that has a level, and `mode: shadow` or `veto` on a criterion that has one; `never` is allowed beside either level
+- a state that holds a `stable` question and another question that is `experimental` or has no level
+- a compiled template whose question carries both a level and modes, which koto never writes; compile the source again
+
+```
+E-CLASSIFIER-STABILITY: state "review" field "verdict" value "proceed": mode auto beside a stability; the level decides whether answers act
+  remedy: remove the mode; stable lets the answers act and experimental doesn't, and mode never keeps a single answer from acting
+```
+
+Fix: write one of the two levels, and remove the mode beside it. To keep one answer of a stable question from acting, set that answer's mode to `never`. For questions on one state, make them all `stable` or none of them.
+
+**E-CLASSIFIER-NEVER-ACTS (error)**: a question is `stable`, but an answer that isn't marked `never` could never act, because no conditional transition accepts it. A transition whose `when` doesn't name the field accepts every answer, and on a boolean field `"true"` and `true` count alike. A transition without a `when` doesn't count, because an answer never acts through one.
+
+```
+E-CLASSIFIER-NEVER-ACTS: state "review" field "verdict" value "exit": the question is stable, but no transition with a when accepts this answer, so it can never act
+  remedy: set this value's mode to never, add a transition whose when accepts it, or call the question experimental
+```
+
+A stable question whose every answer is `never` is refused too:
+
+```
+E-CLASSIFIER-NEVER-ACTS: state "review" field "verdict": the question is stable, but every answer is marked never, so none of them can act
+  remedy: call the question experimental
+```
+
+Fix: follow the remedy line. A question that should only be recorded is `experimental`.
 
 #### decider-check diagnostic codes
 

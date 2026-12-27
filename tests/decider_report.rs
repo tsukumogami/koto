@@ -309,7 +309,7 @@ fn baseline(hash: &str) -> Scenario {
 }
 
 fn run_scenario(s: &Scenario, extra: &[&str]) -> Value {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     run_scenario_in(&h, s, extra)
 }
 
@@ -325,7 +325,7 @@ fn run_scenario_in(h: &Harness, s: &Scenario, extra: &[&str]) -> Value {
 }
 
 fn std_hash() -> String {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     current_hash(&h, "review", "verdict")
 }
 
@@ -337,7 +337,7 @@ const INCLUDE: &[&str] = &["--include-custom-endpoints"];
 
 #[test]
 fn help_lists_every_flag() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let out = report(&h, &["--help"]);
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
@@ -356,7 +356,7 @@ fn help_lists_every_flag() {
 
 #[test]
 fn clap_enforces_the_fixture_flag_pairings() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_fixtures(&h, &fixture_body(&["proceed"]));
     for args in [
         vec!["--fixtures", "fx.jsonl"],
@@ -382,7 +382,7 @@ fn clap_enforces_the_fixture_flag_pairings() {
 
 #[test]
 fn default_ledger_is_under_home_and_a_missing_one_is_an_empty_report() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let r = report_json(&h, &[]);
     assert_eq!(r["questions"], json!([]));
     assert_eq!(r["header"]["lines"], 0);
@@ -411,7 +411,7 @@ fn default_ledger_is_under_home_and_a_missing_one_is_an_empty_report() {
 
 #[test]
 fn state_limits_the_questions_in_json_and_table() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let mut lines = pair("s1", 1, "h1", "proceed", "proceed");
     let mut other = consulted(Some("s1"), 5, "h9", "not_applied", Some("exit"), true);
     other["state"] = json!("triage");
@@ -451,7 +451,7 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[test]
 fn the_report_changes_no_byte_with_or_without_fixtures() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let hash = current_hash(&h, "review", "verdict");
     h.user_config("[decider]\ntimeout_ms = 3000\n");
     h.project_config("[decider]\nmode = \"auto\"\n");
@@ -560,7 +560,7 @@ fn metrics_ledger() -> Vec<Value> {
 
 #[test]
 fn json_reports_the_exact_metrics_for_a_known_ledger() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_ledger(&h, &metrics_ledger());
     let r = report_json(&h, &[]);
     assert_eq!(r["questions"].as_array().unwrap().len(), 2);
@@ -661,7 +661,7 @@ fn pct(x: &Value) -> String {
 
 #[test]
 fn the_table_shows_the_same_numbers_as_json() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_ledger(&h, &metrics_ledger());
     let r = report_json(&h, &[]);
     let out = report(&h, &[]);
@@ -774,7 +774,7 @@ fn the_table_shows_the_same_numbers_as_json() {
 
 #[test]
 fn coverage_ignores_unavailable_and_error_consultations_but_rates_do_not() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let mut base = Vec::new();
     for (seq, w, at) in [
         (1, "proceed", true),
@@ -844,7 +844,7 @@ fn coverage_ignores_unavailable_and_error_consultations_but_rates_do_not() {
 
 #[test]
 fn latency_percentiles_exclude_input_unavailable() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let mut lines = Vec::new();
     for (seq, ms) in [(1, 10), (2, 20), (3, 30)] {
         let mut c = consulted(Some("s"), seq, "h", "not_applied", Some("proceed"), true);
@@ -863,7 +863,7 @@ fn latency_percentiles_exclude_input_unavailable() {
 
 #[test]
 fn a_null_session_id_is_counted_but_never_paired() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_ledger(
         &h,
         &[
@@ -883,7 +883,7 @@ fn a_null_session_id_is_counted_but_never_paired() {
 
 #[test]
 fn later_answers_win_duplicates_are_counted_once_and_orphans_are_counted() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_ledger(
         &h,
         &[
@@ -909,7 +909,7 @@ fn later_answers_win_duplicates_are_counted_once_and_orphans_are_counted() {
 
 #[test]
 fn malformed_lines_are_skipped_and_counted_and_the_report_is_full() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let good = metrics_ledger();
     let clean = {
         write_ledger(&h, &good);
@@ -964,7 +964,7 @@ fn auto_ledger(n: u64, covered: u64) -> Vec<Value> {
 
 #[test]
 fn low_coverage_is_flagged_only_past_its_boundaries() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     for (n, covered, flagged) in [(30, 8, true), (29, 8, false), (30, 9, false), (31, 9, true)] {
         write_ledger(&h, &auto_ledger(n, covered));
         let r = report_json(&h, &[]);
@@ -988,7 +988,7 @@ fn low_coverage_is_flagged_only_past_its_boundaries() {
 
 #[test]
 fn the_reported_hash_follows_the_declaration_not_modes_or_thresholds() {
-    let base = standard("never", "never");
+    let base = standard("never", "auto");
     let variants: Vec<(&str, String, bool)> = vec![
         (
             "value description",
@@ -1090,7 +1090,7 @@ fn a_fixture_run_against_the_stub_counts_only_with_the_flag() {
     }
 
     // The table says why too.
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_ledger(&h, &eligible_ledger(&hash));
     write_fixtures(&h, &fixture_body(&baseline(&hash).labels));
     h.stub.set_default(say("proceed"));
@@ -1119,7 +1119,7 @@ fn a_fixture_run_against_the_stub_counts_only_with_the_flag() {
 
 #[test]
 fn metrics_keep_custom_endpoint_consultations_and_the_header_counts_them() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let mut lines = pair("s", 1, "h", "proceed", "proceed");
     let mut env = pair("s", 2, "h", "exit", "exit");
     env[0]["endpoint_origin"] = json!("env");
@@ -1173,7 +1173,7 @@ fn assert_refused(h: &Harness, cmd: Command, case: &str) {
 }
 
 fn refusal_harness() -> Harness {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_fixtures(&h, &fixture_body(&["proceed", "exit"]));
     h.stub.set_default(say("proceed"));
     h
@@ -1289,7 +1289,7 @@ fn a_bad_fixture_line_aborts_before_any_request() {
         ),
     ];
     for (what, line) in bad {
-        let h = Harness::new(&standard("never", "never"));
+        let h = Harness::new(&standard("never", "auto"));
         h.stub.set_default(say("proceed"));
         let body = format!("{}\n{}\n{}\n", good(1), good(2), line);
         write_fixtures(&h, &body);
@@ -1333,7 +1333,7 @@ fn a_bad_fixture_line_aborts_before_any_request() {
 
 #[test]
 fn a_state_without_one_declared_field_is_refused_by_name() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_fixtures(&h, &fixture_body(&["proceed"]));
     let mut cmd = opted_in(&h);
     cmd.args([
@@ -1350,11 +1350,11 @@ fn a_state_without_one_declared_field_is_refused_by_name() {
     assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
     assert!(stderr(&out).contains("\"work\""), "{}", describe(&out));
 
-    let two = standard("never", "never").replace(
+    let two = standard("never", "auto").replace(
         "            - {var: PLAN_DOC, label: plan_path}\n    transitions:",
-        "            - {var: PLAN_DOC, label: plan_path}\n      scope:\n        type: boolean\n        required: false\n        description: The item is small.\n        decider:\n          stability: stable\n          answers:\n            true: {description: \"Small.\", mode: never}\n            false: {description: \"Large.\", mode: never}\n          inputs:\n            - {context: outline.md, label: outline_item}\n    transitions:",
+        "            - {var: PLAN_DOC, label: plan_path}\n      scope:\n        type: boolean\n        required: false\n        description: The item is small.\n        decider:\n          stability: stable\n          answers:\n            true: {description: \"Small.\"}\n            false: {description: \"Large.\", mode: never}\n          inputs:\n            - {context: outline.md, label: outline_item}\n    transitions:",
     );
-    assert_ne!(two, standard("never", "never"));
+    assert_ne!(two, standard("never", "auto"));
     let h = Harness::new(&two);
     write_fixtures(&h, &fixture_body(&["proceed"]));
     let out = run_fixtures(opted_in(&h), &[]);
@@ -1376,7 +1376,7 @@ fn a_state_without_one_declared_field_is_refused_by_name() {
 
 #[test]
 fn fixture_payloads_are_byte_identical_to_the_runtime_payloads() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     h.ready();
     h.stub.push(say("proceed"));
     let out = h.next_mode("auto");
@@ -1436,7 +1436,7 @@ fn a_refused_connection_or_a_rejected_key_aborts_the_run() {
 
 #[test]
 fn a_timeout_or_a_malformed_answer_is_one_no_answer_case() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     h.user_config("[decider]\ntimeout_ms = 300\n");
     write_fixtures(&h, &fixture_body(&["proceed", "exit", "proceed"]));
     h.stub
@@ -1589,7 +1589,7 @@ fn a_directed_exit_where_the_decider_chose_the_value_is_disqualifying() {
 
 #[test]
 fn directed_exits_are_counted_listed_and_kept_out_of_the_pairs() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     write_ledger(
         &h,
         &[
@@ -1709,7 +1709,7 @@ fn macro_recall_equal_to_the_majority_baseline_is_not_enough() {
 #[test]
 fn one_no_answer_case_makes_every_value_ineligible() {
     let hash = std_hash();
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let mut s = baseline(&hash);
     s.labels.push("proceed");
     write_ledger(&h, &s.ledger);
@@ -1789,7 +1789,7 @@ states:
           stability: stable
           answers:
             true: {description: "Ready.", mode: never}
-            false: {description: "Not ready.", mode: never}
+            false: {description: "Not ready."}
           inputs:
             - {var: DIFF, label: diff}
     transitions:
@@ -1965,7 +1965,7 @@ fn a_never_value_is_evaluated_noted_and_can_be_eligible() {
 
 #[test]
 fn the_report_pairs_records_written_by_koto_next() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     h.ready();
     h.stub.push(say("proceed"));
     let out = h.next_mode("auto");
@@ -2037,7 +2037,7 @@ fn config_commands(h: &Harness, user: bool) -> Vec<(String, Command)> {
 fn a_config_parse_error_never_prints_the_file_content() {
     for user in [true, false] {
         for (kind, body) in broken_configs() {
-            let h = Harness::new(&standard("never", "never"));
+            let h = Harness::new(&standard("never", "auto"));
             h.ready();
             write_fixtures(&h, &fixture_body(&["proceed"]));
             h.stub.set_default(say("proceed"));
@@ -2117,7 +2117,7 @@ fn a_config_parse_error_never_prints_the_file_content() {
 /// still counts toward `input_unavailable` but under no reason.
 #[test]
 fn input_unavailable_is_counted_by_reason_when_the_ledger_gives_one() {
-    let h = Harness::new(&standard("never", "never"));
+    let h = Harness::new(&standard("never", "auto"));
     let mut lines = metrics_ledger();
     for (seq, reason) in [(9, "over_budget"), (10, "over_budget"), (11, "unset")] {
         let mut v = consulted(Some("s1"), seq, "ha", "input_unavailable", None, false);

@@ -90,7 +90,7 @@ fn warnings(out: &Output) -> Vec<String> {
 
 #[test]
 fn a_recorded_consultation_and_the_agent_answer_pair_on_session_id_and_visit_seq() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     let schema_before = header(&h)["schema_version"].clone();
     ok(&h.next_mode("auto"));
     ok(&h.next_with("auto", r#"{"verdict": "exit"}"#));
@@ -138,7 +138,7 @@ fn a_recorded_consultation_and_the_agent_answer_pair_on_session_id_and_visit_seq
     assert!(c["latency_ms"].is_u64());
     let f = &c["fields"]["verdict"];
     assert_eq!(f["declaration_hash"].as_str().unwrap().len(), 64);
-    assert_eq!(f["modes"], json!({"proceed": "never", "exit": "never"}));
+    assert_eq!(f["modes"], json!({"proceed": "never", "exit": "auto"}));
     assert_eq!(f["winning"], "proceed");
     assert!(c.get("trimmed").is_none());
 
@@ -184,7 +184,7 @@ fn every_outcome_writes_exactly_one_consulted_line() {
 #[test]
 fn no_answered_record_without_an_unapplied_consultation_or_a_declared_field() {
     // No consultation: the user isn't opted in.
-    let h = ready(&standard("never", "never"), vec![]);
+    let h = ready(&standard("never", "auto"), vec![]);
     ok(&h.next_mode("off"));
     ok(&h.next_with("off", r#"{"verdict": "exit"}"#));
     assert!(!ledger_file(&h).exists());
@@ -199,7 +199,7 @@ fn no_answered_record_without_an_unapplied_consultation_or_a_declared_field() {
     assert_eq!(lines[0]["outcome"], "applied");
 
     // Not applied, but the submission holds no declared field.
-    let tpl = standard("never", "never")
+    let tpl = standard("never", "auto")
         .replace(
             "        required: true\n        description: Is the outline item clear",
             "        required: false\n        description: Is the outline item clear",
@@ -234,7 +234,7 @@ fn no_answered_record_without_an_unapplied_consultation_or_a_declared_field() {
 fn two_submissions_in_one_visit_each_write_an_answered_record() {
     // `proceed` also needs FLAG set, and FLAG is empty, so an agent's
     // `proceed` matches no transition and the session stays on `review`.
-    let tpl = standard("never", "never")
+    let tpl = standard("never", "auto")
         .replace(
             "variables:\n  PLAN_DOC:",
             "variables:\n  FLAG:\n    description: flag\n    default: \"\"\n  PLAN_DOC:",
@@ -274,7 +274,7 @@ fn directed(h: &Harness, target: &str) -> Output {
 
 #[test]
 fn a_directed_exit_from_a_consulted_visit_is_recorded_against_its_visit_seq() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     ok(&h.next_mode("auto"));
     ok(&directed(&h, "rethink"));
 
@@ -317,13 +317,13 @@ fn a_directed_exit_from_a_consulted_visit_is_recorded_against_its_visit_seq() {
 #[test]
 fn a_directed_exit_from_an_unconsulted_visit_writes_nothing() {
     // Not opted in: no consultation, so nothing to pair with.
-    let h = ready(&standard("never", "never"), vec![]);
+    let h = ready(&standard("never", "auto"), vec![]);
     ok(&h.next_mode("off"));
     ok(&directed(&h, "rethink"));
     assert!(!ledger_file(&h).exists());
 
     // A consultation on `review` doesn't reach an exit from a later state.
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     ok(&h.next_mode("auto"));
     ok(&h.next_with("auto", r#"{"verdict": "exit"}"#));
     ok(&directed(&h, "review"));
@@ -337,7 +337,7 @@ fn a_directed_exit_from_an_unconsulted_visit_writes_nothing() {
 fn a_directed_exit_after_an_answer_in_the_same_visit_writes_nothing() {
     // `proceed` also needs FLAG set, and FLAG is empty, so the answer
     // matches no transition and the agent leaves with `--to` instead.
-    let tpl = standard("never", "never")
+    let tpl = standard("never", "auto")
         .replace(
             "variables:\n  PLAN_DOC:",
             "variables:\n  FLAG:\n    description: flag\n    default: \"\"\n  PLAN_DOC:",
@@ -357,7 +357,7 @@ fn a_directed_exit_after_an_answer_in_the_same_visit_writes_nothing() {
 
 #[test]
 fn only_the_consulted_visit_records_an_exit_not_a_later_one() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     ok(&h.next_mode("auto"));
     ok(&directed(&h, "rethink"));
     // Back into `review` by `--to`, which consults nothing: the new visit
@@ -375,7 +375,7 @@ fn a_self_loop_directed_transition_is_a_lap_not_an_exit() {
     // `review` gains an edge to itself, making `--to review` from `review` a
     // valid directed transition: it begins a new visit without choosing a
     // route over the decider's.
-    let tpl = standard("never", "never")
+    let tpl = standard("never", "auto")
         .replace(
             "variables:\n  PLAN_DOC:",
             "variables:\n  FLAG:\n    description: flag\n    default: \"\"\n  PLAN_DOC:",
@@ -395,7 +395,7 @@ fn a_self_loop_directed_transition_is_a_lap_not_an_exit() {
 
 #[test]
 fn an_answer_with_data_writes_no_directed_exit() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     ok(&h.next_mode("auto"));
     ok(&h.next_with("auto", r#"{"verdict": "exit"}"#));
     let lines = ledger(&h);
@@ -407,7 +407,7 @@ fn an_answer_with_data_writes_no_directed_exit() {
 
 #[test]
 fn the_answer_is_recorded_after_the_decider_is_switched_off() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     ok(&h.next_mode("auto"));
     // No KOTO_DECIDER at all on the answering command.
     let mut cmd = h.koto();
@@ -419,11 +419,11 @@ fn the_answer_is_recorded_after_the_decider_is_switched_off() {
 
 #[test]
 fn an_empty_header_session_id_records_null_and_changes_nothing_else() {
-    let control = ready(&standard("never", "never"), vec![go()]);
+    let control = ready(&standard("never", "auto"), vec![go()]);
     let control_first = json_out(&control.next_mode("auto"));
     let control_second = json_out(&control.next_with("auto", r#"{"verdict": "exit"}"#));
 
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     // Blank the header's session_id, as an older log would have it.
     let body = h.raw_log();
     let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
@@ -458,6 +458,7 @@ fn an_empty_header_session_id_records_null_and_changes_nothing_else() {
 
 /// A template whose one declared field has `n` values, each named with a
 /// 60-character prefix, so even a trimmed `consulted` line is over 4 KiB.
+/// Only the second value may act.
 fn wide_template(n: usize) -> (String, Vec<String>) {
     let names: Vec<String> = (0..n)
         .map(|i| format!("{}{:03}", "v".repeat(60), i))
@@ -465,10 +466,8 @@ fn wide_template(n: usize) -> (String, Vec<String>) {
     let answers: String = names
         .iter()
         .map(|v| {
-            format!(
-                "            {}: {{description: \"Value {}.\", mode: never}}\n",
-                v, v
-            )
+            let mode = if *v == names[1] { "" } else { ", mode: never" };
+            format!("            {v}: {{description: \"Value {v}.\"{mode}}}\n")
         })
         .collect();
     let tpl = format!(
@@ -498,6 +497,9 @@ states:
       - target: done
         when:
           verdict: {first}
+      - target: review
+        when:
+          verdict: {second}
   done:
     terminal: true
 ---
@@ -513,6 +515,7 @@ d
         values = names.join(", "),
         answers = answers,
         first = names[0],
+        second = names[1],
     );
     (tpl, names)
 }
@@ -606,7 +609,7 @@ fn a_read_only_ledger_warns_once_and_changes_nothing_else() {
     if running_as_root() {
         return; // root writes through a 0400 file
     }
-    let control = ready(&standard("never", "never"), vec![go()]);
+    let control = ready(&standard("never", "auto"), vec![go()]);
     let control_out = control.next_mode("auto");
     ok(&control_out);
     assert!(
@@ -615,7 +618,7 @@ fn a_read_only_ledger_warns_once_and_changes_nothing_else() {
         stderr(&control_out)
     );
 
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     let path = ledger_file(&h);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "").unwrap();
@@ -638,11 +641,11 @@ fn an_uncreatable_koto_dir_warns_and_changes_nothing_else() {
     if running_as_root() {
         return;
     }
-    let control = ready(&standard("never", "never"), vec![go()]);
+    let control = ready(&standard("never", "auto"), vec![go()]);
     let control_out = control.next_mode("auto");
     ok(&control_out);
 
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     let home = h.home();
     assert!(!home.join(".koto").exists());
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();

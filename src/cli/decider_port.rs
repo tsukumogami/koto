@@ -575,7 +575,7 @@ states:
           stability: stable
           answers:
             proceed: {description: "Yes.", mode: never}
-            exit: {description: "No.", mode: never}
+            exit: {description: "No."}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -583,7 +583,7 @@ states:
       - target: done
         when:
           verdict: proceed
-      - target: done
+      - target: review
         when:
           verdict: exit
   done:

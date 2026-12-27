@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use regex::Regex;
 
 use super::decider::{
-    DeciderInputSource, DeciderMode, FieldDecider, Stability, MAX_THRESHOLD, MIN_THRESHOLD,
+    DeciderAnswer, DeciderInputSource, DeciderMode, FieldDecider, Stability, MAX_THRESHOLD,
+    MIN_THRESHOLD,
 };
 pub use super::validate::{PassEnvWarnings, ValidateTemplate, ValidateVocabulary};
 use super::validate::{ValidateRouting, ValidateSteps};
@@ -135,6 +136,18 @@ fn validate_capture_allow_empty(state_name: &str, state: &TemplateState) -> Resu
         }
         _ => Ok(()),
     }
+}
+
+/// Whether `answer` to `field` could take `transition` on some run.
+///
+/// Mirrors what the engine lets an answer act through: never an
+/// unconditional transition. A `when` that doesn't name the field accepts
+/// every answer, since what else it tests is known only at run time.
+fn accepts_answer(transition: &Transition, field: &str, answer: &str) -> bool {
+    transition.when.as_ref().is_some_and(|when| {
+        when.get(field)
+            .is_none_or(|v| when_value_matches_answer(v, answer))
+    })
 }
 
 /// The level rules over one state's questions (`E-CLASSIFIER-STABILITY`):
@@ -1385,7 +1398,8 @@ impl ValidateSteps for CompiledTemplate {
         Ok(())
     }
 
-    /// Validate every `decider` block on one state (`E-DECIDER-*`).
+    /// Validate every `decider` block on one state (`E-DECIDER-*`), and that
+    /// a stable question can do what its level says (`E-CLASSIFIER-*`).
     ///
     /// Runs ahead of evidence routing, so a `when` clause that routes on the
     /// escape value is reported as `E-DECIDER-ESCAPE-ROUTED` rather than as an
@@ -1738,6 +1752,17 @@ impl ValidateSteps for CompiledTemplate {
                 }
             }
 
+            // E-CLASSIFIER-NEVER-ACTS, the whole question
+            let stable = decider.stability == Some(Stability::Stable);
+            if stable && decider.answers.values().all(DeciderAnswer::is_never) {
+                return Err(format!(
+                    "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?}: the question is stable, but \
+                     every answer is marked never, so none of them can act\n  \
+                     remedy: call the question experimental",
+                    state_name, field_name
+                ));
+            }
+
             // E-DECIDER-FLOOR
             // Whatever may act: an `auto` answer, or a stable question's
             // answer that isn't marked never.
@@ -1778,6 +1803,23 @@ impl ValidateSteps for CompiledTemplate {
                             String::new()
                         },
                         remedy
+                    ));
+                }
+
+                // E-CLASSIFIER-NEVER-ACTS, one answer
+                if stable
+                    && !state
+                        .transitions
+                        .iter()
+                        .any(|t| accepts_answer(t, field_name, value))
+                {
+                    return Err(format!(
+                        "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?} value {:?}: the question \
+                         is stable, but no transition with a when accepts this answer, so it can \
+                         never act\n  \
+                         remedy: set this value's mode to never, add a transition whose when \
+                         accepts it, or call the question experimental",
+                        state_name, field_name, value
                     ));
                 }
             }

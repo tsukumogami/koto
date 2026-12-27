@@ -1,7 +1,7 @@
 ---
 name: compat-decider-checks
 version: "1.0"
-description: A stable decider check the compat job fails, overrides, and leaves behind, then a stable routing question whose answers are only recorded.
+description: A stable decider check the compat job fails, overrides, and leaves behind, then a stable routing question whose answer is only recorded.
 initial_state: review
 variables:
   WORK_NOTE:
@@ -34,13 +34,16 @@ states:
           stability: stable
           answers:
             true: {description: "The work is finished.", mode: never}
-            false: {description: "More work remains.", mode: never}
+            false: {description: "More work remains."}
           inputs:
             - {var: WORK_NOTE, label: note}
     transitions:
       - target: done
         when:
           finished: true
+      - target: work
+        when:
+          finished: false
   done:
     terminal: true
 ---

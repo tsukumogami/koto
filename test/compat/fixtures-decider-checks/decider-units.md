@@ -40,13 +40,16 @@ states:
           stability: stable
           answers:
             true: {description: "The work is finished.", mode: never}
-            false: {description: "More work remains.", mode: never}
+            false: {description: "More work remains."}
           inputs:
             - {var: WORK_NOTE, label: note}
     transitions:
       - target: done
         when:
           finished: true
+      - target: work
+        when:
+          finished: false
   done:
     terminal: true
 ---

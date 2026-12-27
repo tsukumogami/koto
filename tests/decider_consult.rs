@@ -233,7 +233,7 @@ fn gate_routed_chain() -> String {
         decider:
           stability: stable
           answers:
-            proceed: {{description: "Yes.", mode: never}}
+            proceed: {{description: "Yes."}}
             exit: {{description: "No.", mode: never}}
           escape: {{value: unclear, description: "Unknown."}}
           inputs:
@@ -346,7 +346,7 @@ fn status_makes_no_request() {
 #[test]
 fn an_undeclared_state_makes_no_request() {
     // `work` declares nothing.
-    let h = ready(&standard("never", "never"), vec![]);
+    let h = ready(&standard("never", "auto"), vec![]);
     h.next_mode("off");
     let out = h.next_with("off", r#"{"verdict": "proceed"}"#);
     assert_eq!(json_out(&out)["state"], "work");
@@ -376,7 +376,7 @@ fn all_values_off_makes_no_request() {
 #[test]
 fn a_failed_gate_defers_the_consultation_until_it_passes() {
     // `review` carries a legacy pass/block gate on ready.md.
-    let tpl = standard("never", "never").replace(
+    let tpl = standard("never", "auto").replace(
         "  review:\n    accepts:",
         "  review:\n    gates:\n      ready:\n        type: context-exists\n        key: ready.md\n    accepts:",
     );
@@ -406,7 +406,7 @@ fn a_failed_gate_defers_the_consultation_until_it_passes() {
 #[test]
 fn one_request_per_visit_across_calls() {
     // Answered.
-    let h = ready(&standard("never", "never"), vec![go(), go(), go()]);
+    let h = ready(&standard("never", "auto"), vec![go(), go(), go()]);
     for _ in 0..3 {
         let out = h.next_mode("auto");
         assert_eq!(json_out(&out)["state"], "review");
@@ -416,7 +416,7 @@ fn one_request_per_visit_across_calls() {
 
     // Timed out.
     let h = ready(
-        &standard("never", "never"),
+        &standard("never", "auto"),
         vec![go().delay(Duration::from_millis(1500)), go(), go()],
     );
     h.user_config("[decider]\ntimeout_ms = 200\n");
@@ -429,7 +429,7 @@ fn one_request_per_visit_across_calls() {
     assert_eq!(c[0]["error_class"], "timeout");
 
     // Stopped at input_unavailable: nothing sent, recorded once.
-    let tpl = standard("never", "never").replace(
+    let tpl = standard("never", "auto").replace(
         "- {context: outline.md, label: outline_item}",
         "- {context: outline.md, label: outline_item, max_bytes: 8}",
     );
@@ -446,7 +446,7 @@ fn one_request_per_visit_across_calls() {
 #[test]
 fn a_rewind_and_a_self_loop_each_start_a_new_visit() {
     // Rewind: review -> work (agent) -> rewind -> review.
-    let h = ready(&standard("never", "never"), vec![go(), go()]);
+    let h = ready(&standard("never", "auto"), vec![go(), go()]);
     h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
     let out = h.next_with("auto", r#"{"verdict": "proceed"}"#);
@@ -462,7 +462,7 @@ fn a_rewind_and_a_self_loop_each_start_a_new_visit() {
     assert_ne!(c[0]["visit_seq"], c[1]["visit_seq"]);
 
     // Self-loop: `exit` routes review back to review.
-    let tpl = standard("never", "never").replace(
+    let tpl = standard("never", "auto").replace(
         "      - target: rethink\n        when:\n          verdict: exit",
         "      - target: review\n        when:\n          verdict: exit",
     );
@@ -478,7 +478,7 @@ fn a_rewind_and_a_self_loop_each_start_a_new_visit() {
 
 #[test]
 fn the_lock_fails_fast_and_the_loser_records_nothing() {
-    let h = ready(&standard("never", "never"), vec![]);
+    let h = ready(&standard("never", "auto"), vec![]);
     // Reach review with the decider off, so the visit is open and
     // unconsulted.
     assert_eq!(json_out(&h.next_mode("off"))["state"], "review");
@@ -688,7 +688,7 @@ states:
           stability: stable
           answers:
             proceed: {description: "Yes.", mode: never}
-            exit: {description: "No.", mode: never}
+            exit: {description: "No."}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -696,7 +696,7 @@ states:
       - target: done
         when:
           verdict: proceed
-      - target: done
+      - target: review
         when:
           verdict: exit
   done:
@@ -777,7 +777,7 @@ fn a_batch_scoped_tick_consults_once_without_a_lock_error() {
 
 #[test]
 fn a_crash_between_the_record_and_the_evidence_is_not_consulted_again() {
-    let h = ready(&standard("never", "never"), vec![go(), go()]);
+    let h = ready(&standard("never", "auto"), vec![go(), go()]);
     h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
     // Rewrite the record as `applied` with no evidence after it.
@@ -1586,7 +1586,7 @@ states:
           stability: stable
           answers:
             proceed: {description: "Yes.", mode: never}
-            exit: {description: "No.", mode: never}
+            exit: {description: "No."}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {context: outline.md, label: outline_item}
@@ -1596,7 +1596,7 @@ states:
       - target: done
         when:
           verdict: proceed
-      - target: done
+      - target: review
         when:
           verdict: exit
   done:
@@ -1643,7 +1643,7 @@ fn context_variables_and_captures_reach_the_payload() {
 #[test]
 fn the_default_budget_is_8192_bytes() {
     for (size, requests, outcome) in [(8192, 1, "not_applied"), (8193, 0, "input_unavailable")] {
-        let h = Harness::new(&standard("never", "never"));
+        let h = Harness::new(&standard("never", "auto"));
         h.init();
         h.context_add("outline.md", &"x".repeat(size));
         h.stub.push(go());
@@ -1675,7 +1675,8 @@ fn jsonl(path: &std::path::Path) -> Vec<Value> {
 
 #[test]
 fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
-    let h = Harness::new(&standard("never", "never"));
+    // Both answers share a mode, which the record then names without an answer.
+    let h = Harness::new(&standard("auto", "auto"));
     h.init();
     h.context_add("outline.md", &"x".repeat(8193));
     h.stub.push(go());
@@ -1708,7 +1709,7 @@ fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
     assert_eq!(r["koto.decider.input_bytes"], 8193);
     assert_eq!(r["koto.decider.field"], "verdict");
     assert_eq!(r["koto.decider.answer"], "no_answer");
-    assert_eq!(r["koto.decider.mode"], "never");
+    assert_eq!(r["koto.decider.mode"], "auto");
     assert!(r.get("koto.decider.threshold_met").is_none(), "{r}");
     // The context key (which `context_reads` names on its own records) and
     // the input's content stay out of the consultation's record.
@@ -1721,7 +1722,7 @@ fn an_input_over_its_budget_is_named_in_the_event_the_ledger_and_the_journal() {
 
 #[test]
 fn the_agents_answer_after_a_recorded_consultation_pairs_in_the_journal() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     h.next_mode("auto");
     assert_eq!(h.stub.request_count(), 1);
     let out = h.next_with("auto", r#"{"verdict": "exit"}"#);
@@ -1751,7 +1752,7 @@ fn the_agents_answer_after_a_recorded_consultation_pairs_in_the_journal() {
 
 #[test]
 fn the_payload_holds_only_the_question_and_its_inputs() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     // Another context key and a template variable that aren't declared as
     // inputs must not travel.
     h.context_add("secret-notes.md", "UNDECLARED-CONTEXT-33aa");
@@ -1790,16 +1791,16 @@ fn the_payload_holds_only_the_question_and_its_inputs() {
 
 #[test]
 fn identical_inputs_hash_identically() {
-    let a = ready(&standard("never", "never"), vec![go()]);
+    let a = ready(&standard("never", "auto"), vec![go()]);
     a.next_mode("auto");
-    let b = ready(&standard("never", "never"), vec![go()]);
+    let b = ready(&standard("never", "auto"), vec![go()]);
     b.next_mode("auto");
     let ha = a.consultations()[0]["input_sha256"].clone();
     let hb = b.consultations()[0]["input_sha256"].clone();
     assert!(ha.as_str().unwrap().len() == 64);
     assert_eq!(ha, hb);
 
-    let c = Harness::new(&standard("never", "never"));
+    let c = Harness::new(&standard("never", "auto"));
     c.init();
     c.context_add("outline.md", "a different outline");
     c.stub.push(go());
@@ -1813,7 +1814,7 @@ fn identical_inputs_hash_identically() {
 
 #[test]
 fn directive_bytes_match_what_the_agent_would_have_received() {
-    let tpl = standard("never", "never").replace(
+    let tpl = standard("never", "auto").replace(
         "Review the outline item for {{PLAN_DOC}} and decide whether it is clear.\n",
         "Review the outline item for {{PLAN_DOC}} and decide whether it is clear.\n\n<!-- details -->\n\nRead {{PLAN_DOC}} first, then compare it with the outline.\n",
     );
@@ -1835,11 +1836,11 @@ fn directive_bytes_match_what_the_agent_would_have_received() {
 
 #[test]
 fn endpoint_origin_names_where_the_endpoint_came_from() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     h.next_mode("auto");
     assert_eq!(h.consultations()[0]["endpoint_origin"], "env");
 
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     h.user_config(&format!(
         "[decider]\nmode = \"auto\"\napi_key = \"{}\"\nendpoint = \"{}\"\n",
         KEY,
@@ -1853,14 +1854,14 @@ fn endpoint_origin_names_where_the_endpoint_came_from() {
 
 #[test]
 fn provider_and_model_are_recorded() {
-    let h = ready(&standard("never", "never"), vec![go()]);
+    let h = ready(&standard("never", "auto"), vec![go()]);
     h.next_mode("auto");
     let c = &h.consultations()[0];
     assert_eq!(c["provider"], "jev");
     assert_eq!(c["model"], "jev-test-1.2.3");
 
     let h = ready(
-        &standard("never", "never"),
+        &standard("never", "auto"),
         vec![Reply::json(
             &json!({"answers": {"verdict": {"type": "choice",
             "probabilities": {"proceed": 0.95, "exit": 0.03, "unclear": 0.02}}}}),
@@ -1921,7 +1922,7 @@ fn routing_counts_every_billed_answer_with_its_provider_and_model() {
         (Reply::status(503), None, 0, "unknown", Some("http_status")),
     ];
     for (reply, tokens, unread, model, error_class) in cases {
-        let h = ready(&standard("never", "never"), vec![reply]);
+        let h = ready(&standard("never", "auto"), vec![reply]);
         h.next_mode("auto");
         let c = &h.consultations()[0];
         let label = c.to_string();
@@ -2049,7 +2050,7 @@ fn the_record_holds_no_input_key_or_response_text() {
 #[test]
 fn with_data_cannot_set_source() {
     // An undeclared `source` key is refused by accepts validation.
-    let h = ready(&standard("never", "never"), vec![]);
+    let h = ready(&standard("never", "auto"), vec![]);
     h.next_mode("off");
     let out = h.next_with("off", r#"{"source": "decider", "verdict": "proceed"}"#);
     assert!(!out.status.success());
@@ -2059,7 +2060,7 @@ fn with_data_cannot_set_source() {
         .all(|e| e["payload"].get("source").is_none()));
 
     // A declared `source` field lands in `fields`, never on the event.
-    let tpl = standard("never", "never").replace(
+    let tpl = standard("never", "auto").replace(
         "    transitions:\n      - target: work\n",
         "      source:\n        type: string\n        required: false\n        description: where\n    transitions:\n      - target: work\n",
     );

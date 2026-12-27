@@ -1395,10 +1395,10 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
 /// a pair without one spells its uses the older, acting way.
 fn two_questions_and_two_checks(levels: [Option<&str>; 2]) -> String {
     let older = |level: Option<&str>, text: &'static str| if level.is_some() { "" } else { text };
-    let question = |name: &str, field: &str, value: &str, next: &str| {
+    let question = |name: &str, field: &str, [value, other]: [&str; 2], next: &str| {
         format!(
             "  {name}:\n    accepts:\n{field}    transitions:\n      - target: {next}\n        \
-             when: {{{value}}}\n"
+             when: {{{value}}}\n      - target: rework\n        when: {{{other}}}\n"
         )
     };
     let check = |name: &str, id: &str, level: Option<&str>, next: &str| {
@@ -1412,14 +1412,14 @@ fn two_questions_and_two_checks(levels: [Option<&str>; 2]) -> String {
         question(
             "ask_one",
             &verdict_field(a, older(a, ", mode: auto")),
-            "verdict: proceed",
+            ["verdict: proceed", "verdict: stop"],
             "check_one",
         ),
         check("check_one", "plain", a, "ask_two"),
         question(
             "ask_two",
             &size_field(b, older(b, ", mode: auto")),
-            "size: small",
+            ["size: small", "size: large"],
             "check_two",
         ),
         check("check_two", "reasons", b, "work"),

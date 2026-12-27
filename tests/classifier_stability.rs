@@ -80,6 +80,47 @@ fn workflow() -> String {
     template("review", &states, &["review", "rework", "scope", "work"])
 }
 
+/// A state whose action needs a person's confirmation.
+const GUARDED: &str = r#"  guarded:
+    default_action:
+      command: "echo ok"
+      requires_confirmation: true
+    transitions:
+      - target: finished
+"#;
+
+/// A gate for a `when` to test beside a field.
+const CI_GATE: &str = "    gates:\n      ci:\n        type: command\n        command: \"true\"\n";
+
+/// A transition to `target`, unconditional when `when` is empty.
+fn to(target: &str, when: &str) -> String {
+    let when = match when {
+        "" => String::new(),
+        w => format!("        when: {{{w}}}\n"),
+    };
+    format!("      - target: {target}\n{when}")
+}
+
+/// A template whose first state `review` has `gates`, `fields` and `routes`;
+/// `work`, `rework`, `guarded` and `finished` are there to route to.
+fn reviewed(gates: &str, fields: &str, routes: &str) -> String {
+    let states = format!(
+        "  review:\n{gates}    accepts:\n{fields}    transitions:\n{routes}{OTHER_STATES}{GUARDED}"
+    );
+    template("review", &states, &["review", "work", "rework", "guarded"])
+}
+
+/// The field `verdict` with no answer marked `never`.
+fn both_act(level: Option<&str>) -> String {
+    verdict_field(level, "").replace(", mode: never", "")
+}
+
+/// The field `verdict` with `never` on `proceed` only, so `stop` may act.
+fn only_stop_acts(level: Option<&str>) -> String {
+    let proceed = "\"The change is ready.\"";
+    both_act(level).replace(proceed, &format!("{proceed}, mode: never"))
+}
+
 // ---------------------------------------------------------------------------
 // replies and harness helpers
 // ---------------------------------------------------------------------------
@@ -287,14 +328,6 @@ fn an_answer_that_may_not_act_leaves_the_agent_to_decide() {
 
 #[test]
 fn a_confident_stable_answer_never_breaks_a_rule_that_shows_only_at_run_time() {
-    let guarded = r#"  guarded:
-    default_action:
-      command: "echo ok"
-      requires_confirmation: true
-    transitions:
-      - target: finished
-"#;
-    let gate = "    gates:\n      ci:\n        type: command\n        command: \"true\"\n";
     let present = "vars.PLAN_DOC: {is_set: true}";
     let absent = "vars.PLAN_DOC: {is_set: false}";
     // The gates of `review`, the target of `verdict`, and what its transition
@@ -304,7 +337,7 @@ fn a_confident_stable_answer_never_breaks_a_rule_that_shows_only_at_run_time() {
         ("a confirmed target", "", "guarded", present, absent),
         (
             "a gate in the when",
-            gate,
+            CI_GATE,
             "work",
             "gates.ci.exit_code: 0",
             "gates.ci.exit_code: 1",
@@ -320,7 +353,7 @@ fn a_confident_stable_answer_never_breaks_a_rule_that_shows_only_at_run_time() {
         when: {{evidence.verdict: present, {when}}}
       - target: rework
         when: {{verdict: stop, {otherwise}}}
-{OTHER_STATES}{guarded}"#,
+{OTHER_STATES}{GUARDED}"#,
             verdict_field(Some("stable"), "")
         );
         let tpl = template("review", &states, &["review", "work", "rework", "guarded"]);
@@ -334,6 +367,40 @@ fn a_confident_stable_answer_never_breaks_a_rule_that_shows_only_at_run_time() {
             assert_waits_in_review(&h, 1);
         }
     }
+}
+
+#[test]
+fn an_answer_never_acts_through_an_unconditional_transition() {
+    // `stop` may act and one `when` accepts it, but the variable is set, so
+    // that route never matches and only the unconditional one is left.
+    let routes = to("work", "verdict: proceed, vars.PLAN_DOC: {is_set: true}")
+        + &to("guarded", "vars.PLAN_DOC: {is_set: false}")
+        + &to("rework", "");
+    let tpl = reviewed("", &both_act(Some("stable")), &routes);
+    let h = harness(&tpl);
+    h.stub.set_default(stop(0.95));
+    assert_waits_in_review(&h, 1);
+    let out = next(&h, h.koto_key(), Some(r#"{"verdict": "stop"}"#));
+    assert_eq!(state(&out), "rework", "the agent's own answer: {out}");
+}
+
+#[test]
+fn an_answer_that_matches_no_transition_at_run_time_is_left_to_the_agent() {
+    // Each answer has a `when` that could accept it, so this compiles, but
+    // the variable is set and only `stop` has a route then. An answer that
+    // matches two is covered in the engine's own tests: the compiler refuses
+    // two transitions that could both match.
+    let routes = to("work", "verdict: stop, vars.PLAN_DOC: {is_set: true}")
+        + &to(
+            "rework",
+            "evidence.verdict: present, vars.PLAN_DOC: {is_set: false}",
+        );
+    let h = harness(&reviewed("", &both_act(Some("stable")), &routes));
+    h.stub.set_default(proceed(0.95));
+    assert_waits_in_review(&h, 1);
+    assert_eq!(h.consultations()[0]["outcome"], "not_applied");
+    let out = next(&h, h.koto_key(), Some(r#"{"verdict": "stop"}"#));
+    assert_eq!(state(&out), "work", "the agent's own answer: {out}");
 }
 
 // ---------------------------------------------------------------------------
@@ -520,41 +587,231 @@ fn a_level_that_is_not_one_of_the_two_does_not_compile() {
     }
 }
 
+const NEVER_ACTS: &str = "E-CLASSIFIER-NEVER-ACTS";
+
+/// Assert that `tpl` doesn't compile and that koto reports one error, `code`,
+/// whose text holds every one of `parts`; the text is returned.
+fn refused(tpl: &str, code: &str, parts: &[&str]) -> String {
+    let err = compile(tpl).expect_err("the template compiled");
+    assert!(err.contains(code), "{code}: {err}");
+    let codes = err.matches("E-CLASSIFIER-").count() + err.matches("E-DECIDER-").count();
+    assert_eq!(codes, 1, "{err}");
+    for part in parts {
+        assert!(err.contains(part), "{part:?} is missing: {err}");
+    }
+    err
+}
+
 #[test]
 fn a_mode_beside_a_level_does_not_compile() {
-    let moded = criterion("tone", Some("stable")) + "            mode: veto\n";
-    let work = check_state("work", ("", ""), &moded);
-    let question = one_state(&verdict_field(Some("stable"), ", mode: auto"));
-    for (place, tpl) in [
-        ("question", question),
-        ("criterion", template("work", &work, &["work"])),
+    let mut refusals = 0;
+    for level in ["stable", "experimental"] {
+        for mode in ["off", "shadow", "auto"] {
+            let fields = verdict_field(Some(level), &format!(", mode: {mode}"));
+            let parts = [
+                "review",
+                "verdict",
+                "proceed",
+                &format!("mode {mode} beside a stability"),
+                "remove the mode",
+                "stable lets the answers act",
+                "experimental doesn't",
+                "never keeps a single answer from acting",
+            ];
+            refused(&one_state(&fields), "E-CLASSIFIER-STABILITY", &parts);
+            refusals += 1;
+        }
+        for mode in ["shadow", "veto"] {
+            let moded = criterion("tone", Some(level)) + &format!("            mode: {mode}\n");
+            let work = check_state("work", ("", ""), &moded);
+            let parts = [
+                "work",
+                "comments",
+                "tone",
+                &format!("mode {mode} beside a stability"),
+                "remove the mode",
+                "stable lets a fail block",
+                "experimental doesn't",
+            ];
+            let tpl = template("work", &work, &["work"]);
+            refused(&tpl, "E-CLASSIFIER-STABILITY", &parts);
+            refusals += 1;
+        }
+        compile(&one_state(&verdict_field(Some(level), "")))
+            .unwrap_or_else(|e| panic!("never beside {level}: {e}"));
+    }
+    assert_eq!(refusals, 10);
+}
+
+#[test]
+fn a_stable_answer_that_no_transition_accepts_does_not_compile() {
+    let named = to("work", "verdict: proceed");
+    let says = [
+        "review",
+        "verdict",
+        "stop",
+        "no transition with a when accepts",
+        "mode to never",
+        "add a transition",
+        "call the question experimental",
+    ];
+    for (name, routes) in [
+        ("no route", named.clone()),
+        (
+            "only an unconditional one",
+            named.clone() + &to("rework", ""),
+        ),
     ] {
-        let err = compile(&tpl).expect_err(&format!("a mode beside a {place}'s level compiled"));
-        assert!(err.contains("E-CLASSIFIER-STABILITY"), "{place}: {err}");
-        assert!(err.contains("beside a stability"), "{place}: {err}");
+        let tpl = |fields: &str| reviewed("", fields, &routes);
+        let err = refused(&tpl(&both_act(Some("stable"))), NEVER_ACTS, &says);
+        assert!(!err.contains("proceed"), "{name}: {err}");
+        compile(&tpl(&verdict_field(Some("stable"), ""))).expect("`stop` marked never");
+        compile(&tpl(&both_act(Some("experimental")))).expect("an experimental question");
+        compile(&tpl(&both_act(None))).expect("a question without a level");
+    }
+    let routed = named + &to("rework", "verdict: stop");
+    compile(&reviewed("", &both_act(Some("stable")), &routed)).expect("a route for each");
+}
+
+#[test]
+fn a_when_that_does_not_name_the_field_accepts_every_answer() {
+    let fields = both_act(Some("stable"))
+        + "      note:\n        type: enum\n        values: [short, long]\n        required: false\n";
+    for when in [
+        "evidence.verdict: present",
+        "vars.PLAN_DOC: {is_set: true}",
+        "note: short",
+    ] {
+        compile(&reviewed("", &fields, &to("work", when)))
+            .unwrap_or_else(|e| panic!("{when}: {e}"));
     }
 }
 
 #[test]
-fn a_stable_answer_that_reaches_a_terminal_state_compiles_only_when_it_may_not_act() {
-    // `verdict` goes straight to the terminal state with `answer`.
-    let direct = |level: &str, answer: &str| {
-        let fields = verdict_field(Some(level), "");
-        let states = format!(
-            r#"  review:
-    accepts:
-{fields}    transitions:
-      - target: finished
-        when: {{verdict: {answer}}}
-"#
-        );
-        compile(&template("review", &states, &["review"]))
+fn a_boolean_answer_is_accepted_however_the_when_spells_it() {
+    let ready = r#"      ready:
+        type: boolean
+        required: true
+        description: Is it ready?
+        decider:
+          stability: stable
+          answers:
+            true: {description: "Yes."}
+            false: {description: "No."}
+          inputs:
+            - {var: PLAN_DOC, label: plan_path}
+"#;
+    for (yes, no) in [("true", "false"), ("\"true\"", "\"false\"")] {
+        let first = to("work", &format!("ready: {yes}"));
+        let both = first.clone() + &to("rework", &format!("ready: {no}"));
+        compile(&reviewed("", ready, &both)).unwrap_or_else(|e| panic!("{yes}: {e}"));
+        let unrouted = reviewed("", ready, &first);
+        refused(&unrouted, NEVER_ACTS, &["ready", "false"]);
+    }
+}
+
+#[test]
+fn a_stable_question_whose_every_answer_is_never_does_not_compile() {
+    let fields = |level| verdict_field(Some(level), ", mode: never");
+    let says = [
+        "review",
+        "verdict",
+        "every answer is marked never",
+        "call the question experimental",
+    ];
+    let err = refused(&one_state(&fields("stable")), NEVER_ACTS, &says);
+    assert!(!err.contains("add a transition"), "{err}");
+    compile(&one_state(&fields("experimental"))).expect("an experimental question");
+}
+
+#[test]
+fn of_several_faults_one_is_reported_and_it_is_a_correct_one() {
+    let verdict_never = verdict_field(Some("stable"), ", mode: never");
+    let size = size_field(Some("stable"), "");
+
+    // No answer of `verdict` may act, and `size: large` has no route.
+    let small = to("work", "size: small, verdict: proceed");
+    let tpl = reviewed("", &(verdict_never.clone() + &size), &small);
+    let err = refused(&tpl, NEVER_ACTS, &["size", "large", "no transition"]);
+    assert!(!err.contains("every answer"), "{err}");
+
+    // The same, and `size: small` reaches a terminal state.
+    let ends = to("finished", "size: small") + &to("rework", "size: large");
+    let tpl = reviewed("", &(verdict_never + &size), &ends);
+    refused(&tpl, "E-DECIDER-FLOOR", &["size", "small", "finished"]);
+
+    // No answer of `size` may act, and `verdict: stop` has no route.
+    let fields = both_act(Some("stable")) + &size_field(Some("stable"), ", mode: never");
+    let tpl = reviewed("", &fields, &small);
+    let err = refused(&tpl, NEVER_ACTS, &["size", "every answer"]);
+    assert!(!err.contains("no transition"), "{err}");
+}
+
+/// Assert that a stable `proceed` that goes to `target` along `when` doesn't
+/// compile because of the safety rule koto describes as `rule`, and that the
+/// same transition compiles once the answer may not act.
+fn assert_floor(gates: &str, target: &str, when: &str, rule: &str) {
+    let routes = to(target, when) + &to("rework", "verdict: stop");
+    let tpl = |fields: &str| reviewed(gates, fields, &routes);
+    let says = [
+        "review",
+        "verdict",
+        "proceed",
+        target,
+        rule,
+        "mode to never",
+        "call the question experimental",
+    ];
+    refused(&tpl(&both_act(Some("stable"))), "E-DECIDER-FLOOR", &says);
+    compile(&tpl(&only_stop_acts(Some("stable")))).expect("`proceed` marked never");
+    compile(&tpl(&both_act(Some("experimental")))).expect("an experimental question");
+}
+
+#[test]
+fn a_stable_answer_can_not_reach_a_terminal_state() {
+    let rule = "the target is a terminal state";
+    assert_floor("", "finished", "verdict: proceed", rule);
+}
+
+#[test]
+fn a_stable_answer_can_not_reach_a_state_that_needs_confirmation() {
+    let rule = "the target's default_action has requires_confirmation: true";
+    assert_floor("", "guarded", "verdict: proceed", rule);
+}
+
+#[test]
+fn a_stable_answer_can_not_go_along_a_when_that_tests_a_gate() {
+    let when = "verdict: proceed, gates.ci.exit_code: 0";
+    assert_floor(CI_GATE, "work", when, "gates.ci.exit_code");
+}
+
+#[test]
+fn a_compiled_template_with_an_answer_that_never_acts_is_refused_when_loaded() {
+    let routes = to("work", "verdict: proceed");
+    let good = compile(&reviewed("", &verdict_field(Some("stable"), ""), &routes)).unwrap();
+    let load = |compiled: &Value| {
+        let h = Harness::new("");
+        std::fs::write(h.dir.join("compiled.json"), compiled.to_string()).unwrap();
+        let mut cmd = h.koto();
+        cmd.args(["template", "validate", "compiled.json"]);
+        cmd.output().unwrap()
     };
-    let err = direct("stable", "proceed").expect_err("a stable answer reached a terminal state");
-    assert!(err.contains("E-DECIDER-FLOOR"), "{err}");
-    assert!(err.contains("proceed") && err.contains("finished"), "{err}");
-    direct("stable", "stop").expect("an answer marked never can't act");
-    direct("experimental", "proceed").expect("an experimental answer can't act");
+    let out = load(&good);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let answers = "/states/review/accepts/verdict/classifier/answers";
+    let mut unrouted = good.clone();
+    let stop = unrouted.pointer_mut(&format!("{answers}/stop")).unwrap();
+    stop.as_object_mut().unwrap().remove("never").unwrap();
+    let mut all_never = good;
+    let proceed = all_never.pointer_mut(&format!("{answers}/proceed"));
+    proceed.unwrap()["never"] = json!(true);
+    for (compiled, reason) in [(unrouted, "no transition"), (all_never, "every answer")] {
+        let out = load(&compiled);
+        let said = describe(&out);
+        assert!(!out.status.success(), "{said}");
+        assert!(said.contains(NEVER_ACTS) && said.contains(reason), "{said}");
+    }
 }
 
 #[test]
@@ -565,6 +822,17 @@ fn a_stable_question_shares_its_state_with_no_other_kind_of_question() {
         assert!(err.contains("E-CLASSIFIER-STABILITY"), "{err}");
         assert!(err.contains("verdict") && err.contains("size"), "{err}");
     }
+    let fields = verdict_field(Some("experimental"), "") + &size_field(None, "");
+    compile(&one_state(&fields)).expect("an experimental question and one without a level");
+}
+
+#[test]
+fn a_check_may_mix_criteria_of_every_kind() {
+    let criteria = criterion("reasons", Some("stable"))
+        + &criterion("tone", Some("experimental"))
+        + &criterion("plain", None);
+    let work = check_state("work", ("", ""), &criteria);
+    compile(&template("work", &work, &["work"])).expect("three kinds in one check");
 }
 
 #[test]

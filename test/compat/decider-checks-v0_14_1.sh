@@ -12,9 +12,10 @@
 # against the loopback stub (decider_stub.py answering "fail" and reporting
 # 50 input and 2 output tokens), on the setting `stable`. The stable criterion
 # blocks review, the check is overridden, and the session moves on to work, a
-# state with no decider check whose stable question has only `never` answers:
-# it's asked and recorded, and the agent still decides, so its
-# `decider_consulted` carries the answer's tokens and model. A
+# state with no decider check whose stable question is asked too. The stub
+# answers a boolean question with 0.5, under every threshold, so the answer is
+# recorded and the agent still decides, and its `decider_consulted` carries the
+# answer's tokens and model. A
 # second session, nv, points at an endpoint nothing listens on: the criterion
 # gets no verdict, so it falls back to the agent. Its gate is pending with the
 # criterion under output.awaiting and a decider_fallback event, and review
