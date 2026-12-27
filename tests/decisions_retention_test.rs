@@ -3000,3 +3000,479 @@ fn a_stored_kind_on_a_question_to_a_session_reads_as_an_ask_and_counts() {
 
     assert_eq!(env.finish("worker")["retention"]["reason"], "open_question");
 }
+
+// ===== A batch parent replacing a running child =====
+//
+// B waits on A and is running when A is run again and fails: the parent then
+// puts a skip marker in B's place. A child that holds something isn't
+// removed for that. C waits on B, so it shows what the tasks behind a kept
+// child do.
+
+const BATCH_PARENT: &str = r#"---
+name: batch
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: child.md
+    transitions:
+      - target: failed_batch
+        when:
+          gates.done.all_complete: true
+          gates.done.needs_attention: true
+      - target: summarize
+        when:
+          gates.done.all_complete: true
+          gates.done.needs_attention: false
+  summarize:
+    terminal: true
+  failed_batch:
+    terminal: true
+---
+
+## plan
+
+Plan.
+
+## summarize
+
+Summarize.
+
+## failed_batch
+
+Some tasks failed.
+"#;
+
+const BATCH_CHILD: &str = r#"---
+name: child
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      marker:
+        type: enum
+        required: true
+        values: [done, fail]
+    transitions:
+      - target: done
+        when:
+          marker: done
+      - target: failed
+        when:
+          marker: fail
+  done:
+    terminal: true
+  failed:
+    terminal: true
+    failure: true
+  skipped:
+    terminal: true
+    skipped_marker: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+
+## failed
+
+Failed.
+
+## skipped
+
+Skipped.
+"#;
+
+/// A batch parent `p` with tasks A, B (waits on A) and C (waits on B), over
+/// whichever store `run` uses; `base` is that store's folder on this host.
+struct Batch<'a> {
+    run: &'a dyn Fn(&[&str]) -> Out,
+    base: PathBuf,
+}
+
+impl Batch<'_> {
+    /// Write the templates into `dir`, the directory `run` works in, and
+    /// drive the batch until B runs.
+    fn with_b_running<'a>(run: &'a dyn Fn(&[&str]) -> Out, base: PathBuf, dir: &Path) -> Batch<'a> {
+        std::fs::write(dir.join("batch.md"), BATCH_PARENT).unwrap();
+        std::fs::write(dir.join("child.md"), BATCH_CHILD).unwrap();
+        let batch = Batch { run, base };
+        batch.ok(&["init", "p", "--template", "batch.md"]);
+        let tasks = json!({"tasks": [
+            {"name": "A", "waits_on": [], "vars": {}},
+            {"name": "B", "waits_on": ["A"], "vars": {}},
+            {"name": "C", "waits_on": ["B"], "vars": {}},
+        ]});
+        batch.ok(&["next", "p", "--with-data", &tasks.to_string()]);
+        batch.drive("A", "done");
+        let v = batch.tick();
+        assert_eq!(batch.entry(&v, "B")["outcome"], "running", "{v:#}");
+        batch
+    }
+
+    fn ok(&self, args: &[&str]) -> Value {
+        let out = (self.run)(args);
+        assert_eq!(out.code, 0, "{args:?}\n{}\n{}", out.stdout, out.stderr);
+        out.last_json()
+    }
+
+    fn tick(&self) -> Value {
+        self.ok(&["next", "p", "--no-cleanup"])
+    }
+
+    /// End task `task`'s child with `marker`, keeping its session.
+    fn drive(&self, task: &str, marker: &str) {
+        let data = json!({ "marker": marker }).to_string();
+        let child = format!("p.{task}");
+        self.ok(&["next", &child, "--no-cleanup", "--with-data", &data]);
+    }
+
+    /// Run A again and let it fail: rewound in place and registered again
+    /// under the id it has, which is what `retry_failed` does.
+    fn fail_a_again(&self) {
+        use koto::session::SessionBackend;
+        self.ok(&["rewind", "p.A"]);
+        let store = koto::session::local::LocalBackend::with_base_dir(self.base.clone());
+        let id = store.read_header("p.A").unwrap().session_id;
+        let (_, events) = store.read_events("p").unwrap();
+        koto::cli::child_list::register_child(
+            &store,
+            "p",
+            koto::cli::child_list::current_epoch(&events),
+            "p.A",
+            "A",
+            &id,
+        )
+        .unwrap();
+        self.drive("A", "fail");
+    }
+
+    /// `task`'s entry in a parent tick's `materialized_children`.
+    fn entry<'v>(&self, tick: &'v Value, task: &str) -> &'v Value {
+        tick["scheduler"]["materialized_children"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no children listed: {tick:#}"))
+            .iter()
+            .find(|c| c["task"] == task)
+            .unwrap_or_else(|| panic!("{task} isn't listed: {tick:#}"))
+    }
+
+    fn files_of_b(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        snapshot_dir(&self.base.join("p.B"))
+    }
+
+    /// Tick the parent and assert that it left B as it was, that B's entry
+    /// says why, that C still waits, and that the batch isn't complete.
+    /// Returns what B's entry says it is kept for.
+    fn assert_b_kept(&self) -> Value {
+        let before = self.files_of_b();
+        let v = self.tick();
+        assert!(
+            self.files_of_b() == before,
+            "a parent doesn't remove a child that holds an open question or anything else \
+             a person waits on, but this one removed or changed B: {v:#}"
+        );
+        assert_eq!(v["state"], "plan", "{v:#}");
+        assert_eq!(v["scheduler"]["spawned_this_tick"], json!([]), "{v:#}");
+        assert_eq!(v["scheduler"]["reclassified_this_tick"], false, "{v:#}");
+        assert_eq!(v["scheduler"]["errored"], json!([]), "{v:#}");
+        let b = self.entry(&v, "B");
+        assert_eq!(b["outcome"], "running", "{b:#}");
+        assert_eq!(b["state"], "work", "{b:#}");
+        assert_eq!(self.entry(&v, "C")["outcome"], "blocked", "{v:#}");
+        let gate = &v["blocking_conditions"][0];
+        assert_eq!(gate["output"]["all_complete"], false, "{v:#}");
+
+        let kept = b["kept"].clone();
+        assert_eq!(kept["code"], "holds_question", "{b:#}");
+        let message = kept["message"].as_str().unwrap();
+        assert!(message.contains("'p.B'"), "{message}");
+        assert!(!message.contains("--force"), "{message}");
+        assert!(kept.get("force_command").is_none(), "{kept:#}");
+        kept
+    }
+
+    /// Tick the parent and assert that B went as it does without a hold,
+    /// and that the batch ends by itself on the tick after, with C skipped.
+    fn assert_b_replaced(&self) {
+        let v = self.tick();
+        let b = self.entry(&v, "B");
+        assert_eq!(b["outcome"], "skipped", "{b:#}");
+        assert!(b.get("kept").is_none(), "{b:#}");
+        assert_eq!(v["scheduler"]["reclassified_this_tick"], true, "{v:#}");
+        let v = self.tick();
+        assert_eq!(v["state"], "failed_batch", "{v:#}");
+        let c = &v["batch_final_view"]["children"][2];
+        assert_eq!(
+            (&c["name"], &c["outcome"]),
+            (&json!("p.C"), &json!("skipped")),
+            "{v:#}"
+        );
+    }
+}
+
+/// `kept`'s message names the question and says what ends the hold.
+fn assert_message_names(kept: &Value, identity: &str, way_out: &str) {
+    let message = kept["message"].as_str().unwrap();
+    assert!(message.contains(identity), "{message}");
+    assert!(message.contains(way_out), "{message}");
+}
+
+#[test]
+fn a_running_batch_child_with_an_open_question_stays_until_its_answered_elsewhere() {
+    let _records = fx::Records::new();
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    let (q, header) = env.raise_for_person("p.B", "q1", "person:owner");
+    batch.fail_a_again();
+
+    // Each tick looks again, and says the same while the question is open.
+    for _ in 0..2 {
+        let kept = batch.assert_b_kept();
+        assert_eq!(
+            kept["questions"],
+            json!([{"question": q.identity(), "held": "raised"}])
+        );
+        assert!(kept.get("decisions_unreadable").is_none(), "{kept:#}");
+        assert_message_names(&kept, &q.identity(), "answered or withdrawn");
+        assert_eq!(identities(&env.open("owner")), vec![q.identity()]);
+    }
+
+    env.init("desk", &[]);
+    env.person_answer(&q, &header, "desk");
+    batch.assert_b_replaced();
+}
+
+#[test]
+fn a_running_batch_child_holding_the_persons_answer_stays_until_it_finishes() {
+    let _records = fx::Records::new();
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    // The person answered another session's question in B, and that session
+    // is gone since.
+    env.init("asker", &[]);
+    let (q, header) = env.raise_for_person("asker", "q1", "person:owner");
+    let answer = env.person_answer(&q, &header, "p.B");
+    let out = env.cleanup("asker", &[]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    batch.fail_a_again();
+
+    let kept = batch.assert_b_kept();
+    let answer = answer_identity(&env, "p.B", &answer);
+    assert_eq!(kept["questions"], json!([person_hold(&q, &answer)]));
+    assert_message_names(&kept, &q.identity(), "until the child finishes");
+
+    // B finishes: it isn't replaced, and C runs after it.
+    batch.drive("B", "done");
+    let v = batch.tick();
+    let b = batch.entry(&v, "B");
+    assert_eq!(b["outcome"], "success", "{b:#}");
+    assert!(b.get("kept").is_none(), "{b:#}");
+    assert_eq!(batch.entry(&v, "C")["outcome"], "running", "{v:#}");
+}
+
+#[test]
+fn a_running_batch_child_whose_decisions_cant_be_read_stays() {
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    let q = env.escalate("p.B", "q1", "person:owner");
+    batch.fail_a_again();
+    let Some(locked) = env.lock_decisions("p.B") else {
+        return;
+    };
+    let v = batch.tick();
+    drop(locked);
+
+    assert!(
+        env.exists("p.B") && env.decisions_dir("p.B").is_dir(),
+        "the parent removes B without having read what it holds: {v:#}"
+    );
+    let b = batch.entry(&v, "B");
+    assert_eq!(
+        b["outcome"], "running",
+        "the parent tried to remove B without having read what it holds: {b:#}"
+    );
+    let unreadable = b["kept"]["decisions_unreadable"][0].as_str().unwrap();
+    assert!(unreadable.contains("'p.B'"), "{unreadable}");
+    assert_eq!(b["kept"]["questions"], json!([]), "{b:#}");
+    assert_message_names(&b["kept"], unreadable, "can be read");
+    assert_eq!(batch.entry(&v, "C")["outcome"], "blocked", "{v:#}");
+
+    // Readable again, the question itself keeps B.
+    let kept = batch.assert_b_kept();
+    assert_eq!(kept["questions"][0]["question"], q.identity().as_str());
+}
+
+#[test]
+fn a_running_batch_child_holding_nothing_is_replaced_as_before() {
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    let q = env.escalate("p.B", "q1", "person:owner");
+    env.withdraw(&q, "p.B", "no longer needed");
+    batch.fail_a_again();
+    batch.assert_b_replaced();
+}
+
+#[test]
+fn a_running_batch_child_with_an_open_question_stays_under_the_cloud_backend() {
+    let s3 = fake_s3::FakeS3::start(BUCKET);
+    let host = CloudHost::new(&s3);
+    let run = |args: &[&str]| host.run(args);
+    let batch = Batch::with_b_running(&run, host.home.join(".koto/sessions"), &host.ws);
+    let identity = host.raise_to_owner("p.B");
+    batch.fail_a_again();
+
+    let of_b = || -> Vec<String> {
+        let mut keys = s3.keys();
+        keys.retain(|k| k.contains("/p.B/"));
+        keys
+    };
+    let keys = of_b();
+    assert!(!keys.is_empty(), "{:?}", s3.keys());
+    let kept = batch.assert_b_kept();
+    assert_eq!(
+        kept["questions"],
+        json!([{"question": identity, "held": "raised"}])
+    );
+    assert_message_names(&kept, &identity, "answered or withdrawn");
+    assert_eq!(of_b(), keys);
+    let open = batch.ok(&["decisions", "open", "--person", "owner"]);
+    assert_eq!(open["questions"][0]["identity"], identity.as_str());
+
+    let id = identity.split('/').nth(1).unwrap();
+    batch.ok(&[
+        "decisions",
+        "answer",
+        "p.B",
+        id,
+        "--in",
+        "p.B",
+        "--outcome",
+        "withdrawn",
+        "--reason",
+        "no longer needed",
+        "--by",
+        "session",
+    ]);
+    batch.assert_b_replaced();
+}
+
+/// A host whose koto uses the cloud backend against the in-process endpoint.
+struct CloudHost {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    cache: PathBuf,
+    ws: PathBuf,
+    endpoint: String,
+}
+
+impl CloudHost {
+    fn new(s3: &fake_s3::FakeS3) -> Self {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (home, cache, ws) = (root.join("home"), root.join("cache"), root.join("ws"));
+        for dir in [&home, &cache, &ws] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        CloudHost {
+            _tmp: tmp,
+            home,
+            cache,
+            ws,
+            endpoint: s3.endpoint().to_string(),
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        let koto_dir = koto_command::koto_bin().parent().unwrap().to_path_buf();
+        let o = koto_command::koto_std()
+            .env_clear()
+            .current_dir(&self.ws)
+            .env("PATH", format!("{}:{}", koto_dir.display(), SYSTEM_PATH))
+            .env("HOME", &self.home)
+            .env(
+                koto_command::TEST_ACCOUNT_HOME,
+                koto_command::test_account_home(),
+            )
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("KOTO_SESSION_BACKEND", "cloud")
+            .env("KOTO_SESSION_CLOUD_ENDPOINT", &self.endpoint)
+            .env("KOTO_SESSION_CLOUD_BUCKET", BUCKET)
+            .env("KOTO_SESSION_CLOUD_REGION", "us-east-1")
+            .env("KOTO_SESSION_CLOUD_PATH_STYLE", "true")
+            .env("KOTO_SESSION_CLOUD_ACCESS_KEY", "test-access-key")
+            .env("KOTO_SESSION_CLOUD_SECRET_KEY", "test-secret-key")
+            .args(args)
+            .output()
+            .unwrap();
+        Out {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    }
+
+    /// Raise a question to `person:owner` in `name`; its identity.
+    fn raise_to_owner(&self, name: &str) -> String {
+        let record = |kind: &str, outcome: &str, more: &[&str]| -> Value {
+            let mut args = vec!["decisions", "record", name, "--kind", kind];
+            args.extend_from_slice(&["--outcome", outcome, "--by", "session"]);
+            args.extend_from_slice(more);
+            let out = self.run(&args);
+            assert_eq!(out.code, 0, "{args:?}\n{}\n{}", out.stdout, out.stderr);
+            out.json()
+        };
+        let attempt = record(
+            "judgment",
+            "settled",
+            &[
+                "--subject",
+                "what=could not decide q1",
+                "--subject",
+                "result=undecided",
+            ],
+        );
+        let basis = format!("{name}:{}", attempt["id"].as_str().unwrap());
+        let (shown, labels) = fx::shown(&fx::lines("accepted"), 1);
+        let packet = format!("packet={}", fx::packet(&fx::content(&shown, &labels)));
+        let raised = record(
+            "escalate",
+            "escalated",
+            &[
+                "--subject",
+                "question=q1",
+                "--subject",
+                "text=which?",
+                "--subject",
+                "recipient=person:owner",
+                "--subject",
+                &packet,
+                "--basis",
+                &basis,
+            ],
+        );
+        format!(
+            "{}/{}",
+            raised["decision"]["session"]["id"].as_str().unwrap(),
+            raised["id"].as_str().unwrap()
+        )
+    }
+}
