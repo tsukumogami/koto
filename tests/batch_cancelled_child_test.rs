@@ -548,3 +548,56 @@ fn a_cancelled_child_with_a_batch_of_its_own_counts_as_failed() {
     assert_eq!(code, 2, "{v:#}");
     assert_eq!(v["batch"]["reason"]["reason"], "child_cancelled", "{v:#}");
 }
+
+const PLAIN_PARENT: &str = r#"---
+name: plain
+version: "1.0"
+initial_state: wait
+states:
+  wait:
+    gates:
+      children:
+        type: children-complete
+    transitions:
+      - target: some_failed
+        when:
+          gates.children.all_complete: true
+          gates.children.any_failed: true
+      - target: all_done
+        when:
+          gates.children.all_complete: true
+          gates.children.any_failed: false
+  some_failed:
+    terminal: true
+  all_done:
+    terminal: true
+---
+
+## wait
+
+Wait.
+
+## some_failed
+
+Some failed.
+
+## all_done
+
+All done.
+"#;
+
+/// A parent that waits for a child it has without a batch sees a cancelled
+/// one as failed too.
+#[test]
+fn a_cancelled_child_counts_as_failed_without_a_batch() {
+    let batch = Batch::new("skip_dependents", &[("D", &[])]);
+    std::fs::write(batch.path().join("plain.md"), PLAIN_PARENT).unwrap();
+    batch.ok(&["init", "q", "--template", "plain.md"]);
+    batch.ok(&["init", "k", "--template", "child.md", "--parent", "q"]);
+    let v = batch.ok(&["next", "q", "--no-cleanup"]);
+    assert_eq!(v["state"], "wait", "{v:#}");
+
+    batch.ok(&["cancel", "k"]);
+    let v = batch.ok(&["next", "q", "--no-cleanup"]);
+    assert_eq!(v["state"], "some_failed", "{v:#}");
+}

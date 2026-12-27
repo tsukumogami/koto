@@ -1104,8 +1104,9 @@ mod tests {
     #[test]
     fn aggregate_preserves_pinned_precedence_order() {
         // Submit out-of-order; aggregate must sort to
-        // UnknownChildren → ChildIsBatchParent → ChildNotEligible →
-        // MixedWithOtherEvidence → RetryAlreadyInProgress.
+        // UnknownChildren → ChildIsBatchParent → ChildCancelled →
+        // ChildNotEligible → MixedWithOtherEvidence →
+        // RetryAlreadyInProgress.
         let agg = InvalidRetryReason::aggregate(vec![
             InvalidRetryReason::RetryAlreadyInProgress,
             InvalidRetryReason::MixedWithOtherEvidence {
@@ -1116,6 +1117,9 @@ mod tests {
                     name: "x".into(),
                     current_outcome: ChildOutcome::Pending,
                 }],
+            },
+            InvalidRetryReason::ChildCancelled {
+                children: vec!["w".into()],
             },
             InvalidRetryReason::ChildIsBatchParent {
                 children: vec!["y".into()],
@@ -1140,14 +1144,18 @@ mod tests {
         ));
         assert!(matches!(
             ordered[2],
-            InvalidRetryReason::ChildNotEligible { .. }
+            InvalidRetryReason::ChildCancelled { .. }
         ));
         assert!(matches!(
             ordered[3],
-            InvalidRetryReason::MixedWithOtherEvidence { .. }
+            InvalidRetryReason::ChildNotEligible { .. }
         ));
         assert!(matches!(
             ordered[4],
+            InvalidRetryReason::MixedWithOtherEvidence { .. }
+        ));
+        assert!(matches!(
+            ordered[5],
             InvalidRetryReason::RetryAlreadyInProgress
         ));
     }
