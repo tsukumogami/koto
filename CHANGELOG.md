@@ -228,6 +228,14 @@ to `0.9.x`).
 
 ### Added
 
+- **The change file says when a question changed
+  ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
+  question is raised, answered, withdrawn, settled, passed on or copied to
+  another session, koto adds a line of the new kind `question` to
+  `_changes.jsonl`. It names the session that raised the question or got the
+  copy, and for a question passed between sessions both of them. It never says
+  what changed, so it doesn't tell that a question was answered.
+  `koto session dir --json` lists the kind.
 - **A file that tells a program what changed in the store
   ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
   session is made, linked, unlinked or moved in the tree, takes a step or is

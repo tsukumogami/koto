@@ -693,7 +693,8 @@ fn lock_wait() -> std::time::Duration {
 
 /// Publish `bytes` at `key`: under the cloud backend the bucket object
 /// first, with `If-None-Match: *`, so a refusal there leaves no local key,
-/// then the local file.
+/// then the local file, and then the home wake file's line when the key
+/// changes a question ([`super::question_line`]).
 pub(crate) fn publish_both(
     backend: &Backend,
     session: &str,
@@ -715,7 +716,10 @@ pub(crate) fn publish_both(
         key,
         bytes,
     ) {
-        Ok(()) => Ok(Ok(())),
+        Ok(()) => {
+            super::question_line::stored(backend, session, key, bytes);
+            Ok(Ok(()))
+        }
         Err(PublishError::Exists) => Ok(Err(DecisionError::new(
             codes::DECISION_EXISTS,
             format!("decision key '{key}' already exists in '{session}'"),

@@ -227,6 +227,61 @@ impl Hosts {
         json!({"name": name, "id": id})
     }
 
+    /// `koto decisions <args>`, by the session itself; what it printed.
+    fn decide(&self, args: &[&str]) -> Value {
+        let mut all = vec!["decisions"];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["--by", "session"]);
+        serde_json::from_slice(&self.ok(&all).stdout).unwrap()
+    }
+
+    /// The arguments that raise a question in `raiser` to `recipient`.
+    fn raising<'a>(raiser: &'a str, recipient: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec!["record", raiser, "--kind", "escalate"];
+        args.extend_from_slice(&["--outcome", "escalated", "--subject", "question=q"]);
+        args.extend_from_slice(&["--subject", "text=which one?", "--subject", recipient]);
+        args.extend_from_slice(extra);
+        args
+    }
+
+    /// Raise a question in `raiser` to the session `to`; its id.
+    fn raise(&self, raiser: &str, to: &str) -> String {
+        let recipient = format!("recipient=session:{to}");
+        id_of(&self.decide(&Self::raising(raiser, &recipient, &[])))
+    }
+
+    /// Raise a question in `raiser` to a person, with its content; its id.
+    fn raise_to_a_person(&self, raiser: &str) -> String {
+        std::fs::write(self.ws.join("need.json"), NEED).unwrap();
+        let basis = self.undecided(raiser, None);
+        let need = ["--need-file", "need.json", "--basis", &basis];
+        id_of(&self.decide(&Self::raising(raiser, "recipient=person:owner", &need)))
+    }
+
+    /// Record in `name` that it couldn't decide, about `on` when given; the
+    /// reference another record cites it by.
+    fn undecided(&self, name: &str, on: Option<&str>) -> String {
+        let mut args = vec!["record", name, "--kind", "judgment", "--outcome", "settled"];
+        args.extend_from_slice(&["--subject", "what=w", "--subject", "result=undecided"]);
+        if let Some(on) = on {
+            args.extend_from_slice(&["--basis", on]);
+        }
+        format!("{name}:{}", id_of(&self.decide(&args)))
+    }
+
+    /// Put `text` in the file `content`; the subject a question carries for
+    /// it.
+    fn content(&self, text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        std::fs::write(self.ws.join("content"), text).unwrap();
+        format!("packet=sha256:{}", hex::encode(Sha256::digest(text)))
+    }
+
+    /// Start `new` in the place of `old`.
+    fn supersede(&self, new: &str, old: &str) {
+        self.init(new, &["--continues", old, "--supersede"]);
+    }
+
     /// The lines on `host`, without the token that only makes them unique.
     fn lines_on(&self, host: u8) -> Vec<Value> {
         parse(&std::fs::read_to_string(self.file(host)).unwrap_or_default())
@@ -249,6 +304,21 @@ fn parse(text: &str) -> Vec<Value> {
             line
         })
         .collect()
+}
+
+fn id_of(printed: &Value) -> String {
+    printed["id"].as_str().unwrap().to_string()
+}
+
+/// The line for a change to a question of `session`.
+fn question(session: Value) -> Value {
+    json!({"kind": "question", "session": session})
+}
+
+/// [`question`], naming the sessions it was passed from and to.
+fn passed(session: Value, from: &str, to: &str) -> Value {
+    let (from, to) = (json!({"name": from}), json!({"name": to}));
+    json!({"kind": "question", "session": session, "from": from, "to": to})
 }
 
 fn report(out: &Output) -> Value {
@@ -634,12 +704,13 @@ fn session_dir_gives_the_place_the_format_and_every_kind_written() {
     let said = place(&h);
     assert_eq!(said["path"], h.file(1).display().to_string());
     assert_eq!(said["format"], 1);
-    assert_eq!(said["kinds"], json!(["step", "session"]));
+    assert_eq!(said["kinds"], json!(["step", "session", "question"]));
     assert!(!h.file(1).exists(), "asking creates nothing");
 
     h.init("p", &[]);
     h.init("w", &["--parent", "p"]);
     h.step("w");
+    h.raise("w", "p");
     let kinds = said["kinds"].as_array().unwrap();
     let written = h.lines_on(1);
     for line in &written {
@@ -671,4 +742,403 @@ fn a_store_moved_by_koto_sessions_base_keeps_the_file_inside_it() {
     // The file isn't read as a session.
     let listed: Value = serde_json::from_slice(&run(&["session", "list"]).stdout).unwrap();
     assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+}
+
+const NEED: &str = r#"{"need_kind": "ask", "context": "c", "problem": "p", "options": [
+    {"label": "yes", "meaning": "confirmed", "reason": "r"},
+    {"label": "no", "meaning": "declined", "reason": "r"}]}"#;
+
+const GO: &str = r#"{"go":"go"}"#;
+
+/// `w` raises to `m`, and nobody is above either, so nothing is copied.
+fn asker() -> Hosts {
+    let h = Hosts::local();
+    h.init("w", &[]);
+    h.init("m", &[]);
+    h
+}
+
+/// `w` below `mid` below `top`.
+fn three_levels(h: &Hosts) {
+    h.init("top", &[]);
+    h.init("mid", &["--dispatched-by", "top"]);
+    h.init("w", &["--dispatched-by", "mid"]);
+}
+
+/// `name` as a line for a copy in it gives it: under the cloud backend the
+/// copy is in the bucket, and whose id the name has there isn't known here.
+fn receiving(h: &Hosts, name: &str) -> Value {
+    match h.s3 {
+        None => h.named(name),
+        Some(_) => json!({"name": name}),
+    }
+}
+
+#[test]
+fn a_question_raised_leaves_a_line() {
+    let h = asker();
+    let added = h.added(|| {
+        h.raise("w", "m");
+    });
+    assert_eq!(added, [question(h.named("w"))]);
+}
+
+/// The content is a change of its own, stored after its question.
+#[test]
+fn a_questions_content_leaves_a_line() {
+    let h = asker();
+    let packet = h.content("the whole question");
+    let raising = Hosts::raising("w", "recipient=session:m", &["--subject", &packet]);
+    let id = id_of(&h.decide(&raising));
+    let write = [
+        "decisions",
+        "content",
+        "write",
+        "w",
+        &id,
+        "--file",
+        "content",
+    ];
+    let added = h.added(|| {
+        h.ok(&write);
+    });
+    assert_eq!(added, [question(h.named("w"))]);
+
+    // Content is written once, so a second write changes nothing.
+    let again = h.added(|| {
+        let out = h.command(1, &write).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+    });
+    assert_eq!(again, [] as [Value; 0]);
+
+    // One command that stores both leaves both lines.
+    let added = h.added(|| {
+        h.raise_to_a_person("w");
+    });
+    let line = question(h.named("w"));
+    assert_eq!(added, [line.clone(), line]);
+}
+
+/// Whoever acted, and whatever they did, the line is the raise's own.
+#[test]
+fn every_end_of_a_question_leaves_the_line_its_raise_left() {
+    let h = asker();
+    let line = question(h.named("w"));
+    let basis = h.undecided("w", None);
+    let settle = ["--outcome", "settled", "--basis", &basis, "--text", "x"];
+    let withdraw = ["--outcome", "withdrawn", "--reason", "r"];
+    let ends: [(&str, &str, &[&str]); 5] = [
+        ("answer", "m", &["--text", "this one"]),
+        ("answer", "w", &withdraw),
+        ("answer", "w", &settle),
+        ("moot", "w", &["--reason", "r"]),
+        ("reverse", "w", &["--reason", "r"]),
+    ];
+    for (verb, by, extra) in ends {
+        let mut id = String::new();
+        let raised = h.added(|| id = h.raise("w", "m"));
+        assert_eq!(raised, std::slice::from_ref(&line));
+        let mut args = vec![verb, "w", &id, "--in", by];
+        args.extend_from_slice(extra);
+        let added = h.added(|| {
+            h.decide(&args);
+        });
+        assert_eq!(added, std::slice::from_ref(&line), "{args:?}");
+    }
+    let file = std::fs::read_to_string(h.file(1)).unwrap();
+    assert!(!file.contains("answer"), "{file}");
+}
+
+/// The top session settles what was asked of a person from their own words.
+#[test]
+fn a_question_settled_on_intent_leaves_a_line_like_any_other() {
+    let h = asker();
+    let id = h.raise_to_a_person("w");
+    let words = ["--words", "ship it", "--source-link", "https://e.invalid/1"];
+    let settle = ["settle-on-intent", "w", &id, "--in", "w"];
+    let added = h.added(|| {
+        h.decide(&[&settle[..], &words].concat());
+    });
+    assert_eq!(added, [question(h.named("w"))]);
+}
+
+#[test]
+fn a_withdrawal_taken_back_leaves_a_line_for_its_question() {
+    let h = asker();
+    h.init("r", &["--dispatched-by", "m"]);
+    let id = h.raise("r", "m");
+    let moot = id_of(&h.decide(&["moot", "r", &id, "--in", "m", "--reason", "r"]));
+    let added = h.added(|| {
+        h.decide(&["reverse", "m", &moot, "--in", "m", "--reason", "r"]);
+    });
+    // The withdrawal is `m`'s own record; the question it closed is `r`'s.
+    assert_eq!(added, [question(h.named("r"))]);
+}
+
+#[test]
+fn a_question_passed_between_sessions_leaves_a_line_naming_both() {
+    let h = asker();
+    h.init("top", &[]);
+    h.ok(&["session", "link", "m", "--dispatched-by", "top"]);
+    let id = h.raise("w", "m");
+    let added = h.added(|| {
+        h.decide(&["readdress", "w", &id, "--in", "m", "--to", "session:top"]);
+    });
+    // `m`'s own record of the pass is copied to the session above it.
+    let pass = passed(h.named("w"), "m", "top");
+    assert_eq!(added, [pass, question(h.named("top"))]);
+}
+
+/// A line with one name missing would say that a person is asked.
+#[test]
+fn a_question_passed_to_a_person_leaves_a_line_like_any_other() {
+    let h = asker();
+    let id = h.raise_to_a_person("w");
+    let own = h.undecided("w", Some(&format!("w:{id}")));
+    let pass = ["readdress", "w", &id, "--in", "w", "--to", "person:other"];
+    let added = h.added(|| {
+        h.decide(&[&pass[..], &["--basis", &own]].concat());
+    });
+    assert_eq!(added, [question(h.named("w"))]);
+}
+
+#[test]
+fn a_question_carried_to_a_successor_leaves_a_line_naming_both() {
+    let h = Hosts::local();
+    h.init("lane", &[]);
+    h.init("w", &["--dispatched-by", "lane"]);
+    let id = h.raise("w", "lane");
+    h.supersede("lane2", "lane");
+    let carry = ["carry", "w", &id, "--in", "w", "--to", "session:lane2"];
+    let added = h.added(|| {
+        h.decide(&[&carry[..], &["--reason", "r"]].concat());
+    });
+    let line = passed(h.named("w"), "lane", "lane2");
+    assert_eq!(added[0], line, "{added:?}");
+    assert!(!added[1..].contains(&line), "{added:?}");
+}
+
+#[test]
+fn a_question_taken_over_or_dismissed_leaves_a_line_for_each_it_changes() {
+    for verb in ["inherit", "dismiss"] {
+        let h = Hosts::local();
+        h.init("p", &[]);
+        h.init("w", &["--dispatched-by", "p"]);
+        let id = h.raise("w", "p");
+        let raiser = h.named("w");
+        let identity = format!("{}/{id}", raiser["id"].as_str().unwrap());
+        h.ok(&["cancel", "w"]);
+        let mut args = vec![verb, &identity, "--in", "p"];
+        if verb == "dismiss" {
+            args.extend_from_slice(&["--disposition", "obsolete", "--reason", "r"]);
+        }
+        let added = h.added(|| {
+            h.decide(&args);
+        });
+        // Taken over, it is raised again in `p` and closed in `w`.
+        let mut want = vec![question(raiser)];
+        if verb == "inherit" {
+            want.insert(0, question(h.named("p")));
+        }
+        assert_eq!(added, want, "{verb}");
+        // Run again, it prints what it did and changes nothing.
+        let again = h.added(|| {
+            h.decide(&args);
+        });
+        assert_eq!(again, [] as [Value; 0], "{verb} again");
+    }
+}
+
+#[test]
+fn a_copy_to_the_session_above_leaves_a_line_naming_it() {
+    for h in [Hosts::local(), Hosts::cloud()] {
+        three_levels(&h);
+        let lines = [question(h.named("w")), question(receiving(&h, "mid"))];
+        let mut id = String::new();
+        let added = h.added(|| id = h.raise("w", "mid"));
+        assert_eq!(added, lines);
+        // The copy of its end leaves what the copy of its raise left.
+        let withdraw = ["answer", "w", &id, "--in", "w", "--outcome", "withdrawn"];
+        let added = h.added(|| {
+            h.decide(&[&withdraw[..], &["--reason", "r"]].concat());
+        });
+        assert_eq!(added, lines);
+    }
+}
+
+/// The command stops as a killed one would once the question is stored, so
+/// its line was there while it ran, and its copy waits for the next command.
+#[test]
+fn a_line_is_there_before_the_copy_and_a_late_copy_leaves_its_own() {
+    for h in [Hosts::local(), Hosts::cloud()] {
+        three_levels(&h);
+        let raising = Hosts::raising("w", "recipient=session:mid", &["--by", "session"]);
+        let added = h.added(|| {
+            let out = h
+                .command(1, &[&["decisions"], &raising[..]].concat())
+                .env("KOTO_TEST_DECISION_FAULT", "after-publish")
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(86), "{out:?}");
+        });
+        assert_eq!(added, [question(h.named("w"))]);
+
+        let late = h.added(|| {
+            h.undecided("w", None);
+        });
+        assert_eq!(late, [question(receiving(&h, "mid"))]);
+    }
+}
+
+const FINISH: [&str; 5] = ["next", "mid", "--with-data", GO, "--no-cleanup"];
+
+/// The `question` lines among `lines`.
+fn questions(mut lines: Vec<Value>) -> Vec<Value> {
+    lines.retain(|l| l["kind"] == "question");
+    lines
+}
+
+/// The line for a question `mid` held, carried up to `above`.
+fn carried(above: Value) -> Value {
+    json!({"kind": "question", "session": above, "from": {"name": "mid"}})
+}
+
+/// `mid`'s end takes what it holds up to `top`.
+#[test]
+fn a_question_carried_up_leaves_a_line_naming_both_sessions() {
+    for h in [Hosts::local(), Hosts::cloud()] {
+        three_levels(&h);
+        h.raise("w", "mid");
+        // Carried up as well, and no question.
+        h.undecided("w", None);
+        h.step("mid");
+        let added = questions(h.added(|| {
+            h.ok(&FINISH);
+        }));
+        let line = carried(receiving(&h, "top"));
+        assert_eq!(added, [line], "cloud: {}", h.s3.is_some());
+    }
+}
+
+#[test]
+fn a_question_carried_up_again_leaves_no_second_line() {
+    let h = Hosts::local();
+    three_levels(&h);
+    h.raise("w", "mid");
+    h.step("mid");
+    h.ok(&FINISH);
+    let mark = h.session_file(1, "mid", "ctx/koto/children-carried");
+    std::fs::remove_file(&mark).unwrap();
+    let line = carried(h.named("top"));
+    let again = h.added(|| {
+        h.command(1, &["session", "ensure", "--owner-ended", "."])
+            .output()
+            .unwrap();
+    });
+    assert!(mark.exists(), "nothing was carried again");
+    assert!(!again.contains(&line), "{again:?}");
+}
+
+/// The bucket refuses the note in `mid` of what it carried, and `top` has the
+/// copy all the same.
+#[test]
+fn a_question_carried_up_without_a_mark_leaves_its_line() {
+    let h = Hosts::cloud();
+    three_levels(&h);
+    h.raise("w", "mid");
+    h.step("mid");
+    let s3 = h.s3.as_ref().unwrap();
+    let state = "/mid/koto-mid.state.jsonl";
+    let keys = s3.keys();
+    let home = keys.iter().find_map(|k| k.strip_suffix(state)).unwrap();
+    let mark = format!("{home}/mid/ctx/koto/children-carried");
+    s3.fail("PUT", &mark, 403);
+    let added = questions(h.added(|| {
+        let out = h.command(1, &FINISH).output().unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert!(printed.contains("koto/children-carried"), "{printed}");
+    }));
+    assert_eq!(added, [carried(json!({"name": "top"}))]);
+    assert!(!s3.keys().contains(&mark));
+}
+
+#[test]
+fn a_question_copied_to_a_successor_leaves_a_line_naming_it() {
+    for h in [Hosts::local(), Hosts::cloud()] {
+        three_levels(&h);
+        h.raise("w", "mid");
+        let added = questions(h.added(|| h.supersede("mid2", "mid")));
+        let named: Vec<_> = added.iter().map(|l| &l["session"]).collect();
+        assert_eq!(named, [&receiving(&h, "mid2")], "{added:?}");
+    }
+}
+
+#[test]
+fn a_record_that_is_no_question_leaves_no_line() {
+    for h in [Hosts::local(), Hosts::cloud()] {
+        three_levels(&h);
+        let packet = h.content("text");
+        let added = h.added(|| {
+            let judged = h.undecided("w", None);
+            let id = judged.strip_prefix("w:").unwrap();
+            h.decide(&["reverse", "w", id, "--in", "w", "--reason", "r"]);
+            // An escalation koto takes no answer to: its recipient has no type.
+            let untyped = Hosts::raising("w", "recipient=somebody", &["--subject", &packet]);
+            let id = id_of(&h.decide(&untyped));
+            let write = ["decisions", "content", "write", "w", &id];
+            h.ok(&[&write[..], &["--file", "content"]].concat());
+        });
+        assert_eq!(added, [] as [Value; 0]);
+    }
+}
+
+#[test]
+fn a_question_the_bucket_refused_leaves_no_line() {
+    let h = Hosts::cloud();
+    h.init("w", &[]);
+    h.s3.as_ref().unwrap().fail_writes(403);
+    let raising = Hosts::raising("w", "recipient=session:m", &["--by", "session"]);
+    let added = h.added(|| {
+        let args = [&["decisions"], &raising[..]].concat();
+        let out = h.command(1, &args).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+    });
+    let stored = h.session_file(1, "w", "ctx/koto/decisions/000000000001");
+    assert!(!stored.exists());
+    assert_eq!(added, [] as [Value; 0]);
+}
+
+#[test]
+fn a_pull_leaves_no_line_for_a_question() {
+    let h = Hosts::cloud();
+    h.init("m", &[]);
+    h.init("w", &[]);
+    // Host 2 gets the session, so the question is news to a copy it holds.
+    h.ok_on(2, &["status", "w"]);
+    let id = h.raise("w", "m");
+    assert_eq!(h.lines_on(1).last(), Some(&question(h.named("w"))));
+    h.ok_on(2, &["status", "w"]);
+    h.ok_on(2, &["decisions", "show", "w", &id]);
+    h.ok_on(2, &["decisions", "list", "w", "--format", "v1"]);
+    assert_eq!(h.lines_on(2), [] as [Value; 0]);
+}
+
+#[test]
+fn a_question_whose_lines_cannot_be_written_is_one_warning() {
+    let h = asker();
+    std::fs::write(h.ws.join("need.json"), NEED).unwrap();
+    let basis = h.undecided("w", None);
+    let _ = std::fs::remove_file(h.file(1));
+    std::fs::create_dir(h.file(1)).unwrap();
+    // Two changes: the question and its content.
+    let need = ["--need-file", "need.json", "--basis", &basis];
+    let mut args = vec!["decisions"];
+    args.extend(Hosts::raising("w", "recipient=person:owner", &need));
+    args.extend(["--by", "session"]);
+    let out = h.ok(&args);
+    let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed["decision"]["kind"], "escalate", "{printed}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.matches(FILE).count(), 1, "{stderr}");
+    assert_eq!(stderr.matches("warning:").count(), 1, "{stderr}");
 }

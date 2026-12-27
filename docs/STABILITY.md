@@ -573,11 +573,11 @@ the budget stops with `request_budget`.
 
 ## Home wake file
 
-koto appends one line to `_changes.jsonl` after each change to a step or a
-session on this host. A program that follows many sessions can watch that one
-file instead of running koto's reads on a timer. A line only says where to
-look again: it never says what the change was, and every answer still comes
-from koto's own reads.
+koto appends one line to `_changes.jsonl` after each change to a step, a
+session or a question on this host. A program that follows many sessions can
+watch that one file instead of running koto's reads on a timer. A line only
+says where to look again: it never says what the change was, and every answer
+still comes from koto's own reads.
 
 ### Finding the file
 
@@ -600,15 +600,16 @@ One JSON object, ended by a newline:
 
 | Field | Meaning |
 |-------|---------|
-| `kind` | `step`: the session took a step forward, by `--to` or back, or was cancelled. `session`: it was made, linked, unlinked or moved in the tree, or it's an anchor that closed |
-| `session` | The session the change happened in, by `name` and `id` |
+| `kind` | `step`: the session took a step forward, by `--to` or back, or was cancelled. `session`: it was made, linked, unlinked or moved in the tree, or it's an anchor that closed. `question`: a question it raised changed, or a copy of one arrived in it |
+| `session` | The session the change happened in, by `name` and `id`. On a `question` line, the session that raised the question or got the copy, whoever acted. No `id` means koto doesn't know it here |
 | `parent` | On a `session` line, the session it was linked to or moved under, by `name` |
 | `old_parent` | On a `session` line, the session it was unlinked from or moved away from, by `name` |
+| `from`, `to` | On a `question` line, the sessions the question was passed from and to, by `name`. On a line for a copy, `from` alone: the session the copy was carried up from |
 | `token` | Makes every line different from every other. It has no other meaning |
 
-`parent` and `old_parent` give a name and no `id`, since koto can't always tell
-which session of that name is meant: it can be in another workspace, or a new
-session can have taken the name.
+`parent`, `old_parent`, `from` and `to` give a name and no `id`, since koto
+can't always tell which session of that name is meant: it can be in another
+workspace, or a new session can have taken the name.
 
 Any link counts except the ones that record a wait or a close
 (`koto/links/waited-by/`, `koto/links/closes/`), and so does the parent that
@@ -616,10 +617,21 @@ Any link counts except the ones that record a wait or a close
 the session has none: a child that a batch makes gets a line of its own, but
 none that names its parent. One command can write several lines.
 
+A `question` line follows every change to a question: raised, its content
+stored, answered, withdrawn, settled, passed on, carried, or one of these taken
+back, and each copy of these that another session gets, the one above it or a
+successor. The kind is the same for all of them, and only a pass between two
+sessions and a copy carried up name more than the one session. So a line never
+says that a question was answered, or that a person is asked: a pass to or from
+a person has no `from` and no `to`. Ask koto what is so now, for example with
+`koto decisions open --at <session>`.
+
 ### What a reader may rely on
 
 - The line is written once the change is on this host's disk, before any
-  upload to the bucket, and while the command may still be running.
+  upload to the bucket, and while the command may still be running. A
+  `question` line on the cloud backend follows the upload instead: koto puts
+  the change in the bucket first, and a copy in another session only there.
 - Two commands writing at once leave two whole lines. Read up to the last
   newline. A full disk can leave part of a line, so treat one that isn't valid
   JSON as "look again".
@@ -646,11 +658,12 @@ These changes write no line:
 - a session removed, by cleanup, prune or a finished run
 - a session renamed, as when `koto init --replace-terminal` moves an earlier
   run and its children aside
-- questions and answers, and `koto session replace`
-- a session or link this host pulled from the bucket or imported
+- `koto session replace`
+- a session, link or question this host pulled from the bucket or imported
 
-Neither does anything that isn't a change to a step or a session: a context
-write or read, a check's result, or koto's own staging folders.
+Neither does anything that isn't a change to a step, a session or a question: a
+judgment or another record that is no question, a context write or read, a
+check's result, or koto's own staging folders.
 
 ---
 
