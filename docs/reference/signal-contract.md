@@ -308,8 +308,9 @@ the authority a session was dispatched with, so a reader takes
 the decision record supplies it.
 
 A question's answer can be compared with a decision: the agent's own answer
-to the same question. Should a record hold the verdict of a check that only
-runs on trial, no decision of the agent stands beside it, so it is compared
+to the same question. A check runs on trial when its criterion is
+`experimental` and its verdict has no effect on the run. Should a record hold
+such a verdict, no decision of the agent stands beside it, so it is compared
 with what happened next in the run. That is weaker evidence than a
 question's.
 
@@ -369,10 +370,8 @@ niwa's composed resource value. The semantic conventions version the core
 words are pinned to (1.37.0) is stated here and on koto's resource
 `schema_url`, which covers the `service.*` words that live there.
 
-The rule that each new name is a minor version applies from 1.0.0 on; until
-then the draft takes new names and stays at 0.1.0.
-
-Adding a name is a minor version. Renaming or removing a `stable` name is a
+Adding a name is a minor version. That applies from 1.0.0 on; until then the
+draft takes new names and stays at 0.1.0. Renaming or removing a `stable` name is a
 major version, and the emitter then sends both names for at least one minor
 release. A `development` name may change in a minor version, recorded in the
 schema file's history. A name adopted upstream into the OpenTelemetry

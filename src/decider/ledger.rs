@@ -498,6 +498,25 @@ mod tests {
     }
 
     #[test]
+    fn a_checked_line_holds_the_level_its_criterion_names() {
+        use crate::template::decider::Stability;
+        for (level, written) in [
+            (Some(Stability::Stable), Some("stable")),
+            (Some(Stability::Experimental), Some("experimental")),
+            (None, None),
+        ] {
+            let mut c = check("ref");
+            c.stability = level;
+            let rec = LedgerRecord::checked("wf", Some("sid"), c);
+            let line = render_line(&rec).unwrap() + "\n";
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v.get("stability").and_then(|s| s.as_str()), written);
+            let read = crate::decider::report::parse_ledger(line.as_bytes());
+            assert_eq!(read.records, vec![rec]);
+        }
+    }
+
+    #[test]
     fn an_oversized_checked_line_drops_its_probabilities_first() {
         // A rule_ref near the finding bound plus a long hash pushes the line
         // past 4 KiB only with a padded rule_ref; build one that fits only

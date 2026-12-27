@@ -422,7 +422,8 @@ record is about, whether or not the classifier's answer acted. It is `stable`
 when the template says so and `experimental` for every other use, one that
 names no level included, so it tells a stable use from any other without the
 template. The records of a use an older koto consulted about, whose event
-holds no level, say `experimental` too.
+holds no level, say `experimental` too. A record that an older koto exported
+itself may lack the attribute, also where a table below says `always`.
 
 ### `decider_consulted`
 
@@ -556,10 +557,11 @@ A failing veto criterion is also one of its gate's error rules, so the
 gate's `check_evaluated` that follows has a `check_rule` for it under the
 same `koto.rule.id`.
 
-Should a record hold the verdict of a check that only runs on trial, the
-thing to compare it with is what happened next in the run, not a decision of
-the agent: nobody asked the agent the same thing. That is weaker evidence than
-a question's, whose answer stands beside the agent's own.
+A check runs on trial when its criterion is `experimental` and its verdict
+has no effect on the run. Should a record hold such a verdict, the thing to
+compare it with is what happened next in the run, not a decision of the agent:
+nobody asked the agent the same thing. That is weaker evidence than a
+question's, whose answer stands beside the agent's own.
 
 To total decider tokens, sum `koto.decider.input_tokens` and
 `koto.decider.output_tokens` over both decider kinds, by

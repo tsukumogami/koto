@@ -3392,6 +3392,17 @@ fn a_consultation_of_several_fields_is_stable_only_when_every_field_is() {
 }
 
 #[test]
+fn a_consultation_of_no_field_is_not_stable() {
+    let d = relayed_values(&EventPayload::DeciderConsulted(consultation_of(vec![])));
+    assert_eq!(kinds(&d), vec!["decider_consulted"]);
+    assert_eq!(
+        d[0]["koto.classifier.stability"], "experimental",
+        "{}",
+        d[0]
+    );
+}
+
+#[test]
 fn an_answered_field_carries_the_consultations_answer_and_level() {
     for (named, level) in [
         (Some(Stability::Stable), "stable"),

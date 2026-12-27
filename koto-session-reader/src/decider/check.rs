@@ -396,7 +396,7 @@ pub struct DeciderCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_labels: Option<UnitLabels>,
     /// The level the criterion's author named. Absent when they named none,
-    /// and on records written before levels existed.
+    /// and on records an older koto wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stability: Option<Stability>,
 }
@@ -477,7 +477,7 @@ pub struct DeciderFallback {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_labels: Option<UnitLabels>,
     /// The level the criterion's author named. Absent when they named none,
-    /// and on records written before levels existed.
+    /// and on records an older koto wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stability: Option<Stability>,
 }

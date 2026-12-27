@@ -1466,6 +1466,7 @@ fn decider_consulted(relay: &Relay<'_>, c: &crate::decider::DeciderConsultation)
         let (field, fc) = c.fields.iter().next().expect("one field");
         return vec![with_field(consulted, c.outcome, field, fc)];
     }
+    // `all` is true of no fields, and no fields aren't a stable use.
     let all_stable = !c.fields.is_empty()
         && c.fields
             .values()

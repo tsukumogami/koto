@@ -8,6 +8,10 @@
 //! ran to make them. A later build wrote the session, and what 0.63.0 doesn't
 //! write was taken out; ids, names and figures are invented. `@ROOT@` stands
 //! for the test's own folder.
+//!
+//! The template's file name and the log's `template_hash` are the SHA-256 of
+//! the template's bytes, so it can't be edited or reformatted on its own. In
+//! the log, the event with `seq` n stands on line n + 1, after the header.
 
 #![cfg(unix)]
 
