@@ -472,7 +472,7 @@ fn a_question_closed_since_the_replace_isnt_open_for_ever() {
         finish_in(&env, "asker", "next");
         (withdrawn, env, q, closing)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (withdrawn, env, q, closing) in &stores {
         // The file of the record that closes the question, in `holder`.
         let file = |holder: &str| {
@@ -580,7 +580,7 @@ fn a_link_to_nothing_hides_what_a_session_asked() {
         let q = env.raise("asker", "q1", "session:target", &[]);
         (part, env, q)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (part, env, q) in &stores {
         assert_needed(env, "target", q);
         let at = env.sessions().join("asker").join(part);
@@ -622,7 +622,7 @@ fn a_link_to_an_empty_folder_counts_whoever_asked() {
         }
         (linked, env)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (linked, env) in &stores {
         if *linked == "other" {
             assert_not_needed(env, "target");
@@ -704,7 +704,7 @@ fn passed_up_from_a_session_dispatched_elsewhere() {
 #[test]
 fn passed_up_from_a_session_below_the_one_it_reached() {
     let stores = ["director", "manager"].map(|owner| (owner, passed_up(Some(owner))));
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (owner, (env, q)) in &stores {
         let (code, text) = needed(env, "director");
         assert_eq!(code, 1, "{owner}: {text}");
@@ -756,7 +756,7 @@ fn a_raiser_that_is_gone_keeps_nothing() {
     let env = strangers();
     let q = env.raise("asker", "q1", "session:target", &[]);
 
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     assert_needed(&passed_on, "director", &passed_on_q);
     std::fs::remove_dir_all(passed_on.sessions().join("worker")).unwrap();
     assert_not_needed(&passed_on, "director");
@@ -905,7 +905,7 @@ fn passed_up_from_a_replaced_session_with_a_damaged_log() {
         std::fs::remove_dir_all(env.sessions().join("worker")).unwrap();
         (log, env, q, answer)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (log, env, q, answer) in &stores {
         assert_not_needed(env, "director");
         std::fs::remove_file(env.aimed("director", q, answer)).unwrap();
@@ -1085,7 +1085,7 @@ fn every_state_of_a_replaced_sessions_own_question() {
         damage(&env, "asker_r1", cell.0);
         (cell, env)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (cell, env) in &stores {
         assert_code(env, "target", "asker_r1", *cell, expected(*cell));
         assert_code(env, "next", "asker_r1", *cell, expected(*cell));
@@ -1108,7 +1108,7 @@ fn every_state_of_a_question_whose_successor_has_another_name() {
         damage(&env, "asker", cell.0);
         (cell, env)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (cell, env) in &stores {
         let code = if cell.0 == Log::Gone {
             1
@@ -1132,7 +1132,7 @@ fn every_state_of_a_replaced_sessions_question_that_was_passed_on() {
         damage(&env, "worker_r1", cell.0);
         (cell, env)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (cell, env) in &stores {
         assert_code(env, "director", "worker_r1", *cell, expected(*cell));
         assert_not_needed_without_logs(env, "lead", &without_log("worker_r1", cell.0));
@@ -1166,7 +1166,7 @@ fn every_state_of_a_replaced_sessions_record_of_unknown_kind() {
         damage(&env, "asker_r1", cell.0);
         (cell, env)
     });
-    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    // Every store is set up by now, so their logs age together: see `trusted_index`.
     for (cell, env) in &stores {
         assert_code(env, "target", "asker_r1", *cell, 2);
         assert_code(env, "next", "asker_r1", *cell, 2);
