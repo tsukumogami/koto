@@ -320,6 +320,8 @@ What to do:
 
 A command that failed for a reason of its own and wrote nothing prints that error, not `push_owed`, even while another command's write is still owed. One stderr line then says so: `koto: session '<name>' still owes its bucket a push; run koto session flush <name>`. Act on the error first; the line is no sign that your own write is on this host. Then run the flush it names. If the line names no command, a flush can't send that push: treat the session as under `refused` above.
 
+`koto context add` has such an error for an add that is half done: the content is stored and its `context_added` event couldn't be written to this host's log. It exits 3 with `error` and `command` only, on either backend. See [koto context add](command-reference.md#koto-context-add) for its texts; run the add again only when the text says to.
+
 `code: "session_conflict"` means this host's copy of the session can't be pushed over the bucket's: the two logs diverged, or the bucket's version record has moved past the one this host last synced. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`. A conflict found before the write landed comes with `applied: false`: nothing of the command happened.
 
 A `push_owed` can also come from a write whose check of the bucket couldn't be answered (its version record or migration marker unreadable): the write is on this host (`applied: true`) and nothing was sent. Handle it as above.

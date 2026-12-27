@@ -30,9 +30,11 @@ use s3::{Bucket, Region};
 
 use crate::config::CloudConfig;
 use crate::engine::atomic_fs::StagedFile;
+use crate::engine::persistence::LogLeft;
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
+use crate::session::context_event::ContextEventFailed;
 use crate::session::local::{repo_id, LocalBackend};
 use crate::session::name_index;
 use crate::session::object_names;
@@ -5512,6 +5514,23 @@ impl CloudBackend {
         timestamp: &str,
         held: crate::engine::persistence::HeldLogLock,
     ) -> anyhow::Result<()> {
+        let journal = self.commit_logged_held(id, payload, timestamp, held, &mut None)?;
+        self.push_logged(id, journal)
+    }
+
+    /// [`CloudBackend::append_logged_held`] up to its push: the event is in
+    /// the log and its after-commit steps ran. Returns the batch it went
+    /// into, for [`CloudBackend::push_logged`]. An error means the event's
+    /// line didn't go in whole, or wasn't synced. `made` gets the mark that
+    /// says the log is owed when this call made it.
+    fn commit_logged_held(
+        &self,
+        id: &str,
+        payload: &crate::engine::types::EventPayload,
+        timestamp: &str,
+        held: crate::engine::persistence::HeldLogLock,
+        made: &mut Option<u64>,
+    ) -> anyhow::Result<Option<Journal>> {
         self.refuse_if_read_only(&format!("appending to the log of '{}'", id))?;
         // Opening the batch runs the version check, which refuses a
         // conflict before anything of this write lands or is marked owed.
@@ -5520,20 +5539,22 @@ impl CloudBackend {
         } else {
             None
         };
-        self.mark_log_owed(id)?;
-        if self.defers(id) {
-            if let Some((journal, lock)) = batch {
-                let commit = self.commit_noted_event(id, held, payload, timestamp)?;
-                drop(lock);
-                self.local.after_commit(id, payload, &commit);
-                return self.push_unless_batched(id, &journal);
-            }
-        }
+        *made = self.mark_log_owed(id)?;
         // Releases `held` once the line is in, before the after-commit
         // steps and the push.
         let commit = self.commit_noted_event(id, held, payload, timestamp)?;
+        let journal = batch.map(|(journal, _lock)| journal);
         self.local.after_commit(id, payload, &commit);
-        discard_owed(self.push_state_after_write(id))
+        Ok(journal)
+    }
+
+    /// Push what [`CloudBackend::commit_logged_held`] wrote, unless
+    /// `journal`, the batch it went into, is still open for a later push.
+    fn push_logged(&self, id: &str, journal: Option<Journal>) -> anyhow::Result<()> {
+        match journal {
+            Some(journal) => self.push_unless_batched(id, &journal),
+            None => discard_owed(self.push_state_after_write(id)),
+        }
     }
 
     /// [`LocalBackend::commit_event_held`] for an event whose log
@@ -5566,13 +5587,19 @@ impl CloudBackend {
     /// ([`crate::session::owed`]), so a process stopped between the write
     /// and its push leaves it listed. A mark that can't be written refuses
     /// the write, as a context key's does.
-    fn mark_log_owed(&self, id: &str) -> anyhow::Result<()> {
-        owed::mark(&self.local.session_dir(id), OwedClass::StateLog).with_context(|| {
+    ///
+    /// Returns the mark when the log wasn't owed before, as
+    /// [`owed::mark_new`] does.
+    fn mark_log_owed(&self, id: &str) -> anyhow::Result<Option<u64>> {
+        let dir = self.local.session_dir(id);
+        let made = owed::mark_new(&dir, OwedClass::StateLog).with_context(|| {
             format!(
                 "recording the log of '{}' as owed to the bucket before writing it",
                 id
             )
-        })
+        })?;
+        note_own_write(&dir);
+        Ok(made)
     }
 
     /// After a deferred append's after-commit steps, which run with the
@@ -5644,7 +5671,8 @@ impl CloudBackend {
 
     /// The steps of [`CloudBackend::add_context_locked_within`] under the
     /// local log's append lock, waited for at most `wait`: the pull, the
-    /// header check, the store write and the append.
+    /// header check, the store write and the append. An append that fails is
+    /// a [`ContextEventFailed`], since the content is stored by then.
     fn add_context_steps(
         &self,
         id: &str,
@@ -5668,7 +5696,35 @@ impl CloudBackend {
                 event,
             );
         }
-        self.append_logged_held(id, event, timestamp, held)
+        let log = self.local.state_path(id);
+        // Nobody else appends while `held` is.
+        let before = file_stamp(&log);
+        let mut made = None;
+        let journal = self
+            .commit_logged_held(id, event, timestamp, held, &mut made)
+            .map_err(|e| {
+                if refused_before_append(&e) || is_hard_sync_error(&e) {
+                    return e;
+                }
+                let e = ContextEventFailed::wrap(id, event, e);
+                // The log's push is owed only for what this add put there. A
+                // flush can't write the event, and it would send the bucket
+                // a line that isn't whole.
+                let owes_nothing = e
+                    .downcast_ref::<ContextEventFailed>()
+                    .is_some_and(|f| match f.left {
+                        LogLeft::Whole => false,
+                        LogLeft::Unfinished => true,
+                        LogLeft::Appendable | LogLeft::Unappendable => {
+                            unchanged_since(&log, before)
+                        }
+                    });
+                if owes_nothing {
+                    owed::confirm(&self.local.session_dir(id), OwedClass::StateLog, made);
+                }
+                e
+            })?;
+        self.push_logged(id, journal)
     }
 
     /// Push `id`'s state file after a write of its log, as
@@ -11620,7 +11676,7 @@ fn unchanged_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)
 /// Whether `e` refused an append before its line went in: the log holds a
 /// fence, or its header names another session or another store. Any other
 /// failure of an append may have left the line there.
-fn refused_before_append(e: &anyhow::Error) -> bool {
+pub(super) fn refused_before_append(e: &anyhow::Error) -> bool {
     crate::engine::persistence::session_superseded(e).is_some()
         || crate::session::store_context::store_mismatch(e).is_some()
         || session_id_changed(e)

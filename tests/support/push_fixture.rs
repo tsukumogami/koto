@@ -38,6 +38,7 @@ pub const CLEARED: &[&str] = &[
     "CLAUDE_CODE_SESSION_ID",
     "KOTO_WORKFLOWS_DIR",
     "KOTO_TEST_PUSH_FAULT",
+    "KOTO_TEST_LOG_SYNC_FAULT",
     "KOTO_WRITE_WINDOW",
 ];
 
