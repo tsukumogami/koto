@@ -2136,3 +2136,199 @@ fn an_import_whose_source_manifest_lacks_a_key_the_log_adds_fails_naming_it() {
         out.describe()
     );
 }
+
+/// Fail the PUT of `object` of `session`, make `add`, and check that the add
+/// is stored here and owed.
+fn refused_add(s3: &FakeS3, h: &Host, session: &str, object: &str, key: &str) {
+    let refused = format!("{}/{}/{}", h.prefix(), session, object);
+    s3.fail("PUT", &refused, 500);
+    let out = Host::out(
+        h.cmd(&["context", "add", session, key])
+            .write_stdin("stuck")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(out.code, Some(3), "add {key}: {}", out.describe());
+    assert_eq!(out.json()["applied"], true, "{}", out.describe());
+}
+
+/// The log of `session` in the bucket, and on this host.
+fn logs_of(s3: &FakeS3, h: &Host, session: &str) -> (String, String) {
+    let file = format!("koto-{session}.state.jsonl");
+    let sent = s3
+        .object(&format!("{}/{}/{}", h.prefix(), session, file))
+        .unwrap();
+    let kept = h.home.join(".koto/sessions").join(session).join(file);
+    (
+        String::from_utf8(sent).unwrap(),
+        std::fs::read_to_string(kept).unwrap(),
+    )
+}
+
+/// The add's object is up and the manifest that lists it was refused. A
+/// window with only events doesn't send the log past that manifest either,
+/// and stays open until its flush can.
+#[test]
+fn a_window_flush_holds_the_log_back_while_the_manifest_is_refused() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    refused_add(&s3, &h, NAME, "ctx/manifest.json", "a.md");
+    let out = h.in_window(&["next", NAME]);
+    assert!(out.ok(), "next in the window: {}", out.describe());
+
+    let out = h.flush();
+    assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+    assert_eq!(out.json()["code"], "push_owed", "{}", out.describe());
+    let (sent, _) = logs_of(&s3, &h, NAME);
+    assert!(!sent.contains("a.md"), "the log went first: {sent}");
+    assert!(
+        s3.object(&h.key("batch-open.json")).is_some(),
+        "the batch stays open"
+    );
+
+    s3.clear_faults();
+    let out = h.flush();
+    assert!(out.ok(), "flush again: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["a.md"]);
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
+    assert!(s3.object(&h.key("batch-open.json")).is_none());
+}
+
+/// A read of one session is recorded in the reader's own anchor. A key that
+/// is stuck there neither keeps the value from the reader nor lets the
+/// anchor's log go up without it.
+#[test]
+fn a_read_recorded_in_an_anchor_with_a_stuck_key_prints_and_sends_no_log() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    for harness in ["H", "R"] {
+        let out = h.koto(&[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            harness,
+            "--source",
+            "startup",
+        ]);
+        assert!(out.ok(), "open {harness}: {}", out.describe());
+    }
+    std::fs::write(h.ws.join(TEMPLATE_FILE), template("true")).unwrap();
+    let mut init = h.std_cmd(&["init", NAME, "--template", TEMPLATE_FILE]);
+    init.env("KOTO_ANCHOR", "anchor-H");
+    let out = Host::out(init.output().unwrap());
+    assert!(out.ok(), "init: {}", out.describe());
+    let out = h.add("note", b"the value");
+    assert!(out.ok(), "add note: {}", out.describe());
+
+    refused_add(&s3, &h, "anchor-R", "ctx/k.md", "k.md");
+    let mut get = h.std_cmd(&["context", "get", NAME, "note"]);
+    get.env("KOTO_ANCHOR", "anchor-R");
+    let out = Host::out(get.output().unwrap());
+    assert!(out.ok(), "get: {}", out.describe());
+    assert_eq!(out.stdout, "the value", "{}", out.describe());
+    assert!(
+        out.stderr.contains("k.md") && out.stderr.contains("koto session flush anchor-R"),
+        "the warning names the key and the flush: {}",
+        out.describe()
+    );
+    let (sent, kept) = logs_of(&s3, &h, "anchor-R");
+    assert!(
+        kept.contains("context_read"),
+        "the read is recorded: {kept}"
+    );
+    assert!(!sent.contains("k.md"), "the log went first: {sent}");
+
+    s3.clear_faults();
+    let out = h.koto(&["session", "flush", "anchor-R"]);
+    assert!(out.ok(), "flush: {}", out.describe());
+    let (sent, kept) = logs_of(&s3, &h, "anchor-R");
+    assert_eq!(sent, kept);
+    assert!(sent.contains("k.md") && sent.contains("context_read"));
+}
+
+/// A child whose parent has a stuck key is made whole, here and in the
+/// bucket. The parent's log, which records the child, doesn't go up ahead of
+/// that key: `init` warns, and the parent's flush sends it once the key can
+/// go up.
+#[test]
+fn a_child_of_a_parent_with_a_stuck_key_sends_no_parent_log() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    refused_add(&s3, &h, NAME, "ctx/k.md", "k.md");
+    let out = h.koto(&["init", "kid", "--parent", NAME, "--template", TEMPLATE_FILE]);
+    assert!(out.ok(), "init kid: {}", out.describe());
+    assert!(
+        out.stderr.contains("k.md") && out.stderr.contains(&format!("koto session flush {NAME}")),
+        "the warning names the parent's key and flush: {}",
+        out.describe()
+    );
+    let (sent, kept) = logs_of(&s3, &h, "kid");
+    assert_eq!(sent, kept, "the child's own log is up");
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert!(kept.contains("\"kid\""), "the parent records it: {kept}");
+    assert!(!sent.contains("k.md"), "the log went first: {sent}");
+
+    s3.clear_faults();
+    let out = h.flush();
+    assert!(out.ok(), "flush: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["k.md"]);
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
+    let out = h.koto(&["next", "kid"]);
+    assert!(out.ok(), "next kid: {}", out.describe());
+}
+
+/// A key an open window still holds isn't stuck: a second command that
+/// writes to the session sends the window whole, its own write too.
+#[test]
+fn a_second_writer_sends_an_open_window_s_key_with_its_own() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    let out = h.add_in_window("held.md", b"held");
+    assert!(out.ok(), "add in the window: {}", out.describe());
+    let out = h.add("other.md", b"other");
+    assert!(out.ok(), "the second writer: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["held.md", "other.md"]);
+    let out = h.add_in_window("later.md", b"later");
+    assert!(out.ok(), "add in the window: {}", out.describe());
+    let out = h.next();
+    assert!(out.ok(), "next beside the window: {}", out.describe());
+    let keys = assert_remote_consistent(&s3, &h);
+    assert_eq!(keys, ["held.md", "later.md", "other.md"]);
+    let out = h.flush();
+    assert!(out.ok(), "flush: {}", out.describe());
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
+}
+
+/// A record of owed keys that doesn't parse while a window with only events
+/// is open: the next command, a flush or a plain write, writes the record
+/// anew before it flushes, and sends everything.
+#[test]
+fn a_damaged_owed_record_beside_an_open_window_is_repaired_by_the_next_command() {
+    for with_flush in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3);
+        h.init("true");
+        let out = h.add("a.md", b"alpha");
+        assert!(out.ok(), "add a.md: {}", out.describe());
+        let record = h.session_dir().join("cloud-ctx-owed.json");
+        std::fs::write(&record, "{\"keys\":").unwrap();
+        // Whether this tick can send its own events isn't the question here.
+        let tick = h.in_window(&["next", NAME]);
+
+        let out = if with_flush { h.flush() } else { h.next() };
+        let text = format!("after {}: {}", tick.describe(), out.describe());
+        assert!(out.ok(), "{text}");
+        assert!(!record.exists(), "nothing is owed any more: {text}");
+        assert_eq!(assert_remote_consistent(&s3, &h), ["a.md"], "{text}");
+        let (sent, kept) = logs_of(&s3, &h, NAME);
+        assert_eq!(sent, kept, "{text}");
+        assert!(s3.object(&h.key("batch-open.json")).is_none(), "{text}");
+    }
+}

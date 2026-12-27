@@ -3222,6 +3222,12 @@ impl CloudBackend {
     /// ([`crate::session::owed`]), and one the bucket confirms clears it;
     /// the error carries the typed failure ([`PushFailure::of`]) when the
     /// bucket's answer gives one.
+    ///
+    /// The log is held back, owed, while it names a key the bucket hasn't
+    /// got or its manifest doesn't list: another host would read of a key it
+    /// can't find (koto#646). A writing command settles both before it gets
+    /// here; a read recorded in an anchor and a child registered with its
+    /// parent push a log nothing settled (koto#1369).
     fn strict_push_state(&self, id: &str) -> anyhow::Result<()> {
         self.strict_push_state_untyped(id)
             .map_err(|e| self.push_failed(id, e))
@@ -3263,8 +3269,13 @@ impl CloudBackend {
         let data = std::fs::read(&state_path)
             .with_context(|| format!("reading local state file: {}", state_path.display()))?;
         self.carry_pin_records(id);
-        self.settle_owed_manifest(id);
-        self.put_state_stamped(id, &data, stamped)
+        // Asked after the log's bytes: an add running beside this push writes
+        // its event only once its key is up, or is known to be refused.
+        let stuck = self.refuse_stuck_key(id, &data);
+        let listed = self.settle_owed_manifest(id);
+        stuck
+            .and(listed)
+            .and_then(|()| self.put_state_stamped(id, &data, stamped))
             .inspect(|()| owed::confirm(&dir, OwedClass::StateLog, seen))
             .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))
     }
@@ -3302,28 +3313,99 @@ impl CloudBackend {
     /// Put `id`'s manifest back in the bucket when a key it would list isn't
     /// recorded synced at its hash: a key whose manifest another writer
     /// replaced (koto#838). A sync that owes nothing sends nothing. A key the
-    /// bucket's manifest still lacks afterwards is an error printed naming
-    /// it, so a terminal tick that leaves the bucket short says so.
-    fn settle_owed_manifest(&self, id: &str) {
+    /// bucket's manifest still lacks afterwards is an error naming it, and
+    /// the caller holds the log back. When the log adds no such key, as after
+    /// a removal, the error is only printed: the log can go up, and the
+    /// manifest stays owed.
+    fn settle_owed_manifest(&self, id: &str) -> anyhow::Result<()> {
         if self.refuse_if_read_only("settling the manifest").is_err() {
-            return;
+            return Ok(());
         }
         let withheld = self.withheld_keys(id);
         let home = self.home(id);
         let manifest_key = format!("{}/{}/ctx/manifest.json", home, session_part(id));
         let dir = self.local.session_dir(id);
         match sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, false) {
-            Ok(false) => {}
+            Ok(false) => Ok(()),
             // The settle recorded the manifest it read back, ETag included;
             // only the probe's listing is out of date.
             Ok(true) => {
                 self.manifest_cache.invalidate();
                 self.forget_probe(id);
+                Ok(())
             }
             Err(e) => {
                 self.manifest_cache.invalidate();
                 self.forget_remote_manifest(id);
+                if self.log_adds_unlisted_key(id, &withheld) {
+                    return Err(e.context(format!(
+                        "the state log of session '{id}' waits for its manifest"
+                    )));
+                }
                 eprintln!("error: {:#} (session '{}')", e, id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `id`'s log adds a key that this host holds and the bucket's
+    /// manifest isn't known to list at this host's hash. A log or a manifest
+    /// that can't be read may hold one.
+    fn log_adds_unlisted_key(&self, id: &str, withheld: &[String]) -> bool {
+        let dir = self.local.session_dir(id);
+        let (Ok(log), Ok(manifest)) = (
+            std::fs::read(dir.join(state_file_name(id))),
+            self.local.read_manifest(id),
+        ) else {
+            return true;
+        };
+        let synced = sync_stamp::SyncedKeys::load(&dir, &self.home(id));
+        sync::keys_the_log_adds(String::from_utf8_lossy(&log).lines())
+            .iter()
+            .filter(|key| !withheld.contains(key))
+            .filter_map(|key| Some((key, manifest.keys.get(key)?)))
+            .any(|(key, meta)| synced.hash(key) != Some(meta.hash.as_str()))
+    }
+
+    /// An error naming the first key `log` records that `id` still owes the
+    /// bucket at the hash the event gives. The record is this host's own, so
+    /// this sends no request. A key owed at another hash is one a write
+    /// running now has marked and not logged yet; a withheld key waits for
+    /// its back-reference, not for the bucket. A record that can't be read
+    /// is the manifest settle's error.
+    fn refuse_stuck_key(&self, id: &str, log: &[u8]) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        let Ok(owed) = sync_stamp::OwedKeys::load(&dir) else {
+            return Ok(());
+        };
+        if owed.keys.is_empty() {
+            return Ok(());
+        }
+        let withheld = self.withheld_keys(id);
+        let named = |key: &str, hash: &str| {
+            log.split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+                .any(|event| {
+                    event["type"] == "context_added"
+                        && event["payload"]["key"] == key
+                        && event["payload"]["hash"].as_str().is_none_or(|h| h == hash)
+                })
+        };
+        match owed
+            .keys
+            .iter()
+            .find(|(key, hash)| !withheld.contains(key) && named(key, hash))
+        {
+            None => Ok(()),
+            Some((key, _)) => {
+                // Before the error lists what is owed.
+                owed::mark_failed(&dir, OwedClass::StateLog);
+                Err(self.key_still_owed(
+                    id,
+                    key,
+                    &format!("the state log waits for it; run `koto session flush {id}`"),
+                    None,
+                ))
             }
         }
     }
@@ -6026,21 +6108,7 @@ impl CloudBackend {
         let still = |class: OwedClass| owed::owed(&dir).iter().any(|o| o.object == class);
         let withheld = self.withheld_keys(id);
         let home = self.home(id);
-        // A record that can't be read is first written back as what it
-        // stands for, so each push below can confirm its class; with the
-        // context keys' record unreadable, every key this host holds is
-        // listed, since which ones are owed is unknown.
-        let mut held: Vec<(String, String)> = Vec::new();
-        for k in self.local.read_manifest(id).unwrap_or_default().keys.keys() {
-            if is_host_local_key(k) || is_pin_record_key(k) {
-                continue;
-            }
-            let path = object_names::listed_path(id, &dir.join("ctx"), k)?;
-            if let Ok(data) = std::fs::read(path) {
-                held.push((k.clone(), sync_stamp::sha256_hex(&data)));
-            }
-        }
-        owed::rewrite_damaged(&dir, &held)?;
+        self.repair_owed_records(id)?;
         if still(OwedClass::Context) {
             self.push_owed_keys(id, &withheld)?;
         }
@@ -6096,21 +6164,53 @@ impl CloudBackend {
         Ok(())
     }
 
+    /// Write a record of what `id` owes that can't be read back as what it
+    /// stands for, so a push can confirm each class; with the context keys'
+    /// record unreadable, every key this host holds is listed, since which
+    /// ones are owed is unknown.
+    fn repair_owed_records(&self, id: &str) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        let mut held: Vec<(String, String)> = Vec::new();
+        for k in self.local.read_manifest(id).unwrap_or_default().keys.keys() {
+            if is_host_local_key(k) || is_pin_record_key(k) {
+                continue;
+            }
+            let path = object_names::listed_path(id, &dir.join("ctx"), k)?;
+            if let Ok(data) = std::fs::read(path) {
+                held.push((k.clone(), sync_stamp::sha256_hex(&data)));
+            }
+        }
+        owed::rewrite_damaged(&dir, &held)?;
+        Ok(())
+    }
+
     /// Upload the context keys `id` owes, each once ([`sync::push_owed_typed`]).
     /// The first that stays owed is the error, with its typed failure: the
     /// state log may hold that key's `context_added`, so nothing that sends
     /// the log goes on past it.
     fn push_owed_keys(&self, id: &str, withheld: &[String]) -> anyhow::Result<()> {
         let missed = sync::push_owed_typed(&self.local, &self.bucket, &self.home(id), id, withheld);
-        let Some((key, why, reason)) = missed.into_iter().next() else {
-            return Ok(());
-        };
+        match missed.into_iter().next() {
+            None => Ok(()),
+            Some((key, why, reason)) => Err(self.key_still_owed(id, &key, &why, reason)),
+        }
+    }
+
+    /// The error of a push that stops because context key `key` of `id` is
+    /// still owed, with its typed failure, which is noted for the command.
+    fn key_still_owed(
+        &self,
+        id: &str,
+        key: &str,
+        why: &str,
+        reason: Option<PushReason>,
+    ) -> anyhow::Error {
         let failure = PushFailure::Owed {
             reason: reason.unwrap_or(PushReason::Unreachable),
             owed: owed::owed(&self.local.session_dir(id)),
         };
         crate::session::store_context::note_push_failure(id, &failure);
-        Err(anyhow::Error::new(FailedPush {
+        anyhow::Error::new(FailedPush {
             failure,
             cause: anyhow::anyhow!(
                 "cloud sync: context key '{}' of session '{}' is still owed to the bucket: {}",
@@ -6118,7 +6218,7 @@ impl CloudBackend {
                 id,
                 why
             ),
-        }))
+        })
     }
 
     /// Push the optional classes `id` owes ([`OwedClass::Summary`],
@@ -6196,6 +6296,11 @@ impl CloudBackend {
         self.local_guard(id)?;
         crash_before_push();
         let session_dir = self.local.session_dir(id);
+        // With the record of owed keys unreadable, no key below could be
+        // confirmed and no flush would ever get past it.
+        if sync_stamp::OwedKeys::load(&session_dir).is_err() {
+            self.repair_owed_records(id)?;
+        }
         // Read before the log's bytes, so a write marked after them stays
         // owed.
         let log_seen = owed::pending(&session_dir, OwedClass::StateLog);
@@ -6273,7 +6378,7 @@ impl CloudBackend {
         // The objects of keys owed from earlier pushes go before the manifest,
         // which leaves out any still owed (koto#646).
         let owed_keys = self.push_owed_keys(id, &withheld);
-        if !wrote.is_empty() {
+        let listed = if !wrote.is_empty() {
             // Each key is recorded synced only once the bucket's manifest,
             // read back, lists it (koto#838).
             self.refuse_if_read_only(&format!("S3 PUT of {}", ctx_key("manifest.json")))?;
@@ -6285,20 +6390,24 @@ impl CloudBackend {
                 &withheld,
                 true,
             )?;
+            Ok(())
         } else {
-            self.settle_owed_manifest(id);
-        }
+            self.settle_owed_manifest(id)
+        };
         // This window's keys are up and listed, but its log also holds the
-        // event of a key that is still owed: another host would read of a key
-        // it can't find. The log stays owed and the batch open, as after any
-        // other push that failed, and the next flush sends both.
-        owed_keys?;
+        // event of a key that is still owed, or that the manifest the bucket
+        // refused would list: another host would read of a key it can't
+        // find. The log stays owed and the batch open, as after any other
+        // push that failed, and the next flush sends both.
+        owed_keys.and(listed)?;
         self.carry_pin_records(id);
         let state_path = self.local.session_dir(id).join(state_file_name(id));
         if state_path.exists() {
             let stamped = self.stamp(id).and_then(|s| s.state_etag);
             let data = std::fs::read(&state_path)
                 .with_context(|| format!("reading local state file: {}", state_path.display()))?;
+            // An add refused since the keys above went up is in the log too.
+            self.refuse_stuck_key(id, &data)?;
             self.put_state_stamped(id, &data, stamped)
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
             owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
