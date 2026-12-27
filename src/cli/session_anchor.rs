@@ -505,6 +505,8 @@ pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
             return;
         }
     }
+    // The command answers for its own write, not for this record beside it.
+    let _older = crate::session::store_context::push_older_writes();
     if let Err(e) = anchor::hold(backend, session, &name, command) {
         eprintln!("warning: could not record that '{session}' is held by anchor '{name}': {e:#}");
     }

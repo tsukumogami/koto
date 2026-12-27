@@ -131,8 +131,9 @@ impl OwedKeys {
 /// ([`crate::session::store_context::note_own_write`]).
 /// [`mark_owed_for_push`] marks a key and notes nothing.
 pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<()> {
+    mark_owed_for_push(dir, key, hash)?;
     crate::session::store_context::note_own_write(dir);
-    mark_owed_for_push(dir, key, hash)
+    Ok(())
 }
 
 /// [`mark_owed`] without noting a write: for the push of a copy this host

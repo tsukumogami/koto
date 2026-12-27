@@ -1334,6 +1334,400 @@ fn a_write_whose_mark_cannot_be_recorded_reports_its_own_error() {
     }
 }
 
+/// `runs` started together, all held where they mark what they are about to
+/// write to session `name`, which isn't there yet, and let go once `ready`
+/// says that they got that far: they go for the name together. The one that
+/// makes the session waits for the bucket while the others answer. A run
+/// that comes later finds the session there and has to give the same answer.
+fn racing_for(
+    f: &Fixture,
+    name: &str,
+    runs: &[Vec<&str>],
+    ready: impl Fn() -> bool,
+) -> Vec<std::process::Output> {
+    let dir = Fixture::session_dir_on(&f.host, name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = hold_exclusive(&dir.join(owed::OWED_RECORD_LOCK_FILE));
+    let answer_after = std::time::Duration::from_secs(4);
+    f.s3.hold("PUT", &f.log_key(name), answer_after);
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|args| scope.spawn(|| f.koto(args)))
+            .collect();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        drop(lock);
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    })
+}
+
+/// How often `text` is in the log of session `name` on this host.
+fn logged(f: &Fixture, name: &str, text: &str) -> usize {
+    String::from_utf8_lossy(&f.local_log(name))
+        .matches(text)
+        .count()
+}
+
+/// Inits that run for one name at the same moment: one makes the session,
+/// and each of the others says that the name is taken, not that it was
+/// applied.
+#[test]
+fn inits_racing_for_a_name_report_that_it_is_taken() {
+    const RUNS: usize = 4;
+    let f = Fixture::new();
+    let init = vec!["init", "s", "--template", "demo.md"];
+    let outs = racing_for(&f, "s", &vec![init; RUNS], || true);
+    let (made, refused): (Vec<_>, Vec<_>) = outs.iter().partition(|o| o.status.success());
+    let all: Vec<_> = outs.iter().map(describe).collect();
+    assert_eq!((made.len(), refused.len()), (1, RUNS - 1), "{all:#?}");
+    for out in refused {
+        assert_failed_with(out, "already exists");
+    }
+}
+
+/// The same under a parent, whose log each of them wrote its registration
+/// to before it went for the name: the ones that lost say so.
+#[test]
+fn an_init_that_lost_its_name_names_the_parent_it_registered_with() {
+    const RUNS: usize = 3;
+    const REGISTERED: &str = "\"child_registered\"";
+    let f = Fixture::new();
+    f.init("p");
+    let init = vec!["init", "s", "--template", "demo.md", "--parent", "p"];
+    let outs = racing_for(&f, "s", &vec![init; RUNS], || {
+        logged(&f, "p", REGISTERED) == RUNS
+    });
+    let all: Vec<_> = outs.iter().map(describe).collect();
+    assert_eq!(logged(&f, "p", REGISTERED), RUNS, "{all:#?}");
+    let (made, refused): (Vec<_>, Vec<_>) = outs.iter().partition(|o| o.status.success());
+    assert_eq!((made.len(), refused.len()), (1, RUNS - 1), "{all:#?}");
+    for out in refused {
+        assert_failed_with(out, "already exists");
+        assert_failed_with(
+            out,
+            "the log of parent 'p' keeps the child registration this command wrote for it",
+        );
+    }
+}
+
+/// The same for sessions that each fenced a predecessor of their own first:
+/// the ones that lost name it.
+#[test]
+fn an_init_that_lost_its_name_names_the_session_it_fenced() {
+    const FENCED: &str = "\"session_superseded\"";
+    let f = Fixture::new();
+    let preds = ["p1", "p2", "p3"];
+    let runs: Vec<Vec<&str>> = preds
+        .iter()
+        .map(|pred| {
+            f.init(pred);
+            let template = ["init", "s", "--template", "demo.md"];
+            [&template[..], &["--supersede", "--continues", pred]].concat()
+        })
+        .collect();
+    let all_fenced = || preds.iter().all(|pred| logged(&f, pred, FENCED) > 0);
+    let outs = racing_for(&f, "s", &runs, all_fenced);
+    let all: Vec<_> = outs.iter().map(describe).collect();
+    assert!(all_fenced(), "{all:#?}");
+    let lost: Vec<_> = preds
+        .iter()
+        .zip(&outs)
+        .filter(|(_, out)| !out.status.success())
+        .collect();
+    assert_eq!(lost.len(), preds.len() - 1, "{all:#?}");
+    for (pred, out) in lost {
+        assert_failed_with(out, "session 's' already exists");
+        assert_failed_with(out, &format!("'{pred}' was fenced before that"));
+        assert_eq!(only_object(out)["fenced"], **pred, "{}", describe(out));
+    }
+}
+
+/// Opens an anchor for the harness session `harness` and gives its name.
+fn open_anchor(f: &Fixture, harness: &str, env: &[(&str, &str)]) -> String {
+    let harness = format!("--harness-session={harness}");
+    let args = [
+        "session",
+        "anchor",
+        "open",
+        harness.as_str(),
+        "--source=startup",
+    ];
+    let out = f.koto_on(&f.host, &args, env);
+    assert!(out.status.success(), "{}", describe(&out));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.lines()
+        .find_map(|l| l.strip_prefix("anchor="))
+        .unwrap_or_else(|| panic!("{}", describe(&out)))
+        .to_string()
+}
+
+/// A decision of kind `judgment` recorded in session `s`.
+const RECORD: &[&str] = &[
+    "decisions",
+    "record",
+    "s",
+    "--kind",
+    "judgment",
+    "--outcome",
+    "settled",
+    "--subject",
+    "what=w",
+    "--subject",
+    "result=undecided",
+    "--by",
+    "session",
+];
+
+/// A decision, a pin and a replace each write an object of their own to the
+/// bucket first. One the bucket refused was not written, and nothing is on
+/// this host: the command says what the bucket answered.
+#[test]
+fn an_object_the_bucket_refused_is_not_the_commands_write() {
+    let pin = &["session", "pin", "s", "--reason", "kept"][..];
+    let replace = &["session", "replace", "s"][..];
+    for (args, status) in [
+        (RECORD, 403),
+        (RECORD, 412),
+        (RECORD, 501),
+        (pin, 403),
+        (pin, 501),
+        (replace, 501),
+    ] {
+        let f = Fixture::new();
+        f.init("s");
+        // The bucket is asked once per host whether it honours conditional
+        // writes, by the first of these commands.
+        f.init("first");
+        let first: Vec<&str> = RECORD
+            .iter()
+            .map(|a| if *a == "s" { "first" } else { a })
+            .collect();
+        f.ok(&first);
+        let _other = OtherWriter::start(&f, "s");
+        let before = f.local_log("s");
+        f.s3.fail_writes(status);
+        f.s3.clear_requests();
+        let out = f.koto(args);
+        let case = format!("{} {status}: {}", args[1], describe(&out));
+        assert!(!f.write_requests().is_empty(), "nothing was sent: {case}");
+        assert_failed_with(&out, "");
+        assert_eq!(f.local_log("s"), before, "{case}");
+    }
+}
+
+/// What a session still owes from an earlier command goes up at the start of
+/// the next one: the pointer beside the session it continues, its hold by an
+/// anchor, and the copies of its predecessor's questions. None of it is the
+/// write of a command that is then refused.
+#[test]
+fn what_an_earlier_command_left_owed_is_not_the_commands_write() {
+    let bad = r#"{"choice":"neither"}"#;
+    // The pointer beside the session it continues.
+    let f = Fixture::new();
+    f.init("p");
+    let successor = [
+        "init",
+        "s",
+        "--template",
+        "demo.md",
+        "--supersede",
+        "--continues",
+        "p",
+    ];
+    f.ok(&successor);
+    let dir = Fixture::session_dir_on(&f.host, "s");
+    std::fs::remove_file(dir.join(".continues-pointer")).unwrap();
+    let _other = OtherWriter::start(&f, "s");
+    f.s3.clear_requests();
+    let out = f.koto(&["rewind", "s"]);
+    let sent = f.write_requests();
+    assert!(
+        sent.iter().any(|r| r.contains("/koto/continued-by/")),
+        "the pointer wasn't pushed: {sent:?}"
+    );
+    assert_failed_with(&out, "initial state");
+
+    // The hold by the anchor that ticks it.
+    let f = Fixture::new();
+    f.init("s");
+    let anchor = open_anchor(&f, "one", &[]);
+    let env = [("KOTO_ANCHOR", anchor.as_str())];
+    let tick = |data: &str| f.koto_on(&f.host, &["next", "s", "--with-data", data], &env);
+    let out = tick(STAY);
+    assert!(out.status.success(), "{}", describe(&out));
+    let holds = Fixture::session_dir_on(&f.host, &anchor).join("ctx/koto/holds");
+    std::fs::remove_dir_all(&holds).unwrap();
+    let _other = OtherWriter::start(&f, "s");
+    f.s3.clear_requests();
+    let out = tick(bad);
+    let sent = f.write_requests();
+    assert!(
+        sent.iter().any(|r| r.contains("/koto/holds/")),
+        "the hold wasn't pushed: {sent:?}"
+    );
+    assert_failed_with(&out, "neither");
+
+    // The copies of its predecessor's questions.
+    let f = Fixture::new();
+    f.init("p");
+    let complete = {
+        let header: Value =
+            serde_json::from_slice(f.local_log("p").split(|b| *b == b'\n').next().unwrap())
+                .unwrap();
+        let id = header["session_id"].as_str().unwrap().to_string();
+        f.key("s", &format!("ctx/koto/children-start-complete/{id}"))
+    };
+    f.s3.fail("PUT", &complete, 403);
+    let out = f.ok(&successor);
+    assert_eq!(
+        only_object(&out)["start_copy"],
+        "owed",
+        "{}",
+        describe(&out)
+    );
+    f.s3.clear_faults();
+    let _other = OtherWriter::start(&f, "s");
+    f.s3.clear_requests();
+    let out = f.koto(&["next", "s", "--with-data", bad]);
+    let sent = f.write_requests();
+    assert!(
+        sent.contains(&format!("PUT {complete}")),
+        "the copies weren't finished: {sent:?}"
+    );
+    assert_failed_with(&out, "neither");
+}
+
+/// A command that stopped between a decision's event and its record leaves
+/// the record to the next one, and one whose copy didn't reach the session
+/// responsible for it leaves the copy. Neither is the write of the command
+/// that finishes it and is then refused.
+#[test]
+fn a_decision_an_earlier_command_left_is_not_the_commands_write() {
+    // The record of a decision that is in the log.
+    let f = Fixture::new();
+    f.init("s");
+    let stopped = f.koto_on(
+        &f.host,
+        &[
+            "overrides",
+            "record",
+            "s",
+            "--gate",
+            "ci",
+            "--rationale",
+            "checked by hand",
+            "--by",
+            "session",
+        ],
+        &[("KOTO_TEST_DECISION_FAULT", "after-event")],
+    );
+    assert_eq!(stopped.status.code(), Some(86), "{}", describe(&stopped));
+    let _other = OtherWriter::start(&f, "s");
+    f.s3.clear_requests();
+    let out = f.koto(&["next", "s", "--with-data", r#"{"choice":"neither"}"#]);
+    let sent = f.write_requests();
+    assert!(
+        sent.iter().any(|r| r.contains("/s/ctx/koto/decisions/")),
+        "the record wasn't published: {sent:?}"
+    );
+    assert_failed_with(&out, "neither");
+
+    // The copy for the session it was dispatched by.
+    let f = Fixture::new();
+    f.init("p");
+    let init = ["init", "s", "--template", "demo.md", "--dispatched-by", "p"];
+    f.ok(&init);
+    f.s3.clear_requests();
+    f.ok(RECORD);
+    let sent = f.write_requests();
+    let key_of = |part: &str| {
+        let put = sent
+            .iter()
+            .filter_map(|r| r.strip_prefix("PUT "))
+            .find(|key| key.contains(part) && key.ends_with("000000000001"));
+        let key = put.unwrap_or_else(|| panic!("no {part} in {sent:?}"));
+        move |n: u32| key.replace("000000000001", &format!("{n:012}"))
+    };
+    let copy = key_of("/p/ctx/koto/children/");
+    let record = key_of("/s/ctx/koto/decisions/");
+    f.s3.fail("PUT", &copy(2), 500);
+    f.koto(RECORD);
+    assert!(f.s3.object(&record(2)).is_some());
+    assert!(f.s3.object(&copy(2)).is_none());
+    f.s3.clear_faults();
+    f.s3.fail("PUT", &record(3), 403);
+    let _other = OtherWriter::start(&f, "s");
+    let out = f.koto(RECORD);
+    assert!(f.s3.object(&copy(2)).is_some(), "{}", describe(&out));
+    assert_failed_with(&out, "403");
+}
+
+/// The pointer to a dispatched anchor that this host still owes goes up at
+/// the start of any command. That isn't the command's own write, whether
+/// the pointer is listed as owed or found by the workspace's migration, and
+/// whether or not its push succeeds.
+#[test]
+fn an_owed_pointer_pushed_on_the_way_is_not_the_commands_write() {
+    for migrating in [false, true] {
+        for refused in [false, true] {
+            let f = Fixture::new();
+            f.init("s");
+            let parent = open_anchor(&f, "one", &[]);
+            let prefix = f.prefix();
+            let child = open_anchor(
+                &f,
+                "two",
+                &[
+                    ("KOTO_DISPATCHER_ANCHOR", &parent),
+                    ("KOTO_DISPATCHER_PREFIX", &prefix),
+                ],
+            );
+            let pointer =
+                f.s3.keys()
+                    .into_iter()
+                    .find(|k| k.contains("/koto/dispatched/") && k.ends_with(&child))
+                    .expect("the pointer to the dispatched anchor");
+            let _other = OtherWriter::start(&f, "s");
+            // As if its first push had failed, or no koto here had known
+            // pointers yet.
+            f.s3.remove(&pointer);
+            let fleet = f.host.home.join(".koto").join("fleet");
+            if migrating {
+                std::fs::remove_dir_all(fleet.join("migrated-v1")).unwrap();
+            } else {
+                std::fs::create_dir_all(fleet.join("owed")).unwrap();
+                let mark = serde_json::json!({"v": 1, "anchor": child, "key": pointer});
+                std::fs::write(fleet.join("owed").join(&child), mark.to_string()).unwrap();
+            }
+            if refused {
+                f.s3.fail("PUT", &pointer, 403);
+            }
+            f.s3.clear_requests();
+            let out = f.koto(&[
+                "context",
+                "add",
+                "s",
+                UNUSABLE_KEY,
+                "--from-file",
+                "note.txt",
+            ]);
+            let case = format!("migrating: {migrating}, refused: {refused}");
+            assert!(
+                f.write_requests().contains(&format!("PUT {pointer}")),
+                "{case}: the pointer wasn't pushed: {:?}",
+                f.write_requests()
+            );
+            assert_eq!(f.s3.object(&pointer).is_some(), !refused, "{case}");
+            assert_failed_with(&out, "context key contains invalid character");
+            assert_owed_line_last(&out, "s");
+        }
+    }
+}
+
 /// A command that reports its failure on stderr keeps stdout empty and its
 /// own exit code.
 #[test]
@@ -1422,6 +1816,35 @@ fn nothing_of_a_write_answered_applied_false_is_anywhere() {
         .filter(|l| l.contains("\"context_added\"") && l.contains("\"key\":\"notes.md\""))
         .count();
     assert_eq!(added, 1, "the add is in the log once");
+}
+
+/// The same for a tick: the evidence it answered `applied: false` for is in
+/// no log, not after a flush either, and submitted again it is there once.
+#[test]
+fn evidence_answered_applied_false_is_in_no_log() {
+    let f = Fixture::new();
+    f.init("s");
+    f.prefix();
+    f.s3.fail("PUT", &f.log_key("s"), 500);
+    assert_push_owed(&f.next("s", STAY), true, &log_and_version());
+    f.s3.fail_writes(500);
+    let before = f.local_log("s");
+    assert_push_owed(&f.next("s", GO), false, &log_and_version());
+    assert_eq!(f.local_log("s"), before, "nothing of the tick is here");
+
+    f.s3.clear_faults();
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(f.local_log("s"), before);
+    assert_eq!(f.bucket_log("s"), Some(before));
+    let out = f.next("s", GO);
+    assert!(out.status.success(), "{}", describe(&out));
+    let log = f.local_log("s");
+    assert_eq!(f.bucket_log("s"), Some(log.clone()));
+    let submitted = String::from_utf8_lossy(&log)
+        .lines()
+        .filter(|l| l.contains("\"evidence_submitted\"") && l.contains("\"choice\":\"go\""))
+        .count();
+    assert_eq!(submitted, 1, "the evidence is in the log once");
 }
 
 /// A tick whose gate wrote and which then fails still answers for that

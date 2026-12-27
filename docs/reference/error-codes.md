@@ -143,6 +143,8 @@ A last tick run with `--offline` or `--allow-store-mismatch` sends no request, s
 
 Rename the workflow or delete the existing state file.
 
+With `--parent`, another command can take the name after this one registered the child in the parent's log. The message then adds that the parent's log keeps that registration, and names the parent.
+
 **Invalid template** — the template file can't be compiled:
 
 ```json

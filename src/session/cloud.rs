@@ -4206,6 +4206,8 @@ impl CloudBackend {
         // bucket without one; a pointer whose record never lands is
         // harmless, since a reader lists the holder's area itself.
         if let Some(pointer) = aimed_pointer(&self.session_prefix(id), key) {
+            // It says nothing without its record, so it isn't the write.
+            let _older = push_older_writes();
             self.put_pointer(&pointer).map_err(failed)?;
         }
         let object = format!("{}ctx/{}", self.session_prefix(id), key);
@@ -4420,6 +4422,8 @@ impl CloudBackend {
         if marker.is_file() {
             return Ok(());
         }
+        // A probe object is no write of the command that needed the answer.
+        let _older = push_older_writes();
         let unsupported = || {
             DecisionError::new(
                 codes::BUCKET_UNSUPPORTED,
@@ -5475,8 +5479,10 @@ impl CloudBackend {
     /// [`LocalBackend::commit_event_held`] for an event whose log
     /// [`CloudBackend::mark_log_owed`] just marked. An append refused before
     /// its line went in, by a fence, another session under the name or
-    /// another store, wrote nothing: its note is taken back, so the command
-    /// answers with the refusal. The log stays marked, which costs a push.
+    /// another store, wrote nothing, and neither did one that failed with the
+    /// log as it was: its note is taken back, so the command answers with the
+    /// error. A log that changed may hold the line or part of it, and keeps
+    /// the note. The log stays marked, which costs a push.
     fn commit_noted_event(
         &self,
         id: &str,
@@ -5484,10 +5490,13 @@ impl CloudBackend {
         payload: &crate::engine::types::EventPayload,
         timestamp: &str,
     ) -> anyhow::Result<crate::engine::persistence::CommitInfo> {
+        let log = self.local.state_path(id);
+        // Nobody else appends while `held` is.
+        let before = file_stamp(&log);
         self.local
             .commit_event_held(id, held, payload, timestamp)
             .inspect_err(|e| {
-                if refused_before_append(e) {
+                if refused_before_append(e) || unchanged_since(&log, before) {
                     take_back_own_write(&self.local.session_dir(id));
                 }
             })
@@ -7315,26 +7324,33 @@ impl SessionBackend for CloudBackend {
     ) -> anyhow::Result<()> {
         self.local_guard(id)?;
         self.mark_log_owed(id)?;
+        let path = self.local.state_path(id);
+        let before = file_stamp(&path);
         // Refused on the way to the rewrite: the header is as it was.
         let refused = |_: &anyhow::Error| take_back_own_write(&self.local.session_dir(id));
+        // A rewrite puts a whole new file in the log's place, or fails with
+        // the old one there.
+        let failed = |e: &anyhow::Error| {
+            if crate::engine::persistence::state_log_busy(e).is_some()
+                || unchanged_since(&path, before)
+            {
+                refused(e);
+            }
+        };
         if self.defers(id) {
-            let path = self.local.state_path(id);
             let held = crate::engine::persistence::hold_log_lock(
                 &path,
                 crate::engine::persistence::LOG_REPLACE_LOCK_WAIT,
             )
             .inspect_err(refused)?;
             if let Some((_journal, _lock)) = self.open_batch(id).inspect_err(refused)? {
-                crate::engine::claim::rewrite_header_atomically_held(&held, &path, f)?;
+                crate::engine::claim::rewrite_header_atomically_held(&held, &path, f)
+                    .inspect_err(failed)?;
                 drop(held);
                 return Ok(());
             }
         }
-        self.local.rewrite_header(id, f).inspect_err(|e| {
-            if crate::engine::persistence::state_log_busy(e).is_some() {
-                refused(e);
-            }
-        })?;
+        self.local.rewrite_header(id, f).inspect_err(failed)?;
         discard_owed(self.push_state_after_write(id))
     }
 
@@ -7699,13 +7715,19 @@ impl CloudBackend {
         // leaves them listed. A session already here is a collision the
         // local init refuses, whose objects this init doesn't owe; an id
         // that isn't one is refused there too, before any directory exists.
+        // The write itself is noted once the init made it: the log goes in
+        // whole or not at all, and an init that lost the name to another one
+        // wrote nothing of the session that is there.
         let fresh = crate::session::validate::validate_session_id(id).is_ok()
             && !self.local.state_path(id).exists();
         if fresh {
             std::fs::create_dir_all(&dir)
-                .and_then(|()| owed::mark(&dir, OwedClass::StateLog).map_err(std::io::Error::other))
+                .and_then(|()| {
+                    owed::mark_for_push(&dir, OwedClass::StateLog).map_err(std::io::Error::other)
+                })
                 .and_then(|()| match &template_path {
-                    Some(_) => owed::mark(&dir, OwedClass::Template).map_err(std::io::Error::other),
+                    Some(_) => owed::mark_for_push(&dir, OwedClass::Template)
+                        .map_err(std::io::Error::other),
                     None => Ok(()),
                 })
                 .map_err(|e| {
@@ -7723,6 +7745,7 @@ impl CloudBackend {
             }
             return Err(e);
         }
+        note_own_write(&dir);
         // The session starts here with a record at version 0, so a bucket
         // record ahead of it later is one this host's copy doesn't derive
         // from, a conflict, rather than one a host with no record adopts.
@@ -7869,11 +7892,17 @@ impl CloudBackend {
             let Some((content, writer)) = write else {
                 return Ok(());
             };
-            note_own_write(&self.local.session_dir(session));
+            let dir = self.local.session_dir(session);
+            note_own_write(&dir);
             match writer {
                 Some(w) => self.local.add_with_writer(session, key, content, w),
                 None => self.local.add(session, key, content),
             }
+            .inspect_err(|_| {
+                if key_cannot_be_a_file(&dir, key) {
+                    take_back_own_write(&dir);
+                }
+            })
         };
         // The command pulled the session before this write, so a fence
         // another host pushed is in the local copy by now.
@@ -8358,9 +8387,24 @@ impl ContextStore for CloudBackend {
         // or anything is marked owed.
         crate::session::links::check_decision_key(key)?;
         crate::session::validate::validate_context_key(key)?;
+        let dir = self.local.session_dir(session);
+        let content = dir.join("ctx").join(key);
+        let held_before = content.exists();
+        // The content goes first, so a removal that failed with it still
+        // here changed nothing.
+        let removed_nothing =
+            |e: &anyhow::Error| session_id_changed(e) || (held_before && content.exists());
+        // A removal that marks nothing owed notes itself.
+        let remove_noted = || {
+            note_own_write(&dir);
+            self.local.remove(session, key).inspect_err(|e| {
+                if removed_nothing(e) {
+                    take_back_own_write(&dir);
+                }
+            })
+        };
         if is_host_local_key(key) {
-            note_own_write(&self.local.session_dir(session));
-            return self.local.remove(session, key);
+            return remove_noted();
         }
         // A copy this host writes again later is one the home never had.
         crate::session::sync_stamp::forget_synced(&self.local.session_dir(session), key);
@@ -8394,8 +8438,7 @@ impl ContextStore for CloudBackend {
                         key: key.to_string(),
                     },
                 )?;
-                note_own_write(&self.local.session_dir(session));
-                self.local.remove(session, key)?;
+                remove_noted()?;
                 forget_owed();
                 Ok(true)
             })?;
@@ -8414,7 +8457,6 @@ impl ContextStore for CloudBackend {
         // between the removal and the manifest's upload leaves it listed,
         // so a later push sends it rather than finding every key synced. A
         // mark that can't be written refuses the removal.
-        let dir = self.local.session_dir(session);
         let owed_before = owed::pending(&dir, OwedClass::ContextManifest);
         let noted = dir.is_dir();
         if noted {
@@ -8427,9 +8469,8 @@ impl ContextStore for CloudBackend {
         }
         let marked = owed::pending(&dir, OwedClass::ContextManifest);
         self.local.remove(session, key).inspect_err(|e| {
-            // Refused under the manifest lock, before it removed anything.
             // The manifest stays marked, which costs a push.
-            if noted && session_id_changed(e) {
+            if noted && removed_nothing(e) {
                 take_back_own_write(&dir);
             }
         })?;
@@ -11360,6 +11401,38 @@ fn each_in_parallel<T: Sync, R: Send>(
         });
     }
     results
+}
+
+/// What tells whether a write that failed left the file at `path` as it
+/// was: its length, its times and, where there is one, its inode, which a
+/// file renamed into its place doesn't share. `None` when it can't be told.
+fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Some((meta.len(), meta.modified().ok()?, inode))
+}
+
+/// Whether the file at `path` is still the one `before` was read from
+/// ([`file_stamp`]), unchanged.
+fn unchanged_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)>) -> bool {
+    before.is_some() && file_stamp(path) == before
+}
+
+/// Whether context key `key` can't be stored in the session at `dir`
+/// because a folder is where its content would go, or a file is where one of
+/// its folders would: a write of it then stores nothing.
+fn key_cannot_be_a_file(dir: &Path, key: &str) -> bool {
+    let ctx = dir.join("ctx");
+    let content = ctx.join(key);
+    content.is_dir()
+        || content
+            .ancestors()
+            .skip(1)
+            .take_while(|folder| *folder != ctx)
+            .any(Path::is_file)
 }
 
 /// Whether `e` refused an append before its line went in: the log holds a

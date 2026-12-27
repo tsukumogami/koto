@@ -5174,6 +5174,9 @@ pub(crate) fn create_session(
         }
     }
 
+    // The session `--supersede` fenced before it came here.
+    let fenced = session_id.and(continues).map(|target| target.pred.as_str());
+
     // Best-effort pre-check for "already exists". The atomic
     // `init_state_file` inside the helper is the authoritative
     // collision detector (handles the racers case), but emitting the
@@ -5181,6 +5184,9 @@ pub(crate) fn create_session(
     // common path and avoids paying compile cost when we already know
     // the session exists.
     if exists_or_refuse(backend, name, "init") {
+        if let Some(pred) = fenced {
+            init_supersede::refuse_name_taken(name, pred);
+        }
         let base = format!(
             "workflow '{}' already exists; run `koto session cleanup {}` to reuse the name, \
              or `koto cancel --cleanup {}` to stop a running workflow first",
@@ -5207,6 +5213,7 @@ pub(crate) fn create_session(
     // R8 spawn-time immutability snapshot is populated only by the
     // future batch scheduler, which calls this helper directly with
     // `Some(..)`.
+    let registered = std::cell::Cell::new(false);
     let created = match (parent, session_id) {
         // A child registers in its parent's log, under the parent's lock,
         // before it exists, and isn't created when that write fails
@@ -5220,7 +5227,11 @@ pub(crate) fn create_session(
             &mut cache,
             execution_dir,
             legacy_environment,
-            &|| crate::cli::child_list::register_unbatched(backend, parent_name, name),
+            &|| {
+                let id = crate::cli::child_list::register_unbatched(backend, parent_name, name)?;
+                registered.set(true);
+                Ok(id)
+            },
         ),
         (None, Some(id)) => init_child::init_session_with_id(
             backend,
@@ -5255,7 +5266,19 @@ pub(crate) fn create_session(
                     // is appended via the same shared helper the pre-check
                     // uses, so the clause itself is identical between the
                     // two paths even though their base messages differ.
-                    let base = format!("workflow '{}' already exists", name);
+                    if let Some(pred) = fenced {
+                        init_supersede::refuse_name_taken(name, pred);
+                    }
+                    let mut base = format!("workflow '{}' already exists", name);
+                    if let Some(parent_name) = parent.filter(|_| registered.get()) {
+                        // The one write of this command, and none to `name`.
+                        crate::session::store_context::error_names_own_writes();
+                        base.push_str(&format!(
+                            "; another command created it while this one ran, and the log of \
+                             parent '{}' keeps the child registration this command wrote for it",
+                            parent_name
+                        ));
+                    }
                     let error = match stale_template_source_dir_clause(backend, name) {
                         Some(clause) => format!("{}{}", base, clause),
                         None => base,

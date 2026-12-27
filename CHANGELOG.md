@@ -1027,9 +1027,14 @@ to `0.9.x`).
   `push_owed` with `applied: true` when another command's push of the same
   session was still pending. It now prints its own error with its own exit
   code. If the session still owes a push, one line on stderr says so and
-  names the `koto session flush` that sends it. A command that failed after
-  it may have written still prints `push_owed`, and so does one that
-  succeeded while another command's push is owed.
+  names the `koto session flush` that sends it. A write the bucket refused
+  isn't counted as made, and neither is the push of something an earlier
+  command left owed. A `koto init` refused because another one took its name
+  while it ran says that the session already exists; with `--parent` or
+  `--supersede` it names the session whose log keeps an entry it wrote before
+  that. A command that
+  failed after it may have written still prints `push_owed`, and so does one
+  that succeeded while another command's push is owed.
 - **A push that keeps losing races is owed, not a conflict
   ([koto#1325](https://github.com/tsukumogami/koto/issues/1325)).** When the
   bucket's copy of the state log moved twice under one push, koto reported a
