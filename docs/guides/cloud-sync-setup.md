@@ -550,7 +550,7 @@ The resolve works from any directory on the host that holds the session's copy. 
 
 A host learns from the bucket's version number that another host wrote. A write that reaches the bucket late, because it was made with `--offline` or while the bucket couldn't be reached, raises that number past the bucket's when it goes up. So a host that hasn't read it gets the conflict at its next write instead of writing over it. What this host meets when another one wrote first is [below](#when-a-late-write-went-up-after-another-machines). If other hosts write the version record at the same moment, koto counts again, up to four times. After that the record stays owed and the command exits 3 with `push_owed`: what it wrote is in the bucket, but the number doesn't show it yet, and the next command that pushes sends it. A `koto session resolve` that ends this way while a failed push's batch is open has to be run again.
 
-A version record in the bucket that doesn't parse says nothing about who wrote last, so no push writes over it. Commands exit 3 with `push_owed` and `koto session flush` as the `push_command`, but a flush can't clear this; the message on stderr names `koto session resolve <name>`, which replaces the record with either side.
+A version record in the bucket that doesn't parse says nothing about who wrote last, so no push writes over it. Commands exit 3 with `push_owed` and `koto session flush` as the `push_command`, but a flush can't clear this; the message on stderr names `koto session resolve <name>`, which replaces the record with either side. The number it sets can be lower than one another host has already seen, and that host's next write would then go over this one's without a conflict. So before the other hosts write again, save what only they have and run `koto session resolve <name> --keep remote` there.
 
 An older koto sends a late write with its own number, so every host that shares a session needs a release with this check.
 
@@ -572,6 +572,8 @@ Say another machine wrote last, and this one then writes with `--offline` or dur
 - "has diverged between this host's log (... events ...) and the bucket's copy": each log has something the other lacks. This is what you get when this machine hadn't read the other's writes. See [the second case](#each-log-has-something-the-other-lacks).
 - Only "session conflict: local version ... (machine ...), remote version ... (machine ...)", without either of those: koto saw the other machine's number before it sent anything. You get this from an online write, and from a flush of a write window that was still open. See [the third case](#nothing-went-up).
 
+A tick that says `"applied": true` in its JSON and prints none of these on stderr belongs to the third case too.
+
 A machine that works on a session alone never gets the first two. It can get the third, with its own id on both sides, when the bucket stored one of its uploads and the answer got lost.
 
 #### The logs agree
@@ -589,7 +591,7 @@ The two numbers, and the two machines, can be the same here: the record in the b
 3. Run `koto context list <name>`, then `koto context get <name> <key>` for every key it lists. Leave none out: `--keep local` in step 5 makes this machine's copy the bucket's, so a key you haven't read here can go up with an older value, or drop off the list. If the other machine is at hand, compare with `koto context list <name>` there. The reads bring the other machine's log and values here. For a key both machines wrote, you get the value the bucket has now; the other one is gone from the bucket.
 4. If a key has the wrong one of two values, find the right one, for example in the file it was added from.
 5. Run `koto session resolve <name> --keep local`. This machine's copy, with what you just read, becomes the bucket's.
-6. If you had to correct a value, add that key again.
+6. If you had to correct a value, add that key again. Then run the refused write or tick again, if its JSON on stdout said `"applied": false`: it's stored nowhere, so keep its source until then. For a tick, look at `koto status <name>` first, as in [the third case](#nothing-went-up).
 
 `--keep remote` takes the bucket's copy instead and drops what only this machine has.
 
@@ -612,23 +614,23 @@ There is no side that's right in general. Leave the session alone on both machin
 1. Run `koto status <name>` on both machines and compare how far each got.
 2. On the other machine, run `koto context list <name>`. It still lists the keys it wrote, and `koto context get <name> <key> --to-file <path>` saves them.
 3. Resolve on this machine, with the side whose ticks have to stay.
-4. Run `koto context list <name>` here and compare it with the list from step 2. Add every missing key again, and every key that has the wrong one of two values.
+4. Run `koto context list <name>` here and compare it with the list from step 2. Add every missing key again, and every key that has the wrong one of two values. If the command that got the conflict said `"applied": false` in its JSON, its own write is stored nowhere: run it again as well, a tick only as in [the third case](#nothing-went-up).
 
 #### Nothing went up
 
 The command exits 3 with `session_conflict`, and it left the other machine's values in the bucket alone. What this machine still has depends on the command:
 
-- An online write or tick whose JSON on stdout says `"applied": false` changed nothing here either, and no action ran. The value is stored nowhere, so keep its source, and run the command again after the resolve.
+- An online write or tick whose JSON on stdout says `"applied": false` changed nothing here either, and no action ran. The value is stored nowhere, so keep its source, and run the command again after the resolve, as step 5 says.
 - A tick whose JSON says `"applied": true` met the other machine's write only at its end. Its events are here, and the action of the state it entered may have run. Don't repeat it before the resolve. `--keep local` keeps the tick. `--keep remote` drops it, and when you then repeat it, the action runs a second time. After either, a plain `koto next` in a state with an action runs that action again, as it does without a conflict.
 - The writes of a write window are here and still owed. `koto context get` on this machine shows its own value of a key both machines wrote, not the other one.
 
-When the message names this machine on both sides, the record in the bucket is its own, from an upload whose answer got lost. Its keys and its log can be there already. koto can't tell whether another machine has written since, so the steps are the same.
+When the message names this machine on both sides, the record in the bucket is its own, from an upload whose answer got lost. Its keys and its log can be there already. koto can't tell whether another machine has written since, so the steps are the same. If you know that no other machine has written to the session, skip steps 1 to 3 and take `--keep local`, which keeps everything this machine has.
 
 1. Leave the session alone on the other machines until you're done.
 2. On the other machine, run `koto context list <name>` and save every key with `koto context get <name> <key> --to-file <path>`. Do the same here for the keys this machine wrote. `--keep local` in step 4 makes this machine's list and values the bucket's, so a key it hasn't read drops off the list, and one it read long ago goes up with its old value.
 3. Compare `koto status <name>` on both machines, as in the second case: `--keep local` drops the events only the bucket's log has, `--keep remote` those only this machine's log has.
-4. Resolve on this machine. `--keep local` puts this machine's value of such a key over the other one, `--keep remote` takes the other one here.
-5. Run `koto context list <name>` here and compare it with the list from step 2. Add every missing key again, and every key that has the wrong value. Then run the refused command again, if its JSON said `"applied": false`.
+4. Resolve on this machine. `--keep local` puts this machine's value of a key both machines wrote over the other one, `--keep remote` takes the other one here. `--keep remote` also drops the keys only this machine has.
+5. Run `koto context list <name>` here and compare it with what you saved from both machines in step 2. Add every missing key again, and every key that has the wrong value. Then run the refused command again, if its JSON said `"applied": false`. If it's a tick with evidence, run `koto status <name>` first: if the other machine has moved the session to another state, the evidence was meant for the old one, so run `koto next <name>` without it and answer what that asks for.
 
 ## Config reference
 
