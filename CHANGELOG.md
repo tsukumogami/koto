@@ -228,6 +228,14 @@ to `0.9.x`).
 
 ### Added
 
+- **A person's reply in a session another program hosts can be recorded
+  ([koto#1344](https://github.com/tsukumogami/koto/issues/1344)).**
+  `koto decisions answer --typed` refused every message a hosting program
+  handed over (prompt source `sdk`). It now takes one as the person's reply
+  when the program states so in the session's record: `turnOrigin` is `human`
+  and `origin.kind` is `human`. A session that reads as unattended takes such
+  a reply too, and still refuses every other one. All other checks on the turn
+  are unchanged. koto believes the statement; it doesn't prove who typed.
 - **A file that tells a program what changed in the store
   ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
   session is made, linked, unlinked or moved in the tree, takes a step or is
@@ -1045,6 +1053,15 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A question prompt that ended without an answer is no longer recorded as
+  one ([koto#1344](https://github.com/tsukumogami/koto/issues/1344)).** A
+  prompt that was skipped, dismissed or closed after a wait can still leave an
+  accepted result, and `koto decisions answer --prompt` recorded the text in it
+  as the person's answer. It now exits 2 with the new code
+  `prompt_unanswered`, writes nothing and leaves the question open. Other
+  questions on the same card that were answered are still recorded. A result
+  with no entry for the question moves from `prompt_unverified` to the new
+  code. `koto owner trust` refuses such a prompt with `owner_turn_required`.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

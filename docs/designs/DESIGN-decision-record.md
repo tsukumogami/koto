@@ -1413,7 +1413,8 @@ since `koto/imported-from` names one source, not the list Decision 1 describes. 
 errs toward less trust.
 
 **The refusal.** Every check failure is `prompt_unverified` on field `prompt`, naming the pointer
-and the check. No record text is echoed, since the record holds the person's whole conversation.
+and the check. A prompt that ended without an answer to the question is `prompt_unanswered` on the
+same field: a caller may keep a pick koto couldn't verify, and here there is none. No record text is echoed, since the record holds the person's whole conversation.
 
 #### Alternatives Considered
 

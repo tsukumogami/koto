@@ -739,8 +739,9 @@ to an id-shaped value, and both say so.
 - **R71.** Every refusal of a person's answer exits 2 with code `prompt_unverified`, field
   `prompt`, and a message naming the pointer and the check that failed (`session`, `record`,
   `call`, `tool`, `position`, `identity`, `question-text`, `options`, `result`, `sidechain`,
-  `time`, `shape`, `call-position-reused` or `content`). No text from the record appears in koto's
-  output.
+  `time`, `shape`, `call-position-reused` or `content`). A prompt that ended without an answer to
+  the question has code `prompt_unanswered` instead, and its message says the question is still
+  open. No text from the record appears in koto's output.
 
 **Which entries count and which is in effect**
 
