@@ -131,7 +131,7 @@ last_pause=${sleeps##* }
 # The outage the default pauses are for. The attempts themselves take no time
 # here, which is the hard case: on a runner they only add to the wait.
 OUTAGE_SECS=60
-run_case 0 koto v0.14.1 outage
+run_case 0 tool 1.0 outage
 if [ "$status" -eq 0 ]; then
   pass "a download that fails for one minute and then works succeeds"
 else
@@ -252,6 +252,8 @@ while IFS= read -r step; do
   esac
 done < <(grep '^    - name: Pause before the second ' "$action")
 expect_eq "pause steps found in the ci-download action" "$pairs" 2
+# A pause under another name would escape the loop above.
+expect_eq "pauses in the ci-download action" "$(grep -c '^ *sleep ' "$action")" "$pairs"
 
 if [ "$failures" -ne 0 ]; then
   echo "retry-download_test: $failures case(s) failed"
