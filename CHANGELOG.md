@@ -1060,8 +1060,12 @@ to `0.9.x`).
   the log went up, and after a `koto --offline context add` it could name a key
   the bucket's list left out. A push of the whole local copy, such as
   `koto session resolve --keep local`, still sends the log when a key
-  can't go up. A record of owed keys that can't be read no longer stops the
-  flush of a tick's or window's writes: koto writes it anew first.
+  can't go up. `koto init --replace-terminal` and a child's retry in a write
+  window, which need the log in the bucket before they go on, fail until that
+  key is up; flush the session first. The list of keys goes up again after any
+  key that was owed, so a flush that exits 0 leaves no such key off it. A
+  record of owed keys that can't be read no longer stops the flush of a tick
+  or window that wrote a key: koto writes it anew first.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

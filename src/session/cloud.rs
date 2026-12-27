@@ -3270,11 +3270,11 @@ impl CloudBackend {
             .with_context(|| format!("reading local state file: {}", state_path.display()))?;
         self.carry_pin_records(id);
         // Asked after the log's bytes: an add running beside this push writes
-        // its event only once its key is up, or is known to be refused.
-        let stuck = self.refuse_stuck_key(id, &data);
-        let listed = self.settle_owed_manifest(id);
-        stuck
-            .and(listed)
+        // its event only once its key is up, or is known to be refused. A
+        // stuck key stops the push before the manifest too: that would leave
+        // out a key the bucket's log may name from an earlier write.
+        self.refuse_stuck_key(id, &data)
+            .and_then(|()| self.settle_owed_manifest(id))
             .and_then(|()| self.put_state_stamped(id, &data, stamped))
             .inspect(|()| owed::confirm(&dir, OwedClass::StateLog, seen))
             .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))
@@ -3398,8 +3398,10 @@ impl CloudBackend {
         {
             None => Ok(()),
             Some((key, _)) => {
-                // Before the error lists what is owed.
+                // Before the error lists what is owed. The manifest too: one
+                // that went up meanwhile left the key out.
                 owed::mark_failed(&dir, OwedClass::StateLog);
+                owed::mark_failed(&dir, OwedClass::ContextManifest);
                 Err(self.key_still_owed(
                     id,
                     key,
@@ -6188,7 +6190,18 @@ impl CloudBackend {
     /// The first that stays owed is the error, with its typed failure: the
     /// state log may hold that key's `context_added`, so nothing that sends
     /// the log goes on past it.
+    ///
+    /// The manifest is recorded owed before any key goes up. Every manifest
+    /// sent while a key was owed left it out and counted as confirmed, and a
+    /// key synced earlier at the same hash wouldn't make a settle send
+    /// another (koto#1369).
     fn push_owed_keys(&self, id: &str, withheld: &[String]) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        if sync_stamp::OwedKeys::load(&dir)
+            .is_ok_and(|owed| owed.keys.keys().any(|key| !withheld.contains(key)))
+        {
+            owed::mark_for_push(&dir, OwedClass::ContextManifest)?;
+        }
         let missed = sync::push_owed_typed(&self.local, &self.bucket, &self.home(id), id, withheld);
         match missed.into_iter().next() {
             None => Ok(()),
@@ -6390,16 +6403,19 @@ impl CloudBackend {
                 &withheld,
                 true,
             )?;
-            Ok(())
+            owed_keys
         } else {
-            self.settle_owed_manifest(id)
+            // With no key of its own up, this window has nothing to list, and
+            // a manifest without the key still owed could drop it from the
+            // bucket's.
+            owed_keys.and_then(|()| self.settle_owed_manifest(id))
         };
         // This window's keys are up and listed, but its log also holds the
         // event of a key that is still owed, or that the manifest the bucket
         // refused would list: another host would read of a key it can't
         // find. The log stays owed and the batch open, as after any other
         // push that failed, and the next flush sends both.
-        owed_keys.and(listed)?;
+        listed?;
         self.carry_pin_records(id);
         let state_path = self.local.session_dir(id).join(state_file_name(id));
         if state_path.exists() {

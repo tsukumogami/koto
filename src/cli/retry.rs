@@ -49,7 +49,8 @@ use crate::cli::task_spawn_error::{SpawnErrorKind, TaskSpawnError};
 use crate::engine::batch_validation::TaskEntry;
 use crate::engine::persistence::derive_state_from_log;
 use crate::engine::types::{now_iso8601, Event, EventPayload};
-use crate::session::SessionBackend;
+use crate::session::cloud::PushFailure;
+use crate::session::{SessionBackend, SessionError};
 use crate::template::types::CompiledTemplate;
 
 // ---------------------------------------------------------------------
@@ -465,8 +466,9 @@ pub fn handle_retry_failed(
         .ensure_pushed(parent_name)
         .map_err(|e| BatchError::BackendError {
             message: format!(
-                "parent state push failed; aborting before any child write: {}",
-                e
+                "parent state push failed; aborting before any child write: {}{}",
+                e,
+                stuck_keys_advice(parent_name, &e)
             ),
             // Remote storage failures are transient from the caller's
             // perspective — a retry is legitimate once S3 returns.
@@ -578,6 +580,33 @@ pub fn handle_retry_failed(
 // ---------------------------------------------------------------------
 //  Per-path helpers
 // ---------------------------------------------------------------------
+
+/// What to add to the message of a retry whose parent's push failed over
+/// context keys the bucket hasn't got: the keys, and the flush that sends
+/// them. Empty for any other failure. Names no text of the bucket's answer,
+/// which could carry credentials.
+fn stuck_keys_advice(parent: &str, e: &SessionError) -> String {
+    let owed = match e {
+        SessionError::Other(cause) => match PushFailure::of(cause) {
+            Some(PushFailure::Owed { owed, .. }) => owed,
+            _ => return String::new(),
+        },
+        _ => return String::new(),
+    };
+    let keys: Vec<String> = owed
+        .iter()
+        .filter_map(|o| o.key.as_deref())
+        .map(|key| format!("'{key}'"))
+        .collect();
+    if keys.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; session '{parent}' still owes the bucket context key {}: run \
+         `koto session flush {parent}`, then retry again",
+        keys.join(", ")
+    )
+}
 
 /// Append a `Rewound` event on a failed real-template child. The event
 /// bumps the child's epoch so the usual advance-loop flow re-runs from
