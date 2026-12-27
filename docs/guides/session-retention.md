@@ -435,10 +435,22 @@ question the child raised, and `--in <child>` for one it passed up. To free the
 child, record the answer in another session, with `--in <that session>`.
 A cancelled child that holds a person's answer can't be driven on: `koto next`
 refuses it, the parent goes on counting it as running, and the batch doesn't
-end. Cancel the parent then and start a new one under another name with the same
-tasks; the answer stays in the child. `koto session cleanup <child> --force`
-loses the answer, and the batch still doesn't end. A child
-kept for an answer it gave to another session's question goes once that question
+end. Either of these gets the work going again and leaves the answer in the
+child:
+
+- If the rest of the batch isn't needed, override the parent's gate, when its
+  template allows that: `koto overrides record <parent> --gate <gate>
+  --rationale "<why>"`. The parent then goes on past the gate, and the tasks
+  behind the child don't run.
+- If the rest is needed, cancel the parent and start a new one under another
+  name with the same tasks. The new parent runs every task again, the finished
+  ones too. Cancelling the old parent doesn't stop its other running children:
+  they go on until they finish or are cancelled themselves.
+
+`koto session cleanup <child> --force` is no way on: it loses the answer, and
+the batch still doesn't end.
+
+A child kept for an answer it gave to another session's question goes once that question
 is reversed or the session that asked is removed; the answer itself can't be
 reversed. The check looks at what the child itself holds: a child that is a batch
 parent is replaced even when one of its own children holds a question. A pin
@@ -481,7 +493,7 @@ be read, or a question one of its answers or pass-ups points at can't be read
 in the raiser's session, cleanup and `cancel --cleanup` refuse without
 `--force` with the same code, and the message names what couldn't be read.
 Only these explicit removals, the same-name replace below and the replacement
-of a running batch child (above) keep a session whose data they can't read.
+of a running batch child (above) keep a session whose decisions they can't read.
 The removals that go by rule (the terminal tick, `koto session prune` and
 `koto workspace prune`) judge a session whose question file doesn't parse as
 holding nothing, so they don't keep it for its questions.
