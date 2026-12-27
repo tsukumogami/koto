@@ -280,7 +280,8 @@ fn an_add_that_writes_half_a_line_takes_it_back() {
 
 /// Without the log's lock nothing is taken back or cut, since another writer
 /// may be at work: the half line stays, the add promises nothing about a
-/// second run, and the second run names the lock.
+/// second run, and the second run names the lock. The log's push is owed from
+/// then on, and no push sends a byte of the half line.
 #[test]
 fn an_add_that_leaves_half_a_line_promises_nothing() {
     for store in BOTH {
@@ -289,16 +290,26 @@ fn an_add_that_leaves_half_a_line_promises_nothing() {
         let _ = std::fs::remove_file(&lock);
         std::fs::create_dir(&lock).unwrap();
         let before = s.log();
+        let sent = (store == Store::Cloud).then(|| s.f.bucket_log("s").unwrap());
+        let assert_not_sent = |after: &str| {
+            if sent.is_some() {
+                assert_eq!(s.f.bucket_log("s"), sent, "after {after}");
+            }
+        };
         let out = s.add_with_room(40, &[]);
         s.assert_line_unfinished(&out);
         let torn = s.log();
         assert_eq!(torn.len(), before.len() + 40);
         assert_eq!(events(&torn), 0);
+        assert_not_sent("the first add");
+        s.run(&["session", "flush", "s"], &[], None);
+        assert_not_sent("a flush");
 
         let out = s.run(ADD, &[], None);
         let error = s.own_error(&out);
         assert!(error.contains(lock.to_str().unwrap()), "{error}");
         assert_eq!(s.log(), torn);
+        assert_not_sent("the second add");
 
         std::fs::remove_dir(&lock).unwrap();
         s.ok(ADD);

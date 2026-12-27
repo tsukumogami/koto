@@ -1462,24 +1462,11 @@ pub fn repair_dispatcher_link<S: ContextStore + SessionBackend>(
 /// that window. A release build never reads it.
 const OWED_MARK_HOLD_ENV: &str = "KOTO_TEST_ANCHOR_OWED_MARK_HOLD";
 
-/// The longest the open waits at [`OWED_MARK_HOLD_ENV`]'s file.
-const OWED_MARK_HOLD_CAP: Duration = Duration::from_secs(60);
-
 /// Wait at [`OWED_MARK_HOLD_ENV`]'s file, in a debug build with the
 /// variable set.
 fn hold_after_owed_mark() {
-    if !cfg!(debug_assertions) {
-        return;
-    }
-    let Some(path) = std::env::var_os(OWED_MARK_HOLD_ENV).map(PathBuf::from) else {
-        return;
-    };
-    if std::fs::write(&path, b"").is_err() {
-        return;
-    }
-    let started = std::time::Instant::now();
-    while path.exists() && started.elapsed() < OWED_MARK_HOLD_CAP {
-        std::thread::sleep(Duration::from_millis(20));
+    if let Some(file) = crate::test_hold::file_in(OWED_MARK_HOLD_ENV) {
+        crate::test_hold::wait_at(&file, "");
     }
 }
 

@@ -58,6 +58,39 @@ pub(super) fn find(log: &[u8], path: &Path) -> Option<Unfinished> {
     })
 }
 
+/// What a push sends of a session log, as [`whole_lines`] read it.
+pub(crate) struct WholeLines {
+    pub data: Vec<u8>,
+    /// Whether the log has part of an event after them.
+    pub left_out: bool,
+}
+
+/// The session log whose bytes are `log`, without the part of an event it may
+/// end in: what a push sends. The part belongs to a writer that was killed, or
+/// to one that is still at it and pushes its line itself.
+///
+/// The result is a prefix of `log`, byte for byte. A last event that lacks
+/// only its newline stays in it, and so do several with none between them. A
+/// log this koto can't read for another reason goes up as it is.
+pub(crate) fn whole_lines(mut log: Vec<u8>) -> WholeLines {
+    let Some(newline) = log.iter().rposition(|b| *b == b'\n') else {
+        return WholeLines {
+            data: log,
+            left_out: false,
+        };
+    };
+    let last = &log[newline + 1..];
+    let (_, end) = whole_events(last);
+    let left_out = !last[end..].trim_ascii().is_empty();
+    if left_out {
+        log.truncate(newline + 1 + end);
+    }
+    WholeLines {
+        data: log,
+        left_out,
+    }
+}
+
 /// The whole events `line` starts with, each with its `seq` and its text, and
 /// where the last of them ends. An event counts by its `seq` and `type`
 /// alone: one whose payload this koto can't read is no less whole.
@@ -246,6 +279,34 @@ mod tests {
 
         let log = format!("{whole}{}{part}", event(4));
         assert_eq!(found(log.as_bytes()), None);
+    }
+
+    /// A push sends every whole event and no byte of the part of one,
+    /// wherever its write stopped. The log's other lines don't matter.
+    #[test]
+    fn a_push_sends_whole_events_only() {
+        let sent = |log: &[u8]| {
+            let whole = whole_lines(log.to_vec());
+            assert!(log.starts_with(&whole.data));
+            assert_eq!(whole.left_out, whole.data.len() < log.len());
+            log.len() - whole.data.len()
+        };
+        let line = event(2);
+        for before in [
+            format!("{HEADER}\n{}\n", event(1)),
+            format!("{HEADER}\n{}\n{}", event(0), event(1)),
+            format!("{HEADER}\n{{\"seq\":1,\n"),
+        ] {
+            assert_eq!(sent(before.as_bytes()), 0, "{before}");
+            for n in 1..line.len() {
+                let log = [before.as_bytes(), &line.as_bytes()[..n]].concat();
+                assert_eq!(sent(&log), n, "{n} bytes after {before}");
+            }
+            assert_eq!(sent(format!("{before}{line}").as_bytes()), 0);
+            assert_eq!(sent(format!("{before}{line} \n").as_bytes()), 0);
+        }
+        assert_eq!(sent(HEADER.as_bytes()), 0);
+        assert_eq!(sent(b""), 0);
     }
 
     /// A cut inside the holder's own lock that fails once the new file is

@@ -260,7 +260,7 @@ fn write_event_line<H: LogHeader>(
 ) -> anyhow::Result<()> {
     // No `create`: if the log disappeared since it was read, the open fails
     // rather than starting a new, headerless one.
-    let mut file = OpenOptions::new().append(true).open(path).map_err(|e| {
+    let file = OpenOptions::new().append(true).open(path).map_err(|e| {
         AppendFailed::nothing_written(format!(
             "failed to open state file {}: {}",
             path.display(),
@@ -273,7 +273,11 @@ fn write_event_line<H: LogHeader>(
         .ok()
         .filter(|_| H::CUTS_UNFINISHED_LINE && lock.is_held());
     let buf = event_buffer(event, unterminated)?;
-    write_event_to(&mut file, &buf, unterminated).map_err(|e| {
+    let mut out = StopsMidLine {
+        file: &file,
+        at: crate::test_hold::file_in(LOG_LINE_HOLD_ENV),
+    };
+    write_event_to(&mut out, &buf, unterminated).map_err(|e| {
         // One event, so what is left of its line once the piece is off is
         // nothing.
         let taken_back = e.left == LogLeft::Unfinished
@@ -292,6 +296,32 @@ fn write_event_line<H: LogHeader>(
         message: format!("failed to sync state file {}: {}", path.display(), e),
     })?;
     Ok(())
+}
+
+/// A debug build's stop point ([`crate::test_hold`]) in the middle of an
+/// event's line, so a test can run another command while it's half written.
+const LOG_LINE_HOLD_ENV: &str = "KOTO_TEST_LOG_LINE_HOLD";
+
+/// The log's file. With `at` set, the first write takes half of its bytes and
+/// waits there.
+struct StopsMidLine<'a> {
+    file: &'a std::fs::File,
+    at: Option<std::path::PathBuf>,
+}
+
+impl Write for StopsMidLine<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let Some(at) = self.at.take() else {
+            return self.file.write(buf);
+        };
+        let taken = self.file.write(&buf[..buf.len().div_ceil(2)])?;
+        crate::test_hold::wait_at(&at, "");
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 /// The environment variable that makes a debug build's sync of an event's

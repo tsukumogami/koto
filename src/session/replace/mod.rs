@@ -64,14 +64,7 @@ pub(crate) fn pause(point: &str) {
     if at != point {
         return;
     }
-    let file = PathBuf::from(file);
-    if std::fs::write(&file, point).is_err() {
-        return;
-    }
-    let started = std::time::Instant::now();
-    while file.exists() && started.elapsed() < std::time::Duration::from_secs(60) {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    crate::test_hold::wait_at(std::path::Path::new(file), point);
 }
 
 /// The first release whose readers understand a replace: a cloud replace

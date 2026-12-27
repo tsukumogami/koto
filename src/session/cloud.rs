@@ -30,7 +30,7 @@ use s3::{Bucket, Region};
 
 use crate::config::CloudConfig;
 use crate::engine::atomic_fs::StagedFile;
-use crate::engine::persistence::{AppendFailed, LogLeft};
+use crate::engine::persistence::{whole_lines, AppendFailed, LogLeft, WholeLines};
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
@@ -2875,10 +2875,12 @@ impl CloudBackend {
         if self.probes.read_only || !summary_owed(&dir) {
             return;
         }
-        let Ok(data) = std::fs::read(dir.join(state_file_name(id))) else {
+        let Ok(log) = std::fs::read(dir.join(state_file_name(id))) else {
             clear_summary_owed(&dir);
             return;
         };
+        // The stamp is of what a push sent.
+        let data = whole_lines(log).data;
         let Some(stamp) = self.stamp(id).filter(|s| s.matches(&data)) else {
             return;
         };
@@ -3261,13 +3263,28 @@ impl CloudBackend {
         let dir = self.local.session_dir(id);
         let seen = owed::pending(&dir, OwedClass::StateLog);
         let stamped = self.stamp(id).and_then(|s| s.state_etag);
-        let data = std::fs::read(&state_path)
-            .with_context(|| format!("reading local state file: {}", state_path.display()))?;
+        let log = self.log_to_push(id)?;
         self.carry_pin_records(id);
         self.settle_owed_manifest(id);
-        self.put_state_stamped(id, &data, stamped)
-            .inspect(|()| owed::confirm(&dir, OwedClass::StateLog, seen))
-            .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))
+        self.put_state_stamped(id, &log.data, stamped)
+            .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))?;
+        // A log that wasn't owed when this push began gets no mark for a line
+        // left out: its writer may have finished and pushed it by now.
+        match seen {
+            Some(_) if log.left_out => owed::keep_log(&dir, seen),
+            _ => owed::confirm(&dir, OwedClass::StateLog, seen),
+        }
+        Ok(())
+    }
+
+    /// What a push sends of `id`'s local log: its whole lines. Every push
+    /// reads the log here. A line left out isn't in the bucket, so the push
+    /// doesn't confirm the log.
+    fn log_to_push(&self, id: &str) -> anyhow::Result<WholeLines> {
+        let path = self.local.session_dir(id).join(state_file_name(id));
+        let log = std::fs::read(&path)
+            .with_context(|| format!("reading local state file: {}", path.display()))?;
+        Ok(whole_lines(log))
     }
 
     /// `e`, the error a push of `id` failed with, carrying its typed
@@ -6105,7 +6122,7 @@ impl CloudBackend {
                     .map_err(|e| self.push_failed(id, e))?;
             }
         }
-        let left = owed::owed(&dir);
+        let left = owed::owed_here(&dir);
         if owed::any_required(&left) {
             let failure = PushFailure::Owed {
                 reason: PushReason::Unreachable,
@@ -6289,11 +6306,14 @@ impl CloudBackend {
         let state_path = self.local.session_dir(id).join(state_file_name(id));
         if state_path.exists() {
             let stamped = self.stamp(id).and_then(|s| s.state_etag);
-            let data = std::fs::read(&state_path)
-                .with_context(|| format!("reading local state file: {}", state_path.display()))?;
-            self.put_state_stamped(id, &data, stamped)
+            let log = self.log_to_push(id)?;
+            self.put_state_stamped(id, &log.data, stamped)
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
-            owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
+            if log.left_out {
+                owed::keep_log(&session_dir, log_seen);
+            } else {
+                owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
+            }
         }
         // Marked synced here only once the bucket took the record.
         self.confirm_version(id)?;
@@ -6474,11 +6494,12 @@ impl CloudBackend {
         let machine_id = get_or_create_machine_id()?;
         let new_version = resolved_version(&local, &remote, &machine_id);
 
+        let mut log_left_out = false;
         match keep {
             "local" => {
                 // Force-upload entire local session to S3.
                 new_version.save(&local_path)?;
-                self.force_push_session(id)?;
+                log_left_out = self.force_push_session(id)?;
             }
             "remote" => {
                 // Download entire remote session to local.
@@ -6496,7 +6517,11 @@ impl CloudBackend {
         // leaves the batch, and its marker, for the next flush.
         self.discard_batch(id)?;
         for (class, mark) in seen {
-            owed::confirm(&dir, class, mark);
+            if class == OwedClass::StateLog && log_left_out {
+                owed::keep_log(&dir, mark);
+            } else {
+                owed::confirm(&dir, class, mark);
+            }
         }
         Ok(())
     }
@@ -6508,12 +6533,13 @@ impl CloudBackend {
     /// so the whole copy goes up the way `--keep local` sends it. A session
     /// another host imported is refused. The whole-session push fails on a
     /// failed or refused state upload, and this checks once more that the
-    /// bucket ends up with the local state file byte for byte.
+    /// bucket ends up with the local state file's whole lines byte for byte.
     pub fn adopt_local_copy(&self, id: &str) -> anyhow::Result<()> {
         self.check_not_migrated_to_write(id)?;
         self.resolve_conflict(id, "local")?;
         let local = self
             .read_local_state_bytes(id)
+            .map(|log| whole_lines(log).data)
             .ok_or_else(|| anyhow::anyhow!("session '{id}' has no local state file"))?;
         match self.fetch_remote_state_bytes(id)? {
             Some(remote) if remote == local => Ok(()),
@@ -6683,7 +6709,7 @@ impl CloudBackend {
                 },
             },
             ChildResolution::AcceptedLocal => match self.push_local_state_bytes(id) {
-                Ok(()) => ChildResolution::AcceptedLocal,
+                Ok(_) => ChildResolution::AcceptedLocal,
                 Err(e) => ChildResolution::Errored {
                     message: format!("failed to push local state: {}", e),
                 },
@@ -6711,11 +6737,12 @@ impl CloudBackend {
     /// surfaces a `Result` so the caller can distinguish success from
     /// silent failure — `session resolve --children` needs the typed
     /// outcome to report `accepted-local` vs `errored` per child.
-    fn push_local_state_bytes(&self, id: &str) -> anyhow::Result<()> {
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        let data = std::fs::read(&path)
-            .with_context(|| format!("reading local state file: {}", path.display()))?;
-        self.put_state_over(id, &data)
+    ///
+    /// Returns whether the log ends in an unfinished line, which stays here.
+    fn push_local_state_bytes(&self, id: &str) -> anyhow::Result<bool> {
+        let log = self.log_to_push(id)?;
+        self.put_state_over(id, &log.data)?;
+        Ok(log.left_out)
     }
 
     /// Return true if cloud sync is available for callers that want to
@@ -6742,7 +6769,9 @@ impl CloudBackend {
     /// state file and `version.json` (`koto session resolve --keep local`).
     /// A state upload that fails, or that [`CloudBackend::put_state_over`]
     /// refuses, fails the push with `version.json` not sent.
-    fn force_push_session(&self, id: &str) -> anyhow::Result<()> {
+    ///
+    /// Returns what [`CloudBackend::push_local_state_bytes`] does.
+    fn force_push_session(&self, id: &str) -> anyhow::Result<bool> {
         let session_dir = self.local.session_dir(id);
         if !session_dir.exists() {
             anyhow::bail!(
@@ -6863,7 +6892,7 @@ impl CloudBackend {
         // resolve before `version.json` goes up, so the bucket isn't left
         // with this host's version over a copy that isn't this host's. The
         // context keys and the manifest are already up by then.
-        self.push_local_state_bytes(id)?;
+        let left_out = self.push_local_state_bytes(id)?;
 
         self.push_version(id)?;
 
@@ -6884,7 +6913,7 @@ impl CloudBackend {
                 keys.join(", "),
             );
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Download the entire remote session from S3 to local.
@@ -11959,8 +11988,17 @@ impl std::error::Error for BucketRequestFailed {}
 /// release build never does.
 const PUSH_FAULT_ENV: &str = "KOTO_TEST_PUSH_FAULT";
 
+/// A debug build's stop point ([`crate::test_hold`]) at the same place, for a
+/// push that goes on.
+const PUSH_HOLD_ENV: &str = "KOTO_TEST_PUSH_HOLD";
+
 /// Stop here when [`PUSH_FAULT_ENV`] is `before_push`: no destructor runs.
+/// The command's first push waits here when [`PUSH_HOLD_ENV`] names a file.
 fn crash_before_push() {
+    static HELD: std::sync::Once = std::sync::Once::new();
+    if let Some(file) = crate::test_hold::file_in(PUSH_HOLD_ENV) {
+        HELD.call_once(|| crate::test_hold::wait_at(&file, ""));
+    }
     if cfg!(debug_assertions) && std::env::var(PUSH_FAULT_ENV).as_deref() == Ok("before_push") {
         eprintln!("{}: stopping before the push", PUSH_FAULT_ENV);
         crate::exit::crash(86);

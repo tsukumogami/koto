@@ -608,7 +608,7 @@ fn check_push(outcome: Outcome) -> Option<serde_json::Value> {
             }
         }
     }
-    let owed = owed::owed(&dir);
+    let owed = owed::owed_here(&dir);
     let required = owed::any_required(&owed);
     let noted = noted_push_failure(&session);
     let conflict = noted == Some(NotedPush::Conflict);

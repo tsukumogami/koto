@@ -20,6 +20,7 @@ mod log_tail;
 #[path = "support/push_fixture.rs"]
 mod push_fixture;
 
+use koto::session::owed::OwedClass;
 use log_tail::*;
 use push_fixture::*;
 use std::process::Output;
@@ -313,6 +314,38 @@ fn closing_a_write_window_sends_no_unfinished_line() {
     }
 }
 
+/// The log ends in part of a line because another command is in the middle of
+/// writing it, so nothing is broken. A push that meets it sends the whole lines, and
+/// its command answers for its own event. The log stays owed until the
+/// other command has finished its line and pushed it.
+///
+/// The other command is no add: an add holds the session's manifest lock until
+/// its push is through, so two of them never meet here.
+#[test]
+fn a_push_that_meets_a_line_being_written_leaves_it_to_its_writer() {
+    let s = Session::new(true);
+    let first = s.spawn_held(ADD, "KOTO_TEST_PUSH_HOLD");
+    let whole = s.log();
+    let decision = r#"{"choice":"a","rationale":"b","alternatives_considered":[]}"#;
+    let other = ["decisions", "record", "s", "--with-data", decision];
+    let second = s.spawn_held(&other, "KOTO_TEST_LOG_LINE_HOLD");
+    assert!(s.log().starts_with(&whole));
+    assert_ne!(s.log().last(), Some(&b'\n'));
+
+    let out = first.go_on();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &whole, &describe(&out));
+    assert!(s.log_is_owed());
+
+    let out = second.go_on();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+    assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+    assert_eq!(of_type(&s.log(), "decision_recorded").len(), 1);
+    assert!(of_type(&s.log(), "log_tail_cut").is_empty());
+    assert!(!s.log_is_owed());
+}
+
 /// Without the append lock the line can't be cut, so the open batch meets it:
 /// what it sends still ends with a whole line.
 #[test]
@@ -331,5 +364,39 @@ fn an_open_batch_leaves_an_unfinished_line_out() {
         let sent = s.f.bucket_log("s").unwrap();
         assert_eq!(sent.last(), Some(&b'\n'), "{}", describe(&out));
         assert!(torn.starts_with(&sent), "{}", describe(&out));
+        assert_eq!(torn.len() - sent.len(), tail.len());
+        assert!(s.log_is_owed());
     }
+}
+
+/// A command killed in the middle of its line left the log owed. The next one
+/// pushes what is whole, and the line it leaves out doesn't stop it: it cuts
+/// that off with its own event and pushes the log.
+#[test]
+fn a_line_nobody_finishes_does_not_stop_the_next_command() {
+    for tail in [HALF, HALF_CHARACTER] {
+        let s = Session::new(true);
+        let dir = Fixture::session_dir_on(&s.f.host, "s");
+        koto::session::owed::mark_for_push(&dir, OwedClass::StateLog).unwrap();
+        s.end_in(tail);
+        let out = s.ok(ADD);
+        assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+        assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+        assert!(!s.log_is_owed());
+    }
+}
+
+/// `koto session resolve --keep local` puts this host's log over the bucket's
+/// without its unfinished line, which keeps the log owed.
+#[test]
+fn a_resolve_to_the_local_copy_leaves_an_unfinished_line_out() {
+    let s = Session::new(true);
+    s.ok(ADD);
+    let whole = s.log();
+    s.end_in(HALF);
+    s.f.s3.put(&s.f.log_key("s"), HALF);
+    let out = s.koto(&["session", "resolve", "s", "--keep", "local"]);
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &whole, &describe(&out));
+    assert!(s.log_is_owed(), "{}", describe(&out));
 }

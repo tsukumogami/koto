@@ -434,7 +434,9 @@ fn session_workflows_is_not_complete_over_an_unfinished_line() {
 }
 
 /// Changing the header replaces the whole log, and cuts in the same step: the
-/// unfinished line gets no newline that would make it a finished one.
+/// unfinished line gets no newline that would make it a finished one. `koto
+/// session update` writes an event before it changes the header, which cuts
+/// already, so this calls the header change itself.
 #[test]
 fn a_header_change_cuts_the_unfinished_line() {
     use koto::engine::persistence::read_header;
@@ -452,6 +454,32 @@ fn a_header_change_cuts_the_unfinished_line() {
         assert_eq!(log[1..log.len() - 1], lines(&events)[1..]);
         assert_eq!(log[log.len() - 1]["type"], "log_tail_cut");
         assert_eq!(log[log.len() - 1]["payload"]["bytes"], tail.len());
+    }
+}
+
+/// `koto session update` on a log with an unfinished line: one mark, whichever
+/// of its two writes cuts, and the header names the new directory.
+#[test]
+fn a_session_update_cuts_the_unfinished_line_once() {
+    use koto::engine::persistence::read_header;
+    for cloud in BOTH {
+        for tail in [HALF, HALF_CHARACTER] {
+            let s = Session::new(cloud);
+            let to = s.f.root.join("moved");
+            std::fs::create_dir(&to).unwrap();
+            let to = to.to_str().unwrap();
+            s.end_in(tail);
+            let out = s.ok(&["session", "update", "s", "--execution-dir", to]);
+            let header = read_header(&s.log_path()).unwrap();
+            let bound = serde_json::to_value(&header).unwrap()["execution_dir"].clone();
+            assert_eq!(bound, to, "{}", describe(&out));
+            let marks = of_type(&s.log(), "log_tail_cut");
+            assert_eq!(marks.len(), 1, "{}", describe(&out));
+            assert_eq!(marks[0]["payload"]["bytes"], tail.len());
+            if cloud {
+                assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+            }
+        }
     }
 }
 

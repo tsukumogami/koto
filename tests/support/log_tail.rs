@@ -29,7 +29,26 @@ pub struct Session {
 /// out of scope, so a test that fails leaves no process behind.
 pub struct Running(Option<Child>);
 
+/// A koto command standing at a stop point.
+pub struct Held {
+    run: Running,
+    at: PathBuf,
+}
+
+impl Held {
+    /// Let the command go on, and wait for its end.
+    pub fn go_on(self) -> Output {
+        std::fs::remove_file(&self.at).unwrap();
+        self.run.output()
+    }
+}
+
 impl Running {
+    fn start(mut cmd: std::process::Command) -> Self {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        Running(Some(cmd.spawn().unwrap()))
+    }
+
     pub fn output(mut self) -> Output {
         self.0.take().unwrap().wait_with_output().unwrap()
     }
@@ -78,6 +97,21 @@ impl Session {
         self.f.command_on(&self.f.host, args, env)
     }
 
+    /// `koto <args>`, started and standing at the stop point `hold` names. It
+    /// goes on once [`Held::go_on`] is called.
+    pub fn spawn_held(&self, args: &[&str], hold: &str) -> Held {
+        let at = self.f.root.join(hold);
+        let mut cmd = self.command(args);
+        cmd.env(hold, &at);
+        let run = Running::start(cmd);
+        let started = std::time::Instant::now();
+        while !at.exists() {
+            assert!(started.elapsed().as_secs() < 60, "koto never got to {hold}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Held { run, at }
+    }
+
     /// `koto <args>` with no file able to grow past `room` bytes.
     pub fn koto_with_room(&self, args: &[&str], room: u64) -> Output {
         let mut cmd = self.command(args);
@@ -86,13 +120,7 @@ impl Session {
     }
 
     pub fn spawn(&self, args: &[&str]) -> Running {
-        let child = self
-            .command(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        Running(Some(child))
+        Running::start(self.command(args))
     }
 
     pub fn finish(&self) {

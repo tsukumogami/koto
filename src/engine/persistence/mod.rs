@@ -35,6 +35,7 @@ pub(crate) use append::{
 #[cfg(all(test, unix))]
 pub(crate) use append::{hold_append_lock, hold_append_lock_for};
 pub(crate) use state_lock::{try_lock as try_lock_state, StateLock};
+pub(crate) use tail_cut::{whole_lines, WholeLines};
 
 // The read half lives in koto-session-reader; the write half above uses it
 // through `use super::*`.
