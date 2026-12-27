@@ -1944,6 +1944,13 @@ fn a_window_gets_a_key_the_bucket_never_takes_out_of_the_way() {
             let out = h.flush();
             assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
 
+            // This host has the only copy of the content; it can be saved
+            // first.
+            let out = h.koto(&["context", "get", NAME, "a.md", "--to-file", "saved.txt"]);
+            assert!(out.ok(), "{case}: {}", out.describe());
+            let saved = std::fs::read(h.ws.join("saved.txt")).unwrap();
+            assert_eq!(saved, b"stuck", "{case}");
+
             let out = if remove {
                 h.in_window(&["context", "remove", NAME, "a.md"])
             } else {

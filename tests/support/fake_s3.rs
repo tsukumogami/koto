@@ -463,7 +463,8 @@ impl FakeS3 {
     }
 
     /// Stop failing requests: undo every [`FakeS3::fail`], every
-    /// [`FakeS3::refuse_content`], every [`FakeS3::end_listing`] and every change to how a GET is answered.
+    /// [`FakeS3::refuse_content`], every [`FakeS3::end_listing`] and
+    /// every change to how a GET is answered.
     pub fn clear_faults(&self) {
         let mut st = lock(&self.state);
         st.faults.clear();
