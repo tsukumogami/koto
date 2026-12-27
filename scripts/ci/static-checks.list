@@ -94,6 +94,11 @@ release-required-checks | pr,push | * | - | bash scripts/check-release-required-
 # which it names as exempt. The test runs the rule over its case matrix.
 check-needs-test | pr,push | * | - | bash scripts/ci/check-needs_test.sh
 
+# How scripts/smoke-native-workflows-render.sh gets past Claude Code's trust
+# question and recognises its prompt, with stand-ins for claude, tmux and koto;
+# no Claude Code is started. Needs python3, which the runner image has.
+smoke-render-test | pr,push | * | - | bash scripts/smoke-native-workflows-render_test.sh
+
 # Tool downloads in CI go through .github/actions/ci-download/ and its
 # retry-download.sh: the static check refuses a setup-tsuku use or a
 # `tsuku install` outside them, and the tests cover the check, the helper, the

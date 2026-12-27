@@ -26,10 +26,11 @@
 #                    folder-trust prompt came up, the hook printed nothing, or
 #                    /workflows is unknown or disabled
 #
-# What it types, through `tmux send-keys -l`, is the folder-trust answer (only
-# when the pane shows that prompt) and `/workflows`. It sends no prompt to the
-# model: /workflows is submitted only after the autocomplete shows it is a
-# known command, because Claude Code can hand an unknown command to the model.
+# What it types is the folder-trust answer (only when the pane shows that
+# prompt: `j`, the Down key if `j` moves nothing, and Enter) and `/workflows`.
+# It sends no prompt to the model: /workflows is submitted only after the
+# autocomplete shows it is a known command, because Claude Code can hand an
+# unknown command to the model.
 #
 # The captured pane and the saved hook payload can hold the maintainer's
 # email, organization and home path. They are kept only in the scratch
@@ -54,6 +55,10 @@ UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 TRUST_TEXT='Yes, I trust this folder'
 POINTER=$'\xe2\x9d\xaf' # U+276F, the selection pointer
 READY_TEXT='? for shortcuts'
+# With a permission mode on, the line under the prompt box names the mode in
+# place of READY_TEXT: "auto mode on (shift+tab to cycle)" in 2.1.358. The
+# leading " on " keeps a tip that only names the key from matching.
+MODE_READY_TEXT=' on (shift+tab to cycle)'
 COMMAND_TEXT='Browse running and completed workflows'
 PANEL_TEXT='Dynamic workflows'
 LOADING_TEXT='Loading dynamic workflow history'
@@ -269,6 +274,9 @@ session_alive() { tm has-session -t "$TMUX_TARGET" >/dev/null 2>&1; }
 
 type_text() { tm send-keys -t "$TMUX_TARGET" -l -- "$1"; }
 
+# The Down arrow, sent as a key name: -l would type the word.
+press_down() { tm send-keys -t "$TMUX_TARGET" Down; }
+
 press_enter() { tm send-keys -t "$TMUX_TARGET" -l $'\r'; }
 
 # Captures until the pane stops changing (three equal captures in a row) or
@@ -314,17 +322,27 @@ while [ ! -f "$HOOK_OUT" ]; do
   fi
   capture || true
   if [ "$answered" = 0 ] && pane_has "$TRUST_TEXT"; then
-    # Claude Code 2.1.316 lists "No, exit" first and focuses it. `j` moves
-    # the selection down (the Select context's default binding); Enter is
-    # sent only once the pointer is on the trust option.
+    # Claude Code lists "No, exit" first and focuses it. `j` moves the
+    # selection down in 2.1.316 and does nothing in 2.1.358, where the Down
+    # arrow does. Down goes out once, only after `j` moved nothing, and the
+    # pane gets time to settle before the next look, since a late `j` could
+    # still move the pointer. Enter is sent only once the pointer is on the
+    # trust option.
     settle 2 || true
     if ! trust_selected; then
       type_text "j"
       tries=0
+      down_sent=0
       until trust_selected; do
         tries=$((tries + 1))
-        [ "$tries" -lt 6 ] \
-          || report "unavailable" 3 "could not move the folder-trust selection to \"$TRUST_TEXT\""
+        if [ "$tries" -ge 6 ]; then
+          [ "$down_sent" = 0 ] \
+            || report "unavailable" 3 "could not move the folder-trust selection to \"$TRUST_TEXT\""
+          press_down
+          down_sent=1
+          tries=0
+          settle 2 || true
+        fi
         sleep 0.5
       done
     fi
@@ -409,8 +427,18 @@ if [ "$NO_ENTRY" = 0 ]; then
 fi
 
 # ---- Open /workflows ----
+# The prompt is ready once the pane, given up to 3 seconds to settle, shows the
+# line under the prompt box and no longer the trust question. A match that came too early
+# can't pass for a result: /workflows is only submitted below when the
+# autocomplete answers what was typed.
+prompt_ready() {
+  settle 3 || return 1
+  ! pane_has "$TRUST_TEXT" || return 1
+  pane_has "$READY_TEXT" || pane_has "$MODE_READY_TEXT"
+}
+
 deadline=$((SECONDS + 20))
-until settle 3 && pane_has "$READY_TEXT" && ! pane_has "$TRUST_TEXT"; do
+until prompt_ready; do
   [ "$SECONDS" -lt "$deadline" ] || report "unavailable" 3 "the prompt did not become ready"
   session_alive || report "unavailable" 3 "Claude Code exited before /workflows was sent"
 done

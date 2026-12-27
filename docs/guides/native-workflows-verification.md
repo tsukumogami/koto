@@ -252,8 +252,9 @@ What it does:
    session on a private tmux server (`tmux -L koto-smoke-<id> -f /dev/null`),
    so your own tmux server and configuration aren't touched.
 4. Answers the folder-trust prompt only when the pane shows it, and nothing
-   else. Claude Code 2.1.316 lists "No, exit" first and has it selected, so the
-   harness sends `j` to move the selection and presses Enter only once the
+   else. Claude Code lists "No, exit" first and has it selected. The harness
+   sends `j`, which moves the selection in 2.1.316, and then the Down arrow if
+   the pointer hasn't moved, which 2.1.358 needs. It presses Enter only once the
    pointer is on "Yes, I trust this folder". It waits up to 30 seconds for the
    hook's saved output.
 5. Reads the session's workflows directory from the hook's output, and checks
@@ -265,7 +266,9 @@ What it does:
    the `hello-koto` test template, `koto workflows publish --dir <that
    directory>`, `koto next`. Your real koto sessions are never read or
    written. It reads the entry's `workflowName` back from the file koto wrote.
-7. Types `/workflows`, and presses Enter only when the autocomplete offers the
+7. Waits up to 20 seconds for a screen with the line under the prompt box: `? for shortcuts`, or, with a permission mode on, the mode's name
+   followed by `on (shift+tab to cycle)`.
+8. Types `/workflows`, and presses Enter only when the autocomplete offers the
    command. An unknown command can be handed to the model, so it's never
    submitted, and the check sends no prompt to the model. It then reads the
    pane.
@@ -281,6 +284,12 @@ It prints one line, `<outcome>: Claude Code <version>`. On anything but
 | `unavailable` | 3 | A prerequisite is missing or `--koto` isn't an executable file; a screen other than the folder-trust prompt came up (a login or onboarding screen, say), or the hook printed nothing within 30 seconds; or `/workflows` is unknown or disabled (`CLAUDE_CODE_DISABLE_WORKFLOWS=1`, a setting or an account policy) |
 
 `unavailable` never reads as `not rendered`: it means the check couldn't tell.
+The reason line says where it stopped. When a new Claude Code release words a
+screen differently, that's the script's to follow, not a break in koto's entry.
+
+`scripts/smoke-native-workflows-render_test.sh` tests how the script gets to
+the screen, with stand-ins for `claude`, `tmux` and koto. It runs in CI and
+says nothing about what a real Claude Code draws.
 
 The captured pane and the saved hook payload can hold your email address,
 organization and home path. They're kept only in the scratch directory, and

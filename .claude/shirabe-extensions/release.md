@@ -8,7 +8,9 @@ release.
 Read before tagging. Neither item blocks a release mechanically: a failure is a reason to stop and look, and the releaser decides.
 
 - Confirm the newest scheduled run of the Claude Code convention guard passed: `gh run list --workflow claude-code-conventions.yml --event schedule --limit 1 --json conclusion,createdAt,url`. A conclusion other than `success`, or a run more than eight days old, means the conventions haven't been checked against the newest Claude Code release; start `gh workflow run claude-code-conventions.yml -f version=latest` and read its result first.
-- On a machine with a logged-in Claude Code, run `scripts/smoke-native-workflows-render.sh` and put its outcome in the release notes as `Checked against Claude Code <version>: /workflows entry renders`, or with the outcome it reported (`not rendered` or `unavailable`) in place of `renders`.
+- On a machine with a logged-in Claude Code, `tmux` and `python3`, run `scripts/smoke-native-workflows-render.sh` and get a real result: `rendered`, or `not rendered` with a look at why. Put it in the release notes as `Checked against Claude Code <version>: /workflows entry renders`, or with `not rendered` in place of `renders`.
+  - On `unavailable`, read the reason line, find out where the check stopped, and run it again if that can be put right: a missing `tmux`, a login, a screen the script doesn't know yet.
+  - If it still can't tell, whoever makes the release decides, and the release notes say `Not known whether the /workflows entry renders in Claude Code <version>: <where the check stopped>`. A change in Claude Code never blocks a koto release for good.
 
 ## After release
 
