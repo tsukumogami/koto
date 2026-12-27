@@ -41,12 +41,13 @@
 //! belongs to the process, so the guard holds that one lock for as long as
 //! `HOME` is changed.
 //!
-//! A test that starts its own binary again takes the command from
+//! A test that starts its own binary again, and needs that re-run to keep the
+//! store or anchor variables it is given, takes the command from
 //! [`rerun_this_binary`], not from `current_exe` directly. The re-run keeps
-//! the variables the test gives it only while `HOME` is the directory the
-//! marker names, and the `HOME` it would inherit is another test's whenever
-//! one holds the guard. A test that gives the re-run a `HOME` of its own sets
-//! it, and the marker with it, on whichever command it uses.
+//! them only while its `HOME` is the directory the marker names, and the
+//! `HOME` it would inherit is another test's whenever one holds the guard. A
+//! test that gives the re-run a `HOME` of its own sets the marker with it. A
+//! re-run that gives the same result from a fresh home needs neither.
 
 #![allow(dead_code)]
 
