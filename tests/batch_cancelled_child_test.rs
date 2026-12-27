@@ -138,9 +138,14 @@ impl Batch {
         batch
     }
 
-    /// The batch of the report: A has finished, B runs, C waits on B.
-    fn with_b_running(policy: &str) -> Batch {
-        let batch = Batch::new(policy, &[("A", &[]), ("B", &["A"]), ("C", &["B"])]);
+    /// The batch of the report: A has finished, B runs, C waits on B. D runs
+    /// beside them, so the batch is still open when B is cancelled: the tick
+    /// that ends a batch doesn't list its children.
+    fn with_b_and_d_running(policy: &str) -> Batch {
+        let batch = Batch::new(
+            policy,
+            &[("A", &[]), ("B", &["A"]), ("C", &["B"]), ("D", &[])],
+        );
         batch.drive("A", "done");
         let v = batch.tick();
         assert_eq!(entry(&v, "B")["outcome"], "running", "{v:#}");
@@ -202,7 +207,7 @@ fn entry<'v>(tick: &'v Value, task: &str) -> &'v Value {
 
 #[test]
 fn a_cancelled_child_isnt_listed_as_running() {
-    let batch = Batch::with_b_running("skip_dependents");
+    let batch = Batch::with_b_and_d_running("skip_dependents");
     batch.cancel("B");
     let (code, v) = batch.run(&["next", "p.B"]);
     assert_eq!(code, 2, "{v:#}");
