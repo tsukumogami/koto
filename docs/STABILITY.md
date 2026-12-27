@@ -639,8 +639,9 @@ dismissed, inherited or carried
 `koto decisions open --at <name>` can miss an open question when the session that
 raised it was imported under another name or moved aside. After
 `koto session import --as`, it doesn't list the question under the new name, the
-one a line gives for a change made there
-([koto#1241](https://github.com/tsukumogami/koto/issues/1241#issuecomment-8125172808)).
+one a line gives for a change made there. After `koto init --replace-terminal`,
+asked under a moved child's new name, it doesn't list that child's open question.
+[koto#1241](https://github.com/tsukumogami/koto/issues/1241) covers both.
 Nothing in the line or in `koto session list` tells you for certain that this
 happened: the line's `name` and `id` can belong to two sessions, but the read can
 also miss the question when they belong to one. So an empty answer doesn't prove
@@ -650,9 +651,9 @@ To be sure, run `koto decisions raised <name>`, first with the line's name and
 then with every other name in `koto session list`, until one lists entries whose
 `identity` starts with the line's `id`. Read all of those entries: a session can
 have raised several questions, and the line doesn't say which one changed. Each
-entry's `state` says whether that question is open. This found the question in
-every case tried, unless the question itself was taken back. The name that finds
-it is:
+entry's `state` says whether that question is open, except after a move aside, as
+described below. This found the question in every case tried, unless the question
+itself was taken back. The name that finds it is:
 
 - after an import with `--as`, the new name
 - after `koto session replace`, the successor's name. Without `--as` that is the
@@ -664,6 +665,15 @@ No entry anywhere can mean that the question itself was taken back, that the lin
 is for a copy, or that this host doesn't hold the question. On a line for a copy,
 any entries found are the receiver's own questions, not the copied one. A line
 without an `id` can't be looked up this way.
+
+After `koto init --replace-terminal` moves a run aside, a question that a session
+above had closed with `koto decisions moot`, `dismiss` or `inherit` can read as
+open again, a child's question included
+([koto#1405](https://github.com/tsukumogami/koto/issues/1405)).
+So before you ask anybody a question of a session that was moved aside, look at
+`koto decisions history <identity>`. It still lists the closing entry, now with
+`"counted": false`. An entry that never counted can look the same, so it tells you
+to check whether the question was closed, not that it was.
 
 koto refuses to replace a session while a question it raised is open.
 `koto init --replace-terminal` refuses the same for the session it names, but
