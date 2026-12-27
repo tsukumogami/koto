@@ -30,7 +30,8 @@
 //! that program hands it `sdk`, whoever wrote it. Such a turn counts only
 //! when the program states that a person sent it: `turnOrigin` is `human`
 //! and `origin.kind` is `human`, both present. koto believes the statement.
-//! It prevents mistakes and doesn't prove who typed.
+//! It prevents mistakes and doesn't prove who typed. In a session that reads
+//! as unattended no other turn counts ([`stated`]).
 //!
 //! What the record alone can't show is a prompt another program delivered
 //! with the typed label after the opening turn. Telling those apart needs
@@ -502,6 +503,28 @@ pub fn verify(
         text,
         replied: replied.clone(),
     })
+}
+
+/// Whether the program hosting harness session `observed` states that a
+/// person sent the turn `pointer` names. That takes a record under `root`
+/// that can be read and holds the turn in the session's own conversation,
+/// with an entry labelled so and none labelled otherwise. Only this lets an
+/// unattended session record a reply; [`verify`] still checks the turn.
+pub fn stated(root: Option<&Path>, observed: Option<&str>, pointer: &Pointer) -> bool {
+    if observed != Some(pointer.harness.as_str()) {
+        return false;
+    }
+    let Some(record) = root.and_then(|r| find_record(r, &pointer.harness)) else {
+        return false;
+    };
+    let Ok(scan) = scan(&record, &pointer.turn) else {
+        return false;
+    };
+    let labels: Vec<Label> = scan.entries.iter().map(|(e, _)| label(e)).collect();
+    labels.contains(&Label::Stated)
+        && labels
+            .iter()
+            .all(|l| matches!(l, Label::Stated | Label::None))
 }
 
 /// What one pass over the record finds.

@@ -1041,6 +1041,190 @@ fn a_hosted_reply_without_the_statement_is_refused() {
     }
 }
 
+const HARNESS_UNATTENDED: (&str, &str) = ("CLAUDE_CODE_SESSION_ATTENDED", "0");
+const KOTO_UNATTENDED: (&str, &str) = ("KOTO_RUN_MODE", "unattended");
+
+/// `out` is the refusal every typed reply got in an unattended session before
+/// koto read a host's statement, and nothing was written.
+fn refused_as_unattended(env: &Env, out: &Out, what: &str) {
+    assert_eq!(out.code, 2, "{what}: {}", out.all());
+    let refusal = out.json();
+    assert_eq!(refusal["code"], "invalid_decision", "{what}: {refusal}");
+    assert_eq!(refusal["field"], "typed", "{what}: {refusal}");
+    assert_eq!(
+        refusal["error"],
+        "koto's run mode or the harness's CLAUDE_CODE_SESSION_ATTENDED reads unattended, so no \
+         person is there to have typed a reply; a typed reply is recorded only in an attended \
+         session",
+        "{what}"
+    );
+    assert_eq!(env.entries(), 0, "{what}: a refusal wrote an entry");
+    assert_eq!(env.notes(), 0, "{what}: a refusal wrote a note");
+    assert_eq!(env.open_to_owner(), 1, "{what}");
+}
+
+#[test]
+fn an_unattended_session_records_a_reply_its_host_states_a_person_sent() {
+    for (vars, flags) in [
+        (&[HARNESS_UNATTENDED][..], &[][..]),
+        (&[KOTO_UNATTENDED][..], &[][..]),
+        (&[HARNESS_UNATTENDED, KOTO_UNATTENDED][..], &[][..]),
+        (&[KOTO_UNATTENDED][..], &["--run-mode", "attended"][..]),
+    ] {
+        let what = format!("{vars:?} {flags:?}");
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, stated_labels())]);
+        let out = pick(&env, &id, vars, flags);
+        assert_eq!(out.code, 0, "{what}: {}", out.all());
+        let d = &out.json()["decision"];
+        assert_eq!(d["decider"]["kind"], "person", "{what}");
+        assert_eq!(d["subject"]["text"], "Defer it", "{what}");
+        assert_eq!(env.open_to_owner(), 0, "{what}");
+    }
+}
+
+/// The caller says itself that nobody is there, so no statement counts.
+#[test]
+fn a_caller_that_says_unattended_records_no_reply() {
+    for vars in [
+        &[][..],
+        &[("CLAUDE_CODE_SESSION_ATTENDED", "1")][..],
+        &[HARNESS_UNATTENDED][..],
+    ] {
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, stated_labels())]);
+        let out = pick(&env, &id, vars, &["--run-mode", "unattended"]);
+        refused_as_unattended(&env, &out, &format!("{vars:?}"));
+    }
+}
+
+/// A prompt another program delivers into an unattended run carries the
+/// typed labels, `origin` included: only the `sdk` source lifts the refusal.
+#[test]
+fn an_unattended_session_records_no_other_reply() {
+    let mut aside = turn("P2", 2, REPLY, stated_labels());
+    aside["isSidechain"] = json!(true);
+    let labelled = |labels: Value| turn("P2", 2, REPLY, labels);
+    for turn in [
+        labelled(stated_with("promptSource", json!("typed"))),
+        labelled(stated_with("promptSource", json!("queued"))),
+        labelled(stated_with("promptSource", json!("suggestion_accepted"))),
+        labelled(stated_with("promptSource", Value::Null)),
+        labelled(stated_with("promptSource", json!("system"))),
+        labelled(without_origin(stated_labels())),
+        labelled(stated_with("origin", Value::Null)),
+        labelled(stated_with("origin", json!({"kind": "peer"}))),
+        labelled(stated_with("turnOrigin", json!("scheduled"))),
+        labelled(stated_with("rowSource", json!("hook"))),
+        labelled(stated_with("hookText", json!(true))),
+        labelled(stated_with("isMeta", json!(true))),
+        aside,
+    ] {
+        for var in [HARNESS_UNATTENDED, KOTO_UNATTENDED] {
+            let env = Env::new();
+            let id = env.raise();
+            let mut turn = turn.clone();
+            turn["sessionId"] = json!(fx::harness());
+            install(&[env.header(&id)], &[turn.clone()]);
+            let out = pick(&env, &id, &[var], &[]);
+            refused_as_unattended(&env, &out, &format!("{var:?} {turn}"));
+        }
+    }
+}
+
+/// The unattended refusal comes first, whichever check would also have
+/// failed.
+#[test]
+fn an_unattended_session_keeps_its_refusal_for_a_turn_it_cant_take() {
+    let later = || turn("P3", 3, "something else", stated_labels());
+    let hook = || turn("P2", 2, "hook says", json!({"rowSource": "hook"}));
+    type Rows = Vec<Value>;
+    let records: [(&str, Rows); 5] = [
+        (
+            "not stated and not the latest",
+            vec![turn("P2", 2, REPLY, typed_labels()), later()],
+        ),
+        ("not in the record", vec![later()]),
+        (
+            "stated and typed",
+            vec![
+                turn("P2", 2, REPLY, stated_labels()),
+                turn("P2", 2, REPLY, typed_labels()),
+            ],
+        ),
+        (
+            "stated, with a hook's row",
+            vec![turn("P2", 2, REPLY, stated_labels()), hook()],
+        ),
+        (
+            "a record koto can't read",
+            vec![json!({"type":"user","promptId":"P2"})],
+        ),
+    ];
+    for (what, rows) in records {
+        let env = Env::new();
+        let id = env.raise();
+        let rows: Rows = rows
+            .into_iter()
+            .map(|mut row| {
+                row["sessionId"] = json!(fx::harness());
+                row
+            })
+            .collect();
+        install(&[env.header(&id)], &rows);
+        let out = pick(&env, &id, &[HARNESS_UNATTENDED], &[]);
+        refused_as_unattended(&env, &out, what);
+    }
+
+    let env = Env::new();
+    let id = env.raise();
+    let out = pick(&env, &id, &[HARNESS_UNATTENDED], &[]);
+    refused_as_unattended(&env, &out, "no record");
+}
+
+/// A stated turn has passed the unattended refusal: what's wrong with it
+/// beyond that is named by its own check.
+#[test]
+fn an_unattended_session_names_the_check_a_stated_reply_fails() {
+    let stated = |pid: &str, index: u64| turn(pid, index, REPLY, stated_labels());
+    let mut old = stated("P2", 2);
+    let long_ago = json!("2020-01-01T00:00:00.000Z");
+    old["timestamp"] = long_ago.clone();
+    let later = turn("P3", 3, "something else", stated_labels());
+    let unnamed = said("Shall I go on?");
+    for (rows, check) in [
+        (vec![stated("P2", 1)], "'opening' check"),
+        (vec![stated("P2", 2), later], "'latest' check"),
+        (vec![old], "'window' check"),
+        (
+            vec![stated("P9", 2), unnamed, stated("P2", 3)],
+            "'named' check",
+        ),
+    ] {
+        let env = Env::new();
+        let id = env.raise();
+        let rows: Vec<Value> = rows
+            .into_iter()
+            .map(|mut row| {
+                row["sessionId"] = json!(fx::harness());
+                // Every other turn starts after the question was raised.
+                if row["timestamp"] != long_ago {
+                    row["timestamp"] = json!(fx::now());
+                }
+                row
+            })
+            .collect();
+        install(&[env.header(&id)], &rows);
+        for vars in [&[HARNESS_UNATTENDED][..], &[KOTO_UNATTENDED][..], &[][..]] {
+            let out = pick(&env, &id, vars, &[]);
+            refused(&env, &out, 0, check);
+            assert_eq!(out.json()["code"], "prompt_unverified", "{check}");
+        }
+    }
+}
+
 #[test]
 fn a_secret_shaped_reply_is_refused() {
     let env = Env::new();

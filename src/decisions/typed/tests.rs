@@ -231,6 +231,24 @@ fn a_stated_turn_passes_the_same_checks_as_a_typed_one() {
 }
 
 #[test]
+fn a_host_states_a_turn_only_in_the_commands_own_record() {
+    let rows = brief_then(vec![
+        entry("P2", 2, REPLY, stated_labels()),
+        tool_result("P2"),
+        typed("P3", 3, REPLY),
+    ]);
+    let root = root_with(&rows);
+    let pointer = |turn: &str| Pointer::parse(&format!("{SID}/{turn}")).unwrap();
+    let stated = |observed, turn| stated(Some(root.path()), observed, &pointer(turn));
+    assert!(stated(Some(SID), "P2"));
+    assert!(!stated(Some(SID), "P3"), "labelled typed");
+    assert!(!stated(Some(SID), "P9"), "not in the record");
+    assert!(!stated(Some("other"), "P2"));
+    assert!(!stated(None, "P2"));
+    assert!(!super::stated(None, Some(SID), &pointer("P2")));
+}
+
+#[test]
 fn a_turn_with_no_labels_is_refused() {
     let rows = brief_then(vec![tool_result("P2")]);
     assert_eq!(check(&rows, "P2", &digest(REPLY)), Err(Check::NotTyped));
