@@ -83,6 +83,11 @@ EXIT_NOT_CHECKED = 4
 EXIT_USAGE = 64
 EXIT_INTERNAL = 70
 
+# A convention's result, as printed.
+OK = "ok"
+FAILED = "FAIL"
+NOT_CHECKED = "not checked"
+
 EXECUTABLE = "executable"
 TYPES = "types"
 # The two sources a convention can name, in the order they are printed, each
@@ -478,11 +483,6 @@ def scan(data, paths, alter):
     if FAILED in outcomes.values():
         return EXIT_FAIL
     return EXIT_NOT_CHECKED if NOT_CHECKED in outcomes.values() else EXIT_OK
-
-
-OK = "ok"
-FAILED = "FAIL"
-NOT_CHECKED = "not checked"
 
 
 def check(data, evidence):
