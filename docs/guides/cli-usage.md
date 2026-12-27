@@ -2193,7 +2193,7 @@ Each line is tab-separated with ten fields:
 
 `elapsed` (field 3) is the time since the session was created, and `idle` (field 7) the time since its last event. The `status_bucket` column (field 4) uses one of five values: `running`, `done`, `failed`, `blocked`, or `unknown`. The `liveness` column (field 8) carries the machine-readable liveness token (e.g. `needs-you-blocked`, `active`, `idle`) used by `--status`.
 
-`machine` (field 9) is the machine that produced the session, and `workspace` (field 10) the prefix its copy has in the bucket. Both are empty with the local backend. With the cloud backend `workspace` is always filled, and `machine` is empty when the session records no valid machine name or has no readable, current summary.
+`machine` (field 9) is the machine that produced the session, and `workspace` (field 10) the prefix its copy has in the bucket. Both are empty with the local backend. With the cloud backend `workspace` is always filled, and `machine` is empty when the session records no valid machine name, or when another machine's session has no readable, current summary.
 
 No field contains a tab or a newline.
 
