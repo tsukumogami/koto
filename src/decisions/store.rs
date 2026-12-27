@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::body::{DecisionBody, MAX_BODY_BYTES};
+use super::body::{DecisionBody, Recipient, MAX_BODY_BYTES};
 use super::{
     codes, is_decision_id, DecisionError, AIMED_AREA, COPIES_AREA, DECISIONS_AREA,
     MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_MARKER, REPLACED_PROBLEM,
@@ -301,7 +301,7 @@ pub fn write(
     session: &str,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, &Area::Decisions, build, None, None)
+    write_area(backend, session, &Area::Decisions, build, None, None, None)
 }
 
 /// [`write`] into `area`: `koto/decisions/`, or a reversal's
@@ -312,7 +312,19 @@ pub fn write_in(
     area: &Area,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, area, build, None, None)
+    write_area(backend, session, area, build, None, None, None)
+}
+
+/// [`write_in`] for a pass-up, which doesn't record whom the question waited
+/// on before it: `left`, for the home wake file's line.
+pub fn write_pass(
+    backend: &Backend,
+    session: &str,
+    area: &Area,
+    left: &Recipient,
+    build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
+) -> Result<DecisionBody, DecisionError> {
+    write_area(backend, session, area, build, None, None, Some(left))
 }
 
 /// [`write_in`], with `commit` run once the body is built and size-checked,
@@ -324,7 +336,7 @@ pub fn write_in_with(
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     commit: Commit<'_>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, area, build, Some(commit), None)
+    write_area(backend, session, area, build, Some(commit), None, None)
 }
 
 /// A step [`write_with`] runs inside the critical section once the body is
@@ -357,7 +369,15 @@ pub fn write_with(
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     commit: Option<Commit<'_>>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, &Area::Decisions, build, commit, None)
+    write_area(
+        backend,
+        session,
+        &Area::Decisions,
+        build,
+        commit,
+        None,
+        None,
+    )
 }
 
 /// [`write`], with `content`, the question content written with the record
@@ -368,10 +388,19 @@ pub fn write_carrying(
     content: Option<&[u8]>,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, &Area::Decisions, build, None, content)
+    write_area(
+        backend,
+        session,
+        &Area::Decisions,
+        build,
+        None,
+        content,
+        None,
+    )
 }
 
-/// The one writer behind [`write`], [`write_in`] and [`write_with`].
+/// The one writer behind [`write`], [`write_in`], [`write_pass`] and
+/// [`write_with`].
 ///
 /// When some live session is responsible for `session`, every record also
 /// gets a copy in that session's `ctx/koto/children/`
@@ -393,6 +422,7 @@ fn write_area(
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     mut commit: Option<Commit<'_>>,
     content: Option<&[u8]>,
+    left: Option<&Recipient>,
 ) -> Result<DecisionBody, DecisionError> {
     if let Area::Aimed(target) = area {
         if !is_target_id(target) {
@@ -407,7 +437,7 @@ fn write_area(
             Ok(l) => l,
             Err(e) => return Ok(Err(e)),
         };
-        locked.write_one(area, build, commit.as_mut(), content)
+        locked.write_one(area, build, commit.as_mut(), content, left)
     })?;
     send_prepared(backend, session, &body, prepared);
     Ok(body)
@@ -462,6 +492,7 @@ pub fn write_sequence<T>(
                 move |id| build(id, &prior),
                 None,
                 step.content,
+                None,
             )? {
                 Ok(w) => w,
                 Err(e) => return Ok(Err(e)),
@@ -559,6 +590,7 @@ impl<'b> Locked<'b> {
         build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
         commit: Option<&mut Commit<'_>>,
         content: Option<&[u8]>,
+        left: Option<&Recipient>,
     ) -> anyhow::Result<Result<(DecisionBody, Option<super::children::Prepared>), DecisionError>>
     {
         use super::children;
@@ -595,7 +627,7 @@ impl<'b> Locked<'b> {
             crash_at("after-event");
         }
         let key = area.key(&id);
-        let published = publish_both(backend, session, &key, &bytes)?;
+        let published = publish_leaving(backend, session, &key, &bytes, left)?;
         if published.is_ok() {
             self.next += 1;
         }
@@ -701,6 +733,17 @@ pub(crate) fn publish_both(
     key: &str,
     bytes: &[u8],
 ) -> anyhow::Result<Result<(), DecisionError>> {
+    publish_leaving(backend, session, key, bytes, None)
+}
+
+/// [`publish_both`], for a pass-up with the addressee it `left`.
+fn publish_leaving(
+    backend: &Backend,
+    session: &str,
+    key: &str,
+    bytes: &[u8],
+    left: Option<&Recipient>,
+) -> anyhow::Result<Result<(), DecisionError>> {
     let local = match backend {
         Backend::Local(l) => l,
         Backend::Cloud(c) => c.local(),
@@ -717,7 +760,7 @@ pub(crate) fn publish_both(
         bytes,
     ) {
         Ok(()) => {
-            super::question_line::stored(backend, session, key, bytes);
+            super::question_line::stored(backend, session, key, bytes, left);
             Ok(Ok(()))
         }
         Err(PublishError::Exists) => Ok(Err(DecisionError::new(

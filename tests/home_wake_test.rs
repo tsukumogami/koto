@@ -889,6 +889,36 @@ fn a_question_passed_between_sessions_leaves_a_line_naming_both() {
     assert_eq!(added, [pass, question(h.named("top"))]);
 }
 
+/// The raiser may pass its question on too, and it isn't the one that had it.
+#[test]
+fn a_question_its_raiser_passes_on_names_the_session_that_had_it() {
+    let h = asker();
+    h.init("top", &[]);
+    h.ok(&["session", "link", "w", "--dispatched-by", "top"]);
+    let id = h.raise("w", "m");
+    let added = h.added(|| {
+        h.decide(&["readdress", "w", &id, "--in", "w", "--to", "session:top"]);
+    });
+    let pass = passed(h.named("w"), "m", "top");
+    assert_eq!(added, [pass, question(h.named("top"))]);
+}
+
+/// The line for a question taken from a person is the one its raise left.
+#[test]
+fn a_question_taken_from_a_person_leaves_a_line_like_any_other() {
+    let h = asker();
+    h.init("top", &[]);
+    h.ok(&["session", "link", "w", "--dispatched-by", "top"]);
+    let own = h.undecided("w", None);
+    let packet = h.content("the whole question");
+    let more = ["--subject", &packet, "--basis", &own];
+    let id = id_of(&h.decide(&Hosts::raising("w", "recipient=person:owner", &more)));
+    let added = h.added(|| {
+        h.decide(&["readdress", "w", &id, "--in", "w", "--to", "session:top"]);
+    });
+    assert_eq!(added, [question(h.named("w")), question(h.named("top"))]);
+}
+
 /// A line with one name missing would say that a person is asked.
 #[test]
 fn a_question_passed_to_a_person_leaves_a_line_like_any_other() {

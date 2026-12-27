@@ -3994,7 +3994,8 @@ pub fn handle_readdress(
     );
     let chain = chain::snapshot(backend, &recorder);
     let written_by = crate::decisions::route::writer_anchor(backend, &recorder);
-    let written = store::write_in(backend, &recorder, &Area::Aimed(target.id.clone()), |aid| {
+    let area = Area::Aimed(target.id.clone());
+    let written = store::write_pass(backend, &recorder, &area, &current, |aid| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
             id: aid.to_string(),

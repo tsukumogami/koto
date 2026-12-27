@@ -44,8 +44,15 @@ impl Changed {
 }
 
 /// `bytes` were created at `key` in `session` on this host: a line when that
-/// is a question, its content, or a record that changes one.
-pub(super) fn stored(backend: &Backend, session: &str, key: &str, bytes: &[u8]) {
+/// is a question, its content, or a record that changes one. `left` is whom
+/// a pass-up took the question from.
+pub(super) fn stored(
+    backend: &Backend,
+    session: &str,
+    key: &str,
+    bytes: &[u8],
+    left: Option<&Recipient>,
+) {
     let changed = if let Some(id) = content_of(key) {
         let ctx = local_of(backend).ctx_path(session);
         let path = store::key_path(&ctx, &Area::Decisions.key(id));
@@ -57,7 +64,7 @@ pub(super) fn stored(backend: &Backend, session: &str, key: &str, bytes: &[u8]) 
     } else if Area::of_key(key).is_some() {
         serde_json::from_slice::<DecisionBody>(bytes)
             .ok()
-            .and_then(|body| changed_by(backend, &body))
+            .and_then(|body| changed_by(backend, &body, left))
     } else {
         None
     };
@@ -91,7 +98,7 @@ pub(super) fn copied(backend: &Backend, receiver: &Place, kind: Kind, bytes: &[u
     let about_a_question = bundle
         .ok()
         .and_then(|b| serde_json::from_str::<DecisionBody>(&b.record.body).ok())
-        .is_some_and(|body| changed_by(backend, &body).is_some());
+        .is_some_and(|body| changed_by(backend, &body, None).is_some());
     if about_a_question {
         // What this host holds under a cloud receiver's name can be an older
         // session's, so its id isn't known here.
@@ -103,13 +110,14 @@ pub(super) fn copied(backend: &Backend, receiver: &Place, kind: Kind, bytes: &[u
 }
 
 /// The question `body` is, or changes; `None` for any other record.
-fn changed_by(backend: &Backend, body: &DecisionBody) -> Option<Changed> {
+fn changed_by(backend: &Backend, body: &DecisionBody, left: Option<&Recipient>) -> Option<Changed> {
     if body.kind != "reverse" {
-        return named_by(body);
+        return named_by(body, left);
     }
     // A reversal doesn't say what it reverses, and it changes a question
     // when that is one or closed or moved one. The other line's ends would
-    // say nothing true of it.
+    // say nothing true of it. An original that can't be read leaves no line,
+    // since it could be no question at all.
     let target = body.target.as_ref()?;
     let original = |remote: bool| {
         super::read::read_session_with(backend, &target.name, remote)
@@ -125,21 +133,20 @@ fn changed_by(backend: &Backend, body: &DecisionBody) -> Option<Changed> {
         Backend::Local(_) => None,
         Backend::Cloud(_) => original(true),
     })?;
-    named_by(&original).map(|c| Changed { passed: None, ..c })
+    named_by(&original, None).map(|c| Changed { passed: None, ..c })
 }
 
 /// [`changed_by`] for a record that says itself which question it is about.
-fn named_by(body: &DecisionBody) -> Option<Changed> {
+fn named_by(body: &DecisionBody, left: Option<&Recipient>) -> Option<Changed> {
     if is_question(body) {
         return Some(Changed::plain(&body.session.name, &body.session.id));
     }
     let target = body.target.as_ref()?;
     let recorded = |field: &str| Some(Recipient::parse(body.subject.get(field)?.as_str()?));
     let (from, to) = match body.kind.as_str() {
-        "readdress" => (
-            Some(Recipient::Session(body.session.name.clone())),
-            recipient_of(body),
-        ),
+        // Not the session that recorded it: a raiser may pass its question on
+        // from whomever it waits on.
+        "readdress" => (left.cloned(), recipient_of(body)),
         "carried" => (recorded("from"), recorded("to")),
         kind if kind == "answer" || is_lifecycle(kind) => (None, None),
         _ => return None,
