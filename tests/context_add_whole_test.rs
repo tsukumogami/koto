@@ -760,6 +760,46 @@ fn a_removal_beside_an_open_window_reaches_the_bucket() {
     assert_eq!(f.bucket_lists(), Vec::<String>::new());
 }
 
+/// Host b, whose window's add of `k.md` was killed before it stored
+/// anything, and which then removed the key with nothing reaching the
+/// bucket. The bucket holds host a's value of a key b never had.
+fn a_key_removed_after_a_killed_add() -> Fixture {
+    let mut f = Fixture::cloud();
+    f.add("first.md", "old.txt");
+    f.add("k.md", "old.txt");
+    f.host = Fixture::host_at(&f.root, "b");
+    assert_eq!(shown(f.get("first.md")), OLD);
+    f.stopped(
+        Stop::Killed,
+        &["context", "add", "s", "k.md", "--from-file", "new.txt"],
+        &[("KOTO_WRITE_WINDOW", "s")],
+    );
+    f.ok(&["--offline", "context", "remove", "s", "k.md"]);
+    assert_eq!(shown(f.bucket_value("k.md")), OLD, "nothing was pushed yet");
+    f
+}
+
+/// The removed key is gone for the host that removed it, though it reads
+/// before its flush, and for another host after that.
+#[test]
+fn a_key_removed_after_a_killed_add_stays_removed_when_read() {
+    let mut f = a_key_removed_after_a_killed_add();
+    assert_eq!(shown(f.get("k.md")), "no value");
+    assert!(!f.exists("k.md"));
+    f.ok(&["session", "flush", "s"]);
+    f.host = Fixture::host_at(&f.root, "c");
+    assert_eq!(shown(f.get("k.md")), "no value");
+    assert!(!f.exists("k.md"));
+}
+
+#[test]
+fn a_key_removed_after_a_killed_add_is_deleted_by_the_flush() {
+    let f = a_key_removed_after_a_killed_add();
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("k.md")), "no value");
+    assert_eq!(f.bucket_lists(), ["first.md"]);
+}
+
 /// Part of a line in a window's journal, as an older koto that was killed
 /// left it, at the end or in front of its next line: the flush gets past it
 /// and sends every write that was made.

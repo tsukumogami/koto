@@ -32,9 +32,9 @@
 //! - `cloud-batch.jsonl`: one line per deferred context write, in order,
 //!   recorded before the write is made; an add that fails takes its line
 //!   back, a removal that fails leaves it.
-//!   A removal that isn't deferred adds a line too, when the batch wrote the
-//!   key and couldn't be flushed first. Half a line, which a stopped writer
-//!   left, is passed over.
+//!   A removal that isn't deferred adds a line too, when the batch has one
+//!   for the key and couldn't be flushed first. Half a line, which a stopped
+//!   writer left, is passed over.
 //!   Its presence means a batch is open: the session's local copy holds
 //!   writes the bucket lacks. A batch with only event appends is an empty
 //!   file.

@@ -6172,12 +6172,12 @@ impl CloudBackend {
     }
 
     /// Record a removal of `key` that isn't deferred in a batch that
-    /// couldn't be flushed before it, when the batch wrote `key`. Without
-    /// that line its flush would take the key for an add that was never
-    /// made, and leave the object in the bucket. A key the batch didn't
-    /// write isn't its flush's business, and gets no line. If the removal is
-    /// refused after this, the key is still here, and the flush sends it as
-    /// it would have without the line.
+    /// couldn't be flushed before it, when the batch has a line for `key`,
+    /// also one of an add that was killed before it stored anything. Without
+    /// the removal's line the key would count as an add that was never made:
+    /// a read here would fetch it again, and the flush would leave its
+    /// object in the bucket. A key the batch has no line for isn't its
+    /// flush's business, and gets none.
     fn note_removal_in_open_batch(&self, id: &str, key: &str) -> anyhow::Result<()> {
         let journal = self.journal(id);
         if !journal.is_open() {
@@ -6187,8 +6187,7 @@ impl CloudBackend {
             return Ok(());
         };
         // Another process may have flushed it while this one waited.
-        let listed = self.local.read_manifest(id)?.keys.contains_key(key);
-        if journal.pending()?.is_some_and(|p| p.wrote(key, listed)) {
+        if journal.pending()?.is_some_and(|p| p.keys.contains(key)) {
             journal.record(
                 &lock,
                 &batch::Op::Remove {
