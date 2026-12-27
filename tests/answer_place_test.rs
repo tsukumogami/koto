@@ -2024,7 +2024,9 @@ fn a_log_in_two_places_whose_folder_is_gone_says_what_to_do() {
     s.a.records(&there, Way::Typed);
     let to = new.path().to_str().unwrap();
     s.a.ok(&["session", "update", RAISER, "--execution-dir", to]);
-    std::fs::remove_dir(&own).unwrap();
+    // Not `remove_dir`: a koto built for coverage leaves its profile in the
+    // folder it runs in.
+    std::fs::remove_dir_all(&own).unwrap();
     let elsewhere = tempfile::TempDir::new().unwrap();
     in_folder(&mut s.a, elsewhere.path(), |a| {
         for (ask, way) in s.asks.iter().zip(WAYS) {
