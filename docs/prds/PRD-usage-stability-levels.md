@@ -208,8 +208,9 @@ the verdict passes, fails or holds a check.
   running. On Linux, when koto already had other processes below it before the
   command started, a process whose parent has gone and that koto never saw below
   the command is left alone, because it may not be the command's. On Linux, a
-  command that ignores the request to end and keeps starting processes faster than
-  koto can look may leave some of them behind; the result says so. Stable uses keep
+  command whose processes leave its group and keep starting new ones faster than
+  koto can look may leave some of them behind; the result says so, unless koto had
+  other processes below it before the command started. Stable uses keep
   today's limits, and so does an extraction command that a stable criterion of the
   same check needs. That one runs before the experimental criteria and its time
   isn't counted.
@@ -529,8 +530,9 @@ Compatibility and documentation:
   on every run, so does the request.
 - On macOS a process that an extraction command moved out of its process group
   outlives the time limit, as it does today.
-- On Linux, a command that ignores the request to end and keeps starting processes
-  faster than koto can look may leave some of them behind; the result says so.
+- On Linux, a command whose processes leave its group and keep starting new ones
+  faster than koto can look may leave some of them behind; the result says so,
+  unless koto had other processes below it before the command started.
 - When the agent leaves a visit with `koto next --to`, the exported records don't
   say so. The question's record shows the classifier's answer with no decision
   beside it, which looks the same as a run that stopped there. The local ledger
