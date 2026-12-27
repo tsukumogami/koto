@@ -1053,12 +1053,14 @@ to `0.9.x`).
   and the event was never written. The add now writes the event to this host's
   log, and the flush sends the content, the list of keys and the log, in that
   order. The line on stderr names the flush too. It used to say to run the add
-  again, which would now write a second event. Every push of the log now waits
-  while a key it names is still owed, or while the bucket refuses a list that
-  would add such a key: the flush of a write window or a tick, a read recorded in another
-  session, and a child's entry in its parent's log. Before, the log went up,
-  and after a `koto --offline context add` it could name a key the bucket's
-  list left out. A record of owed keys that can't be read no longer stops the
+  again, which would now write a second event. Three more pushes of the log
+  now wait while a key it names is still owed, or while the bucket refuses a
+  list that would add such a key: the flush of a write window or a tick, a read
+  recorded in another session, and a child's entry in its parent's log. Before,
+  the log went up, and after a `koto --offline context add` it could name a key
+  the bucket's list left out. A push of the whole local copy, such as
+  `koto session resolve --keep local`, still sends the log when a key
+  can't go up. A record of owed keys that can't be read no longer stops the
   flush of a tick's or window's writes: koto writes it anew first.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
