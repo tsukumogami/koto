@@ -1,12 +1,12 @@
 //! Uses of the classifier that name a stability level, driven through the
 //! real `koto` binary against the `std::net` stand-in.
 //!
-//! docs/plans/PLAN-usage-stability-levels.md, step 1: with a key and nothing
-//! else set, a stable question or criterion is asked and its confident
-//! answer acts, and an experimental one is left to the agent with no
-//! request. One small workflow carries both kinds: `review` holds the stable
-//! question `verdict`, `scope` the experimental question `size`, and `work`
-//! a check with the stable criterion `reasons` and the experimental `tone`.
+//! With a key and nothing else set, a stable question or criterion is asked
+//! and its confident answer acts, and an experimental one is left to the
+//! agent with no request. One small workflow carries both kinds: `review`
+//! holds the stable question `verdict`, `scope` the experimental question
+//! `size`, and `work` a check with the stable criterion `reasons` and the
+//! experimental `tone`.
 //!
 //! The repository's cargo settings force `KOTO_DECIDER=off` on every test,
 //! so the harness removes that variable and `KOTO_CLASSIFIER_STABILITY` from
