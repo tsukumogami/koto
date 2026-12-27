@@ -157,6 +157,9 @@ pub mod codes {
     /// A person's answer failed a check against the harness's record of
     /// its question prompt; the message names the check.
     pub const PROMPT_UNVERIFIED: &str = "prompt_unverified";
+    /// The question prompt a person's answer cites ended without an answer
+    /// to the question, which is still open.
+    pub const PROMPT_UNANSWERED: &str = "prompt_unanswered";
     /// A raise or pass-up was refused because the recording session's
     /// children pointer is owed and the bucket answers: the next koto
     /// command run in the session writes it.

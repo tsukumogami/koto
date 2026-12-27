@@ -1051,6 +1051,7 @@ fn a_result_not_from_the_user_is_refused() {
         None,
     );
     refused(&env, &out, 0, "result");
+    assert_eq!(out.json()["code"], "prompt_unverified");
 
     // An accepted shape whose permission came from something other than
     // the user's reply.
@@ -1066,6 +1067,266 @@ fn a_result_not_from_the_user_is_refused() {
     lines[1]["message"]["content"][0]["is_error"] = Value::Bool(true);
     let q = env.raise_shown(&lines, 1);
     refused(&env, &answer_with(&env, &q, &lines), 0, "result");
+}
+
+/// The answer the result holds for the question at `position`.
+fn answer_mut(lines: &mut [Value], position: usize) -> &mut Value {
+    let (question, _) = fx::shown(lines, position);
+    &mut lines[1]["toolUseResult"]["answers"][question.as_str()]
+}
+
+/// Leave the question at `position` out of the result's answers.
+fn drop_answer(lines: &mut [Value], position: usize) {
+    let (question, _) = fx::shown(lines, position);
+    lines[1]["toolUseResult"]["answers"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&question)
+        .unwrap();
+}
+
+/// Put the harness's mark for an unanswered question under `key`.
+fn mark_unanswered(lines: &mut [Value], key: &str) {
+    lines[1]["toolUseResult"]["annotations"][key] = serde_json::json!({"unanswered": "skipped"});
+}
+
+/// Assert `out` refuses a card that ended without an answer, and left
+/// `before` entries.
+fn refused_as_unanswered(env: &Env, out: &Out, before: usize, what: &str) {
+    assert_eq!(out.code, 2, "{what}: {}", out.all());
+    assert_eq!(
+        env.entries(),
+        before,
+        "{what}: a refusal wrote a file: {}",
+        out.all()
+    );
+    let refusal = out.json();
+    assert_eq!(refusal["code"], "prompt_unanswered", "{what}: {refusal}");
+    assert_eq!(refusal["field"], "prompt", "{what}: {refusal}");
+    let message = refusal["error"].as_str().unwrap();
+    // A program that runs this command reads a failed check's name after
+    // "fails the '", so the text must not hold those words.
+    assert!(!message.contains("fails the '"), "{what}: {message}");
+    assert!(
+        message.contains("the question is still open"),
+        "{what}: {message}"
+    );
+    assert!(
+        !out.all().contains(fx::MARKER),
+        "record text leaked: {}",
+        out.all()
+    );
+}
+
+#[test]
+fn a_card_that_ended_without_an_answer_is_refused() {
+    let cases: Vec<(&str, LineEdit)> = vec![
+        (
+            "marked unanswered",
+            Box::new(|l: &mut Vec<Value>| {
+                let (question, _) = fx::shown(l, 1);
+                mark_unanswered(l, &question);
+            }),
+        ),
+        (
+            "marked unanswered under a key the card doesn't show",
+            Box::new(|l: &mut Vec<Value>| mark_unanswered(l, "another question")),
+        ),
+        (
+            "closed after a wait",
+            Box::new(|l: &mut Vec<Value>| {
+                l[1]["toolUseResult"]["afkTimeoutMs"] = 60_000.into();
+            }),
+        ),
+        (
+            "a pick of no preference the question didn't offer",
+            Box::new(|l: &mut Vec<Value>| *answer_mut(l, 1) = "[No preference]".into()),
+        ),
+        (
+            "an empty answers map",
+            Box::new(|l: &mut Vec<Value>| drop_answer(l, 1)),
+        ),
+        (
+            "an empty answer",
+            Box::new(|l: &mut Vec<Value>| *answer_mut(l, 1) = "".into()),
+        ),
+        (
+            "a null answer",
+            Box::new(|l: &mut Vec<Value>| *answer_mut(l, 1) = Value::Null),
+        ),
+    ];
+    for (what, edit) in cases {
+        let env = Env::new();
+        let mut lines = fx::lines("accepted");
+        let q = env.raise_shown(&lines, 1);
+        edit(&mut lines);
+        refused_as_unanswered(&env, &answer_with(&env, &q, &lines), 0, what);
+        // The question is as open as the message says: shown again and
+        // answered, it's recorded.
+        let again = "toolu_ZQXMARKERcall000000000002";
+        fx::install(
+            &fx::harness(),
+            &fx::render(
+                &fx::with_call(&fx::lines("accepted"), again),
+                &fx::harness(),
+                &[&q.header],
+            ),
+        );
+        let out = env.answer(
+            &q,
+            Some(fx::harness().as_str()),
+            "person:owner",
+            Some(&pointer(&fx::harness(), again, 1)),
+            None,
+        );
+        assert_eq!(out.code, 0, "{what}: {}", out.all());
+    }
+}
+
+/// Fields that are there but say nothing leave a card's answer as it is.
+#[test]
+fn a_card_with_no_mark_is_recorded() {
+    let cases: Vec<(&str, LineEdit)> = vec![
+        (
+            "no annotations",
+            Box::new(|l: &mut Vec<Value>| {
+                l[1]["toolUseResult"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("annotations")
+                    .unwrap();
+            }),
+        ),
+        (
+            "null annotations and a null wait",
+            Box::new(|l: &mut Vec<Value>| {
+                l[1]["toolUseResult"]["annotations"] = Value::Null;
+                l[1]["toolUseResult"]["afkTimeoutMs"] = Value::Null;
+            }),
+        ),
+        (
+            "a null mark beside a note",
+            Box::new(|l: &mut Vec<Value>| {
+                let (question, _) = fx::shown(l, 1);
+                l[1]["toolUseResult"]["annotations"][question.as_str()] =
+                    serde_json::json!({"unanswered": null, "notes": "n"});
+            }),
+        ),
+        (
+            "a note under a key the card doesn't show",
+            Box::new(|l: &mut Vec<Value>| {
+                l[1]["toolUseResult"]["annotations"]["another question"] =
+                    serde_json::json!({"notes": "n"});
+            }),
+        ),
+        (
+            "a pick of no preference the question offered",
+            Box::new(|l: &mut Vec<Value>| {
+                fx::questions_mut(l)[0]["options"][1]["label"] = "[No preference]".into();
+                *answer_mut(l, 1) = "[No preference]".into();
+            }),
+        ),
+    ];
+    for (what, edit) in cases {
+        let env = Env::new();
+        let mut lines = fx::lines("accepted");
+        edit(&mut lines);
+        let q = env.raise_shown(&lines, 1);
+        let out = answer_with(&env, &q, &lines);
+        assert_eq!(out.code, 0, "{what}: {}", out.all());
+        assert_eq!(
+            out.json()["decision"]["subject"]["text"],
+            fx::answer_of(&lines, 1),
+            "{what}"
+        );
+    }
+}
+
+/// The question at position 2 of a card with three has no answer: the other
+/// two are recorded.
+#[test]
+fn an_unanswered_question_leaves_its_neighbours_recorded() {
+    let cases: Vec<(&str, LineEdit)> = vec![
+        (
+            "marked unanswered",
+            Box::new(|l: &mut Vec<Value>| {
+                let (question, _) = fx::shown(l, 2);
+                mark_unanswered(l, &question);
+            }),
+        ),
+        ("left out", Box::new(|l: &mut Vec<Value>| drop_answer(l, 2))),
+        (
+            "a pick of no preference only its neighbour offered",
+            Box::new(|l: &mut Vec<Value>| {
+                fx::questions_mut(l)[0]["options"][1]["label"] = "[No preference]".into();
+                *answer_mut(l, 1) = "[No preference]".into();
+                *answer_mut(l, 2) = "[No preference]".into();
+            }),
+        ),
+    ];
+    for (what, edit) in cases {
+        let env = Env::new();
+        let mut lines = fx::lines("accepted-three");
+        edit(&mut lines);
+        let qs: Vec<Q> = (1..=3).map(|p| env.raise_shown(&lines, p)).collect();
+        let answers = card_answers(&env, &qs, &lines);
+        refused_as_unanswered(&env, &answers[1], 2, what);
+        for position in [1, 3] {
+            let out = &answers[position - 1];
+            assert_eq!(out.code, 0, "{what}, position {position}: {}", out.all());
+            assert_eq!(
+                out.json()["decision"]["subject"]["text"],
+                fx::answer_of(&lines, position),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// A mark that can't be matched to a question, or a card closed after a wait,
+/// says nothing about which question was answered: none is recorded.
+#[test]
+fn a_mark_that_names_no_question_on_the_card_refuses_them_all() {
+    let cases: Vec<(&str, LineEdit)> = vec![
+        (
+            "an unknown key",
+            Box::new(|l: &mut Vec<Value>| mark_unanswered(l, "another question")),
+        ),
+        (
+            "closed after a wait",
+            Box::new(|l: &mut Vec<Value>| {
+                l[1]["toolUseResult"]["afkTimeoutMs"] = 60_000.into();
+            }),
+        ),
+    ];
+    for (what, edit) in cases {
+        let env = Env::new();
+        let mut lines = fx::lines("accepted-three");
+        edit(&mut lines);
+        let qs: Vec<Q> = (1..=3).map(|p| env.raise_shown(&lines, p)).collect();
+        for out in card_answers(&env, &qs, &lines) {
+            refused_as_unanswered(&env, &out, 0, what);
+        }
+    }
+}
+
+/// Install `lines` as one card showing `qs` in order, and answer each from
+/// its position.
+fn card_answers(env: &Env, qs: &[Q], lines: &[Value]) -> Vec<Out> {
+    let headers: Vec<&str> = qs.iter().map(|q| q.header.as_str()).collect();
+    fx::install(&fx::harness(), &fx::render(lines, &fx::harness(), &headers));
+    qs.iter()
+        .enumerate()
+        .map(|(i, q)| {
+            env.answer(
+                q,
+                Some(fx::harness().as_str()),
+                "person:owner",
+                Some(&pointer(&fx::harness(), fx::CALL, i + 1)),
+                None,
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -1091,9 +1352,34 @@ fn an_unrecognized_record_shape_is_refused() {
             }),
         ),
         (
-            "a result with no per-question answer",
+            "an answers map that isn't one",
             Box::new(|l: &mut Vec<Value>| {
-                l[1]["toolUseResult"]["answers"] = serde_json::json!({});
+                l[1]["toolUseResult"]["answers"] = serde_json::json!(["a"]);
+            }),
+        ),
+        (
+            "an answer that isn't text",
+            Box::new(|l: &mut Vec<Value>| *answer_mut(l, 1) = serde_json::json!(["a"])),
+        ),
+        (
+            "annotations that aren't a map",
+            Box::new(|l: &mut Vec<Value>| {
+                l[1]["toolUseResult"]["annotations"] = serde_json::json!(["a"]);
+            }),
+        ),
+        (
+            "a note that isn't a map",
+            Box::new(|l: &mut Vec<Value>| {
+                let (question, _) = fx::shown(l, 1);
+                l[1]["toolUseResult"]["annotations"][question.as_str()] = "n".into();
+            }),
+        ),
+        (
+            "a marked result with no answers map",
+            Box::new(|l: &mut Vec<Value>| {
+                let result = l[1]["toolUseResult"].as_object_mut().unwrap();
+                result.remove("answers");
+                result.insert("afkTimeoutMs".into(), 60_000.into());
             }),
         ),
         (
@@ -1114,6 +1400,7 @@ fn an_unrecognized_record_shape_is_refused() {
         let out = answer_with(&env, &q, &lines);
         assert!(out.code == 2, "{what}: {}", out.all());
         refused(&env, &out, 0, "shape");
+        assert_eq!(out.json()["code"], "prompt_unverified", "{what}");
     }
 
     // A line that is not valid JSON where the call should be.

@@ -67,6 +67,14 @@ fn next_call() -> String {
 /// prints it) whose result is the owner's pick of `pick`, and return the
 /// pointer to it.
 fn owner_reply(ask: &Value, pick: &str) -> String {
+    owner_card(ask, |result, question| {
+        result["answers"][question] = json!(pick);
+    })
+}
+
+/// [`owner_reply`] with the card's result, picked `Yes`, changed by `edit`,
+/// which gets the result and the question's text.
+fn owner_card(ask: &Value, edit: impl Fn(&mut Value, &str)) -> String {
     let lines = fx::lines("accepted");
     let (question, labels) = fx::shown(&lines, 1);
     let call = next_call();
@@ -78,7 +86,7 @@ fn owner_reply(ask: &Value, pick: &str) -> String {
         .replace(&labels[0], "Yes")
         .replace(&labels[1], "No");
     lines = serde_json::from_str(&text).unwrap();
-    lines[1]["toolUseResult"]["answers"][wanted] = json!(pick);
+    edit(&mut lines[1]["toolUseResult"], wanted);
     let header = ask["header"].as_str().unwrap();
     fx::install(
         &fx::harness(),
@@ -574,6 +582,58 @@ fn the_trust_list_changes_only_in_a_turn_the_owner_typed() {
     let out = trust_run(&a, &["--remove", "machine-x", "--prompt", pointer.as_str()]);
     assert_eq!(out.code, Some(2), "{}", out.stdout);
     assert_eq!(std::fs::read(trust_file(&a)).unwrap(), after);
+}
+
+/// A card that ended without an answer allows no change, whatever text its
+/// result holds.
+#[test]
+fn a_card_without_an_answer_changes_no_trust() {
+    let _records = fx::Records::new();
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let b = Home::new(&s3, "machine-b");
+    let key = make_key(&b);
+    let args = ["--add", "machine-b", "--key", key.as_str()];
+    let ask = trust_run(&a, &args).json()["ask"].clone();
+    let before = std::fs::read(trust_file(&a)).ok();
+
+    type Edit = fn(&mut Value, &str);
+    let cases: [(&str, Edit); 4] = [
+        ("marked", |r, q| {
+            r["annotations"][q] = json!({"unanswered": "skipped"});
+        }),
+        ("closed after a wait", |r, _| {
+            r["afkTimeoutMs"] = json!(60_000);
+        }),
+        ("no preference", |r, q| {
+            r["answers"][q] = json!("[No preference]");
+        }),
+        ("no answer", |r, _| r["answers"] = json!({})),
+    ];
+    for (what, edit) in cases {
+        let pointer = owner_card(&ask, edit);
+        let mut with = args.to_vec();
+        with.extend(["--prompt", pointer.as_str()]);
+        let out = trust_run(&a, &with);
+        assert_eq!(out.code, Some(2), "{what}: {}", out.stdout);
+        let refusal = out.json();
+        assert_eq!(refusal["code"], "owner_turn_required", "{what}: {refusal}");
+        let message = refusal["error"].as_str().unwrap();
+        assert!(
+            message.contains("ended without an answer"),
+            "{what}: {message}"
+        );
+        // No question of a session is open here.
+        assert!(!message.contains("still open"), "{what}: {message}");
+        assert_eq!(std::fs::read(trust_file(&a)).ok(), before, "{what}");
+    }
+
+    // The same card with the owner's pick allows it.
+    let pointer = owner_reply(&ask, "Yes");
+    let mut with = args.to_vec();
+    with.extend(["--prompt", pointer.as_str()]);
+    let out = trust_run(&a, &with);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
 }
 
 #[test]
