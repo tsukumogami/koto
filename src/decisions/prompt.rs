@@ -788,16 +788,20 @@ pub fn verify(
         .and_then(Value::as_object)
         .ok_or(Check::Shape)?;
     let on_card = |key: &str| shown.iter().any(|(t, _, _)| *t == key);
-    if marked_unanswered(tool_result, text, on_card)? {
+    let marked = marked_unanswered(tool_result, text, on_card);
+    if marked == Ok(true) {
         return Err(Check::Unanswered);
     }
+    // Notes that can't be read refuse an answer, but where there is none,
+    // that is what the refusal says: a caller may keep a pick koto couldn't
+    // verify, and here there is none to keep.
     match answers.get(*text) {
         None | Some(Value::Null) => Err(Check::Unanswered),
         Some(Value::String(a)) if a.is_empty() => Err(Check::Unanswered),
         Some(Value::String(a)) if a == NO_PREFERENCE && !labels.contains(&NO_PREFERENCE) => {
             Err(Check::Unanswered)
         }
-        Some(Value::String(a)) => Ok(a.clone()),
+        Some(Value::String(a)) => marked.map(|_| a.clone()),
         Some(_) => Err(Check::Shape),
     }
 }
@@ -811,6 +815,8 @@ const NO_PREFERENCE: &str = "[No preference]";
 /// `annotations`, keyed by question text, has a non-null `unanswered`. A
 /// neighbour's note says nothing about this question, but one under a key
 /// that `on_card` doesn't know could be this question's, so it counts.
+/// `Err(Shape)` when no mark was found and a note, or the notes as a whole,
+/// can't be read.
 fn marked_unanswered(
     result: &serde_json::Map<String, Value>,
     text: &str,

@@ -1118,6 +1118,11 @@ fn refused_as_unanswered(env: &Env, out: &Out, before: usize, what: &str) {
     );
 }
 
+/// Put notes on the result in a shape koto doesn't know.
+fn unreadable_notes(lines: &mut [Value]) {
+    lines[1]["toolUseResult"]["annotations"] = serde_json::json!(["a"]);
+}
+
 #[test]
 fn a_card_that_ended_without_an_answer_is_refused() {
     let cases: Vec<(&str, LineEdit)> = vec![
@@ -1153,6 +1158,36 @@ fn a_card_that_ended_without_an_answer_is_refused() {
         (
             "a null answer",
             Box::new(|l: &mut Vec<Value>| *answer_mut(l, 1) = Value::Null),
+        ),
+        // Notes koto can't read don't hide that there's no answer.
+        (
+            "an empty answers map beside annotations that aren't a map",
+            Box::new(|l: &mut Vec<Value>| {
+                unreadable_notes(l);
+                drop_answer(l, 1);
+            }),
+        ),
+        (
+            "an empty answers map beside a note that isn't a map",
+            Box::new(|l: &mut Vec<Value>| {
+                let (question, _) = fx::shown(l, 1);
+                l[1]["toolUseResult"]["annotations"][question.as_str()] = "n".into();
+                drop_answer(l, 1);
+            }),
+        ),
+        (
+            "an empty answer beside annotations that aren't a map",
+            Box::new(|l: &mut Vec<Value>| {
+                unreadable_notes(l);
+                *answer_mut(l, 1) = "".into();
+            }),
+        ),
+        (
+            "a pick of no preference beside annotations that aren't a map",
+            Box::new(|l: &mut Vec<Value>| {
+                unreadable_notes(l);
+                *answer_mut(l, 1) = "[No preference]".into();
+            }),
         ),
     ];
     for (what, edit) in cases {
@@ -1363,15 +1398,31 @@ fn an_unrecognized_record_shape_is_refused() {
         ),
         (
             "annotations that aren't a map",
-            Box::new(|l: &mut Vec<Value>| {
-                l[1]["toolUseResult"]["annotations"] = serde_json::json!(["a"]);
-            }),
+            Box::new(|l: &mut Vec<Value>| unreadable_notes(l)),
         ),
         (
             "a note that isn't a map",
             Box::new(|l: &mut Vec<Value>| {
                 let (question, _) = fx::shown(l, 1);
                 l[1]["toolUseResult"]["annotations"][question.as_str()] = "n".into();
+            }),
+        ),
+        (
+            "annotations that aren't a map, and no answers map",
+            Box::new(|l: &mut Vec<Value>| {
+                unreadable_notes(l);
+                l[1]["toolUseResult"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("answers")
+                    .unwrap();
+            }),
+        ),
+        (
+            "annotations and answers that aren't maps",
+            Box::new(|l: &mut Vec<Value>| {
+                unreadable_notes(l);
+                l[1]["toolUseResult"]["answers"] = serde_json::json!(["a"]);
             }),
         ),
         (
