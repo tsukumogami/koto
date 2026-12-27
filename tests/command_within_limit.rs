@@ -194,7 +194,7 @@ fn a_command_that_is_asked_to_end_can_remove_its_lock_file() {
     let p = Processes::new();
     // A second SIGTERM would end the `sleep` and run the trap again.
     let (out, _) = p.run(
-        "trap 'rm -f lock; echo asked; sleep 0.2' TERM; touch lock; sh $STAY main & wait",
+        "trap 'sleep 0.02; rm -f lock; echo asked; sleep 0.2' TERM; touch lock; sh $STAY main & wait",
         1000,
     );
     assert_eq!(p.alive(&["main"]), [""; 0]);

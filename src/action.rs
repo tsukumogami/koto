@@ -658,6 +658,10 @@ const LIMIT_KILL_AFTER: Duration = Duration::from_millis(50);
 /// readers may take after that.
 const LIMIT_END_WAIT: Duration = Duration::from_millis(100);
 
+/// Kept free of the 200 ms after the limit, for what follows the last wait: a
+/// sleep that ends late and the redaction of the output.
+const LIMIT_SPARE: Duration = Duration::from_millis(20);
+
 /// Run `command` for at most `limit`. When the limit passes, end its process
 /// group and, on Linux, every process started for it since, with SIGTERM and,
 /// 50 ms later, SIGKILL, and return within 200 ms.
@@ -683,10 +687,7 @@ pub fn run_shell_command_within(
     let called = std::time::Instant::now();
     #[cfg(target_os = "linux")]
     let _adopting = Adopting::start();
-    let before = read_processes().map(|all| {
-        let below = below_this_process(&all, |_| true);
-        below.iter().map(Process::id).collect::<Vec<_>>()
-    });
+    let others = read_processes().map(|all| !below_this_process(&all, |_| true).is_empty());
 
     let mut cmd = shell_command(command, working_dir, env);
     let started = std::time::Instant::now();
@@ -699,10 +700,9 @@ pub fn run_shell_command_within(
 
     // With nothing below koto at the start, whatever is there later is the
     // command's, so nothing has to be remembered while it runs.
-    let remember = before.as_ref().is_some_and(|before| !before.is_empty());
     let mut processes = CommandProcesses {
         command: child.id() as i32,
-        before,
+        others,
         seen: Vec::new(),
     };
     let retain = env.redactor.retention(MAX_ACTION_OUTPUT_BYTES);
@@ -721,7 +721,7 @@ pub fn run_shell_command_within(
             Ok(_) if called.elapsed() >= limit => break Ok(false),
             Ok(_) => {}
         }
-        if remember && looked.is_none_or(|at| at.elapsed() >= LIMIT_LOOK_EVERY) {
+        if others == Some(true) && looked.is_none_or(|at| at.elapsed() >= LIMIT_LOOK_EVERY) {
             processes.look();
             looked = Some(std::time::Instant::now());
         }
@@ -735,7 +735,7 @@ pub fn run_shell_command_within(
     processes.reap();
 
     // Slow looks at `/proc` come out of the readers' time, not on top of it.
-    let returns_by = limit.saturating_add(2 * LIMIT_END_WAIT);
+    let returns_by = limit.saturating_add(2 * LIMIT_END_WAIT - LIMIT_SPARE);
     let drain = LIMIT_END_WAIT.min(returns_by.saturating_sub(called.elapsed()));
     let ended = std::time::Instant::now();
     while !streams_ended() && ended.elapsed() < drain {
@@ -837,18 +837,21 @@ fn has_exited(pid: i32) -> std::io::Result<bool> {
 
 /// Which of the processes below koto belong to one limited command.
 ///
-/// A process that was there before the command isn't the command's, and nor is
-/// anything below one. An orphan koto adopts can come from either side. When
-/// something was there before, it is the command's only if it is in the
-/// command's group or was seen below the command earlier; otherwise it is left
-/// alone with everything below it, even though it may outlive the limit.
+/// With nothing below koto before the command, everything there is the
+/// command's. Otherwise a child of koto is the command's only if it is the
+/// command, is in its group, or was seen below it earlier; any other child is
+/// left alone with everything below it. Such a child was there before, or is an
+/// orphan koto adopted that may come from one that was, and an orphan of the
+/// command that was never seen below it can outlive the limit that way. A
+/// process that was there before needs no list of its own: it stays below such
+/// a child or, when its parent exits, becomes one.
 struct CommandProcesses {
     /// The command's pid, which is also its group's id.
     command: i32,
-    /// What was below koto before the command, processes that had exited but
-    /// weren't reaped included. `None` where `/proc` can't be read: then only
-    /// the group is looked at.
-    before: Option<Vec<(i32, u64)>>,
+    /// Whether koto had other processes below it before the command. One that
+    /// had exited but wasn't reaped counts: its status is its owner's. `None`
+    /// where `/proc` can't be read: then only the group is looked at.
+    others: Option<bool>,
     /// The command's processes that any look has found.
     seen: Vec<(i32, u64)>,
 }
@@ -856,15 +859,14 @@ struct CommandProcesses {
 impl CommandProcesses {
     /// Read `/proc` and remember what is the command's now.
     fn read(&mut self) -> Option<Vec<Process>> {
-        let before = self.before.as_ref()?;
+        let others = self.others?;
         let me = std::process::id() as i32;
         let ours = below_this_process(&read_processes()?, |p| {
-            !before.contains(&p.id())
-                && (before.is_empty()
-                    || p.ppid != me
-                    || p.pid == self.command
-                    || p.pgid == self.command
-                    || self.seen.contains(&p.id()))
+            !others
+                || p.ppid != me
+                || p.pid == self.command
+                || p.pgid == self.command
+                || self.seen.contains(&p.id())
         });
         for p in &ours {
             if !self.seen.contains(&p.id()) {
@@ -892,9 +894,14 @@ impl CommandProcesses {
     /// End the command's processes, and say whether some were still there
     /// after [`LIMIT_END_WAIT`]. The command itself must not be reaped yet.
     ///
-    /// SIGTERM goes out once: a second one would hit the `rm` that a trap has
-    /// just started. One reading of `/proc` isn't a snapshot, so only two in a
-    /// row that find nothing count.
+    /// SIGTERM goes out once, to what the first look found: a second one would
+    /// hit the `rm` that a trap has just started. A process that appears later
+    /// gets SIGKILL only, from [`LIMIT_KILL_AFTER`] on. One reading of `/proc`
+    /// isn't a snapshot, so only two in a row that find nothing count.
+    ///
+    /// The last look also sends SIGKILL, and what it found counts as still
+    /// there, since nobody looks again. So when looks are slow, the answer can
+    /// be yes for a process that is gone a moment later.
     fn end(&mut self) -> bool {
         // The first look comes before SIGTERM: a parent that ends on it would
         // leave an orphan nobody had seen.
