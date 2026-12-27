@@ -142,6 +142,51 @@ fn half_a_secret_is_masked_only_where_the_stream_was_cut_off() {
     assert!(out.truncated);
 }
 
+/// `/proc` shows a process whose first thread has exited as one that has exited.
+/// This one left the group and lost its parent, so the run has to find it, and
+/// through it its child, below this process, a child subreaper as the runner is.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_process_whose_first_thread_has_exited_is_ended() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("escaped");
+    let _stop = StopEscaped(pid_file);
+    let _stop_child = StopEscaped(tmp.path().join("child"));
+    // Once the state is Z it prints that, the number of threads and both start
+    // times.
+    let command = r#"(perl -Mthreads -MConfig -MPOSIX -e 'setsid;
+        defined($c = fork) or die; exec qw(sleep 40) unless $c; async { sleep 40 };
+        for ([child => $c], [escaped => $$]) { open F, ">$_->[0].new"; print F $_->[1];
+        close F; rename "$_->[0].new", $_->[0] }
+        syscall($Config{archname} =~ /x86_64/ ? 60 : 93, 0)' > /dev/null 2>&1 &)
+        for i in $(seq 200); do sleep 0.1; [ -s escaped ] || continue
+        set -- $(cut -d' ' -f3,20,22 /proc/$(cat escaped)/stat)
+        [ $1 != Z ] || { echo $* $(cut -d' ' -f22 /proc/$(cat child)/stat); exit; }
+        done; exit 9"#;
+    let subreaper = |value: libc::c_ulong| {
+        // SAFETY: prctl with PR_SET_CHILD_SUBREAPER only changes this process.
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, value, 0, 0, 0) }
+    };
+
+    subreaper(1);
+    let (out, _) = run(command, tmp.path(), &[]);
+    subreaper(0);
+
+    assert_eq!(out.exit_code, 0, "got {out:?}");
+    let printed = out.stdout.as_str().trim();
+    let starts = printed.strip_prefix("Z 2 ").expect(printed).split(' ');
+    let runs = |(name, start): &(&str, &str)| {
+        let pid = std::fs::read_to_string(tmp.path().join(name)).unwrap();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let now: Vec<&str> = stat.split(' ').collect();
+        // One that only waits to be reaped has one thread left in the count.
+        now.get(21) == Some(start) && (now[2], now[19]) != ("Z", "1")
+    };
+    let left = ["escaped", "child"].into_iter().zip(starts).filter(runs);
+    assert_eq!(left.collect::<Vec<_>>(), [], "still running");
+}
+
 /// 64 KiB is the most a stream can hold without being cut. It fills a Linux
 /// pipe and is four times the macOS default, so the command can only finish
 /// because the reader drains it.

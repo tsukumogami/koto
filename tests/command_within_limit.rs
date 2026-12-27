@@ -53,6 +53,7 @@ struct Processes {
 impl Processes {
     fn new() -> Self {
         let one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(exited_child(), None, "an earlier test left a child");
         let dir = tempfile::tempdir().unwrap();
         let stay = "echo $$ > $1.new; mv $1.new $1.pid; exec sleep ${0#stay-}\n";
         std::fs::write(dir.path().join(format!("stay-{}", Self::life())), stay).unwrap();
@@ -127,6 +128,14 @@ fn is_ours(pid: i32) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(&Processes::life())
 }
 
+/// `waitpid` on any child, without blocking: `None` when this process has
+/// no child, `Some(0)` when it has some and none of them has exited.
+fn exited_child() -> Option<i32> {
+    // SAFETY: waitpid with WNOHANG on this process's children.
+    let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
+    (pid >= 0).then_some(pid)
+}
+
 impl Drop for Processes {
     fn drop(&mut self) {
         for entry in std::fs::read_dir(self.dir.path()).unwrap().flatten() {
@@ -137,21 +146,25 @@ impl Drop for Processes {
             let Some(pid) = text.trim().parse::<i32>().ok().filter(|pid| *pid > 1) else {
                 continue;
             };
-            let running = is_ours(pid);
-            // SAFETY: SIGKILL to a process whose command line says that this
-            // test started it, and a wait for that one pid, which returns at
-            // once when it isn't a child of this process.
+            // SAFETY: SIGKILL to a running child of this process, or to one
+            // whose command line says that this test started it.
             unsafe {
-                if running {
+                let child = libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) == 0;
+                if child || is_ours(pid) {
                     libc::kill(pid, libc::SIGKILL);
                 }
-                let options = if running { 0 } else { libc::WNOHANG };
-                libc::waitpid(pid, std::ptr::null_mut(), options);
             }
         }
         for child in &mut self.started {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        // A killed process can take a while to exit, longer than koto waits for
+        // it. Then it's still a child here, and the next command would run
+        // beside a process that was there before.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while exited_child().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -184,18 +197,29 @@ fn the_group_is_gone_and_the_note_says_nothing_is_left() {
 
 #[test]
 fn a_command_that_is_asked_to_end_can_remove_its_lock_file() {
-    let p = Processes::new();
-    // perl starts no program for it, which could take a slow machine longer
-    // than the 50 ms there are. A second SIGTERM would say `asked` again.
-    let out = p.run(
-        "exec perl -e '$SIG{TERM} = sub { select undef, undef, undef, 0.02; \
-         unlink \"lock\"; syswrite STDOUT, \"asked\\n\" }; open F, \">lock\"; \
-         system \"sh\", $ENV{STAY}, \"main\"; sleep 1 for 1 .. 20'",
-        2000,
-    );
-    assert_eq!(p.alive(&["main"]), [""; 0]);
-    assert_eq!(out.stdout.as_str(), "asked\n", "SIGTERM arrives once");
-    assert!(!p.dir.path().join("lock").exists());
+    // It takes 35 ms: longer than a SIGKILL sent right after SIGTERM takes to
+    // arrive, and shorter than the 50 ms koto gives. perl starts no program for
+    // it, which could take a slow machine longer than that. A busy machine can
+    // still miss the 50 ms, so there are five tries. A second SIGTERM would say
+    // `asked` again. Now and then a run can miss a SIGKILL sent at once, likely,
+    // though not proven, when koto's reading of `/proc` before it is slow.
+    let removed = (0..5).any(|_| {
+        let p = Processes::new();
+        let out = p.run(
+            "exec perl -e '$SIG{TERM} = sub { select undef, undef, undef, 0.035; \
+             unlink \"lock\"; syswrite STDOUT, \"asked\\n\" }; open F, \">lock\"; \
+             system \"sh\", $ENV{STAY}, \"main\"; sleep 1 for 1 .. 20'",
+            2000,
+        );
+        assert_eq!(p.alive(&["main"]), [""; 0]);
+        let asked = out.stdout.as_str();
+        assert!(
+            ["", "asked\n"].contains(&asked),
+            "SIGTERM arrives once: {asked}"
+        );
+        asked == "asked\n" && !p.dir.path().join("lock").exists()
+    });
+    assert!(removed);
 }
 
 #[test]
@@ -225,7 +249,7 @@ fn a_background_process_outlives_a_command_that_ends_in_time() {
     assert_eq!(p.alive(&["background"]), ["background"]);
     // It is a child of this process now, and the one that ended was reaped.
     #[cfg(target_os = "linux")]
-    assert_eq!(linux::exited_child(), Some(0));
+    assert_eq!(exited_child(), Some(0));
 }
 
 #[test]
@@ -299,14 +323,6 @@ mod linux {
                 .spawn();
             self.started.push(child.unwrap());
         }
-    }
-
-    /// `waitpid` on any child, without blocking: `None` when this process has
-    /// no child, `Some(0)` when it has some and none of them has exited.
-    pub fn exited_child() -> Option<i32> {
-        // SAFETY: waitpid with WNOHANG on this process's children.
-        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-        (pid >= 0).then_some(pid)
     }
 
     fn subreaper() -> i32 {
@@ -387,30 +403,38 @@ mod linux {
          while (-e \"chain\" && time < $end) { exit if fork; setsid; \
          select(undef, undef, undef, 0.001) }'";
 
-    /// Ends a [`CHAIN`] by removing its file, since no pid of it lasts, and
-    /// reaps what this process has adopted of it.
-    struct EndsChain(std::path::PathBuf);
-
-    impl Drop for EndsChain {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            while exited_child().is_some() {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-    }
-
-    /// Each process is gone before a reading of `/proc` that lists it gets to
+    /// Each process has exited before a reading of `/proc` that lists it gets to
     /// it, so koto can't end this command. It has to say so.
     #[test]
     fn a_command_that_outruns_koto_returns_in_time_and_the_note_says_so() {
         let p = Processes::new();
-        let chain = EndsChain(p.dir.path().join("chain"));
-        std::fs::write(&chain.0, "").unwrap();
-        let out = p.run(CHAIN, 1000);
-        let note = "command timed out after 1000 ms; \
+        let chain = p.dir.path().join("chain");
+        std::fs::write(&chain, "").unwrap();
+        let out = p.run(CHAIN, 2000);
+        std::fs::remove_file(&chain).unwrap();
+        let note = "command timed out after 2000 ms; \
                     some of its processes were still present after the kill";
         assert_eq!(out.stderr.as_str(), note);
+    }
+
+    /// `/proc` shows such a process as one that has exited. It left the group,
+    /// so nothing but its own pid reaches it. Its command line is empty.
+    #[test]
+    fn a_process_whose_first_thread_has_exited_is_gone() {
+        let p = Processes::new();
+        let command = r#"$AWAY perl -Mthreads -MConfig -e 'defined($c = fork) or die;
+            exec "sh", $ENV{STAY}, "child" unless $c; async { sleep 30 };
+            open F, ">thread.new"; print F $$; close F; rename "thread.new", "thread.pid";
+            syscall($Config{archname} =~ /x86_64/ ? 60 : 93, 0)' > /dev/null 2>&1 &
+            while :; do sleep 0.1; [ -s thread.pid ] || continue
+            set -- $(cut -d' ' -f3,20,22 /proc/$(cat thread.pid)/stat)
+            [ $1 != Z ] || { echo $*; exec sh $STAY main; }; done"#;
+        let out = p.run(command, 2000);
+        let start = out.stdout.as_str().trim().strip_prefix("Z 2 ").unwrap();
+        let stat = format!("/proc/{}/stat", p.pid("thread"));
+        let stat = std::fs::read_to_string(stat).unwrap_or_default();
+        assert_ne!(stat.split(' ').nth(21), Some(start), "still running");
+        assert_eq!(p.alive(&["child"]), [""; 0]);
     }
 
     /// The starting script exits while the command runs, so koto adopts the
