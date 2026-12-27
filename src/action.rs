@@ -731,24 +731,30 @@ pub fn run_shell_command_within(
         }
         std::thread::sleep(LIMIT_POLL.min(limit.saturating_sub(called.elapsed())));
     };
-    let some_left = !matches!(in_time, Ok(true)) && processes.end();
+    let past = !matches!(in_time, Ok(true));
+    if past {
+        processes.end();
+    }
     let duration_ms = elapsed_ms(started);
-
-    // The last signal to the group is out, so the command's id may go now.
-    let status = child.try_wait();
     // Remembers what to reap. For a command that ended in time with nothing
-    // below koto before, it's the only reading there is.
+    // below koto before, it's the only reading there is. After the last signal
+    // a new process, also one that has exited, tells that more can come.
+    let known = processes.seen.len();
     processes.read();
-    processes.reap();
+    let more = past && processes.seen.len() > known;
 
-    // Slow looks at `/proc` come out of the readers' time, not on top of it.
+    // Slow looks at `/proc` come out of this wait, not on top of it. It's for
+    // the readers, and for what has just been killed to be gone.
     let returns_by = limit.saturating_add(2 * LIMIT_END_WAIT - LIMIT_SPARE);
     let drain = LIMIT_END_WAIT.min(returns_by.saturating_sub(called.elapsed()));
     let ended = std::time::Instant::now();
-    while !streams_ended() && ended.elapsed() < drain {
+    while (!streams_ended() || (past && processes.running())) && ended.elapsed() < drain {
         std::thread::sleep(LIMIT_POLL.min(drain));
     }
-    // What only the last look killed may have exited by now.
+    let some_left = more || (past && processes.running());
+
+    // Nothing asks for the command's group by its id any more, so it may go.
+    let status = child.try_wait();
     processes.reap();
 
     let (exit_code, failure_kind, note) = match in_time.and_then(|yes| Ok((yes, status?))) {
@@ -891,36 +897,50 @@ impl CommandProcesses {
     /// doesn't count.
     fn look(&mut self) -> (bool, Vec<i32>) {
         let Some(mut ours) = self.read() else {
-            // Without `/proc` an exited process can't be told apart, but
-            // macOS refuses a signal to a group that has no other.
-            // SAFETY: signal 0 only checks that the group can be signalled.
-            return (unsafe { libc::killpg(self.command, 0) } == 0, Vec::new());
+            return (self.running(), Vec::new());
         };
         ours.retain(|p| !p.exited);
         let outside = ours.iter().filter(|p| p.pgid != self.command);
         (!ours.is_empty(), outside.map(|p| p.pid).collect())
     }
 
-    /// End the command's processes, and say whether some were still there
-    /// after [`LIMIT_END_WAIT`]. The command itself must not be reaped yet.
+    /// Whether any process that a look has found still runs. It needs no new
+    /// reading of all of `/proc`. The command itself must not be reaped yet.
+    fn running(&self) -> bool {
+        if self.others.is_none() {
+            // Without `/proc` an exited process can't be told apart, but
+            // macOS refuses a signal to a group that has no other.
+            // SAFETY: signal 0 only checks that the group can be signalled.
+            return unsafe { libc::killpg(self.command, 0) } == 0;
+        }
+        let now = |id: &(i32, u64)| Process::read(id.0).filter(|p| p.id() == *id);
+        self.seen.iter().filter_map(now).any(|p| !p.exited)
+    }
+
+    /// End the command's processes: signal them until they are gone, for
+    /// [`LIMIT_END_WAIT`] at most. [`Self::running`] says whether they are. The
+    /// command itself must not be reaped yet.
     ///
     /// SIGTERM goes out once, to what the first look found: a second one would
     /// hit the `rm` that a trap has just started. A process that appears later
-    /// gets SIGKILL only, from [`LIMIT_KILL_AFTER`] on. One reading of `/proc`
-    /// isn't a snapshot, so only two in a row that find nothing count.
+    /// gets SIGKILL only, from [`LIMIT_KILL_AFTER`] on. The last look at
+    /// [`LIMIT_END_WAIT`] sends SIGKILL, even when it's the first and nothing
+    /// got SIGTERM.
     ///
-    /// The last look at [`LIMIT_END_WAIT`] sends SIGKILL, even when it's the
-    /// first and nothing got SIGTERM. What it found counts as still there,
-    /// since nobody looks again. So when looks are slow, the answer can be yes
-    /// for a process that is gone a moment later.
-    fn end(&mut self) -> bool {
+    /// One reading of `/proc` isn't a snapshot, so only two looks in a row that
+    /// find nothing count. A new process that has already exited is something: a
+    /// chain in which each process starts the next and exits can be faster than
+    /// a look, which then finds only what is left of it.
+    fn end(&mut self) {
         // The first look comes before SIGTERM: a parent that ends on it would
         // leave an orphan nobody had seen.
         let started = std::time::Instant::now();
         let mut asked: Option<std::time::Instant> = None;
         let mut found_nothing = 0;
         loop {
+            let known = self.seen.len();
             let (some_left, outside) = self.look();
+            let new = self.seen.len() > known;
             let out_of_time = started.elapsed() >= LIMIT_END_WAIT;
             let signal = match asked {
                 // The last look, which a slow `/proc` can make the first.
@@ -940,9 +960,13 @@ impl CommandProcesses {
                 }
             }
             asked.get_or_insert_with(std::time::Instant::now);
-            found_nothing = if some_left { 0 } else { found_nothing + 1 };
+            found_nothing = if some_left || new {
+                0
+            } else {
+                found_nothing + 1
+            };
             if found_nothing == 2 || out_of_time {
-                return some_left;
+                return;
             }
             std::thread::sleep(LIMIT_POLL);
         }
