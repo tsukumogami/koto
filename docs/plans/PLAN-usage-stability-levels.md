@@ -179,7 +179,29 @@ A use is a question with a `decider` block or a criterion of a `decider-check`, 
 
 ### Step 4: a template whose level can't do what it says doesn't compile
 
-`koto template compile` refuses a level beside an old mode and a stable question with an answer that could never act or that breaks a safety rule, and each message says what to write instead; an answer marked `never` compiles beside either level (R6 to R9).
+**Goal**: An author who writes `stability: stable` can rely on it. Every answer they left able to act has a route it can take, and anything else is refused when the template compiles, with a message that says what to write instead. Every refusal about levels has a test and an entry in the error reference.
+
+Four refusals are already in the code: an unknown level, a mode beside a level, a state that mixes stable questions with others, and a stable answer whose route breaks a safety rule. This step adds `E-CLASSIFIER-NEVER-ACTS` for a stable question, and completes the tests, the messages and the reference for all five. The new rule is checked on the compiled form beside the others, so a compiled template read from the cache gets the same check. Experimental and unnamed questions and all criteria are outside it.
+
+**Acceptance Criteria**:
+
+- [ ] A stable question with an answer that isn't marked `never` and that no conditional transition accepts doesn't compile. The message has the code, the state, the field and the answer, gives the reason, and says to mark the answer `never`, add a transition for it, or call the question experimental. An unconditional transition doesn't count as accepting it, because an answer never acts through one. A test shows that at run time too. (R8)
+- [ ] A transition whose `when` doesn't name the field counts as accepting every answer, one that reaches the field as `evidence.<field>` included. Templates with such a route compile, and an answer that turns out at run time to match no transition, or more than one, still goes to the agent. On a boolean field `"true"` and `true` count alike. (R7, R8)
+- [ ] A stable question whose every answer is `never` doesn't compile, and the advice is to call it experimental. When the template also has the first problem or a broken safety rule on another question, one error is reported and it is a correct one. (R8)
+- [ ] A stable answer that can route to a terminal state, to a state whose action needs confirmation, or along a `when` that also tests a gate doesn't compile, each with its own test. The message names the rule and the target and says to mark the answer `never` or call the question experimental. With `never`, or on an experimental question, each of the three compiles, as long as another answer of the stable one can act. (R7)
+- [ ] `off`, `shadow` and `auto` beside each level are refused on a question, and `shadow` and `veto` beside each level on a criterion: ten cases. Each message says to remove the mode, that `stable` lets the use act and `experimental` doesn't, and for a question that a single answer is kept from acting with `never`. `never` beside each level compiles. (R6)
+- [ ] A state with a stable question and an experimental or an unnamed one doesn't compile; an experimental and an unnamed one together do; a check may mix all three kinds. (R9)
+- [ ] An unknown level is refused on a question and on a criterion, and the message names both allowed ones. (R1)
+- [ ] A compiled template that breaks the new rule is refused when it is loaded, with the same code.
+- [ ] A template without a level compiles to the same bytes and hash as before, and its messages don't change. (R3)
+- [ ] `docs/reference/error-codes.md` has an entry with an example for `E-CLASSIFIER-STABILITY` and for `E-CLASSIFIER-NEVER-ACTS`, each example being what koto prints, and its entry for `E-DECIDER-FLOOR` covers stable answers.
+- [ ] Tests and fixtures that hold a stable question with only `never` answers get one answer that can act, or another way to be asked without acting, such as a confidence under the threshold. Each keeps its subject, no assertion gets weaker and none is newly ignored. An expected value that only repeats how an answer is declared, such as its recorded mode or a hash, may follow the changed answer. When a test is about an answer that must not act, that answer stays `never` and another one becomes able to act. The summary lists each with what changed.
+
+**Check**: The new tests for the first and third criteria are run once before the rule exists and fail because the template compiles; the report quotes one. Then `cargo test --test classifier_stability`, `cargo test --test decider_declarations`, `cargo test --test decider_check_compile`, `cargo test --test decider_consult`, `cargo test --test decider_ledger`, `cargo test --test decider_report`, `cargo test --test run_journal_checks_test`, `cargo test --test error_code_reference_test` and `cargo test --test doc_names` pass, and so does each script under `test/compat` whose fixture changed. With the built program, `koto template compile` is run on one template per new refusal, and the report quotes both messages.
+
+**Dependencies**: Step 3
+
+**Files**: `src/template/types.rs`, `src/template/compile.rs`, `koto-session-reader/src/template/types.rs`, `tests/classifier_stability.rs`, `tests/decider_declarations.rs`, `tests/decider_consult.rs`, `tests/decider_ledger.rs`, `tests/decider_report.rs`, `tests/support/decider_session.rs`, `test/compat/fixtures-decider-checks/decider-checks.md`, `test/compat/fixtures-decider-checks/decider-units.md`, `docs/reference/error-codes.md`
 
 ### Step 5: no older koto asks a use that names a level
 
