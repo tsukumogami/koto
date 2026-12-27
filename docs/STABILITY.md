@@ -629,8 +629,46 @@ for its copy, can hint that a session other than the raiser acted; no line says
 so. Ask koto what is so now, for example with
 `koto decisions open --at <session>`.
 
-After `koto session replace`, a line for a question raised before it gives the
-raiser's old `id` beside a name that its successor usually has now.
+A line for a change taken back doesn't always mean that the question changed.
+Taking back the question itself with `koto decisions reverse` closes it. Taking
+back a withdrawal made with `koto decisions moot`, a dismissal, an inherit or a
+carry leaves a line too, but changes nothing: the question stays withdrawn,
+dismissed, inherited or carried
+([koto#1261](https://github.com/tsukumogami/koto/issues/1261)).
+
+`koto decisions open --at <name>` can miss an open question when the session that
+raised it was imported under another name or moved aside. After
+`koto session import --as`, it doesn't list the question under the new name, the
+one a line gives for a change made there
+([koto#1241](https://github.com/tsukumogami/koto/issues/1241#issuecomment-8125172808)).
+Nothing in the line or in `koto session list` tells you for certain that this
+happened: the line's `name` and `id` can belong to two sessions, but the read can
+also miss the question when they belong to one. So an empty answer doesn't prove
+that nothing is open.
+
+To be sure, run `koto decisions raised <name>`, first with the line's name and
+then with every other name in `koto session list`, until one lists entries whose
+`identity` starts with the line's `id`. Read all of those entries: a session can
+have raised several questions, and the line doesn't say which one changed. Each
+entry's `state` says whether that question is open. This found the question in
+every case tried, unless the question itself was taken back. The name that finds
+it is:
+
+- after an import with `--as`, the new name
+- after `koto session replace`, the successor's name. Without `--as` that is the
+  name in the line, beside the replaced session's `id`
+- after `koto init --replace-terminal`, the name the earlier session was moved to.
+  The line can still give its old name, which the new session has now
+
+No entry anywhere can mean that the question itself was taken back, that the line
+is for a copy, or that this host doesn't hold the question. On a line for a copy,
+any entries found are the receiver's own questions, not the copied one. A line
+without an `id` can't be looked up this way.
+
+koto refuses to replace a session while a question it raised is open.
+`koto init --replace-terminal` refuses the same for the session it names, but
+moves that session's finished children aside with their questions open. A replace
+writes no line itself; a full read shows it.
 
 ### What a reader may rely on
 

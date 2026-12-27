@@ -896,7 +896,7 @@ fn a_change_taken_back_after_a_move_aside_names_the_session_moved() {
     let moved = h.named("w_r1");
     assert_eq!(moved["id"], raiser["id"]);
     assert_ne!(h.named("w")["id"], raiser["id"]);
-    // The withdrawal, and then the question it opened again.
+    // The withdrawal, and then the question itself.
     for record in [&withdrawn, &id] {
         let added = h.added(|| {
             h.decide(&["reverse", "w_r1", record, "--in", "p", "--reason", "r"]);
@@ -1018,7 +1018,7 @@ fn a_question_carried_to_a_successor_leaves_a_line_naming_both() {
     assert_eq!(added[0], line, "{added:?}");
     assert!(!added[1..].contains(&line), "{added:?}");
 
-    // Taken back, the question is where it was, and the line names no pass.
+    // The line for a carry taken back names no pass.
     let added = h.added(|| {
         h.decide(&["reverse", "w", &record, "--in", "w", "--reason", "r"]);
     });
