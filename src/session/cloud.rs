@@ -7171,12 +7171,13 @@ impl CloudBackend {
 
 /// Say on stderr that the log of `id` here, `local` with the whole lines
 /// `whole`, ended in a part of an event that the bucket's copy `remote` doesn't
-/// have, when that copy replaces it. Nothing of its content is printed.
+/// have, or that is too short to tell, when that copy replaces it. Nothing of
+/// its content is printed.
 fn say_lost_part(id: &str, local: &[u8], whole: &[u8], remote: &[u8]) {
     if let Some((bytes, after)) = state_log::lost_part(local, whole, remote) {
         eprintln!(
             "warning: the log of session '{id}' on this host ended in an unfinished line, \
-             {bytes} bytes after event {after}, which the bucket's copy doesn't have; that copy \
+             {bytes} bytes after event {after}, which the bucket's copy may not have; that copy \
              holds more events and replaced the log"
         );
     }

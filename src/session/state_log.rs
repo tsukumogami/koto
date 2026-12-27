@@ -78,12 +78,15 @@ pub fn compare(local: &[u8], remote: &[u8]) -> LogOrder {
 /// when `remote`, which holds every event of `whole` and more, doesn't go on
 /// with it: how many bytes it has, and the seq of the event before it (0 when
 /// there is none). A part the next event of `remote` starts with isn't lost
-/// when that copy replaces the log.
+/// when that copy replaces the log, once it holds that event's whole
+/// timestamp: a shorter one may as well be the start of another event.
 pub fn lost_part(local: &[u8], whole: &[u8], remote: &[u8]) -> Option<(usize, u64)> {
     let part = local.strip_prefix(whole)?;
     let (_, events) = split(whole);
-    let next = split(remote).1.strip_prefix(events)?;
-    if next.trim_ascii_start().starts_with(part.trim_ascii_start()) {
+    let next = split(remote).1.strip_prefix(events)?.trim_ascii_start();
+    let start = part.trim_ascii_start();
+    let same_event = next.starts_with(start) && holds_timestamp_of(start, next);
+    if start.is_empty() || same_event {
         return None;
     }
     let last_line = events.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
@@ -93,6 +96,20 @@ pub fn lost_part(local: &[u8], whole: &[u8], remote: &[u8]) -> Option<(usize, u6
         .last()
         .and_then(|e| e.get("seq").and_then(serde_json::Value::as_u64));
     Some((part.len(), after.unwrap_or(0)))
+}
+
+/// Whether `start`, the first bytes of `next`, reaches past the timestamp of
+/// the event `next` begins with. An event without one has nothing to tell by.
+fn holds_timestamp_of(start: &[u8], next: &[u8]) -> bool {
+    let event = serde_json::Deserializer::from_slice(next)
+        .into_iter::<serde_json::Value>()
+        .next();
+    let Some(Ok(event)) = event else { return false };
+    let Some(timestamp) = event.get("timestamp") else {
+        return false;
+    };
+    let field = format!("\"timestamp\":{timestamp}");
+    start.windows(field.len()).any(|w| w == field.as_bytes())
 }
 
 /// A log's length in bytes and events, and its last event's seq.
@@ -173,11 +190,21 @@ mod tests {
 
     #[test]
     fn a_part_the_other_copy_goes_on_with_is_not_lost() {
+        let next = "{\"seq\":2,\"timestamp\":\"2026-01-01T00:00:00.123Z\",\"type\":\"y\"}\n";
         let whole = log(&[H1, E1]);
-        let more = log(&[H2, E1, E2]);
+        let more = log(&[H2, E1, next]);
         let with = |part: &str| log(&[H1, E1, part]);
-        assert_eq!(lost_part(&with(&E2[..9]), &whole, &more), None);
+        // Up to its timestamp, another host's event can start the same way.
+        let told_apart = next.find(",\"type\"").unwrap();
+        for bytes in 1..next.len() {
+            let lost = (bytes < told_apart).then_some((bytes, 1));
+            let part = &next[..bytes];
+            assert_eq!(lost_part(&with(part), &whole, &more), lost, "{part}");
+        }
         assert_eq!(lost_part(&whole, &whole, &more), None);
+        // The two copies' own next events hold no timestamp to tell by.
+        let more = log(&[H2, E1, E2]);
+        assert_eq!(lost_part(&with(&E2[..9]), &whole, &more), Some((9, 1)));
         assert_eq!(
             lost_part(&with(r#"{"seq":2,"type":"z"#), &whole, &more),
             Some((18, 1))

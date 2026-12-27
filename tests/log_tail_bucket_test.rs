@@ -548,19 +548,20 @@ fn a_look_leaves_an_unfinished_line_for_the_next_write() {
 
 /// The bucket's copy has every whole event of this machine's log and more, so
 /// it is taken. A line it doesn't have is named with its length and the event
-/// before it, and none of its content.
+/// before it, and none of its content. So is one too short to tell from the
+/// start of another machine's event.
 #[test]
 fn a_longer_bucket_copy_replaces_a_log_with_an_unfinished_line() {
-    for lost in [true, false] {
+    for (part, lost) in [("another", true), ("short", true), ("half", false)] {
         let s = Session::new(true);
         let before = s.log();
         s.ok(ADD);
         let whole = s.log();
         let event = &whole[before.len()..];
-        let tail = if lost {
-            HALF
-        } else {
-            &event[..event.len() / 2]
+        let tail = match part {
+            "another" => HALF,
+            "short" => &event[..25],
+            _ => &event[..event.len() / 2],
         };
         std::fs::write(s.log_path(), [before.as_slice(), tail].concat()).unwrap();
         let out = s.ok(&["status", "s"]);

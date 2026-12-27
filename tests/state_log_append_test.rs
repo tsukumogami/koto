@@ -305,9 +305,9 @@ fn parallel_writers_of_different_sizes_never_share_a_line() {
 }
 
 /// Writers killed at staggered moments, many of them partway through their
-/// run, never leave a line holding two events. Unless a kill cut the last
-/// line short, which ends the test (a truncated tail behaves as it always
-/// has), the session then takes a write.
+/// run, never leave a line holding two events. A kill may cut the last line
+/// short; the next writer cuts it off, and the session takes a write at the
+/// end.
 #[test]
 fn writers_killed_mid_append_never_merge_two_events() {
     const WRITERS: usize = 45;
@@ -345,10 +345,6 @@ fn writers_killed_mid_append_never_merge_two_events() {
                 None if last => {}
                 other => panic!("round {round}: line holds {other:?} values: {line:.300}"),
             }
-        }
-        if lines.last().is_some_and(|(_, v)| v.is_none()) {
-            // A torn tail behaves as it always has; nothing more to check.
-            return;
         }
     }
 

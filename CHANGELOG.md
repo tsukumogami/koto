@@ -1057,13 +1057,15 @@ to `0.9.x`).
   without writing anything else. Pushes send whole lines only, and a bucket
   copy that ends in an unfinished line doesn't replace a whole log. A host
   that takes such a copy gets its whole lines and says once on stderr what
-  was left out. The next `koto next` says what was lost in `tail_cut` (and `tail_cuts`, when there
-  is more than one cut) and records that it did in a `log_tail_seen` event.
-  Until then the session is kept: a last tick answers `retention.reason:
-  "tail_cut"`, `koto session prune` keeps it under rule `l`, a tree's
-  `kept_children` lists it, `koto init --replace-terminal` moves it aside,
-  and `koto session needed` answers that its path is needed. `koto session
-  cleanup` and `koto cancel --cleanup` remove it and warn. `koto session
+  was left out. The next `koto next` says what was lost in `tail_cut` (and
+  `tail_cuts`, when there is more than one cut) and records that it did in a
+  `log_tail_seen` event. Until then the session is kept: a last tick answers
+  `retention.reason: "tail_cut"`, `koto session prune` keeps it under rule
+  `l`, a tree's `kept_children` lists it, `koto init --replace-terminal`
+  moves it aside, and `koto session needed` answers that its path is needed,
+  unless the session was imported into another workspace. `koto session
+  cleanup` and `koto cancel --cleanup` remove it and warn, and so does a
+  batch tick that replaces a running child with a skip marker. `koto session
   workflows` answers `complete: false` with the stop `truncated_tail` while
   a log it reads ends in such a line. `koto session import` and
   `koto init --supersede` still refuse a bucket copy that ends in one

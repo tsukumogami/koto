@@ -66,6 +66,37 @@ fn the_next_write_cuts_an_unfinished_line_and_leaves_a_mark() {
     }
 }
 
+/// An add stands at a stop point with half of its line written, and is killed
+/// there. What it left keeps the path, and the next write cuts it off, marks
+/// it and writes its own event. The bucket never gets the half.
+#[test]
+fn an_add_killed_in_the_middle_of_its_line_does_not_stop_the_next_write() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        let whole = s.log();
+        let add = s.spawn_held(ADD, "KOTO_TEST_LOG_LINE_HOLD");
+        let torn = s.log();
+        let part = torn.strip_prefix(whole.as_slice()).unwrap();
+        assert!(part.starts_with(b"{\"seq\":"));
+        assert!(!part.contains(&b'\n'));
+        assert!(serde_json::from_slice::<serde_json::Value>(part).is_err());
+        add.kill();
+        assert_same_log(&s.log(), &torn, "after the kill");
+        if cloud {
+            assert_same_log(&s.f.bucket_log("s").unwrap(), &whole, "after the kill");
+        }
+        s.assert_needed();
+
+        let out = s.ok(ADD);
+        assert_cut(&whole, &s.log(), part, &out);
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+        if cloud {
+            assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+            assert!(!s.log_is_owed());
+        }
+    }
+}
+
 #[test]
 fn a_flush_cuts_an_unfinished_line_and_says_so_in_its_answer() {
     for cloud in BOTH {

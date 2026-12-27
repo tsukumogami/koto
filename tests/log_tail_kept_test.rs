@@ -492,6 +492,24 @@ fn a_replace_over_an_unfinished_line_names_the_flush() {
     s.ok(&["session", "replace", "s", "--as", "t"]);
 }
 
+/// A flush cuts nothing off a last event that lacks only its newline, so the
+/// refusal doesn't name one. The next write ends the line.
+#[test]
+fn a_replace_over_a_missing_newline_names_no_flush() {
+    let s = Session::new(false);
+    let mut log = s.log();
+    assert_eq!(log.pop(), Some(b'\n'));
+    std::fs::write(s.log_path(), &log).unwrap();
+    let out = s.koto(&["session", "replace", "s", "--as", "t"]);
+    assert!(!out.status.success(), "{}", describe(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out);
+    assert!(said.contains("unterminated"), "{said}");
+    assert!(!said.contains("flush"), "{said}");
+    assert_same_log(&s.log(), &log, &describe(&out));
+    s.ok(ADD);
+    s.ok(&["session", "replace", "s", "--as", "t"]);
+}
+
 // ===== Removals =====
 
 /// Neither prune takes the run, and both previews list it as kept, for a mark

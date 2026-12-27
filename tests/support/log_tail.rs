@@ -41,6 +41,18 @@ impl Held {
         std::fs::remove_file(&self.at).unwrap();
         self.run.output()
     }
+
+    /// End the command with SIGKILL where it stands.
+    pub fn kill(mut self) {
+        let mut child = self.run.0.take().unwrap();
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9)
+        );
+        assert!(self.at.exists(), "koto had left its stop point");
+    }
 }
 
 impl Running {

@@ -17,7 +17,8 @@
 //! until `koto next` on it has shown the piece
 //! ([`crate::session::lost_piece`]): the write that is gone may be one
 //! somebody counts on. A replaced or superseded session doesn't, since its
-//! successor carries the mark.
+//! successor carries the mark, and neither does one the bucket says was
+//! imported into another workspace, since `koto next` refuses it here.
 //!
 //! Anything that can't be judged keeps the path: a session under it whose
 //! log or template can't be read, and a running one whose continues
@@ -354,38 +355,42 @@ fn judge(
             continue;
         }
         let inspected = inventory::inspect(base, name, &mut cache);
-        if inspected.missing_piece {
-            slots.push(Slot::Needs(name.clone(), Why::PieceMissing));
-            continue;
-        }
-        match inspected.status {
-            SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {}
-            SessionStatus::Unreadable => slots.push(Slot::Needs(name.clone(), Why::Unreadable)),
+        let why = match inspected.status {
+            // `koto next` refuses a session that was imported away, so
+            // nothing here can show the piece: only the bucket's migration
+            // marker frees the path.
+            _ if inspected.missing_piece => Why::PieceMissing,
+            SessionStatus::Terminal | SessionStatus::Cancelled | SessionStatus::Replaced => {
+                continue
+            }
+            SessionStatus::Unreadable => {
+                slots.push(Slot::Needs(name.clone(), Why::Unreadable));
+                continue;
+            }
             SessionStatus::Running => {
                 let Some(why) = held(graph, &mut anchors, base, name, target) else {
                     continue;
                 };
-                slots.push(match bucket {
-                    Bucket::None => Slot::Judged(name.clone(), bucket::Found::Kept, why),
-                    Bucket::Unavailable => {
-                        Slot::Judged(name.clone(), bucket::Found::Unchecked, why)
-                    }
-                    Bucket::Reads(..) => match read_prefix(base, name) {
-                        Some(prefix) => Slot::Walk {
-                            name: name.clone(),
-                            prefix,
-                            id: graph
-                                .facts(name)
-                                .and_then(|f| f.session_id.as_deref())
-                                .map(str::to_string),
-                            why,
-                        },
-                        // Where the bucket keeps it is unknown.
-                        None => Slot::Judged(name.clone(), bucket::Found::Unchecked, why),
-                    },
-                });
+                why
             }
-        }
+        };
+        slots.push(match bucket {
+            Bucket::None => Slot::Judged(name.clone(), bucket::Found::Kept, why),
+            Bucket::Unavailable => Slot::Judged(name.clone(), bucket::Found::Unchecked, why),
+            Bucket::Reads(..) => match read_prefix(base, name) {
+                Some(prefix) => Slot::Walk {
+                    name: name.clone(),
+                    prefix,
+                    id: graph
+                        .facts(name)
+                        .and_then(|f| f.session_id.as_deref())
+                        .map(str::to_string),
+                    why,
+                },
+                // Where the bucket keeps it is unknown.
+                None => Slot::Judged(name.clone(), bucket::Found::Unchecked, why),
+            },
+        });
     }
 
     let walked = match bucket {
@@ -491,9 +496,10 @@ fn judge(
 enum Slot {
     /// Needs the path with nothing to ask the bucket.
     Needs(String, Why),
-    /// Running and held, with the bucket's answer already known.
+    /// Held, by a run or by a log missing a piece, with the bucket's answer
+    /// already known.
     Judged(String, bucket::Found, Why),
-    /// Running and held, its bucket walk still to run.
+    /// Held in the same way, its bucket walk still to run.
     Walk {
         name: String,
         prefix: String,
@@ -539,12 +545,19 @@ fn run_walks(
     slots: &[Slot],
     target: &Path,
 ) -> Vec<bucket::Walked> {
-    let pending: Vec<(String, String, Option<String>)> = slots
+    type Pending = (String, String, Option<String>, bool);
+    let pending: Vec<Pending> = slots
         .iter()
         .filter_map(|slot| match slot {
             Slot::Walk {
-                name, prefix, id, ..
-            } => Some((name.clone(), prefix.clone(), id.clone())),
+                name,
+                prefix,
+                id,
+                why,
+            } => {
+                let imports_only = matches!(why, Why::PieceMissing);
+                Some((name.clone(), prefix.clone(), id.clone(), imports_only))
+            }
             _ => None,
         })
         .collect();
@@ -554,13 +567,14 @@ fn run_walks(
         pending,
         MAX_CONCURRENT_WALKS,
         limit,
-        move |(name, prefix, id): &(String, String, Option<String>)| {
+        move |(name, prefix, id, imports_only): &Pending| {
             bucket::walk(
                 &Retried(reads.as_ref()),
                 prefix,
                 name,
                 id.as_deref(),
                 &target,
+                *imports_only,
             )
         },
     )
