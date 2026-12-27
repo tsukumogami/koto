@@ -372,6 +372,24 @@ fn typed_labels() -> Value {
     json!({"turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed"})
 }
 
+/// The labels of a message a hosting program states a person sent.
+fn stated_labels() -> Value {
+    json!({"turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "sdk"})
+}
+
+/// [`stated_labels`] with `key` set to `value`.
+fn stated_with(key: &str, value: Value) -> Value {
+    let mut labels = stated_labels();
+    labels[key] = value;
+    labels
+}
+
+/// `labels` without the `origin` field.
+fn without_origin(mut labels: Value) -> Value {
+    labels.as_object_mut().unwrap().remove("origin");
+    labels
+}
+
 /// The session's message putting the questions with `headers` to the
 /// owner.
 fn asking(headers: &[String]) -> Value {
@@ -973,6 +991,54 @@ fn a_harness_session_marked_unattended_refuses_a_typed_reply() {
     );
     assert_eq!(out.code, 0, "{}", out.all());
     assert_eq!(env.open_to_owner(), 0);
+}
+
+/// Pick `Defer it` for question `id` from turn P2, with `env` set.
+fn pick(env: &Env, id: &str, vars: &[(&str, &str)], flags: &[&str]) -> Out {
+    let extra = [&["--option", "Defer it"], flags].concat();
+    env.answer_with(
+        RAISER,
+        id,
+        "person:owner",
+        "P2",
+        &digest(REPLY),
+        &extra,
+        vars,
+        None,
+    )
+}
+
+/// A message the hosting program states a person sent is the owner's reply.
+#[test]
+fn a_reply_its_host_states_a_person_sent_is_recorded() {
+    for vars in [&[][..], &[("CLAUDE_CODE_SESSION_ATTENDED", "1")][..]] {
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, stated_labels())]);
+        let out = pick(&env, &id, vars, &[]);
+        assert_eq!(out.code, 0, "{vars:?}: {}", out.all());
+        let d = &out.json()["decision"];
+        assert_eq!(d["subject"]["text"], "Defer it", "{vars:?}");
+        assert_eq!(d["prompt"]["typed"]["text"], REPLY, "{vars:?}");
+        assert_eq!(d["decider"]["kind"], "person", "{vars:?}");
+        assert_eq!(d["decider"]["handle"]["value"], "owner", "{vars:?}");
+        assert_eq!(env.open_to_owner(), 0, "{vars:?}");
+    }
+}
+
+#[test]
+fn a_hosted_reply_without_the_statement_is_refused() {
+    for labels in [
+        without_origin(stated_labels()),
+        stated_with("origin", Value::Null),
+        stated_with("origin", json!({"kind": "peer"})),
+    ] {
+        let env = Env::new();
+        let id = env.raise();
+        install(&[env.header(&id)], &[turn("P2", 2, REPLY, labels)]);
+        refused(&env, &pick(&env, &id, &[], &[]), 0, "'typed' check");
+        assert_eq!(env.open_to_owner(), 1);
+    }
 }
 
 #[test]

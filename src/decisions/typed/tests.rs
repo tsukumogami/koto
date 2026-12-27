@@ -46,6 +46,11 @@ fn typed(pid: &str, index: u64, text: &str) -> Value {
     entry(pid, index, text, typed_labels())
 }
 
+/// The labels of a message a hosting program states a person sent.
+fn stated_labels() -> Value {
+    json!({"turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "sdk"})
+}
+
 /// A tool result inside turn `pid`: no origin labels.
 fn tool_result(pid: &str) -> Value {
     json!({
@@ -156,6 +161,73 @@ fn turns_no_person_typed_are_refused() {
             "{labels}"
         );
     }
+}
+
+#[test]
+fn a_turn_its_host_states_a_person_sent_passes() {
+    let rows = brief_then(vec![entry("P2", 2, REPLY, stated_labels())]);
+    assert_eq!(check(&rows, "P2", &digest(REPLY)).unwrap().text, REPLY);
+}
+
+/// A hosted turn needs every part of the statement, and a label koto refuses
+/// wins over it.
+#[test]
+fn a_hosted_turn_without_the_whole_statement_is_refused() {
+    let with = |key: &str, value: Value| {
+        let mut labels = stated_labels();
+        labels[key] = value;
+        labels
+    };
+    let mut no_origin = stated_labels();
+    no_origin.as_object_mut().unwrap().remove("origin");
+    let mut no_turn = stated_labels();
+    no_turn.as_object_mut().unwrap().remove("turnOrigin");
+    for labels in [
+        no_origin,
+        no_turn,
+        with("origin", Value::Null),
+        with("origin", json!("human")),
+        with("origin", json!({})),
+        with("origin", json!({"kind": null})),
+        with("origin", json!({"kind": "peer"})),
+        with("turnOrigin", Value::Null),
+        with("turnOrigin", json!("peer")),
+        with("turnOrigin", json!("scheduled")),
+        with("turnOrigin", json!("task_notification")),
+        with("turnOrigin", json!("system")),
+        with("isMeta", json!(true)),
+        with("hookText", json!(true)),
+        with("rowSource", json!("hook")),
+    ] {
+        let rows = brief_then(vec![entry("P2", 2, REPLY, labels.clone())]);
+        assert_eq!(
+            check(&rows, "P2", &digest(REPLY)),
+            Err(Check::NotTyped),
+            "{labels}"
+        );
+    }
+}
+
+/// The statement stands in for the typed label and for nothing else.
+#[test]
+fn a_stated_turn_passes_the_same_checks_as_a_typed_one() {
+    let stated = |pid: &str, index: u64| entry(pid, index, REPLY, stated_labels());
+    let check = |rows: &[Value], turn: &str| check(rows, turn, &digest(REPLY));
+
+    assert_eq!(check(&[stated("P1", 1)], "P1"), Err(Check::Opening));
+    let mut copy = stated("P2", 2);
+    copy["promptId"] = json!("COPY");
+    assert_eq!(check(&brief_then(vec![copy]), "P2"), Err(Check::Opening));
+    let later = vec![stated("P2", 2), typed("P3", 3, "something else")];
+    assert_eq!(check(&brief_then(later), "P2"), Err(Check::Latest));
+    let twice = vec![stated("P2", 2), typed("P2", 2, REPLY)];
+    assert_eq!(check(&brief_then(twice), "P2"), Err(Check::Shape));
+    let hook = entry("P2", 2, "hook says", json!({"rowSource": "hook"}));
+    let with_hook = vec![stated("P2", 2), hook];
+    assert_eq!(check(&brief_then(with_hook), "P2"), Err(Check::NotTyped));
+    let mut aside = stated("P2", 2);
+    aside["isSidechain"] = json!(true);
+    assert_eq!(check(&brief_then(vec![aside]), "P2"), Err(Check::Sidechain));
 }
 
 #[test]
