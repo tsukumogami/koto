@@ -27,6 +27,10 @@
 //!   session's areas with their integrity checks.
 //! - [`gate_pass`]: the decisions koto's own commands record with the
 //!   events they append, and the gate-pass decider rules.
+//! - [`place`]: where a session runs, seen from this koto home, which decides
+//!   whether a person's answer is recorded here.
+//! - [`place_read`]: what is read of a session, here and in the store, to
+//!   tell its place.
 //! - [`read`]: the pure read path behind `list` and `show`.
 //! - [`replaced`]: the questions that replaced one handed on, and whether a
 //!   person's answer to it still counts.
@@ -46,6 +50,8 @@ pub mod history;
 pub mod marker;
 pub mod owner_chain;
 pub mod packets;
+pub mod place;
+pub mod place_read;
 pub mod precedent;
 pub mod prompt;
 pub mod questions;
@@ -185,6 +191,12 @@ pub mod codes {
     /// replaced it can't be read here, so nothing says whether the answer
     /// still counts ([`super::replaced`]). Nothing was written.
     pub const REPLACEMENT_UNREADABLE: &str = "replacement_unreadable";
+    /// A person's answer given in another koto home than the one the asking
+    /// session runs in ([`super::place_read`]). Nothing was written.
+    pub const SESSION_ELSEWHERE: &str = "session_elsewhere";
+    /// A person's answer when koto can't tell which koto home the asking
+    /// session runs in; the output names the reason. Nothing was written.
+    pub const SESSION_PLACE_UNREAD: &str = "session_place_unread";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names

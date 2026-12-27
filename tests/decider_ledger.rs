@@ -647,7 +647,14 @@ fn an_uncreatable_koto_dir_warns_and_changes_nothing_else() {
 
     let h = ready(&standard("never", "auto"), vec![go()]);
     let home = h.home();
-    assert!(!home.join(".koto").exists());
+    // The run's own start and step made the home's id, and nothing else.
+    let koto_dir = home.join(".koto");
+    let made: Vec<_> = std::fs::read_dir(&koto_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(made, ["home-id.json"]);
+    std::fs::remove_dir_all(&koto_dir).unwrap();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o500)).unwrap();
     let out = h.next_mode("auto");
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -655,7 +662,7 @@ fn an_uncreatable_koto_dir_warns_and_changes_nothing_else() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
     assert_eq!(json_out(&out), json_out(&control_out));
     assert_eq!(warnings(&out).len(), 1, "{}", stderr(&out));
-    assert!(!home.join(".koto").exists());
+    assert!(!koto_dir.exists());
     assert_eq!(h.consultations().len(), 1);
 }
 

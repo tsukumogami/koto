@@ -320,6 +320,8 @@ What to do:
 
 A command that failed for a reason of its own and wrote nothing prints that error, not `push_owed`, even while another command's write is still owed. One stderr line then says so: `koto: session '<name>' still owes its bucket a push; run koto session flush <name>`. Act on the error first; the line is no sign that your own write is on this host. Then run the flush it names. If the line names no command, a flush can't send that push: treat the session as under `refused` above.
 
+`koto context add` has such an error for an add that is half done: the content is stored and its `context_added` event couldn't be written to this host's log. It exits 3 with `error` and `command` only, on either backend. See [koto context add](command-reference.md#koto-context-add) for its texts; run the add again only when the text says to. When the text says neither that nor that the event is in the log, don't run the flush a stderr line names either: the log ends in an unfinished line or holds one koto can't read, and the flush would send it to the bucket.
+
 `code: "session_conflict"` means this host's copy of the session can't be pushed over the bucket's: the two logs diverged, or the bucket's version record has moved past the one this host last synced. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`. A conflict found before the write landed comes with `applied: false`: nothing of the command happened.
 
 A `push_owed` can also come from a write whose check of the bucket couldn't be answered (its version record or migration marker unreadable): the write is on this host (`applied: true`) and nothing was sent. Handle it as above.
@@ -360,6 +362,22 @@ A raise (`koto decisions record --kind escalate`) with no `recipient`, or a pass
 | `routing_unreadable` | 3 | A session routing had to read couldn't be read (bucket unreachable, a state file that doesn't parse) | Run it again once the bucket answers; tell the user if it persists |
 
 `person:` recipients are never refused by the tree; the limit of twenty still applies to them.
+
+---
+
+## An answer given in another koto home: session_elsewhere, session_place_unread
+
+Under the cloud backend a person's answer (`koto decisions answer --by person:<handle>`, by prompt, typed or through a program) is recorded only where the asking session runs: in the koto home that wrote its last step. Its start, an import, `koto session replace`, what `koto next` or `koto rewind` adds, and `koto session anchor open` for an anchor are steps. koto looks this up before it checks anything else. Both refusals mean that nothing was recorded, so the question is as open as before.
+
+| Code | `reason` | Exit | Cause | What to do |
+|------|----------|------|-------|------------|
+| `session_elsewhere` | none | 2 | The session named in `session` runs in another koto home, on `machine` (`null` when it isn't known) | Tell the user to answer on that machine. Don't run `koto next` here to get round it: that carries the session on here. Only when the message says this koto home may have got a new id, and the user confirms the session runs here, run `koto next <session>` once and answer again |
+| `session_place_unread` | `unreachable`, `timeout`, `throttled` | 3 | The store can't be reached, took too long (the refusal comes within 6 seconds) or turns requests away | Try again once it answers, or have the user answer on the machine where the session runs |
+| `session_place_unread` | `denied` | 3 | The store refused this machine | Tell the user to check this machine's access; don't retry |
+| `session_place_unread` | `unreadable` | 3 | koto can't read what says where the session runs, or it contradicts itself; the message says which | Waiting doesn't help. Pass the message on. When it names the session's folder, the user can answer from that folder on the machine where the session runs. When it names `koto session flush`, run that here once and answer again; if the flush is refused with `session_conflict`, stop and tell the user. When it says the store holds another session of that name, or that the store's log may be another session's, run no command that writes to that name from this machine, for example `koto next`, `koto session flush`, `koto session resolve` or a withdrawal of the old question: each can replace the new session's log in the store. Raise the question again in another session, say in its text that it takes the old one's place, and leave the old one as it is. Do the same when it says the store held the session's log and no longer does: a write to that name can put a removed session back into the store. When it says the session replaced another one and nothing says in which koto home yet, `koto next <session>` has to run once on the machine where the session runs; the user then answers there. If that session has ended, raise the question again in another session. When it says another session took this one's place or replaced it and koto didn't find that one, raise the question again in another session; if `koto init` broke off while it started the newer session, run the same command again on the machine where it was started, then have the user answer again. A `koto session resolve` it names drops one copy's changes, and is right only on the machine where the session runs, so the user decides |
+| `session_place_unread` | `copied_home` | 3 | This koto home was copied from another, or this machine's identifier changed | Tell the user: `koto session new-home-id`, run on the copy, is for a person |
+
+`--offline` and `--allow-store-mismatch` don't skip the lookup. An answer to a session of a shared store needs that store's settings; with others the command exits 3 with `store_mismatch`. Never record the owner's reply as a session's own answer to get past any of these. A session's own answer, a settle and a withdrawal aren't checked.
 
 ---
 

@@ -238,34 +238,132 @@ fn append_under_lock<H: LogHeader>(
 /// last line lacking its newline, from a writer that died that way before this
 /// fix: the buffer then starts with the missing `\n`, so this event still gets
 /// a line of its own.
+///
+/// A failure is an [`AppendFailed`], which says what it left in the log.
 fn write_event_line(path: &Path, event: &Event, unterminated: bool) -> anyhow::Result<()> {
     // No `create`: if the log disappeared since it was read, the open fails
     // rather than starting a new, headerless one.
     let mut file = OpenOptions::new()
         .append(true)
         .open(path)
-        .map_err(|e| anyhow::anyhow!("failed to open state file {}: {}", path.display(), e))?;
-    write_event_to(&mut file, event, unterminated)
-        .map_err(|e| anyhow::anyhow!("failed to write event to {}: {:#}", path.display(), e))?;
-    file.sync_data()
-        .map_err(|e| anyhow::anyhow!("failed to sync state file {}: {}", path.display(), e))?;
+        .map_err(|e| AppendFailed {
+            left: LogLeft::Appendable,
+            message: format!("failed to open state file {}: {}", path.display(), e),
+        })?;
+    write_event_to(&mut file, event, unterminated).map_err(|e| AppendFailed {
+        left: e.left,
+        message: format!("failed to write event to {}: {}", path.display(), e),
+    })?;
+    sync_event_line(&file).map_err(|e| AppendFailed {
+        left: LogLeft::Whole,
+        message: format!("failed to sync state file {}: {}", path.display(), e),
+    })?;
     Ok(())
+}
+
+/// The environment variable that makes a debug build's sync of an event's
+/// line fail, so a test can reach an event that is in the log and isn't
+/// confirmed on disk.
+const LOG_SYNC_FAULT_ENV: &str = "KOTO_TEST_LOG_SYNC_FAULT";
+
+fn sync_event_line(file: &std::fs::File) -> std::io::Result<()> {
+    if cfg!(debug_assertions) && std::env::var_os(LOG_SYNC_FAULT_ENV).is_some() {
+        return Err(std::io::Error::other(format!(
+            "failed by {LOG_SYNC_FAULT_ENV}"
+        )));
+    }
+    file.sync_data()
+}
+
+/// What an append that failed left at the end of the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogLeft {
+    /// Nothing of the event, and a log another append can go on.
+    Appendable,
+    /// Nothing of the event: the log ends in a whole line and holds one that
+    /// can't be read, so every append is refused.
+    Unappendable,
+    /// A last line that isn't whole, which refuses every later append: part
+    /// of this event, or what an earlier writer left.
+    Unfinished,
+    /// The event's whole line. What failed is its newline or its sync.
+    Whole,
+}
+
+impl LogLeft {
+    /// What a log of these `bytes` is to an append it refuses because a line
+    /// can't be read.
+    fn unreadable(bytes: &[u8]) -> Self {
+        if bytes.ends_with(b"\n") {
+            LogLeft::Unappendable
+        } else {
+            LogLeft::Unfinished
+        }
+    }
+}
+
+/// An append that failed, with what it left in the log.
+#[derive(Debug)]
+pub(crate) struct AppendFailed {
+    pub(crate) left: LogLeft,
+    message: String,
+}
+
+impl std::fmt::Display for AppendFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AppendFailed {}
+
+/// Counts the bytes `inner` took, which a `write_all` that failed doesn't
+/// say.
+struct Counted<'a, W> {
+    inner: &'a mut W,
+    taken: usize,
+}
+
+impl<W: Write> Write for Counted<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.taken += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// The body of [`write_event_line`] past the open: `event` serialized and
 /// written to `w` as one line, in one `write_all` of one buffer. Separate
 /// from the open so a test can count the writes.
-fn write_event_to(w: &mut impl Write, event: &Event, unterminated: bool) -> anyhow::Result<()> {
-    let line = serde_json::to_string(event)
-        .map_err(|e| anyhow::anyhow!("failed to serialize event: {}", e))?;
+fn write_event_to(
+    w: &mut impl Write,
+    event: &Event,
+    unterminated: bool,
+) -> Result<(), AppendFailed> {
+    let line = crate::engine::step_home::event_line(event).map_err(|e| AppendFailed {
+        left: LogLeft::Appendable,
+        message: format!("failed to serialize event: {}", e),
+    })?;
     let mut buf = String::with_capacity(line.len() + 2);
     if unterminated {
         buf.push('\n');
     }
     buf.push_str(&line);
     buf.push('\n');
-    w.write_all(buf.as_bytes())?;
-    Ok(())
+    let mut counted = Counted { inner: w, taken: 0 };
+    counted.write_all(buf.as_bytes()).map_err(|e| AppendFailed {
+        // The newline before the event ends the line before it.
+        left: match counted.taken.saturating_sub(usize::from(unterminated)) {
+            0 => LogLeft::Appendable,
+            n if n < line.len() => LogLeft::Unfinished,
+            _ => LogLeft::Whole,
+        },
+        message: e.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -323,6 +421,134 @@ mod single_write_tests {
                     .collect::<Vec<_>>()
             );
             assert_eq!(String::from_utf8_lossy(&w.0[0]), want);
+        }
+    }
+
+    /// Takes `room` bytes and then fails, as a disk that fills up does.
+    struct Room(usize);
+
+    impl Write for Room {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("no room"));
+            }
+            let n = buf.len().min(self.0);
+            self.0 -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A write that stops part way says what of the event is in the log. The
+    /// newline that ends an earlier line is no part of it, and an event that
+    /// lacks only its own newline is whole.
+    #[test]
+    fn a_write_that_stops_says_what_it_left() {
+        assert_stops_say_what_they_left(&event());
+    }
+
+    /// The same for a step, whose line names the koto home after everything
+    /// the event serializes to. Run in a process of its own, since naming the
+    /// home is a setting of the whole process.
+    #[test]
+    fn a_step_s_write_that_stops_says_what_it_left() {
+        use crate::engine::step_home;
+
+        const INNER: &str = "KOTO_TEST_STEP_WRITE_INNER";
+        if std::env::var_os(INNER).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let name = "a_step_s_write_that_stops_says_what_it_left";
+            let module = module_path!().split_once("::").unwrap().1;
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{name}")])
+                .env(INNER, "1")
+                .env(crate::koto_home::KOTO_HOME_ENV, root.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+
+        step_home::make_ids();
+        let payload = EventPayload::Rewound {
+            from: "b".to_string(),
+            to: "a".to_string(),
+            rationale: None,
+            opens_epoch: None,
+        };
+        let step = Event {
+            event_type: payload.type_name().to_string(),
+            payload,
+            ..event()
+        };
+        let line: serde_json::Value =
+            serde_json::from_str(&step_home::event_line(&step).unwrap()).unwrap();
+        assert!(line[step_home::HOME_ID].is_string(), "{line}");
+        assert!(line[step_home::HOME_MACHINE].is_string(), "{line}");
+        assert_stops_say_what_they_left(&step);
+    }
+
+    fn assert_stops_say_what_they_left(event: &Event) {
+        let len = crate::engine::step_home::event_line(event).unwrap().len();
+        for unterminated in [false, true] {
+            let lead = usize::from(unterminated);
+            for (room, left) in [
+                (0, LogLeft::Appendable),
+                (lead, LogLeft::Appendable),
+                (lead + 1, LogLeft::Unfinished),
+                (lead + len - 1, LogLeft::Unfinished),
+                (lead + len, LogLeft::Whole),
+            ] {
+                let e = write_event_to(&mut Room(room), event, unterminated).unwrap_err();
+                assert_eq!(e.left, left, "unterminated={unterminated}, room={room}");
+                assert_eq!(e.to_string(), "no room");
+            }
+            write_event_to(&mut Room(lead + len + 1), event, unterminated).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod unreadable_log_tests {
+    use super::*;
+
+    /// Bytes that aren't UTF-8 in any line refuse the append. What the error
+    /// says of the log's end depends on its last newline alone.
+    #[test]
+    fn a_log_that_is_not_utf8_says_how_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        for (log, left) in [
+            (
+                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3"[..],
+                LogLeft::Unfinished,
+            ),
+            (
+                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\n"[..],
+                LogLeft::Unappendable,
+            ),
+            (
+                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\"}\n{\"seq\":2}\n"[..],
+                LogLeft::Unappendable,
+            ),
+        ] {
+            std::fs::write(&path, log).unwrap();
+            let e = read_for_append(&path).unwrap_err();
+            let text = String::from_utf8_lossy(log);
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "failed to read state file {}: stream did not contain valid UTF-8",
+                    path.display()
+                ),
+                "{text}"
+            );
+            let failed = e.downcast_ref::<AppendFailed>();
+            assert_eq!(failed.map(|f| f.left), Some(left), "{text}");
         }
     }
 }
@@ -1417,11 +1643,21 @@ fn prepare_append<H: LogHeader>(path: &Path) -> anyhow::Result<AppendTail> {
     tail_for_append::<H>(path, content)
 }
 
-/// The read [`prepare_append`] starts with: the log's bytes, or an error
-/// naming a log that doesn't exist.
+/// The read [`prepare_append`] starts with: the log's text, or an error
+/// naming a log that doesn't exist. Bytes that aren't UTF-8 refuse every
+/// append, so their error is an [`AppendFailed`].
 fn read_for_append(path: &Path) -> anyhow::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(content),
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
+            AppendFailed {
+                left: LogLeft::unreadable(e.as_bytes()),
+                message: format!(
+                    "failed to read state file {}: stream did not contain valid UTF-8",
+                    path.display()
+                ),
+            }
+            .into()
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(anyhow::anyhow!(
             "state file {} does not exist, so nothing was appended; a session's log is written when the session is created, never by an append",
             path.display()
@@ -1440,7 +1676,8 @@ fn tail_for_append<H: LogHeader>(path: &Path, content: String) -> anyhow::Result
         next_seq,
         unterminated,
         merged,
-    } = plan_append::<H>(&content, path)?;
+    } = plan_append::<H>(&content, path)
+        .map_err(|e| refused_by_log(e, LogLeft::unreadable(content.as_bytes())))?;
     let Some(merged) = merged else {
         return Ok(AppendTail {
             next_seq,
@@ -1454,12 +1691,29 @@ fn tail_for_append<H: LogHeader>(path: &Path, content: String) -> anyhow::Result
         merged.offset,
         merged.line_number,
         &merged.pieces,
-    )?;
+    )
+    // Deliberately cautious: a split that only had no room for its backup
+    // would go through later, but one that failed part way may not, so the
+    // error promises neither.
+    .map_err(|e| refused_by_log(e, LogLeft::Unappendable))?;
     Ok(AppendTail {
         next_seq,
         content,
         unterminated: false,
     })
+}
+
+/// `e`, which refused an append for what the log holds, as an
+/// [`AppendFailed`]. A log koto calls corrupted keeps the type that says so.
+fn refused_by_log(e: anyhow::Error, left: LogLeft) -> anyhow::Error {
+    if e.is::<EngineError>() {
+        return e;
+    }
+    AppendFailed {
+        left,
+        message: format!("{e:#}"),
+    }
+    .into()
 }
 
 /// Split the merged last line of the log at `path`, which starts at byte

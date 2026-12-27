@@ -61,7 +61,9 @@ There are no `--state` or `--state-dir` flags. All commands take the workflow na
 
 ### The koto home's id
 
-Each koto root gets a random id, so a question can say which koto home it was raised in. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. The first question raised in the root makes the id, with `koto decisions record --kind escalate` or `koto decisions inherit`; no other command does. The question carries it in `raised_in`, see [decisions open](#decisions-open), and that is the only place koto writes it to besides its file.
+Each koto root gets a random id, so a question can say which koto home it was raised in, and a session's log in which one the session was started, imported or carried on. koto keeps it in `home-id.json` in the root, readable by its owner only, beside a check value made from the operating system's own identifier (`/etc/machine-id` on Linux, the host UUID on macOS). The identifier itself isn't stored. When the root has no id yet, `koto init`, `koto next`, `koto rewind` and `koto session import` make it with the first step they write, and so does raising a question, with `koto decisions record --kind escalate` or `koto decisions inherit`. No other command does.
+
+Besides its file, koto writes the id to two places. A question carries it in `raised_in`, see [decisions open](#decisions-open). In a session's log, the lines that start, import, replace or carry on the session, or open its anchor, have it as `home_id`, with the machine's name as `home_machine`, beside `payload`. When the id can't be made or used, the question or the line goes without it. Raising a question then says so on stderr; the other commands don't. koto compares the id on a session's last step with this home's before it records a person's answer, see [where a person's answer is recorded](#where-a-persons-answer-is-recorded).
 
 `koto session dir --json` prints it. `home_id` is there when koto can use the id, and `home_id_state` always is:
 
@@ -75,7 +77,7 @@ Each koto root gets a random id, so a question can say which koto home it was ra
 
 In a home that reads `copied` or `unreadable`, or that has no id yet and whose root can't be written, commands work as before, and a question raised there carries no id; the command that raises it says so in one line on stderr. A person can give the home a new id with [`koto session new-home-id`](#session-new-home-id).
 
-A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`. The command refuses there unless it's told to replace the id. When koto isn't allowed to open the file, mend the access first; it may hold a good id.
+A system identifier can change without a copy, for example when the system is reinstalled and the home directory kept, or a container is rebuilt around a koto root it keeps. koto can't tell that from a copy, and the same command mends it; questions raised before then read as raised in another home, and a session's steps from before then read as another home's until one `koto next` here adds a step. When the file is in order and the system only gives no identifier at the moment, bring the identifier back instead: the id then reads `ok` again, while a new one made without an identifier stays `no_system_identifier`. The command refuses there unless it's told to replace the id. When koto isn't allowed to open the file, mend the access first; it may hold a good id.
 
 The id is a label, not proof. Anyone who can write the file can write any id into it. koto doesn't notice a root copied on the same machine: the copy reads `ok` with the original's id. Nor does it notice a disk cloned whole, since the copy has the same system identifier, or a root copied between containers whose image carries the same `/etc/machine-id`. A person who knows of such a copy runs `koto session new-home-id --replace` on it.
 
@@ -88,7 +90,7 @@ koto --offline next review --with-data @evidence.json
 koto --allow-store-mismatch next review --with-data @evidence.json
 ```
 
-- `--offline` -- Send no request to the bucket, the existence check of `koto init` included. The write is kept here and listed as owed.
+- `--offline` -- Send no request to the bucket, the existence check of `koto init` included. The one exception is a person's answer, which still looks up [where the asking session runs](#where-a-persons-answer-is-recorded). The write is kept here and listed as owed.
 - `--allow-store-mismatch` -- Write a session whose header records a store other than the one this process resolved, which would otherwise be refused with `store_mismatch`. No request goes to either store. On a session of this process's own store it changes nothing; `--offline` alone on a mismatched session is still refused.
 
 Under either flag the command exits 0, appends a `store_exception_recorded` event to the session's log, and adds `"store": {"local_only": true, "exception": "offline" | "store_mismatch", "recorded": {...}, "resolved": {...}}` and an `owed` list to its answer. The next command without the flag pushes what is owed, or fails with `session_conflict` if another host wrote the bucket's copy meanwhile. A verb that writes an existing session takes either flag, and so does `koto init`. A verb that only reads, `koto session cleanup`, `koto session flush`, `koto session resolve`, `koto workspace prune` and the verbs that name no existing session refuse both with `invalid_usage`, exit 2, and change nothing. `koto session prune` takes `--allow-store-mismatch` and refuses `--offline` (see [session prune](#session-prune)). Neither flag is read from a configuration file or an environment variable.
@@ -808,7 +810,7 @@ koto session new-home-id [--replace]
 {"old_home_id": "5f0c...", "home_id": "a91e..."}
 ```
 
-`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with.
+`old_home_id` is `null` when the old file couldn't be read. Questions already raised keep the id they were raised with, and so do the lines already in a session's log. A person's answer to a session that took its last step before then is refused with `session_elsewhere` until one `koto next <session>` here adds a step.
 
 This command is for a person who knows the home was copied, or that its machine's identifier changed; koto never runs it. Run it on the copy, not on the original. Don't run it on a koto home that two machines share: each would then see the other's id as a copy.
 
@@ -816,7 +818,7 @@ Without `--replace` it changes nothing and exits 2 with `new_home_id_not_needed`
 
 `--replace` replaces the id in those cases too. It's for a copy koto can't notice, such as one made on the same machine. Use it only on the copy, never on the original: the original's own questions would then read as raised in another home.
 
-At `none` the command refuses the same way, with the option too. The next question raised in the home makes its id.
+At `none` the command refuses the same way, with the option too. The next `koto init`, `koto next`, `koto rewind` or `koto session import` in the home makes its id, and so does the next question raised there.
 
 #### session list
 
@@ -2173,21 +2175,26 @@ After resolving, normal operations resume.
 
 ### dashboard
 
-Opens a live TUI showing all sessions for the current repository. Unlike other koto commands, `dashboard` outputs to the terminal rather than JSON, so it's not suitable for agent use.
+Opens a live TUI of your sessions, not only those of the current repository. The TUI is for people; scripts and agents use `--once` (tab-separated lines) or `--detail` (JSON). Which sessions the TUI and `--once` show depends on the backend:
+
+- **Local backend:** the sessions in this machine's store, whichever repository they belong to.
+- **Cloud backend:** the same sessions, plus the ones other machines pushed to the bucket. See [What the dashboard reads](cloud-sync-setup.md#what-the-dashboard-reads) in the cloud sync guide.
 
 ```bash
 koto dashboard [<name>] [--once] [--interval <ms>] [--status <liveness>] [--needs-you] [--all]
+koto dashboard <name> --detail
 ```
 
 **Positional argument:**
-- `<name>` -- Optional. When provided, filters the display to the named session only.
+- `<name>` -- Show only sessions with this name (`--once`), or the one to describe (`--detail`, which requires it). The live TUI doesn't apply it yet ([koto#398](https://github.com/tsukumogami/koto/issues/398)).
 
 **Optional flags:**
-- `--once` -- Print a snapshot and exit. Outputs tab-separated lines, one per session, then exits 0. Exits 0 even when the session directory is empty.
+- `--once` -- Print a snapshot and exit. Outputs tab-separated lines, one per session, then exits 0. Exits 0 even when the session directory is empty or the bucket can't be read.
+- `--detail` -- Print one JSON object describing the named session and exit. Can't be combined with the other flags. See the [session detail reference](../reference/session-feed.md#session-detail---detail).
 - `--interval <ms>` -- Override the default 500ms poll interval. Only affects the live TUI mode.
-- `--status <liveness>` -- (`--once` only) Filter to a single liveness state. One of: `needs-you-blocked`, `needs-you-failed`, `needs-you-stalled`, `active`, `idle`, `pending`, `done`.
-- `--needs-you` -- (`--once` only) Show only sessions in the needs-you band (blocked, failed, or stalled).
-- `--all` -- (`--once` only) Include the receded set (done and abandoned sessions), which is excluded by default.
+- `--status <liveness>` -- (`--once` only) Filter to a single liveness state. One of: `needs-you-blocked`, `needs-you-failed`, `needs-you-stalled`, `active`, `idle`, `pending`, `done`. `done` needs `--all` too.
+- `--needs-you` -- (`--once` only) Show only sessions in the needs-you band (blocked, failed, or stalled), without receded ones.
+- `--all` -- (`--once` only) Include the receded set, which is excluded by default: done sessions, abandoned ones (silent for 7 days), `pending` ones silent for 5 minutes, and, with the cloud backend, ones that another machine's session names as its source.
 
 **TUI navigation:**
 
@@ -2197,19 +2204,42 @@ koto dashboard [<name>] [--once] [--interval <ms>] [--status <liveness>] [--need
 | `Enter` | Open detail panel for selected session |
 | `Escape` | Close detail panel |
 | `r` | Force refresh |
+| `a` | Show or hide the receded set |
+| `l` / `h` | Expand / collapse the selected session's children |
 | `q` | Quit |
 
-The TUI shows all sessions as a tree with each session's current state, elapsed time, and task counts. It polls for changes at 500ms by default.
+The [dashboard guide](dashboard.md#keys) has more keys.
+
+The TUI shows sessions as a tree with each session's current state, idle time, and child counts. It polls for changes at 500ms by default.
 
 **`--once` output format:**
 
-Each line is tab-separated with eight fields:
+Each line is tab-separated with ten fields:
 
 ```
-<id>\t<current_state>\t<elapsed>\t<status_bucket>\t<intent>\t<template>\t<idle>\t<liveness>
+<id>\t<current_state>\t<elapsed>\t<status_bucket>\t<intent>\t<template>\t<idle>\t<liveness>\t<machine>\t<workspace>
 ```
 
-The `status_bucket` column (field 4) uses one of five values: `running`, `done`, `failed`, `blocked`, or `unknown`. The `liveness` column (field 8) carries the machine-readable liveness token (e.g. `needs-you-blocked`, `active`, `idle`) used by `--status`. Fields 5-7 (`intent`, `template`, `idle`) are sanitized of tabs and newlines.
+`elapsed` (field 3) is the time since the session was created, and `idle` (field 7) the time since its last event. The `status_bucket` column (field 4) uses one of five values: `running`, `done`, `failed`, `blocked`, or `unknown`. The `liveness` column (field 8) carries the machine-readable liveness token (e.g. `needs-you-blocked`, `active`, `idle`) used by `--status`.
+
+`machine` (field 9) is the machine that produced the session, and `workspace` (field 10) the prefix its copy has in the bucket. Both are empty with the local backend. With the cloud backend `workspace` is always filled, and `machine` is empty when the session records no valid machine name, or when another machine's session has no readable, current summary.
+
+No field contains a tab or a newline.
+
+**`--once` notes on stderr:**
+
+The exit code stays 0 with any of these. `<class>` is `unreachable`, `denied`, `timeout`, or `throttled`.
+
+| Note | When |
+|------|------|
+| `note: <n> unreadable session(s) skipped` | Some of this machine's sessions couldn't be read |
+| `note: <n> unreadable session(s), <m> listed as unknown` | `<m>` are other machines' sessions without a readable, current summary: `status_bucket` `unknown`, `liveness` `pending`, so after 5 minutes only `--all` prints them. The rest are this machine's, and are skipped |
+| `note: other machines' sessions weren't read: <class> at <host>: the bucket couldn't be listed` | Only this machine's sessions are shown |
+| `note: other machines' sessions weren't all read: <n> workspaces couldn't be read; the first: <class> at <host>` | Some workspaces' sessions are missing (`1 workspace` for a single one) |
+| `note: listing truncated: a listing ceiling was reached, so some of other machines' sessions aren't shown` | The bucket holds more than the dashboard lists |
+| `note: <n> hidden source(s): imported into a copy that is listed` | Sessions left out in favour of a newer copy, even with `--all` |
+
+The last five appear only with the cloud backend.
 
 **Examples:**
 
@@ -2217,15 +2247,15 @@ The `status_bucket` column (field 4) uses one of five values: `running`, `done`,
 # Open the live TUI for all sessions
 koto dashboard
 
-# Watch a single session
-koto dashboard my-workflow
-
 # Snapshot for scripting
 koto dashboard --once
 
 # Snapshot for a specific session, faster poll in live mode
 koto dashboard --once my-workflow
 koto dashboard --interval 200
+
+# One session in full, as JSON
+koto dashboard my-workflow --detail
 ```
 
 ### The decisions read deadline
@@ -2341,7 +2371,58 @@ koto decisions answer <raiser-session> <decision-id> --in <raiser-session> --out
 
 The answer's target is the question's identity, the raiser's session id with the decision id, so it never answers a later session that reuses the name. It is written under `ctx/koto/aimed/<raiser's session id>/` in the `--in` session, and nothing is written in the raiser's session. Prints `{"v":1,"session":...,"id":...,"status":"in-effect","question":"<identity>","decision":{...}}` and exits 0. Once recorded, the question no longer lists in `decisions open`, and the raiser's `koto next` reports the answer in its `questions` array.
 
-Refusals exit 2 and write nothing: `decision_not_found` when the raiser holds no such decision; `invalid_decision` when it isn't an `escalate`, when its recipient is untyped, when it doesn't read `in-effect` (a reversed question takes no answer), or when an `answered` answer's `--in` names the raiser. A session's answer is also refused when the question waits on a person (field `by`), when `--in` isn't the session or anchor the question waits on now nor a session continuing it (field `in`), and when the question is already closed (field `id`, naming the entry in effect as `<session>:<id>`). A person's accepted answer is taken whenever the question is in effect, closed or not, since it outranks what closed it. A withdrawal is the exception. An answer to a withdrawn question is refused, whether or not the question has options on its record. A question that was replaced has rules of its own, [below](#answering-a-question-that-was-replaced). An answer, a settle and a withdrawal can't be reversed; `decisions reverse` aimed at one is refused with `reverses_answer`.
+Refusals exit 2 and write nothing: `decision_not_found` when the raiser holds no such decision; `invalid_decision` when it isn't an `escalate`, when its recipient is untyped, when it doesn't read `in-effect` (a reversed question takes no answer), or when an `answered` answer's `--in` names the raiser. A session's answer is also refused when the question waits on a person (field `by`), when `--in` isn't the session or anchor the question waits on now nor a session continuing it (field `in`), and when the question is already closed (field `id`, naming the entry in effect as `<session>:<id>`). A person's accepted answer is taken whenever the question is in effect, closed or not, since it outranks what closed it. A withdrawal is the exception. An answer to a withdrawn question is refused, whether or not the question has options on its record. A person's answer to a session that runs in another koto home is refused before any of this, see [where a person's answer is recorded](#where-a-persons-answer-is-recorded). A question that was replaced has rules of its own, [below](#answering-a-question-that-was-replaced). An answer, a settle and a withdrawal can't be reversed; `decisions reverse` aimed at one is refused with `reverses_answer`.
+
+<a id="where-a-persons-answer-is-recorded"></a>**Where a person's answer is recorded.** koto records a person's answer in the koto home where the asking session runs, whichever way it was given: `--prompt`, `--typed` or `--program`. A session runs in the koto home that wrote its last step to its log: its start, its import, a `koto session replace` with or without `--restart`, or what a `koto next` or `koto rewind` added. For an agent session's anchor it's the last `koto session anchor open`, so an agent session resumed on another machine runs there once its anchor was opened there. Retrying a failed child counts as a `koto rewind` of that child. When a newer session continues the asking one, or replaced it under its name or another, the newer one counts. A context key, a child's result, a change of folder or a later push doesn't move a session, and neither does a `koto next` that adds nothing to the log, as on a finished session. Attaching to a session with `koto init <name> --attach-live` doesn't move it either. Until the first `koto next` on that machine, an answer to a question raised there after the attach is refused there, and recorded where the session's last step was. One `koto next <name>` on that machine settles it.
+
+Under the cloud backend koto looks this up before it checks anything else about the question or the answer, and before it writes anything. It reads one session of the store, never the whole store. `--offline` and `--allow-store-mismatch` don't skip the lookup, so even under `--offline` an answer sends its few reads to the store. The command needs the settings of the store the session belongs to; with others it's refused with `store_mismatch`. With a local store there's only one koto home, and nothing is looked up. An answer a session gives itself, a settle and a withdrawal aren't checked either.
+
+| koto finds | Result |
+|------------|--------|
+| The session runs in this koto home | The answer is recorded |
+| It runs in another one | `session_elsewhere`, exit 2, with `session` and `machine`, the other machine's name or `null` |
+| koto can't tell | `session_place_unread`, exit 3, with `session` and `reason` |
+| Neither the log nor the version record names a koto home or a machine, and the session didn't replace another | The answer is recorded |
+
+Both refusals write nothing, here or in the store. A signed answer is refused too: `koto owner trust` decides how a recorded answer is read, not where one may be recorded. After `session_elsewhere`, give the answer on the machine it names. Running `koto next` here instead would carry the session on here, so do that only when it's meant to go on here.
+
+| `reason` | What happened | What helps |
+|----------|---------------|------------|
+| `unreachable` | The store can't be reached | Try again once the network is back |
+| `timeout` | Finding out took too long. The refusal comes within 6 seconds of the command's start | Answer on the machine where the session runs, or try again here once the network is back |
+| `throttled` | The store turns requests away for now | Try again in a few minutes |
+| `denied` | The store refused this machine | Check this machine's access to the store |
+| `copied_home` | The last step's id is one this koto home shares with the home it was copied from, or this machine's identifier changed | A person runs `koto session new-home-id` on the copy, then `koto next <session>` once if the session runs here |
+| `unreadable` | koto can't read what says where the session runs, or it contradicts itself | Waiting doesn't help. The message names the cause and what to do |
+
+A step written by an older koto, or in a koto home whose id can't be used, names no koto home. An id on an earlier step is out of date then. koto compares two other signs with this machine: the version record's `machine_id`, which names the machine that wrote to the session last, and the machine's name in the log. When both are this machine's, the answer is recorded; when neither is, the session runs elsewhere; when they disagree, the reason is `unreadable`. One `koto next <session>` that adds a step, run where the session runs, settles it.
+
+When the message says that the copy here has a step koto didn't find in the store's, the step may only be waiting here, for example because it was taken with `--offline` right after `--keep remote`. Then the message names `koto session flush <session>`: run it on this machine and answer again. If both copies have changed, the flush is refused with `session_conflict`. koto doesn't name the flush while a context file waits here too, since the flush would send that file and could replace a newer one in the store. Nor does it when one of the two logs has no session id and they share no step, since it can't tell then that both are the same session's. In that case no message names `koto session resolve` either, and none names `koto next`: each could put one session's log in the place of another's.
+
+When the message only says that both copies may have changed or that this machine has none, or that koto can't read the version record, it names no command, because each way out can lose something. The safe one is to raise the question again in another session. Otherwise go to the machine where the session runs and choose which copy stands: `koto session resolve <session> --keep local` drops what only the store has, and `--keep remote` drops what only that machine has. Look first whether both copies are the same session's: if the name was used again, the copy that's dropped is another session's (see [Handle conflicts](cloud-sync-setup.md#6-handle-conflicts-rare)).
+
+The reason is `unreadable` in six more cases:
+
+- The session's log is in two places of the store, as an older koto could leave it when the session's commands ran in two folders. The message names the session's folder. On the machine where the session runs, answer in that folder. If the folder is gone, make it again, even an empty one: the answer goes through there. The message names no command, because the session's name may have been used again in that folder, and a `koto next` could then replace one session's log with the other's.
+- The question is on this machine, but its session's log is neither here nor in the store under this folder. Answer on the machine where the session runs, from the session's own folder.
+- The store holds another session of that name than this machine does, for example because the session was removed on another machine and the name used again there. Raise the question again in another session, and say in its text that it takes the old one's place. Leave the old question as it is. From this machine, run no command that writes to that name, for example `koto next`, `koto session flush`, `koto session resolve` or a withdrawal of the old question: each can replace the new session's log in the store.
+- Another session took this one's place, and koto didn't find that one: a newer session started with `koto init --supersede`, a replacement by `koto session replace`, under the same name or another, or an import. The older log is closed then, so koto never records the answer there instead. The other session may run on another machine with its log not in the store yet, or it was removed after it finished. Raise the question again in another session. If `koto init` broke off while it started the newer session, run the same command again on the machine where it was started, then answer again.
+- The session replaced another one, and the replacement's line names no koto home. An older koto makes every replacement that way, and so does a koto home without a usable id. The log is then a copy of the replaced session's, so the machine it names doesn't count. Neither does the version record, since a machine that only adds a context key writes it too. The answer is refused everywhere until the session's next step, also when there's only one machine and when the session's own machine has written to it since. Run `koto next <session>` once on the machine where the session runs, then answer there. A session that has ended or was cancelled takes no step any more, so raise the question again in another session.
+- The store held the session's log and no longer does, for example because the session was removed on another machine. koto knows that from what this machine noted when it last synced the session. Raise the question again in another session, and say in its text that it takes the old one's place. Leave the old question as it is. From this machine, run no command that writes to that name, for example `koto next`, `koto session flush` or a withdrawal of the old question: each can put the removed session back into the store. The same message comes when this koto home was switched to another store and the session's log doesn't say which store it belongs to. Switch back to the session's own store then and answer there.
+
+What koto can't see:
+
+- Without an id on the last step, two koto homes on one machine, or two machines with the same hostname, look the same.
+- Without an id on the last step, `koto session resolve <session> --keep remote`, run on a machine where the session doesn't run, can make that machine accept an answer.
+- If a session was carried on elsewhere and that machine's writes haven't reached the store yet, both machines can record an answer to the same question. koto doesn't report that as a conflict, and the two machines can show different answers, so give the answer once, on the machine where the session runs.
+- `koto session replace` and `koto session anchor open` don't make an id for the koto home. In a home without a usable one their line names no koto home. After `koto session anchor open` koto then goes by the two other signs until a later step has an id. After `koto session replace` it refuses every answer until the session's next step.
+- `koto session anchor open` fails on a machine that has no copy of an anchor the store holds. An agent session resumed there doesn't move then, and an answer is still recorded where its anchor was opened last.
+- A question of an older anchor goes by that anchor's own last step, even when a later anchor of the same agent session was opened in another koto home.
+- If `koto session import` breaks off before it marks the old session as moved, that one stays open. An answer is then still recorded in the old koto home, although the imported copy may already run in the new one.
+- If this machine kept no record of its last sync and never pushed the session itself, koto can't tell that the store held the log and no longer does. The answer is then recorded here.
+- koto reads at most the last 2 MB of a log that this machine doesn't hold as the store has it. When the last step lies further back, the reason is `unreadable`.
+
+The 6 seconds cover the lookup, not the writes that follow it. A program that stops koto after a while can't tell whether anything was written; it reads the question again to find out.
 
 <a id="answering-a-question-that-was-replaced"></a>**Answering a question that was replaced.** This is about the owner's own answer, picked at a prompt or typed. The owner's answer to a replacement is final for the questions it replaced: once koto finds it there, it takes no other answer on any of them. Until then, an answer to a question taken over with `koto decisions inherit` counts for its replacement too, as long as both ask the same thing with the same options; when they don't, koto refuses it and names the question to answer. A withdrawn or reversed question takes no answer, neither directly nor through an older one. When the older question was answered first and the replacement still takes an answer of its own, that answer is the one in effect on the replacement and cites the older one in its `basis`; the older question keeps showing the answer it got.
 
@@ -2368,7 +2449,7 @@ A settle, a withdrawal, a typed answer, a prompt answer and a program answer to 
 
 The raiser's `koto next` reports the entry in effect when it's an `answered` answer: if a person's answer later outranks a session's answer the run already cited, the question is reported again with the person's answer until the run cites that one. A question the run withdrew or settled itself isn't reported.
 
-**A person's answer.** `--by person:<handle>` needs `--prompt`, the evidence that the person was asked: the harness session that asked (it must be the one running the command, `CLAUDE_CODE_SESSION_ID`, and, when koto has recorded a harness session driving the answering session, that one), the id of its `AskUserQuestion` call, and the 1-based position of the question in that call. The question must carry a `packet` and its content must be stored (see [decisions content](#decisions-content)). The prompt must show the question with its `prompt_header` as the question's `header`, and the content's question text and option labels exactly, in order. koto reads the call and its result from the harness session's record under `.claude/projects/` in your account's home as the system's user database gives it (`HOME` doesn't move it, and a record whose real path is outside that folder is refused; a harness configured with `CLAUDE_CONFIG_DIR` keeps its records elsewhere, so a person's answer there always fails the `record` check) and records the person's reply from the result as the answer's text; `--text` isn't needed and is ignored. The entry stores the pointer with the mark `verified`, labelled `observed`, and the decider's handle labelled `handed`. The call and its result must be in the harness session's own conversation, not a subagent's, and the call must have been made no earlier than the question was raised. The reply's permission source must be exactly `user_temporary`, the value the harness records for a reply the person gave. One call position verifies one answer on a host: koto keeps a marker for each position used under the koto root, so a second answer citing it from any session is refused while the first is being written or once it is stored. A marker left by an answer that stopped before it was stored is taken over.
+**A person's answer.** `--by person:<handle>` needs `--prompt`, the evidence that the person was asked: the harness session that asked (it must be the one running the command, `CLAUDE_CODE_SESSION_ID`, and, when koto has recorded a harness session driving the answering session, that one), the id of its `AskUserQuestion` call, and the 1-based position of the question in that call. The question must carry a `packet` and its content must be stored (see [decisions content](#decisions-content)). After `koto session replace --as` the content can be in the new session only; koto reads it there when the session that raised the question no longer has it, and it must match the question's digest as before. The prompt must show the question with its `prompt_header` as the question's `header`, and the content's question text and option labels exactly, in order. koto reads the call and its result from the harness session's record under `.claude/projects/` in your account's home as the system's user database gives it (`HOME` doesn't move it, and a record whose real path is outside that folder is refused; a harness configured with `CLAUDE_CONFIG_DIR` keeps its records elsewhere, so a person's answer there always fails the `record` check) and records the person's reply from the result as the answer's text; `--text` isn't needed and is ignored. The entry stores the pointer with the mark `verified`, labelled `observed`, and the decider's handle labelled `handed`. The call and its result must be in the harness session's own conversation, not a subagent's, and the call must have been made no earlier than the question was raised. The reply's permission source must be exactly `user_temporary`, the value the harness records for a reply the person gave. One call position verifies one answer on a host: koto keeps a marker for each position used under the koto root, so a second answer citing it from any session is refused while the first is being written or once it is stored. A marker left by an answer that stopped before it was stored is taken over.
 
 `decisions show`, `decisions list --format v1` and each answer in the `questions` on `koto next` carry a `reading`. On the host that recorded the answer it reads `"verified"`, from the session that recorded it. Anywhere else (a copy brought by a pull or an import, on another host or under a new name on the same one, or the session directory copied to another koto root) the mark reads `remote` and the reading `a remote session's answer`. An [answer through a program](#an-answer-through-a-program) reads `program` everywhere instead. The host keeps a note of each answer it verified beside the session's context, sealed with a host identity kept under the koto root and the answer's stored bytes; no sync or import carries either. `koto context get` prints the stored body as written, and its mark is not the reading. The reading guards against a remark relayed or typed into a session being taken for an answered prompt, and against copies that arrive by import or pull; it isn't protection against a process running as you that sets out to forge. Reading the koto root's `host-id` is enough to seal a hand-written answer, and a copy of the whole koto root on another machine still reads verified. A `host-id` its group or others may write is not used, and new answers then read remote with a warning.
 
@@ -2392,14 +2473,15 @@ koto decisions answer <raiser-session> <decision-id> --by person:<handle> --prog
 
 The name takes 1 to 128 bytes of visible text: not all whitespace, and no control, bidirectional, zero-width, line or paragraph separator, or tag character. koto stores the name and prints it beside the person's choice, and never interprets it, uses it as a path or looks anything up by it. It is self-asserted, so read it as a label, not as proof of which program called.
 
-koto checks, in this order, and every refusal exits 2 and writes nothing (code `invalid_decision` unless named):
+koto checks, in this order, and every refusal writes nothing and exits 2 unless it says otherwise (code `invalid_decision` unless named):
 
 1. **The caller.** A caller koto reads as an agent session is refused before anything else is read: on field `harness` when the call carries a harness session identifier, and on field `anchor` when it runs under an anchor this store holds. The message names neither variable and points the agent at the two routes it does have: a person's answer through `--prompt` or `--typed`, or, as the need's raiser, its own [settle by option](#decisions-answer) citing an accepted basis.
-2. **The name**, on field `program`.
-3. **The person**, on field `by`: `--by` has to be `person:<handle>` with a handle koto accepts.
-4. **The need**: a decision id and a raiser this store holds (a malformed raiser name is refused on field `session`, a missing decision with `decision_not_found`), and an `escalate` koto answers that reads in effect (field `id`).
-5. **Open, and waiting on that person**: a need that already closed, including one a racing writer closed first, is refused as closed on field `id`; a need waiting on a session or anchor, or passed to another person, is refused on field `by`.
-6. **The option**, on field `option`: a label none of the need's options carries byte for byte is refused, and the message names the labels there are. A question with no options in its record is also refused when its content gives none to answer by, and the message says which it was: no content is stored for it on this host, the content can't be read (or isn't a JSON object with a `question` string and an `options` array whose every element has a `label` string), it doesn't match the digest, or it offers no options. A label from the content that is blank or larger than 4 KiB is refused too, and so is a need whose recorded options this koto can't read: it never falls back to the content.
+2. **Where the raiser runs**: `session_elsewhere` (exit 2) or `session_place_unread` (exit 3), see [where a person's answer is recorded](#where-a-persons-answer-is-recorded).
+3. **The name**, on field `program`.
+4. **The person**, on field `by`: `--by` has to be `person:<handle>` with a handle koto accepts.
+5. **The need**: a decision id and a raiser this store holds (a malformed raiser name is refused on field `session`, a missing decision with `decision_not_found`), and an `escalate` koto answers that reads in effect (field `id`).
+6. **Open, and waiting on that person**: a need that already closed, including one a racing writer closed first, is refused as closed on field `id`; a need waiting on a session or anchor, or passed to another person, is refused on field `by`.
+7. **The option**, on field `option`: a label none of the need's options carries byte for byte is refused, and the message names the labels there are. A question with no options in its record is also refused when its content gives none to answer by, and the message says which it was: no content is stored for it on this host, the content can't be read (or isn't a JSON object with a `question` string and an `options` array whose every element has a `label` string), it doesn't match the digest, or it offers no options. A label from the content that is blank or larger than 4 KiB is refused too, and so is a need whose recorded options this koto can't read: it never falls back to the content.
 
 The write takes the need's `typed-question` marker and the holder's lock, checks the need again under them, and writes this host's note of the answer before it publishes it, so an answer without its note never counts. It then rings the raiser's wake, as any answer does, and prints `{"v":1,"session":<holder>,"id":...,"status":"in-effect","question":"<identity>","option":...,"meaning":...,"settled_by":"person-program","reading":"program","program":"<name>","decision":{...}}`, without `meaning` when the option came from the content.
 

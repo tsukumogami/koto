@@ -241,17 +241,21 @@ to `0.9.x`).
   reader may rely on.
 - **A question says which koto home it was raised in
   ([koto#1314](https://github.com/tsukumogami/koto/issues/1314)).** Each koto
-  root now gets a random id in `home-id.json`, made when the first question is
-  raised in it. A question records it with the machine's name in `raised_in`,
+  root now gets a random id in `home-id.json`, made by the first `koto init`,
+  `koto next`, `koto rewind`, `koto session import` or question raised in it.
+  A question records it with the machine's name in `raised_in`,
   and `koto decisions open`, `show`, `history` and the `questions` on
   `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
   reason. `koto session dir --json` prints `home_id` and `home_id_state`. A
   root copied to another machine is noticed and writes no id until a person
   runs the new `koto session new-home-id` there. A copy on the same machine
   isn't noticed; `koto session new-home-id --replace`, run on the copy, gives
-  it an id of its own. No command decides anything
-  by the id, and it proves nothing about who wrote it. Questions raised by an
-  older koto have no `raised_in`.
+  it an id of its own. The id proves nothing about who wrote it. Questions
+  raised by an older koto have no `raised_in`.
+- **A session's steps say which koto home took them
+  ([koto#1319](https://github.com/tsukumogami/koto/issues/1319)).** The log
+  lines that start, import or carry on a session have the optional fields
+  `home_id` and `home_machine` beside `payload`. An older koto ignores them.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the
@@ -831,6 +835,17 @@ to `0.9.x`).
 
 ### Changed
 
+- **A person's answer is recorded only where the asking session runs
+  ([koto#1319](https://github.com/tsukumogami/koto/issues/1319)).**
+  `koto decisions answer` no longer records a person's answer for a session
+  that runs in another koto home, signed or not; give the answer on the
+  machine where the session runs. It exits 2 with `session_elsewhere`, naming
+  the machine when it's known, or 3 with `session_place_unread` when koto
+  can't tell where the session runs, and writes nothing. This holds for a
+  prompt, a typed reply and a program. A session in a local store isn't
+  looked up. A person's answer for a session of another store is refused with
+  `store_mismatch` even under `--allow-store-mismatch`. A session's own
+  answer, a settle and a withdrawal are as before.
 - **On a bucket that carries a valid `koto-names/_complete`, a cloud lookup
   trusts the name index
   ([koto#609](https://github.com/tsukumogami/koto/issues/609)).** A name
@@ -1030,6 +1045,31 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A `koto context add` that couldn't write its event says so
+  ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
+  cloud backend, an add that stored its content and couldn't write the
+  `context_added` event to this host's log printed `push_owed` with
+  `applied: true` and advised a flush, which sent the content and left the
+  event missing. On either backend the add now exits 3 with an error that says
+  the content is stored and what became of the event: not written, and the same
+  command adds it; not in the log, which takes no more events as it stands,
+  because its last line is unfinished or a line can't be read; or in the log and
+  not confirmed on disk. The add leaves no push of the log owed for an event
+  that isn't there, unless it repaired the end of the log before it failed. An
+  add whose event is written and whose push failed still prints `push_owed` with
+  `applied: true`.
+- **A parent no longer removes a running batch child that holds an open
+  question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
+  When a task that a running child waits on failed or was skipped, the
+  parent's next `koto next` replaced the child with a skip marker without
+  looking at what it held. An open question raised in it was gone, and nobody
+  was told. The parent now makes the check `koto session cleanup` makes. A
+  child that holds a question, an answer or a pass-up, or whose decisions
+  can't be read, keeps running, the tasks behind it stay blocked, and its
+  entry in `scheduler.materialized_children` has a new `kept` object that
+  names the question and says what frees the child. Every later `koto next`
+  of the parent checks again. Replacing a skip marker, by `retry_failed` or
+  once its task can run after all, still doesn't check.
 - **A command that wrote nothing reports its own error, not another's push
   ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
   cloud backend, a command that failed before it wrote anything, such as a

@@ -30,9 +30,11 @@ use s3::{Bucket, Region};
 
 use crate::config::CloudConfig;
 use crate::engine::atomic_fs::StagedFile;
+use crate::engine::persistence::LogLeft;
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
+use crate::session::context_event::ContextEventFailed;
 use crate::session::local::{repo_id, LocalBackend};
 use crate::session::name_index;
 use crate::session::object_names;
@@ -1797,10 +1799,24 @@ impl CloudBackend {
             return Ok(home);
         }
         let anchor = field("/execution_dir").or_else(|| field("/origin/anchor"));
-        let anchored = anchor
-            .as_deref()
-            .and_then(|a| crate::session::local::prefix_for_workspace(Path::new(a)).ok());
-        let stamped = Stamp::load(&dir).and_then(|s| {
+        match self.unrecorded_candidates(&dir, anchor.as_deref()) {
+            Some(candidates) => self.locate(id, anchor, candidates, cached, limits),
+            None => Ok(Home {
+                prefix: self.prefix.clone(),
+                own_workspace: true,
+                via: HomeSource::Caller,
+            }),
+        }
+    }
+
+    /// The prefixes that may be the home of a session whose header records
+    /// none, in the order they are asked: its `anchor` directory's, then the
+    /// one the sync stamp in `dir` names. `None` when its home is this
+    /// directory's prefix, with nothing to ask.
+    fn unrecorded_candidates(&self, dir: &Path, anchor: Option<&str>) -> Option<Vec<String>> {
+        let anchored =
+            anchor.and_then(|a| crate::session::local::prefix_for_workspace(Path::new(a)).ok());
+        let stamped = Stamp::load(dir).and_then(|s| {
             s.state_key
                 .split('/')
                 .next()
@@ -1812,20 +1828,32 @@ impl CloudBackend {
         } else {
             stamped.clone()
         };
-        match own {
-            Some(own) if own != self.prefix => {
-                let mut candidates: Vec<String> = anchored.into_iter().collect();
-                if let Some(stamped) = stamped.filter(|s| !candidates.contains(s)) {
-                    candidates.push(stamped);
-                }
-                self.locate(id, anchor, candidates, cached, limits)
-            }
-            _ => Ok(Home {
-                prefix: self.prefix.clone(),
-                own_workspace: true,
-                via: HomeSource::Caller,
-            }),
+        if own? == self.prefix {
+            return None;
         }
+        let mut candidates: Vec<String> = anchored.into_iter().collect();
+        if let Some(stamped) = stamped.filter(|s| !candidates.contains(s)) {
+            candidates.push(stamped);
+        }
+        Some(candidates)
+    }
+
+    /// The prefixes this host's copy of `id` may have its home under, by the
+    /// rule of [`CloudBackend::home_prefix`] and with no request: one, or the
+    /// candidates a listing has to choose between. Empty with no local copy.
+    pub(crate) fn local_home_candidates(&self, id: &str) -> Vec<String> {
+        let dir = self.local.session_dir(id);
+        let Some(line) = first_line(&dir.join(state_file_name(id))) else {
+            return Vec::new();
+        };
+        let header: Option<serde_json::Value> = serde_json::from_str(line.trim()).ok();
+        let field = |pointer: &str| header.as_ref()?.pointer(pointer)?.as_str();
+        if let Some(prefix) = field("/origin/store/prefix").filter(|p| is_workspace_prefix(p)) {
+            return vec![prefix.to_string()];
+        }
+        let anchor = field("/execution_dir").or_else(|| field("/origin/anchor"));
+        self.unrecorded_candidates(&dir, anchor)
+            .unwrap_or_else(|| vec![self.prefix.clone()])
     }
 
     /// The home of `id`, a session that records no prefix, named from
@@ -3118,6 +3146,11 @@ impl CloudBackend {
             return Ok(None);
         }
         self.fetch_object(key)
+    }
+
+    /// The workspace prefix of the directory this backend was made for.
+    pub(crate) fn own_prefix(&self) -> &str {
+        &self.prefix
     }
 
     /// The local directory sessions are stored under. Reached through
@@ -5512,6 +5545,23 @@ impl CloudBackend {
         timestamp: &str,
         held: crate::engine::persistence::HeldLogLock,
     ) -> anyhow::Result<()> {
+        let journal = self.commit_logged_held(id, payload, timestamp, held, &mut None)?;
+        self.push_logged(id, journal)
+    }
+
+    /// [`CloudBackend::append_logged_held`] up to its push: the event is in
+    /// the log and its after-commit steps ran. Returns the batch it went
+    /// into, for [`CloudBackend::push_logged`]. An error means the event's
+    /// line didn't go in whole, or wasn't synced. `made` gets the mark that
+    /// says the log is owed when this call made it.
+    fn commit_logged_held(
+        &self,
+        id: &str,
+        payload: &crate::engine::types::EventPayload,
+        timestamp: &str,
+        held: crate::engine::persistence::HeldLogLock,
+        made: &mut Option<u64>,
+    ) -> anyhow::Result<Option<Journal>> {
         self.refuse_if_read_only(&format!("appending to the log of '{}'", id))?;
         // Opening the batch runs the version check, which refuses a
         // conflict before anything of this write lands or is marked owed.
@@ -5520,20 +5570,22 @@ impl CloudBackend {
         } else {
             None
         };
-        self.mark_log_owed(id)?;
-        if self.defers(id) {
-            if let Some((journal, lock)) = batch {
-                let commit = self.commit_noted_event(id, held, payload, timestamp)?;
-                drop(lock);
-                self.local.after_commit(id, payload, &commit);
-                return self.push_unless_batched(id, &journal);
-            }
-        }
+        *made = self.mark_log_owed(id)?;
         // Releases `held` once the line is in, before the after-commit
         // steps and the push.
         let commit = self.commit_noted_event(id, held, payload, timestamp)?;
+        let journal = batch.map(|(journal, _lock)| journal);
         self.local.after_commit(id, payload, &commit);
-        discard_owed(self.push_state_after_write(id))
+        Ok(journal)
+    }
+
+    /// Push what [`CloudBackend::commit_logged_held`] wrote, unless
+    /// `journal`, the batch it went into, is still open for a later push.
+    fn push_logged(&self, id: &str, journal: Option<Journal>) -> anyhow::Result<()> {
+        match journal {
+            Some(journal) => self.push_unless_batched(id, &journal),
+            None => discard_owed(self.push_state_after_write(id)),
+        }
     }
 
     /// [`LocalBackend::commit_event_held`] for an event whose log
@@ -5566,13 +5618,19 @@ impl CloudBackend {
     /// ([`crate::session::owed`]), so a process stopped between the write
     /// and its push leaves it listed. A mark that can't be written refuses
     /// the write, as a context key's does.
-    fn mark_log_owed(&self, id: &str) -> anyhow::Result<()> {
-        owed::mark(&self.local.session_dir(id), OwedClass::StateLog).with_context(|| {
+    ///
+    /// Returns the mark when the log wasn't owed before, as
+    /// [`owed::mark_new`] does.
+    fn mark_log_owed(&self, id: &str) -> anyhow::Result<Option<u64>> {
+        let dir = self.local.session_dir(id);
+        let made = owed::mark_new(&dir, OwedClass::StateLog).with_context(|| {
             format!(
                 "recording the log of '{}' as owed to the bucket before writing it",
                 id
             )
-        })
+        })?;
+        note_own_write(&dir);
+        Ok(made)
     }
 
     /// After a deferred append's after-commit steps, which run with the
@@ -5644,7 +5702,8 @@ impl CloudBackend {
 
     /// The steps of [`CloudBackend::add_context_locked_within`] under the
     /// local log's append lock, waited for at most `wait`: the pull, the
-    /// header check, the store write and the append.
+    /// header check, the store write and the append. An append that fails is
+    /// a [`ContextEventFailed`], since the content is stored by then.
     fn add_context_steps(
         &self,
         id: &str,
@@ -5668,7 +5727,35 @@ impl CloudBackend {
                 event,
             );
         }
-        self.append_logged_held(id, event, timestamp, held)
+        let log = self.local.state_path(id);
+        // Nobody else appends while `held` is.
+        let before = file_stamp(&log);
+        let mut made = None;
+        let journal = self
+            .commit_logged_held(id, event, timestamp, held, &mut made)
+            .map_err(|e| {
+                if refused_before_append(&e) || is_hard_sync_error(&e) {
+                    return e;
+                }
+                let e = ContextEventFailed::wrap(id, event, e);
+                // The log's push is owed only for what this add put there. A
+                // flush can't write the event, and it would send the bucket
+                // a line that isn't whole.
+                let owes_nothing = e
+                    .downcast_ref::<ContextEventFailed>()
+                    .is_some_and(|f| match f.left {
+                        LogLeft::Whole => false,
+                        LogLeft::Unfinished => true,
+                        LogLeft::Appendable | LogLeft::Unappendable => {
+                            unchanged_since(&log, before)
+                        }
+                    });
+                if owes_nothing {
+                    owed::confirm(&self.local.session_dir(id), OwedClass::StateLog, made);
+                }
+                e
+            })?;
+        self.push_logged(id, journal)
     }
 
     /// Push `id`'s state file after a write of its log, as
@@ -10298,7 +10385,10 @@ impl CloudBackend {
             log.push_str(line);
             log.push('\n');
         }
-        log.push_str(&serde_json::to_string(&imported).expect("Event serialize is infallible"));
+        log.push_str(
+            &crate::engine::step_home::event_line(&imported)
+                .expect("Event serialize is infallible"),
+        );
         log.push('\n');
         let path = dir.join(state_file_name(target));
         std::fs::write(&path, log).map_err(|e| write_failed(&path, &e))?;
@@ -10757,7 +10847,7 @@ fn lookup_bucket(bucket: &GatedBucket) -> anyhow::Result<GatedBucket> {
 }
 
 /// Whether an S3 error is a 404: the object (or bucket) isn't there.
-fn is_not_found(e: &S3Error) -> bool {
+pub(crate) fn is_not_found(e: &S3Error) -> bool {
     matches!(e, S3Error::HttpFailWithBody(404, _))
 }
 
@@ -11620,7 +11710,7 @@ fn unchanged_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)
 /// Whether `e` refused an append before its line went in: the log holds a
 /// fence, or its header names another session or another store. Any other
 /// failure of an append may have left the line there.
-fn refused_before_append(e: &anyhow::Error) -> bool {
+pub(super) fn refused_before_append(e: &anyhow::Error) -> bool {
     crate::engine::persistence::session_superseded(e).is_some()
         || crate::session::store_context::store_mismatch(e).is_some()
         || session_id_changed(e)
@@ -11998,9 +12088,9 @@ fn home_pointer_key(prefix: &str, id: &str) -> String {
 /// What a home pointer holds: the prefix of the session's own copy and the
 /// session's id, which the copy there must carry to be taken.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
-struct HomePointer {
-    home: String,
-    session_id: String,
+pub(crate) struct HomePointer {
+    pub(crate) home: String,
+    pub(crate) session_id: String,
 }
 
 /// One GET of a lookup's, of `key`, or of its first `upto` bytes: each ask
@@ -15704,6 +15794,48 @@ mod may_be_home_here_tests {
         );
         stamp(&b, &prefix);
         assert!(b.may_be_home_here(ID));
+    }
+
+    /// `local_home_candidates` names the prefix `home_prefix` takes without
+    /// a request, and otherwise the ones it lists.
+    #[test]
+    fn the_local_candidates_follow_the_rule_of_home_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let b = backend(&tmp.path().join("store"));
+        let (dir, prefix) = foreign_dir(&tmp);
+        let third = "00000000000000cc";
+        assert!(b.local_home_candidates(ID).is_empty());
+
+        for (header, expected) in [
+            (serde_json::json!({"session_id": "s"}), PREFIX),
+            (
+                serde_json::json!({"session_id": "s", "execution_dir": "relative/dir"}),
+                PREFIX,
+            ),
+            (
+                serde_json::json!({"session_id": "s", "execution_dir": dir,
+                    "origin": {"store": {"prefix": third}}}),
+                third,
+            ),
+        ] {
+            write_header(&b, header.clone());
+            assert_eq!(b.local_home_candidates(ID), [expected], "{header}");
+            assert_eq!(b.home_prefix(ID).unwrap().prefix, expected, "{header}");
+        }
+
+        // The directory the session records comes before the stamp's prefix.
+        for recorded in [
+            serde_json::json!({"session_id": "s", "execution_dir": dir}),
+            serde_json::json!({"session_id": "s", "origin": {"anchor": dir}}),
+        ] {
+            std::fs::remove_dir_all(b.local.session_dir(ID)).unwrap();
+            write_header(&b, recorded);
+            assert_eq!(b.local_home_candidates(ID), [prefix.as_str()]);
+            stamp(&b, &prefix);
+            assert_eq!(b.local_home_candidates(ID), [prefix.as_str()]);
+            stamp(&b, third);
+            assert_eq!(b.local_home_candidates(ID), [prefix.as_str(), third]);
+        }
     }
 
     #[test]

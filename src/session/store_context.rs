@@ -378,9 +378,10 @@ impl Drop for OlderPush {
 }
 
 /// Note that the error about to be printed names every write this command
-/// made, so [`wrote`] has nothing to add to it. For a command that wrote to
-/// one session before another one refused it: only its own error can say
-/// which of the two changed.
+/// made, so [`wrote`] has nothing to add to it. For a command that did part
+/// of its work, such as one that wrote to one session before another one
+/// refused it, or stored a context key and couldn't log it: only its own
+/// error can say which part is there.
 pub fn error_names_own_writes() {
     with_own_writes(|own| own.named_in_error = true);
 }
