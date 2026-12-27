@@ -4215,16 +4215,6 @@ pub fn state_may_offer_retry(template: &CompiledTemplate, state: &str) -> bool {
     })
 }
 
-/// The children a parent standing in `state` can retry from there, when the
-/// batch that made them retryable was recorded before the parent reached
-/// `state` (koto#277).
-///
-/// The scheduler, whose outcome `reserved_actions` is normally built from,
-/// runs only in a state that declares `materialize_children`. A parent that
-/// routes out of its batching state on the tick the batch completes -- the
-/// usual way to reach an analysis state -- stops somewhere the scheduler
-/// never runs, so without this its response offered no retry at all.
-///
 /// The short task names a retry is offered for, from what this tick's
 /// scheduler listed: those whose outcome is `failure`, `skipped` or
 /// `spawn_failed`. A cancelled child isn't offered, because `retry_failed`
@@ -4267,6 +4257,16 @@ fn outcome_may_be_retried(outcome: TaskOutcome) -> bool {
     )
 }
 
+/// The children a parent standing in `state` can retry from there, when the
+/// batch that made them retryable was recorded before the parent reached
+/// `state` (koto#277).
+///
+/// The scheduler, whose outcome `reserved_actions` is normally built from,
+/// runs only in a state that declares `materialize_children`. A parent that
+/// routes out of its batching state on the tick the batch completes -- the
+/// usual way to reach an analysis state -- stops somewhere the scheduler
+/// never runs, so without this its response offered no retry at all.
+///
 /// Returns the short task names whose outcome in the most recent
 /// `BatchFinalized` view is `failure`, `skipped` or `spawn_failed`, less the
 /// cancelled ones and those skipped because of one
