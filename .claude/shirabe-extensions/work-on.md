@@ -58,8 +58,6 @@ commands below are listed without either prefix.
   `scripts/run-evals_test.sh` (the `run-evals` workflow's step)
 - `scripts/run-tests.sh`, `scripts/run-tests_test.sh` -> `bash scripts/run-tests_test.sh`
   (the `run-tests-test` entry of `scripts/ci/static-checks.list`; builds a throwaway crate offline, so it needs cargo)
-- `scripts/check-test-crate-rules.sh`, `scripts/check-test-crate-rules_test.sh`, `scripts/pre-commit`, `tests/fixtures/test-crate-rules.txt` ->
-  `bash scripts/check-test-crate-rules_test.sh` (the `test-crate-rules` entry of `scripts/ci/static-checks.list`; needs git)
 - `test/functional/**` -> `make -C test/functional test-functional` (not in PR CI: the Go feature suite)
 - `benches/**`, `Cargo.toml`, `Cargo.lock` -> `cargo bench --no-run` (not in PR CI: `cargo test` does not build bench targets)
 - `.tsuku-recipes/**` -> `tsuku validate .tsuku-recipes/koto.toml` (not in PR CI: CI's step calls `tsuku recipe validate`, a subcommand tsuku does not have, and skips; it checks structure only, so a download or checksum change passes it)
@@ -108,7 +106,7 @@ commands below are listed without either prefix.
   without working, not what each check script does.
 - `.github/**` (except `.github/pull_request_template.md` and the two workflows in the previous
   entry); `install.sh`; `scripts/**` (except `scripts/check-evals-exist.sh`, `scripts/without-session-env.sh`, the two
-  run-tests files, the two inline-evidence files, the two test-crate-rules files, `scripts/pre-commit` and the three run-evals files above); `.release/**`; `.goreleaser.yaml`; `.cargo/**`;
+  run-tests files, the two inline-evidence files and the three run-evals files above); `.release/**`; `.goreleaser.yaml`; `.cargo/**`;
   `plugins/koto-skills/hooks/*.sh` (except `session-start.sh`, `session-start-workflows.sh` and `pre-tool-use-agent.sh`, which the session-start and agent-hook suites in the `plugins/**` entry run); `.claude/settings.json` -> no local check exists. Still run
   every other selected command; if one fails the outcome is failed, otherwise it is cannot-verify:
   no command here checks what these files do and most are not read by PR CI either, so the run
