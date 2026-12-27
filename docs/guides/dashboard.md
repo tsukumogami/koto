@@ -20,15 +20,15 @@ on stderr shows that remote rows were left out.
 
 | Key | Action |
 |-----|--------|
-| `j`, Down | Focus the next session. At launch nothing is focused, so the first press focuses the first row |
-| `k`, Up | Focus the previous session |
-| Enter | Open the focused (or highlighted) session's detail pane, with its data loaded straight away |
+| `j`, Down | Focus the next session. When nothing is focused, at launch or after Esc, focus the highlighted row |
+| `k`, Up | Focus the previous session. When nothing is focused, focus the highlighted row |
+| Enter | Open the focused (or highlighted) session's detail pane. Its data loads straight away, except on the Session tab (see "How it loads") |
 | Esc | Return to the list |
-| `j`, `k`, Down, Up on the Session tab | Walk the context keys instead of the sessions |
-| PageDown, PageUp on the Session tab | Move ten keys |
+| `j`, `k`, Down, Up on the Session tab | Once a session is open, walk its context keys instead of the sessions |
+| PageDown, PageUp on the Session tab | Once a session is open, move ten context keys |
 | Tab | Switch to the next tab |
 | `a` | Show or hide finished and abandoned sessions |
-| `r` | Refresh now |
+| `r` | Read this machine's sessions again now. Rows from other machines update on their own schedule |
 | `q`, Ctrl+C | Quit |
 
 ## The Session tab
@@ -117,10 +117,15 @@ and doesn't mark it as older. Reads run one at a time, so a slow one also
 delays the next session you open. Meanwhile you can move around, switch tabs or
 quit.
 
-The state file is the only trigger. Every koto command that writes a key also
-appends to the state file, so the tab normally keeps up; but a change made to
-the context store directly, outside koto, doesn't show until the session's
-next event.
+If the session changes during a load, the tab drops that load's result and loads
+again, after any outdated loads still waiting. So with a slow bucket, a session
+that keeps changing can leave the tab on its old content, or on
+`Loading session`, for longer than one load takes.
+
+For the session the tab holds, the state file is the only trigger. Every koto
+command that writes a key also appends to the state file, so the tab normally
+keeps up; but a change made to the context store directly, outside koto, doesn't
+show until the session's next event.
 
 On a cloud-backed session, a load waits for the two remote reads. An unreachable
 bucket delays the tab's content until those requests time out. The tab then
@@ -129,6 +134,10 @@ The migration check runs once per session while the dashboard is open, but a
 failed manifest read isn't remembered, so the session's next load waits for it
 again. Remembering it for a while is tracked in
 [koto#337](https://github.com/tsukumogami/koto/issues/337).
+
+The preview of a `remote-only` key can wait on the bucket too: its size and
+hash come from the remote manifest, which koto may have to read again.
+Meanwhile its pane says `loading`.
 
 This machine's rows in the session list, and the other tabs' data, aren't read
 in the background. The dashboard reads them from local files between two draws
