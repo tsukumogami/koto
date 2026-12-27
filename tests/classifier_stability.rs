@@ -121,6 +121,24 @@ fn only_stop_acts(level: Option<&str>) -> String {
     both_act(level).replace(proceed, &format!("{proceed}, mode: never"))
 }
 
+/// The boolean field `ready`, with `mode` on both answers when given.
+fn ready_field(stability: Option<&str>, mode: &str) -> String {
+    format!(
+        r#"      ready:
+        type: boolean
+        required: true
+        description: Is it ready?
+        decider:
+{}          answers:
+            true: {{description: "Yes."{mode}}}
+            false: {{description: "No."{mode}}}
+          inputs:
+            - {{var: PLAN_DOC, label: plan_path}}
+"#,
+        level("          ", stability)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // replies and harness helpers
 // ---------------------------------------------------------------------------
@@ -688,25 +706,87 @@ fn a_when_that_does_not_name_the_field_accepts_every_answer() {
 }
 
 #[test]
-fn a_boolean_answer_is_accepted_however_the_when_spells_it() {
-    let ready = r#"      ready:
-        type: boolean
-        required: true
-        description: Is it ready?
-        decider:
-          stability: stable
-          answers:
-            true: {description: "Yes."}
-            false: {description: "No."}
-          inputs:
-            - {var: PLAN_DOC, label: plan_path}
-"#;
-    for (yes, no) in [("true", "false"), ("\"true\"", "\"false\"")] {
-        let first = to("work", &format!("ready: {yes}"));
-        let both = first.clone() + &to("rework", &format!("ready: {no}"));
-        compile(&reviewed("", ready, &both)).unwrap_or_else(|e| panic!("{yes}: {e}"));
-        let unrouted = reviewed("", ready, &first);
-        refused(&unrouted, NEVER_ACTS, &["ready", "false"]);
+fn a_boolean_answer_is_accepted_only_by_a_when_that_holds_a_boolean() {
+    let routes = |yes: &str, no: &str| {
+        to("work", &format!("ready: {yes}")) + &to("rework", &format!("ready: {no}"))
+    };
+    let stable = ready_field(Some("stable"), "");
+    compile(&reviewed("", &stable, &routes("true", "false"))).expect("a boolean for each");
+    let unrouted = reviewed("", &stable, &to("work", "ready: true"));
+    let err = refused(&unrouted, NEVER_ACTS, &["ready", "false"]);
+    assert!(!err.contains("the when value"), "{err}");
+
+    for (yes, no, unmet) in [
+        ("\"true\"", "\"false\"", "false"),
+        ("\"true\"", "false", "true"),
+        ("true", "\"false\"", "false"),
+    ] {
+        let why = format!(r#"the when value \"{unmet}\" is not the boolean {unmet}"#);
+        let says = ["ready", "no transition with a when accepts", &why];
+        let routes = routes(yes, no);
+        refused(&reviewed("", &stable, &routes), NEVER_ACTS, &says);
+        for (level, mode) in [
+            (Some("experimental"), ""),
+            (None, ""),
+            (None, ", mode: auto"),
+        ] {
+            compile(&reviewed("", &ready_field(level, mode), &routes))
+                .unwrap_or_else(|e| panic!("{yes} and {no} at {level:?}{mode}: {e}"));
+        }
+    }
+
+    // The safety rules count both forms.
+    for yes in ["true", "\"true\""] {
+        let ends = to("finished", &format!("ready: {yes}")) + &to("rework", "ready: false");
+        let tpl = reviewed("", &stable, &ends);
+        refused(&tpl, "E-DECIDER-FLOOR", &["ready", "finished"]);
+    }
+}
+
+#[test]
+fn an_enum_answer_is_accepted_only_by_a_when_that_holds_a_string() {
+    let fields = both_act(Some("stable"))
+        .replace("[proceed, stop]", "[\"1\", \"2\"]")
+        .replace("proceed:", "\"1\":")
+        .replace("stop:", "\"2\":");
+    let tpl = |one: &str| {
+        reviewed(
+            "",
+            &fields,
+            &(to("work", one) + &to("rework", "verdict: \"2\"")),
+        )
+    };
+    compile(&tpl("verdict: \"1\"")).expect("a string");
+    let says = [r#"the when value 1 is not the string \"1\""#];
+    refused(&tpl("verdict: 1"), NEVER_ACTS, &says);
+}
+
+#[test]
+fn a_boolean_answer_does_not_take_a_route_of_the_same_text_at_run_time() {
+    let yes = Some(r#"{"ready": true}"#);
+    for (when, reached) in [("ready: \"true\"", "review"), ("ready: true", "work")] {
+        // The classifier can't act on a question without a level, so here
+        // the agent answers.
+        let h = harness(&reviewed(
+            "",
+            &ready_field(None, ", mode: auto"),
+            &to("work", when),
+        ));
+        let out = next(&h, h.koto_key(), yes);
+        assert_eq!(state(&out), reached, "the agent, {when}: {out}");
+        assert_eq!(out["action"], "evidence_required", "{when}: {out}");
+
+        // The classifier's own answer. The first route, which lets the
+        // template compile, is closed because the variable is set.
+        let fields = ready_field(Some("stable"), "").replace("\"No.\"", "\"No.\", mode: never");
+        let routes = to("rework", "ready: true, vars.PLAN_DOC: {is_set: false}")
+            + &to("work", &format!("{when}, vars.PLAN_DOC: {{is_set: true}}"));
+        let h = harness(&reviewed("", &fields, &routes));
+        h.stub
+            .set_default(answers(json!({"ready": {"type": "noul", "noul": 0.97}})));
+        let out = next(&h, h.koto_key(), None);
+        assert_eq!(state(&out), reached, "the classifier, {when}: {out}");
+        assert_eq!(h.stub.request_count(), 1, "{when}");
     }
 }
 
@@ -729,13 +809,17 @@ fn of_several_faults_one_is_reported_and_it_is_a_correct_one() {
     let verdict_never = verdict_field(Some("stable"), ", mode: never");
     let size = size_field(Some("stable"), "");
 
+    // Questions are checked in the order of their names, so `size` comes
+    // before `verdict`, and the first fault found is the one reported.
+
     // No answer of `verdict` may act, and `size: large` has no route.
     let small = to("work", "size: small, verdict: proceed");
     let tpl = reviewed("", &(verdict_never.clone() + &size), &small);
     let err = refused(&tpl, NEVER_ACTS, &["size", "large", "no transition"]);
     assert!(!err.contains("every answer"), "{err}");
 
-    // The same, and `size: small` reaches a terminal state.
+    // No answer of `verdict` may act, and `size: small` reaches a terminal
+    // state. Both answers of `size` have a route.
     let ends = to("finished", "size: small") + &to("rework", "size: large");
     let tpl = reviewed("", &(verdict_never + &size), &ends);
     refused(&tpl, "E-DECIDER-FLOOR", &["size", "small", "finished"]);

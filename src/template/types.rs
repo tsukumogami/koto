@@ -138,16 +138,29 @@ fn validate_capture_allow_empty(state_name: &str, state: &TemplateState) -> Resu
     }
 }
 
-/// Whether `answer` to `field` could take `transition` on some run.
+/// The evidence koto writes for `answer` to a declared field: a boolean on a
+/// boolean field and a string on an enum, as `decider::evaluate` builds it.
+fn answer_as_evidence(schema: &FieldSchema, answer: &str) -> serde_json::Value {
+    match schema.field_type.as_str() {
+        "boolean" => serde_json::Value::Bool(answer == "true"),
+        _ => serde_json::Value::String(answer.to_string()),
+    }
+}
+
+/// Whether the `when` of `transition` leaves room for `evidence` in `field`.
 ///
-/// Mirrors what the engine lets an answer act through: never an
-/// unconditional transition. A `when` that doesn't name the field accepts
-/// every answer, since what else it tests is known only at run time.
-fn accepts_answer(transition: &Transition, field: &str, answer: &str) -> bool {
-    transition.when.as_ref().is_some_and(|when| {
-        when.get(field)
-            .is_none_or(|v| when_value_matches_answer(v, answer))
-    })
+/// An unconditional transition never does, because an answer doesn't act
+/// through one. A `when` that names the field is compared as the engine
+/// compares it, by type, so the text `"true"` doesn't accept the boolean
+/// `true`. One that doesn't name it accepts every answer: what else it tests
+/// is known only at run time. That includes a route the floor bans, since
+/// `floor_violations` sees only transitions that name the field; the engine
+/// checks the floor again on the transition an answer matched.
+fn accepts_answer(transition: &Transition, field: &str, evidence: &serde_json::Value) -> bool {
+    transition
+        .when
+        .as_ref()
+        .is_some_and(|when| when.get(field).is_none_or(|v| v == evidence))
 }
 
 /// The level rules over one state's questions (`E-CLASSIFIER-STABILITY`):
@@ -1731,7 +1744,7 @@ impl ValidateSteps for CompiledTemplate {
             }
         }
 
-        for (field_name, _, decider) in &declared {
+        for (field_name, schema, decider) in &declared {
             // E-DECIDER-ESCAPE-ROUTED
             if let Some(escape) = &decider.escape {
                 for transition in &state.transitions {
@@ -1763,9 +1776,9 @@ impl ValidateSteps for CompiledTemplate {
                 ));
             }
 
-            // E-DECIDER-FLOOR
-            // Whatever may act: an `auto` answer, or a stable question's
-            // answer that isn't marked never.
+            // E-DECIDER-FLOOR, then E-CLASSIFIER-NEVER-ACTS for one answer.
+            // Only what may act gets past the `match`: an `auto` answer, or a
+            // stable question's answer that isn't marked never.
             for (value, answer) in &decider.answers {
                 let (acting, remedy) = match decider.stability {
                     None if answer.mode == Some(DeciderMode::Auto) => (
@@ -1807,19 +1820,36 @@ impl ValidateSteps for CompiledTemplate {
                 }
 
                 // E-CLASSIFIER-NEVER-ACTS, one answer
+                let evidence = answer_as_evidence(schema, value);
                 if stable
                     && !state
                         .transitions
                         .iter()
-                        .any(|t| accepts_answer(t, field_name, value))
+                        .any(|t| accepts_answer(t, field_name, &evidence))
                 {
+                    // A `when` with the answer's text in another type looks
+                    // right to its author, so say why it doesn't count.
+                    let other_type = state
+                        .transitions
+                        .iter()
+                        .filter_map(|t| t.when.as_ref()?.get(*field_name))
+                        .find(|v| when_value_matches_answer(v, value))
+                        .map(|v| {
+                            let kind = if evidence.is_boolean() {
+                                "boolean"
+                            } else {
+                                "string"
+                            };
+                            format!("; the when value {} is not the {} {}", v, kind, evidence)
+                        })
+                        .unwrap_or_default();
                     return Err(format!(
                         "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?} value {:?}: the question \
                          is stable, but no transition with a when accepts this answer, so it can \
-                         never act\n  \
+                         never act{}\n  \
                          remedy: set this value's mode to never, add a transition whose when \
                          accepts it, or call the question experimental",
-                        state_name, field_name, value
+                        state_name, field_name, value, other_type
                     ));
                 }
             }

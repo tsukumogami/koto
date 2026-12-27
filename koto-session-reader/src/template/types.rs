@@ -1149,7 +1149,9 @@ fn is_capture_name(name: &str) -> bool {
 
 /// True when a `when` value names `answer`: a string equal to it, or a
 /// boolean or number whose text equals it. Used by the decider floor and the
-/// escape-routing check, which both err toward matching.
+/// escape-routing check, which both err toward matching, and to explain a
+/// `when` of the wrong type. It isn't how the engine matches: that compares by
+/// type, so a rule that asks whether an answer can act must do so too.
 #[doc(hidden)]
 pub fn when_value_matches_answer(value: &serde_json::Value, answer: &str) -> bool {
     match value {
