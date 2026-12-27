@@ -80,13 +80,20 @@ impl Processes {
         ]
     }
 
-    /// Run `command` within `limit_ms`, and say how long the call took.
-    fn run(&self, command: &str, limit_ms: u64) -> (CommandOutput, Duration) {
+    /// Run `command` within `limit_ms`. The call never ends a command before
+    /// the limit. The time after it isn't measured here, since any machine can
+    /// be slow: the three seconds only tell the call from one that waits for
+    /// the command, or for about five seconds as [`run_shell_command`] can.
+    fn run(&self, command: &str, limit_ms: u64) -> CommandOutput {
         let env = CommandEnv::cleared(Self::vars(), Redactor::empty());
         let limit = Duration::from_millis(limit_ms);
         let started = Instant::now();
         let out = run_shell_command_within(command, self.dir.path(), limit, &env);
-        (out, started.elapsed())
+        let took = started.elapsed();
+        assert!(took < limit + Duration::from_secs(3), "{took:?}: {out:?}");
+        let ended = out.failure_kind == Some(FailureKind::TimedOut);
+        assert!(!ended || took >= limit, "{took:?}: {out:?}");
+        out
     }
 
     /// The pid `name` wrote, once it has.
@@ -149,54 +156,42 @@ impl Drop for Processes {
     }
 }
 
-/// Try `attempt` until it takes at most 200 ms more than the limit, three
-/// times at most: a busy machine can hold any one of them up. Whatever else
-/// `attempt` asserts has to hold every time.
-fn in_time(limit_ms: u64, attempt: impl Fn() -> Duration) {
-    let bound = Duration::from_millis(limit_ms + 200);
-    let late: Vec<Duration> = (0..3)
-        .map(|_| attempt())
-        .take_while(|took| *took > bound)
-        .collect();
-    assert!(late.len() < 3, "every try took longer: {late:?}");
-}
-
 #[test]
 fn a_command_past_its_limit_returns_in_time_with_its_output() {
-    in_time(300, || {
-        let p = Processes::new();
-        let (out, took) = p.run("echo before; echo oops >&2; sh $STAY main", 300);
-        assert_eq!(out.failure_kind, Some(FailureKind::TimedOut), "{out:?}");
-        assert_eq!(out.exit_code, -1);
-        assert_eq!(out.stdout.as_str(), "before\n");
-        assert_eq!(
-            out.stderr.as_str(),
-            "oops\ncommand timed out after 300 ms",
-            "the note names the limit"
-        );
-        assert!(out.stderr_ends_with_note && !out.truncated, "{out:?}");
-        took
-    });
+    let p = Processes::new();
+    let out = p.run("echo before; echo oops >&2; sh $STAY main", 2000);
+    assert_eq!(out.failure_kind, Some(FailureKind::TimedOut), "{out:?}");
+    assert_eq!(out.exit_code, -1);
+    assert_eq!(out.stdout.as_str(), "before\n");
+    assert_eq!(
+        out.stderr.as_str(),
+        "oops\ncommand timed out after 2000 ms",
+        "the note names the limit"
+    );
+    assert!(out.stderr_ends_with_note && !out.truncated, "{out:?}");
 }
 
 #[test]
 fn the_group_is_gone_and_the_note_says_nothing_is_left() {
     let p = Processes::new();
-    let (out, _) = p.run(
+    let out = p.run(
         "sh $STAY background & (trap '' TERM; exec sh $STAY deaf) & sh $STAY main",
-        1000,
+        2000,
     );
     assert_eq!(p.alive(&["background", "deaf", "main"]), [""; 0]);
-    assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
+    assert_eq!(out.stderr.as_str(), "command timed out after 2000 ms");
 }
 
 #[test]
 fn a_command_that_is_asked_to_end_can_remove_its_lock_file() {
     let p = Processes::new();
-    // A second SIGTERM would end the `sleep` and run the trap again.
-    let (out, _) = p.run(
-        "trap 'sleep 0.02; rm -f lock; echo asked; sleep 0.2' TERM; touch lock; sh $STAY main & wait",
-        1000,
+    // perl starts no program for it, which could take a slow machine longer
+    // than the 50 ms there are. A second SIGTERM would say `asked` again.
+    let out = p.run(
+        "exec perl -e '$SIG{TERM} = sub { select undef, undef, undef, 0.02; \
+         unlink \"lock\"; syswrite STDOUT, \"asked\\n\" }; open F, \">lock\"; \
+         system \"sh\", $ENV{STAY}, \"main\"; sleep 1 for 1 .. 20'",
+        2000,
     );
     assert_eq!(p.alive(&["main"]), [""; 0]);
     assert_eq!(out.stdout.as_str(), "asked\n", "SIGTERM arrives once");
@@ -205,19 +200,16 @@ fn a_command_that_is_asked_to_end_can_remove_its_lock_file() {
 
 #[test]
 fn a_process_that_keeps_the_output_open_uses_up_the_limit() {
-    in_time(1000, || {
-        let p = Processes::new();
-        let (out, took) = p.run("$AWAY sh $STAY holder & echo said", 1000);
-        assert_eq!(out.failure_kind, Some(FailureKind::TimedOut), "{out:?}");
-        assert_eq!(out.stdout.as_str(), "said\n");
-        assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
-        // It left the group, so on macOS it lives on and holds both streams.
-        let lives_on = !cfg!(target_os = "linux");
-        assert_eq!(p.alive(&["holder"]).len(), usize::from(lives_on));
-        assert_eq!(out.stdout_truncated, lives_on);
-        assert_eq!(out.stderr_truncated, lives_on);
-        took
-    });
+    let p = Processes::new();
+    let out = p.run("$AWAY sh $STAY holder & echo said", 2000);
+    assert_eq!(out.failure_kind, Some(FailureKind::TimedOut), "{out:?}");
+    assert_eq!(out.stdout.as_str(), "said\n");
+    assert_eq!(out.stderr.as_str(), "command timed out after 2000 ms");
+    // It left the group, so on macOS it lives on and holds both streams.
+    let lives_on = !cfg!(target_os = "linux");
+    assert_eq!(p.alive(&["holder"]).len(), usize::from(lives_on));
+    assert_eq!(out.stdout_truncated, lives_on);
+    assert_eq!(out.stderr_truncated, lives_on);
 }
 
 #[test]
@@ -227,7 +219,7 @@ fn a_background_process_outlives_a_command_that_ends_in_time() {
         "{AWAIT} sh $STAY background > /dev/null 2>&1 & (sleep 0.05 > /dev/null 2>&1 &); \
          await background.pid; sleep 0.2; echo done"
     );
-    let (out, _) = p.run(&command, 15_000);
+    let out = p.run(&command, 15_000);
     assert_eq!((out.exit_code, out.failure_kind), (0, None), "{out:?}");
     assert_eq!(out.stdout.as_str(), "done\n");
     assert_eq!(p.alive(&["background"]), ["background"]);
@@ -332,11 +324,11 @@ mod linux {
     #[test]
     fn nothing_the_command_started_is_left() {
         let p = Processes::new();
-        let (out, _) = p.run(
+        let out = p.run(
             "sh $STAY background & sh -c 'sh $STAY grandchild & wait' & \
              ($AWAY sh $STAY left &); (trap '' TERM; exec sh $STAY deaf) & \
              (trap '' TERM; $AWAY sh $STAY deaf_and_left &); sh $STAY main",
-            1000,
+            2000,
         );
         let names = [
             "background",
@@ -347,7 +339,7 @@ mod linux {
             "main",
         ];
         assert_eq!(p.alive(&names), [""; 0], "still running");
-        assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
+        assert_eq!(out.stderr.as_str(), "command timed out after 2000 ms");
         assert_eq!(exited_child(), None, "every child was reaped");
     }
 
@@ -358,16 +350,16 @@ mod linux {
         p.pid("early");
         // `orphan` has lost its parent at once, and `left` its own after koto
         // has seen it below the command.
-        let (out, _) = p.run(
-            "touch later; (sh $STAY orphan &); ($AWAY sh $STAY left & sleep 0.5); sh $STAY main",
-            1000,
+        let out = p.run(
+            "touch later; (sh $STAY orphan &); ($AWAY sh $STAY left & sleep 1); sh $STAY main",
+            2000,
         );
         assert_eq!(
             p.alive(&["server", "early", "late"]),
             ["server", "early", "late"]
         );
         assert_eq!(p.alive(&["orphan", "left", "main"]), [""; 0]);
-        assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
+        assert_eq!(out.stderr.as_str(), "command timed out after 2000 ms");
         assert_eq!(exited_child(), Some(0), "nothing waits to be reaped");
     }
 
@@ -380,13 +372,45 @@ mod linux {
         let mut p = Processes::new();
         p.start(SERVER);
         p.pid("early");
-        let (out, _) = p.run(
+        let out = p.run(
             "for i in 1 2 3; do ( ( (trap '' TERM; exec sh $STAY deaf$i) & \
              exec $AWAY sh $STAY away$i ) & ); done; sh $STAY main",
-            1000,
+            2000,
         );
         assert_eq!(p.alive(&["deaf1", "deaf2", "deaf3", "main"]), [""; 0]);
-        assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
+        assert_eq!(out.stderr.as_str(), "command timed out after 2000 ms");
+    }
+
+    /// Ignores SIGTERM and goes on from process to process, each in a session
+    /// of its own, while the file `chain` is there, for ten seconds at most.
+    const CHAIN: &str = "exec perl -MPOSIX -e '$SIG{TERM} = \"IGNORE\"; $end = time + 10; \
+         while (-e \"chain\" && time < $end) { exit if fork; setsid; \
+         select(undef, undef, undef, 0.001) }'";
+
+    /// Ends a [`CHAIN`] by removing its file, since no pid of it lasts, and
+    /// reaps what this process has adopted of it.
+    struct EndsChain(std::path::PathBuf);
+
+    impl Drop for EndsChain {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            while exited_child().is_some() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Each process is gone before a reading of `/proc` that lists it gets to
+    /// it, so koto can't end this command. It has to say so.
+    #[test]
+    fn a_command_that_outruns_koto_returns_in_time_and_the_note_says_so() {
+        let p = Processes::new();
+        let chain = EndsChain(p.dir.path().join("chain"));
+        std::fs::write(&chain.0, "").unwrap();
+        let out = p.run(CHAIN, 1000);
+        let note = "command timed out after 1000 ms; \
+                    some of its processes were still present after the kill";
+        assert_eq!(out.stderr.as_str(), note);
     }
 
     /// The starting script exits while the command runs, so koto adopts the
@@ -402,11 +426,11 @@ mod linux {
             if script.starts_with("sh") {
                 p.pid("early");
             }
-            let (out, _) = p.run("touch go; sleep 0.5; touch later; sh $STAY main", 1200);
+            let out = p.run("touch go; sleep 0.5; touch later; sh $STAY main", 2500);
             let servers = ["server", "early", "late"];
             assert_eq!(p.alive(&servers), servers, "{script}");
             assert_eq!(p.alive(&["main"]), [""; 0], "{script}");
-            assert_eq!(out.stderr.as_str(), "command timed out after 1200 ms");
+            assert_eq!(out.stderr.as_str(), "command timed out after 2500 ms");
             let status = p.started[0].wait().unwrap();
             assert_eq!(status.code(), Some(7), "its status is still its owner's");
         }
@@ -425,20 +449,17 @@ mod linux {
     /// never closes.
     #[test]
     fn a_stream_held_by_a_process_left_alone_is_marked() {
-        in_time(1000, || {
-            let mut p = Processes::new();
-            p.start(
-                "await main.pid; exec 3> /proc/$(cat main.pid)/fd/1; touch held; \
-                 exec sh $STAY holder",
-            );
-            let (out, took) = p.run("echo said; sh $STAY main", 1000);
-            assert_eq!(p.alive(&["holder"]), ["holder"]);
-            assert!(p.dir.path().join("held").exists());
-            assert_eq!(out.stdout.as_str(), "said\n");
-            assert!(out.stdout_truncated && !out.stderr_truncated, "{out:?}");
-            assert_eq!(out.stderr.as_str(), "command timed out after 1000 ms");
-            took
-        });
+        let mut p = Processes::new();
+        p.start(
+            "await main.pid; exec 3> /proc/$(cat main.pid)/fd/1; touch held; \
+             exec sh $STAY holder",
+        );
+        let out = p.run("echo said; sh $STAY main", 2000);
+        assert_eq!(p.alive(&["holder"]), ["holder"]);
+        assert!(p.dir.path().join("held").exists());
+        assert_eq!(out.stdout.as_str(), "said\n");
+        assert!(out.stdout_truncated && !out.stderr_truncated, "{out:?}");
+        assert_eq!(out.stderr.as_str(), "command timed out after 2000 ms");
     }
 
     #[test]

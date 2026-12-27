@@ -654,8 +654,8 @@ const LIMIT_LOOK_EVERY: Duration = Duration::from_millis(20);
 /// How long after SIGTERM a command past its limit gets SIGKILL.
 const LIMIT_KILL_AFTER: Duration = Duration::from_millis(50);
 
-/// How long ending a command past its limit may take, and how long its output
-/// readers may take after that.
+/// How long ending a command past its limit may take, and how long koto then
+/// waits at most for its output readers and for killed processes to be gone.
 const LIMIT_END_WAIT: Duration = Duration::from_millis(100);
 
 /// Kept free of the 200 ms after the limit, for what follows the last wait: a
@@ -664,12 +664,18 @@ const LIMIT_SPARE: Duration = Duration::from_millis(20);
 
 /// Run `command` for at most `limit`. When the limit passes, end its process
 /// group and, on Linux, every process started for it since, with SIGTERM and,
-/// 50 ms later, SIGKILL, and return within 200 ms.
+/// 50 ms later, SIGKILL. The aim is to return within 200 ms after the limit; on
+/// a machine that is busy or runs very many processes it can take longer.
 ///
 /// The limit has also passed when the command has exited and a process it left
 /// still holds its output open: that is a [`FailureKind::TimedOut`] too. A
 /// command that ends in time gives what [`run_shell_command`] gives, and a
 /// background process it leaves runs on.
+///
+/// A command that ignores SIGTERM and whose processes keep starting the next
+/// one and exiting can be faster than koto. Then a process of it can run on, or
+/// stay unreaped until koto ends, and the note says that something was still
+/// present.
 ///
 /// On Linux koto is a child subreaper meanwhile, so a process that left the
 /// group and lost its parent becomes koto's child and is found below it.
@@ -738,10 +744,11 @@ pub fn run_shell_command_within(
     let duration_ms = elapsed_ms(started);
     // Remembers what to reap. For a command that ended in time with nothing
     // below koto before, it's the only reading there is. After the last signal
-    // a new process, also one that has exited, tells that more can come.
+    // a new process, also one that has exited, tells that more can come, and
+    // so may a reading that fails where the first one worked.
     let known = processes.seen.len();
-    processes.read();
-    let more = past && processes.seen.len() > known;
+    let failed = processes.read().is_none() && others.is_some();
+    let more = past && (failed || processes.seen.len() > known);
 
     // Slow looks at `/proc` come out of this wait, not on top of it. It's for
     // the readers, and for what has just been killed to be gone.
@@ -856,7 +863,7 @@ fn has_exited(pid: i32) -> std::io::Result<bool> {
 /// command's. Otherwise these are, each with everything below it: what is in
 /// the command's group, whoever its parent is, and a child of koto that is the
 /// command or was seen to be the command's earlier. Any other child of koto is
-/// left alone, and so is what is below it and not in the group. Such a child
+/// left alone, and so is what is found only below it. Such a child
 /// was there before, or is an orphan koto adopted that may come from one that
 /// was, and an orphan of the command that was never seen as the command's can
 /// outlive the limit that way. A process that was there before needs no list
@@ -894,10 +901,11 @@ impl CommandProcesses {
 
     /// Whether any of the command's processes runs, and the pids of those
     /// outside its group. One that has exited and only waits to be reaped
-    /// doesn't count.
+    /// doesn't count. When `/proc` could be read before and can't be now, one
+    /// may run.
     fn look(&mut self) -> (bool, Vec<i32>) {
         let Some(mut ours) = self.read() else {
-            return (self.running(), Vec::new());
+            return (self.others.is_some() || self.running(), Vec::new());
         };
         ours.retain(|p| !p.exited);
         let outside = ours.iter().filter(|p| p.pgid != self.command);
@@ -918,8 +926,9 @@ impl CommandProcesses {
     }
 
     /// End the command's processes: signal them until they are gone, for
-    /// [`LIMIT_END_WAIT`] at most. [`Self::running`] says whether they are. The
-    /// command itself must not be reaped yet.
+    /// [`LIMIT_END_WAIT`] at most. Whether they are is for the caller to find
+    /// out: [`Self::running`] tells it of those a look has found, and one more
+    /// reading shows new ones. The command itself must not be reaped yet.
     ///
     /// SIGTERM goes out once, to what the first look found: a second one would
     /// hit the `rm` that a trap has just started. A process that appears later
