@@ -20,6 +20,8 @@ mod append;
 mod state_lock;
 mod tail_cut;
 
+#[cfg(test)]
+pub(crate) use append::full_disk;
 pub use append::{
     append_event, append_event_idempotent, append_event_idempotent_in, append_event_in,
     append_header, append_header_line, append_supersede_fence, fsync_wake_preconditions,
@@ -30,7 +32,7 @@ pub use append::{
 };
 pub(crate) use append::{
     append_event_tracked, append_event_tracked_held, cut_unfinished_line, has_unfinished_line,
-    hold_log_lock_blocking, rewrite_log_header, AppendFailed, CommitInfo, LogLeft,
+    hold_log_lock_blocking, rewrite_log_header, AppendFailed, CommitInfo, LogLeft, LogNotRead,
 };
 #[cfg(all(test, unix))]
 pub(crate) use append::{hold_append_lock, hold_append_lock_for};

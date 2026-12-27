@@ -4104,8 +4104,8 @@ fn run_command(app: App) -> Result<()> {
                     // An unfinished last line of the log is cut between the
                     // batch, whose push leaves it out, and the settle, which
                     // sends the log with the cut's mark. A cut that fails,
-                    // or that waits for the bucket's answer, doesn't keep
-                    // the whole lines from going up.
+                    // one that waits for the bucket's answer, and a log that
+                    // can't be read don't keep the rest from going up.
                     let owed_before = backend.owed(&name);
                     let was_open = backend.flush_window(&name);
                     let cut = match &was_open {
@@ -4124,16 +4124,25 @@ fn run_command(app: App) -> Result<()> {
                         .as_ref()
                         .err()
                         .and_then(|e| e.downcast_ref::<crate::session::cloud::TailNotCompared>());
-                    // The answer names an uncut line by itself, so a push
-                    // that failed too is the failure it reports.
+                    // The answer names an uncut line and an unreadable log
+                    // by itself, so a push that failed too is the failure it
+                    // reports.
+                    let stays = cut
+                        .as_ref()
+                        .err()
+                        .filter(|e| {
+                            not_compared.is_some()
+                                || e.is::<crate::engine::persistence::LogNotRead>()
+                        })
+                        .map(|e| e.to_string());
                     let failed = was_open
                         .as_ref()
                         .err()
-                        .or(cut.as_ref().err().filter(|_| not_compared.is_none()))
+                        .or(cut.as_ref().err().filter(|_| stays.is_none()))
                         .or(settled.as_ref().err());
                     if !left.is_empty() {
-                        let tail = match (&cut, not_compared) {
-                            (_, Some(e)) => write_contract::Tail::Stays(e.to_string()),
+                        let tail = match (&cut, stays) {
+                            (_, Some(why)) => write_contract::Tail::Stays(why),
                             (Ok(Some(cut)), _) => write_contract::Tail::Cut(*cut),
                             _ => write_contract::Tail::Whole,
                         };
@@ -4152,6 +4161,19 @@ fn run_command(app: App) -> Result<()> {
                     // imported elsewhere, say) is reported as it is.
                     let was_open = was_open?;
                     let cut = cut?;
+                    if let (Some(cut), Err(e)) = (cut, &settled) {
+                        // The cut stands, and nothing owed is left to name
+                        // it beside.
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "error": format!("{e:#}"),
+                                "command": "session flush",
+                                "tail_cut": cut,
+                            })
+                        );
+                        crate::exit::exit(report_own_error(e));
+                    }
                     settled?;
                     let pushed_cut =
                         cut.is_some() && matches!(backend, crate::session::Backend::Cloud(_));

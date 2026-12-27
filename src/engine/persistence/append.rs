@@ -311,6 +311,8 @@ struct StopsMidLine<'a> {
 
 impl Write for StopsMidLine<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        full_disk::refuse(self.file)?;
         let Some(at) = self.at.take() else {
             return self.file.write(buf);
         };
@@ -321,6 +323,36 @@ impl Write for StopsMidLine<'_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
+    }
+}
+
+/// A full disk, for a unit test: a refused write puts nothing in the log and
+/// still moves the log's modification time, as a full tmpfs does.
+#[cfg(test)]
+pub(crate) mod full_disk {
+    thread_local! {
+        static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Run `f` with every write of an event's line on this thread refused.
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> T {
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                FULL.with(|full| full.set(false));
+            }
+        }
+        FULL.with(|full| full.set(true));
+        let _over = Over;
+        f()
+    }
+
+    pub(super) fn refuse(log: &std::fs::File) -> std::io::Result<()> {
+        if !FULL.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        log.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
     }
 }
 
@@ -1261,9 +1293,41 @@ pub struct TailCut {
 }
 
 /// Whether the session log at `path` ends in an unfinished line that a write
-/// would cut off. Only a look: a writer may be about to finish that line.
-pub(crate) fn has_unfinished_line(path: &Path) -> bool {
-    std::fs::read(path).is_ok_and(|bytes| tail_cut::find(&bytes, path).is_some())
+/// would cut off. Only a look: a writer may be about to finish that line. A
+/// log that isn't there ends in none.
+pub(crate) fn has_unfinished_line(path: &Path) -> Result<bool, LogNotRead> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(tail_cut::find(&bytes, path).is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(LogNotRead {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// A session log that is there and can't be read, so how it ends is unknown.
+#[derive(Debug)]
+pub(crate) struct LogNotRead {
+    path: std::path::PathBuf,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for LogNotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to read the log {}: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for LogNotRead {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// Cut the unfinished last line off the session log at `path` and leave its

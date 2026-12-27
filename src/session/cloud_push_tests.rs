@@ -956,6 +956,70 @@ fn a_log_is_taken_back_only_when_it_holds_what_it_held() {
     assert!(!taken_back_since(&log, before), "another file is there");
 }
 
+/// An append the disk had no room for puts nothing in the log, whose
+/// modification time moves all the same. It is no write, so the command
+/// answers with the append's own error and not that a push is owed.
+#[test]
+fn an_append_refused_by_a_full_disk_is_not_a_write() {
+    use crate::engine::persistence::full_disk;
+    for deferred in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, _s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        let log = session.join(state_file_name("s"));
+        let (bytes, before) = (std::fs::read(&log).unwrap(), file_stamp(&log));
+        let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+        let e = full_disk::during(|| cloud.append_event("s", &rewound(), AT)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("failed to write event to"),
+            "{e:#}"
+        );
+        assert!(PushFailure::of(&e).is_none(), "{e:#}");
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        assert!(!unchanged_since(&log, before), "the time moved");
+        assert_eq!(
+            own_writes_for_test(&session),
+            (0, false),
+            "deferred: {deferred}"
+        );
+    }
+}
+
+/// The same for the event of a `koto context add`: the add leaves no mark of
+/// its own on the log, and one that was there before stays.
+#[test]
+fn an_add_refused_by_a_full_disk_leaves_no_mark_on_the_log() {
+    use crate::engine::persistence::full_disk;
+    let added = crate::engine::types::EventPayload::ContextAdded {
+        key: "a.md".into(),
+        hash: "0".repeat(64),
+        size: 1,
+        writer: None,
+    };
+    for owed_before in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, _s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        let log = session.join(state_file_name("s"));
+        if owed_before {
+            owed::mark(&session, OwedClass::StateLog).unwrap();
+        }
+        let mark = owed::pending(&session, OwedClass::StateLog);
+        assert_eq!(mark.is_some(), owed_before);
+        let (bytes, before) = (std::fs::read(&log).unwrap(), file_stamp(&log));
+        let e = full_disk::during(|| cloud.add_context_locked("s", &mut || Ok(()), &added, AT))
+            .unwrap_err();
+        assert!(e.is::<ContextEventFailed>(), "{e:#}");
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        assert!(!unchanged_since(&log, before), "the time moved");
+        assert_eq!(
+            owed::pending(&session, OwedClass::StateLog).is_some(),
+            owed_before,
+            "{e:#}"
+        );
+    }
+}
+
 /// A folder of keys is no key: neither a removal of it nor an add under its
 /// name changes anything, and no more does an add below a key.
 #[test]

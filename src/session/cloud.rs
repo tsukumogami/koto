@@ -6059,7 +6059,7 @@ impl CloudBackend {
         use crate::engine::persistence;
 
         let path = self.local.state_path(id);
-        if !persistence::has_unfinished_line(&path) {
+        if !persistence::has_unfinished_line(&path)? {
             return Ok(None);
         }
         self.refuse_if_read_only(&format!("cutting the log of '{}'", id))?;
@@ -6078,7 +6078,7 @@ impl CloudBackend {
         let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;
         // Its writer may have finished the line by now, or the pull brought
         // it whole.
-        if !persistence::has_unfinished_line(&path) {
+        if !persistence::has_unfinished_line(&path)? {
             return Ok(None);
         }
         // Another process opened a batch since the flush closed the last

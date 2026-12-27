@@ -263,7 +263,7 @@ impl LocalBackend {
     ) -> anyhow::Result<Option<persistence::TailCut>> {
         check_session_name(id)?;
         let path = self.state_path(id);
-        if !persistence::has_unfinished_line(&path) {
+        if !persistence::has_unfinished_line(&path)? {
             return Ok(None);
         }
         let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;

@@ -807,3 +807,97 @@ fn a_flush_whose_cut_fails_owes_nothing_new() {
     assert_same_log(&s.log(), &torn, &describe(&out));
     assert!(!s.log_is_owed(), "{}", describe(&out));
 }
+
+/// The disk has room for the note that the log is owed, and none for the
+/// log's shorter copy: the log stays as it was, and it is owed no more than
+/// before.
+#[test]
+fn a_flush_whose_cut_finds_no_room_owes_nothing_new() {
+    for owed_before in [false, true] {
+        let s = Session::new(true);
+        if owed_before {
+            let dir = Fixture::session_dir_on(&s.f.host, "s");
+            koto::session::owed::mark(&dir, OwedClass::StateLog).unwrap();
+        }
+        s.end_in(HALF);
+        let torn = s.log();
+        let out = s.koto_with_room(&["session", "flush", "s"], torn.len() as u64 / 2);
+        assert!(!out.status.success(), "{}", describe(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(said.contains("the log is as it was"), "{said}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("tail_cut"));
+        assert_same_log(&s.log(), &torn, &describe(&out));
+        assert_eq!(s.log_is_owed(), owed_before, "{}", describe(&out));
+    }
+}
+
+fn chmod_log(s: &Session, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(s.log_path(), PermissionsExt::from_mode(mode)).unwrap();
+}
+
+/// A log that can't be read may end in anything, so a flush doesn't answer
+/// that all is well. A session with no log at all has nothing to look at.
+#[test]
+fn a_flush_of_a_log_that_can_not_be_read_fails() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        s.end_in(HALF);
+        let torn = s.log();
+        chmod_log(&s, 0o000);
+        let out = s.koto(&["session", "flush", "s"]);
+        chmod_log(&s, 0o600);
+        assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(said.contains("failed to read the log"), "{said}");
+        assert_same_log(&s.log(), &torn, &describe(&out));
+
+        std::fs::remove_file(s.log_path()).unwrap();
+        let out = s.ok(&["session", "flush", "s"]);
+        assert_eq!(only_object(&out)["flushed"], false, "{}", describe(&out));
+    }
+}
+
+/// The rest of what the session owes goes up all the same, and what then
+/// stays owed is named with the log.
+#[test]
+fn a_flush_pushes_the_rest_beside_a_log_that_can_not_be_read() {
+    let s = Session::new(true);
+    s.f.s3.fail_all(503);
+    assert_eq!(s.koto(ADD).status.code(), Some(3));
+    s.f.s3.clear_faults();
+    let note = s.f.key("s", "ctx/note.md");
+    assert!(s.f.s3.object(&note).is_none());
+    chmod_log(&s, 0o000);
+    let out = s.koto(&["session", "flush", "s"]);
+    chmod_log(&s, 0o600);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let answer = only_object(&out);
+    assert_eq!(answer["code"], "push_owed", "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("failed to read the log"), "{error}");
+    assert!(s.log_is_owed());
+    assert!(s.f.s3.object(&note).is_some(), "{}", describe(&out));
+}
+
+/// Another flush pushes the log, mark included, before this one gets to it,
+/// and this one's push then fails with nothing left owed. Its error still
+/// says what it cut.
+#[test]
+fn a_flush_that_fails_with_nothing_owed_names_its_cut() {
+    let s = Session::new(true);
+    let last = lines(&s.log()).last().unwrap()["seq"].clone();
+    s.end_in(HALF);
+    let first = s.spawn_held(&["session", "flush", "s"], "KOTO_TEST_PUSH_HOLD");
+    s.ok(&["session", "flush", "s"]);
+    assert!(!s.log_is_owed());
+    chmod_log(&s, 0o000);
+    let out = first.go_on();
+    chmod_log(&s, 0o600);
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    let answer = only_object(&out);
+    assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+    assert_eq!(answer["tail_cut"]["bytes"], HALF.len(), "{answer}");
+    assert!(answer["error"].is_string(), "{answer}");
+    assert!(!s.log_is_owed(), "{}", describe(&out));
+}

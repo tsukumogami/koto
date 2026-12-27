@@ -676,7 +676,8 @@ pub(super) enum Tail {
     Whole,
     /// It was cut, which stands whatever came of the push.
     Cut(crate::engine::persistence::TailCut),
-    /// It is still there, for the reason given.
+    /// It is still there, or the log can't be read to tell, for the reason
+    /// given.
     Stays(String),
 }
 
