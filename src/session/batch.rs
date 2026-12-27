@@ -29,7 +29,11 @@
 //! The journal lives in the session's local directory, because the writers
 //! are separate processes:
 //!
-//! - `cloud-batch.jsonl`: one line per deferred context write, in order.
+//! - `cloud-batch.jsonl`: one line per deferred context write, in order,
+//!   recorded before the write is made; one that fails takes its line back.
+//!   A removal that isn't deferred adds a line too, when the batch wrote the
+//!   key and couldn't be flushed first. Half a line, which a stopped writer
+//!   left, is passed over.
 //!   Its presence means a batch is open: the session's local copy holds
 //!   writes the bucket lacks. A batch with only event appends is an empty
 //!   file.
@@ -123,7 +127,8 @@ pub fn in_window_of(session: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
-    /// The key was written locally; its content and the manifest are due.
+    /// The key is written locally; its content and the manifest are due,
+    /// once this host has the key ([`Pending::wrote`]).
     Add { key: String },
     /// The key was removed locally; its object is due for deletion.
     Remove { key: String },
@@ -264,7 +269,8 @@ impl Journal {
             .with_context(|| format!("writing {}", path.display()))
             .and_then(|()| sync_file(&file, &path));
         if let Err(e) = written {
-            // Best-effort: a reader and the next write pass over it anyway.
+            // Best-effort: a reader and the next write pass over half a line
+            // anyway, and a whole one costs a push of the copy held here.
             let _ = file.set_len(whole as u64);
             return Err(e);
         }

@@ -1304,9 +1304,10 @@ pub fn write_user_toml_value(path: &Path, value: &toml::Value) -> Result<()> {
 /// A file whose directory takes no new file, or that can't be renamed over
 /// (one mounted on its own), is written in place, since it could be written
 /// before. So is one another user owns, which keeps its owner that way: a
-/// `sudo koto config set` must not leave a user's config to root. Running
-/// out of room is never answered that way: it would cut the file short. The
-/// file keeps its group, and one made read-only is refused, as before.
+/// `sudo koto config set` must not leave a user's config to root. Finding
+/// no room beside the file is never answered that way: it would cut the
+/// file short. The file keeps its group. With [`FileMode::Keep`], one made
+/// read-only is refused; [`FileMode::Private`] sets the mode anyway.
 pub(super) fn write_config_file(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
     let real = follow_links(path)?;
     let Ok(held) = fs::metadata(&real) else {
@@ -1337,7 +1338,13 @@ fn replace_beside(real: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<
     #[cfg(unix)]
     if let Ok(held) = fs::metadata(real) {
         use std::os::unix::fs::MetadataExt;
-        std::os::unix::fs::chown(&tmp, None, Some(held.gid()))?;
+        let group = Some(held.gid());
+        if group != Some(fs::metadata(&tmp)?.gid())
+            && std::os::unix::fs::chown(&tmp, None, group).is_err()
+        {
+            // Whatever the reason, writing in place keeps the group.
+            return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        }
     }
     staged.publish()
 }

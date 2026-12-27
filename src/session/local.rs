@@ -989,8 +989,9 @@ impl LocalBackend {
     /// `publish` to put in its place. Under the manifest lock, like
     /// [`stage_manifest`](Self::stage_manifest).
     ///
-    /// The one flush of a context write is here, and it is meant to stay the
-    /// only one. Without it a power loss could leave the key empty under its
+    /// The one flush among the content, the manifest and their renames is
+    /// here, and it is meant to stay the only one (the session's log and a
+    /// batch's journal flush their own lines). Without it a power loss could leave the key empty under its
     /// name. The manifest and the two renames aren't flushed: the worst a
     /// power loss does there is bring the old value back whole, or cost the
     /// manifest, as it always could. Flushing those too made a small add
@@ -1281,6 +1282,15 @@ impl LocalBackend {
 }
 
 impl LocalBackend {
+    /// `e` as the failure of a write of `key` that stored nothing.
+    pub(crate) fn not_stored(&self, session: &str, key: &str, e: anyhow::Error) -> anyhow::Error {
+        ContentNotStored {
+            path: self.content_path(session, key),
+            cause: format!("{e:#}"),
+        }
+        .into()
+    }
+
     /// Write `content` under `key`, recording `writer` in the manifest. The
     /// agent writer is refused the reserved `koto/` area before anything is
     /// written.
@@ -1349,11 +1359,7 @@ impl LocalBackend {
             if stored.get() || e.is::<crate::session::id_check::SessionIdChanged>() {
                 return e;
             }
-            ContentNotStored {
-                path: content_path.clone(),
-                cause: format!("{e:#}"),
-            }
-            .into()
+            self.not_stored(session, key, e)
         })?;
         self.home_wake.stored(session, key, content, writer);
         Ok(())

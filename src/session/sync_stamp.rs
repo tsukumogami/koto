@@ -83,7 +83,8 @@ pub const OWED_LOCK_FILE: &str = "cloud-ctx-owed.lock";
 /// The context keys this host holds whose object the bucket hasn't
 /// confirmed, each with the SHA-256 of the bytes owed. A key is marked
 /// before its local write on a push that goes up at once, and cleared once
-/// the bucket confirms that very copy, so neither a push from another
+/// the bucket confirms that very copy or the write fails with nothing
+/// stored ([`take_back_owed`]), so neither a push from another
 /// process between the write and the upload nor a process stopped during
 /// the upload can send a manifest naming an object the bucket lacks.
 ///
@@ -141,7 +142,9 @@ pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<Str
 /// changed nothing: the key is owed as it was `before`, or not at all. An
 /// entry for another hash, which another writer made since, stays. One for
 /// the same hash can't be told apart, so the caller holds the session's
-/// version lock from the mark to here, as every context add does.
+/// version lock from the mark to here, as every context add does. A resolve
+/// marks a key whose upload failed without that lock; it fails then, naming
+/// the key, and stays to be run again.
 pub fn take_back_owed(
     dir: &Path,
     key: &str,

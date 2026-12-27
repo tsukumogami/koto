@@ -1,6 +1,7 @@
-//! Filesystem primitives shared by the two stores that create a file
-//! exactly once, and the private-directory helpers the request store and
-//! the wake signal both use.
+//! Filesystem primitives: creating a file exactly once, which two stores
+//! share; replacing one whole or not at all ([`stage`]), which context
+//! values, manifests, logs and config files go through; and the
+//! private-directory helpers the request store and the wake signal both use.
 //!
 //! # Why this module is neutral
 //!

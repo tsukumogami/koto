@@ -724,6 +724,25 @@ fn a_windows_failed_add_never_sends_the_older_copy_here() {
     assert_eq!(shown(f.bucket_value("k.md")), "another host's value");
 }
 
+/// An add in a window that has no room for its line in the window's journal
+/// stops there, and answers as one that has none for its content.
+#[test]
+fn a_windows_add_without_room_for_its_journal_gives_its_own_error() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    let journal = f.session_dir().join(koto::session::batch::JOURNAL_FILE);
+    let line = "{\"op\":\"add\",\"key\":\"k.md\"}\n";
+    std::fs::write(&journal, line.repeat(ROOM as usize / line.len() + 1)).unwrap();
+    std::fs::write(f.host.ws.join("small.txt"), "small and new").unwrap();
+    let out = f.stopped(
+        Stop::NoRoom,
+        &["context", "add", "s", "k.md", "--from-file", "small.txt"],
+        &[("KOTO_WRITE_WINDOW", "s")],
+    );
+    assert_own_error(&out);
+    assert_eq!(shown(f.get("k.md")), OLD);
+}
+
 /// A key a window added and a later command removed, while the window's
 /// writes couldn't be pushed, is gone from the bucket after the flush.
 #[test]
@@ -827,7 +846,7 @@ fn a_removal_without_room_for_the_manifest_changes_nothing() {
     assert_eq!(f.temporary_files(), Vec::<PathBuf>::new());
 }
 
-/// A failed add counts no write:the version record, which the next command
+/// A failed add counts no write: the version record, which the next command
 /// compares with the bucket's, is as it was.
 #[test]
 fn a_failed_add_counts_no_write() {

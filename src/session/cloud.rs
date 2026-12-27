@@ -5234,13 +5234,9 @@ impl CloudBackend {
     /// host's base is a conflict whether or not this host moved since: a
     /// push would write over what it lacks. A host with no local record
     /// takes the bucket's as its base.
-    pub fn check_and_increment_version(&self, id: &str) -> anyhow::Result<()> {
-        self.count_version(id, &mut WriteMarks::default())
-    }
-
-    /// [`CloudBackend::check_and_increment_version`], noting in `marks` what
-    /// it changed here, for a write that fails to take back
-    /// ([`CloudBackend::take_back_marks`]).
+    ///
+    /// `marks` notes what it changed here, for a write that fails to take
+    /// back ([`CloudBackend::take_back_marks`]).
     fn count_version(&self, id: &str, marks: &mut WriteMarks) -> anyhow::Result<()> {
         use crate::session::version::{
             check_sync, conflict_message, get_or_create_machine_id, SessionVersion, SyncCheck,
@@ -5402,7 +5398,7 @@ impl CloudBackend {
     /// The version check before a write: a conflict, a bucket ahead of this
     /// host, or a version lock held past its wait refuses the write before
     /// it lands. A bucket whose record can't be read keeps the write here
-    /// with nothing sent ([`CloudBackend::check_and_increment_version`]).
+    /// with nothing sent ([`CloudBackend::count_version`]).
     /// Anything else that stops the check (the local record unreadable,
     /// say) is a warning and the write goes on.
     fn version_guard(&self, id: &str) -> anyhow::Result<()> {
@@ -6176,10 +6172,12 @@ impl CloudBackend {
     }
 
     /// Record a removal of `key` that isn't deferred in a batch that
-    /// couldn't be flushed before it. Without that line the batch's flush
-    /// would take a key it added for an add that was never made, and leave
-    /// its object in the bucket. A removal that is refused after this costs
-    /// nothing: the flush sends a key that is still here.
+    /// couldn't be flushed before it, when the batch wrote `key`. Without
+    /// that line its flush would take the key for an add that was never
+    /// made, and leave the object in the bucket. A key the batch didn't
+    /// write isn't its flush's business, and gets no line. If the removal is
+    /// refused after this, the key is still here, and the flush sends it as
+    /// it would have without the line.
     fn note_removal_in_open_batch(&self, id: &str, key: &str) -> anyhow::Result<()> {
         let journal = self.journal(id);
         if !journal.is_open() {
@@ -6189,7 +6187,8 @@ impl CloudBackend {
             return Ok(());
         };
         // Another process may have flushed it while this one waited.
-        if journal.is_open() {
+        let listed = self.local.read_manifest(id)?.keys.contains_key(key);
+        if journal.pending()?.is_some_and(|p| p.wrote(key, listed)) {
             journal.record(
                 &lock,
                 &batch::Op::Remove {
@@ -7949,12 +7948,8 @@ impl CloudBackend {
         if is_pin_record_key(key) {
             return Ok(());
         }
-        let not_stored = |e: anyhow::Error| match content {
-            Some(_) => crate::session::local::ContentNotStored {
-                path: self.local.session_dir(session).join("ctx").join(key),
-                cause: format!("{e:#}"),
-            }
-            .into(),
+        let not_stored = |e| match content {
+            Some(_) => self.local.not_stored(session, key, e),
             None => e,
         };
         self.mark_owed_before_write(session, key, content, marks)
@@ -8020,12 +8015,14 @@ impl CloudBackend {
                 let Some((journal, lock)) = self.open_batch(session)? else {
                     return Ok(false);
                 };
-                let line = journal.record(
-                    &lock,
-                    &batch::Op::Add {
-                        key: key.to_string(),
-                    },
-                )?;
+                let line = journal
+                    .record(
+                        &lock,
+                        &batch::Op::Add {
+                            key: key.to_string(),
+                        },
+                    )
+                    .map_err(|e| self.local.not_stored(session, key, e))?;
                 if let Err(e) = write() {
                     // The flush would send the older copy here, over one
                     // another host may have put there since.
@@ -8058,7 +8055,8 @@ impl CloudBackend {
         if let Err(e) = written {
             // Nothing of the write is here, so nothing of it is owed. Any
             // other failure can have left the new content in place, which
-            // the marks then stand for.
+            // the marks then stand for, or found another session's directory
+            // under the name, whose records aren't this write's to change.
             if e.is::<crate::session::local::ContentNotStored>() {
                 self.take_back_marks(session, key, &marks);
             }
