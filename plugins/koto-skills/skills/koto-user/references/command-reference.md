@@ -1664,6 +1664,8 @@ Per-child `action` values:
 
 When the bucket holds an object for the session whose name can't be a file name here (`..`, `.`, an empty part, an absolute path, or one of koto's own names in another letter case, such as `Koto/`), `--keep remote` exits non-zero naming the session and the object, and writes nothing. koto makes no such names: report it, and run the resolve again once the object is gone from the bucket. `koto session import` and `koto session replace` refuse the same way.
 
+`--keep remote` also writes nothing when a context key changed on this host while the bucket was being read (`nothing was written`). Running the resolve again replaces that change with the bucket's copy too, so save the key's value first if it's needed.
+
 ## koto session flush
 
 ```
@@ -1697,6 +1699,8 @@ Keys are hierarchical path strings (e.g., `scope.md`, `research/r1/lead.md`). Ke
 **Keys under `koto/` are reserved.** koto writes its own records there (the dispatched-by and adopted-by links of `koto session link`, the continues link of `koto init --continues --supersede`, the held-by links `KOTO_ANCHOR` records, and an anchor's observed marker). `context add` and `context remove` refuse any key whose first component is `koto`, in any case (`KOTO/...` too), with exit 2 and an error naming the prefix, and change nothing. `context get`, `exists` and `list` read them like any other key. `context add` also refuses `workflows/publish-location` and `workflows/publish-explicit` in any other letter case (`Workflows/Publish-Location`), since a disk that ignores case would take one for the other; the error names the key koto keeps.
 
 No stdout on success. Exit 2 with `workflow '<session>' not found` if the session has no state log, and nothing is stored. That covers a name that was never initialized, a session that finished and was cleaned up, a child moved by its parent's `koto rewind`, and a batch child that is still `pending` or `blocked`. To give a batch child input before it starts, put it in the task entry's `vars`, or store it on the parent and read it from the child with `koto context get <parent> <key>`. Exit 3 on infrastructure errors, including a state log that exists but has no header.
+
+A value is stored whole or not at all. An add that is killed, or that finds no room on the disk, leaves the key's old value in place, or the key absent, and no part of the new value reaches the bucket. An add that failed this way exits 3 with an `error` starting `failed to write content file` and ending with the cause: when that's a full disk, make room, then run the same add again. There's nothing to flush for it.
 
 Under the cloud backend, an add made outside a tick or write window uploads the key's object before the manifest. koto asks the bucket up to twice and, when the last failure could still have stored it, reads the object back. When the bucket doesn't confirm it, the add exits 3 with an error naming the key. The content stays on this host, the add logs no `context_added` event, and the bucket's manifest leaves the key out until a later push of the session uploads it. Run the add again once the bucket answers.
 

@@ -216,12 +216,25 @@ fn fresh_mark() -> u64 {
 /// ([`crate::session::sync_stamp::mark_owed`]); marking the class here
 /// records nothing.
 pub fn mark(dir: &Path, class: OwedClass) -> anyhow::Result<()> {
+    mark_new(dir, class).map(|_| ())
+}
+
+/// [`mark`], returning the mark it made when `class` wasn't owed before, for
+/// a write that fails to take back with [`confirm`]: that leaves a mark
+/// another writer set after this one. `None` when the class was owed
+/// already, which a failed write changes nothing about.
+pub fn mark_new(dir: &Path, class: OwedClass) -> anyhow::Result<Option<u64>> {
     if class == OwedClass::Context {
-        return Ok(());
+        return Ok(None);
     }
+    let mut made = None;
     change(dir, |record| {
-        record.owed.insert(class, fresh_mark());
-    })
+        let mark = fresh_mark();
+        if record.owed.insert(class, mark).is_none() {
+            made = Some(mark);
+        }
+    })?;
+    Ok(made)
 }
 
 /// [`mark`] after a push that failed, which has its own error to report: a
