@@ -2718,10 +2718,12 @@ impl CloudBackend {
     /// - A copy that can't be fetched fails the push with an error that says
     ///   so, since nothing is known about how the two logs stand.
     ///
+    /// Only the copy's whole lines count, whatever part of an event it ends
+    /// in.
+    ///
     /// After [`STATE_PUT_TRIES`] refused PUTs whose copies never diverged, a
-    /// last copy with the same header and events as `data` ends the push as
-    /// done; otherwise it fails as [`PushReason::Unreachable`] and stays
-    /// owed.
+    /// last copy that is `data` byte for byte ends the push as done; otherwise
+    /// it fails as [`PushReason::Unreachable`] and stays owed.
     ///
     /// `stamped` is the state ETag this host had recorded synced. A caller
     /// that reads the local log reads the stamp first: read after the bytes, a stamp another process on this host
@@ -2761,9 +2763,12 @@ impl CloudBackend {
         let mut tries = 1;
         while sent.as_ref().is_err_and(is_precondition_failed) {
             // The copy moved, or appeared, since this host last saw it.
-            let current = self.fetch_state_with_etag(&key)?;
+            let current = self
+                .fetch_state_with_etag(&key)?
+                .map(|(remote, etag)| (whole_lines(remote), etag));
             let last = tries == STATE_PUT_TRIES;
-            if let Some((remote, _)) = &current {
+            if let Some((copy, _)) = &current {
+                let remote = &copy.data;
                 // The push holds every event the copy has: more of them, or
                 // the same under a header this host rewrote. Another
                 // session's copy under the name (a re-created session) is
@@ -2772,7 +2777,7 @@ impl CloudBackend {
                 // session written over.
                 let order = state_log::compare(data, remote);
                 if order == state_log::LogOrder::RemoteExtends
-                    || (last && order == state_log::LogOrder::Same)
+                    || (last && order == state_log::LogOrder::Same && !copy.left_out)
                 {
                     // The bucket already holds every event of this push,
                     // most often with more after them: another process
@@ -3726,8 +3731,13 @@ impl CloudBackend {
         // lock: an append landing after the comparison read the log would
         // otherwise be dropped by the replacement (koto#239). The copy goes
         // in by temp file and rename, so no reader finds the log truncated.
+        // Only whole lines count on either side: a part of an event the
+        // bucket's copy ends in never comes here.
+        let remote = whole_lines(response.bytes().to_vec()).data;
         let replace = || {
-            refuse_cross_import_pull(id, &state_path, response.bytes())?;
+            refuse_cross_import_pull(id, &state_path, &remote)?;
+            let mut pulled = remote.clone();
+            let mut replaced = None;
             // The fetched copy replaces the local log only when it holds
             // every local event (koto#477). Another directory's copy, or
             // one pushed before this host's last append went up, may lack
@@ -3736,7 +3746,9 @@ impl CloudBackend {
             // copy that holds events the local log lacks as well refuses
             // rather than drop either side.
             if let Ok(local) = std::fs::read(&state_path) {
-                let keep_local = match state_log::compare(&local, response.bytes()) {
+                let whole = whole_lines(local.clone()).data;
+                let order = state_log::compare(&whole, &remote);
+                let keep_local = match order {
                     state_log::LogOrder::Same
                     | state_log::LogOrder::RemoteExtends
                     | state_log::LogOrder::Unrelated => false,
@@ -3744,7 +3756,7 @@ impl CloudBackend {
                     // bucket's header is newer only when the local file
                     // is still what this host last synced under this key.
                     state_log::LogOrder::HeaderOnly => {
-                        !self.stamp(id).is_some_and(|s| s.matches(&local))
+                        !self.stamp(id).is_some_and(|s| s.matches(&whole))
                     }
                     state_log::LogOrder::LocalExtends => true,
                     state_log::LogOrder::Diverged => {
@@ -3752,25 +3764,38 @@ impl CloudBackend {
                             id,
                             &key,
                             "the pull was refused",
-                            &local,
-                            response.bytes(),
+                            &whole,
+                            &remote,
                         ))
                     }
                 };
                 if keep_local {
-                    self.record_synced(id, Some(&remote_etag), response.bytes(), false);
+                    self.record_synced(id, Some(&remote_etag), &remote, false);
                     return Ok(());
                 }
+                // Over the same events, an unfinished line here stays: the
+                // next write cuts it and records the cut.
+                if matches!(
+                    order,
+                    state_log::LogOrder::Same | state_log::LogOrder::HeaderOnly
+                ) {
+                    pulled.extend_from_slice(&local[whole.len()..]);
+                }
+                replaced = Some((local, whole));
             }
-            crate::engine::persistence::replace_log_bytes(&state_path, response.bytes())
-                .with_context(|| {
+            crate::engine::persistence::replace_log_bytes(&state_path, &pulled).with_context(
+                || {
                     format!(
                         "cloud sync: failed to write the pulled state of session '{}' to {}",
                         id,
                         state_path.display()
                     )
-                })?;
-            self.record_synced(id, Some(&remote_etag), response.bytes(), false);
+                },
+            )?;
+            if let Some((local, whole)) = replaced {
+                say_lost_part(id, &local, &whole, &remote);
+            }
+            self.record_synced(id, Some(&remote_etag), &remote, false);
             Ok(())
         };
         // A host that never held the session has no directory for it yet,
@@ -6663,6 +6688,11 @@ impl CloudBackend {
     /// * `"accept-local"` — push local over remote.
     /// * `"skip"` — return `ChildResolution::Skipped` without touching
     ///   either side.
+    ///
+    /// Only the whole lines of both logs count. A part of an event that the
+    /// bucket's copy ends in never comes here, and `auto` pushes over a copy
+    /// that lacks nothing else. One that the log here ends in stays for the
+    /// next write to cut, unless the bucket's copy replaces the log.
     pub fn reconcile_child(&self, id: &str, policy: &str) -> ChildResolution {
         let local = self.read_local_state_bytes(id);
 
@@ -6685,7 +6715,16 @@ impl CloudBackend {
                 };
             }
         };
-        let decision = Self::classify_reconciliation(local.as_deref(), remote.as_deref(), policy);
+        let whole = local.clone().map(|log| whole_lines(log).data);
+        let remote = remote.map(whole_lines);
+        let mut decision = Self::classify_reconciliation(
+            whole.as_deref(),
+            remote.as_ref().map(|copy| copy.data.as_slice()),
+            policy,
+        );
+        if decision == ChildResolution::Identical && remote.as_ref().is_some_and(|r| r.left_out) {
+            decision = ChildResolution::AcceptedLocal;
+        }
 
         // Execute the classified action. `classify_reconciliation`
         // returned the *intent*; this block performs the matching I/O.
@@ -6697,8 +6736,13 @@ impl CloudBackend {
             | ChildResolution::Conflict
             | ChildResolution::Errored { .. } => decision,
             ChildResolution::AcceptedRemote => match remote {
-                Some(bytes) => match self.write_local_state_bytes(id, &bytes) {
-                    Ok(()) => ChildResolution::AcceptedRemote,
+                Some(copy) => match self.write_local_state_bytes(id, &copy.data) {
+                    Ok(()) => {
+                        if let (Some(local), Some(whole)) = (&local, &whole) {
+                            say_lost_part(id, local, whole, &copy.data);
+                        }
+                        ChildResolution::AcceptedRemote
+                    }
                     Err(e) => ChildResolution::Errored {
                         message: format!("failed to write local state: {}", e),
                     },
@@ -6926,6 +6970,8 @@ impl CloudBackend {
     /// a copy that reads as the bucket's while missing part of it, and the
     /// resolve that follows would record it settled. A context write made
     /// here during the fetch refuses the pull too, with nothing written.
+    ///
+    /// Of the bucket's log, only the whole lines come.
     fn force_pull_session(&self, id: &str) -> anyhow::Result<()> {
         let session_dir = self.local.session_dir(id);
         let manifest_before = self.local.manifest_bytes(id)?;
@@ -6933,7 +6979,9 @@ impl CloudBackend {
 
         let state_key = self.state_key(id);
         let state: Option<Vec<u8>> = match self.bucket.get_object(&state_key) {
-            Ok(response) if response.status_code() == 200 => Some(response.bytes().to_vec()),
+            Ok(response) if response.status_code() == 200 => {
+                Some(whole_lines(response.bytes().to_vec()).data)
+            }
             Ok(response) if response.status_code() == 404 => None,
             Err(e) if is_not_found(&e) => None,
             Ok(_) | Err(_) => {
@@ -7059,6 +7107,19 @@ impl CloudBackend {
                 None => Ok(()),
             }
         })
+    }
+}
+
+/// Say on stderr that the log of `id` here, `local` with the whole lines
+/// `whole`, ended in a part of an event that the bucket's copy `remote` doesn't
+/// have, when that copy replaces it. Nothing of its content is printed.
+fn say_lost_part(id: &str, local: &[u8], whole: &[u8], remote: &[u8]) {
+    if let Some((bytes, after)) = state_log::lost_part(local, whole, remote) {
+        eprintln!(
+            "warning: the log of session '{id}' on this host ended in an unfinished line, \
+             {bytes} bytes after event {after}, which the bucket's copy doesn't have; that copy \
+             holds more events and replaced the log"
+        );
     }
 }
 

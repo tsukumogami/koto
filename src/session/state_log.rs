@@ -74,6 +74,27 @@ pub fn compare(local: &[u8], remote: &[u8]) -> LogOrder {
     }
 }
 
+/// The part of an event that `local` ends in after its whole lines `whole`,
+/// when `remote`, which holds every event of `whole` and more, doesn't go on
+/// with it: how many bytes it has, and the seq of the event before it (0 when
+/// there is none). A part the next event of `remote` starts with isn't lost
+/// when that copy replaces the log.
+pub fn lost_part(local: &[u8], whole: &[u8], remote: &[u8]) -> Option<(usize, u64)> {
+    let part = local.strip_prefix(whole)?;
+    let (_, events) = split(whole);
+    let next = split(remote).1.strip_prefix(events)?;
+    if next.trim_ascii_start().starts_with(part.trim_ascii_start()) {
+        return None;
+    }
+    let last_line = events.trim_ascii_end().rsplit(|&b| b == b'\n').next()?;
+    let after = serde_json::Deserializer::from_slice(last_line)
+        .into_iter::<serde_json::Value>()
+        .map_while(Result::ok)
+        .last()
+        .and_then(|e| e.get("seq").and_then(serde_json::Value::as_u64));
+    Some((part.len(), after.unwrap_or(0)))
+}
+
 /// A log's length in bytes and events, and its last event's seq.
 fn describe(log: &[u8]) -> String {
     let (_, events) = split(log);
@@ -147,6 +168,32 @@ mod tests {
         assert_eq!(
             compare(&log(&[a, E1]), &log(&[H1, E1, E2])),
             LogOrder::RemoteExtends
+        );
+    }
+
+    #[test]
+    fn a_part_the_other_copy_goes_on_with_is_not_lost() {
+        let whole = log(&[H1, E1]);
+        let more = log(&[H2, E1, E2]);
+        let with = |part: &str| log(&[H1, E1, part]);
+        assert_eq!(lost_part(&with(&E2[..9]), &whole, &more), None);
+        assert_eq!(lost_part(&whole, &whole, &more), None);
+        assert_eq!(
+            lost_part(&with(r#"{"seq":2,"type":"z"#), &whole, &more),
+            Some((18, 1))
+        );
+        // Before the first event, and after two events on one line.
+        let header = log(&[H1]);
+        assert_eq!(
+            lost_part(&log(&[H1, "{\"seq\":7"]), &header, &whole),
+            Some((8, 0))
+        );
+        let merged = [H1, E1.trim_end(), E2.trim_end()].concat();
+        let longer = [&merged, "\n", E1].concat();
+        let torn = [&merged, "{\"seq\":3"].concat();
+        assert_eq!(
+            lost_part(torn.as_bytes(), merged.as_bytes(), longer.as_bytes()),
+            Some((8, 2))
         );
     }
 

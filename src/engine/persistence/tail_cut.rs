@@ -58,7 +58,7 @@ pub(super) fn find(log: &[u8], path: &Path) -> Option<Unfinished> {
     })
 }
 
-/// What a push sends of a session log, as [`whole_lines`] read it.
+/// The whole lines of a session log, as [`whole_lines`] read it.
 pub(crate) struct WholeLines {
     pub data: Vec<u8>,
     /// Whether the log has part of an event after them.
@@ -66,8 +66,9 @@ pub(crate) struct WholeLines {
 }
 
 /// The session log whose bytes are `log`, without the part of an event it may
-/// end in: what a push sends. The part belongs to a writer that was killed, or
-/// to one that is still at it and pushes its line itself.
+/// end in: what a push sends, and what counts of a copy the bucket holds. The
+/// part belongs to a writer that was killed, or to one that is still at it and
+/// pushes its line itself.
 ///
 /// The result is a prefix of `log`, byte for byte. A last event that lacks
 /// only its newline stays in it, and so do several with none between them. A

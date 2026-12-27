@@ -400,3 +400,107 @@ fn a_resolve_to_the_local_copy_leaves_an_unfinished_line_out() {
     assert_same_log(&s.f.bucket_log("s").unwrap(), &whole, &describe(&out));
     assert!(s.log_is_owed(), "{}", describe(&out));
 }
+
+/// A bucket copy that ends in an unfinished line comes to another machine
+/// without it, by a look and by a resolve, and that machine's next write puts
+/// the bucket's copy right.
+#[test]
+fn another_machine_takes_only_whole_lines_from_the_bucket() {
+    for tail in [HALF, HALF_CHARACTER] {
+        for resolve in [false, true] {
+            let s = Session::new(true);
+            s.ok(ADD);
+            let whole = s.log();
+            let other = s.f.other_host("b");
+            if resolve {
+                // A copy that lacks nothing but holds another ending.
+                let out = s.f.koto_on(&other, &["status", "s"], &[]);
+                assert!(out.status.success(), "{}", describe(&out));
+            }
+            s.f.s3
+                .put(&s.f.log_key("s"), &[whole.as_slice(), tail].concat());
+            let look: &[&str] = if resolve {
+                &["session", "resolve", "s", "--keep", "remote"]
+            } else {
+                &["status", "s"]
+            };
+            let out = s.f.koto_on(&other, look, &[]);
+            let theirs = Fixture::session_dir_on(&other, "s").join("koto-s.state.jsonl");
+            assert_same_log(&std::fs::read(&theirs).unwrap(), &whole, &describe(&out));
+
+            let out = s.f.koto_on(&other, ADD, &[]);
+            assert!(out.status.success(), "{}", describe(&out));
+            let log = std::fs::read(&theirs).unwrap();
+            assert_same_log(&s.f.bucket_log("s").unwrap(), &log, &describe(&out));
+            assert_eq!(of_type(&log, "context_added").len(), 2);
+            assert!(of_type(&log, "log_tail_cut").is_empty());
+        }
+    }
+}
+
+/// A newer header line in the bucket comes to a log that ends in an unfinished
+/// line, and the line stays under it.
+#[test]
+fn a_newer_header_comes_over_an_unfinished_line() {
+    let s = Session::new(true);
+    let whole = s.log();
+    s.end_in(HALF);
+    let newer = [b"{ ", &whole[1..]].concat();
+    s.f.s3.put(&s.f.log_key("s"), &newer);
+    let out = s.ok(&["status", "s"]);
+    assert_same_log(&s.log(), &[&newer, HALF].concat(), &describe(&out));
+}
+
+/// A command that only looks leaves the unfinished line of this machine's log
+/// where it is when the bucket has no more events. The next write cuts it and
+/// leaves the mark.
+#[test]
+fn a_look_leaves_an_unfinished_line_for_the_next_write() {
+    let s = Session::new(true);
+    let whole = s.log();
+    s.end_in(HALF);
+    let torn = s.log();
+    // Another copy than the one this machine sent, so it is fetched.
+    s.f.s3.put(
+        &s.f.log_key("s"),
+        &[whole.as_slice(), HALF_CHARACTER].concat(),
+    );
+    let out = s.ok(&["status", "s"]);
+    assert_same_log(&s.log(), &torn, &describe(&out));
+
+    let out = s.ok(ADD);
+    assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+    assert_eq!(of_type(&s.log(), "context_added").len(), 1);
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+}
+
+/// The bucket's copy has every whole event of this machine's log and more, so
+/// it is taken. A line it doesn't have is named with its length and the event
+/// before it, and none of its content.
+#[test]
+fn a_longer_bucket_copy_replaces_a_log_with_an_unfinished_line() {
+    for lost in [true, false] {
+        let s = Session::new(true);
+        let before = s.log();
+        s.ok(ADD);
+        let whole = s.log();
+        let event = &whole[before.len()..];
+        let tail = if lost {
+            HALF
+        } else {
+            &event[..event.len() / 2]
+        };
+        std::fs::write(s.log_path(), [before.as_slice(), tail].concat()).unwrap();
+        let out = s.ok(&["status", "s"]);
+        assert_same_log(&s.log(), &whole, &describe(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let said = format!(
+            "{} bytes after event {}",
+            tail.len(),
+            lines(&before).len() - 1
+        );
+        assert_eq!(stderr.contains(&said), lost, "{said}: {}", describe(&out));
+        assert!(!stderr.contains("2026-12-27T00:00:"), "{stderr}");
+        assert!(!stderr.contains("  "), "{stderr}");
+    }
+}

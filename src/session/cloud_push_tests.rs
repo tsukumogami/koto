@@ -1247,3 +1247,92 @@ fn clearing_a_batch_that_never_opened_is_not_a_write() {
     assert_eq!(s3.object(&marker), None, "the marker is gone");
     assert_eq!(own_writes_for_test(&session), (0, false));
 }
+
+// -- a child's log that ends in an unfinished line, here or in the bucket --
+
+/// `koto session resolve --children auto` judges a child by the whole lines of
+/// both logs.
+#[test]
+fn a_child_is_reconciled_by_whole_lines() {
+    const PART: &[u8] = b"{\"seq\":9,\"type\":\"caf\xc3";
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let short = seed_session(base, "c", None);
+    let long = diverged_remote(&short);
+    let torn = |log: &[u8]| [log, PART].concat();
+    let path = base.join("c").join(state_file_name("c"));
+    let key = format!("{PREFIX}/c/{}", state_file_name("c"));
+
+    for (here, there, expected, here_after, there_after) in [
+        // The bucket's copy is put right.
+        (
+            short.clone(),
+            torn(&short),
+            ChildResolution::AcceptedLocal,
+            short.clone(),
+            short.clone(),
+        ),
+        (
+            long.clone(),
+            torn(&short),
+            ChildResolution::AcceptedLocal,
+            long.clone(),
+            long.clone(),
+        ),
+        // Only whole lines come from it.
+        (
+            short.clone(),
+            torn(&long),
+            ChildResolution::AcceptedRemote,
+            long.clone(),
+            torn(&long),
+        ),
+        (
+            torn(&short),
+            long.clone(),
+            ChildResolution::AcceptedRemote,
+            long.clone(),
+            long.clone(),
+        ),
+        // The line here stays for the next write to cut, and isn't sent.
+        (
+            torn(&short),
+            short.clone(),
+            ChildResolution::Identical,
+            torn(&short),
+            short.clone(),
+        ),
+        (
+            torn(&long),
+            short.clone(),
+            ChildResolution::AcceptedLocal,
+            torn(&long),
+            long.clone(),
+        ),
+        (
+            torn(&short),
+            torn(&short),
+            ChildResolution::AcceptedLocal,
+            torn(&short),
+            short.clone(),
+        ),
+    ] {
+        let s3 = FakeS3::start(BUCKET);
+        s3.put(&key, &there);
+        std::fs::write(&path, &here).unwrap();
+        let cloud = backend(base, &s3.endpoint());
+        let shown = |log: &[u8]| String::from_utf8_lossy(log).to_string();
+        let case = format!("here: {}\nthere: {}", shown(&here), shown(&there));
+        assert_eq!(cloud.reconcile_child("c", "auto"), expected, "{case}");
+        assert_eq!(
+            shown(&std::fs::read(&path).unwrap()),
+            shown(&here_after),
+            "{case}"
+        );
+        assert_eq!(
+            shown(&s3.object(&key).unwrap()),
+            shown(&there_after),
+            "{case}"
+        );
+    }
+}
