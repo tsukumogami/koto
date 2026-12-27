@@ -441,7 +441,14 @@ child:
 - If the rest of the batch isn't needed, override the parent's gate, when its
   template allows that: `koto overrides record <parent> --gate <gate>
   --rationale "<why>"`. The parent then goes on past the gate, and the tasks
-  behind the child don't run.
+  behind the child don't run. Its other running children go on until they finish
+  or are cancelled themselves. Without `--with-data`, and with no
+  `override_default` for the gate in the template, the override reports
+  `all_success: true` and `any_failed: false`, so a parent that routes on those
+  goes on as if every task had succeeded. To give the real result, put the
+  gate's `output` from `koto next <parent>` in a file, set `all_complete` to
+  `true` in it, and add `--with-data @<file>`. Unchanged, the output still says
+  the batch isn't complete, and a parent that waits for that stays where it is.
 - If the rest is needed, cancel the parent and start a new one under another
   name with the same tasks. The new parent runs every task again, the finished
   ones too. Cancelling the old parent doesn't stop its other running children:
@@ -450,11 +457,11 @@ child:
 `koto session cleanup <child> --force` is no way on: it loses the answer, and
 the batch still doesn't end.
 
-A child kept for an answer it gave to another session's question goes once that question
-is reversed or the session that asked is removed; the answer itself can't be
-reversed. The check looks at what the child itself holds: a child that is a batch
-parent is replaced even when one of its own children holds a question. A pin
-doesn't keep a running batch child.
+A child kept for an answer it gave to another session's question goes once that
+question is reversed or the session that asked is removed; the answer itself
+can't be reversed. The check looks at what the child itself holds: a child that
+is a batch parent is replaced even when one of its own children holds a
+question. A pin doesn't keep a running batch child.
 
 **Removing one by hand.** `koto session cleanup <name>` refuses a session an
 open question depends on: one that raised an open question, holds the answer
