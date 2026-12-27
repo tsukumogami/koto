@@ -40,11 +40,15 @@ and touches no migration marker. On a cloud-backed session it does make two
 small remote reads: the migration check, and the remote manifest that tells it
 which keys exist only in the cloud (see "How it loads" for what that costs).
 
+For a session on another machine, the tab shows only the facts in that
+session's summary, and says that its context keys and history live on that
+machine. The rest of this section is about this machine's sessions.
+
 The top block lists the session's state, directive, anchor (the directory it
 was created in), execution directory, store origin, intent, template, session
 id, creation time and machine. A field the session doesn't record prints its
 name followed by a dash, for example `Intent: —`, so a missing value is never a
-blank; a missing machine reads `Machine: unknown`.
+blank. The machine is the exception: a missing one reads `Machine: unknown`.
 The directive is shown behind a gutter, up to four lines. A long value,
 such as a store path, wraps onto indented continuation lines instead of being
 cut at the pane edge; a value that would take more than six lines ends in
@@ -105,8 +109,9 @@ you move to another key or the state file changes, so a session with thousands
 of keys doesn't slow the refresh. The key table builds rows only for the part
 on screen.
 
-Until a session's first load is back, the tab says `Loading session`; until a
-preview is back, its pane says `loading`. When a session you're looking at
+When you move to a session, the tab says `Loading session` until its load is
+back, also for one you looked at before; until a preview is back, its pane says
+`loading`. When a session you're looking at
 changes, the tab keeps showing what it last read until the new load is back,
 and doesn't mark it as older. Reads run one at a time, so a slow one also
 delays the next session you open. Meanwhile you can move around, switch tabs or
@@ -125,6 +130,6 @@ failed manifest read isn't remembered, so the session's next load waits for it
 again. Remembering it for a while is tracked in
 [koto#337](https://github.com/tsukumogami/koto/issues/337).
 
-The session list and the other tabs' data aren't read in the background: the
-dashboard reads them from local files on the loop that draws the screen, so a
-file system that hangs can still stall all of it.
+This machine's rows in the session list, and the other tabs' data, aren't read
+in the background. The dashboard reads them from local files between two draws
+of the screen, so a file system that hangs can still stall all of it.
