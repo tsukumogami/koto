@@ -42,6 +42,13 @@ const PROBE: &str = "KOTO_TEST_LIB_ENV_PROBE";
 /// setting's name here: a broken cleanup would hand it to the library.
 const MARKERS: [&str; 2] = ["AWS_TEST_MARKER", "KOTO_SESSION_TEST_MARKER"];
 
+/// The store variables [`seen_by_a_library_test`] gives the re-run.
+const STORE: [&str; 3] = [
+    "KOTO_HOME",
+    "KOTO_SESSIONS_BASE",
+    "KOTO_SESSION_TEST_MARKER",
+];
+
 /// Prints the names, never the values, of the store and credential variables
 /// this process has. Does nothing outside the re-run.
 #[test]
@@ -93,16 +100,16 @@ fn seen_by_a_library_test(redirected: bool) -> Vec<String> {
     seen
 }
 
+/// Whether the re-run kept each of the [`STORE`] variables it was given.
+fn has_every_store_variable(seen: &[String]) -> bool {
+    STORE.iter().all(|name| seen.iter().any(|s| s == name))
+}
+
 #[test]
 fn a_library_test_sees_no_store_or_credential_variable_it_did_not_set() {
     let kept = seen_by_a_library_test(true);
-    let store = [
-        "KOTO_HOME",
-        "KOTO_SESSIONS_BASE",
-        "KOTO_SESSION_TEST_MARKER",
-    ];
     assert!(
-        store.iter().all(|name| kept.iter().any(|k| k == name)),
+        has_every_store_variable(&kept),
         "the probe doesn't report what its process has, so a clean run proves \
          nothing: it saw {kept:?}"
     );
@@ -113,5 +120,20 @@ fn a_library_test_sees_no_store_or_credential_variable_it_did_not_set() {
          builds a session backend could reach a real bucket; src/lib.rs must \
          include tests/support/test_home.rs and \
          tests/support/lib_cloud_credentials.rs under #[cfg(test)]"
+    );
+}
+
+/// `cargo test` runs other tests on other threads of this process, and one of
+/// them can have `HOME` changed at any time. This test changes it itself, for
+/// as long as the re-run lasts, so the outcome doesn't hang on timing.
+#[test]
+fn a_rerun_keeps_what_it_was_given_while_home_is_changed() {
+    let other = tempfile::tempdir().unwrap();
+    let _home = crate::test_home::HomeGuard::set(other.path());
+    let kept = seen_by_a_library_test(true);
+    assert!(
+        has_every_store_variable(&kept),
+        "the re-run took itself for a fresh start and removed the store \
+         variables it was given: it saw {kept:?}"
     );
 }
