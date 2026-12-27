@@ -122,6 +122,19 @@ pub fn machine_named(part: &[u8]) -> Option<Option<String>> {
     recorded(IMPORTED).or_else(|| recorded(STARTED))
 }
 
+/// Whether `part` holds a cancel of the session, wherever in it. The part's
+/// first line isn't looked at, as in [`last_step`].
+pub fn is_cancelled(part: &[u8]) -> bool {
+    const CANCELLED: &str = "workflow_cancelled";
+    String::from_utf8_lossy(part)
+        .lines()
+        .skip(1)
+        .filter(|line| line.contains(CANCELLED))
+        .filter_map(|line| events_on(line.as_bytes()))
+        .flatten()
+        .any(|event| event["type"] == CANCELLED)
+}
+
 /// The events on `line`, a log's line without its newline, or `None` when something on it isn't one.
 fn events_on(line: &[u8]) -> Option<Vec<Value>> {
     serde_json::Deserializer::from_slice(line)

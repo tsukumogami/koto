@@ -342,6 +342,73 @@ fn a_step_too_far_back_leaves_it_open_and_says_how_the_session_goes_on() {
     assert_eq!(a.look(&bucket, "anchor-1").outcome, too_far(Course::Anchor));
 }
 
+/// `koto next` refuses a session with a cancel anywhere in its log, so it goes
+/// on no more, also when a step came after the cancel. The summary doesn't
+/// show a cancel, and isn't asked for once the log does.
+#[test]
+fn a_cancelled_session_has_ended() {
+    let cancel = || event("workflow_cancelled", json!({"state": "x", "reason": "r"})).to_string();
+    let replaced = || event("session_absorbed", json!({})).to_string();
+    let quoted = event("context_added", json!({"key": "workflow_cancelled"})).to_string();
+    let before = || step(Some((A, "a")));
+    let far = || other(FURTHEST_READ as usize);
+    let course = |lines: &[String]| {
+        let (bucket, a, _) = world(lines);
+        bucket.put(&session_key("s", SUMMARY_FILE), summary("s", None, false));
+        let course = match a.outcome(&bucket) {
+            Outcome::Unread(Unread::Doubt { course, .. } | Unread::TooFarBack { course }) => course,
+            other => panic!("{other:?}"),
+        };
+        let summary = "get summary.json".to_string();
+        (course, requests(&bucket).contains(&summary))
+    };
+    assert_eq!(course(&[before(), replaced()]), (Course::Ticks, true));
+    for (case, log) in [
+        ("last", vec![before(), replaced(), cancel()]),
+        (
+            "then a step",
+            vec![before(), cancel(), replaced(), other(1)],
+        ),
+        ("far from a step", vec![before(), far(), cancel(), other(1)]),
+    ] {
+        assert_eq!(course(&log), (Course::Ended, false), "{case}");
+    }
+    // Its name in another event is no cancel, and one that lies before what
+    // is read of the log isn't seen.
+    for (case, log) in [
+        ("quoted", vec![before(), replaced(), quoted]),
+        ("too far back", vec![before(), cancel(), far()]),
+    ] {
+        assert_eq!(course(&log), (Course::Ticks, true), "{case}");
+    }
+
+    // The copy here is the whole log.
+    let (bucket, a, _) = world(&[before(), replaced(), cancel()]);
+    a.sync(&bucket);
+    let found = a.outcome(&bucket);
+    let ended = matches!(
+        found,
+        Outcome::Unread(Unread::Doubt {
+            course: Course::Ended,
+            ..
+        })
+    );
+    assert!(ended, "{found:?}");
+
+    // A step under this machine's name and another id would do here, unless
+    // the session takes none any more.
+    for (lines, ticks) in [
+        (vec![step(Some((B, "a")))], true),
+        (vec![step(Some((B, "a"))), cancel()], false),
+    ] {
+        let (bucket, a, _) = world(&lines);
+        match a.outcome(&bucket) {
+            Outcome::Elsewhere { may_tick_here, .. } => assert_eq!(may_tick_here, ticks),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// Koto can't tell, seen from a home without a copy.
 fn doubt(doubt: Doubt) -> Outcome {
     Outcome::Unread(Unread::Doubt {

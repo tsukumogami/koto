@@ -1039,6 +1039,37 @@ fn a_write_to_a_replacement_without_an_id_doesnt_tell_where_it_runs() {
     }
 }
 
+/// Once such a replacement is cancelled, `koto next` refuses it, so the way out
+/// is a session that still runs: the question raised again there is answered.
+#[test]
+fn a_cancelled_replacement_without_an_id_sends_the_question_to_another_session() {
+    for (flags, name) in REPLACES {
+        let mut s = scene_without_a_copy();
+        s.b.damage_id();
+        s.b.replace(&s.s3, RAISER, flags);
+        std::fs::remove_file(s.b.id_file()).unwrap();
+        s.b.ok(&["cancel", name]);
+        let says = format!(
+            "koto can't tell where '{name}' runs: it replaced another session, and nothing says \
+             in which koto home yet. Nothing was recorded. It has ended: raise the question \
+             again in a session that is still running"
+        );
+        let to_a = s.a.cant_tell_of(&s.s3, &s.asks, name, "unreadable");
+        assert_eq!(to_a, says, "{flags:?}");
+        let to_b =
+            s.b.cant_tell_of(&s.s3, &s.asks_in(name), name, "unreadable");
+        assert_eq!(to_b, says, "{flags:?}");
+        let tick = s.b.run_env(&[], &["next", name]);
+        assert_ne!(tick.code, Some(0), "{}", tick.stdout);
+        assert!(tick.stdout.contains("cancelled"), "{}", tick.stdout);
+
+        s.b.init("another");
+        s.asks = WAYS.map(|way| s.b.raise_in("another", way)).into();
+        s.record_all_in(&s.b, "another");
+        s.sees_the_answers(&s.b, "another");
+    }
+}
+
 /// Replaced on `b` and then on `a` again, the session is back where it was.
 #[test]
 fn a_session_replaced_twice_runs_where_it_was_replaced_last() {

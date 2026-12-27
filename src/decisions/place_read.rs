@@ -26,8 +26,8 @@ use std::time::Instant;
 use crate::config::CloudConfig;
 use crate::decisions::body::DecisionBody;
 use crate::decisions::place::{
-    by_home, by_two_signs, last_step, last_step_line, machine_named, Doubt, LastStep, Place,
-    ThisHome, VersionRecord,
+    by_home, by_two_signs, is_cancelled, last_step, last_step_line, machine_named, Doubt, LastStep,
+    Place, ThisHome, VersionRecord,
 };
 use crate::decisions::store;
 use crate::engine::persistence::{superseded_by_in_log, SupersedeFence};
@@ -944,6 +944,14 @@ impl<S: Store> Reader<'_, S> {
         }
         if member.name.starts_with(ANCHOR_PREFIX) {
             return Course::Anchor;
+        }
+        // `koto next` refuses a session with a cancel anywhere in its log, also
+        // after a rewind (koto#1372), so any cancel ends it here too. The
+        // summary doesn't show one. A cancel that lies before the part that was
+        // read isn't seen: a cancelled session still takes context keys, which
+        // can push it that far back.
+        if is_cancelled(&part.bytes) {
+            return Course::Ended;
         }
         let ended = match &member.local {
             Some(copy) if part.whole && part.bytes == copy.log => {
