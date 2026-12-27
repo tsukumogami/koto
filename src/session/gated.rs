@@ -1102,9 +1102,18 @@ mod tests {
     /// each. An empty reply is a connection closed without an answer. The
     /// last one answers every request after it.
     fn answering_in_turn(replies: &'static [&'static str]) -> GatedBucket {
+        counting_in_turn(replies).0
+    }
+
+    /// [`answering_in_turn`], and how many requests came.
+    fn counting_in_turn(
+        replies: &'static [&'static str],
+    ) -> (GatedBucket, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let bucket = handle(&listener);
+        let came = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = came.clone();
         std::thread::spawn(move || {
             let turns = replies.iter().chain(replies.last().into_iter().cycle());
             for (mut stream, reply) in listener.incoming().flatten().zip(turns) {
@@ -1113,10 +1122,11 @@ mod tests {
                     .lines()
                     .map_while(Result::ok)
                     .find(|line| line.is_empty());
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let _ = stream.write_all(reply.as_bytes());
             }
         });
-        bucket
+        (bucket, came)
     }
 
     const TAKEN: &str = "HTTP/1.1 200 OK\r\nETag: \"tag\"\r\nContent-Length: 0\r\n\r\n";
@@ -1197,7 +1207,7 @@ mod tests {
     }
 
     /// koto makes a write's attempts itself, so it has to answer as the
-    /// client's own methods do.
+    /// client's own methods do, ask as often, and wait before it asks again.
     #[test]
     fn a_write_is_answered_as_the_client_answers_it() {
         fn shown(answer: Result<ResponseData, S3Error>) -> String {
@@ -1219,19 +1229,21 @@ mod tests {
             &["", TAKEN],
             &["", HELD],
         ] {
-            let ours = |b: GatedBucket| {
+            let put = |send: &dyn Fn(&GatedBucket) -> Result<ResponseData, S3Error>| {
+                let (bucket, came) = counting_in_turn(replies);
                 let started = Instant::now();
-                let put = shown(b.put_object("p/a", b"x"));
-                (put, started.elapsed().as_secs())
-            };
-            let theirs = |b: GatedBucket| {
-                let started = Instant::now();
-                let put = shown(b.inner.put_object("p/a", b"x"));
-                (put, started.elapsed().as_secs())
+                let answer = shown(send(&bucket));
+                let took = started.elapsed();
+                let came = came.load(std::sync::atomic::Ordering::SeqCst);
+                // Only the least: a busy machine makes any wait longer.
+                if came > 1 {
+                    assert!(took >= Duration::from_secs(1), "PUT {replies:?}: {took:?}");
+                }
+                (answer, came)
             };
             assert_eq!(
-                ours(answering_in_turn(replies)),
-                theirs(answering_in_turn(replies)),
+                put(&|b| b.put_object("p/a", b"x")),
+                put(&|b| b.inner.put_object("p/a", b"x")),
                 "PUT {replies:?}"
             );
             assert_eq!(

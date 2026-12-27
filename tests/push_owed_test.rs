@@ -1897,6 +1897,101 @@ Done.
     );
 }
 
+/// `s` has dispatched `child`, asked for by `requested_by`, and `child` has
+/// finished: the next tick of `s` records in its log that the requester was
+/// woken.
+fn a_finished_child(f: &Fixture, requested_by: &str) {
+    use koto::engine::persistence::{append_event, read_header};
+    use koto::engine::terminal_index::{append_terminal_index_entry, TerminalIndexEntry};
+    use koto::engine::types::EventPayload;
+
+    f.init("s");
+    f.init("child");
+    let log = |name: &str| {
+        Fixture::session_dir_on(&f.host, name).join(format!("koto-{name}.state.jsonl"))
+    };
+    let mut header = read_header(&log("child")).unwrap();
+    header.requested_by = Some(requested_by.to_string());
+    let old = std::fs::read_to_string(log("child")).unwrap();
+    let (_, events) = old.split_once('\n').unwrap();
+    let header = serde_json::to_string(&header).unwrap();
+    std::fs::write(log("child"), format!("{header}\n{events}")).unwrap();
+
+    let dispatched = EventPayload::EvidenceSubmitted {
+        state: "request_store.dispatch".to_string(),
+        fields: [
+            ("kind", serde_json::json!("ChildDispatched")),
+            ("child_session_id", serde_json::json!("child")),
+            ("coord_id", serde_json::json!("s")),
+            ("dispatch_epoch", serde_json::json!(0)),
+        ]
+        .map(|(k, v)| (k.to_string(), v))
+        .into(),
+        submitter_cwd: None,
+        source: None,
+        exported_fields: None,
+    };
+    append_event(&log("s"), &dispatched, "2026-05-24T00:00:00Z").unwrap();
+    append_terminal_index_entry(
+        &f.host.home.join(".koto"),
+        &TerminalIndexEntry {
+            session_id: "child".to_string(),
+            terminal_at: "2026-05-24T00:00:05.000Z".to_string(),
+            header_mtime_ns: 1_000_000,
+            terminal_state: "done".to_string(),
+            has_result: false,
+        },
+    )
+    .unwrap();
+}
+
+/// A tick that recorded a finished child's wake and then refuses its
+/// evidence answers for that record. So does one whose wake failed after the
+/// record was written.
+#[test]
+fn a_tick_refused_after_it_recorded_a_wake_says_applied() {
+    // "not a session id" can't be woken, which is found after the record.
+    for requested_by in ["s", "not a session id"] {
+        let f = Fixture::new();
+        a_finished_child(&f, requested_by);
+        let _other = OtherWriter::start(&f, "s");
+        let woken = || {
+            String::from_utf8(f.local_log("s"))
+                .unwrap()
+                .matches("RequesterWoken")
+                .count()
+        };
+        assert_eq!(woken(), 0);
+        let out = f.next("s", r#"{"choice":"neither"}"#);
+        assert_eq!(woken(), 1, "{requested_by}: {}", describe(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{requested_by}: {}",
+            describe(&out)
+        );
+        let object = only_object(&out);
+        assert_eq!(object["code"], "push_owed", "{requested_by}: {object}");
+        assert_eq!(object["applied"], true, "{requested_by}: {object}");
+
+        // The next tick has no wake to record, so it wrote nothing.
+        let out = f.next("s", r#"{"choice":"neither"}"#);
+        assert_eq!(woken(), 1, "{requested_by}: {}", describe(&out));
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{requested_by}: {}",
+            describe(&out)
+        );
+        assert!(
+            only_object(&out).get("applied").is_none(),
+            "{requested_by}: {}",
+            describe(&out)
+        );
+        assert_owed_line_last(&out, "s");
+    }
+}
+
 /// A command that succeeded while another writer still owes exits 3 for
 /// that push. The template is the one marked, since an add doesn't send it;
 /// the version record then waits for it.

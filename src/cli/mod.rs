@@ -2410,12 +2410,21 @@ pub(super) fn tick_lock_wait() -> std::time::Duration {
     TICK_LOCK_WAIT
 }
 
-/// Whether a tick has to read its log again after the wake pass, which runs
-/// after the tick's first read: when the pass reports emissions, and when it
-/// fails, since a batch appends its event before the steps that can fail it
-/// and an error carries no count of what already landed.
+/// Whether the wake pass wrote to the tick's log, or may have. The tick then
+/// has to read its log again, since the pass runs after its first read, and
+/// has to answer for the write if it fails later.
+///
+/// The events it reports count. Its recoveries don't: one only rings the
+/// requester again and writes to no log. A pass that failed counts, since a
+/// batch appends its event before the steps that can fail it and an error
+/// carries no count of what landed. It may have written nothing, and a tick
+/// that fails after it then says `applied: true` for nothing. That is the
+/// lesser harm: the caller is told to look before it repeats the command,
+/// where the other answer would hide a write.
 #[cfg(any(unix, test))]
-fn wake_pass_needs_reread(pass: &anyhow::Result<crate::engine::wake::WakeEmissionOutcome>) -> bool {
+fn wake_pass_may_have_written(
+    pass: &anyhow::Result<crate::engine::wake::WakeEmissionOutcome>,
+) -> bool {
     match pass {
         Ok(outcome) => outcome.events_emitted > 0,
         Err(_) => true,
@@ -5278,7 +5287,9 @@ pub(crate) fn create_session(
                     }
                     let mut base = format!("workflow '{}' already exists", name);
                     if let Some(parent_name) = parent.filter(|_| registered.get()) {
-                        // The one write of this command, and none to `name`.
+                        // This command wrote to the parent's log only, and
+                        // nothing to `name`: the child's registration, after
+                        // those of older children the parent didn't list yet.
                         crate::session::store_context::error_names_own_writes();
                         base.push_str(&format!(
                             "; another command created it while this one ran, and the log of \
@@ -8175,7 +8186,7 @@ fn handle_next(
     // Wake runs BEFORE the discovery scan (which happens later in the
     // function) so a terminal child's wake emission and its parent's
     // directive build observe consistent state; the log is read again when
-    // the pass may have appended to it (see `wake_pass_needs_reread`).
+    // the pass may have appended to it (see `wake_pass_may_have_written`).
     if let Some(koto_root) = crate::koto_home::koto_home() {
         let coord_state_path = koto_root
             .join("sessions")
@@ -8212,7 +8223,10 @@ fn handle_next(
                     eprintln!("warning: wake-candidates pass failed: {}", e);
                 }
             }
-            if wake_pass_needs_reread(&pass) {
+            if wake_pass_may_have_written(&pass) {
+                // The pass writes to the log itself, past the backend, so
+                // nothing has noted its write yet.
+                crate::session::store_context::note_own_write(&backend.session_dir(&name));
                 match backend.read_events(&name) {
                     Ok((_, reread)) => events = reread,
                     Err(err) => {
@@ -12695,9 +12709,9 @@ mod tests {
             sidecars_released: 0,
             recoveries_fired: 0,
         };
-        assert!(!wake_pass_needs_reread(&Ok(outcome(0))));
-        assert!(wake_pass_needs_reread(&Ok(outcome(2))));
-        assert!(wake_pass_needs_reread(&Err(anyhow::anyhow!(
+        assert!(!wake_pass_may_have_written(&Ok(outcome(0))));
+        assert!(wake_pass_may_have_written(&Ok(outcome(2))));
+        assert!(wake_pass_may_have_written(&Err(anyhow::anyhow!(
             "append RequesterWoken, then fail"
         ))));
     }

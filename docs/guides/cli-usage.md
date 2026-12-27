@@ -254,7 +254,7 @@ Reads keep working: `koto context get`, `koto context exists`, `koto context lis
 
 A run an older koto closed as replaced by another run carries the same fence, marked `replaced`, and is refused the same way, with the same code and fields; only the message changes, saying the session `was replaced by` its replacement where it would say `was superseded by`.
 
-**Refusals.** Each prints `{"error", "command": "init", "code", ...}` on stdout. All write nothing, except where the table says so:
+**Refusals.** Each prints `{"error", "command": "init", "code", ...}` on stdout. All write nothing, except where the table says so, or where the message says `<pred>` is fenced:
 
 | Code | Exit | When |
 |------|------|------|
@@ -269,6 +269,8 @@ A run an older koto closed as replaced by another run carries the same fence, ma
 | `fence_unavailable` | 3 | `<pred>`'s context manifest or log stayed locked by another writer for 10 seconds, or, under the cloud backend, its decisions couldn't be listed, or the bucket refused or failed the fence's conditional push, can't write conditionally, or holds no copy of `<pred>`. Run the command again. |
 | `persistence_error` | 3 | `<pred>`'s log or decision files can't be read, or the fence can't be written; nothing was written. Or the fence is in place but the supersede marker couldn't be written; `<succ>` wasn't created, and running the same command again writes the marker and finishes. |
 | `carry_incomplete` | 1 or 3 | Cloud backend only: `<pred>` is fenced and `<succ>` exists, but the carry stopped before its marker reached the bucket. The body carries `superseded`, `name`, `failure`, `retryable`, `keys` (the keys `<pred>`'s manifest names for the carry), `held` (how many of them `<succ>` holds on this host, already held or written by this run), `remaining` (`keys` minus `held`) and `carried` (this run's writes). `failure` is `unreachable`, `timeout` or `throttled` (a bucket read failed), `push_failed` (every key and the marker are written, but the push failed), `denied` (a read was answered 401 or 403), `invalid_source` (`<pred>`'s manifest or a value in the bucket doesn't check out) or `write_failed` (a write into this host's copy of `<succ>` failed). The first four are retryable and exit 1; the rest exit 3. When the manifest itself couldn't be read or trusted, `keys`, `held` and `remaining` are left out and `carried` is 0. The `error` text names at most the key that stopped the carry, never the bucket's own error text. Run the same command again to finish the carry. |
+| `start_copy_over_cap` | 3 | `<pred>` is fenced and `<succ>` exists, but the start-copy would take `<succ>`'s decision-copy area past its cap. The body carries `cap` and `entries`. |
+| `start_copy_unrecorded` | 1 | `<pred>` is fenced and `<succ>` exists, but the start-copy didn't finish and couldn't be queued for retry on this host. The body carries `superseded`, `name` and `retryable`. Run the same command again to finish it. |
 
 `<pred>` is also checked before anything is written: a name that fails the session-name rule or is the session's own, a name with no session, and an anchor or close record exit 2. Under the cloud backend a bucket that can't be read to look `<pred>` up exits 3.
 
