@@ -254,6 +254,15 @@ fn push_state_after_write_is_a_conflict_when_the_copies_diverged() {
 
 /// Init `id` under `base`, from a template file beside it.
 fn init(cloud: &CloudBackend, base: &Path, id: &str) -> Result<(), PushFailure> {
+    try_init(cloud, base, id).expect("the local init succeeds")
+}
+
+/// [`init`], whose local init may be refused.
+fn try_init(
+    cloud: &CloudBackend,
+    base: &Path,
+    id: &str,
+) -> Result<Result<(), PushFailure>, crate::session::SessionError> {
     use crate::engine::types::{Event, EventPayload};
     let scratch = tempfile::tempdir().unwrap();
     let header = super::test_support::header_of(&seed_session(scratch.path(), id, None));
@@ -271,9 +280,7 @@ fn init(cloud: &CloudBackend, base: &Path, id: &str) -> Result<(), PushFailure> 
         },
         idempotency_hash: None,
     }];
-    cloud
-        .init_state_file_pushed(id, header, events)
-        .expect("the local init succeeds")
+    cloud.init_state_file_pushed(id, header, events)
 }
 
 #[test]
@@ -664,4 +671,552 @@ fn settling_a_record_that_does_not_parse_pushes_every_context_key() {
         "{:?}",
         owed::owed(&session)
     );
+}
+
+// -- what a command wrote on its own account --
+
+use crate::session::context::ContextStore;
+use crate::session::store_context::{forget_own_writes_for_test, own_writes_for_test};
+
+/// A session `s` seeded under `dir`, its backend and its bucket, with
+/// nothing noted yet.
+fn noting(dir: &Path) -> (CloudBackend, FakeS3) {
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir, &s3.endpoint());
+    seed_session(dir, "s", None);
+    seed_version(&cloud, "s");
+    forget_own_writes_for_test();
+    (cloud, s3)
+}
+
+fn rewound() -> crate::engine::types::EventPayload {
+    crate::engine::types::EventPayload::Rewound {
+        from: "b".into(),
+        to: "a".into(),
+        rationale: None,
+        opens_epoch: None,
+    }
+}
+
+const AT: &str = "2026-01-01T00:00:02Z";
+
+/// Each write to a session's directory is noted, whether it's pushed at once
+/// or waits in a batch, and a batch's own marker isn't.
+#[test]
+fn every_kind_of_write_to_a_session_is_noted() {
+    type Write = fn(&CloudBackend) -> anyhow::Result<()>;
+    let local = crate::workflows_surface::PUBLISH_LOCATION_KEY;
+    assert!(is_host_local_key(local));
+    let writes: [(&str, bool, Write); 9] = [
+        ("append", true, |c| c.append_event("s", &rewound(), AT)),
+        ("add", true, |c| c.add("s", "a.md", b"a")),
+        ("remove", true, |c| c.remove("s", "held.md")),
+        ("header", true, |c| c.rewrite_header("s", &|h| h)),
+        ("host-local add", false, |c| {
+            c.add("s", crate::workflows_surface::PUBLISH_LOCATION_KEY, b"x")
+        }),
+        ("host-local remove", false, |c| {
+            c.remove("s", crate::workflows_surface::PUBLISH_LOCATION_KEY)
+        }),
+        ("append header", false, |c| {
+            let bytes = std::fs::read(c.session_dir("s").join(state_file_name("s")))?;
+            let header = super::test_support::header_of(&bytes);
+            std::fs::create_dir_all(c.session_dir("s"))?;
+            c.append_header("s", &header)
+        }),
+        ("relocate here only", false, |c| {
+            c.relocate_local_only("s", "t")
+        }),
+        ("relocate", false, |c| c.relocate("s", "t").map(drop)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, deferrable, write) in writes {
+        for deferred in [false, true] {
+            if deferred && !deferrable {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (cloud, _s3) = noting(dir.path());
+            cloud.local().add("s", "held.md", b"held").unwrap();
+            cloud.local().add("s", local, b"x").unwrap();
+            let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+            // What a write that starts the log anew returns isn't the
+            // point: it is noted before it is tried.
+            let _ = write(&cloud);
+            let (count, asked) = own_writes_for_test(&dir.path().join("s"));
+            if count == 0 {
+                wrong.push(format!("{what}, deferred: {deferred}: not noted"));
+            }
+            if deferred && asked {
+                wrong.push(format!("{what}: the batch's marker was noted"));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// A rename is this command's write under the new name too.
+#[test]
+fn a_rename_is_noted_under_both_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, _s3) = noting(dir.path());
+    cloud.relocate_local_only("s", "t").unwrap();
+    for name in ["s", "t"] {
+        assert_eq!(own_writes_for_test(&dir.path().join(name)).0, 1, "{name}");
+    }
+}
+
+/// An append the log's fence, its session id or its store refuses wrote
+/// nothing, pushed at once or deferred.
+#[test]
+fn an_append_refused_before_its_line_is_not_a_write() {
+    use crate::engine::persistence::{append_supersede_fence, SupersedeFence};
+    for deferred in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, _s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        let log = session.join(state_file_name("s"));
+        let fence = SupersedeFence {
+            by: "next".to_string(),
+            by_session_id: "id-next".to_string(),
+            actor: Default::default(),
+            at: AT.to_string(),
+            replaced: false,
+            place: None,
+            root: None,
+            attempt: None,
+            package: None,
+        };
+        append_supersede_fence(&log, &fence, AT, Duration::from_secs(1)).unwrap();
+        let before = std::fs::read(&log).unwrap();
+        let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+        let e = cloud.append_event("s", &rewound(), AT).unwrap_err();
+        assert!(refused_before_append(&e), "{e:#}");
+        assert_eq!(std::fs::read(&log).unwrap(), before);
+        assert_eq!(
+            own_writes_for_test(&session),
+            (0, false),
+            "deferred: {deferred}"
+        );
+        // The mark stays: it may be another writer's.
+        assert!(owed::any_required(&owed::owed(&session)));
+    }
+}
+
+#[test]
+fn each_typed_refusal_of_an_append_is_one_from_before_the_line() {
+    let changed = crate::session::id_check::SessionIdChanged {
+        name: "s".into(),
+        read: "1".into(),
+        found: "2".into(),
+    };
+    let mismatch = crate::session::store_context::StoreMismatch {
+        session: "s".into(),
+        recorded: crate::session::store_context::StoreRef::local(),
+        resolved: crate::session::store_context::StoreRef::cloud(Some("b".into())),
+    };
+    assert!(refused_before_append(&anyhow::Error::new(changed)));
+    assert!(refused_before_append(&anyhow::Error::new(mismatch)));
+    // A line that may be there: the append's own failure.
+    assert!(!refused_before_append(&anyhow::anyhow!(
+        "failed to sync state file"
+    )));
+}
+
+/// A header rewrite that never got the log's lock left the header as it was.
+#[test]
+fn a_header_rewrite_refused_by_a_busy_log_is_not_a_write() {
+    for deferred in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, _s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        let log = session.join(state_file_name("s"));
+        let _held =
+            crate::engine::persistence::hold_log_lock(&log, Duration::from_secs(1)).unwrap();
+        let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+        let e = cloud.rewrite_header("s", &|h| h).unwrap_err();
+        assert!(
+            crate::engine::persistence::state_log_busy(&e).is_some(),
+            "{e:#}"
+        );
+        assert_eq!(
+            own_writes_for_test(&session),
+            (0, false),
+            "deferred: {deferred}"
+        );
+    }
+}
+
+/// A header rewrite refused because another host wrote the session first,
+/// which opening the batch finds.
+#[test]
+fn a_header_rewrite_refused_by_a_conflict_is_not_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, s3) = noting(dir.path());
+    let mut theirs = crate::session::version::SessionVersion::new("other".to_string());
+    theirs.version = 9;
+    s3.put(
+        &format!("{PREFIX}/s/version.json"),
+        &serde_json::to_vec(&theirs).unwrap(),
+    );
+    let _guard = cloud.defer_writes_to("s");
+    let e = cloud.rewrite_header("s", &|h| h).unwrap_err();
+    assert!(is_hard_sync_error(&e), "{e:#}");
+    assert_eq!(
+        own_writes_for_test(&dir.path().join("s")),
+        (0, false),
+        "{e:#}"
+    );
+}
+
+/// An append or a header rewrite that fails with the log as it was wrote
+/// nothing. Bytes that aren't text make both fail as they read the log.
+#[test]
+fn a_write_that_left_the_log_as_it_was_is_not_a_write() {
+    type Write = fn(&CloudBackend) -> anyhow::Result<()>;
+    let writes: [(&str, Write); 2] = [
+        ("append", |c| c.append_event("s", &rewound(), AT)),
+        ("header", |c| c.rewrite_header("s", &|h| h)),
+    ];
+    let mut wrong = Vec::new();
+    for (what, write) in writes {
+        for deferred in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cloud, _s3) = noting(dir.path());
+            let session = dir.path().join("s");
+            let log = session.join(state_file_name("s"));
+            let mut bytes = std::fs::read(&log).unwrap();
+            bytes.extend_from_slice(b"\xff\n");
+            std::fs::write(&log, &bytes).unwrap();
+            let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+            let e = write(&cloud).expect_err(what);
+            assert!(!refused_before_append(&e), "{what}: {e:#}");
+            assert_eq!(std::fs::read(&log).unwrap(), bytes, "{what}");
+            // The write got as far as its mark.
+            assert!(
+                owed::pending(&session, OwedClass::StateLog).is_some(),
+                "{what}: {e:#}"
+            );
+            let noted = own_writes_for_test(&session);
+            if noted != (0, false) {
+                wrong.push((what, deferred, noted));
+            }
+        }
+    }
+    assert_eq!(wrong, [], "noted as writes");
+}
+
+/// A log that a failed write left longer, or another file in its place, may
+/// hold what was written; one that can't be read tells nothing.
+#[test]
+fn a_log_is_unchanged_only_when_it_is_the_same_file_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    assert!(!unchanged_since(&log, file_stamp(&log)), "no file");
+    std::fs::write(&log, b"one\n").unwrap();
+    let before = file_stamp(&log);
+    assert!(unchanged_since(&log, before));
+    std::fs::write(&log, b"one\npart").unwrap();
+    assert!(!unchanged_since(&log, before), "part of a line went in");
+
+    let before = file_stamp(&log);
+    let modified = std::fs::metadata(&log).unwrap().modified().unwrap();
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"two\npart").unwrap();
+    let file = std::fs::File::options().write(true).open(&other).unwrap();
+    file.set_modified(modified).unwrap();
+    std::fs::rename(&other, &log).unwrap();
+    assert!(!unchanged_since(&log, before), "another file is there");
+}
+
+/// A folder of keys is no key: neither a removal of it nor an add under its
+/// name changes anything, and no more does an add below a key.
+#[test]
+fn a_key_that_clashes_with_a_folder_or_a_file_is_not_a_write() {
+    type Write = fn(&CloudBackend) -> anyhow::Result<()>;
+    let writes: [(&str, Write); 3] = [
+        ("remove a folder", |c| c.remove("s", "n")),
+        ("add over a folder", |c| c.add("s", "n", b"x")),
+        ("add below a file", |c| c.add("s", "held.md/x", b"x")),
+    ];
+    let mut wrong = Vec::new();
+    for (what, write) in writes {
+        for deferred in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cloud, _s3) = noting(dir.path());
+            cloud.local().add("s", "n/x.md", b"x").unwrap();
+            cloud.local().add("s", "held.md", b"held").unwrap();
+            let manifest = dir.path().join("s/ctx/manifest.json");
+            let before = std::fs::read(&manifest).unwrap();
+            let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+            write(&cloud).expect_err(what);
+            assert_eq!(std::fs::read(&manifest).unwrap(), before, "{what}");
+            let noted = own_writes_for_test(&dir.path().join("s")).0;
+            if noted != 0 {
+                wrong.push((what, deferred, noted));
+            }
+        }
+    }
+    // A key that stays on this host has a branch of its own.
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, _s3) = noting(dir.path());
+    let key = crate::workflows_surface::PUBLISH_LOCATION_KEY;
+    cloud.local().add("s", "held.md", b"held").unwrap();
+    std::fs::create_dir_all(dir.path().join("s/ctx").join(key)).unwrap();
+    cloud.remove("s", key).expect_err("a folder");
+    let noted = own_writes_for_test(&dir.path().join("s")).0;
+    if noted != 0 {
+        wrong.push(("remove a host-local folder", false, noted));
+    }
+    assert_eq!(wrong, [], "noted as writes");
+}
+
+/// An add that finds another session under its name stores nothing and is no
+/// write. What this command stored before it stays one.
+#[test]
+fn an_add_refused_because_its_session_was_replaced_is_not_a_write() {
+    /// Give the log of `s` under `dir` the session id `id`.
+    fn set_id(dir: &Path, id: &str) {
+        let log = dir.join("s").join(state_file_name("s"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        let (header, events) = text.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["session_id"] = id.into();
+        std::fs::write(&log, format!("{header}\n{events}")).unwrap();
+    }
+    let mut wrong = Vec::new();
+    for deferred in [false, true] {
+        for stored in [0, 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cloud, _s3) = noting(dir.path());
+            set_id(dir.path(), "first");
+            cloud.local().read_header("s").unwrap();
+            let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+            if stored == 1 {
+                cloud.add("s", "stored.md", b"x").unwrap();
+            }
+            set_id(dir.path(), "second");
+
+            let refused = cloud.add("s", "refused.md", b"x").expect_err("replaced");
+
+            assert!(session_id_changed(&refused), "{refused:#}");
+            let session = dir.path().join("s");
+            assert!(!session.join("ctx/refused.md").exists());
+            let noted = own_writes_for_test(&session).0;
+            if noted != stored {
+                wrong.push((deferred, stored, noted));
+            }
+        }
+    }
+    assert_eq!(wrong, [], "(deferred, stored before, noted)");
+}
+
+/// A decision is its record. The pointer that goes up ahead of an aimed one
+/// and the probe of conditional writes are not, and a record the bucket
+/// refused isn't there.
+#[test]
+fn a_decision_is_a_write_once_the_bucket_took_its_record() {
+    let key = format!("koto/aimed/{}/000000000001", "t".repeat(16));
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, s3) = noting(dir.path());
+    let object = format!("{PREFIX}/s/ctx/{key}");
+    let pointer = aimed_pointer(&format!("{PREFIX}/s/"), &key).expect("an aimed record");
+    s3.fail("PUT", &object, 403);
+    cloud
+        .put_decision_object("s", &key, b"{}")
+        .expect_err("refused");
+    assert!(s3.object(&pointer).is_some(), "{:?}", s3.keys());
+    let session = dir.path().join("s");
+    assert_eq!(own_writes_for_test(&session), (0, false), "refused");
+
+    s3.clear_faults();
+    cloud.put_decision_object("s", &key, b"{}").unwrap();
+    assert_eq!(own_writes_for_test(&session), (0, true), "taken");
+}
+
+/// Removing a key neither copy has changes nothing.
+#[test]
+fn removing_a_key_nobody_has_is_not_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, s3) = noting(dir.path());
+    s3.put(&format!("{PREFIX}/s/ctx/manifest.json"), br#"{"keys":{}}"#);
+    cloud.remove("s", "absent.md").unwrap();
+    assert_eq!(own_writes_for_test(&dir.path().join("s")), (0, false));
+}
+
+/// Pushing what an earlier command wrote is no write of this one's, by any
+/// of the ways it's pushed.
+#[test]
+fn a_push_of_older_writes_is_not_a_write() {
+    type Push = fn(&CloudBackend) -> anyhow::Result<()>;
+    let pushes: [(&str, bool, Push); 4] = [
+        ("settle", false, |c| c.settle_owed("s")),
+        ("flush", true, |c| c.flush_pending("s")),
+        ("settle an open batch", true, |c| c.settle_owed("s")),
+        ("a kept key", false, |c| {
+            c.store_key("s", "held.md", None).map(drop)
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, open, push) in pushes {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        cloud.local().add("s", "held.md", b"held").unwrap();
+        let hash = sync_stamp::sha256_hex(b"held");
+        sync_stamp::mark_owed(&session, "held.md", &hash).unwrap();
+        owed::mark(&session, OwedClass::StateLog).unwrap();
+        owed::mark(&session, OwedClass::ContextManifest).unwrap();
+        if open {
+            open_batch(dir.path(), "s");
+        }
+        forget_own_writes_for_test();
+        s3.clear_requests();
+        push(&cloud).unwrap();
+        assert!(
+            s3.requests().iter().any(|r| r.method == "PUT"),
+            "{what} pushed nothing"
+        );
+        let noted = own_writes_for_test(&session);
+        if noted != (0, false) {
+            wrong.push((what, noted));
+        }
+    }
+    assert_eq!(wrong, [], "noted as writes");
+}
+
+/// A push that fails marks what it pushed owed again, for a write noted when
+/// it was made.
+#[test]
+fn a_failed_push_of_older_writes_is_not_a_write() {
+    type Push = fn(&CloudBackend);
+    let pushes: [(&str, bool, Push); 5] = [
+        ("settle", false, |c| assert!(c.settle_owed("s").is_err())),
+        ("flush", true, |c| assert!(c.flush_pending("s").is_err())),
+        ("a kept key", false, |c| {
+            assert!(matches!(
+                c.store_key("s", "held.md", None),
+                Ok(KeyPush::Failed(_))
+            ))
+        }),
+        ("one key", false, |c| {
+            // The bucket's requests are noted by the write that pushes it.
+            let _older = push_older_writes();
+            let home = c.home("s");
+            assert!(
+                sync::try_push_context_key(c.local(), &c.bucket, &home, "s", "held.md", &[])
+                    .is_err()
+            )
+        }),
+        ("the whole session", false, |c| {
+            let _older = push_older_writes();
+            assert!(c.force_push_session("s").is_err())
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (what, open, push) in pushes {
+        // On a thread of its own: a noted failure stays for the thread.
+        let noted = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let (cloud, s3) = noting(dir.path());
+            let session = dir.path().join("s");
+            cloud.local().add("s", "held.md", b"held").unwrap();
+            if open {
+                open_batch(dir.path(), "s");
+                let journal = Journal::new(&session);
+                let lock = journal.lock().unwrap().unwrap();
+                let add = batch::Op::Add {
+                    key: "held.md".into(),
+                };
+                journal.record(&lock, &add).unwrap();
+            }
+            owed::mark(&session, OwedClass::StateLog).unwrap();
+            forget_own_writes_for_test();
+            s3.fail_all(500);
+            push(&cloud);
+            assert!(owed::any_required(&owed::owed(&session)), "{what}");
+            own_writes_for_test(&session)
+        })
+        .join()
+        .unwrap_or_else(|_| panic!("{what}"));
+        if noted != (0, false) {
+            wrong.push((what, noted));
+        }
+    }
+    assert_eq!(wrong, [], "noted as writes");
+}
+
+/// A write that sends nothing leaves the version record owed with it. That
+/// mark is no write by itself: the write is refused if its log is busy.
+#[test]
+fn the_version_record_of_an_unsent_write_is_not_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let s3 = FakeS3::start(BUCKET);
+    let cloud = backend(dir.path(), &s3.endpoint());
+    // The process keeps the name, so no other test may use it.
+    let id = "sends-nothing";
+    crate::session::store_context::set_offline_session(id);
+    seed_session(dir.path(), id, None);
+    seed_version(&cloud, id);
+    forget_own_writes_for_test();
+    cloud.count_version(id, &mut WriteMarks::default()).unwrap();
+    let session = dir.path().join(id);
+    assert!(owed::pending(&session, OwedClass::VersionRecord).is_some());
+    assert_eq!(own_writes_for_test(&session), (0, false));
+}
+
+/// An init another one beat to the name wrote nothing, though it had marked
+/// its objects owed. A link that leads nowhere stands in for the log the
+/// other one created: it isn't there for the check before the marks, and
+/// still takes the name when this init puts its own log in place.
+#[test]
+fn an_init_that_lost_its_name_is_not_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, _s3) = noting(dir.path());
+    let session = dir.path().join("t");
+    std::fs::create_dir(&session).unwrap();
+    let log = session.join(state_file_name("t"));
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &log).unwrap();
+    let refused = try_init(&cloud, dir.path(), "t").expect_err("the name is taken");
+    assert!(
+        matches!(refused, crate::session::SessionError::Collision),
+        "{refused}"
+    );
+    assert_eq!(own_writes_for_test(&session), (0, false));
+}
+
+/// An init that created its session is this command's write, whatever
+/// becomes of its push.
+#[test]
+fn an_init_is_noted() {
+    for refused in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, s3) = noting(dir.path());
+        if refused {
+            s3.fail_writes(403);
+        }
+        let _ = init(&cloud, dir.path(), "t");
+        assert_eq!(
+            own_writes_for_test(&dir.path().join("t")).0,
+            1,
+            "refused: {refused}"
+        );
+    }
+}
+
+/// Clearing the marker of a batch that began and never opened.
+#[test]
+fn clearing_a_batch_that_never_opened_is_not_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, s3) = noting(dir.path());
+    let session = dir.path().join("s");
+    let journal = Journal::new(&session);
+    let lock = journal.lock().unwrap().unwrap();
+    journal.begin(&lock, b"{}").unwrap();
+    drop(lock);
+    let marker = format!("{PREFIX}/s/{BATCH_MARKER}");
+    s3.put(&marker, b"{}");
+    cloud.try_clear_unopened_batch("s");
+    assert_eq!(s3.object(&marker), None, "the marker is gone");
+    assert_eq!(own_writes_for_test(&session), (0, false));
 }

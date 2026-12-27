@@ -22,13 +22,9 @@ use std::process::Output;
 /// Whether `out` is a `koto context add` that found the state log busy past
 /// its wait and says it wrote nothing.
 ///
-/// koto prints that as JSON on stdout. In a cloud session, another writer's
-/// pending push can take its place there (koto#1199): stdout then says
-/// `push_owed` and `applied: true`, and the refusal is a line of its own on
-/// stderr, after `koto: `. An ordinary full run on a Mac met that answer
-/// (<https://github.com/tsukumogami/koto/issues/1197#issuecomment-8016165726>).
-/// The same words later in a line, as in a `warning:` about a failed upload,
-/// come after a write and aren't a refusal.
+/// koto prints that as JSON on stdout, whatever other writers of the session
+/// still owe the bucket. The same words inside another answer come after a
+/// write and aren't a refusal.
 pub fn refused(out: &Output) -> bool {
     if out.status.code() != Some(3) {
         return false;
@@ -36,12 +32,6 @@ pub fn refused(out: &Output) -> bool {
     let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
         return false;
     };
-    if answer["code"] == "push_owed" && answer["applied"] == true {
-        return String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .filter_map(|line| line.strip_prefix("koto: "))
-            .any(is_busy_refusal);
-    }
     answer["command"] == "context add" && answer["error"].as_str().is_some_and(is_busy_refusal)
 }
 

@@ -1360,6 +1360,8 @@ pub(crate) fn retry_spooled(
     session: &str,
     decider_session_id: &str,
 ) -> Vec<(String, String)> {
+    // Copies an earlier command left owed.
+    let _older = crate::session::store_context::push_older_writes();
     let retried = retry_spooled_with(backend, session, decider_session_id, &mut Direct(backend));
     for (key, why) in &retried.refused {
         warn_refused(session, key, why);

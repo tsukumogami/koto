@@ -130,7 +130,20 @@ impl OwedKeys {
 ///
 /// Returns the hash the key was owed at before, for
 /// [`take_back_owed`] when that write fails.
+///
+/// The write is this process's own, and is noted as one
+/// ([`crate::session::store_context::note_own_write`]).
+/// [`mark_owed_for_push`] marks a key and notes nothing.
 pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<String>> {
+    let before = mark_owed_for_push(dir, key, hash)?;
+    crate::session::store_context::note_own_write(dir);
+    Ok(before)
+}
+
+/// [`mark_owed`] without noting a write: for the push of a copy this host
+/// already holds, and before a write that notes itself when it is made.
+/// Returns the earlier hash too.
+pub fn mark_owed_for_push(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<String>> {
     let mut before = None;
     change_owed(dir, |owed| {
         before = owed.keys.insert(key.to_string(), hash.to_string());
@@ -781,5 +794,16 @@ mod tests {
         );
         forget_check(dir.path());
         assert_eq!(load("https://b", key, window, later(0)), None, "forgotten");
+    }
+
+    #[test]
+    fn only_a_key_marked_before_its_write_is_noted_as_one() {
+        use crate::session::store_context::{forget_own_writes_for_test, wrote};
+        let dir = tempfile::tempdir().unwrap();
+        forget_own_writes_for_test();
+        mark_owed_for_push(dir.path(), "a.md", "h").unwrap();
+        assert!(!wrote(dir.path()));
+        mark_owed(dir.path(), "a.md", "h").unwrap();
+        assert!(wrote(dir.path()));
     }
 }

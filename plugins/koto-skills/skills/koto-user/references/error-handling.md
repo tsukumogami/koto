@@ -307,7 +307,7 @@ Under the cloud backend every command that writes a session pushes the write bef
 {"error":"the write to session 'review' is kept on this host, but the bucket didn't confirm it; run push_command to push what is owed","code":"push_owed","reason":"unreachable","applied":true,"session":"review","state":"implement","owed":[{"object":"state_log"},{"object":"version_record"}],"push_command":"koto session flush review"}
 ```
 
-`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx, or a bucket whose copy of the state log kept changing while koto pushed, which another flush usually clears) or `credentials_rejected` (a 401 or 403). The cause goes to stderr; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`. A third `reason`, `refused`, is not the bucket being out of reach: the compiled template the log names on this host doesn't match the session's record, so koto sent nothing, `push_command` is null and a flush can't clear it.
+`reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx, or a bucket whose copy of the state log kept changing while koto pushed, which another flush usually clears) or `credentials_rejected` (a 401 or 403). The cause goes to stderr, except that `koto next` prints none when only the push it makes just before its answer fails; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`. A third `reason`, `refused`, is not the bucket being out of reach: the compiled template the log names on this host doesn't match the session's record, so koto sent nothing, `push_command` is null and a flush can't clear it.
 
 What to do:
 
@@ -317,6 +317,8 @@ What to do:
 4. When `applied` is `false`, this command changed nothing: every writing command first pushes what an earlier command left owed, and that push failed again. Flush, then run the command again.
 5. If the flush keeps failing, tell the user (`credentials_rejected` needs new credentials, not a retry).
 6. When `reason` is `refused`, none of the above applies: don't flush and don't retry. The template the log names doesn't match the record, so nothing was sent and nothing on this host can fix it. Leave the session as it is, start a new one for the work, and check who can write to the store.
+
+A command that failed for a reason of its own and wrote nothing prints that error, not `push_owed`, even while another command's write is still owed. One stderr line then says so: `koto: session '<name>' still owes its bucket a push; run koto session flush <name>`. Act on the error first; the line is no sign that your own write is on this host. Then run the flush it names. If the line names no command, a flush can't send that push: treat the session as under `refused` above.
 
 `code: "session_conflict"` means this host's copy of the session can't be pushed over the bucket's: the two logs diverged, or the bucket's version record has moved past the one this host last synced. Same fields, with `resolve_command` in place of `push_command`. Don't flush or resubmit; escalate so a person runs `koto session resolve <name> --keep local` or `--keep remote`. A conflict found before the write landed comes with `applied: false`: nothing of the command happened.
 

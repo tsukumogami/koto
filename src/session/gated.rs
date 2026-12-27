@@ -20,29 +20,43 @@
 //! write is owed, and nothing reads the refusal as an object that's
 //! absent or a precondition that failed. [`write_refusal`] finds it again.
 //!
+//! A write the bucket took, or may have taken, is noted
+//! ([`crate::session::store_context::note_bucket_write`]), so a command that
+//! fails can say whether it wrote; one the bucket refused changed nothing and
+//! isn't ([`may_have_landed`]). The client asks a failed request again by
+//! itself and tells only how the last attempt went, so koto makes a write's
+//! attempts here, as the client would ([`send`]), and looks at each one: a
+//! write with no answer and then a 412 may have met its own first attempt. A
+//! caller that pushes older writes says so with
+//! [`crate::session::store_context::push_older_writes`].
+//!
 //! A command with a deadline can end every request at it
 //! ([`GatedBucket::end_requests_at`]). The bound sits here because the
 //! client has none that covers a whole request: its timeout starts once the
-//! connection is up, and it asks a failed request again after a second. So
+//! connection is up, and a failed request is asked again after a second. So
 //! each request then runs on a thread of its own, and koto stops waiting at
 //! the end time. That covers writes too, and one may land after koto
-//! stopped waiting, or be sent once more by the client's retry if koto is
+//! stopped waiting, or be sent once more by the retry if koto is
 //! still running: only a command whose writes are create-only, and owed
 //! until they're seen to land, may set an end time. Once set it can't be
 //! moved or lifted, and it cuts off every later request of the backend, so
 //! a command that does more bucket work afterwards mustn't set one.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use http::HeaderMap;
+use s3::command::Command;
 use s3::error::S3Error;
-use s3::request::ResponseData;
+use s3::request::blocking::AttoRequest;
+use s3::request::{Request, ResponseData};
 use s3::serde_types::{HeadObjectResult, ListBucketResult};
 use s3::Bucket;
 
 use crate::session::floor::{FloorGuard, GateDenial};
+use crate::session::store_context::{note_bucket_write, pushing_older_writes};
 
 /// A handle on one bucket, with its writes gated.
 #[derive(Clone, Debug)]
@@ -96,6 +110,106 @@ pub(crate) fn is_cut_off(e: &S3Error) -> bool {
         S3Error::Io(io) => io.get_ref().is_some_and(|inner| inner.is::<CutOff>()),
         _ => false,
     }
+}
+
+/// Whether a request koto stopped waiting for had been sent.
+fn unanswered_at_the_end(e: &S3Error) -> bool {
+    match e {
+        S3Error::Io(io) => io
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<CutOff>())
+            .is_some_and(|cut| cut.sent),
+        _ => false,
+    }
+}
+
+/// Whether one attempt at a PUT or DELETE may have changed the object
+/// although it failed with `e`. An answer that refuses the request says it
+/// didn't, and so does a connection nobody took. Everything else leaves it
+/// open: no answer, one that broke off, a 408, or a server's own failure.
+fn may_have_landed(e: &S3Error) -> bool {
+    match e {
+        S3Error::HttpFailWithBody(408, _) => true,
+        S3Error::HttpFailWithBody(501, _) => false,
+        S3Error::HttpFailWithBody(status, _) => !(300..500).contains(status),
+        S3Error::Atto(e) => !matches!(
+            e.kind(),
+            attohttpc::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
+        ),
+        _ => true,
+    }
+}
+
+/// A request that changes an object.
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    Put(&'a [u8], Option<&'a HeaderMap>),
+    Delete,
+}
+
+impl Change<'_> {
+    fn method(&self) -> &'static str {
+        match self {
+            Change::Put(..) => "PUT",
+            Change::Delete => "DELETE",
+        }
+    }
+}
+
+/// Send `change` of `path`, asking a failed request again as often and
+/// after the same waits as the client's own methods do, and give the answer
+/// they would. `landed` says, from the first attempt on, whether the change
+/// may have been made: it is set before each attempt and cleared after one
+/// that certainly changed nothing, unless an earlier attempt left it open.
+fn send(
+    bucket: &Bucket,
+    path: &str,
+    change: Change<'_>,
+    landed: &AtomicBool,
+) -> Result<ResponseData, S3Error> {
+    let command = match change {
+        Change::Put(content, headers) => Command::PutObject {
+            content,
+            content_type: "application/octet-stream",
+            custom_headers: headers.cloned(),
+            multipart: None,
+        },
+        Change::Delete => Command::DeleteObject,
+    };
+    let request = AttoRequest::new(bucket, path, command)?;
+    let mut retried = 0;
+    let response = loop {
+        let before = landed.swap(true, Ordering::SeqCst);
+        match request.response() {
+            Ok(response) => break response,
+            Err(e) => {
+                landed.store(before || may_have_landed(&e), Ordering::SeqCst);
+                if retried >= u64::from(s3::get_retries()) {
+                    return Err(e);
+                }
+                retried += 1;
+                std::thread::sleep(Duration::from_secs(retried * retried));
+            }
+        }
+    };
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            let value = value.to_str().unwrap_or("could-not-decode-header-value");
+            (name.to_string(), value.to_string())
+        })
+        .collect();
+    // The client gives a PUT's `ETag` as the body of its answer.
+    let body = match change {
+        Change::Put(..) => match response.headers().get("ETag") {
+            Some(etag) => etag.to_str()?.to_string().into(),
+            None => Vec::new().into(),
+        },
+        Change::Delete => response.bytes()?.into(),
+    };
+    Ok(ResponseData::new(body, status, headers))
 }
 
 /// Why the gate refused a write: what was asked and why, in a sentence a
@@ -294,14 +408,41 @@ impl GatedBucket {
         path: S,
         content: &[u8],
     ) -> Result<ResponseData, S3Error> {
-        let path = path.as_ref();
-        self.admit("PUT", path)?;
-        // Only a request on its own thread needs a copy of `content`.
-        let Some(until) = self.until.get() else {
-            return self.inner.put_object(path, content);
+        self.put_object_with_headers(path, content, None)
+    }
+
+    /// Make `change` of `path`, which the caller admitted, and note it as a
+    /// write of this command when it was made or may have been.
+    fn change(&self, path: &str, change: Change<'_>) -> Result<ResponseData, S3Error> {
+        let method = change.method();
+        nameable(method, path)?;
+        // As the request is sent: the guard of an older push may be gone by
+        // the time the answer is here.
+        let own = !pushing_older_writes();
+        let landed = Arc::new(AtomicBool::new(false));
+        let answer = match self.until.get() {
+            None => send(&self.inner, path, change, &landed),
+            // Only a request on its own thread needs copies.
+            Some(until) => {
+                let (key, landed) = (path.to_string(), Arc::clone(&landed));
+                let (content, headers) = match change {
+                    Change::Put(content, headers) => (Some(content.to_vec()), headers.cloned()),
+                    Change::Delete => (None, None),
+                };
+                self.ask_until(*until, method, path, move |b| {
+                    let change = match &content {
+                        Some(content) => Change::Put(content, headers.as_ref()),
+                        None => Change::Delete,
+                    };
+                    send(b, &key, change, &landed)
+                })
+            }
         };
-        let (key, content) = (path.to_string(), content.to_vec());
-        self.ask_until(*until, "PUT", path, move |b| b.put_object(key, &content))
+        let unanswered = answer.as_ref().is_err_and(unanswered_at_the_end);
+        if own && (unanswered || landed.load(Ordering::SeqCst)) {
+            note_bucket_write();
+        }
+        answer
     }
 
     /// PUT `content` at `path` with `custom_headers`, such as a
@@ -314,23 +455,14 @@ impl GatedBucket {
     ) -> Result<ResponseData, S3Error> {
         let path = path.as_ref();
         self.admit("PUT", path)?;
-        let Some(until) = self.until.get() else {
-            return self
-                .inner
-                .put_object_with_headers(path, content, custom_headers);
-        };
-        let (key, content) = (path.to_string(), content.to_vec());
-        self.ask_until(*until, "PUT", path, move |b| {
-            b.put_object_with_headers(key, &content, custom_headers)
-        })
+        self.change(path, Change::Put(content, custom_headers.as_ref()))
     }
 
     /// DELETE `path`.
     pub fn delete_object<S: AsRef<str>>(&self, path: S) -> Result<ResponseData, S3Error> {
         let path = path.as_ref();
         self.admit("DELETE", path)?;
-        let key = path.to_string();
-        self.ask("DELETE", path, move |b| b.delete_object(key))
+        self.change(path, Change::Delete)
     }
 
     /// GET `path`. An answer that isn't the whole object is an error: see
@@ -489,18 +621,13 @@ impl FloorRecords<'_> {
         headers: Option<HeaderMap>,
     ) -> Result<ResponseData, S3Error> {
         self.admit("PUT", key)?;
-        let (path, body) = (key.to_string(), body.to_vec());
-        self.bucket.ask("PUT", key, move |b| {
-            b.put_object_with_headers(path, &body, headers)
-        })
+        self.bucket.change(key, Change::Put(body, headers.as_ref()))
     }
 
     /// DELETE a floor key.
     pub fn delete(&self, key: &str) -> Result<ResponseData, S3Error> {
         self.admit("DELETE", key)?;
-        let path = key.to_string();
-        self.bucket
-            .ask("DELETE", key, move |b| b.delete_object(path))
+        self.bucket.change(key, Change::Delete)
     }
 }
 
@@ -959,5 +1086,200 @@ mod tests {
         assert!(!is_transient(&cut_off("GET", "k", true)));
         assert!(!is_transient(&cut_off("GET", "k", false)));
         assert!(is_transient(&S3Error::Io(std::io::Error::other("reset"))));
+    }
+
+    /// Whether what `send` did on this thread was noted as a write to the
+    /// bucket.
+    fn noted_by(send: impl FnOnce()) -> bool {
+        use crate::session::store_context::{forget_own_writes_for_test, own_writes_for_test};
+        forget_own_writes_for_test();
+        send();
+        own_writes_for_test(std::path::Path::new("/x/a")).1
+    }
+
+    /// A handle on an endpoint that answers the first request with the first
+    /// of `replies`, the next with the next, and closes the connection after
+    /// each. An empty reply is a connection closed without an answer. The
+    /// last one answers every request after it.
+    fn answering_in_turn(replies: &'static [&'static str]) -> GatedBucket {
+        counting_in_turn(replies).0
+    }
+
+    /// [`answering_in_turn`], and how many requests came.
+    fn counting_in_turn(
+        replies: &'static [&'static str],
+    ) -> (GatedBucket, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = handle(&listener);
+        let came = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = came.clone();
+        std::thread::spawn(move || {
+            let turns = replies.iter().chain(replies.last().into_iter().cycle());
+            for (mut stream, reply) in listener.incoming().flatten().zip(turns) {
+                let request = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = request
+                    .lines()
+                    .map_while(Result::ok)
+                    .find(|line| line.is_empty());
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (bucket, came)
+    }
+
+    const TAKEN: &str = "HTTP/1.1 200 OK\r\nETag: \"tag\"\r\nContent-Length: 0\r\n\r\n";
+    const DENIED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+    const HELD: &str = "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n";
+
+    /// A write is noted when the bucket took it or may have; one the bucket
+    /// refused changed nothing.
+    #[test]
+    fn a_write_is_noted_by_what_the_bucket_answered() {
+        let cases: [(&str, &'static [&'static str], bool); 11] = [
+            ("taken", &[TAKEN], true),
+            ("denied", &[DENIED], false),
+            ("precondition failed", &[HELD], false),
+            (
+                "conflict",
+                &["HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n"],
+                false,
+            ),
+            (
+                "not implemented",
+                &["HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n"],
+                false,
+            ),
+            (
+                "timed out there",
+                &["HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\n\r\n"],
+                true,
+            ),
+            (
+                "failed there",
+                &["HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"],
+                true,
+            ),
+            ("no answer", &[""], true),
+            // The second attempt may have met what the first one wrote.
+            ("no answer, then held", &["", HELD], true),
+            ("denied, then taken", &[DENIED, TAKEN], true),
+            ("denied, then no answer", &[DENIED, ""], true),
+        ];
+        let mut wrong = Vec::new();
+        for (what, replies, want) in cases {
+            for end in [false, true] {
+                let bucket = answering_in_turn(replies);
+                if end {
+                    bucket.end_requests_at(Instant::now() + Duration::from_secs(60));
+                }
+                if noted_by(|| drop(bucket.put_object("p/a", b"x"))) != want {
+                    wrong.push((what, end));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<(&str, bool)>::new());
+    }
+
+    #[test]
+    fn a_write_nobody_took_the_connection_of_is_not_noted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bucket = handle(&listener);
+        drop(listener);
+        assert!(!noted_by(|| {
+            bucket.put_object("p/a", b"x").unwrap_err();
+        }));
+    }
+
+    #[test]
+    fn a_write_cut_off_at_the_end_time_is_noted_only_when_it_was_sent() {
+        let (bucket, _) = silent();
+        bucket.end_requests_at(Instant::now() + Duration::from_millis(300));
+        assert!(noted_by(|| {
+            let e = bucket.put_object("p/a", b"x").unwrap_err();
+            assert!(e.to_string().contains("had no answer"), "{e}");
+        }));
+        assert!(!noted_by(|| {
+            let e = bucket.put_object("p/a", b"x").unwrap_err();
+            assert!(e.to_string().contains("wasn't sent"), "{e}");
+        }));
+    }
+
+    /// koto makes a write's attempts itself, so it has to answer as the
+    /// client's own methods do, ask as often, and wait before it asks again.
+    #[test]
+    fn a_write_is_answered_as_the_client_answers_it() {
+        fn shown(answer: Result<ResponseData, S3Error>) -> String {
+            match answer {
+                Ok(r) => {
+                    let mut headers: Vec<_> = r.headers().into_iter().collect();
+                    headers.sort();
+                    format!("{} {:?} {headers:?}", r.status_code(), r.bytes())
+                }
+                Err(e) => format!("{e:?}"),
+            }
+        }
+        const GONE: &str = "HTTP/1.1 200 OK\r\nX-A: b\r\nContent-Length: 4\r\n\r\ngone";
+        for replies in [
+            &[TAKEN] as &[&str],
+            &[GONE],
+            &["HTTP/1.1 204 No Content\r\n\r\n"],
+            &["HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno"],
+            &["", TAKEN],
+            &["", HELD],
+        ] {
+            let put = |send: &dyn Fn(&GatedBucket) -> Result<ResponseData, S3Error>| {
+                let (bucket, came) = counting_in_turn(replies);
+                let started = Instant::now();
+                let answer = shown(send(&bucket));
+                let took = started.elapsed();
+                let came = came.load(std::sync::atomic::Ordering::SeqCst);
+                // Only the least: a busy machine makes any wait longer.
+                if came > 1 {
+                    assert!(took >= Duration::from_secs(1), "PUT {replies:?}: {took:?}");
+                }
+                (answer, came)
+            };
+            assert_eq!(
+                put(&|b| b.put_object("p/a", b"x")),
+                put(&|b| b.inner.put_object("p/a", b"x")),
+                "PUT {replies:?}"
+            );
+            assert_eq!(
+                shown(answering_in_turn(replies).delete_object("p/a")),
+                shown(answering_in_turn(replies).inner.delete_object("p/a")),
+                "DELETE {replies:?}"
+            );
+        }
+    }
+
+    /// Every way to change an object is noted once the bucket took it; a
+    /// read and a write refused before it was sent are not.
+    #[test]
+    fn each_request_that_changes_an_object_is_noted() {
+        let mut wrong = Vec::new();
+        let mut noted = |what: &'static str, want: bool, send: &dyn Fn(&GatedBucket)| {
+            if noted_by(|| send(&answering(TAKEN))) != want {
+                wrong.push(what);
+            }
+        };
+        let floor = format!("{}1.0.0", crate::session::floor::FLOOR_V1_PREFIX);
+        noted("PUT", true, &|b| drop(b.put_object("p/a", b"x")));
+        noted("conditional PUT", true, &|b| {
+            drop(b.put_object_with_headers("p/a", b"x", None))
+        });
+        noted("DELETE", true, &|b| drop(b.delete_object("p/a")));
+        noted("floor PUT", true, &|b| {
+            drop(b.floor_records().put(&floor, b"{}", None))
+        });
+        noted("floor DELETE", true, &|b| {
+            drop(b.floor_records().delete(&floor))
+        });
+        noted("GET", false, &|b| drop(b.get_object("p/a")));
+        noted("refused floor PUT", false, &|b| {
+            drop(b.floor_records().put("p/a", b"{}", None))
+        });
+        assert_eq!(wrong, Vec::<&str>::new());
     }
 }

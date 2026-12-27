@@ -1030,6 +1030,22 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A command that wrote nothing reports its own error, not another's push
+  ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
+  cloud backend, a command that failed before it wrote anything, such as a
+  `koto context add` refused because the state log was busy or a
+  `koto context remove` given a key koto can't store, printed
+  `push_owed` with `applied: true` when another command's push of the same
+  session was still pending. It now prints its own error with its own exit
+  code. If the session still owes a push, one line on stderr says so and
+  names the `koto session flush` that sends it. A write the bucket refused
+  isn't counted as made, and neither is the push of something an earlier
+  command left owed. A `koto init` refused because another one took its name
+  while it ran says that the session already exists; with `--parent` or
+  `--supersede` it names the session whose log keeps an entry it wrote before
+  that. A command that
+  failed after it may have written still prints `push_owed`, and so does one
+  that succeeded while another command's push is owed.
 - **A `koto context add` that is killed or runs out of disk keeps the old value
   ([koto#375](https://github.com/tsukumogami/koto/issues/375)).** The add wrote
   over the key's file in place, so one that stopped half way left the key empty
