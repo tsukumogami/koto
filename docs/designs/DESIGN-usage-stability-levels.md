@@ -715,11 +715,13 @@ remedy says to mark the answer `never` or call the use experimental.
 | `E-CLASSIFIER-NEVER-ACTS` | in a stable question, an answer not marked `never` that no conditional transition accepts or whose every accepting transition breaks a rule of `E-DECIDER-FLOOR`, or every answer marked `never` | yes |
 
 A transition whose `when` doesn't name the field counts as accepting any answer,
-because it may match on other evidence. Two cases can still only be caught when
-the workflow runs, as today: an answer that turns out to match a transition that
+because it may match on other evidence. One that names it accepts an answer by
+type, as the engine does: `"true"` doesn't accept the boolean `true`. Three cases
+can still only be caught when the workflow runs, as today: an answer that turns out to match a transition that
 breaks one of those rules without naming the field, such as one that reaches it
-as `evidence.<field>`, while another transition was open to it, and an answer that
-matches several transitions. The answer then doesn't act and the agent decides.
+as `evidence.<field>`, while another transition was open to it; an answer that
+matches several transitions; and an answer that then matches none, because a
+transition's other conditions don't hold. The answer then doesn't act and the agent decides.
 
 **Running a command within a limit**
 
