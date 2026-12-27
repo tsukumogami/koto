@@ -280,14 +280,26 @@ fn sync_event_line(file: &std::fs::File) -> std::io::Result<()> {
 pub(crate) enum LogLeft {
     /// Nothing of the event, and a log another append can go on.
     Appendable,
-    /// Nothing of the event: the log's last line is whole and can't be read
-    /// as an event, so every append is refused.
+    /// Nothing of the event: the log ends in a whole line and holds one that
+    /// can't be read, so every append is refused.
     Unappendable,
     /// A last line that isn't whole, which refuses every later append: part
     /// of this event, or what an earlier writer left.
     Unfinished,
     /// The event's whole line. What failed is its newline or its sync.
     Whole,
+}
+
+impl LogLeft {
+    /// What a log of these `bytes` is to an append it refuses because a line
+    /// can't be read.
+    fn unreadable(bytes: &[u8]) -> Self {
+        if bytes.ends_with(b"\n") {
+            LogLeft::Unappendable
+        } else {
+            LogLeft::Unfinished
+        }
+    }
 }
 
 /// An append that failed, with what it left in the log.
@@ -450,6 +462,47 @@ mod single_write_tests {
                 assert_eq!(e.to_string(), "no room");
             }
             write_event_to(&mut Room(lead + len + 1), &event, unterminated).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+mod unreadable_log_tests {
+    use super::*;
+
+    /// Bytes that aren't UTF-8 in any line refuse the append. What the error
+    /// says of the log's end depends on its last newline alone.
+    #[test]
+    fn a_log_that_is_not_utf8_says_how_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        for (log, left) in [
+            (
+                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3"[..],
+                LogLeft::Unfinished,
+            ),
+            (
+                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\n"[..],
+                LogLeft::Unappendable,
+            ),
+            (
+                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\"}\n{\"seq\":2}\n"[..],
+                LogLeft::Unappendable,
+            ),
+        ] {
+            std::fs::write(&path, log).unwrap();
+            let e = read_for_append(&path).unwrap_err();
+            let text = String::from_utf8_lossy(log);
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "failed to read state file {}: stream did not contain valid UTF-8",
+                    path.display()
+                ),
+                "{text}"
+            );
+            let failed = e.downcast_ref::<AppendFailed>();
+            assert_eq!(failed.map(|f| f.left), Some(left), "{text}");
         }
     }
 }
@@ -1544,11 +1597,21 @@ fn prepare_append<H: LogHeader>(path: &Path) -> anyhow::Result<AppendTail> {
     tail_for_append::<H>(path, content)
 }
 
-/// The read [`prepare_append`] starts with: the log's bytes, or an error
-/// naming a log that doesn't exist.
+/// The read [`prepare_append`] starts with: the log's text, or an error
+/// naming a log that doesn't exist. Bytes that aren't UTF-8 refuse every
+/// append, so their error is an [`AppendFailed`].
 fn read_for_append(path: &Path) -> anyhow::Result<String> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => Ok(content),
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
+            AppendFailed {
+                left: LogLeft::unreadable(e.as_bytes()),
+                message: format!(
+                    "failed to read state file {}: stream did not contain valid UTF-8",
+                    path.display()
+                ),
+            }
+            .into()
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(anyhow::anyhow!(
             "state file {} does not exist, so nothing was appended; a session's log is written when the session is created, never by an append",
             path.display()
@@ -1567,17 +1630,8 @@ fn tail_for_append<H: LogHeader>(path: &Path, content: String) -> anyhow::Result
         next_seq,
         unterminated,
         merged,
-    } = plan_append::<H>(&content, path).map_err(|e| {
-        let whole = content.ends_with('\n');
-        refused_by_log(
-            e,
-            if whole {
-                LogLeft::Unappendable
-            } else {
-                LogLeft::Unfinished
-            },
-        )
-    })?;
+    } = plan_append::<H>(&content, path)
+        .map_err(|e| refused_by_log(e, LogLeft::unreadable(content.as_bytes())))?;
     let Some(merged) = merged else {
         return Ok(AppendTail {
             next_seq,
@@ -1592,6 +1646,9 @@ fn tail_for_append<H: LogHeader>(path: &Path, content: String) -> anyhow::Result
         merged.line_number,
         &merged.pieces,
     )
+    // Deliberately cautious: a split that only had no room for its backup
+    // would go through later, but one that failed part way may not, so the
+    // error promises neither.
     .map_err(|e| refused_by_log(e, LogLeft::Unappendable))?;
     Ok(AppendTail {
         next_seq,

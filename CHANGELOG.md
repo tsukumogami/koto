@@ -1037,10 +1037,12 @@ to `0.9.x`).
   `applied: true` and advised a flush, which sent the content and left the
   event missing. On either backend the add now exits 3 with an error that says
   the content is stored and what became of the event: not written, and the same
-  command adds it; not in the log, which takes no more events as it stands; or
-  in the log and not confirmed on disk. The add leaves no push of the log owed
-  for an event that isn't there. An add whose event is written and whose push
-  failed still prints `push_owed` with `applied: true`.
+  command adds it; not in the log, which takes no more events as it stands,
+  because its last line is unfinished or a line can't be read; or in the log and
+  not confirmed on disk. The add leaves no push of the log owed for an event
+  that isn't there, unless it repaired the end of the log before it failed. An
+  add whose event is written and whose push failed still prints `push_owed` with
+  `applied: true`.
 - **A command that wrote nothing reports its own error, not another's push
   ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
   cloud backend, a command that failed before it wrote anything, such as a

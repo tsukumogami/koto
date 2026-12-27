@@ -341,6 +341,48 @@ fn an_add_to_a_log_with_an_unreadable_last_line_promises_nothing() {
     }
 }
 
+/// The log holds bytes that aren't UTF-8, so no event can follow: the add
+/// never promises that a second run adds the event, and the second run
+/// answers the same. The cloud store reads the whole log before it stores the
+/// content, so there nothing is stored.
+#[test]
+fn an_add_to_a_log_that_is_not_utf8_promises_nothing() {
+    let cut = &b"{\"seq\":2,\"note\":\"caf\xc3"[..];
+    let ended = &b"{\"seq\":2,\"note\":\"caf\xc3\n"[..];
+    let earlier = &b"{\"seq\":2,\"note\":\"caf\xc3\"}\n{\"seq\":3}\n"[..];
+    for store in BOTH {
+        for (tail, unfinished) in [(cut, true), (ended, false), (earlier, false)] {
+            let s = Session::new(store, false);
+            let before = [&s.log()[..], tail].concat();
+            std::fs::write(s.log_path(), &before).unwrap();
+            for _ in 0..2 {
+                let out = s.run(ADD, &[], None);
+                let tail = String::from_utf8_lossy(tail);
+                let text = format!("{store:?}, {tail}: {}", describe(&out));
+                if store == Store::Cloud {
+                    assert_eq!(out.status.code(), Some(3), "{text}");
+                    let object = only_object(&out);
+                    let error = object["error"].as_str().unwrap();
+                    assert!(error.starts_with("failed to read state file "), "{text}");
+                    assert!(object.get("applied").is_none(), "{text}");
+                    assert!(!s.dir().join("ctx").join(KEY).exists(), "{text}");
+                } else if unfinished {
+                    s.assert_line_unfinished(&out);
+                } else {
+                    let error = s.own_error(&out);
+                    assert!(
+                        error.contains("event couldn't be written to the session's log: "),
+                        "{text}"
+                    );
+                    assert!(!error.to_lowercase().contains("again"), "{text}");
+                }
+                s.assert_owes_nothing(&out);
+                assert_eq!(s.log(), before, "{text}");
+            }
+        }
+    }
+}
+
 /// The line is whole and its sync failed: the event is in the log and its
 /// push is owed, and nothing asks for a second run, which would add it twice.
 #[test]
