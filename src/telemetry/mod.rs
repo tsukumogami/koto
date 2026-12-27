@@ -117,7 +117,8 @@
 //!
 //!   All six decider kinds carry `koto.classifier.stability`, the use's
 //!   level: `stable`, or `experimental`, which a use whose author named no
-//!   level counts as (see `exported_level`).
+//!   level counts as (see `exported_level`). Only a `decider_check_answered`
+//!   whose fallback the log doesn't hold leaves it out.
 //! - `rule_delivered`: one per `rule_delivered` event (a failed criterion's
 //!   rule handed back in a `koto next` response, or a rule a command check
 //!   said it printed or refused), with the state, the gate as
@@ -1485,7 +1486,8 @@ fn decider_consulted(relay: &Relay<'_>, c: &crate::decider::DeciderConsultation)
     records
 }
 
-/// On all six decider kinds: the level of the use the record is about.
+/// On all six decider kinds: the level of the use the record is about. An
+/// answer to a criterion has it only when the log holds the fallback.
 const STABILITY_FIELD: &str = "koto.classifier.stability";
 
 /// The exported level of a use whose author named `named`. An event leaves
@@ -1500,7 +1502,7 @@ fn exported_level(named: Option<Stability>) -> &'static str {
 /// read one consultation two ways. It is a declared value or one of the
 /// report's fixed words, all of them name-shaped but a declared value outside
 /// the shape, which is digested.
-fn decider_answer(
+fn field_answer(
     outcome: crate::decider::ConsultationOutcome,
     fc: &crate::decider::FieldConsultation,
 ) -> String {
@@ -1559,7 +1561,7 @@ fn with_field(
         .name("koto.decider.field", Some(name_or_digest(field).as_str()))
         .name(
             "koto.decider.answer",
-            Some(decider_answer(outcome, fc).as_str()),
+            Some(field_answer(outcome, fc).as_str()),
         )
         .name("koto.decider.mode", mode.map(|m| m.as_str()))
         .opt_flag("koto.decider.threshold_met", threshold_met)
@@ -1618,7 +1620,7 @@ fn paired(payload: &EventPayload, relay: &Relay<'_>, prior_log: &str) -> Vec<Rec
                             .name("koto.decider.field", Some(name_or_digest(field).as_str()))
                             .name(
                                 "koto.decider.answer",
-                                Some(decider_answer(c.outcome, fc).as_str()),
+                                Some(field_answer(c.outcome, fc).as_str()),
                             )
                             .name("koto.decider.agent_answer", Some(answer.as_str()))
                             .int(CONSULTED_SEQ_FIELD, Some(consulted_seq))
