@@ -736,6 +736,8 @@ pub fn run_shell_command_within(
 
     // The last signal to the group is out, so the command's id may go now.
     let status = child.try_wait();
+    // Remembers what to reap. For a command that ended in time with nothing
+    // below koto before, it's the only reading there is.
     processes.read();
     processes.reap();
 
@@ -746,7 +748,7 @@ pub fn run_shell_command_within(
     while !streams_ended() && ended.elapsed() < drain {
         std::thread::sleep(LIMIT_POLL.min(drain));
     }
-    // What only the last look killed has had that long to exit.
+    // What only the last look killed may have exited by now.
     processes.reap();
 
     let (exit_code, failure_kind, note) = match in_time.and_then(|yes| Ok((yes, status?))) {
@@ -845,14 +847,15 @@ fn has_exited(pid: i32) -> std::io::Result<bool> {
 /// Which of the processes below koto belong to one limited command.
 ///
 /// With nothing below koto before the command, everything there is the
-/// command's. Otherwise what is in the command's group is, with everything
-/// below it, and a child of koto outside that group only if it is the command
-/// or was seen to be the command's earlier; any other child is left alone with
-/// everything below it. Such a child was there before, or is an
-/// orphan koto adopted that may come from one that was, and an orphan of the
-/// command that was never seen below it can outlive the limit that way. A
-/// process that was there before needs no list of its own: it stays below such
-/// a child or, when its parent exits, becomes one.
+/// command's. Otherwise these are, each with everything below it: what is in
+/// the command's group, whoever its parent is, and a child of koto that is the
+/// command or was seen to be the command's earlier. Any other child of koto is
+/// left alone, and so is what is below it and not in the group. Such a child
+/// was there before, or is an orphan koto adopted that may come from one that
+/// was, and an orphan of the command that was never seen as the command's can
+/// outlive the limit that way. A process that was there before needs no list
+/// of its own: it stays below such a child or, when its parent exits, becomes
+/// one.
 struct CommandProcesses {
     /// The command's pid, which is also its group's id.
     command: i32,
@@ -871,6 +874,7 @@ impl CommandProcesses {
         let me = std::process::id() as i32;
         let all = read_processes()?;
         let group = all.iter().filter(|p| p.pgid == self.command);
+        // The command's pid counts for itself: it may have changed its group.
         let ours = below_this_process(&all, group.copied().collect(), |p| {
             !others || p.ppid != me || p.pid == self.command || self.seen.contains(&p.id())
         });
@@ -1280,8 +1284,9 @@ fn read_processes() -> Option<Vec<Process>> {
     Some(pids.filter_map(Process::read).collect())
 }
 
-/// `found`, and the processes below those and below this one by parent links.
-/// One that `admit` refuses is left out with everything below it.
+/// The processes below this one by parent links, without any that `admit`
+/// refuses and without what is found only below a refused one. The walk starts
+/// from `found` too: those are in the result unasked, with what is below them.
 fn below_this_process(
     all: &[Process],
     mut found: Vec<Process>,

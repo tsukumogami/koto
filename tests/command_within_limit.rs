@@ -372,8 +372,9 @@ mod linux {
     }
 
     /// The parent leaves the group and loses its own parent before koto sees
-    /// it, so it's left alone. Its child is still in the group. Three of them,
-    /// since a look can come early enough to see one.
+    /// it, so it's left alone and can outlive the limit. Its child is still in
+    /// the group. There are three, since a look that comes early enough to see
+    /// such a parent ends it, and then its child doesn't show anything.
     #[test]
     fn a_group_member_below_a_process_left_alone_is_gone() {
         let mut p = Processes::new();
