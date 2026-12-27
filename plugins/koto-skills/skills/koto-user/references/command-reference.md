@@ -1705,6 +1705,17 @@ No stdout on success. Exit 2 with `workflow '<session>' not found` if the sessio
 
 A value is stored whole or not at all. An add that is killed, or that finds no room on the disk, leaves the key's old value in place, or the key absent, and no part of the new value reaches the bucket. An add that failed this way exits 3 with an `error` starting `failed to write content file` and ending with the cause: when that's a full disk, make room, then run the same add again. There's nothing to flush for it.
 
+An add can also store its content and then fail on its `context_added` event in this host's log. It exits 3 with an `error` starting `context key '<key>' of session '<session>' is stored`, and the rest says what to do:
+
+| The `error` says | What is there | Next step |
+|------------------|---------------|-----------|
+| the event `couldn't be written to the session's log`, ending `Run the same command again to add the event.` | The content; nothing of the event | Clear the cause it names (a full disk, a log that can't be opened), then run the same add again. It stores the same content and adds one event. |
+| the event `couldn't be written to the session's log`, without that last sentence | The content; nothing of the event. The log holds a line koto can't read, so every later append is refused too | Don't repeat the add, and don't flush. Report the session and the error. |
+| the event `isn't in the session's log, which ends in an unfinished line` | The content, and a log whose last line is cut off, which refuses every later append | Don't repeat the add, and don't flush: a push sends the log as it is, cut-off line included. Report the session and the error. |
+| the event `is in the session's log, but koto couldn't confirm that the log is on disk` | The content and the event | Don't repeat the add, which would write a second event. Under the cloud backend the log's push is still owed, and `koto session flush <name>` sends it. |
+
+If a stderr line says the session still owes its bucket a push, that is another write, the content's upload, or a repair the add made to the end of the log. Run the flush it names only when the `error` ends `Run the same command again to add the event.` or says the event is in the log. In the other two cases the line can appear too, and you don't follow it: the log ends in an unfinished line or holds one koto can't read, and the flush would send it to the bucket as it is.
+
 Under the cloud backend, an add made outside a tick or write window uploads the key's object before the manifest. koto asks the bucket up to twice and, when the last failure could still have stored it, reads the object back. When the bucket doesn't confirm it, the add exits 3 with an error naming the key. The content stays on this host, the add logs no `context_added` event, and the bucket's manifest leaves the key out until a later push of the session uploads it. Run the add again once the bucket answers.
 
 ---
