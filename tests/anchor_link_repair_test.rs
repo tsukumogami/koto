@@ -9,8 +9,11 @@
 //! killing a real open between the two, with no store file edited: the open
 //! is made to wait at its link write, on a lock the test holds under the
 //! local backend and on a held reply under the cloud one, and is killed
-//! there. Homes and stores are scratch ones, and the bucket is the
-//! in-process endpoint in `support/fake_s3.rs`.
+//! there. One test needs an open killed inside the link's write, where no
+//! wait can be placed: it kills the open just before and puts in place the
+//! link's file that a finished open in another home wrote. Homes and stores
+//! are scratch ones, and the bucket is the in-process endpoint in
+//! `support/fake_s3.rs`.
 
 #![cfg(unix)]
 
@@ -21,6 +24,7 @@ mod fleet_home;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
@@ -363,21 +367,38 @@ fn the_next_open_writes_the_link_a_killed_open_left_out() {
 /// open writes it whole.
 #[test]
 fn the_next_open_finishes_a_link_the_manifest_does_not_list() {
+    // The link's file, from the same open in another home, which finished.
+    let whole = Local::new();
+    let args = open_args("w", "startup", "anchor-C");
+    whole.ok(&args.iter().map(String::as_str).collect::<Vec<_>>());
+    let written = std::fs::read(whole.link("anchor-w", "anchor-C")).unwrap();
+
     let l = Local::new();
     let ctx = l.dir("anchor-w").join("ctx");
     std::fs::create_dir_all(&ctx).unwrap();
     // Reading a FIFO waits for a writer, so the open stops where it reads
-    // the manifest to add the link's entry.
+    // the manifest to add the link's entry. Opening the FIFO to write, with
+    // no wait, works only once the open is there.
     let manifest = ctx.join("manifest.json");
     let path = std::ffi::CString::new(manifest.to_str().unwrap()).unwrap();
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
     let open = l.spawn_open("w", "anchor-C");
-    let link = l.link("anchor-w", "anchor-C");
-    wait_for("the open never wrote its link's file", || {
-        std::fs::read(&link).is_ok_and(|b| serde_json::from_slice::<Value>(&b).is_ok())
+    let mut held = None;
+    wait_for("the open never read the manifest", || {
+        held = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&manifest)
+            .ok();
+        held.is_some()
     });
     kill(open);
+    drop(held);
     std::fs::remove_file(&manifest).unwrap();
+    // The open reads the manifest, puts the link's file in place and then
+    // replaces the manifest. Nothing can stop it between the last two, so
+    // the file is put there here, into the folder the open made for it.
+    std::fs::write(l.link("anchor-w", "anchor-C"), written).unwrap();
     l.assert_lost("anchor-w");
 
     l.reopen("w", "anchor-C");

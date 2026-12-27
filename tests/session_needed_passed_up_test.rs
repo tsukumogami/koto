@@ -26,6 +26,8 @@ mod koto_command;
 mod prompt_fixture;
 #[path = "support/question_env.rs"]
 mod question_env;
+#[path = "support/trusted_index.rs"]
+mod trusted_index;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -125,12 +127,9 @@ fn index(env: &Env) -> PathBuf {
     env.sessions().join(".path-index.jsonl")
 }
 
-/// Build an index `needed` trusts for the store as it is now.
+/// Build an index that vouches for every session of the store as it is now.
 fn build_index(env: &Env) {
-    // A witness is written only for a log whose ctime is 2 seconds old.
-    std::thread::sleep(std::time::Duration::from_millis(2300));
-    let out = env.run_env(&[FSTYPE], &["session", "path-index", "rebuild"]);
-    assert_eq!(out.code, 0, "{}", out.all());
+    trusted_index::build(env, &[FSTYPE], &[]);
 }
 
 /// Whether `session`'s directory is needed: the exit code and line, the
@@ -141,6 +140,11 @@ fn needed(env: &Env, session: &str) -> (i32, String) {
 
 fn needed_with(env: &Env, session: &str, flags: &[&str]) -> (i32, String) {
     build_index(env);
+    both_routes(env, session, flags)
+}
+
+/// The answer from the index as it is, and then from a full scan without it.
+fn both_routes(env: &Env, session: &str, flags: &[&str]) -> (i32, String) {
     let indexed = ask_with(env, session, &[], flags);
     assert!(
         !indexed.stderr.contains("full scan"),
@@ -414,7 +418,7 @@ fn damage_log(env: &Env, session: &str) {
 /// had already left doesn't release the path.
 #[test]
 fn a_carry_that_cant_be_judged_doesnt_release_the_path() {
-    for damaged in ["lead", "aide"] {
+    let stores = ["lead", "aide"].map(|damaged| {
         let env = Env::new();
         start(&env, "director", None);
         start(&env, "manager", Some("director"));
@@ -425,10 +429,18 @@ fn a_carry_that_cant_be_judged_doesnt_release_the_path() {
         env.readdress(&q, "manager", "session:director");
         carry(&env, &q, "lead", "aide");
         finish(&env, "worker");
-        assert_eq!(needed(&env, "worker").0, 1, "{damaged}");
-        damage_log(&env, damaged);
-        env.say_ok(&q, "director", "yes");
-        let (code, text) = needed(&env, "worker");
+        (damaged, env, q)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (damaged, env, _) in &stores {
+        assert_eq!(needed(env, "worker").0, 1, "{damaged}");
+    }
+    for (damaged, env, q) in &stores {
+        damage_log(env, damaged);
+        env.say_ok(q, "director", "yes");
+    }
+    for (damaged, env, q) in &stores {
+        let (code, text) = needed(env, "worker");
         assert_eq!(code, 2, "{damaged}: {text}");
         assert!(text.contains(&q.identity()), "{damaged}: {text}");
     }
@@ -451,14 +463,15 @@ fn go_on_elsewhere(env: &Env, session: &str, next: &str) {
 fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
     // `second`'s links also show that `worker`'s run goes on, which keeps the
     // path by itself while `worker` hadn't finished.
-    for (what, finished, want) in [
+    let stores = [
         ("third/ctx/koto/links/continues", false, 2),
         ("second/ctx/koto/links/continues", false, 1),
         ("second/ctx/koto/superseded-by", false, 2),
         ("third/ctx/koto/links/continues", true, 2),
         ("second/ctx/koto/links/continues", true, 2),
         ("second/ctx/koto/superseded-by", true, 2),
-    ] {
+    ]
+    .map(|(what, finished, want)| {
         let env = chain();
         let q = env.raise("worker", "q1", "session:manager", &[]);
         if finished {
@@ -467,7 +480,10 @@ fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
         go_on_elsewhere(&env, "worker", "second");
         go_on_elsewhere(&env, "second", "third");
         env.readdress(&q, "third", "person:owner");
-        assert_eq!(needed(&env, "worker").0, 1, "{what}");
+        (what, want, env, q)
+    });
+    for (what, want, env, q) in &stores {
+        assert_eq!(needed(env, "worker").0, 1, "{what}");
         let path = env.sessions().join(what);
         if path.is_dir() {
             std::fs::remove_dir_all(&path).unwrap();
@@ -475,9 +491,9 @@ fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
         } else {
             cut(&path);
         }
-        env.say_ok(&q, "manager", "yes");
-        let (code, text) = needed(&env, "worker");
-        assert_eq!(code, want, "{what}: {text}");
+        env.say_ok(q, "manager", "yes");
+        let (code, text) = needed(env, "worker");
+        assert_eq!(code, *want, "{what}: {text}");
     }
 }
 
@@ -489,7 +505,7 @@ fn a_pass_up_by_a_successor_that_cant_be_judged_doesnt_release_the_path() {
 /// index with such a header, so only the full scan answers then.
 #[test]
 fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
-    for broken in ["header", "newer header", "links"] {
+    let stores = ["header", "newer header", "links"].map(|broken| {
         let env = Env::new();
         let old = env.open_anchor("m-1", &[]);
         let new = env.open_anchor("m-2", &[]);
@@ -503,10 +519,16 @@ fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
         }
         env.readdress(&q, "manager3", "person:owner");
         finish(&env, "worker");
-        assert_eq!(needed(&env, "worker").0, 1);
+        (broken, env, q, old)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (broken, env, ..) in &stores {
+        assert_eq!(needed(env, "worker").0, 1, "{broken}");
+    }
+    for (broken, env, q, old) in &stores {
         let log = env.sessions().join("manager2/koto-manager2.state.jsonl");
         let text = std::fs::read_to_string(&log).unwrap();
-        match broken {
+        match *broken {
             "header" => {
                 let rest = text.split_once('\n').unwrap().1;
                 std::fs::write(&log, format!("{{not json\n{rest}")).unwrap();
@@ -522,14 +544,16 @@ fn a_pass_up_for_an_anchor_that_cant_be_judged_doesnt_release_the_path() {
                 std::fs::write(&links, "").unwrap();
             }
         }
-        env.say_ok(&q, &old, "yes");
-        assert!(!history_open(&env, &q));
-        let code = if broken == "header" {
-            let out = ask(&env, "worker", &[]);
+        env.say_ok(q, old, "yes");
+        assert!(!history_open(env, q));
+    }
+    for (broken, env, ..) in &stores {
+        let code = if *broken == "header" {
+            let out = ask(env, "worker", &[]);
             assert!(out.stderr.contains("full scan"), "{}", out.all());
             out.code
         } else {
-            needed(&env, "worker").0
+            needed(env, "worker").0
         };
         assert_eq!(code, 2, "{broken}");
     }
@@ -673,13 +697,24 @@ const LAYOUTS: [(Layout, &[&str]); 3] = [
 /// the carry all the same, the question is open and keeps the path itself.
 #[test]
 fn a_carry_that_rests_on_a_successor_that_cant_be_read_doesnt_release_the_path() {
-    for (layout, files) in LAYOUTS {
-        let mut dropped = 0;
-        for file in files {
+    let stores = LAYOUTS.map(|(layout, files)| {
+        let store = |file: &&'static str| {
             let m = layout();
             m.answer_late();
-            assert_eq!(needed(&m.env, "worker").0, 1, "{file} before");
-            break_file(&m.env, file);
+            (*file, m)
+        };
+        files.iter().map(store).collect::<Vec<_>>()
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (file, m) in stores.iter().flatten() {
+        assert_eq!(needed(&m.env, "worker").0, 1, "{file} before");
+    }
+    for (file, m) in stores.iter().flatten() {
+        break_file(&m.env, file);
+    }
+    for (layout, (_, files)) in stores.iter().zip(LAYOUTS) {
+        let mut dropped = 0;
+        for (file, m) in layout {
             let open = history_open(&m.env, &m.q);
             dropped += usize::from(!open);
             let (code, text) = needed(&m.env, "worker");
@@ -696,12 +731,16 @@ fn a_carry_that_rests_on_a_successor_that_cant_be_read_doesnt_release_the_path()
 /// went to releases it, though a session nobody asks about is broken.
 #[test]
 fn a_carry_that_rests_on_a_successor_counts_while_everything_reads() {
-    for (layout, _) in LAYOUTS {
+    let stores = LAYOUTS.map(|(layout, _)| {
         let m = layout();
         start(&m.env, "bystander", None);
         start(&m.env, "bystander2", Some("bystander"));
         go_on_elsewhere(&m.env, "bystander", "bystander3");
         m.answer_late();
+        m
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for m in &stores {
         assert!(history_open(&m.env, &m.q), "{}", m.now);
         assert_eq!(needed(&m.env, "worker").0, 1, "{}", m.now);
         m.env.say_ok(&m.q, m.now, "yes");
@@ -714,6 +753,8 @@ fn a_carry_that_rests_on_a_successor_counts_while_everything_reads() {
         ] {
             break_file(&m.env, file);
         }
+    }
+    for m in &stores {
         assert_eq!(needed(&m.env, "worker"), not_needed(), "{}", m.now);
     }
 }
@@ -1003,7 +1044,11 @@ fn an_answer_in_a_half_removed_session_doesnt_release_the_path() {
     assert_released(&env, &q);
     std::fs::remove_file(env.sessions().join("manager/koto-manager.state.jsonl")).unwrap();
     assert!(history_open(&env, &q));
-    assert_undecided(&env, "manager");
+    // The index can't vouch for `manager`, which has no log.
+    trusted_index::build(&env, &[FSTYPE], &["manager"]);
+    let (code, line) = both_routes(&env, "worker", &[]);
+    assert_eq!(code, 2, "{line}");
+    assert!(line.contains("session manager"), "{line}");
 }
 
 /// `bystander`'s replace stopped before its successor was in place, so what
@@ -1844,7 +1889,7 @@ fn spoiled(sound: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
 /// copy nor one carried on, whether it is its bytes or its name.
 #[test]
 fn a_damaged_copy_of_a_removed_childs_question_doesnt_release_the_path() {
-    for carried in [false, true] {
+    let stores = [false, true].map(|carried| {
         let env = Env::new();
         let holder = if carried { "boss" } else { "lead" };
         start(&env, "boss", None);
@@ -1858,15 +1903,18 @@ fn a_damaged_copy_of_a_removed_childs_question_doesnt_release_the_path() {
             env.ok(&["session", "cleanup", "lead", "--force"]);
         }
         finish(&env, "boss");
-        let (code, text) = needed(&env, holder);
+        (carried, env, holder, q)
+    });
+    for (carried, env, holder, q) in &stores {
+        let (code, text) = needed(env, holder);
         assert_eq!(code, 1, "{carried}: {text}");
-        let held = copies(&env, holder);
+        let held = copies(env, holder);
         assert_eq!(held.len(), 1, "{carried}: {held:?}");
         let sound = std::fs::read(&held[0]).unwrap();
 
         for (how, bytes) in spoiled(&sound) {
             std::fs::write(&held[0], bytes).unwrap();
-            let (code, text) = needed(&env, holder);
+            let (code, text) = needed(env, holder);
             assert_eq!(code, 2, "{carried} {how}: {text}");
             let mut want = format!("decision {} of session {holder} can't be read", q.id);
             if how.ends_with("version") {
@@ -1877,7 +1925,7 @@ fn a_damaged_copy_of_a_removed_childs_question_doesnt_release_the_path() {
 
         std::fs::write(&held[0], &sound).unwrap();
         std::fs::rename(&held[0], held[0].with_file_name("note.json")).unwrap();
-        let (code, text) = needed(&env, holder);
+        let (code, text) = needed(env, holder);
         assert_eq!(code, 2, "{carried} renamed: {text}");
         let want = format!("a decision of session {holder} can't be read");
         assert!(text.contains(&want), "{carried} renamed: {text}");
@@ -2223,44 +2271,46 @@ fn an_open_item_beside_an_unchecked_answer_keeps_the_path() {
     };
 
     // A question of `worker`'s own.
-    let env = Env::new();
+    let own = Env::new();
     let mut open = None;
-    let (first, _) = reopened_beside(&env, |env| {
+    let (own_first, _) = reopened_beside(&own, |env| {
         open = Some(env.raise("worker", "q3", "person:owner", &[]));
     });
-    gone(&env, "other");
-    let open = open.unwrap();
-    assert_eq!(needed(&env, "worker"), kept(&open));
-    env.person(&open, "lead");
-    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+    gone(&own, "other");
+    let own_open = open.unwrap();
 
     // The copy `worker` holds of a removed child's question.
-    let env = Env::new();
+    let copy = Env::new();
     let mut open = None;
-    let (first, _) = reopened_beside(&env, |env| {
+    let (copy_first, _) = reopened_beside(&copy, |env| {
         start(env, "kid", Some("worker"));
         open = Some(env.raise("kid", "q3", "person:owner", &[]));
         finish(env, "kid");
         env.ok(&["session", "cleanup", "kid", "--force"]);
     });
-    gone(&env, "other");
-    let open = open.unwrap();
-    assert_eq!(needed(&env, "worker"), kept(&open));
-    dismiss(&env, &open, "worker");
-    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+    gone(&copy, "other");
+    let copy_open = open.unwrap();
 
     // A run in `worker`'s directory that nobody finished.
-    let env = Env::new();
-    let (first, _) = reopened_beside(&env, |env| {
+    let run = Env::new();
+    let (run_first, _) = reopened_beside(&run, |env| {
         let template = env.root.join("work.md");
         let init = ["init", "runner", "--template", template.to_str().unwrap()];
         at(env, "worker", &init);
     });
-    gone(&env, "other");
+    gone(&run, "other");
+
+    assert_eq!(needed(&own, "worker"), kept(&own_open));
+    assert_eq!(needed(&copy, "worker"), kept(&copy_open));
     let line = "needed: session runner has an unfinished run; release it with koto cancel runner";
-    assert_eq!(needed(&env, "worker"), (1, line.to_string()));
-    at(&env, "worker", &["cancel", "runner"]);
-    assert_eq!(needed(&env, "worker"), unchecked_answer_to(&first));
+    assert_eq!(needed(&run, "worker"), (1, line.to_string()));
+
+    own.person(&own_open, "lead");
+    dismiss(&copy, &copy_open, "worker");
+    at(&run, "worker", &["cancel", "runner"]);
+    assert_eq!(needed(&own, "worker"), unchecked_answer_to(&own_first));
+    assert_eq!(needed(&copy, "worker"), unchecked_answer_to(&copy_first));
+    assert_eq!(needed(&run, "worker"), unchecked_answer_to(&run_first));
 }
 
 /// `other` is nowhere here, and no other answer to its question is.
@@ -2440,22 +2490,28 @@ fn copy_settled_on_an_answer(env: &Env, signed: bool) -> (Q, Q) {
 /// another name.
 #[test]
 fn an_unchecked_answer_leaves_a_copied_question_undecided() {
-    for how in ["cleaned up", "gone", "under another name"] {
+    let stores = ["cleaned up", "gone", "under another name"].map(|how| {
         let env = Env::new();
         let (first, q) = copy_settled_on_an_answer(&env, true);
-        let (code, text) = needed(&env, "boss");
+        (how, env, first, q)
+    });
+    // Step by step for all stores, so their logs age together: see `trusted_index`.
+    for (how, env, _, q) in &stores {
+        let (code, text) = needed(env, "boss");
         assert_eq!(code, 1, "{how}: {text}");
         assert!(text.contains(&q.identity()), "{how}: {text}");
-        match how {
+        match *how {
             "cleaned up" => env.cleanup("other"),
-            "gone" => gone(&env, "other"),
+            "gone" => gone(env, "other"),
             _ => {
-                hold_as(&env, "other", "other-b");
-                gone(&env, "other");
+                hold_as(env, "other", "other-b");
+                gone(env, "other");
             }
         }
-        let want = unchecked_answer_behind_a_copy(&first);
-        assert_eq!(needed(&env, "boss"), want, "{how}");
+    }
+    for (how, env, first, _) in &stores {
+        let want = unchecked_answer_behind_a_copy(first);
+        assert_eq!(needed(env, "boss"), want, "{how}");
     }
 }
 
@@ -2546,10 +2602,7 @@ fn copy_in_the_bucket(env: &Env, s3: &fake_s3::FakeS3, signed: bool) -> (Q, Q) {
 /// Whether the one workspace of [`copy_in_the_bucket`] is needed, the same
 /// from an index and from a scan.
 fn workspace_needed(env: &Env) -> (i32, String) {
-    let local = ("KOTO_SESSION_BACKEND", "local");
-    std::thread::sleep(std::time::Duration::from_millis(2300));
-    let built = env.run_env(&[FSTYPE, local], &["session", "path-index", "rebuild"]);
-    assert_eq!(built.code, 0, "{}", built.all());
+    trusted_index::build(env, &[FSTYPE, ("KOTO_SESSION_BACKEND", "local")], &[]);
     let ws = env.root.join("ws");
     let [indexed, scanned] = [false, true].map(|scan| {
         if scan {
@@ -2692,9 +2745,7 @@ fn a_signed_answer_to_a_session_imported_under_another_name_keeps_the_path() {
     }
 
     let local = ("KOTO_SESSION_BACKEND", "local");
-    std::thread::sleep(std::time::Duration::from_millis(2300));
-    let built = env.run_env(&[FSTYPE, local], &["session", "path-index", "rebuild"]);
-    assert_eq!(built.code, 0, "{}", built.all());
+    trusted_index::build(&env, &[FSTYPE, local], &[]);
     let kept = format!("undecided question {}", q.identity());
     for scan in [false, true] {
         if scan {

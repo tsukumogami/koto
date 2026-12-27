@@ -375,6 +375,23 @@ fn refuse(code: &str, message: String, exit: i32, extra: serde_json::Value) -> !
     super::exit_with_error_code(body, exit)
 }
 
+/// The refusal when another command created `name` after this one fenced
+/// `pred` for it. The fence stands and the message names it, so the answer
+/// says nothing more of what this command wrote.
+pub(super) fn refuse_name_taken(name: &str, pred: &str) -> ! {
+    crate::session::store_context::error_names_own_writes();
+    refuse(
+        "session_exists",
+        format!(
+            "--supersede: session '{name}' already exists: another command created it while \
+             this one ran. '{pred}' was fenced before that, and its log names '{name}' as the \
+             session that supersedes it"
+        ),
+        super::EXIT_CALLER_ERROR,
+        serde_json::json!({"fenced": pred}),
+    )
+}
+
 /// The refusal for a predecessor another session already superseded.
 fn refuse_superseded_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> ! {
     // The loser of a race to fence PRED meets the winner's fence here: a

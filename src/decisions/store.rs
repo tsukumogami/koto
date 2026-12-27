@@ -791,6 +791,8 @@ pub(crate) fn under_lock_repaired<T>(
 /// [`repair`]'s work, run with the manifest lock already held.
 fn repair_locked(backend: &Backend, session: &str) -> anyhow::Result<()> {
     use crate::session::SessionBackend;
+    // Records an earlier command left without their key.
+    let _older = crate::session::store_context::push_older_writes();
     let Ok((header, events)) = backend.read_events(session) else {
         // A log that can't be read is the command's to report.
         return Ok(());

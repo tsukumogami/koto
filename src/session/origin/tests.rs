@@ -757,11 +757,20 @@ fn after_a_failed_link_write_the_answer_is_unrecorded_and_carries_no_part_of_the
             "s3.example",
             "internal",
             "tok_7f3a9c",
-            "403",
+            "failed: 403",
             "PUT",
         ] {
             assert!(!json.contains(part), "{name}: {part} in {json}");
         }
+        // A bare "403" also turns up in the ties' times, such as a since of
+        // "04:54:59.403Z", so look for it with those left out. Nothing else
+        // in the report changes from run to run.
+        let mut untimed = got;
+        for tie in &mut untimed.ties {
+            tie.since = None;
+        }
+        let json = serde_json::to_string(&untimed).unwrap();
+        assert!(!json.contains("403"), "{name}: 403 in {json}");
     }
 }
 

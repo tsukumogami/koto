@@ -15,9 +15,14 @@
 # `set -e` doesn't stop such a function at a failing line: end each step it
 # must not pass with `|| return 1`.
 #
-# Up to 3 attempts, pausing 5 seconds before the second and 10 before the
-# third. RETRY_DOWNLOAD_PAUSES (space-separated seconds) overrides the pauses;
-# it exists for the tests, and no workflow sets it.
+# Up to 3 attempts, pausing 10 seconds before the second and 60 before the
+# third. An attempt that is refused fails at once, so the last one starts 70
+# seconds after the first, and a server that is down for about a minute doesn't
+# fail the job. Two places can't use this helper and carry the pauses
+# themselves: the inline copy in .github/workflows/check-template-freshness.yml
+# and the two-attempt installs in action.yml. scripts/ci/retry-download_test.sh
+# fails when they differ. RETRY_DOWNLOAD_PAUSES (space-separated seconds)
+# overrides the pauses; it exists for the tests, and no workflow sets it.
 #
 # Exit status: 0 when an attempt succeeds; otherwise the last attempt's
 # non-zero status, after the ::error line; 64 on a usage error.
@@ -53,7 +58,7 @@ retry_download() {
   tool=$(_retry_download_escape "$1")
   version=$(_retry_download_escape "$2")
   shift 2
-  read -r -a pauses <<< "${RETRY_DOWNLOAD_PAUSES:-5 10}"
+  read -r -a pauses <<< "${RETRY_DOWNLOAD_PAUSES:-10 60}"
 
   while :; do
     if [ "$attempt" -eq 1 ] && [ "${CI_INJECT_DOWNLOAD_FAILURE:-}" = "true" ]; then
@@ -68,7 +73,7 @@ retry_download() {
       echo "::error title=download::downloading ${tool} ${version} failed after ${max_attempts} attempts"
       return "$status"
     fi
-    pause=${pauses[$((attempt - 1))]:-${pauses[${#pauses[@]} - 1]:-10}}
+    pause=${pauses[$((attempt - 1))]:-${pauses[${#pauses[@]} - 1]:-60}}
     echo "::warning title=download::${tool} ${version}: attempt ${attempt} of ${max_attempts} failed; retrying in ${pause}s"
     sleep "$pause"
     attempt=$((attempt + 1))

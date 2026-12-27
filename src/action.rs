@@ -555,6 +555,9 @@ pub fn run_shell_command(
         Ok(c) => c,
         Err(e) => return spawn_failure(&e, started),
     };
+    // What it writes, here or in the bucket, can't be seen from this
+    // process, so the command that ran it answers as one that wrote.
+    crate::session::store_context::note_command_started();
 
     // Start draining before waiting. A command that writes more than the
     // kernel pipe buffer blocks on write until someone reads, so waiting
@@ -1370,5 +1373,17 @@ mod tests {
 
         let (text, truncated) = join_reader(Some(reader), false, &redactor);
         assert_eq!((text.as_str(), truncated), ("whole", false));
+    }
+
+    #[test]
+    fn a_command_counts_as_a_write_once_it_started() {
+        use crate::session::store_context::{forget_own_writes_for_test, wrote};
+        let dir = tmp_dir();
+        forget_own_writes_for_test();
+        let none = Path::new("/nonexistent/dir/xyz_12345");
+        run_shell_command("echo hi", none, 5, &CommandEnv::inherit());
+        assert!(!wrote(dir.path()), "never started");
+        run_shell_command("exit 1", dir.path(), 5, &CommandEnv::inherit());
+        assert!(wrote(dir.path()));
     }
 }

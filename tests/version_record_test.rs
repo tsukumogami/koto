@@ -262,11 +262,9 @@ fn synced(record: &Value) -> bool {
 }
 
 /// Whether a `koto context add` said its write is kept on this host and not
-/// yet confirmed in the bucket. A refused add can print that too
-/// (`busy_add::refused`), but it kept nothing.
+/// yet confirmed in the bucket.
 fn kept_but_unpushed(out: &std::process::Output) -> bool {
     out.status.code() == Some(3)
-        && !busy_add::refused(out)
         && serde_json::from_slice::<Value>(&out.stdout)
             .is_ok_and(|v| v["code"] == "push_owed" && v["applied"] == true)
 }

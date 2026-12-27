@@ -1,6 +1,7 @@
-//! Filesystem primitives shared by the two stores that create a file
-//! exactly once, and the private-directory helpers the request store and
-//! the wake signal both use.
+//! Filesystem primitives: creating a file exactly once, which two stores
+//! share; replacing one whole or not at all ([`stage`]), which context
+//! values, manifests, logs and config files go through; and the
+//! private-directory helpers the request store and the wake signal both use.
 //!
 //! # Why this module is neutral
 //!
@@ -14,7 +15,7 @@
 //! Duplicating it instead would mean three `#[cfg]` branches of
 //! syscall code in two files, which is the kind of thing that drifts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Why an atomic create failed.
 ///
@@ -227,7 +228,6 @@ pub fn reject_symlink(path: &Path) -> std::io::Result<()> {
 /// and a crash leaves at most the temporary file. A symlink at `path` is
 /// refused, so the write never lands elsewhere.
 pub fn write_file_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
     reject_symlink(path)?;
     let dir = path.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -240,24 +240,121 @@ pub fn write_file_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
+    stage(path, &tmp, bytes, FileMode::Keep, Flush::ContentAndName)?.publish()
+}
+
+/// The permissions a [`stage`]d file ends up with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMode {
+    /// Those of the file it replaces; a new file gets what the umask gives.
+    Keep,
+    /// 0600, whatever the file it replaces had.
+    Private,
+}
+
+/// What a [`StagedFile`] flushes to the device. The rename alone covers a
+/// process that is killed and a full disk. A flush is for a machine that
+/// loses power, and costs several milliseconds each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flush {
+    /// Nothing: after a power loss the file can be empty under its name.
+    Nothing,
+    /// The content, before the rename: the file is whole after a power loss,
+    /// though it can be the one that was replaced.
+    Content,
+    /// The content and, after the rename, the directory: once `publish`
+    /// returns, the new file is there after a power loss.
+    ContentAndName,
+}
+
+/// A file's new content, written under a temporary name and not yet under
+/// its own. [`StagedFile::publish`] puts it there; dropped before that, the
+/// temporary file is removed and the target is as it was.
+#[derive(Debug)]
+#[must_use = "a staged file that isn't published is removed"]
+pub struct StagedFile {
+    tmp: PathBuf,
+    target: PathBuf,
+    flush: Flush,
+    published: bool,
+}
+
+/// Write `bytes` to `tmp` for [`StagedFile::publish`] to rename over
+/// `target`. Both are on one filesystem. A write that runs out of room or is
+/// stopped leaves `target` as it was, and at most `tmp` behind, which the
+/// next stage under that name replaces: a caller with a fixed name holds the
+/// lock its other writers take.
+pub fn stage(
+    target: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    mode: FileMode,
+    flush: Flush,
+) -> std::io::Result<StagedFile> {
+    use std::io::Write;
+    match std::fs::remove_file(tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let kept = match mode {
+        FileMode::Keep => std::fs::metadata(target)
+            .ok()
+            .filter(|md| md.is_file())
+            .map(|md| md.permissions()),
+        FileMode::Private => None,
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    // Never wider than what it ends up with, not even while it is written.
+    #[cfg(unix)]
+    if mode == FileMode::Private || kept.is_some() {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(tmp)?;
+    // From here on a failure removes the temporary file.
+    let staged = StagedFile {
+        tmp: tmp.to_path_buf(),
+        target: target.to_path_buf(),
+        flush,
+        published: false,
+    };
+    file.write_all(bytes)?;
+    if let Some(permissions) = kept {
+        file.set_permissions(permissions)?;
+    }
+    if flush != Flush::Nothing {
         file.sync_all()?;
-        std::fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return written;
     }
-    if let Ok(d) = std::fs::File::open(dir) {
-        let _ = d.sync_all();
+    Ok(staged)
+}
+
+impl StagedFile {
+    /// Rename the staged file over its target. An error means the target is
+    /// as it was.
+    pub fn publish(mut self) -> std::io::Result<()> {
+        std::fs::rename(&self.tmp, &self.target)?;
+        self.published = true;
+        if self.flush != Flush::ContentAndName {
+            return Ok(());
+        }
+        // The new content is in place either way; a filesystem that can't
+        // sync a directory is no reason to report it isn't.
+        if let Some(dir) = self.target.parent() {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 /// Create a directory with mode 0700, rather than relying on the home
@@ -404,6 +501,52 @@ fn from_io(e: std::io::Error) -> AtomicCreateError {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_staged_file_changes_nothing_until_it_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, tmp) = (dir.path().join("f"), dir.path().join(".f.tmp"));
+        fs::write(&target, "old").unwrap();
+        // What a stopped write left.
+        fs::write(&tmp, "half of a longer valu").unwrap();
+
+        let staged = stage(&target, &tmp, b"new", FileMode::Keep, Flush::Content).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        drop(staged);
+        assert!(!tmp.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+
+        // A reader that has the old file open keeps all of it.
+        let mut reader = fs::File::open(&target).unwrap();
+        stage(&target, &tmp, b"new", FileMode::Keep, Flush::Nothing)
+            .unwrap()
+            .publish()
+            .unwrap();
+        let mut read = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut read).unwrap();
+        assert_eq!(read, "old");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        assert!(!tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_has_the_permissions_asked_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (target, tmp) = (dir.path().join("f"), dir.path().join(".f.tmp"));
+        let after = |mode| {
+            fs::write(&target, "old").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            stage(&target, &tmp, b"new", mode, Flush::Nothing)
+                .unwrap()
+                .publish()
+                .unwrap();
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(after(FileMode::Keep), 0o640);
+        assert_eq!(after(FileMode::Private), 0o600);
+    }
 
     #[test]
     fn a_directory_is_never_renamed_over_an_existing_one() {

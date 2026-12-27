@@ -794,8 +794,10 @@ pub(crate) fn hold_log_lock_blocking(path: &Path) -> HeldLogLock {
 
 /// Replace the log at `path` with `bytes`: written to a temp file beside it,
 /// synced, then renamed over it, so a reader never finds it truncated or
-/// half written. Call it under [`with_log_replace_lock`].
+/// half written, and a write that fails leaves the log as it was. Call it
+/// under [`with_log_replace_lock`].
 pub fn replace_log_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use crate::engine::atomic_fs::{stage, FileMode, Flush};
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("state file path has no parent: {}", path.display()))?;
@@ -804,23 +806,9 @@ pub fn replace_log_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
         std::process::id()
     ));
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|e| anyhow::anyhow!("failed to open temp {}: {}", tmp.display(), e))?;
-        file.write_all(bytes)
-            .map_err(|e| anyhow::anyhow!("failed to write {}: {}", tmp.display(), e))?;
-        file.sync_all()
-            .map_err(|e| anyhow::anyhow!("failed to fsync {}: {}", tmp.display(), e))?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
+    let staged = stage(path, &tmp, bytes, FileMode::Private, Flush::Content)
+        .map_err(|e| anyhow::anyhow!("failed to write {}: {}", tmp.display(), e))?;
+    staged.publish().map_err(|e| {
         anyhow::anyhow!(
             "failed to rename {} -> {}: {}",
             tmp.display(),
