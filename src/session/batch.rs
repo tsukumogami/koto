@@ -131,19 +131,24 @@ pub enum Op {
 
 /// The keys an open batch wrote. The flush reads each one's local copy to
 /// decide what it owes: content to upload when the local manifest has the
-/// key, an object to delete when it doesn't. Deciding from the local copy
-/// rather than from the recorded operation keeps the flush right when a
-/// writer stopped between recording a write and making it.
+/// key, an object to delete when it doesn't and the batch removed it. A key
+/// this host doesn't have and never removed is an add that stopped between
+/// recording the write and making it: it owes nothing, and what the bucket
+/// holds under that key is another writer's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pending {
+    /// Every key the batch recorded a write for.
     pub keys: BTreeSet<String>,
+    /// The ones it recorded a removal for, whatever came after.
+    pub removed: BTreeSet<String>,
 }
 
 impl Pending {
-    /// Whether the batch has a write for `key`: its local copy, present or
-    /// absent, is the answer, and the bucket's is stale.
-    pub fn touches(&self, key: &str) -> bool {
-        self.keys.contains(key)
+    /// Whether the batch wrote `key`, given whether this host's manifest
+    /// lists it: its local copy, present or absent, is the answer, and the
+    /// bucket's is stale.
+    pub fn wrote(&self, key: &str, listed_here: bool) -> bool {
+        self.removed.contains(key) || (listed_here && self.keys.contains(key))
     }
 }
 
@@ -233,7 +238,9 @@ impl Journal {
         sync_dir(&self.dir)
     }
 
-    /// Append one write to the open batch, durably.
+    /// Append one write to the open batch, durably. Part of a line that a
+    /// stopped writer left at the end is cut off first, and one this write
+    /// leaves when it fails is cut off too, so each line stands on its own.
     pub fn record(&self, _lock: &BatchLock, op: &Op) -> anyhow::Result<()> {
         let mut line = serde_json::to_string(op)?;
         line.push('\n');
@@ -244,9 +251,21 @@ impl Journal {
             .append(true)
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))?;
-        file.write_all(line.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
-        sync_file(&file, &path)?;
+        let held = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let whole = whole_lines(&held).len();
+        if whole < held.len() {
+            file.set_len(whole as u64)
+                .with_context(|| format!("cutting half a line off {}", path.display()))?;
+        }
+        let written = file
+            .write_all(line.as_bytes())
+            .with_context(|| format!("writing {}", path.display()))
+            .and_then(|()| sync_file(&file, &path));
+        if let Err(e) = written {
+            // Best-effort: a reader and the next write pass over it anyway.
+            let _ = file.set_len(whole as u64);
+            return Err(e);
+        }
         if created {
             sync_dir(&self.dir)?;
         }
@@ -261,17 +280,32 @@ impl Journal {
 
     /// What the open batch owes, or `None` when no batch is open. A line
     /// that doesn't parse is an error: guessing would push the wrong keys.
+    ///
+    /// The exception is a line a writer stopped in: it never made the write
+    /// the line was for, so that part is passed over. It is the end of the
+    /// file, or, where an older koto wrote its next line straight after it,
+    /// the start of that line.
     pub fn pending(&self) -> anyhow::Result<Option<Pending>> {
-        let text = match fs::read_to_string(self.path()) {
-            Ok(text) => text,
+        let held = match fs::read(self.path()) {
+            Ok(held) => held,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", self.path().display())),
         };
         let mut pending = Pending::default();
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            let op: Op = serde_json::from_str(line)
+        for line in whole_lines(&held)
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.trim_ascii().is_empty())
+        {
+            let op: Op = serde_json::from_slice(line)
+                .or_else(|e| last_op(line).ok_or(e))
                 .with_context(|| format!("parsing {}", self.path().display()))?;
-            let (Op::Add { key } | Op::Remove { key }) = op;
+            let key = match op {
+                Op::Add { key } => key,
+                Op::Remove { key } => {
+                    pending.removed.insert(key.clone());
+                    key
+                }
+            };
             pending.keys.insert(key);
         }
         Ok(Some(pending))
@@ -285,6 +319,20 @@ impl Journal {
         remove_if_present(&self.path())?;
         remove_if_present(&self.opening_path())
     }
+}
+
+/// The part of a journal up to its last line end.
+fn whole_lines(held: &[u8]) -> &[u8] {
+    let end = held.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    &held[..end]
+}
+
+/// The write recorded at the end of a line that begins with part of another.
+/// A key can't be mistaken for its start: a quote in one is escaped.
+fn last_op(line: &[u8]) -> Option<Op> {
+    const START: &[u8] = b"{\"op\":";
+    let at = line.windows(START.len()).rposition(|w| w == START)?;
+    serde_json::from_slice(&line[at..]).ok()
 }
 
 fn remove_if_present(path: &Path) -> anyhow::Result<()> {
@@ -420,8 +468,48 @@ mod tests {
         }
         let pending = journal.pending().unwrap().unwrap();
         assert_eq!(pending.keys.iter().collect::<Vec<_>>(), ["a", "b", "c"]);
-        assert!(pending.touches("a"));
-        assert!(!pending.touches("d"));
+        assert_eq!(pending.removed.iter().collect::<Vec<_>>(), ["a", "c"]);
+        // An added key is the batch's while this host lists it, a removed
+        // one either way.
+        assert!(pending.wrote("b", true));
+        assert!(!pending.wrote("b", false));
+        assert!(pending.wrote("a", false));
+        assert!(!pending.wrote("d", true));
+    }
+
+    /// Half a line a stopped writer left is no write, wherever it is: at the
+    /// end, or in front of a line an older koto wrote straight after it. The
+    /// complete lines around it count.
+    #[test]
+    fn half_a_line_is_passed_over_and_the_whole_ones_kept() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let journal = Journal::new(dir.path());
+        let path = dir.path().join(JOURNAL_FILE);
+        let whole = "{\"op\":\"add\",\"key\":\"a\"}\n";
+
+        fs::write(&path, format!("{whole}{{\"op\":\"add\",\"k")).unwrap();
+        let pending = journal.pending().unwrap().unwrap();
+        assert_eq!(pending.keys.iter().collect::<Vec<_>>(), ["a"]);
+
+        // The next write cuts it off.
+        let lock = journal.lock().unwrap().unwrap();
+        journal.record(&lock, &remove("b")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{whole}{{\"op\":\"remove\",\"key\":\"b\"}}\n")
+        );
+
+        // As an older koto leaves it.
+        fs::write(
+            &path,
+            format!(
+                "{whole}{{\"op\":\"add\",\"key\":\"x{{\"op\":\"remove\",\"key\":\"b\"}}\n{whole}"
+            ),
+        )
+        .unwrap();
+        let pending = journal.pending().unwrap().unwrap();
+        assert_eq!(pending.keys.iter().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(pending.removed.iter().collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]

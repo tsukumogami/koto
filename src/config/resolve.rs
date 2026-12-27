@@ -12,6 +12,7 @@ use super::trust;
 use super::validate::{check_decider_endpoint, DECIDER_TIMEOUT_DEFAULT_MS, DECIDER_TIMEOUT_MAX_MS};
 use super::{DeciderConfig, KotoConfig, RequestStoreConfig};
 use crate::decider::{ApiKey, GlobalMode, SettingOrigin};
+use crate::engine::atomic_fs::{self, FileMode, Flush};
 
 /// Override values for the `request_store` config block that come from
 /// outside the layered config files. Each `None` means "no override at
@@ -1279,43 +1280,99 @@ pub fn write_toml_value(path: &Path, value: &toml::Value) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let content = toml::to_string_pretty(value)?;
-    fs::write(path, content)?;
+    write_config_file(path, content.as_bytes(), FileMode::Keep)?;
     Ok(())
 }
 
 /// Write the user config file, which can hold credentials.
 ///
-/// On Unix the file is created with mode 0600, and an existing file is
-/// tightened to 0600 before its new content is written, so a key never
-/// sits in a group- or world-readable file.
+/// On Unix the file ends up with mode 0600, and its new content is never in
+/// a file with a wider one, so a key never sits in a group- or
+/// world-readable file.
 pub fn write_user_toml_value(path: &Path, value: &toml::Value) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let content = toml::to_string_pretty(value)?;
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(content.as_bytes())?;
-        // `mode` above applies only on creation and is subject to the
-        // umask; set it explicitly so the result is always 0600.
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, content)?;
-    }
+    write_config_file(path, content.as_bytes(), FileMode::Private)?;
     Ok(())
+}
+
+/// Replace the config file at `path` with `bytes`, whole or not at all. A
+/// link at `path` stays one: the file it names is replaced, or made.
+///
+/// A file whose directory takes no new file, or that can't be renamed over
+/// (one mounted on its own), is written in place, since it could be written
+/// before. So is one another user owns, which keeps its owner that way: a
+/// `sudo koto config set` must not leave a user's config to root. Running
+/// out of room is never answered that way: it would cut the file short.
+pub(super) fn write_config_file(path: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
+    let real = follow_links(path)?;
+    let Ok(held) = fs::metadata(&real) else {
+        return replace_beside(&real, bytes, mode);
+    };
+    if !owned_by_another(&held) {
+        match replace_beside(&real, bytes, mode) {
+            Err(e) if needs_writing_in_place(&e) => {}
+            done => return done,
+        }
+    }
+    #[cfg(unix)]
+    if mode == FileMode::Private {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::write(&real, bytes)
+}
+
+fn replace_beside(real: &Path, bytes: &[u8], mode: FileMode) -> std::io::Result<()> {
+    let name = real.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = real.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    atomic_fs::stage(real, &tmp, bytes, mode, Flush::ContentAndName)?.publish()
+}
+
+/// The file `path` names, through any links, whether it exists or not.
+fn follow_links(path: &Path) -> std::io::Result<PathBuf> {
+    // As many as Linux follows.
+    const MOST: usize = 40;
+    let mut at = path.to_path_buf();
+    for _ in 0..MOST {
+        match fs::read_link(&at) {
+            Ok(to) => at = at.parent().unwrap_or(Path::new("")).join(to),
+            Err(_) => return Ok(at),
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "too many links at {}",
+        path.display()
+    )))
+}
+
+#[cfg(unix)]
+fn owned_by_another(held: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    held.uid() != unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn owned_by_another(_held: &fs::Metadata) -> bool {
+    false
+}
+
+/// Whether `e` says the file can't be replaced where it is, though it may
+/// still be writable.
+#[cfg(unix)]
+fn needs_writing_in_place(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::EBUSY | libc::EXDEV)
+    )
+}
+
+#[cfg(not(unix))]
+fn needs_writing_in_place(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
 }
 
 #[cfg(test)]
@@ -2492,6 +2549,40 @@ mod tests {
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         write_user_toml_value(&path, &val).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A link whose file isn't there yet: the file is made where it points.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_link_to_no_file_makes_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("config.toml");
+        fs::create_dir(tmp.path().join("dotfiles")).unwrap();
+        std::os::unix::fs::symlink("dotfiles/koto.toml", &link).unwrap();
+        write_config_file(&link, b"a = 1\n", FileMode::Private).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        let made = tmp.path().join("dotfiles/koto.toml");
+        assert_eq!(fs::read_to_string(made).unwrap(), "a = 1\n");
+    }
+
+    /// A directory that takes no new file: the file in it is still written.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_file_in_a_closed_directory_is_written_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("closed");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "a = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let written = write_config_file(&path, b"a = 2\n", FileMode::Private);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        written.unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = 2\n");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
     }

@@ -72,6 +72,70 @@ Start here.
 Done.
 "#;
 
+/// A workflow whose second state runs `act.sh` of the workspace.
+const TICK_TEMPLATE: &str = r#"---
+name: whole-tick
+version: "1.0"
+initial_state: start
+states:
+  start:
+    accepts:
+      choice:
+        type: enum
+        required: true
+        values: [go]
+    transitions:
+      - target: act
+        when:
+          choice: go
+  act:
+    default_action:
+      command: bash act.sh
+    transitions:
+      - target: wait
+  wait:
+    accepts:
+      choice:
+        type: enum
+        required: true
+        values: [end]
+    transitions:
+      - target: done
+        when:
+          choice: end
+  done:
+    terminal: true
+---
+
+## start
+
+Start here.
+
+## act
+
+Act.
+
+## wait
+
+Wait.
+
+## done
+
+Done.
+"#;
+
+/// The step's action: its add is killed half way (`ulimit -f` counts blocks
+/// of 512 or 1,024 bytes, both below the new content's size), and the action
+/// goes on, and waits while the file `hold` is there.
+const ACT: &str = r#"
+(ulimit -c 0; ulimit -f 30; exec "$KOTO" context add s k.md --from-file new.txt)
+echo $? >add-ended.tmp
+mv add-ended.tmp add-ended
+i=0
+while [ -e hold ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+exit 0
+"#;
+
 /// How the write is stopped.
 #[derive(Clone, Copy, Debug)]
 enum Stop {
@@ -95,20 +159,28 @@ struct Fixture {
 
 impl Fixture {
     fn local() -> Self {
-        Self::with(None)
+        Self::with(None, TEMPLATE)
     }
 
     fn cloud() -> Self {
-        Self::with(Some(FakeS3::start(BUCKET)))
+        Self::with(Some(FakeS3::start(BUCKET)), TEMPLATE)
     }
 
-    /// A store holding session `s`.
-    fn with(s3: Option<FakeS3>) -> Self {
+    /// A cloud store whose session's second state runs [`ACT`].
+    fn cloud_tick() -> Self {
+        let f = Self::with(Some(FakeS3::start(BUCKET)), TICK_TEMPLATE);
+        let act = format!("KOTO='{}'\n{ACT}", koto_command::koto_bin().display());
+        std::fs::write(f.host.ws.join("act.sh"), act).unwrap();
+        f
+    }
+
+    /// A store holding session `s` of `template`.
+    fn with(s3: Option<FakeS3>, template: &str) -> Self {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("demo.md"), TEMPLATE).unwrap();
+        std::fs::write(ws.join("demo.md"), template).unwrap();
         std::fs::write(ws.join("old.txt"), OLD).unwrap();
         std::fs::write(ws.join("new.txt"), "n".repeat(NEW_LEN)).unwrap();
         let f = Fixture {
@@ -153,6 +225,26 @@ impl Fixture {
                 .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0");
         }
         cmd
+    }
+
+    /// The tick that runs [`ACT`].
+    fn acting_tick(&self) -> std::process::Command {
+        let go = [
+            "next",
+            "s",
+            "--no-cleanup",
+            "--with-data",
+            r#"{"choice":"go"}"#,
+        ];
+        self.command(&self.host, &go)
+    }
+
+    /// Wait for the action's add to end, killed.
+    fn action_add_was_killed(&self) {
+        let ended = self.host.ws.join("add-ended");
+        until("the action's add ended", || ended.exists());
+        let code = std::fs::read_to_string(&ended).unwrap();
+        assert_eq!(code.trim(), (128 + libc::SIGXFSZ).to_string());
     }
 
     fn koto(&self, args: &[&str]) -> Output {
@@ -286,6 +378,15 @@ fn limit_file_size(cmd: &mut std::process::Command, stop: Stop) {
             }
             Ok(())
         });
+    }
+}
+
+/// Wait up to a minute for `there`.
+fn until(what: &str, there: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !there() {
+        assert!(started.elapsed().as_secs() < 60, "never came: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -542,6 +643,159 @@ fn a_windows_flush_after_a_killed_add_leaves_another_writers_value() {
     another_writers_value_stays(true);
 }
 
+/// The same where the add is a step's own: it dies, and the `koto next`
+/// that ran it goes on and pushes what the step wrote.
+#[test]
+fn a_tick_whose_add_is_killed_leaves_another_writers_value() {
+    let f = Fixture::cloud_tick();
+    f.add("first.md", "old.txt");
+    f.s3().put(&f.ctx_key("k.md"), b"another writer's value");
+    let out = f.acting_tick().output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    f.action_add_was_killed();
+    assert_eq!(shown(f.bucket_value("k.md")), "another writer's value");
+}
+
+/// The tick dies too, before it pushed anything, and a flush settles what it
+/// left.
+#[test]
+fn a_flush_after_a_killed_tick_leaves_another_writers_value() {
+    let f = Fixture::cloud_tick();
+    f.add("first.md", "old.txt");
+    f.s3().put(&f.ctx_key("k.md"), b"another writer's value");
+    let hold = f.host.ws.join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let mut tick = f.acting_tick().spawn().unwrap();
+    f.action_add_was_killed();
+    tick.kill().unwrap();
+    tick.wait().unwrap();
+    std::fs::remove_file(&hold).unwrap();
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("k.md")), "another writer's value");
+}
+
+/// A key this host has: the old value stays whole, here and in the bucket.
+#[test]
+fn a_tick_whose_add_is_killed_keeps_the_old_value() {
+    let f = Fixture::cloud_tick();
+    f.add("k.md", "old.txt");
+    let out = f.acting_tick().output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    f.action_add_was_killed();
+    assert_eq!(shown(f.get("k.md")), OLD);
+    assert_eq!(shown(f.bucket_value("k.md")), OLD);
+    assert_eq!(f.bucket_lists(), ["k.md"]);
+}
+
+/// A window whose only add stopped has nothing to send, so the bucket's
+/// manifest keeps what another host listed there meanwhile.
+#[test]
+fn a_window_whose_only_add_was_killed_leaves_the_buckets_manifest() {
+    let f = Fixture::cloud();
+    f.add("first.md", "old.txt");
+    f.stopped(
+        Stop::Killed,
+        &["context", "add", "s", "k.md", "--from-file", "new.txt"],
+        &[("KOTO_WRITE_WINDOW", "s")],
+    );
+    let at = f.ctx_key("manifest.json");
+    let mut theirs: serde_json::Value =
+        serde_json::from_slice(&f.s3().object(&at).unwrap()).unwrap();
+    theirs["keys"]["k.md"] = theirs["keys"]["first.md"].clone();
+    f.s3().put(&at, theirs.to_string().as_bytes());
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(f.bucket_lists(), ["first.md", "k.md"]);
+}
+
+/// Part of a line in a window's journal, as an older koto that was killed
+/// left it, at the end or in front of its next line: the flush gets past it
+/// and sends every write that was made.
+#[test]
+fn a_window_flushes_past_half_a_line_in_its_journal() {
+    use std::io::Write;
+    let f = Fixture::cloud();
+    let journal = f.session_dir().join(koto::session::batch::JOURNAL_FILE);
+    let half = || {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&journal)
+            .unwrap();
+        file.write_all(br#"{"op":"add","key":"lo"#).unwrap();
+    };
+    let add = |key: &str| {
+        let args = ["context", "add", "s", key, "--from-file", "old.txt"];
+        let mut cmd = f.command(&f.host, &args);
+        let out = cmd.env("KOTO_WRITE_WINDOW", "s").output().unwrap();
+        assert!(out.status.success(), "{}", describe(&out));
+    };
+    add("a.md");
+    half();
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("a.md")), OLD);
+
+    add("b.md");
+    half();
+    let mut merged = std::fs::read(&journal).unwrap();
+    merged.extend_from_slice(b"{\"op\":\"add\",\"key\":\"a.md\"}\n");
+    std::fs::write(&journal, merged).unwrap();
+    f.ok(&["session", "flush", "s"]);
+    assert_eq!(shown(f.bucket_value("b.md")), OLD);
+    assert_eq!(f.bucket_lists(), ["a.md", "b.md"]);
+}
+
+/// A failed add counts no write: the version record, which the next command
+/// compares with the bucket's, is as it was.
+#[test]
+fn a_failed_add_counts_no_write() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    let record = f.session_dir().join("version.json");
+    let before = std::fs::read_to_string(&record).unwrap();
+    f.stopped_add(Stop::NoRoom, "k.md");
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), before);
+}
+
+/// An add while `koto session resolve --keep remote` reads the bucket: the
+/// resolve finds the key it didn't fetch and writes nothing over it.
+#[test]
+fn a_pull_never_loses_an_add_made_while_it_reads_the_bucket() {
+    let f = Fixture::cloud();
+    f.add("k.md", "old.txt");
+    let at = f.ctx_key("k.md");
+    f.s3().put(&at, b"the bucket's value");
+    f.s3().clear_requests();
+    f.s3()
+        .hold("GET", &at, std::time::Duration::from_millis(1500));
+    let resolve = ["session", "resolve", "s", "--keep", "remote"];
+    let pull = f
+        .command(&f.host, &resolve)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    until("the pull reads the key", || {
+        f.s3()
+            .requests()
+            .iter()
+            .any(|r| r.method == "GET" && r.key == at)
+    });
+    let args = ["context", "add", "s", "new.md", "--from-file", "old.txt"];
+    let mut add = f.command(&f.host, &args);
+    let added = add.env("KOTO_WRITE_WINDOW", "s").output().unwrap();
+    let pulled = pull.wait_with_output().unwrap();
+    assert!(added.status.success(), "{}", describe(&added));
+    assert_eq!(shown(f.get("new.md")), OLD, "{}", describe(&pulled));
+    let listed = f.ok(&["context", "list", "s"]);
+    let listed: Vec<String> = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(listed.contains(&"new.md".to_string()), "{listed:?}");
+    // On a slow machine the pull can be over before the add starts.
+    if !pulled.status.success() {
+        let text = describe(&pulled);
+        assert!(text.contains("nothing was written"), "{text}");
+        assert_eq!(shown(f.get("k.md")), OLD);
+    }
+}
+
 /// What killed adds leave behind doesn't pile up, is no key, and is gone
 /// after the next add.
 #[test]
@@ -622,6 +876,27 @@ fn a_config_write_without_room_keeps_the_file() {
     let mode = std::fs::metadata(&real).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     assert!(std::fs::read_to_string(&real)
+        .unwrap()
+        .contains("us-east-1"));
+}
+
+/// The same for the project's config file, which `koto config set` replaces
+/// in place of the one it was trusted at.
+#[test]
+fn a_project_config_write_without_room_keeps_the_file() {
+    let f = Fixture::local();
+    let set = |value: &str| ["config", "set", "session.cloud.region", value].map(String::from);
+    let first = set("eu-west-1");
+    f.ok(&first.each_ref().map(String::as_str));
+    let path = f.host.ws.join(".koto/config.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(before.contains("eu-west-1"));
+    let long = set(&"x".repeat(NEW_LEN));
+    f.stopped(Stop::NoRoom, &long.each_ref().map(String::as_str), &[]);
+    assert_eq!(shown(std::fs::read_to_string(&path).ok()), before);
+    let next = set("us-east-1");
+    f.ok(&next.each_ref().map(String::as_str));
+    assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("us-east-1"));
 }

@@ -126,9 +126,36 @@ impl OwedKeys {
 /// Record that the bucket hasn't confirmed `key` of the session whose
 /// directory is `dir` at `hash`. An error when the record can't be
 /// written, or `dir` doesn't exist: the write it precedes must not go on.
-pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<()> {
+///
+/// Returns the hash the key was owed at before, for
+/// [`take_back_owed`] when that write fails.
+pub fn mark_owed(dir: &Path, key: &str, hash: &str) -> anyhow::Result<Option<String>> {
+    let mut before = None;
     change_owed(dir, |owed| {
-        owed.keys.insert(key.to_string(), hash.to_string());
+        before = owed.keys.insert(key.to_string(), hash.to_string());
+    })?;
+    Ok(before)
+}
+
+/// Undo [`mark_owed`] of `key` at `hash` after the write it preceded
+/// changed nothing: the key is owed as it was `before`, or not at all. An
+/// entry for another hash, which another writer made since, stays.
+pub fn take_back_owed(
+    dir: &Path,
+    key: &str,
+    hash: &str,
+    before: Option<&str>,
+) -> anyhow::Result<()> {
+    if !dir.join(OWED_FILE).exists() {
+        return Ok(());
+    }
+    change_owed(dir, |owed| {
+        if owed.keys.get(key).is_some_and(|h| h == hash) {
+            match before {
+                Some(before) => owed.keys.insert(key.to_string(), before.to_string()),
+                None => owed.keys.remove(key),
+            };
+        }
     })
 }
 
@@ -516,7 +543,10 @@ fn write_replacing(dir: &Path, name: &str, bytes: &[u8]) {
         return;
     }
     let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
-    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, dir.join(name)).is_err() {
+    if std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, dir.join(name)))
+        .is_err()
+    {
         let _ = std::fs::remove_file(&tmp);
     }
 }
@@ -524,10 +554,11 @@ fn write_replacing(dir: &Path, name: &str, bytes: &[u8]) {
 /// [`write_replacing`] for a file whose write must not fail silently.
 fn write_replacing_strictly(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!(".{}.{}.tmp", name, std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dir.join(name)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    std::fs::write(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, dir.join(name)))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 #[cfg(test)]

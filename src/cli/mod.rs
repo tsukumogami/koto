@@ -4285,6 +4285,12 @@ fn run_command(app: App) -> Result<()> {
                         if crate::engine::persistence::session_superseded(&e).is_some() {
                             refuse_if_superseded(&backend, &session, "context add");
                         }
+                        // The key holds what it held before, and nothing of
+                        // this write is owed: the error is the answer, not
+                        // the push object for a write that wasn't made.
+                        if e.is::<crate::session::local::ContentNotStored>() {
+                            write_contract::abandon();
+                        }
                         exit_with_error_code(
                             serde_json::json!({
                                 "error": e.to_string(),

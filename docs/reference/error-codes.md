@@ -463,6 +463,14 @@ Pick a key outside `koto/`. To record a dispatcher, run `koto session link`.
 
 **Corrupt state file (exit code 3)** -- same as `next` above, including a log with no header. Nothing is written.
 
+**The content couldn't be stored (exit code 3)** -- `context add` couldn't write the content on this host, because the disk is full for example. The key keeps the value it had, or stays absent, and nothing is sent to the bucket or left owed for this write:
+
+```json
+{"error":"failed to write content file: /home/u/.koto/sessions/review/ctx/k.md: No space left on device (os error 28)","command":"context add"}
+```
+
+Make room and run the same `context add` again. The same holds for a `context add` that is killed before it stored the content: the old value stays.
+
 ---
 
 ### context exists
