@@ -748,6 +748,11 @@ const NEED: &str = r#"{"need_kind": "ask", "context": "c", "problem": "p", "opti
     {"label": "yes", "meaning": "confirmed", "reason": "r"},
     {"label": "no", "meaning": "declined", "reason": "r"}]}"#;
 
+/// The content a question needs before it can be passed to a person.
+const ASK: &str = r#"{"context": "c", "problem": "p", "question": "q?", "options": [
+    {"label": "yes", "description": "d", "reason": "r"},
+    {"label": "no", "description": "d", "reason": "r"}]}"#;
+
 const GO: &str = r#"{"go":"go"}"#;
 
 /// `w` raises to `m`, and nobody is above either, so nothing is copied.
@@ -923,10 +928,18 @@ fn a_question_taken_from_a_person_leaves_a_line_like_any_other() {
 #[test]
 fn a_question_passed_to_a_person_leaves_a_line_like_any_other() {
     let h = asker();
-    let packet = h.content("the whole question");
+    let packet = h.content(ASK);
     let raising = Hosts::raising("w", "recipient=session:m", &["--subject", &packet]);
     let id = id_of(&h.decide(&raising));
-    h.decide(&["content", "write", "w", &id, "--file", "content"]);
+    h.ok(&[
+        "decisions",
+        "content",
+        "write",
+        "w",
+        &id,
+        "--file",
+        "content",
+    ]);
     // From the session it waited on, and then from a person.
     for (by, to) in [("m", "person:owner"), ("w", "person:other")] {
         let own = h.undecided(by, Some(&format!("w:{id}")));
