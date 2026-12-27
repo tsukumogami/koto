@@ -87,11 +87,29 @@ A `koto context add` that stored its content and then failed on the `context_add
 |------------------|---------------|-----------|
 | the event `couldn't be written to the session's log`, ending `Run the same command again to add the event.` | The content; nothing of the event | Clear the cause it names (a full disk, a log that can't be opened), then run the same add again. It stores the same content and adds one event. |
 | the event `couldn't be written to the session's log`, without that last sentence | The content; nothing of the event. Either the log holds a line koto can't read, so every later append is refused too, or its last line holds two events and koto had no room to split it | When the cause is a full disk, make room and run the same add again: it splits the line and adds one event. Otherwise don't repeat the add, and don't flush. Report the session and the error. |
-| the event `isn't in the session's log, which ends in an unfinished line` | The content, and a log whose last line is cut off, which refuses every later append | Don't repeat the add, and don't flush: a push sends the log as it is, cut-off line included. Report the session and the error. |
+| the event `isn't in the session's log, which ends in an unfinished line` | The content, and part of the event in a last line without its end | Clear the cause it names, then run `koto session flush <name>`, which cuts that line off and says so in `tail_cut`. Once it exits 0, run the same add again: it stores the same content and adds one event. |
 | the event `is in the session's log, but koto couldn't confirm that the log is on disk` | The content and the event | Don't repeat the add, which would write a second event. Under the cloud backend the log's push is still owed, and `koto session flush <name>` sends it. |
 | `koto can't tell whether` the event `is in the session's log` | The content, and perhaps the event | Don't repeat the add, which could write a second event, and don't flush. Report the session and the error. |
 
-The add leaves no push of the log owed for an event that isn't in it, unless it repaired the end of the log before it failed (a missing newline, or events written on one line): that repair is a change of the log and stays owed. Whatever is owed, that repair, the content's upload or another command's write, the stderr line above says so and names a flush. Follow it only when the `error` ends `Run the same command again to add the event.` or says the event is in the log. In the other cases the log may end in an unfinished line or hold one koto can't read, and that flush would send it to the bucket as it is.
+The add leaves no push of the log owed for an event that isn't in it, unless it repaired the end of the log before it failed (a missing newline, events written on one line, or an unfinished line it cut off): that repair is a change of the log and stays owed. Whatever is owed, that repair, the content's upload or another command's write, the stderr line above says so and names a flush. Follow it unless the `error` is one of the two for which the table says not to flush: the log may then hold a finished line koto can't read, and a push would send that to the bucket as it is.
+
+**A log that ends in an unfinished line.** A command that writes an event cuts such a line off first and leaves a `log_tail_cut` event in its place ([the CLI guide](../guides/cli-usage.md#a-log-that-ends-in-an-unfinished-line) has the rest). When it can't, its error starts `the log <path> ends in an unfinished line, <n> bytes after the event with seq <s>, which koto cuts off before it writes;` and ends with the reason:
+
+| The `error` ends | Next step |
+|------------------|-----------|
+| `it can't take the lock <path> for that, so nothing was written. Make that a file koto can write and lock, then run the command again` | Do what it says. |
+| `that failed, and the log is as it was: <cause>` | Clear the cause, a full disk for instance, then run the command again. |
+| `another koto command, most likely a koto next, holds the log, so nothing was written. Run the command again once that one has ended` (with `koto next` in backticks) | Do what it says. |
+| `the koto next that runs this command holds the log, so nothing was written. That tick cuts the line off with its own next write` (with `koto next` in backticks) | Nothing to do in the command; a write the workflow needs has to be made again after the tick. |
+
+**`koto session flush` on such a log.** The flush cuts the line off without writing anything else, on either backend, and its answer has `tail_cut`: `{"bytes", "after_seq"}`. Its failures:
+
+- The bucket couldn't be asked for a longer copy: nothing is cut, exit 3. With nothing else owed it prints `{"error", "command": "session flush"}`, whose `error` says that the log ``ends in an unfinished line, which wasn't cut because the bucket couldn't be asked for a longer copy; the log is as it was, so run `koto session flush <name>` again later``. With something owed it prints the `push_owed` object, whose `error` ends with that sentence.
+- The line is cut and the push failed: the `push_owed` object has `tail_cut` beside its other fields, and its `error` says that this command only cut an unfinished line off the log. Run the flush again once the bucket answers.
+- The line is cut and the push was refused with nothing left owed (a session imported elsewhere, say): `{"error", "command": "session flush", "tail_cut"}`, with the refusal's own exit code.
+- The log holds a finished line koto can't read: nothing is cut, exit 1 with that error, or the `push_owed` object with the error added when something is owed. Report the session and the error.
+
+A flush that fails in any other way has cut nothing either, unless its answer has `tail_cut`.
 
 A last tick whose push failed keeps the session on this host instead of removing it, so nothing owed is lost.
 
@@ -354,7 +372,7 @@ These still use the flat format and aren't domain errors:
 {"error":"state file corrupted: sequence gap at line 4: expected seq 3, got 5","command":"next"}
 ```
 
-Inspect the file directly. The first line should be a header with `schema_version`, and each subsequent line should be a valid event with a monotonic `seq` number. A truncated final line (e.g., from a crash) is recovered automatically -- only interior corruption triggers this error.
+Inspect the file directly. The first line should be a header with `schema_version`, and each subsequent line should be a valid event with a monotonic `seq` number. An unfinished final line (e.g., from a crash) doesn't trigger this error: reads leave it out, and the next command that writes to the session [cuts it off](../guides/cli-usage.md#a-log-that-ends-in-an-unfinished-line). A line that has its end and can't be read does, wherever it stands.
 
 A state file whose first line is an event rather than a header says so:
 
@@ -422,7 +440,7 @@ Every refusal prints on stdout and writes nothing that a later run depends on:
 | `replace_floor_unmet` | 2 | under the cloud backend, the bucket's version floor is missing, can't be read, or is below the release whose readers honour a replace. Nothing was sealed and the attempt is kept; `next` is the command that finishes it once the floor is raised with `koto session floor raise` |
 | `session_not_found` | 2 | no session has that name |
 | `session_busy` | 1 | another replace of the name, a tick, or a command holding the source's state log or context manifest stayed busy past `--wait`; nothing was sealed. Run it again |
-| `replace_unreadable` | 3, or 1 | a part of the source can't be read or doesn't match what its log says: a key file that is missing or whose hash or size differs from its last add (the message names the key), an unterminated last log line, a compiled template whose hash differs from the header's, a copy that reads back different, under the cloud backend a child whose log or compiled template can't be read from the bucket, so whether it still runs isn't known (the message names the child), or a decision record written since the cut that can't be read after the seal (`sealed` is true, and running the same command again carries it). Under the cloud backend it exits 1 when the bucket couldn't be reached, throttled the request or answered with a server error; run it again. Refused credentials exit 3 |
+| `replace_unreadable` | 3, or 1 | a part of the source can't be read or doesn't match what its log says: a key file that is missing or whose hash or size differs from its last add (the message names the key), an unfinished last log line (the message names `koto session flush <name>`, which cuts it off; then run the replace again), a compiled template whose hash differs from the header's, a copy that reads back different, under the cloud backend a child whose log or compiled template can't be read from the bucket, so whether it still runs isn't known (the message names the child), or a decision record written since the cut that can't be read after the seal (`sealed` is true, and running the same command again carries it). Under the cloud backend it exits 1 when the bucket couldn't be reached, throttled the request or answered with a server error; run it again. Refused credentials exit 3 |
 | `persistence_error` | 3 | a write failed; with `sealed: true` the next `koto session replace` finishes the run |
 
 A run that finds another replace already finished from the same point of the log exits 0 with `winner` naming the successor, rather than refusing.

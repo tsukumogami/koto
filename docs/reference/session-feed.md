@@ -1297,7 +1297,9 @@ mid-file positions.
 
 **Partial-write recovery**: A truncated final line (incomplete JSON) is recoverable.
 Readers SHOULD discard the truncated line and treat all preceding complete events as
-valid. koto's own `read_events` does this with a stderr warning.
+valid. koto's own `read_events` does this with a stderr warning. The next koto command
+that writes to the session cuts the line off and appends a `log_tail_cut` event in its
+place, so a log that has gone on holds no trace of the line but that event.
 
 **Single-writer**: Only the koto process that owns a session writes to its log. No
 external process should append to a session log while koto holds it.

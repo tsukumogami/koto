@@ -100,8 +100,18 @@ impl Session {
     /// `koto <args>`, started and standing at the stop point `hold` names. It
     /// goes on once [`Held::go_on`] is called.
     pub fn spawn_held(&self, args: &[&str], hold: &str) -> Held {
-        let at = self.f.root.join(hold);
+        self.hold_at(self.command(args), hold)
+    }
+
+    /// [`Session::spawn_held`] with no file able to grow past `room` bytes.
+    pub fn spawn_held_with_room(&self, args: &[&str], hold: &str, room: u64) -> Held {
         let mut cmd = self.command(args);
+        koto_command::limit_file_size(&mut cmd, room);
+        self.hold_at(cmd, hold)
+    }
+
+    fn hold_at(&self, mut cmd: std::process::Command, hold: &str) -> Held {
+        let at = self.f.root.join(hold);
         cmd.env(hold, &at);
         let run = Running::start(cmd);
         let started = std::time::Instant::now();

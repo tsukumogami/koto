@@ -1045,6 +1045,29 @@ to `0.9.x`).
 
 ### Fixed
 
+- **An unfinished last line no longer stops every later write to a session
+  ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
+  that was killed, or ran out of room, while it wrote an event could leave
+  part of a line at the end of the session's log. Every later command that
+  writes then failed with `failed to parse last event line`, and under the
+  cloud backend the line could reach the bucket. A command whose append fails
+  now takes back what it wrote of the line. When a line is left behind all
+  the same, the next command that writes cuts it off and records a
+  `log_tail_cut` event in its place, and `koto session flush <name>` does so
+  without writing anything else. Pushes send whole lines only, and a bucket
+  copy that ends in an unfinished line doesn't replace a whole log. The next
+  `koto next` says what was lost in `tail_cut` (and `tail_cuts`, when there
+  is more than one cut) and records that it did in a `log_tail_seen` event.
+  Until then the session is kept: a last tick answers `retention.reason:
+  "tail_cut"`, `koto session prune` keeps it under rule `l`, a tree's
+  `kept_children` lists it, `koto init --replace-terminal` moves it aside,
+  and `koto session needed` answers that its path is needed. `koto session
+  cleanup` and `koto cancel --cleanup` remove it and warn. `koto session
+  workflows` answers `complete: false` with the stop `truncated_tail` while
+  a log it reads ends in such a line. `koto session import` and
+  `koto init --supersede` still refuse a bucket copy that ends in one. Update
+  every host that shares a bucket at about the same time: an older koto
+  skips the two new events but gives a session no protection for them.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the
@@ -1052,10 +1075,11 @@ to `0.9.x`).
   `applied: true` and advised a flush, which sent the content and left the
   event missing. On either backend the add now exits 3 with an error that says
   the content is stored and what became of the event: not written, and the same
-  command adds it; not in the log, which takes no more events as it stands,
-  because its last line is unfinished or a line can't be read; or in the log and
-  not confirmed on disk. The add leaves no push of the log owed for an event
-  that isn't there, unless it repaired the end of the log before it failed. An
+  command adds it; not in the log, whose last line is unfinished, which
+  `koto session flush <name>` cuts off, or which holds a line that can't be
+  read; or in the log and not confirmed on disk. The add leaves no push of the
+  log owed for an event that isn't there, unless it repaired the end of the
+  log before it failed. An
   add whose event is written and whose push failed still prints `push_owed` with
   `applied: true`.
 - **A parent no longer removes a running batch child that holds an open

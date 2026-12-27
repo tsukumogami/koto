@@ -556,6 +556,18 @@ session conflict: session 'review' has diverged between this host's log (14 even
 
 Resolve it with `koto session resolve` as above. A push that refuses this way after an append leaves the event in this host's log, and the command exits non-zero.
 
+### An unfinished last line
+
+A koto that is killed while it writes an event can leave the last line of a session's log unfinished. A push sends whole lines only, so such a line stays out of the bucket. A copy in the bucket that already ends in one doesn't replace a whole log on this host, and the next event this host writes and pushes puts the bucket's copy right. Until there is such an event, a `koto session flush` with nothing else to push leaves the bucket's copy as it is. Another host that takes such a copy gets its whole lines, and nothing there says that a piece is missing: the host the line was written on records that. If that host is gone, look whether what its last command wrote is in the session.
+
+The next command that writes to the session cuts the line off this host's log and leaves a `log_tail_cut` event in its place, as [the CLI guide](cli-usage.md#a-log-that-ends-in-an-unfinished-line) describes. `koto session flush <name>` does it without writing anything else. Both look at the bucket's copy first and take it when it holds everything this host has and more, since the event may be whole there. When the bucket can't be asked, the flush cuts nothing and exits 3; run it again later. A command that writes an event cuts the line all the same, and if the bucket's copy did hold more, its push is refused with a `session conflict`.
+
+When a pull replaces a log that ends in an unfinished line with the bucket's longer copy, only a line on stderr says so, and no event records it. If a command was interrupted here, look whether what it wrote is in the session, and run it again if it isn't. `koto session resolve <name> --keep remote` also drops an unfinished line on this host, and doesn't mention it.
+
+Update koto on every host that shares the bucket at about the same time. An older koto still pushes an unfinished line as it is, and stops at one in the bucket.
+
+### Context keys
+
 Context keys are compared one at a time when they're read. When this host's copy of a key differs from the home's, the read keeps whichever is newer. Which one that is comes from the hash this host last synced for the key, kept beside the session in `cloud-ctx-synced.json` and never uploaded: a local copy still at that hash means the home moved on, and the home's copy is pulled; a home still at it means this host's copy moved on. Only a key that changed on both sides since, or that this host never synced with this home, falls back to the manifests' write times, which come from each host's clock. A read that keeps this host's copy, or finds a key the home's manifest doesn't list, pushes the copy and then says on stderr whether the push went up or failed, and why. A key the home lacks because another host removed it after this host synced it isn't pushed back.
 
 ## Config reference

@@ -1,8 +1,7 @@
-//! A bucket copy of a session's log that ends in an unfinished line, where
-//! the host that wrote it may be gone (koto#1368): an import and a supersede
-//! leave the line out and say so, and refuse a last line that is finished but
-//! can't be read. Then what a write that was cut off part way leaves for the
-//! pushes after it.
+//! The bucket's copy of a session's log and an unfinished last line
+//! (koto#1368): an import takes over the mark such a line left, and an import
+//! and a supersede refuse a last line that is finished but can't be read. Then
+//! what a write that was cut off part way leaves for the pushes after it.
 //!
 //! Every command starts from a disposable `HOME` and workspace with every
 //! `KOTO_SESSION_*` and `AWS_*` variable removed.
@@ -20,7 +19,7 @@ mod log_tail;
 #[path = "support/push_fixture.rs"]
 mod push_fixture;
 
-use koto::session::owed::OwedClass;
+use koto::session::owed::{self, OwedClass};
 use log_tail::*;
 use push_fixture::*;
 use std::process::Output;
@@ -80,40 +79,6 @@ fn bucket_ends_in(s: &Session, tail: &[u8]) -> Vec<u8> {
     whole
 }
 
-/// `out` says on stderr and in its JSON that a piece after event `last` was
-/// left out, and shows none of it.
-fn assert_left_out(out: &Output, tail: &[u8], last: &serde_json::Value) {
-    assert!(out.status.success(), "{}", describe(out));
-    let answer = only_object(out);
-    assert_eq!(answer["tail_cut"]["after_seq"], *last, "{answer}");
-    assert_eq!(answer["tail_cut"]["bytes"], tail.len(), "{answer}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(&format!("seq {last}")), "{stderr}");
-    for shown in [stderr.as_ref(), &answer.to_string()] {
-        assert!(!shown.contains("2026-12-27T00:00:"), "{shown}");
-        assert!(!shown.contains("caf"), "{shown}");
-    }
-}
-
-/// The copy starts with the source's whole lines and carries the mark, so the
-/// path it's in stays needed until somebody looks.
-#[test]
-fn an_import_leaves_an_unfinished_line_out_and_says_so() {
-    for tail in [HALF, HALF_CHARACTER] {
-        let s = Session::new(true);
-        let whole = bucket_ends_in(&s, tail);
-        let last = lines(&whole).last().unwrap()["seq"].clone();
-        let b = elsewhere(&s);
-        assert_left_out(&import(&s, &b), tail, &last);
-
-        let copy = Fixture::session_dir_on(&b, "s").join("koto-s.state.jsonl");
-        let copy = std::fs::read(copy).unwrap();
-        assert_eq!(of_type(&copy, "log_tail_cut").len(), 1);
-        let out = s.f.koto_on(&b, &["next", "s", "--no-cleanup"], &[]);
-        assert!(out.status.success(), "{}", describe(&out));
-    }
-}
-
 /// A mark that is already in the bucket's copy comes along, and none is added.
 #[test]
 fn an_import_takes_a_mark_over_and_adds_none() {
@@ -131,29 +96,6 @@ fn an_import_takes_a_mark_over_and_adds_none() {
         of_type(&s.f.bucket_log("s").unwrap(), "log_tail_cut")
     );
     assert_eq!(marks.len(), 1);
-}
-
-/// The fence follows the last whole event. The unfinished line is neither
-/// closed with a newline nor kept in front of it.
-#[test]
-fn a_supersede_leaves_an_unfinished_line_out_and_says_so() {
-    for tail in [HALF, HALF_CHARACTER] {
-        let s = Session::new(true);
-        let whole = bucket_ends_in(&s, tail);
-        let last = lines(&whole).last().unwrap()["seq"].clone();
-        let b = elsewhere(&s);
-        assert_left_out(&supersede(&s, &b), tail, &last);
-
-        let fenced = s.f.bucket_log("s").unwrap();
-        assert_same_log(
-            &fenced[..whole.len()],
-            &whole,
-            "the events before the fence",
-        );
-        let added = lines(&fenced[whole.len()..]);
-        assert_eq!(added.last().unwrap()["type"], "session_superseded");
-        assert_eq!(added[0]["seq"], last.as_u64().unwrap() + 1);
-    }
 }
 
 /// A finished last line that can't be read is refused by both, and nothing is
@@ -177,26 +119,6 @@ fn a_finished_line_that_can_not_be_read_is_still_refused() {
         assert_eq!(s.f.write_requests(), Vec::<String>::new());
         assert_same_log(&s.f.bucket_log("s").unwrap(), &before, &describe(&out));
     }
-}
-
-/// The first host was alive after all and finishes the line: its next write
-/// is refused rather than laid over the fence.
-#[test]
-fn a_first_host_that_finishes_its_line_after_a_supersede_is_refused() {
-    let s = Session::new(true);
-    let before = s.log();
-    bucket_ends_in(&s, HALF);
-    let b = elsewhere(&s);
-    let out = supersede(&s, &b);
-    assert!(out.status.success(), "{}", describe(&out));
-    let fenced = s.f.bucket_log("s").unwrap();
-
-    // The event the line was the start of, written whole on this host only.
-    s.f.koto_on(&s.f.host, ADD, LOCAL);
-    assert!(s.log().len() > before.len());
-    let out = s.koto(&["session", "flush", "s"]);
-    assert!(!out.status.success(), "{}", describe(&out));
-    assert_same_log(&s.f.bucket_log("s").unwrap(), &fenced, &describe(&out));
 }
 
 /// An add with an exception flag whose event was written in part marks the
@@ -224,6 +146,39 @@ fn an_excepted_add_cut_off_part_way_sends_no_unfinished_line_later() {
         s.ok(ADD);
         assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), flag);
         assert_eq!(of_type(&s.log(), "context_added").len(), 1, "{flag}");
+    }
+}
+
+/// While an add writes its line, another process marks the log as owed, or its
+/// push goes through and confirms it. The add then runs out of room and takes
+/// its line back, and with it only the mark it made itself.
+#[test]
+fn an_add_that_takes_its_line_back_leaves_another_commands_mark() {
+    for marked in [true, false] {
+        let s = Session::new(true);
+        let before = s.log();
+        let dir = Fixture::session_dir_on(&s.f.host, "s");
+        assert!(!s.log_is_owed());
+
+        // Half of the line is about 100 bytes, and the whole of it about 200.
+        let room = before.len() as u64 + 150;
+        let add = s.spawn_held_with_room(ADD, "KOTO_TEST_LOG_LINE_HOLD", room);
+        assert_ne!(s.log().last(), Some(&b'\n'));
+        assert!(s.log_is_owed());
+        if marked {
+            owed::mark(&dir, OwedClass::StateLog).unwrap();
+        } else {
+            owed::clear(&dir, OwedClass::StateLog).unwrap();
+        }
+        let out = add.go_on();
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        assert_same_log(&s.log(), &before, &describe(&out));
+        assert_eq!(s.log_is_owed(), marked, "{}", describe(&out));
+
+        s.ok(ADD);
+        assert!(!s.log_is_owed());
+        assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), "the add again");
+        assert_eq!(of_type(&s.log(), "context_added").len(), 1);
     }
 }
 
