@@ -234,18 +234,20 @@ A log that holds a record of a use that wasn't asked in time isn't covered here,
 
 ### Step 6: every exported record of a stable use shows its level
 
-**Goal**: Somebody who reads the exported records can tell a stable use from any other without opening the template, and can compare the classifier's answer with the agent's from the agent's record alone. Six record kinds describe a consultation, a verdict, a handover or an answer. Two of them, `decider_consulted` and `decider_field`, have carried `koto.classifier.stability` since step 1; this step adds it to the other four. It also adds `koto.decider.answer` to `decider_answered`, so a stable answer that didn't act stands beside the agent's own.
+**Goal**: Somebody who reads the exported records can tell a stable use from any other without opening the template, and can compare the classifier's answer with the agent's from the agent's record alone. Six record kinds describe a consultation, a verdict, a handover or an answer. Since step 1 `decider_field` carries `koto.classifier.stability`, and `decider_consulted` does when it's about one question. This step adds it to a `decider_consulted` about several questions and to the other four kinds. It also adds `koto.decider.answer` to `decider_answered`, so a stable answer that didn't act stands beside the agent's own.
 
 Where each kind is written today, all in `src/telemetry/mod.rs`:
 
 | Kind | Written by | Level today | What this step does |
 |---|---|---|---|
-| `decider_consulted` | `decider_consulted`, for one field through `with_field` | yes, when the author named one | a use without a level gets `experimental` |
+| `decider_consulted` | `decider_consulted`, for one field through `with_field` | for one field, when the author named one | a use without a level gets `experimental`, and a consultation of several fields carries the level too |
 | `decider_field` | the same two functions, for several fields | yes, when the author named one | as above |
 | `decider_answered` | `paired`, from the agent's `evidence_submitted` | no | level and `koto.decider.answer`, both from the `FieldConsultation` it pairs with, the answer by `ledger_column` |
 | `decider_checked` | `decider_checked` | no | level from a new optional `stability` on the event |
 | `decider_fallback` | `decider_fallback` | no | level from a new optional `stability` on the event |
 | `decider_check_answered` | `paired`, from the event of the same name | no | level from the `decider_fallback` it answers, as its reason already is |
+
+A consultation of several questions has one level, because the compiler refuses a state that mixes stable questions with others (`E-CLASSIFIER-STABILITY`), and experimental and unnamed ones are both `experimental` in a record. So its `decider_consulted` says `stable` when every field is stable, and `experimental` otherwise. The other keys of a single answer stay on its `decider_field` records, as today.
 
 The two events are built in `src/cli/check_evaluator.rs` (`DeciderFallback` and `DeciderCheck`, one after the other) and appended in `src/engine/advance.rs`; the structs are in `koto-session-reader/src/decider/check.rs`. The new field has the form `FieldConsultation.stability` has in `record.rs`: optional, defaulted when missing, left out when empty. In an event, a use whose author named no level has no `stability`, as in the records of an older koto. Only the export turns that into `experimental`, for a question and a criterion alike (R24).
 
@@ -257,17 +259,18 @@ The step needs what step 1 landed, and `main` with koto#1319, which is merged. T
 
 **Acceptance Criteria**:
 
-- [ ] In runs with only a key, each of the six kinds carries `koto.classifier.stability` as `stable` for a stable use: a question alone, two questions on one state, a question the agent then answers, a criterion that passes and one that fails, a criterion handed to the agent, and the agent's answer to it. (R24)
+- [ ] In runs with only a key, each of the six kinds carries `koto.classifier.stability` as `stable` for a stable use: a question alone, two questions on one state (on the `decider_consulted` and on both `decider_field` records), a question the agent then answers, a criterion that passes and one that fails, a criterion handed to the agent, and the agent's answer to it. (R24)
 - [ ] For a stable question whose answer is marked `never`, the agent's `decider_answered` holds that answer in `koto.decider.answer`, the agent's own in `koto.decider.agent_answer`, and the level `stable`. With a confidence below the threshold it holds `below_threshold`, with the escape `escape`, and after a failed call `no_answer`. For each, the value equals the one on the consultation's record. (R23)
+- [ ] A `decider_consulted` about several questions, none of which names a level, exports `experimental` on itself and on each `decider_field`, and so does one with an experimental and an unnamed question. This is shown on events written by hand, since no setting asks such a question yet. (R24)
 - [ ] An answer that acted still writes no `decider_answered`. (R26)
 - [ ] On `stable`, an experimental question the agent answers exports no classifier record and adds no classifier attribute to any record of the agent's answer; on `none` no question does. (R23)
 - [ ] A consultation and a fallback in the form 0.63.0 writes, without `stability`, are read without error, and written back they give the same bytes. When the agent answers them, `decider_answered` and `decider_check_answered` carry `experimental`. A `decider_check_answered` whose fallback isn't in the log leaves the level out, as it leaves out the reason. (R24, R26)
 - [ ] A new test reads a whole session log and a ledger in the form 0.63.0 writes, with a consultation, a check, a fallback and both kinds of answer: `koto status` and `koto decider report` succeed and give the state and the counts expected for them. The fixture's key and names are invented. (R26)
 - [ ] Every attribute that existed before keeps its name, meaning and value. In the tests of the journal only the new attributes are added to an expected record; no existing value changes and no assertion gets weaker. The one test that expects an unnamed use to have no level follows the new rule, and the summary names it. (R26)
 - [ ] `docs/reference/run-journal.md` lists the level for all six kinds and `koto.decider.answer` for `decider_answered`. It says for each record that holds `koto.decider.answer` whose answer that is: the classifier's, except on `decider_check_answered`, where it's the agent's. (R24)
-- [ ] `docs/reference/signal-contract.md` has a row for `koto.classifier.stability`, adds `decider_answered` to the row of `koto.decider.answer`, and corrects the attribute counts in the kind table and the total for the largest kind. `decision_recorded` carries the level when it stands for an answer to a criterion. The new name is an addition, which that page calls a minor version, and its history follows its own rule for that. (R24)
+- [ ] `docs/reference/signal-contract.md` has a row for `koto.classifier.stability`, adds `decider_answered` to the row of `koto.decider.answer`, and corrects the attribute counts in the kind table and the total for the largest kind. `decision_recorded` carries the level when it stands for an answer to a criterion. The page's version stays `0.1.0` and `schemas/signals/` gets no new file: its first paragraph keeps the draft at that version until it becomes 1.0.0, and its rule that a new name is a minor version applies from then on. (R24)
 - [ ] Both pages say that a trial check's verdict is compared with what happened next in the run, not with a decision of the agent, and that this is weaker evidence than a question's. They word it so that it's true before step 9 writes such a verdict. (R25)
-- [ ] `docs/reference/session-feed.md` describes the optional `stability` of the `decider_checked` and `decider_fallback` events, and `koto validate-feed` accepts a log with it and one without.
+- [ ] `docs/reference/session-feed.md` describes the optional `stability` of the `decider_checked` and `decider_fallback` events, and `koto validate-feed` accepts a log with it and one without. Its row for the `mode` of `decider_checked` says what `criterion_mode` does: a criterion without a level is `shadow`, whatever the template's mode and the user's old setting say, and a `veto` on one comes from an older koto. The comment on `CheckCriterion.stability` in `koto-session-reader/src/template/decider_check.rs` says the same.
 - [ ] `KOTO_CLASSIFIER_STABILITY` is among the names `tests/support/push_fixture.rs` clears, beside the three `KOTO_DECIDER*` ones, so a value in the developer's shell can't change those tests.
 - [ ] `koto.classifier.stability` is the only new exported attribute, and no name this step adds contains "decider". (R30)
 
@@ -292,7 +295,7 @@ No test reads `signal-contract.md`, so its rows and counts are compared by hand 
 
 **Dependencies**: Step 5
 
-**Files**: `koto-session-reader/src/decider/check.rs`, `koto-session-reader/src/engine/types.rs` (tests), `src/cli/check_evaluator.rs`, `src/telemetry/mod.rs`, `src/telemetry/tests.rs` (its per-kind lists of allowed attributes and its expected records), `src/decider/ledger.rs` (test helper), `tests/classifier_stability.rs`, `tests/run_journal_checks_test.rs`, `tests/fixtures/run-journal-golden/journal.jsonl` (its `decider_checked` line comes from a stable criterion and gains the level), `tests/support/push_fixture.rs`, `docs/reference/run-journal.md`, `docs/reference/signal-contract.md`, `docs/reference/session-feed.md`, and a new fixture with a 0.63.0 log and ledger
+**Files**: `koto-session-reader/src/decider/check.rs`, `koto-session-reader/src/template/decider_check.rs` (a comment), `koto-session-reader/src/engine/types.rs` (tests), `src/cli/check_evaluator.rs`, `src/telemetry/mod.rs`, `src/telemetry/tests.rs` (its per-kind lists of allowed attributes and its expected records), `src/decider/ledger.rs` (test helper), `tests/classifier_stability.rs`, `tests/run_journal_checks_test.rs`, `tests/fixtures/run-journal-golden/journal.jsonl` (its `decider_checked` line comes from a stable criterion and gains the level), `tests/support/push_fixture.rs`, `docs/reference/run-journal.md`, `docs/reference/signal-contract.md`, `docs/reference/session-feed.md`, and a new fixture with a 0.63.0 log and ledger
 
 ### Step 7: a command that runs past a given limit is ended with what it started, and nothing else is
 
@@ -320,7 +323,7 @@ A question or criterion that wasn't asked in time is recorded as `not_asked` wit
 
 ### Step 13: someone who follows the guide or the koto skills sets a level and a setting correctly
 
-User documentation: the guides, reference pages, `docs/workspace-layout.md`, the koto-author, koto-user and koto-adhoc skills and the changelog entry, whose opening is given in the Implementation Sequence, describe levels and the setting and cover the four points of R32, the guide advises in one sentence against extraction commands that call koto and says next to the advice to raise the minimum version that a stable check passes without asking on an older koto that continues a newer session, and that a check koto leaves out under `none` or without a key, or that an older koto doesn't ask in a newer session, proves nothing, so one that must hold can't rely on the classifier alone, the guide and the release note say that koto ships with no use marked stable, so nothing is asked on the default setting until a template marks one, while `experimental` does ask, no page still says that a mode decides whether an answer acts, and the rewritten evals and one new one pass with their results in the pull request (R30 to R32).
+User documentation: the guides, reference pages, `docs/workspace-layout.md`, the koto-author, koto-user and koto-adhoc skills and the changelog entry, whose opening is given in the Implementation Sequence, describe levels and the setting and cover the four points of R32, the guide advises in one sentence against extraction commands that call koto and says next to the advice to raise the minimum version that a stable check passes without asking on an older koto that continues a newer session, and that a check koto leaves out under `none` or without a key, or that an older koto doesn't ask in a newer session, proves nothing, so one that must hold can't rely on the classifier alone, the guide also says that a trial check's verdict is compared with what happened next in the run, not with a decision of the agent, and that this is weaker evidence (R25), the guide and the release note say that koto ships with no use marked stable, so nothing is asked on the default setting until a template marks one, while `experimental` does ask, no page still says that a mode decides whether an answer acts, and the rewritten evals and one new one pass with their results in the pull request (R30 to R32).
 
 ### Step 14: the sample workflow does what each setting promises
 
@@ -379,6 +382,7 @@ step. This change adds no event type, so far or later. It changes or writes thes
 | `decider_fallback` | names the level (step 6) | no | It hands a criterion to the agent, and the state doesn't change. |
 | `decider_check_answered` | nothing; only its exported record gains the level | no | It's the agent's answer to a criterion. The move it allows is a `transitioned` event. |
 | `context_read` | nothing; later also written for what a trial read | no | It records that a key was read. |
+| `gate_evaluated` | its form is as before; it lists only the criteria that may act, and a check with none left gets no such event | yes, as before | It's the result of a gate the run is routed on. A trial is graded outside the gates and writes none. |
 | `evidence_submitted` with the source `decider` | written for a stable answer that acts, and never for a trial | yes, as before | It's evidence, and the run is routed on it, whoever gave it. |
 
 So `is_step` stays as it is, and a trial never writes a step. The second plan
