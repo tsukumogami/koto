@@ -82,7 +82,7 @@ leaves no trace.
 - **D3. An upgrade never lets more through.** (R16, R31) No old setting and no
   template without a level may cause a request or an action that didn't happen
   before.
-- **D4. Old versions stay safe.** (R28, R29) koto 0.12.2, 0.59.1 and the latest
+- **D4. Old versions stay safe.** (R28, R29) koto 0.12.2, 0.13.0, 0.59.1 and the latest
   release refuse or ignore a use that names a level. A session the new koto
   started can be continued by them without a request for such a use.
 - **D5. Templates without a level compile to the same bytes and hash.** (R3) Every
@@ -472,10 +472,10 @@ Key assumptions:
 #### Chosen: The level on every record, and new values of existing attributes
 
 The three event types, `decider_consulted`, `decider_checked` and
-`decider_fallback`, gain an optional `stability`. A use without a level is written
-as `experimental`, and an event written before this change reads the same way.
-Every exported record about a use carries the level as
-`koto.classifier.stability`, including `decider_field`, `decider_answered` and
+`decider_fallback`, gain an optional `stability`. An event leaves it out for a use
+without a level, so it reads like one written before this change. Every exported
+record about a use carries the level as `koto.classifier.stability`, which is
+`experimental` for a use without one, including `decider_field`, `decider_answered` and
 `decider_check_answered`.
 
 `decider_answered`, the record of the agent's decision, gains
@@ -908,10 +908,10 @@ Depends on phases 1 to 4. Deliverables:
 Depends on phases 1 to 4. Deliverables, with their output shown in the pull
 request:
 
-- real binaries of 0.12.2, 0.59.1 and the latest release (0.63.0 or later) given
+- real binaries of 0.12.2, 0.13.0, 0.59.1 and the latest release (0.63.0 or later) given
   templates with a level, with a key and `KOTO_DECIDER=auto`, against a stand-in
   that counts requests
-- the same two versions continuing a session that waits at a stable check, with a
+- 0.59.1 and the latest release continuing a session that waits at a stable check, with a
   command that succeeds and one that fails, to show that it passes without asking
 - 0.59.1 and the latest release continuing a session the new koto started, with
   the old setting at `shadow` and then `auto`, including a state with an
