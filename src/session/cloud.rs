@@ -3795,6 +3795,10 @@ impl CloudBackend {
             if let Some((local, whole)) = replaced {
                 say_lost_part(id, &local, &whole, &remote);
             }
+            // A log here that ends in the same part still holds it.
+            if pulled != response.bytes().as_ref() {
+                say_left_out(id, response.bytes(), &remote);
+            }
             self.record_synced(id, Some(&remote_etag), &remote, false);
             Ok(())
         };
@@ -7174,6 +7178,19 @@ fn say_lost_part(id: &str, local: &[u8], whole: &[u8], remote: &[u8]) {
             "warning: the log of session '{id}' on this host ended in an unfinished line, \
              {bytes} bytes after event {after}, which the bucket's copy doesn't have; that copy \
              holds more events and replaced the log"
+        );
+    }
+}
+
+/// Say on stderr that `copy`, the bucket's log of `id`, ended in a part of an
+/// event after its whole lines `whole`, the ones this host took. Only a pull
+/// says it: the first one after a resolve fetches the copy again.
+fn say_left_out(id: &str, copy: &[u8], whole: &[u8]) {
+    if let Some((bytes, after)) = state_log::lost_part(copy, whole, whole) {
+        eprintln!(
+            "warning: the bucket's copy of the log of session '{id}' ended in an unfinished line, \
+             {bytes} bytes after event {after}, which was left out here; check whether the last \
+             command on the host that wrote it did its work"
         );
     }
 }

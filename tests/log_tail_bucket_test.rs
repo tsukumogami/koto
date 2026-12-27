@@ -393,6 +393,123 @@ fn another_machine_takes_only_whole_lines_from_the_bucket() {
     }
 }
 
+/// How often `out`'s stderr says that a bucket copy with the whole lines
+/// `whole` ended in part of an event. The part itself is never shown.
+fn left_out(out: &Output, whole: &[u8]) -> usize {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("2026-12-27T00:00:"), "{stderr}");
+    assert!(!stderr.contains("  "), "{stderr}");
+    let after = lines(whole).last().unwrap()["seq"].as_u64().unwrap_or(0);
+    let said = format!(
+        "ended in an unfinished line, {} bytes after event {after}, which was left out here",
+        HALF.len()
+    );
+    stderr.matches(&said).count()
+}
+
+/// The host that takes a bucket copy ending in an unfinished line says so
+/// once: a new host, one that held some of the events before the line, and one
+/// that held all of them. After a resolve to that copy the next command says
+/// it. A whole copy brings no such line, and the answer is the same.
+#[test]
+fn a_host_that_takes_a_copy_says_what_was_left_out() {
+    let resolve: &[&str] = &["session", "resolve", "s", "--keep", "remote"];
+    let look: &[&str] = &["status", "s"];
+    for (held, take) in [
+        ("nothing", look),
+        ("less", look),
+        ("all", look),
+        ("all", resolve),
+    ] {
+        let mut answers = Vec::new();
+        for tail in [&b""[..], HALF] {
+            let case = format!("held {held}, {take:?}, {} bytes", tail.len());
+            let s = Session::new(true);
+            let other = s.f.other_host("b");
+            if held == "less" {
+                s.f.koto_on(&other, look, &[]);
+            }
+            s.ok(ADD);
+            if held == "all" {
+                s.f.koto_on(&other, look, &[]);
+            }
+            let whole = bucket_ends_in(&s, tail);
+            let out = s.f.koto_on(&other, take, &[]);
+            assert!(out.status.success(), "{case}: {}", describe(&out));
+            let expected = usize::from(!tail.is_empty());
+            let mut said = left_out(&out, &whole);
+            let mut answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let fields = answer.as_object_mut().unwrap();
+            // These differ from one run and one home to the next.
+            for name in ["elapsed_ms", "machine_id", "template_path"] {
+                fields.remove(name);
+            }
+            answers.push(answer);
+
+            if take == resolve {
+                assert_eq!(said, 0, "{case}: {}", describe(&out));
+                said = left_out(&s.f.koto_on(&other, look, &[]), &whole);
+            }
+            assert_eq!(said, expected, "{case}: {}", describe(&out));
+            for args in [look, ADD] {
+                let out = s.f.koto_on(&other, args, &[]);
+                assert!(out.status.success(), "{case}: {}", describe(&out));
+                assert_eq!(left_out(&out, &whole), 0, "{case}: {}", describe(&out));
+            }
+        }
+        assert_eq!(answers[0], answers[1], "held {held}, {take:?}");
+    }
+}
+
+/// A log here that ends in the same part keeps it, so nothing is left out of
+/// it: the next write cuts it and says so.
+#[test]
+fn a_look_at_the_same_unfinished_line_in_both_copies_says_nothing_of_the_bucket() {
+    let s = Session::new(true);
+    let whole = bucket_ends_in(&s, HALF);
+    s.end_in(HALF);
+    let torn = s.log();
+    let out = s.ok(&["status", "s"]);
+    assert_eq!(left_out(&out, &whole), 0, "{}", describe(&out));
+    assert_same_log(&s.log(), &torn, &describe(&out));
+    s.ok(ADD);
+    assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+}
+
+/// A child whose log a resolve of its parent takes: the next command on the
+/// child says it, once.
+#[test]
+fn the_next_command_on_a_child_taken_from_the_bucket_says_what_was_left_out() {
+    let s = Session::new(true);
+    s.ok(&["init", "c", "--template", "demo.md", "--parent", "s"]);
+    let before = s.log_of("c");
+    let path = Fixture::session_dir_on(&s.f.host, "c").join("koto-c.state.jsonl");
+    let add = ["context", "add", "c", "note.md", "--from-file", "note.txt"];
+    s.ok(&add);
+    let whole = s.log_of("c");
+    let key = s.f.log_key("c");
+    let resolve = [
+        "session",
+        "resolve",
+        "s",
+        "--keep",
+        "remote",
+        "--children",
+        "accept-remote",
+    ];
+    for tail in [&b""[..], HALF] {
+        s.f.s3.put(&key, &[whole.as_slice(), tail].concat());
+        std::fs::write(&path, &before).unwrap();
+        let out = s.ok(&resolve);
+        assert_same_log(&s.log_of("c"), &whole, &describe(&out));
+        assert_eq!(left_out(&out, &whole), 0, "{}", describe(&out));
+        for expected in [usize::from(!tail.is_empty()), 0] {
+            let out = s.ok(&["status", "c"]);
+            assert_eq!(left_out(&out, &whole), expected, "{}", describe(&out));
+        }
+    }
+}
+
 /// A newer header line in the bucket comes to a log that ends in an unfinished
 /// line, and the line stays under it.
 #[test]

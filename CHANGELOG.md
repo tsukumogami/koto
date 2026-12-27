@@ -1055,8 +1055,9 @@ to `0.9.x`).
   the same, the next command that writes cuts it off and records a
   `log_tail_cut` event in its place, and `koto session flush <name>` does so
   without writing anything else. Pushes send whole lines only, and a bucket
-  copy that ends in an unfinished line doesn't replace a whole log. The next
-  `koto next` says what was lost in `tail_cut` (and `tail_cuts`, when there
+  copy that ends in an unfinished line doesn't replace a whole log. A host
+  that takes such a copy gets its whole lines and says once on stderr what
+  was left out. The next `koto next` says what was lost in `tail_cut` (and `tail_cuts`, when there
   is more than one cut) and records that it did in a `log_tail_seen` event.
   Until then the session is kept: a last tick answers `retention.reason:
   "tail_cut"`, `koto session prune` keeps it under rule `l`, a tree's
@@ -1065,7 +1066,8 @@ to `0.9.x`).
   cleanup` and `koto cancel --cleanup` remove it and warn. `koto session
   workflows` answers `complete: false` with the stop `truncated_tail` while
   a log it reads ends in such a line. `koto session import` and
-  `koto init --supersede` still refuse a bucket copy that ends in one. Update
+  `koto init --supersede` still refuse a bucket copy that ends in one
+  ([koto#1423](https://github.com/tsukumogami/koto/issues/1423)). Update
   every host that shares a bucket at about the same time: an older koto
   skips the two new events but gives a session no protection for them.
 - **A `koto context add` that couldn't write its event says so
