@@ -75,7 +75,7 @@ fn seen_by_a_library_test(redirected: bool) -> Vec<String> {
         "::probe_prints_the_store_and_credential_variables"
     );
     let probe = probe.split_once("::").unwrap().1;
-    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut cmd = crate::test_home::rerun_this_binary();
     cmd.args(["--exact", "--nocapture", probe])
         .env(PROBE, "1")
         .env("KOTO_HOME", scratch.path())

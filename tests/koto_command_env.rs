@@ -23,6 +23,10 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+// Also included by the two above; this copy does nothing at load.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/test_home.rs"]
+mod test_home;
 
 use fake_s3::FakeS3;
 use std::path::{Path, PathBuf};
@@ -280,7 +284,7 @@ fn a_cloud_backend_in_the_environment_never_reaches_the_helpers_commands() {
     );
     s3.clear_requests();
 
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = test_home::rerun_this_binary()
         .envs(cloud_env(&s3))
         .env(PROBE, "1")
         .args([

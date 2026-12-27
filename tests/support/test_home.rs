@@ -40,6 +40,13 @@
 //! the tests of one binary on several threads of one process, and `HOME`
 //! belongs to the process, so the guard holds that one lock for as long as
 //! `HOME` is changed.
+//!
+//! A test that starts its own binary again takes the command from
+//! [`rerun_this_binary`], not from `current_exe` directly. The re-run keeps
+//! the variables the test gives it only while `HOME` is the directory the
+//! marker names, and the `HOME` it would inherit is another test's whenever
+//! one holds the guard. A test that gives the re-run a `HOME` of its own sets
+//! it, and the marker with it, on whichever command it uses.
 
 #![allow(dead_code)]
 
@@ -117,6 +124,33 @@ impl Drop for HomeGuard {
             None => std::env::remove_var("HOME"),
         }
     }
+}
+
+/// A command that starts this test binary again with the home this process
+/// was given at load, whatever another test has `HOME` set to when it starts.
+/// Use it for every re-run that is meant to keep its environment: one that
+/// inherits another test's `HOME` takes itself for a fresh start and removes
+/// the store variables it was given (see the module's text). It takes no
+/// lock, so a test that holds [`lock_home`] can call it.
+///
+/// # Panics
+///
+/// When the marker isn't set, rather than let the re-run inherit `HOME`. The
+/// module sets it before `main`, so a test removed it. On Windows nothing
+/// redirects the home or sets the marker, so the command is left as it is.
+pub fn rerun_this_binary() -> std::process::Command {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    if cfg!(unix) {
+        let home = std::env::var_os(TEST_HOME_ENV).unwrap_or_else(|| {
+            panic!(
+                "{TEST_HOME_ENV} isn't set, so a re-run of this test binary \
+                 can't be given this process's home; test_home.rs sets it as \
+                 the binary loads, so a test must have removed it"
+            )
+        });
+        cmd.env("HOME", home);
+    }
+    cmd
 }
 
 /// The directory this process created, removed at exit.
