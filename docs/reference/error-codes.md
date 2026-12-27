@@ -90,7 +90,7 @@ A `koto context add` that stored its content and then failed on the `context_add
 | the event `isn't in the session's log, which ends in an unfinished line` | The content, and a log whose last line is cut off, which refuses every later append | Don't repeat the add, and don't flush: a push sends the log as it is, cut-off line included. Report the session and the error. |
 | the event `is in the session's log, but koto couldn't confirm that the log is on disk` | The content and the event | Don't repeat the add, which would write a second event. Under the cloud backend the log's push is still owed, and `koto session flush <name>` sends it. |
 
-The add leaves no push of the log owed for an event that isn't in it. When something else is owed, the content's upload or another command's write, the stderr line above still says so.
+The add leaves no push of the log owed for an event that isn't in it. When something else is owed, the content's upload or another command's write, the stderr line above still says so and names a flush. It can appear after an unfinished line too. Don't follow it then: that flush would send the unfinished line to the bucket.
 
 A last tick whose push failed keeps the session on this host instead of removing it, so nothing owed is lost.
 

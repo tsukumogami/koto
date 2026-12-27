@@ -1711,7 +1711,7 @@ An add can also store its content and then fail on its `context_added` event in 
 | the event `isn't in the session's log, which ends in an unfinished line` | The content, and a log whose last line is cut off, which refuses every later append | Don't repeat the add, and don't flush: a push sends the log as it is, cut-off line included. Report the session and the error. |
 | the event `is in the session's log, but koto couldn't confirm that the log is on disk` | The content and the event | Don't repeat the add, which would write a second event. Under the cloud backend the log's push is still owed, and `koto session flush <name>` sends it. |
 
-If a stderr line says the session still owes its bucket a push, that is another write or the content's upload. Except after an unfinished line, run the flush it names once you've dealt with the error.
+If a stderr line says the session still owes its bucket a push, that is another write or the content's upload. Run the flush it names once you've dealt with the error. The one exception is a log that ends in an unfinished line: the stderr line can appear there too, and you don't follow it, since the flush would send the unfinished line to the bucket.
 
 Under the cloud backend, an add made outside a tick or write window uploads the key's object before the manifest. koto asks the bucket up to twice and, when the last failure could still have stored it, reads the object back. When the bucket doesn't confirm it, the add exits 3 with an error naming the key. The content stays on this host, the add logs no `context_added` event, and the bucket's manifest leaves the key out until a later push of the session uploads it. Run the add again once the bucket answers.
 
