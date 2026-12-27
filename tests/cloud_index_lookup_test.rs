@@ -565,8 +565,9 @@ fn a_failed_index_listing_changes_nothing_on_an_undeclared_bucket() {
     ];
 
     // One fault at a time: each has a bucket and hosts of its own, so faults
-    // side by side share nothing and only add threads. The three lookups of a
-    // fault share a host and stay side by side.
+    // side by side share nothing and only add threads (koto#1307). The three
+    // lookups of a fault stay side by side: they share a host and a bucket, so
+    // this is where one koto could disturb another.
     for (label, fault) in faults {
         let s3 = FakeS3::start(BUCKET);
         let first = Host::new(&s3);

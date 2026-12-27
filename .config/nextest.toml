@@ -30,11 +30,11 @@ wide-lookups = { max-threads = 1 }
 # These tests conflict with each other over the number of processes and
 # threads a user may have. Each makes a lookup ask 64 or more workspace
 # prefixes, so koto uses its full HELD_ELSEWHERE_FANOUT (src/session/cloud.rs):
-# 64 workers, a request thread for each, and as many threads in the fake
-# bucket: about 270 in all, some of them for seconds. Several side by side pass
-# 600, and a machine with a low limit then refuses a new thread or process
-# (koto#1307). A new test whose lookup asks that many prefixes belongs here
-# too; nothing adds it by itself.
+# 64 workers, and for each a request thread, the HTTP client's timeout thread
+# and a thread in the fake bucket. Alone, each test peaked at 263 to 284 in
+# all, and several side by side pass 600; a machine with a low limit then
+# refuses a new thread or process (koto#1307). A new or renamed test whose
+# lookup asks that many prefixes must be named here; nothing adds it by itself.
 [[profile.default.overrides]]
 filter = '''
 binary(=cloud_index_lookup_test) & (
