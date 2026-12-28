@@ -1045,6 +1045,29 @@ to `0.9.x`).
 
 ### Fixed
 
+- **The flush finishes a `koto context add` whose upload failed
+  ([koto#1369](https://github.com/tsukumogami/koto/issues/1369)).** Under the
+  cloud backend, an add whose content the bucket didn't take stopped before it
+  wrote the `context_added` event, but printed `push_owed` with
+  `applied: true` and named a flush. The flush sent the content and exited 0,
+  and the event was never written. The add now writes the event to this host's
+  log, and the flush sends the content, the list of keys and the log, in that
+  order. The line on stderr names the flush too. It used to say to run the add
+  again, which would now write a second event. Three more pushes of the log
+  now wait while a key it names is still owed, or while the bucket refuses a
+  list that would add such a key: the flush of a write window or a tick, a read
+  recorded in another session, and a child's entry in its parent's log. Before,
+  the log went up, and after a `koto --offline context add` it could name a key
+  the bucket's list left out. A push of the whole local copy, such as
+  `koto session resolve --keep local`, still sends the log when a key
+  can't go up. `koto init --replace-terminal` and a child's retry in a write
+  window, which need the log in the bucket before they go on, fail until that
+  key is up; flush the session first. An import refused because the source has
+  unpushed writes now names that flush, where it named `koto status`, which
+  pushes nothing. The list of keys goes up again after any
+  key that was owed, so a flush that exits 0 leaves no such key off it. A
+  record of owed keys that can't be read no longer stops the flush of a tick
+  or window that wrote a key: koto writes it anew first.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

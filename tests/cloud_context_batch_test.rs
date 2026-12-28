@@ -624,6 +624,13 @@ fn a_tick_killed_mid_batch_leaves_the_bucket_consistent_and_an_import_refuses() 
         "{}",
         out.describe()
     );
+    // It names a command that pushes the writes; a read wouldn't.
+    let message = out.json()["error"]["message"].to_string();
+    assert!(
+        message.contains(&format!("run `koto session flush {NAME}`"))
+            && !message.contains("koto status"),
+        "{message}"
+    );
     assert!(s3.object(&a.key("migrated.json")).is_none());
 
     // A writing koto command on the source's host pushes the batch; a
@@ -1804,6 +1811,175 @@ fn a_window_flush_leaves_an_owed_key_out_of_the_bucket_manifest() {
     assert!(owed_keys(&h).is_empty());
 }
 
+/// The bucket's log never names a key whose object can't go up yet, also
+/// when the key was added offline and a window's flush is the first push
+/// after it: with a key of its own in the window, and with only events.
+#[test]
+fn a_window_flush_holds_the_log_back_while_an_older_key_is_still_owed() {
+    for with_a_key in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3);
+        h.init("true");
+        std::fs::write(h.ws.join("a.txt"), "alpha").unwrap();
+        let add = ["--offline", "context", "add", NAME, "a.md", "--from-file"];
+        let out = h.koto(&[&add[..], &["a.txt"]].concat());
+        assert!(out.ok(), "add a.md offline: {}", out.describe());
+
+        s3.fail("PUT", &h.key("ctx/a.md"), 500);
+        let out = if with_a_key {
+            h.add_in_window("b.md", b"beta")
+        } else {
+            h.in_window(&["next", NAME])
+        };
+        assert!(out.ok(), "write in the window: {}", out.describe());
+        let log = h.key(&format!("koto-{NAME}.state.jsonl"));
+        let before = s3.object(&log);
+        let out = h.flush();
+        assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+        assert_eq!(out.json()["code"], "push_owed", "{}", out.describe());
+        assert!(owes_key(&out.json(), "a.md"), "{}", out.describe());
+        assert_remote_consistent(&s3, &h);
+        assert_eq!(s3.object(&log), before, "the log waits for a.md");
+
+        s3.clear_faults();
+        let out = h.flush();
+        assert!(out.ok(), "flush again: {}", out.describe());
+        let keys = assert_remote_consistent(&s3, &h);
+        assert!(keys.contains(&"a.md".to_string()), "{keys:?}");
+        assert_eq!(keys.contains(&"b.md".to_string()), with_a_key, "{keys:?}");
+        let sent = s3.object(&log).unwrap();
+        let kept = h.session_dir().join(format!("koto-{NAME}.state.jsonl"));
+        assert_eq!(sent, std::fs::read(kept).unwrap());
+    }
+}
+
+/// A key the bucket refuses for good doesn't hold a session up for ever:
+/// removing it here, or adding content the bucket takes, lets the next flush
+/// finish, and the later events reach the bucket. Until then the flush names
+/// the key. A writing command outside a window settles what is owed first
+/// and stops there, so either way goes through `--offline` or a window.
+#[test]
+fn a_key_the_bucket_refuses_for_good_can_be_removed_or_replaced() {
+    for remove in [true, false] {
+        for offline in [true, false] {
+            let case = format!("remove {remove}, offline {offline}");
+            let s3 = FakeS3::start(BUCKET);
+            let h = Host::new(&s3);
+            h.init("true");
+            s3.fail("PUT", &h.key("ctx/a.md"), 413);
+            let out = h.add("a.md", b"alpha");
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+            let out = h.add_in_window("b.md", b"beta");
+            assert!(out.ok(), "{case}: {}", out.describe());
+            let out = h.flush();
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+            assert!(out.stderr.contains("'a.md'"), "{case}: {}", out.describe());
+            assert!(owes_key(&out.json(), "a.md"), "{case}: {}", out.describe());
+
+            for args in [
+                &["context", "remove", NAME, "a.md"][..],
+                &["context", "add", NAME, "a.md", "--from-file", "a.txt"],
+            ] {
+                std::fs::write(h.ws.join("a.txt"), "small").unwrap();
+                let out = h.koto(args);
+                assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+                assert_eq!(out.json()["applied"], false, "{case}: {}", out.describe());
+                assert!(out.stderr.contains("'a.md'"), "{case}: {}", out.describe());
+            }
+
+            std::fs::write(h.ws.join("a.txt"), "small").unwrap();
+            let mut args = if remove {
+                vec!["context", "remove", NAME, "a.md"]
+            } else {
+                vec!["context", "add", NAME, "a.md", "--from-file", "a.txt"]
+            };
+            let out = if offline {
+                args.insert(0, "--offline");
+                h.koto(&args)
+            } else {
+                h.in_window(&args)
+            };
+            assert!(out.ok(), "{case}: {}", out.describe());
+            // The bucket takes the new content; the old is never sent again.
+            if !remove {
+                s3.clear_faults();
+            }
+            let out = h.flush();
+            assert!(out.ok(), "{case}: {}", out.describe());
+            assert!(owed_keys(&h).is_empty(), "{case}");
+            let keys = assert_remote_consistent(&s3, &h);
+            let want: &[&str] = if remove { &["b.md"] } else { &["a.md", "b.md"] };
+            assert_eq!(keys, want, "{case}");
+            let state = format!("koto-{NAME}.state.jsonl");
+            assert_eq!(
+                s3.object(&h.key(&state)),
+                std::fs::read(h.session_dir().join(&state)).ok(),
+                "{case}: the bucket has the whole log"
+            );
+        }
+    }
+}
+
+/// The way out for a key whose content the bucket never takes, without
+/// `--offline`: a remove, or an add with other content, in a write window,
+/// and the window's flush. It works for a key that never reached the bucket
+/// and for one the bucket has with older content, while the bucket goes on
+/// refusing the content that got stuck.
+#[test]
+fn a_window_gets_a_key_the_bucket_never_takes_out_of_the_way() {
+    for older in [false, true] {
+        for remove in [true, false] {
+            let case = format!("older content {older}, remove {remove}");
+            let s3 = FakeS3::start(BUCKET);
+            let h = Host::new(&s3);
+            h.init("true");
+            assert!(h.add("b.md", b"beta").ok(), "{case}");
+            if older {
+                assert!(h.add("a.md", b"older").ok(), "{case}");
+            }
+            let object = h.key("ctx/a.md");
+            s3.refuse_content(&object, b"stuck", 413);
+            let out = h.add("a.md", b"stuck");
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+            let out = h.flush();
+            assert_eq!(out.code, Some(3), "{case}: {}", out.describe());
+
+            // This host has the only copy of the content; it can be saved
+            // first.
+            let out = h.koto(&["context", "get", NAME, "a.md", "--to-file", "saved.txt"]);
+            assert!(out.ok(), "{case}: {}", out.describe());
+            let saved = std::fs::read(h.ws.join("saved.txt")).unwrap();
+            assert_eq!(saved, b"stuck", "{case}");
+
+            let out = if remove {
+                h.in_window(&["context", "remove", NAME, "a.md"])
+            } else {
+                h.add_in_window("a.md", b"small")
+            };
+            assert!(out.ok(), "{case}: {}", out.describe());
+            let out = h.flush();
+            assert!(out.ok(), "{case}: {}", out.describe());
+
+            let (want, content): (&[&str], _) = if remove {
+                (&["b.md"], None)
+            } else {
+                (&["a.md", "b.md"], Some(b"small".to_vec()))
+            };
+            assert_eq!(assert_remote_consistent(&s3, &h), want, "{case}");
+            assert_eq!(s3.object(&object), content, "{case}");
+            let (sent, kept) = logs_of(&s3, &h, NAME);
+            assert_eq!(sent, kept, "{case}: the bucket has the whole log");
+            assert_eq!(owed_classes(&h), "", "{case}: nothing is owed");
+            assert!(owed_keys(&h).is_empty(), "{case}");
+            assert!(s3.object(&h.key("batch-open.json")).is_none(), "{case}");
+            // The session takes plain writes again, with nothing cleared in
+            // the bucket.
+            let out = h.add("c.md", b"gamma");
+            assert!(out.ok(), "{case}: {}", out.describe());
+        }
+    }
+}
+
 /// A window key whose own upload fails fails the flush, and the bucket's
 /// manifest doesn't name it; the next flush pushes it.
 #[test]
@@ -2026,4 +2202,555 @@ fn an_import_whose_source_manifest_lacks_a_key_the_log_adds_fails_naming_it() {
         "the refusal names only the missing key: {}",
         out.describe()
     );
+}
+
+/// Fail the PUT of `object` of `session`, make `add`, and check that the add
+/// is stored here and owed.
+fn refused_add(s3: &FakeS3, h: &Host, session: &str, object: &str, key: &str) {
+    let refused = format!("{}/{}/{}", h.prefix(), session, object);
+    s3.fail("PUT", &refused, 500);
+    let out = Host::out(
+        h.cmd(&["context", "add", session, key])
+            .write_stdin("stuck")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(out.code, Some(3), "add {key}: {}", out.describe());
+    assert_eq!(out.json()["applied"], true, "{}", out.describe());
+}
+
+/// The log of `session` in the bucket, and on this host.
+fn logs_of(s3: &FakeS3, h: &Host, session: &str) -> (String, String) {
+    let file = format!("koto-{session}.state.jsonl");
+    let sent = s3
+        .object(&format!("{}/{}/{}", h.prefix(), session, file))
+        .unwrap();
+    let kept = h.home.join(".koto/sessions").join(session).join(file);
+    (
+        String::from_utf8(sent).unwrap(),
+        std::fs::read_to_string(kept).unwrap(),
+    )
+}
+
+/// The add's object is up and the manifest that lists it was refused. A
+/// window with only events doesn't send the log past that manifest either,
+/// and stays open until its flush can.
+#[test]
+fn a_window_flush_holds_the_log_back_while_the_manifest_is_refused() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    refused_add(&s3, &h, NAME, "ctx/manifest.json", "a.md");
+    let out = h.in_window(&["next", NAME]);
+    assert!(out.ok(), "next in the window: {}", out.describe());
+
+    let out = h.flush();
+    assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+    assert_eq!(out.json()["code"], "push_owed", "{}", out.describe());
+    let (sent, _) = logs_of(&s3, &h, NAME);
+    assert!(!sent.contains("a.md"), "the log went first: {sent}");
+    assert!(
+        s3.object(&h.key("batch-open.json")).is_some(),
+        "the batch stays open"
+    );
+
+    s3.clear_faults();
+    let out = h.flush();
+    assert!(out.ok(), "flush again: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["a.md"]);
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
+    assert!(s3.object(&h.key("batch-open.json")).is_none());
+}
+
+/// A read of one session is recorded in the reader's own anchor. A key that
+/// is stuck there neither keeps the value from the reader nor lets the
+/// anchor's log go up without it.
+#[test]
+fn a_read_recorded_in_an_anchor_with_a_stuck_key_prints_and_sends_no_log() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    for harness in ["H", "R"] {
+        let out = h.koto(&[
+            "session",
+            "anchor",
+            "open",
+            "--harness-session",
+            harness,
+            "--source",
+            "startup",
+        ]);
+        assert!(out.ok(), "open {harness}: {}", out.describe());
+    }
+    std::fs::write(h.ws.join(TEMPLATE_FILE), template("true")).unwrap();
+    let mut init = h.std_cmd(&["init", NAME, "--template", TEMPLATE_FILE]);
+    init.env("KOTO_ANCHOR", "anchor-H");
+    let out = Host::out(init.output().unwrap());
+    assert!(out.ok(), "init: {}", out.describe());
+    let out = h.add("note", b"the value");
+    assert!(out.ok(), "add note: {}", out.describe());
+
+    refused_add(&s3, &h, "anchor-R", "ctx/k.md", "k.md");
+    let mut get = h.std_cmd(&["context", "get", NAME, "note"]);
+    get.env("KOTO_ANCHOR", "anchor-R");
+    let out = Host::out(get.output().unwrap());
+    assert!(out.ok(), "get: {}", out.describe());
+    assert_eq!(out.stdout, "the value", "{}", out.describe());
+    assert!(
+        out.stderr.contains("k.md") && out.stderr.contains("koto session flush anchor-R"),
+        "the warning names the key and the flush: {}",
+        out.describe()
+    );
+    let (sent, kept) = logs_of(&s3, &h, "anchor-R");
+    assert!(
+        kept.contains("context_read"),
+        "the read is recorded: {kept}"
+    );
+    assert!(!sent.contains("k.md"), "the log went first: {sent}");
+
+    s3.clear_faults();
+    let out = h.koto(&["session", "flush", "anchor-R"]);
+    assert!(out.ok(), "flush: {}", out.describe());
+    let (sent, kept) = logs_of(&s3, &h, "anchor-R");
+    assert_eq!(sent, kept);
+    assert!(sent.contains("k.md") && sent.contains("context_read"));
+}
+
+/// A child whose parent has a stuck key is made whole, here and in the
+/// bucket. The parent's log, which records the child, doesn't go up ahead of
+/// that key: `init` warns, and the parent's flush sends it once the key can
+/// go up.
+#[test]
+fn a_child_of_a_parent_with_a_stuck_key_sends_no_parent_log() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    refused_add(&s3, &h, NAME, "ctx/k.md", "k.md");
+    let out = h.koto(&["init", "kid", "--parent", NAME, "--template", TEMPLATE_FILE]);
+    assert!(out.ok(), "init kid: {}", out.describe());
+    assert!(
+        out.stderr.contains("k.md") && out.stderr.contains(&format!("koto session flush {NAME}")),
+        "the warning names the parent's key and flush: {}",
+        out.describe()
+    );
+    let (sent, kept) = logs_of(&s3, &h, "kid");
+    assert_eq!(sent, kept, "the child's own log is up");
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert!(kept.contains("\"kid\""), "the parent records it: {kept}");
+    assert!(!sent.contains("k.md"), "the log went first: {sent}");
+
+    s3.clear_faults();
+    let out = h.flush();
+    assert!(out.ok(), "flush: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["k.md"]);
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
+    let out = h.koto(&["next", "kid"]);
+    assert!(out.ok(), "next kid: {}", out.describe());
+}
+
+/// A key an open window still holds isn't stuck: a second command that
+/// writes to the session sends the window whole, its own write too.
+#[test]
+fn a_second_writer_sends_an_open_window_s_key_with_its_own() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    let out = h.add_in_window("held.md", b"held");
+    assert!(out.ok(), "add in the window: {}", out.describe());
+    let out = h.add("other.md", b"other");
+    assert!(out.ok(), "the second writer: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["held.md", "other.md"]);
+    let out = h.add_in_window("later.md", b"later");
+    assert!(out.ok(), "add in the window: {}", out.describe());
+    let out = h.next();
+    assert!(out.ok(), "next beside the window: {}", out.describe());
+    let keys = assert_remote_consistent(&s3, &h);
+    assert_eq!(keys, ["held.md", "later.md", "other.md"]);
+    let out = h.flush();
+    assert!(out.ok(), "flush: {}", out.describe());
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
+}
+
+/// A record of owed keys that doesn't parse while a window with only events
+/// is open: the next command, a flush or a plain write, writes the record
+/// anew before it flushes, and sends everything.
+#[test]
+fn a_damaged_owed_record_beside_an_open_window_is_repaired_by_the_next_command() {
+    for with_flush in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3);
+        h.init("true");
+        let out = h.add("a.md", b"alpha");
+        assert!(out.ok(), "add a.md: {}", out.describe());
+        let record = h.session_dir().join("cloud-ctx-owed.json");
+        std::fs::write(&record, "{\"keys\":").unwrap();
+        // Whether this tick can send its own events isn't the question here.
+        let tick = h.in_window(&["next", NAME]);
+
+        let out = if with_flush { h.flush() } else { h.next() };
+        let text = format!("after {}: {}", tick.describe(), out.describe());
+        assert!(out.ok(), "{text}");
+        assert!(!record.exists(), "nothing is owed any more: {text}");
+        assert_eq!(assert_remote_consistent(&s3, &h), ["a.md"], "{text}");
+        let (sent, kept) = logs_of(&s3, &h, NAME);
+        assert_eq!(sent, kept, "{text}");
+        assert!(s3.object(&h.key("batch-open.json")).is_none(), "{text}");
+    }
+}
+
+/// What this host records as owed, by class name.
+fn owed_classes(h: &Host) -> String {
+    std::fs::read_to_string(h.session_dir().join("cloud-owed.json")).unwrap_or_default()
+}
+
+/// Drop the manifest from what this host records as owed, as a manifest does
+/// that went up without the key and was confirmed.
+fn manifest_confirmed_without_the_key(h: &Host) {
+    let path = h.session_dir().join("cloud-owed.json");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let owed = record["owed"].as_object_mut().unwrap();
+    assert!(owed.remove("context_manifest").is_some());
+    std::fs::write(&path, record.to_string()).unwrap();
+}
+
+/// Lift the fault, flush, and check that the bucket holds every key, lists
+/// it, and has the whole log.
+fn flushed_whole(s3: &FakeS3, h: &Host, want: &[&str]) {
+    s3.clear_faults();
+    let out = h.flush();
+    assert!(out.ok(), "flush: {}", out.describe());
+    assert_eq!(assert_remote_consistent(s3, h), want, "{}", out.describe());
+    let (sent, kept) = logs_of(s3, h, NAME);
+    assert_eq!(sent, kept);
+    assert_eq!(owed_classes(h), "", "nothing is owed any more");
+}
+
+/// `k.md` is in the bucket, and the same content added again is refused: the
+/// bucket's log and manifest name the key, which this host owes.
+fn a_refused_repeat(s3: &FakeS3) -> Host {
+    let h = Host::new(s3);
+    h.init("true");
+    let out = h.add("k.md", b"stuck");
+    assert!(out.ok(), "add: {}", out.describe());
+    s3.fail("PUT", &h.key("ctx/k.md"), 403);
+    let out = h.add("k.md", b"stuck");
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+    h
+}
+
+/// A damaged record of owed keys makes every key owed. When one of them is
+/// refused then, the flush that repaired the record doesn't settle on a
+/// manifest without it, whether or not its window wrote a key, and whether
+/// the record broke before the window or in it.
+#[test]
+fn a_repaired_owed_record_with_a_refused_key_gets_every_key_listed_again() {
+    for (with_a_key, broken_first) in [(false, true), (false, false), (true, false)] {
+        let s3 = FakeS3::start(BUCKET);
+        let h = Host::new(&s3);
+        h.init("true");
+        for key in ["a.md", "b.md"] {
+            let out = h.add(key, b"value");
+            assert!(out.ok(), "add {key}: {}", out.describe());
+        }
+        let break_it = || {
+            std::fs::write(h.session_dir().join("cloud-ctx-owed.json"), "{\"keys\":").unwrap();
+            s3.fail("PUT", &h.key("ctx/a.md"), 403);
+        };
+        if broken_first {
+            break_it();
+        }
+        let out = if with_a_key {
+            h.add_in_window("c.md", b"value")
+        } else {
+            h.in_window(&["next", NAME])
+        };
+        if !broken_first {
+            assert!(out.ok(), "in the window: {}", out.describe());
+            break_it();
+        }
+
+        let out = h.flush();
+        assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+        assert!(
+            out.stdout.contains("context_manifest"),
+            "the manifest is owed: {}",
+            out.describe()
+        );
+        if with_a_key {
+            flushed_whole(&s3, &h, &["a.md", "b.md", "c.md"]);
+        } else {
+            assert_eq!(assert_remote_consistent(&s3, &h), ["a.md", "b.md"]);
+            assert!(owed_classes(&h).contains("context_manifest"));
+            flushed_whole(&s3, &h, &["a.md", "b.md"]);
+        }
+    }
+}
+
+/// A child registered with a parent whose key is stuck sends neither the
+/// parent's log nor a manifest without the key, which the bucket's log
+/// already names. Both stay owed for the flush.
+#[test]
+fn a_child_of_a_parent_with_a_refused_repeat_leaves_the_key_listed() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = a_refused_repeat(&s3);
+    manifest_confirmed_without_the_key(&h);
+    let out = h.koto(&["init", "kid", "--parent", NAME, "--template", TEMPLATE_FILE]);
+    assert!(out.ok(), "init kid: {}", out.describe());
+    assert_eq!(assert_remote_consistent(&s3, &h), ["k.md"]);
+    let owed = owed_classes(&h);
+    assert!(
+        owed.contains("context_manifest") && owed.contains("state_log"),
+        "both are owed after the stop: {owed}"
+    );
+    flushed_whole(&s3, &h, &["k.md"]);
+}
+
+/// A window with a key of its own sends a manifest without the stuck key.
+/// That one doesn't settle the manifest: it's still owed, and the next flush
+/// puts the key back in.
+#[test]
+fn a_window_s_manifest_without_a_refused_repeat_is_still_owed() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = a_refused_repeat(&s3);
+    let out = h.add_in_window("other.md", b"other");
+    assert!(out.ok(), "add in the window: {}", out.describe());
+    let out = h.flush();
+    assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+    assert_eq!(bucket_manifest_keys(&s3, &h), ["other.md"]);
+    assert!(
+        out.stdout.contains("context_manifest"),
+        "the manifest is owed: {}",
+        out.describe()
+    );
+    flushed_whole(&s3, &h, &["k.md", "other.md"]);
+}
+
+/// A key that goes up after a manifest without it was confirmed is listed
+/// again by the flush that sends it, although this host once recorded it
+/// synced at the same hash.
+#[test]
+fn a_key_sent_after_a_confirmed_manifest_without_it_is_listed_again() {
+    let s3 = FakeS3::start(BUCKET);
+    let h = a_refused_repeat(&s3);
+    s3.clear_faults();
+    s3.put(&h.key("ctx/manifest.json"), b"{\"keys\":{}}");
+    manifest_confirmed_without_the_key(&h);
+    flushed_whole(&s3, &h, &["k.md"]);
+}
+
+/// Get `k.md`, which the bucket refuses, out of the way: the bucket takes it
+/// after all, or it never does and the key is removed with `--offline`. The
+/// flush then leaves nothing owed. `others` are the session's other keys.
+fn unstick(s3: &FakeS3, h: &Host, for_good: bool, others: &[&str]) {
+    if for_good {
+        let out = h.flush();
+        assert_eq!(out.code, Some(3), "flush: {}", out.describe());
+        let out = h.koto(&["--offline", "context", "remove", NAME, "k.md"]);
+        assert!(out.ok(), "remove: {}", out.describe());
+        let out = h.flush();
+        assert!(out.ok(), "flush: {}", out.describe());
+        assert_eq!(assert_remote_consistent(s3, h), others);
+        let (sent, kept) = logs_of(s3, h, NAME);
+        assert_eq!(sent, kept);
+    } else {
+        flushed_whole(s3, h, &[others, &["k.md"]].concat());
+    }
+}
+
+/// A finished session with a stuck key isn't moved aside: the log couldn't
+/// go up under the new name. The refusal leaves the session, its key and the
+/// bucket's log under the old name, and names the key, the session and its
+/// flush. Once the key is up, or removed, the replace works.
+#[test]
+fn a_finished_session_with_a_stuck_key_is_replaced_after_its_flush() {
+    for for_good in [false, true] {
+        replace_after_a_stuck_key(for_good);
+    }
+}
+
+fn replace_after_a_stuck_key(for_good: bool) {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    h.init("true");
+    let out = h.next();
+    assert!(out.ok(), "next: {}", out.describe());
+    let go = r#"{"go":"go"}"#;
+    let out = h.koto(&["next", NAME, "--no-cleanup", "--with-data", go]);
+    assert_eq!(out.json()["state"], "done", "{}", out.describe());
+    s3.fail("PUT", &h.key("ctx/k.md"), 403);
+    let out = h.add("k.md", b"stuck");
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+
+    let mut replace = vec!["init", NAME, "--template", TEMPLATE_FILE];
+    replace.push("--replace-terminal");
+    let out = h.koto(&replace);
+    assert_eq!(out.code, Some(1), "{}", out.describe());
+    assert_eq!(out.json()["code"], "replace_failed", "{}", out.describe());
+    let named = format!("context key 'k.md' of session '{NAME}' is still owed");
+    let flush = format!("run `koto session flush {NAME}`");
+    assert!(
+        out.stderr
+            .lines()
+            .any(|l| l.contains(&named) && l.contains(&flush)),
+        "the key, its session and the flush are named: {}",
+        out.describe()
+    );
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert!(kept.contains("k.md") && !sent.contains("k.md"));
+    assert_eq!(
+        std::fs::read(h.session_dir().join("ctx/k.md")).unwrap(),
+        b"stuck"
+    );
+
+    unstick(&s3, &h, for_good, &[]);
+    let out = h.koto(&replace);
+    assert!(out.ok(), "replace after the flush: {}", out.describe());
+    assert_eq!(out.json()["outcome"], "replaced", "{}", out.describe());
+}
+
+const RETRY_CHILD: &str = r#"---
+name: retry-child
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      marker:
+        type: enum
+        required: true
+        values: [done, fail]
+    transitions:
+      - target: done
+        when:
+          marker: done
+      - target: failed
+        when:
+          marker: fail
+  done:
+    terminal: true
+  failed:
+    terminal: true
+    failure: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+
+## failed
+
+Failed.
+"#;
+
+const RETRY_PARENT: &str = r#"---
+name: retry-parent
+version: "1.0"
+initial_state: plan
+states:
+  plan:
+    accepts:
+      tasks:
+        type: tasks
+        required: true
+      finalize:
+        type: enum
+        required: false
+        values: [yes]
+    gates:
+      done:
+        type: children-complete
+    materialize_children:
+      from_field: tasks
+      default_template: child.md
+    transitions:
+      - target: summarize
+        when:
+          finalize: yes
+  summarize:
+    terminal: true
+---
+
+## plan
+
+Plan.
+
+## summarize
+
+Summarize.
+"#;
+
+/// In a write window, a child isn't retried while a key of its parent is
+/// stuck. The answer names the key, the parent and the parent's flush. Each
+/// try leaves two events in the parent's log; once the key is up, or
+/// removed, one retry reruns the child, and the parent counts it once.
+#[test]
+fn a_child_s_retry_waits_for_its_parent_s_stuck_key() {
+    for for_good in [false, true] {
+        retry_after_a_stuck_key(for_good);
+    }
+}
+
+fn retry_after_a_stuck_key(for_good: bool) {
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new(&s3);
+    std::fs::write(h.ws.join("child.md"), RETRY_CHILD).unwrap();
+    std::fs::write(h.ws.join("parent.md"), RETRY_PARENT).unwrap();
+    let kid = format!("{NAME}.A");
+    let tick = |session: &str, evidence: &str| {
+        let out = h.koto(&["next", session, "--no-cleanup", "--with-data", evidence]);
+        assert!(out.ok(), "next {session}: {}", out.describe());
+        out.json()
+    };
+    let out = h.koto(&["init", NAME, "--template", "parent.md"]);
+    assert!(out.ok(), "init: {}", out.describe());
+    tick(NAME, r#"{"tasks":[{"name":"A","waits_on":[],"vars":{}}]}"#);
+    tick(&kid, r#"{"marker":"fail"}"#);
+    let out = h.koto(&["next", NAME, "--no-cleanup"]);
+    assert!(out.ok(), "next: {}", out.describe());
+    s3.fail("PUT", &h.key("ctx/k.md"), 403);
+    let out = h.add("k.md", b"stuck");
+    assert_eq!(out.code, Some(3), "{}", out.describe());
+
+    let retry = r#"{"retry_failed":{"children":["A"]}}"#;
+    let child_log = || logs_of(&s3, &h, &kid).1;
+    let before = (h.local_events(), child_log());
+    for tries in 1..=2 {
+        let out = h.in_window(&["next", NAME, "--no-cleanup", "--with-data", retry]);
+        assert_eq!(out.code, Some(1), "{}", out.describe());
+        let message = out.json()["batch"]["message"].to_string();
+        assert!(
+            message.contains(&format!(
+                "session '{NAME}' still owes the bucket context key 'k.md': \
+                 run `koto session flush {NAME}`"
+            )),
+            "the key, the parent and its flush are named: {}",
+            out.describe()
+        );
+        assert_eq!(h.local_events(), before.0 + 2 * tries);
+        assert_eq!(child_log(), before.1, "the child is left alone");
+    }
+
+    // koto's own key, written once every child has ended.
+    unstick(&s3, &h, for_good, &["batch_final_view"]);
+    let answer = tick(NAME, retry);
+    assert_eq!(answer["retry_dispatched"].as_array().unwrap().len(), 1);
+    assert_eq!(child_log().matches("\"type\":\"rewound\"").count(), 1);
+    let gate = &answer["blocking_conditions"][0]["output"];
+    assert_eq!((&gate["total"], &gate["pending"]), (&1.into(), &1.into()));
+
+    tick(&kid, r#"{"marker":"done"}"#);
+    let out = h.koto(&["next", NAME, "--no-cleanup"]);
+    assert!(out.ok(), "next: {}", out.describe());
+    let children = out.json()["scheduler"]["materialized_children"].clone();
+    assert_eq!(children.as_array().unwrap().len(), 1, "{}", out.describe());
+    assert_eq!(children[0]["outcome"], "success", "{}", out.describe());
+    let (sent, kept) = logs_of(&s3, &h, NAME);
+    assert_eq!(sent, kept);
 }

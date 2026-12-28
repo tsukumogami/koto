@@ -890,7 +890,9 @@ pub trait SessionBackend: Send + Sync {
     /// `store_write`, then append `event` (as
     /// [`append_event`](Self::append_event) does). Each step runs only when
     /// the one before it succeeded, so a session with no header stores
-    /// nothing.
+    /// nothing. The one exception: under the cloud backend, content that was
+    /// stored on this host but not uploaded still gets its event, and the
+    /// upload's error is returned after it.
     ///
     /// A backend with a state log on disk holds the log's append lock from
     /// before the header read to after the append, taking it once and

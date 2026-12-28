@@ -34,7 +34,7 @@ use crate::engine::persistence::LogLeft;
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
-use crate::session::context_event::ContextEventFailed;
+use crate::session::context_event::{ContextEventFailed, ContextUploadFailed};
 use crate::session::local::{repo_id, LocalBackend};
 use crate::session::name_index;
 use crate::session::object_names;
@@ -3222,6 +3222,12 @@ impl CloudBackend {
     /// ([`crate::session::owed`]), and one the bucket confirms clears it;
     /// the error carries the typed failure ([`PushFailure::of`]) when the
     /// bucket's answer gives one.
+    ///
+    /// The log is held back, owed, while it names a key the bucket hasn't
+    /// got or its manifest doesn't list: another host would read of a key it
+    /// can't find (koto#646). A writing command settles both before it gets
+    /// here; a read recorded in an anchor and a child registered with its
+    /// parent push a log nothing settled (koto#1369).
     fn strict_push_state(&self, id: &str) -> anyhow::Result<()> {
         self.strict_push_state_untyped(id)
             .map_err(|e| self.push_failed(id, e))
@@ -3263,8 +3269,13 @@ impl CloudBackend {
         let data = std::fs::read(&state_path)
             .with_context(|| format!("reading local state file: {}", state_path.display()))?;
         self.carry_pin_records(id);
-        self.settle_owed_manifest(id);
-        self.put_state_stamped(id, &data, stamped)
+        // Asked after the log's bytes: an add running beside this push writes
+        // its event only once its key is up, or is known to be refused. A
+        // stuck key stops the push before the manifest too: that would leave
+        // out a key the bucket's log may name from an earlier write.
+        self.refuse_stuck_key(id, &data)
+            .and_then(|()| self.settle_owed_manifest(id))
+            .and_then(|()| self.put_state_stamped(id, &data, stamped))
             .inspect(|()| owed::confirm(&dir, OwedClass::StateLog, seen))
             .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))
     }
@@ -3302,28 +3313,102 @@ impl CloudBackend {
     /// Put `id`'s manifest back in the bucket when a key it would list isn't
     /// recorded synced at its hash: a key whose manifest another writer
     /// replaced (koto#838). A sync that owes nothing sends nothing. A key the
-    /// bucket's manifest still lacks afterwards is an error printed naming
-    /// it, so a terminal tick that leaves the bucket short says so.
-    fn settle_owed_manifest(&self, id: &str) {
+    /// bucket's manifest still lacks afterwards is an error naming it, and
+    /// the caller holds the log back. When the log adds no such key, as after
+    /// a removal, the error is only printed: the log can go up, and the
+    /// manifest stays owed.
+    fn settle_owed_manifest(&self, id: &str) -> anyhow::Result<()> {
         if self.refuse_if_read_only("settling the manifest").is_err() {
-            return;
+            return Ok(());
         }
         let withheld = self.withheld_keys(id);
         let home = self.home(id);
         let manifest_key = format!("{}/{}/ctx/manifest.json", home, session_part(id));
         let dir = self.local.session_dir(id);
         match sync::settle_manifest(&self.bucket, &dir, &home, &manifest_key, &withheld, false) {
-            Ok(false) => {}
+            Ok(false) => Ok(()),
             // The settle recorded the manifest it read back, ETag included;
             // only the probe's listing is out of date.
             Ok(true) => {
                 self.manifest_cache.invalidate();
                 self.forget_probe(id);
+                Ok(())
             }
             Err(e) => {
                 self.manifest_cache.invalidate();
                 self.forget_remote_manifest(id);
+                if self.log_adds_unlisted_key(id, &withheld) {
+                    return Err(e.context(format!(
+                        "the state log of session '{id}' waits for its manifest"
+                    )));
+                }
                 eprintln!("error: {:#} (session '{}')", e, id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `id`'s log adds a key that this host holds and the bucket's
+    /// manifest isn't known to list at this host's hash. A log or a manifest
+    /// that can't be read may hold one.
+    fn log_adds_unlisted_key(&self, id: &str, withheld: &[String]) -> bool {
+        let dir = self.local.session_dir(id);
+        let (Ok(log), Ok(manifest)) = (
+            std::fs::read(dir.join(state_file_name(id))),
+            self.local.read_manifest(id),
+        ) else {
+            return true;
+        };
+        let synced = sync_stamp::SyncedKeys::load(&dir, &self.home(id));
+        sync::keys_the_log_adds(String::from_utf8_lossy(&log).lines())
+            .iter()
+            .filter(|key| !withheld.contains(key))
+            .filter_map(|key| Some((key, manifest.keys.get(key)?)))
+            .any(|(key, meta)| synced.hash(key) != Some(meta.hash.as_str()))
+    }
+
+    /// An error naming the first key `log` records that `id` still owes the
+    /// bucket at the hash the event gives. The record is this host's own, so
+    /// this sends no request. A key owed at another hash is one a write has
+    /// marked and not logged: a write running now, or one cut off in between.
+    /// It doesn't hold the log back. A withheld key waits for its
+    /// back-reference, not for the bucket. A record that can't be read
+    /// is the manifest settle's error.
+    fn refuse_stuck_key(&self, id: &str, log: &[u8]) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        let Ok(owed) = sync_stamp::OwedKeys::load(&dir) else {
+            return Ok(());
+        };
+        if owed.keys.is_empty() {
+            return Ok(());
+        }
+        let withheld = self.withheld_keys(id);
+        let named = |key: &str, hash: &str| {
+            log.split(|b| *b == b'\n')
+                .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+                .any(|event| {
+                    event["type"] == "context_added"
+                        && event["payload"]["key"] == key
+                        && event["payload"]["hash"].as_str().is_none_or(|h| h == hash)
+                })
+        };
+        match owed
+            .keys
+            .iter()
+            .find(|(key, hash)| !withheld.contains(key) && named(key, hash))
+        {
+            None => Ok(()),
+            Some((key, _)) => {
+                // Before the error lists what is owed. The manifest too: one
+                // that went up meanwhile left the key out.
+                owed::mark_failed(&dir, OwedClass::StateLog);
+                owed::mark_failed(&dir, OwedClass::ContextManifest);
+                Err(self.key_still_owed(
+                    id,
+                    key,
+                    &format!("the state log waits for it; run `koto session flush {id}`"),
+                    None,
+                ))
             }
         }
     }
@@ -5704,6 +5789,13 @@ impl CloudBackend {
     /// local log's append lock, waited for at most `wait`: the pull, the
     /// header check, the store write and the append. An append that fails is
     /// a [`ContextEventFailed`], since the content is stored by then.
+    ///
+    /// Content the bucket didn't take ([`ContextUploadFailed`]) is stored
+    /// here and owed, so its event is written like any other's: a flush can
+    /// finish the add only when the log already names the content
+    /// (koto#1369). The log is owed with it and not sent, since the bucket's
+    /// log would name a key its manifest leaves out (koto#646). Every later
+    /// push of what is owed sends the keys and the manifest first.
     fn add_context_steps(
         &self,
         id: &str,
@@ -5715,7 +5807,13 @@ impl CloudBackend {
         let held = crate::engine::persistence::hold_log_lock(&self.local.state_path(id), wait)?;
         self.sync_pull_state_held(id, Some(&held))?;
         self.local.read_header(id)?;
-        store_write()?;
+        let not_uploaded = match store_write() {
+            Err(e) if e.is::<ContextUploadFailed>() => Some(e),
+            written => {
+                written?;
+                None
+            }
+        };
         self.local_guard(id)?;
         // A `context_added` is never spooled; the check is the one
         // `append_event` makes, kept so this path spools whatever it does.
@@ -5755,7 +5853,10 @@ impl CloudBackend {
                 }
                 e
             })?;
-        self.push_logged(id, journal)
+        match not_uploaded {
+            Some(e) => Err(e),
+            None => self.push_logged(id, journal),
+        }
     }
 
     /// Push `id`'s state file after a write of its log, as
@@ -6010,40 +6111,9 @@ impl CloudBackend {
         let still = |class: OwedClass| owed::owed(&dir).iter().any(|o| o.object == class);
         let withheld = self.withheld_keys(id);
         let home = self.home(id);
-        // A record that can't be read is first written back as what it
-        // stands for, so each push below can confirm its class; with the
-        // context keys' record unreadable, every key this host holds is
-        // listed, since which ones are owed is unknown.
-        let mut held: Vec<(String, String)> = Vec::new();
-        for k in self.local.read_manifest(id).unwrap_or_default().keys.keys() {
-            if is_host_local_key(k) || is_pin_record_key(k) {
-                continue;
-            }
-            let path = object_names::listed_path(id, &dir.join("ctx"), k)?;
-            if let Ok(data) = std::fs::read(path) {
-                held.push((k.clone(), sync_stamp::sha256_hex(&data)));
-            }
-        }
-        owed::rewrite_damaged(&dir, &held)?;
+        self.repair_owed_records(id)?;
         if still(OwedClass::Context) {
-            let missed = sync::push_owed_typed(&self.local, &self.bucket, &home, id, &withheld);
-            if let Some((key, why, reason)) = missed.into_iter().next() {
-                let failure = PushFailure::Owed {
-                    reason: reason.unwrap_or(PushReason::Unreachable),
-                    owed: owed::owed(&dir),
-                };
-                crate::session::store_context::note_push_failure(id, &failure);
-                return Err(anyhow::Error::new(FailedPush {
-                    failure,
-                    cause: anyhow::anyhow!(
-                        "cloud sync: context key '{}' of session '{}' is still owed to the \
-                         bucket: {}",
-                        key,
-                        id,
-                        why
-                    ),
-                }));
-            }
+            self.push_owed_keys(id, &withheld)?;
         }
         if still(OwedClass::ContextManifest) {
             self.refuse_if_read_only(&format!("settling the manifest of '{}'", id))?;
@@ -6095,6 +6165,74 @@ impl CloudBackend {
             return Err(self.typed_failure(failure, "the bucket didn't confirm every object"));
         }
         Ok(())
+    }
+
+    /// Write a record of what `id` owes that can't be read back as what it
+    /// stands for, so a push can confirm each class; with the context keys'
+    /// record unreadable, every key this host holds is listed, since which
+    /// ones are owed is unknown.
+    fn repair_owed_records(&self, id: &str) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        let mut held: Vec<(String, String)> = Vec::new();
+        for k in self.local.read_manifest(id).unwrap_or_default().keys.keys() {
+            if is_host_local_key(k) || is_pin_record_key(k) {
+                continue;
+            }
+            let path = object_names::listed_path(id, &dir.join("ctx"), k)?;
+            if let Ok(data) = std::fs::read(path) {
+                held.push((k.clone(), sync_stamp::sha256_hex(&data)));
+            }
+        }
+        owed::rewrite_damaged(&dir, &held)?;
+        Ok(())
+    }
+
+    /// Upload the context keys `id` owes, each once ([`sync::push_owed_typed`]).
+    /// The first that stays owed is the error, with its typed failure: the
+    /// state log may hold that key's `context_added`, so nothing that sends
+    /// the log goes on past it.
+    ///
+    /// The manifest is recorded owed before any key goes up. Every manifest
+    /// sent while a key was owed left it out and counted as confirmed, and a
+    /// key synced earlier at the same hash wouldn't make a settle send
+    /// another (koto#1369).
+    fn push_owed_keys(&self, id: &str, withheld: &[String]) -> anyhow::Result<()> {
+        let dir = self.local.session_dir(id);
+        if sync_stamp::OwedKeys::load(&dir)
+            .is_ok_and(|owed| owed.keys.keys().any(|key| !withheld.contains(key)))
+        {
+            owed::mark_for_push(&dir, OwedClass::ContextManifest)?;
+        }
+        let missed = sync::push_owed_typed(&self.local, &self.bucket, &self.home(id), id, withheld);
+        match missed.into_iter().next() {
+            None => Ok(()),
+            Some((key, why, reason)) => Err(self.key_still_owed(id, &key, &why, reason)),
+        }
+    }
+
+    /// The error of a push that stops because context key `key` of `id` is
+    /// still owed, with its typed failure, which is noted for the command.
+    fn key_still_owed(
+        &self,
+        id: &str,
+        key: &str,
+        why: &str,
+        reason: Option<PushReason>,
+    ) -> anyhow::Error {
+        let failure = PushFailure::Owed {
+            reason: reason.unwrap_or(PushReason::Unreachable),
+            owed: owed::owed(&self.local.session_dir(id)),
+        };
+        crate::session::store_context::note_push_failure(id, &failure);
+        anyhow::Error::new(FailedPush {
+            failure,
+            cause: anyhow::anyhow!(
+                "cloud sync: context key '{}' of session '{}' is still owed to the bucket: {}",
+                key,
+                id,
+                why
+            ),
+        })
     }
 
     /// Push the optional classes `id` owes ([`OwedClass::Summary`],
@@ -6172,6 +6310,11 @@ impl CloudBackend {
         self.local_guard(id)?;
         crash_before_push();
         let session_dir = self.local.session_dir(id);
+        // With the record of owed keys unreadable, no key below could be
+        // confirmed and no flush would ever get past it.
+        if sync_stamp::OwedKeys::load(&session_dir).is_err() {
+            self.repair_owed_records(id)?;
+        }
         // Read before the log's bytes, so a write marked after them stays
         // owed.
         let log_seen = owed::pending(&session_dir, OwedClass::StateLog);
@@ -6246,11 +6389,10 @@ impl CloudBackend {
             self.put_object(&ctx_key(key), &data)?;
             sync_stamp::clear_owed(&session_dir, key, &sync_stamp::sha256_hex(&data))
         })?;
-        if !wrote.is_empty() {
-            // The objects of keys owed from earlier pushes go first, and the
-            // manifest leaves out any still owed (koto#646); those are
-            // warnings, since this window's own keys all went up.
-            sync::push_owed_warning(&self.local, &self.bucket, &self.home(id), id, &withheld);
+        // The objects of keys owed from earlier pushes go before the manifest,
+        // which leaves out any still owed (koto#646).
+        let owed_keys = self.push_owed_keys(id, &withheld);
+        let listed = if !wrote.is_empty() {
             // Each key is recorded synced only once the bucket's manifest,
             // read back, lists it (koto#838).
             self.refuse_if_read_only(&format!("S3 PUT of {}", ctx_key("manifest.json")))?;
@@ -6262,15 +6404,27 @@ impl CloudBackend {
                 &withheld,
                 true,
             )?;
+            owed_keys
         } else {
-            self.settle_owed_manifest(id);
-        }
+            // With no key of its own up, this window has nothing to list, and
+            // a manifest without the key still owed could drop it from the
+            // bucket's.
+            owed_keys.and_then(|()| self.settle_owed_manifest(id))
+        };
+        // This window's keys are up and listed, but its log also holds the
+        // event of a key that is still owed, or that the manifest the bucket
+        // refused would list: another host would read of a key it can't
+        // find. The log stays owed and the batch open, as after any other
+        // push that failed, and the next flush sends both.
+        listed?;
         self.carry_pin_records(id);
         let state_path = self.local.session_dir(id).join(state_file_name(id));
         if state_path.exists() {
             let stamped = self.stamp(id).and_then(|s| s.state_etag);
             let data = std::fs::read(&state_path)
                 .with_context(|| format!("reading local state file: {}", state_path.display()))?;
+            // An add refused since the keys above went up is in the log too.
+            self.refuse_stuck_key(id, &data)?;
             self.put_state_stamped(id, &data, stamped)
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
             owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
@@ -8020,7 +8174,9 @@ impl CloudBackend {
     /// [`CloudBackend::add_as`] for `koto context add`: an upload the
     /// bucket doesn't confirm is the error, naming the key, rather than a
     /// warning (koto#646). The content stays on this host, owed, out of
-    /// the bucket's manifest until a later push uploads it.
+    /// the bucket's manifest until a later push uploads it. The error is a
+    /// [`ContextUploadFailed`], which [`CloudBackend::add_context_steps`]
+    /// holds back until the event is written.
     fn add_confirmed_as(
         &self,
         session: &str,
@@ -8029,14 +8185,12 @@ impl CloudBackend {
         writer: &str,
     ) -> anyhow::Result<()> {
         match self.store_key(session, key, Some((content, Some(writer))))? {
-            KeyPush::Failed(e) => Err(anyhow::anyhow!(
-                "cloud sync: context key '{}' of session '{}' is stored on this host, but its \
-                 upload to the bucket failed and the bucket's manifest leaves it out until a \
-                 later push uploads it; run the command again once the bucket answers: {:#}",
-                key,
-                session,
-                e
-            )),
+            KeyPush::Failed(e) => Err(ContextUploadFailed {
+                session: session.to_string(),
+                key: key.to_string(),
+                cause: format!("{e:#}"),
+            }
+            .into()),
             KeyPush::Pushed | KeyPush::Batched | KeyPush::Withheld => Ok(()),
         }
     }
@@ -9823,9 +9977,9 @@ impl CloudBackend {
                 SourceUnpushed,
                 format!(
                     "session '{}' in workspace {} has writes its host hasn't pushed to the \
-                     bucket yet (a `koto next` stopped before it pushed them); run any koto \
-                     command on the session in that workspace, such as `koto status {}`, to \
-                     push them, then import again",
+                     bucket yet (a `koto next` stopped before it pushed them, or a write window \
+                     is open); run `koto session flush {}` in that workspace to push them, then \
+                     import again",
                     name, workspace, name
                 ),
             ));

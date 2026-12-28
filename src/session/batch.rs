@@ -23,8 +23,9 @@
 //! `koto session flush <name>` closes the window with one push. A process
 //! finds the window by inheriting the variable, as a tick's commands
 //! inherit the tick marker, so a caller killed with its window open takes
-//! the window with it: the journal stays, and the next koto command on the
-//! session without the variable flushes it, as it does a killed tick's.
+//! the window with it: the journal stays, and the next koto command that
+//! writes to the session without the variable flushes it, as it does a
+//! killed tick's.
 //!
 //! The journal lives in the session's local directory, because the writers
 //! are separate processes:
@@ -75,16 +76,16 @@
 //!   again, so nothing replaces the tick's writes with the bucket's older
 //!   copy; it pushes the batch once on its way out, on every exit path it
 //!   controls. A tick killed before that push leaves the batch open, and
-//!   the next koto command on the session on this host pushes it.
+//!   the next koto command on this host that writes to the session pushes
+//!   it.
 //! - Every other push of a session flushes its open batch first and pushes
 //!   nothing of its own while the batch is open: a state file or manifest
 //!   pushed alone would name keys the bucket doesn't hold. `ensure_pushed`
 //!   flushes from any process, a tick's command included, since its caller
 //!   needs the bucket to hold everything.
-//! - A read from a process that doesn't defer flushes the batch before it
-//!   reads the bucket, so it can come before the tick's own flush or the
-//!   window's close; a read from the tick or a tick's command, or from
-//!   inside the window, answers a key the batch wrote from the local copy.
+//! - A read doesn't flush the batch, unless it finds a key the bucket
+//!   lacks or has older and pushes this host's copy: that push is one of
+//!   those above. It answers a key the batch wrote from the local copy.
 //! - A pull never writes over an open batch.
 //! - A pull, push, flush or resolve that finds a batch begun and never
 //!   opened deletes its marker, when the bucket's marker is the one the

@@ -199,6 +199,9 @@ struct State {
     /// How many requests have been received, recorded or since cleared.
     received: u64,
     faults: Vec<Fault>,
+    /// Bodies no PUT of a key gets through with, and the status each is
+    /// answered with: see [`FakeS3::refuse_content`].
+    refused: Vec<(String, Vec<u8>, u16)>,
     triggers: Vec<Trigger>,
     /// Changes that wait for a chosen request: see [`FakeS3::put_in_turn`].
     turns: Vec<Turn>,
@@ -418,6 +421,15 @@ impl FakeS3 {
         });
     }
 
+    /// Answer every PUT of exactly `content` under `key` with `status` from
+    /// now on, as an endpoint that will never take that content would. Other
+    /// content goes through.
+    pub fn refuse_content(&self, key: &str, content: &[u8], status: u16) {
+        lock(&self.state)
+            .refused
+            .push((key.to_string(), content.to_vec(), status));
+    }
+
     /// Answer every request, listings included, with `status` from now on,
     /// as an endpoint that refuses or throttles everything would.
     pub fn fail_all(&self, status: u16) {
@@ -451,10 +463,12 @@ impl FakeS3 {
     }
 
     /// Stop failing requests: undo every [`FakeS3::fail`], every
-    /// [`FakeS3::end_listing`] and every change to how a GET is answered.
+    /// [`FakeS3::refuse_content`], every [`FakeS3::end_listing`] and
+    /// every change to how a GET is answered.
     pub fn clear_faults(&self) {
         let mut st = lock(&self.state);
         st.faults.clear();
+        st.refused.clear();
         st.flaws.clear();
         st.ended.clear();
     }
@@ -1024,6 +1038,13 @@ fn answer_as(req: &Incoming, bucket: &str, state: &Mutex<State>, seq: u64) -> Re
 
     if named_bucket != bucket {
         return Reply::error(404, "NoSuchBucket", "The specified bucket does not exist");
+    }
+    if let Some((_, _, status)) = st
+        .refused
+        .iter()
+        .find(|(at, content, _)| req.method == "PUT" && *at == key && *content == req.body)
+    {
+        return Reply::error(*status, "InternalError", "injected failure");
     }
     let (fault_method, fault_key) = if is_list {
         ("LIST".to_string(), param("prefix").unwrap_or_default())
