@@ -13,7 +13,10 @@
 //! What should be there is read from this home alone: every session with a
 //! held-by link to the anchor. A name that carries one costs one `lstat`.
 //! What is there is one listing of the anchor's holds area, a request per
-//! 1,000 pointers. Each pointer missing costs one PUT.
+//! 1,000 pointers. Each pointer missing costs one PUT, which never replaces
+//! one another home wrote since the listing: that one can name a newer
+//! session of the same name. A bucket without conditional writes can't hold
+//! to that.
 //!
 //! It runs at `koto next` under the anchor and at `koto session anchor
 //! open`. A complete comparison isn't repeated for [`EVERY`]; after one that
@@ -360,7 +363,8 @@ fn compare(
         if Instant::now() >= until {
             return Some(format!("it stopped after {} seconds", TIME_LIMIT.as_secs()));
         }
-        match anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, Some(until)) {
+        let put = anchor::PointerPut::Missing { until };
+        match anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, put) {
             Ok(_) => None,
             Err(e) if anchor::bucket_refused(&e) => Some(format!("{e:#}")),
             // The bucket has it, and that is all a read elsewhere needs.

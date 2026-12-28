@@ -2219,10 +2219,17 @@ impl CloudBackend {
     /// two workspaces sharing an anchor name keep their pointers apart. A
     /// header that records none was written by an older koto, and this
     /// directory's prefix stands in. Fails unless the bucket confirms the
-    /// write by `until`, when koto stops waiting for it, or with no `until`
-    /// within [`POINTER_WAIT`](crate::session::anchor::POINTER_WAIT) of
-    /// knowing `Ap`; a failure of the bucket's, a lookup of `Ap` that failed
-    /// included, is a [`PointerRefused`](crate::session::anchor::PointerRefused).
+    /// write in the time `put` gives it; a failure of the bucket's, a lookup
+    /// of `Ap` that failed included, is a
+    /// [`PointerRefused`](crate::session::anchor::PointerRefused).
+    ///
+    /// `Ok(false)` when `put` is [`PointerPut::Missing`] and the bucket has a
+    /// pointer there by now, which stays as it is. A bucket that answers 501
+    /// to the condition gets the write without it, as a push of the state
+    /// does.
+    ///
+    /// [`PointerPut::Missing`]: crate::session::anchor::PointerPut::Missing
+    ///
     /// The key is built from checked parts only. The object sits outside the
     /// anchor's manifest, as the pin record does, so no sync copies it back
     /// or counts it as context.
@@ -2231,9 +2238,9 @@ impl CloudBackend {
         anchor: &str,
         workflow: &str,
         body: &[u8],
-        until: Option<std::time::Instant>,
-    ) -> anyhow::Result<()> {
-        use crate::session::anchor::{PointerRefused, POINTER_WAIT};
+        put: crate::session::anchor::PointerPut,
+    ) -> anyhow::Result<bool> {
+        use crate::session::anchor::{PointerPut, PointerRefused, POINTER_WAIT};
         use crate::session::continues_bucket::is_workspace_prefix;
         use crate::session::validate::validate_session_id;
 
@@ -2245,7 +2252,7 @@ impl CloudBackend {
             )
             .into());
         }
-        // Not cut short at `until`: a lookup that ran out of time is
+        // Not cut short by `put`'s time: a lookup that ran out of time is
         // remembered, and the activity event a tick writes next would then
         // go under this directory's prefix. One that failed leaves the
         // pointer owed: this directory's prefix would be a guess, a read may
@@ -2264,7 +2271,10 @@ impl CloudBackend {
                     )
                 }
             };
-        let until = until.unwrap_or_else(|| std::time::Instant::now() + POINTER_WAIT);
+        let bucket = self.bucket.ending_at(match put {
+            PointerPut::Own => std::time::Instant::now() + POINTER_WAIT,
+            PointerPut::Missing { until } => until,
+        });
         let workflow_prefix = crate::session::anchor::recorded_prefix(&self.local, workflow)
             .unwrap_or_else(|| self.prefix.clone());
         anyhow::ensure!(
@@ -2280,16 +2290,28 @@ impl CloudBackend {
             crate::session::anchor::HOLDS_AREA,
             workflow_prefix
         );
-        self.bucket
-            .ending_at(until)
-            .put_object(&key, body)
-            .map_err(|e| {
-                PointerRefused::new(&format!(
-                    "PUT {key} failed: {}",
-                    without_url_userinfo(&e.to_string())
-                ))
-            })?;
-        Ok(())
+        let sent = match put {
+            PointerPut::Own => bucket.put_object(&key, body),
+            PointerPut::Missing { .. } => {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::IF_NONE_MATCH,
+                    http::HeaderValue::from_static("*"),
+                );
+                match bucket.put_object_with_headers(&key, body, Some(headers)) {
+                    Err(e) if is_precondition_failed(&e) => return Ok(false),
+                    Err(S3Error::HttpFailWithBody(501, _)) => bucket.put_object(&key, body),
+                    sent => sent,
+                }
+            }
+        };
+        sent.map_err(|e| {
+            PointerRefused::new(&format!(
+                "PUT {key} failed: {}",
+                without_url_userinfo(&e.to_string())
+            ))
+        })?;
+        Ok(true)
     }
 
     /// How long a listing made on this host stands in for a new one

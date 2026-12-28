@@ -609,7 +609,7 @@ Any S3-compatible storage works:
 
 Set `session.cloud.endpoint` to your provider's S3-compatible URL.
 
-State pushes are conditional writes (`If-Match`, `If-None-Match`), which AWS S3, Cloudflare R2 and MinIO support. A provider that answers them with `501 Not Implemented` gets the push without the check and a warning on stderr, as before conditional pushes.
+State pushes are conditional writes (`If-Match`, `If-None-Match`), which AWS S3, Cloudflare R2 and MinIO support. A provider that answers them with `501 Not Implemented` gets the push without the check and a warning on stderr, as before conditional pushes. A lost [holds pointer](cli-usage.md#holds-pointers) is written again only where the bucket still has none, and such a provider gets that write without the check too, with no warning.
 
 ## Verifying sync
 

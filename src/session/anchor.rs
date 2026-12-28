@@ -2486,7 +2486,7 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    write_holds_pointer(store, anchor, workflow, session_id, None)
+    write_holds_pointer(store, anchor, workflow, session_id, PointerPut::Own)
 }
 
 /// How long koto waits for the bucket to take one holds pointer, once it
@@ -2494,11 +2494,24 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
 /// and a pointer that didn't go up is written again later.
 pub const POINTER_WAIT: Duration = Duration::from_secs(5);
 
+/// How [`write_holds_pointer`] puts a pointer in the bucket.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PointerPut {
+    /// A command's own session: over whatever is there. The bucket has
+    /// [`POINTER_WAIT`] to take it, which starts after the lookup an anchor
+    /// may need that records no prefix.
+    Own,
+    /// One a listing didn't show, by `until`, and only where still none is.
+    /// Another home may have written it since, for a newer session of that
+    /// name, and what this home knows of the name can be older.
+    Missing { until: std::time::Instant },
+}
+
 /// Write the pointer [`ensure_holds_pointer`] describes without looking for
-/// one first: to the bucket, on the cloud backend, by `until`, and then
-/// here. With no `until` the bucket has [`POINTER_WAIT`] to take it, which
-/// starts after the lookup an anchor may need that records no prefix. A copy
-/// already here stays as it is ([`PointerWrite::Lost`]). A pointer written
+/// one first: to the bucket, on the cloud backend, as `put` says, and then
+/// here. When the bucket turns out to have one, nothing is written here
+/// either, since that one can name another session; a copy already here
+/// stays as it is. Both are [`PointerWrite::Lost`]. A pointer written
 /// again keeps its time ([`held_since`]). A failure after the bucket took it
 /// is a [`PointerSent`]. The names and the session id are the caller's to
 /// check.
@@ -2507,7 +2520,7 @@ pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     anchor: &str,
     workflow: &str,
     session_id: &str,
-    until: Option<std::time::Instant>,
+    put: PointerPut,
 ) -> anyhow::Result<PointerWrite> {
     let base = base_dir(store);
     let at = held_since(&base, anchor, workflow, session_id).unwrap_or_else(now_iso8601);
@@ -2521,21 +2534,20 @@ pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     // so this write sends nothing for an anchor whose directory is gone or
     // whose holds area is a symlink. The comparison still lists the anchor's
     // pointers, once per check window while one is missing.
-    let sent = std::cell::Cell::new(false);
-    publish_holds_pointer(&base, anchor, workflow, &body, || {
+    let sent = std::cell::Cell::new(None);
+    let published = publish_holds_pointer(&base, anchor, workflow, &body, || {
         if let Some(cloud) = store.as_cloud() {
-            cloud.put_holds_pointer(anchor, workflow, &body, until)?;
-            sent.set(true);
+            sent.set(Some(cloud.put_holds_pointer(anchor, workflow, &body, put)?));
         }
+        // An error here is what keeps this home from getting a copy.
+        anyhow::ensure!(sent.get() != Some(false), "the bucket has a pointer there");
         Ok(())
-    })
-    .map_err(|e| {
-        if sent.get() {
-            e.context(PointerSent)
-        } else {
-            e
-        }
-    })
+    });
+    match (published, sent.get()) {
+        (Err(_), Some(false)) => Ok(PointerWrite::Lost),
+        (Err(e), Some(true)) => Err(e.context(PointerSent)),
+        (published, _) => published,
+    }
 }
 
 /// Since when `anchor` holds `workflow`, by this home's files: its copy of

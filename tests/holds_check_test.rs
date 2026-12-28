@@ -334,6 +334,78 @@ fn a_session_gone_from_the_bucket_gets_a_pointer_the_read_ignores() {
     assert!(unread(&read).is_empty(), "{read}");
 }
 
+/// Two machines keep the workspace at the same path, so both know a session
+/// `lane` there. The other one starts it anew and writes its pointer just
+/// after this one's comparison has listed the pointers. The comparison knows
+/// only the old session, and leaves the new one's pointer alone.
+#[test]
+fn a_comparison_never_replaces_a_pointer_written_since_its_listing() {
+    let p = pair();
+    assert_ok(&init(&p.b, "other", &p.child, &[]));
+    let twin = Home {
+        ws: p.b.ws.clone(),
+        ..Home::new(&p.s3, "machine-c")
+    };
+    let copied = std::process::Command::new("cp")
+        .arg("-R")
+        .arg(p.b.home.join(".koto"))
+        .arg(&twin.home)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+
+    let old = lane(&p);
+    let own = format!("{}/lane/", workspace_prefix(&p.b.ws));
+    for key in p.s3.keys_under(&own) {
+        p.s3.remove(&key);
+    }
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    assert_ok(&init(&twin, "lane", &p.child, &[]));
+    let new = twin.ask("lane", "new-q", "person:owner");
+    assert_ne!(old, new);
+    let there = || p.s3.object(&key).map(|b| String::from_utf8(b).unwrap());
+    let good = there().expect("the new session's pointer");
+    assert!(listed(&p, &new));
+
+    let kept =
+        p.b.home
+            .join(".koto/sessions")
+            .join(&p.child)
+            .join("ctx/koto/holds/lane");
+    for copy in [true, false] {
+        if !copy {
+            std::fs::remove_file(&kept).unwrap();
+        }
+        p.s3.remove(&key);
+        p.s3.put_after("LIST", &holds_root(&p.b, &p.child), &key, good.as_bytes());
+        p.s3.clear_requests();
+        let out = tick(&p.b, "other", &p.child, &[ALWAYS]);
+        assert_ok(&out);
+        assert!(told(&out).is_empty(), "copy {copy}: {}", out.stderr);
+        // The write was sent, so it's the bucket that refused it.
+        assert!(asked(&p.s3, &p.b, &p.child).1 > 0, "copy {copy}");
+        assert_eq!(there().as_ref(), Some(&good), "copy {copy}");
+        assert!(listed(&p, &new), "copy {copy}");
+        // The old session isn't recorded here as one whose pointer went up.
+        assert_eq!(kept.exists(), copy);
+    }
+}
+
+/// A bucket that has no conditional writes gets a lost pointer all the same.
+#[test]
+fn a_bucket_without_conditional_writes_gets_the_lost_pointer_too() {
+    let p = pair();
+    let q = lane(&p);
+    assert_ok(&init(&p.b, "other", &p.child, &[]));
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    p.s3.refuse_if_none_match();
+    let out = tick(&p.b, "other", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(listed(&p, &q));
+}
+
 /// koto refuses to write below a holds directory that is a symlink until
 /// somebody repairs it. `koto init` promises no later write, and the
 /// comparison at the next tick names the folder.
