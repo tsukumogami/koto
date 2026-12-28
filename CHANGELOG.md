@@ -1203,6 +1203,34 @@ to `0.9.x`).
   are told apart by their id. For an inherited question, the original's
   records are read too. The history `koto decisions inherit` stores carries
   the same list, unless the child is held here only as a copy.
+- **The plugin's wait hook reads its input again, and a blocking question
+  stays blocking ([koto#1451](https://github.com/tsukumogami/koto/issues/1451)).**
+  On Linux, `hooks/pre-tool-use-wait.sh` couldn't read the payload Claude Code
+  hands it through a socket and did nothing: every wait read
+  `activity_hook: unseen`, and no tool call ended one. It now reads the payload,
+  so a declared wait reads `seen` and ends at the session's next tool call.
+  A subagent's tool call doesn't end it.
+
+  An open question a wait names in a `need` item now reads `blocking: true`
+  until it's answered or withdrawn, or until the session takes that back with
+  `koto wait clear` or with a new `koto wait set` that doesn't name it. Before,
+  the wait's end made it non-blocking, whoever made the call that ended it. A
+  question a state's `wait:` marker named stops when the workflow leaves the
+  state; while it stays there, every question the marker comes to name is added,
+  and a `clear` holds until the next `koto next` that records the state's wait
+  again. Nothing a host program does with `--ended-by-host` takes the mark back.
+  `koto wait set` and `koto next` say on stderr when a question newly becomes
+  blocking, and `koto wait show` exits 3 with `store_unreadable` when koto
+  can't tell. `koto wait clear` works for this after the wait has ended too. A
+  wait a subagent records with `koto wait set` as a command of its own, under
+  its parent's `KOTO_ANCHOR`, no longer takes the place of the parent's wait. It
+  reads `activity_hook: unseen`, and no tool call ends it.
+
+  After the update, open questions whose wait a tool call ended earlier read as
+  blocking again, all at once. Programs that link `koto-session-reader` need
+  this version to compute the same answer. One whose `Lookups::open_needs`
+  lists the questions of a continued run's earlier sessions has to implement
+  `Lookups::earlier_logs` too: without it, those questions read non-blocking.
 - **`koto decisions open` reads this machine's own sessions from disk
   ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
   cloud backend, the read with `--person` and `--at` lists what the bucket

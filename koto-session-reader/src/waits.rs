@@ -9,6 +9,10 @@
 //! means no write path in koto has to remember to end a wait, and the end
 //! can't disagree with the log.
 //!
+//! Which open needs are blocking is derived the same way, from every wait
+//! the run recorded rather than the last one: a need a wait named stays
+//! blocking after that wait ends ([`Marks`]).
+//!
 //! Everything here is a pure function of the events it is given, so the
 //! read gives the same answer in koto, in a dashboard and in any other
 //! reader of the store.
@@ -17,9 +21,12 @@
 //! parse) must say so rather than print an answer-shaped document; a
 //! [`WaitRead`] is only ever built from a log that was read whole.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::engine::types::{Event, EventPayload};
+use crate::engine::persistence::entered_state;
+use crate::engine::types::{Event, EventPayload, WAIT_ENDED, WAIT_RECORDED};
 
 /// The version of the read's JSON shape, printed as `v`.
 pub const READ_VERSION: u32 = 1;
@@ -288,13 +295,14 @@ pub struct OpenNeed {
 
 /// One open typed need as the read shows it (PRD R12).
 ///
-/// `blocking` is computed, never stored (PRD R10, R11): a need blocks
-/// exactly while the wait in effect names it in a `need` item. A wait that
-/// stops naming it, or ends for any reason, `activity` included, leaves it
-/// non-blocking. On a wait whose `activity_hook` is `unseen`, a reader
-/// treats `blocking` as "can't tell" (R32), as it does `armed`: nothing is
-/// known to end the wait when the session goes back to work. On a `seen` or
-/// `host` wait it trusts `blocking` ([`ActivityHook::trusted`]).
+/// `blocking` is computed, never stored (PRD R10, R11): an open need blocks
+/// from the wait that names it in a `need` item until the session takes
+/// that back ([`Marks`]). The wait's end doesn't, `activity` included, so a
+/// blocking need can stand beside a wait that is over: `blocking` says the
+/// question still holds work up, `armed` whether the session is stopped now.
+/// On a wait whose `activity_hook` is `unseen`, a reader treats `blocking`
+/// as "can't tell" (R32), as it does `armed`. On a `seen` or `host` wait it
+/// trusts `blocking` ([`ActivityHook::trusted`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReadNeed {
     pub identity: String,
@@ -438,6 +446,14 @@ pub trait Lookups {
     /// The open typed needs the read session raised; `None` when the caller
     /// can't resolve them, which makes the read refuse ([`NeedsUnresolved`]).
     fn open_needs(&self) -> Option<Vec<OpenNeed>>;
+    /// The logs of the earlier members of the read session's run, oldest
+    /// first, `None` for one that can't be read. [`Lookups::open_needs`]
+    /// lists needs those members raised, and their logs say which are marked
+    /// blocking ([`Marks`]). A caller whose `open_needs` lists none of them
+    /// has none to give, which is the default.
+    fn earlier_logs(&self) -> &[Option<Vec<Event>>] {
+        &[]
+    }
 }
 
 /// Lookups that can't tell anything about a session or need a wait names:
@@ -457,8 +473,9 @@ impl Lookups for NoLookups {
     }
 }
 
-/// The read couldn't list the session's open needs, so it gives no answer
-/// rather than an empty `needs`.
+/// The read couldn't list the session's open needs, or couldn't tell whether
+/// one of them is blocking ([`Marks::blocking`]), so it gives no answer
+/// rather than an empty `needs` or a guessed mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NeedsUnresolved;
 
@@ -621,10 +638,9 @@ fn session_item_read(item: &WaitItem, lookups: &dyn Lookups) -> (Met, Option<Met
     (met, gone.then_some(MetNote::Gone))
 }
 
-/// The identities the `need` items of `wait` name.
-fn named_needs<'e>(wait: &CurrentWait<'e>) -> Vec<&'e str> {
-    wait.record
-        .items
+/// The identities the `need` items among `items` name.
+pub fn named_needs(items: &[WaitItem]) -> Vec<&str> {
+    items
         .iter()
         .filter(|it| it.kind == WaitItemKind::Need)
         .flat_map(|it| names(it, "needs"))
@@ -632,21 +648,290 @@ fn named_needs<'e>(wait: &CurrentWait<'e>) -> Vec<&'e str> {
         .collect()
 }
 
-/// `open`, each marked blocking when `current` is in effect and names it in
-/// a `need` item.
-pub fn mark_needs(current: Option<&CurrentWait<'_>>, open: Vec<OpenNeed>) -> Vec<ReadNeed> {
-    let named = current
-        .filter(|c| c.in_effect())
-        .map(named_needs)
-        .unwrap_or_default();
+/// The needs one source of waits named, as far as the log tells.
+#[derive(Debug, Clone, Default)]
+struct Naming {
+    /// Each need named, and whether that surely still holds: `false` once
+    /// something this build can't read may have taken it back.
+    needs: BTreeMap<String, bool>,
+    /// It may name needs beyond the ones listed.
+    incomplete: bool,
+}
+
+impl Naming {
+    /// Add what `items` name; `None` stands for items that can't be read.
+    fn add(&mut self, items: Option<&[WaitItem]>) {
+        match items {
+            Some(items) => self.needs.extend(
+                named_needs(items)
+                    .into_iter()
+                    .map(|n| (n.to_string(), true)),
+            ),
+            None => self.incomplete = true,
+        }
+    }
+
+    fn of(items: Option<&[WaitItem]>) -> Self {
+        let mut naming = Naming::default();
+        naming.add(items);
+        naming
+    }
+
+    /// What is named so far may have been taken back.
+    fn doubt(&mut self) {
+        self.needs.values_mut().for_each(|sure| *sure = false);
+    }
+
+    /// Whether nothing is named here, and that is known.
+    fn is_empty(&self) -> bool {
+        self.needs.is_empty() && !self.incomplete
+    }
+
+    /// Whether `identity` is named here; `None` when that can't be told.
+    fn names(&self, identity: &str) -> Option<bool> {
+        match self.needs.get(identity) {
+            Some(sure) => sure.then_some(true),
+            None => (!self.incomplete).then_some(false),
+        }
+    }
+}
+
+/// Which needs a run's logs mark as blocking, replayed from its wait events
+/// and state changes ([`Marks::replay`]).
+///
+/// A need a wait names is marked until the session itself takes that back,
+/// not until the wait ends: a wait ends at the next call anyone makes in the
+/// session, and the question is still open then. What takes a mark back:
+///
+/// - the session's own declared wait that doesn't name the need;
+/// - `koto wait clear` on the wait recorded last, when that is the session's
+///   own, except for a need a host program's wait named. A clear naming an
+///   older wait was written while another command recorded a newer one, and
+///   says nothing about what that one named;
+/// - leaving the state whose marker named it, for that naming only. This is
+///   read from the state change, not from `wait_ended{transition}`: evidence
+///   ends the state's wait before the change does, and then no such end is
+///   written. A state's transition to itself is no leaving.
+///
+/// While the session stays in a state, the state's wait recorded again only
+/// adds to what its marker named there: the marker may come to name another
+/// need, and the first is still open. After a clear or an own declared wait
+/// the next such wait starts anew.
+///
+/// Every other end (`activity`, `replaced`, `transition`, `session-ended`)
+/// leaves the marks alone, and so does everything a host program does: it
+/// clears its wait only to send the session back to work, which answers no
+/// question. A wait is the session's own when its `activity_hook` is `seen`
+/// or `unseen` ([`own_wait`]). A `wait_ended` names nobody, so a clear counts
+/// as the act of whoever recorded the wait it ends.
+///
+/// A wait event this build can't parse, as a later koto may write, is read
+/// field by field. Where the part that would settle a mark can't be read, or
+/// a whole log can't, [`Marks::blocking`] is `None` until the session's next
+/// own declared wait.
+#[derive(Debug, Clone, Default)]
+pub struct Marks {
+    /// Named by the session's own last declared wait.
+    declared: Naming,
+    /// Named by a host program's waits since then.
+    host: Naming,
+    /// The marked state whose wait was recorded last, and what it named,
+    /// while the session is still in that state.
+    state: Option<(String, Naming)>,
+    /// The id of the last wait recorded, when its record gives one.
+    last: Option<String>,
+    /// Whether that wait is known to be the session's own, declared or from
+    /// a state.
+    last_own: bool,
+}
+
+/// Whether a wait carrying `hook` is the session's own rather than a host
+/// program's. A record without the field, or with a value this build doesn't
+/// know, isn't known to be the session's, so it takes no mark back. A host
+/// program that records its wait without naming itself reads `unseen`, as a
+/// session with no anchor does, and counts as the session.
+fn own_wait(hook: Option<ActivityHook>) -> bool {
+    matches!(hook, Some(ActivityHook::Seen | ActivityHook::Unseen))
+}
+
+impl Marks {
+    /// The marks after the logs of a run's members, oldest first; `None`
+    /// stands for a log that can't be read. A state's marker counts only in
+    /// the log it was recorded in, since the next member starts anew.
+    pub fn replay<'e>(logs: impl IntoIterator<Item = Option<&'e [Event]>>) -> Self {
+        let mut marks = Marks::default();
+        for log in logs {
+            marks.state = None;
+            match log {
+                Some(events) => events.iter().for_each(|e| marks.apply(e)),
+                None => {
+                    marks.declared.doubt();
+                    marks.host.doubt();
+                    marks.host.add(None);
+                    marks.last = None;
+                    marks.last_own = false;
+                }
+            }
+        }
+        marks
+    }
+
+    fn apply(&mut self, event: &Event) {
+        match &event.payload {
+            EventPayload::WaitRecorded(r) => self.recorded(
+                Some(&r.wait_id),
+                Some(&r.source),
+                Some(r.activity_hook),
+                Some(&r.items),
+            ),
+            EventPayload::WaitEnded(end) if end.reason == WaitEndReason::Cleared => {
+                match self.ends_own_last(Some(&end.wait_id)) {
+                    Some(true) => {
+                        self.declared = Naming::default();
+                        self.state = None;
+                    }
+                    Some(false) => {}
+                    None => self.doubt_own(),
+                }
+            }
+            EventPayload::Unknown {
+                type_name,
+                raw_payload,
+            } if type_name == WAIT_RECORDED => {
+                let source = field::<WaitSource>(raw_payload, "source");
+                let items = field::<Vec<WaitItem>>(raw_payload, "items");
+                self.recorded(
+                    raw_payload.get("wait_id").and_then(|v| v.as_str()),
+                    source.as_ref(),
+                    field(raw_payload, "activity_hook"),
+                    items.as_deref(),
+                );
+            }
+            EventPayload::Unknown {
+                type_name,
+                raw_payload,
+            } if type_name == WAIT_ENDED => {
+                // It may be a clear, so it may take back what one would.
+                let id = raw_payload.get("wait_id").and_then(|v| v.as_str());
+                if self.ends_own_last(id) != Some(false) {
+                    self.doubt_own();
+                }
+            }
+            payload => {
+                if let Some(to) = entered_state(payload) {
+                    if self.state.as_ref().is_some_and(|(state, _)| state != to) {
+                        self.state = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether an end naming wait `id` ends the wait recorded last, and that
+    /// one is the session's own. `None` when it is, but its id or `id` can't
+    /// be read.
+    fn ends_own_last(&self, id: Option<&str>) -> Option<bool> {
+        if !self.last_own {
+            return Some(false);
+        }
+        Some(self.last.as_deref()? == id?)
+    }
+
+    /// What the session's own waits named may have been taken back.
+    fn doubt_own(&mut self) {
+        self.declared.doubt();
+        if let Some((_, naming)) = &mut self.state {
+            naming.doubt();
+        }
+    }
+
+    /// A recorded wait, each part `None` when it can't be read.
+    fn recorded(
+        &mut self,
+        id: Option<&str>,
+        source: Option<&WaitSource>,
+        hook: Option<ActivityHook>,
+        items: Option<&[WaitItem]>,
+    ) {
+        let own = own_wait(hook);
+        self.last = id.map(str::to_string);
+        self.last_own = own;
+        match source {
+            Some(WaitSource::State(state)) => match &mut self.state {
+                // A tick that stays records the wait again, and by then the
+                // marker may name something else.
+                Some((marked, naming)) if marked == state => naming.add(items),
+                _ => self.state = Some((state.clone(), Naming::of(items))),
+            },
+            Some(WaitSource::Declared) if own => {
+                self.declared = Naming::of(items);
+                self.host = Naming::default();
+                self.state = None;
+            }
+            _ => {
+                if own {
+                    // From a source this build doesn't know: it may take
+                    // back what was named before, as a declared wait does.
+                    self.doubt_own();
+                    self.host.doubt();
+                }
+                self.host.add(items);
+            }
+        }
+    }
+
+    /// Whether need `identity` is marked; `None` when an event or a log that
+    /// can't be read decides it.
+    pub fn blocking(&self, identity: &str) -> Option<bool> {
+        let state = self.state.as_ref().map(|(_, naming)| naming);
+        let mut told = Some(false);
+        for naming in [&self.declared, &self.host].into_iter().chain(state) {
+            match naming.names(identity) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => told = None,
+            }
+        }
+        told
+    }
+
+    /// The id of the last recorded wait when a clear of it takes a mark
+    /// back: it is the session's own, and a wait of the session's own named
+    /// a need. For `koto wait clear` once that wait is over.
+    pub fn clearable(&self) -> Option<&str> {
+        let named =
+            !self.declared.is_empty() || self.state.as_ref().is_some_and(|(_, n)| !n.is_empty());
+        self.last.as_deref().filter(|_| named && self.last_own)
+    }
+}
+
+/// Field `name` of a wait event's raw payload, `None` when it is missing or
+/// holds what this build doesn't know.
+fn field<T: serde::de::DeserializeOwned>(raw: &serde_json::Value, name: &str) -> Option<T> {
+    raw.get(name)
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+}
+
+/// `open`, each marked blocking or not by `marks`. Refuses when a mark can't
+/// be told: `false` would be a guess.
+pub fn mark_needs(marks: &Marks, open: Vec<OpenNeed>) -> Result<Vec<ReadNeed>, NeedsUnresolved> {
     open.into_iter()
-        .map(|n| ReadNeed {
-            blocking: named.contains(&n.identity.as_str()),
-            dialog_tag: dialog_tag(&n.identity),
-            identity: n.identity,
-            need_kind: n.need_kind,
+        .map(|n| {
+            Ok(ReadNeed {
+                blocking: marks.blocking(&n.identity).ok_or(NeedsUnresolved)?,
+                dialog_tag: dialog_tag(&n.identity),
+                identity: n.identity,
+                need_kind: n.need_kind,
+            })
         })
         .collect()
+}
+
+/// The marks of the run `events` is the newest log of, the earlier members'
+/// logs from `lookups`.
+pub fn run_marks(events: &[Event], lookups: &dyn Lookups) -> Marks {
+    let earlier = lookups.earlier_logs().iter().map(|log| log.as_deref());
+    Marks::replay(earlier.chain(std::iter::once(Some(events))))
 }
 
 /// `now` as milliseconds since the Unix epoch; a time before it reads as
@@ -680,7 +965,7 @@ pub fn read(
 ) -> Result<WaitRead, NeedsUnresolved> {
     let open = lookups.open_needs().ok_or(NeedsUnresolved)?;
     let current = current_wait(events);
-    let needs = mark_needs(current.as_ref(), open);
+    let needs = mark_needs(&run_marks(events, lookups), open)?;
     let Some(current) = current else {
         return Ok(WaitRead {
             v: READ_VERSION,
@@ -740,7 +1025,7 @@ pub fn read(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::types::{WaitEnded, WaitRecorded, WAIT_ENDED, WAIT_RECORDED};
+    use crate::engine::types::{WaitEnded, WaitRecorded};
 
     fn event(seq: u64, payload: EventPayload) -> Event {
         Event {
@@ -1212,7 +1497,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_a_need_blocks_only_while_the_wait_in_effect_names_it() {
+    fn waits_a_need_blocks_from_the_wait_that_names_it_until_the_session_takes_it_back() {
         let named = event(1, recorded("w-1", vec![need_item(&[OPEN])]));
         assert_eq!(
             blocking_of(std::slice::from_ref(&named)),
@@ -1228,21 +1513,328 @@ mod tests {
             event(3, recorded("w-2", vec![checks_item()])),
         ];
         assert_eq!(blocking_of(&replaced), vec![(OPEN.into(), false)]);
-        // Cleared, and ended by activity.
+        // Cleared, while the wait is in effect and after it ended.
         let cleared = [
             named.clone(),
             event(2, ended("w-1", WaitEndReason::Cleared)),
         ];
         assert_eq!(blocking_of(&cleared), vec![(OPEN.into(), false)]);
-        let worked = [named.clone(), event(2, evidence())];
-        assert_eq!(blocking_of(&worked), vec![(OPEN.into(), false)]);
-        // A new wait naming it again blocks again.
+        let cleared_late = [
+            named.clone(),
+            event(2, ended("w-1", WaitEndReason::Activity)),
+            event(3, ended("w-1", WaitEndReason::Cleared)),
+        ];
+        assert_eq!(blocking_of(&cleared_late), vec![(OPEN.into(), false)]);
+        // Every other end leaves it: the question is still open.
+        for end in [
+            evidence(),
+            ended("w-1", WaitEndReason::Activity),
+            ended("w-1", WaitEndReason::SessionEnded),
+            ended("w-1", WaitEndReason::Replaced),
+        ] {
+            let over = [named.clone(), event(2, end)];
+            assert_eq!(blocking_of(&over), vec![(OPEN.into(), true)], "{over:?}");
+        }
+        // A new wait naming it after a clear blocks again.
         let again = [
             named,
-            event(2, evidence()),
+            event(2, ended("w-1", WaitEndReason::Cleared)),
             event(3, recorded("w-2", vec![need_item(&[OPEN])])),
         ];
         assert_eq!(blocking_of(&again), vec![(OPEN.into(), true)]);
+    }
+
+    /// `recorded`, from the marker of `state` or by a host program.
+    fn recorded_as(
+        id: &str,
+        source: WaitSource,
+        activity_hook: ActivityHook,
+        items: Vec<WaitItem>,
+    ) -> EventPayload {
+        EventPayload::WaitRecorded(WaitRecorded {
+            wait_id: id.to_string(),
+            source,
+            items,
+            harness_session: None,
+            activity_hook,
+            ended_by: (activity_hook == ActivityHook::Host).then(|| "runner".to_string()),
+        })
+    }
+
+    fn marker(id: &str, state: &str, items: Vec<WaitItem>) -> EventPayload {
+        let source = WaitSource::State(state.to_string());
+        recorded_as(id, source, ActivityHook::Seen, items)
+    }
+
+    fn by_host(id: &str, items: Vec<WaitItem>) -> EventPayload {
+        recorded_as(id, WaitSource::Declared, ActivityHook::Host, items)
+    }
+
+    fn moved(from: &str, to: &str) -> EventPayload {
+        parsed(
+            "transitioned",
+            serde_json::json!({"from": from, "to": to, "condition_type": "gate"}),
+        )
+    }
+
+    /// The mark of [`OPEN`] after `payloads`, `None` when it can't be told.
+    fn mark_after(payloads: &[EventPayload]) -> Option<bool> {
+        let events: Vec<Event> = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| event(i as u64 + 1, p.clone()))
+            .collect();
+        let mark = run_marks(&events, &FIXED).blocking(OPEN);
+        let read = read("wf", &events, &FIXED, std::time::SystemTime::now());
+        assert_eq!(read.map(|r| r.needs[0].blocking).ok(), mark);
+        mark
+    }
+
+    #[test]
+    fn waits_a_states_wait_neither_takes_a_declared_mark_back_nor_outlives_its_state() {
+        let named = || vec![need_item(&[OPEN])];
+        // Declared, then a tick into a marked state that waits on else.
+        let declared = recorded("w-1", named());
+        let elsewhere = marker("w-2", "await", vec![checks_item()]);
+        let log = [declared.clone(), moved("work", "await"), elsewhere];
+        assert_eq!(mark_after(&log), Some(true));
+        // The marker's own naming lasts through evidence and a self-loop,
+        // and goes with the state.
+        let mut log = vec![
+            moved("work", "ask"),
+            marker("w-1", "ask", named()),
+            evidence(),
+            moved("ask", "ask"),
+        ];
+        assert_eq!(mark_after(&log), Some(true));
+        log.push(moved("ask", "work"));
+        assert_eq!(mark_after(&log), Some(false));
+        // Named by both: leaving ends the marker's naming alone.
+        let both = [
+            declared,
+            moved("work", "ask"),
+            marker("w-2", "ask", named()),
+            moved("ask", "work"),
+        ];
+        assert_eq!(mark_after(&both), Some(true));
+    }
+
+    #[test]
+    fn waits_a_marker_only_adds_to_what_it_named_while_the_state_stays() {
+        let named = || marker("w-1", "ask", vec![need_item(&[OPEN])]);
+        let elsewhere = || marker("w-2", "ask", vec![checks_item()]);
+        // The marker's wait recorded again without the question, also
+        // through a self-loop.
+        let log = [named(), elsewhere()];
+        assert_eq!(mark_after(&log), Some(true));
+        let log = [named(), moved("ask", "ask"), elsewhere()];
+        assert_eq!(mark_after(&log), Some(true));
+        // As a later koto may record it.
+        let unread = parsed(
+            WAIT_RECORDED,
+            serde_json::json!({
+                "wait_id": "w-2", "source": {"state": "ask"},
+                "activity_hook": "from-the-future", "items": [],
+            }),
+        );
+        assert!(matches!(unread, EventPayload::Unknown { .. }));
+        assert_eq!(mark_after(&[named(), unread]), Some(true));
+        // What takes the naming back: another state, also when the session
+        // comes back to this one; a clear; the session's own wait.
+        for back in [
+            vec![moved("ask", "work"), moved("work", "ask")],
+            vec![ended("w-1", WaitEndReason::Cleared)],
+            vec![recorded("w-3", vec![checks_item()])],
+        ] {
+            let mut log = vec![named()];
+            log.extend(back);
+            log.push(elsewhere());
+            assert_eq!(mark_after(&log), Some(false), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn waits_a_clear_counts_only_for_the_wait_recorded_last() {
+        let named = |id: &str| recorded(id, vec![need_item(&[OPEN])]);
+        let clear = |id: &str| ended(id, WaitEndReason::Cleared);
+        // Another command recorded w-2 between the clear's look at the log
+        // and its write.
+        let first = recorded("w-1", vec![checks_item()]);
+        let mut log = vec![first, named("w-2"), clear("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+        log.push(clear("w-2"));
+        assert_eq!(mark_after(&log), Some(false));
+        // The same for a state's wait, and for an end that may be a clear.
+        let marked = marker("w-2", "ask", vec![need_item(&[OPEN])]);
+        let log = [recorded("w-1", vec![checks_item()]), marked, clear("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+        let new_end = |id: &str| {
+            parsed(
+                WAIT_ENDED,
+                serde_json::json!({"wait_id": id, "reason": "from-the-future"}),
+            )
+        };
+        let first = recorded("w-1", vec![checks_item()]);
+        let log = [first.clone(), named("w-2"), new_end("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+        let log = [first.clone(), named("w-2"), new_end("w-2")];
+        assert_eq!(mark_after(&log), None);
+
+        // The last record gives no id koto can read, so whether a clear is
+        // one of that wait can't be told.
+        let no_id = |hook: &str| {
+            parsed(
+                WAIT_RECORDED,
+                serde_json::json!({
+                    "source": "declared", "activity_hook": hook,
+                    "items": [{"kind": "need", "needs": [OPEN]}],
+                }),
+            )
+        };
+        let mut log = vec![first.clone(), no_id("seen"), clear("w-1")];
+        assert_eq!(mark_after(&log), None);
+        log.push(recorded("w-3", vec![checks_item()]));
+        assert_eq!(mark_after(&log), Some(false));
+        // A host program's wait isn't cleared for its marks at all.
+        let log = [first, no_id("host"), clear("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+    }
+
+    #[test]
+    fn waits_nothing_a_host_program_does_takes_a_mark_back() {
+        let named = || vec![need_item(&[OPEN])];
+        let cleared = |id| ended(id, WaitEndReason::Cleared);
+        for first in [recorded("w-1", named()), by_host("w-1", named())] {
+            let mut log = vec![first];
+            for next in [
+                by_host("w-2", vec![checks_item()]),
+                cleared("w-2"),
+                cleared("w-2"),
+            ] {
+                log.push(next);
+                assert_eq!(mark_after(&log), Some(true), "{log:?}");
+            }
+            // The session's own wait without the question does.
+            log.push(recorded("w-3", vec![checks_item()]));
+            assert_eq!(mark_after(&log), Some(false), "{log:?}");
+        }
+        // A clear of the session's own wait leaves what a host's wait named.
+        let log = [
+            by_host("w-1", named()),
+            marker("w-2", "work", vec![checks_item()]),
+            cleared("w-2"),
+        ];
+        assert_eq!(mark_after(&log), Some(true));
+    }
+
+    #[test]
+    fn waits_a_record_not_known_to_be_the_sessions_takes_no_mark_back() {
+        let record = |hook: Option<&str>, items: serde_json::Value| {
+            let mut payload = serde_json::json!({
+                "wait_id": "w-2", "source": "declared", "items": items,
+            });
+            if let Some(hook) = hook {
+                payload["activity_hook"] = hook.into();
+            }
+            let e = parsed(WAIT_RECORDED, payload);
+            assert!(matches!(e, EventPayload::Unknown { .. }), "{e:?}");
+            e
+        };
+        let named = recorded("w-1", vec![need_item(&[OPEN])]);
+        let task = serde_json::json!([{"kind": "task", "task": "b7"}]);
+        for hook in [None, Some("from-the-future")] {
+            let other = record(hook, task.clone());
+            let mut log = vec![named.clone(), other.clone()];
+            assert_eq!(mark_after(&log), Some(true));
+            log.push(ended("w-2", WaitEndReason::Cleared));
+            assert_eq!(mark_after(&log), Some(true));
+            // Naming nothing, it marks nothing.
+            assert_eq!(mark_after(&[other]), Some(false));
+            // Naming the question, it marks it.
+            let naming = record(hook, serde_json::json!([{"kind": "need", "needs": [OPEN]}]));
+            assert_eq!(mark_after(&[naming]), Some(true));
+        }
+    }
+
+    #[test]
+    fn waits_a_mark_an_unread_event_decides_is_refused_until_the_session_declares_again() {
+        let named = recorded("w-1", vec![need_item(&[OPEN])]);
+        let new_kind = parsed(
+            WAIT_RECORDED,
+            serde_json::json!({
+                "wait_id": "w-2", "source": "declared", "activity_hook": "seen",
+                "items": [{"kind": "from-the-future"}],
+            }),
+        );
+        let new_source = parsed(
+            WAIT_RECORDED,
+            serde_json::json!({
+                "wait_id": "w-2", "source": "from-the-future", "activity_hook": "seen",
+                "items": [],
+            }),
+        );
+        let new_end = parsed(
+            WAIT_ENDED,
+            serde_json::json!({"wait_id": "w-1", "reason": "from-the-future"}),
+        );
+        for unread in [new_kind, new_source, new_end] {
+            let mut log = vec![named.clone(), unread];
+            assert_eq!(mark_after(&log), None, "{log:?}");
+            log.push(recorded("w-3", vec![checks_item()]));
+            assert_eq!(mark_after(&log), Some(false), "{log:?}");
+        }
+        // An unread end decides nothing about a question no wait named.
+        let unnamed = recorded("w-1", vec![checks_item()]);
+        let end = parsed(
+            WAIT_ENDED,
+            serde_json::json!({"wait_id": "w-1", "reason": "from-the-future"}),
+        );
+        assert_eq!(mark_after(&[unnamed, end]), Some(false));
+    }
+
+    #[test]
+    fn waits_the_marks_of_a_run_come_from_all_its_logs() {
+        let naming = [event(1, recorded("w-1", vec![need_item(&[OPEN])]))];
+        let marked = [
+            event(1, moved("work", "ask")),
+            event(2, marker("w-1", "ask", vec![need_item(&[OPEN])])),
+        ];
+        let empty: &[Event] = &[];
+        let other = [event(1, recorded("w-2", vec![checks_item()]))];
+        fn mark(logs: &[Option<&[Event]>]) -> Option<bool> {
+            Marks::replay(logs.iter().copied()).blocking(OPEN)
+        }
+        assert_eq!(mark(&[Some(&naming), Some(empty)]), Some(true));
+        assert_eq!(mark(&[Some(&naming), Some(&other)]), Some(false));
+        // The next member isn't in the state that was marked.
+        assert_eq!(mark(&[Some(&marked), Some(empty)]), Some(false));
+        // A log that can't be read, until a later one settles it.
+        assert_eq!(mark(&[None, Some(empty)]), None);
+        assert_eq!(mark(&[Some(&naming), None, Some(empty)]), None);
+        assert_eq!(mark(&[None, Some(&naming)]), Some(true));
+        assert_eq!(mark(&[None, Some(&other)]), Some(false));
+    }
+
+    #[test]
+    fn waits_only_the_sessions_own_last_wait_is_cleared_for_its_marks() {
+        let clearable = |payloads: Vec<EventPayload>| {
+            let events: Vec<Event> = payloads
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| event(i as u64 + 1, p))
+                .collect();
+            let marks = Marks::replay([Some(events.as_slice())]);
+            marks.clearable().map(str::to_string)
+        };
+        let named = || vec![need_item(&[OPEN])];
+        let own = recorded("w-1", named());
+        assert_eq!(clearable(vec![own.clone()]).as_deref(), Some("w-1"));
+        let cleared = ended("w-1", WaitEndReason::Cleared);
+        assert_eq!(clearable(vec![own.clone(), cleared]), None);
+        assert_eq!(clearable(vec![recorded("w-1", vec![checks_item()])]), None);
+        assert_eq!(clearable(vec![by_host("w-1", named())]), None);
+        let host = by_host("w-2", vec![checks_item()]);
+        assert_eq!(clearable(vec![own, host]), None);
     }
 
     #[test]
@@ -1503,7 +2095,8 @@ mod tests {
         let wait = r.wait.unwrap();
         assert_eq!(wait.ended_reason, Some(WaitEndReason::Activity));
         assert_eq!(wait.activity_hook, ActivityHook::Host);
-        assert!(!r.needs[0].blocking);
+        // The wait is over; the question it named is still open.
+        assert!(r.needs[0].blocking);
     }
 
     #[test]
