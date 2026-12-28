@@ -1575,9 +1575,9 @@ fields its outcome adds:
 
 | Field | Present when | Description |
 |-------|--------------|-------------|
-| `reason` | `outcome: "failure"` | Why the child failed: the `failure_reason` context key the child wrote during its current run, or its failure state's name when it wrote none. Folded onto one line and cut to at most 500 characters. The same field `koto status` shows for a failed task. |
-| `failure_mode` | `outcome: "failure"` | The name of the failure state the child ended in. |
-| `reason_source` | failed, skipped or spawn-failed | Where the reason came from: `failure_reason`, `state_name`, `skipped` or `not_spawned`. |
+| `reason` | `outcome: "failure"` | Why the child failed: the `failure_reason` context key the child wrote during its current run, or its failure state's name when it wrote none; `cancelled` for a child ended with `koto cancel`. Folded onto one line and cut to at most 500 characters. The same field `koto status` shows for a failed task. |
+| `failure_mode` | `outcome: "failure"`, unless the child was cancelled | The name of the failure state the child ended in. |
+| `reason_source` | failed, skipped or spawn-failed | Where the reason came from: `failure_reason`, `state_name`, `cancelled`, `skipped` or `not_spawned`. |
 | `skipped_because` | `outcome: "skipped"` | The closest failed or skipped upstream task. |
 | `skipped_because_chain` | `outcome: "skipped"` | Every failed ancestor, closest first. |
 | `blocked_by` | `outcome: "blocked"` | The `waits_on` entries not yet terminal. |

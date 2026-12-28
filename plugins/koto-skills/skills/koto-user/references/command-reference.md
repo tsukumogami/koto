@@ -281,11 +281,12 @@ With `--cleanup`:
 `children` lists the session's direct koto children with their states, as `koto session cleanup` reports them.
 
 **Flags:**
-- `--cleanup` — also remove the session directory after writing the cancel event. `cleaned_up: true` in the response. Use this when you want to reuse the workflow name immediately (e.g., restart during development). Without `--cleanup`, the session stays on disk so the history remains auditable. With it, the response also carries `live_members`, as `koto session cleanup` does: every other live member of the session's hierarchy, which the removal leaves without it.
+- `--cleanup` — also remove the session directory after writing the cancel event. `cleaned_up: true` in the response. Use this when you want to reuse the workflow name immediately (e.g., restart during development). Without `--cleanup`, the session stays on disk so the history remains auditable. With it, the response also carries `live_members`, as `koto session cleanup` does: every other live member of the session's hierarchy, which the removal leaves without it. Leave the flag out for a batch child: its parent counts it as failed only while its session is there, and otherwise reports it as missing and waits for it.
 
 **After cancellation:**
 - `koto next` returns exit 2 with `error.code = "terminal_state"`.
 - A second `koto cancel` call returns exit 2.
+- A batch parent counts the cancelled child as failed on its next `koto next` (batch-workflows.md, "A cancelled child"). Keep the child's session until the batch has ended and no `retry_failed` will follow.
 - Without `--cleanup`, the session directory is preserved. Use `koto session cleanup <name>` separately to remove it (or pass `--cleanup` up front).
 
 **Error cases:**

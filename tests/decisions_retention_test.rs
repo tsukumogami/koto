@@ -3246,6 +3246,24 @@ impl Batch<'_> {
         );
     }
 
+    /// Cancel B, tick the parent without `--no-cleanup`, and assert that it
+    /// ends with B failed and C skipped, that it keeps its children as any
+    /// parent does, and that B's files are as the cancel left them.
+    fn assert_ends_with_b_cancelled(&self) {
+        self.ok(&["cancel", "p.B"]);
+        let before = self.files_of_b();
+        let v = self.ok(&["next", "p"]);
+        assert_eq!(v["state"], "failed_batch", "{v:#}");
+        let children = &v["batch_final_view"]["children"];
+        let b = &children[1];
+        assert_eq!(b["name"], "p.B", "{v:#}");
+        assert_eq!(b["outcome"], "failure", "{v:#}");
+        assert_eq!(b["reason"], "cancelled", "{v:#}");
+        assert_eq!(children[2]["outcome"], "skipped", "{v:#}");
+        assert_eq!(v["retention"]["reason"], "hierarchy", "{v:#}");
+        assert_eq!(self.files_of_b(), before, "the parent changed B");
+    }
+
     /// End B well and assert that the parent didn't replace it, and that C
     /// runs after it.
     fn assert_b_finishes(&self) {
@@ -3461,6 +3479,62 @@ fn a_running_batch_child_holding_nothing_is_replaced_as_before() {
     env.withdraw(&q, "p.B", "no longer needed");
     batch.fail_a_again();
     batch.assert_b_replaced();
+}
+
+/// A cancelled child no longer holds up its batch (Issue #1380). The question
+/// it raised stays open, in the child, once the parent has ended, and can
+/// still be answered.
+#[test]
+fn a_cancelled_batch_childs_open_question_outlives_the_batch() {
+    let _records = fx::Records::new();
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    let (q, header) = env.raise_for_person("p.B", "q1", "person:owner");
+    batch.assert_ends_with_b_cancelled();
+
+    assert_eq!(identities(&env.open("owner")), vec![q.identity()]);
+    env.init("desk", &[]);
+    env.person_answer(&q, &header, "desk");
+    assert_eq!(identities(&env.open("owner")), Vec::<String>::new());
+}
+
+/// A person's answer given in a child that is cancelled afterwards stays
+/// there too, readable, and the question stays answered.
+#[test]
+fn a_persons_answer_in_a_cancelled_batch_child_outlives_the_batch() {
+    let _records = fx::Records::new();
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    env.init("asker", &[]);
+    let (q, header) = env.raise_for_person("asker", "q1", "person:owner");
+    let answer = env.person_answer(&q, &header, "p.B");
+    let before = env.show("p.B", &answer);
+    batch.assert_ends_with_b_cancelled();
+
+    assert_eq!(env.show("p.B", &answer), before);
+    assert_eq!(identities(&env.open("owner")), Vec::<String>::new());
+    assert!(!env.listed_as_raised(&q));
+}
+
+/// What a running child is kept for doesn't hold up the batch once the child
+/// is cancelled: its upstream failed, the parent leaves it alone all the same,
+/// and the batch ends.
+#[test]
+fn a_kept_batch_child_that_is_cancelled_no_longer_holds_up_the_batch() {
+    let _records = fx::Records::new();
+    let env = Env::new();
+    let run = |args: &[&str]| env.run(args);
+    let batch = Batch::with_b_running(&run, env.sessions(), &env.root.join("ws"));
+    env.init("asker", &[]);
+    let (q, header) = env.raise_for_person("asker", "q1", "person:owner");
+    let answer = env.person_answer(&q, &header, "p.B");
+    let before = env.show("p.B", &answer);
+    batch.fail_a_again();
+    batch.assert_b_kept();
+    batch.assert_ends_with_b_cancelled();
+    assert_eq!(env.show("p.B", &answer), before);
 }
 
 #[test]

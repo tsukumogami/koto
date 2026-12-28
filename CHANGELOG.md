@@ -1045,6 +1045,22 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A cancelled batch child no longer holds up its batch
+  ([koto#1380](https://github.com/tsukumogami/koto/issues/1380)).** After
+  `koto cancel <child>` the parent went on counting the child as running, the
+  tasks behind it stayed blocked, and the batch never ended. The parent now
+  counts it as failed, and the tasks behind it get what the batch's
+  `failure_policy` gives them. Its gate entry has `reason` and `reason_source`
+  `cancelled` and no `failure_mode`. A question or an answer in the child stays
+  there. `retry_failed` refuses a call that names a cancelled child with the
+  new reason `child_cancelled` and writes nothing, and koto offers no retry for
+  such a child or for a task skipped because of it. The child's session has to
+  stay until the batch has ended and no retry of another task will open it
+  again; if it's removed earlier, the parent reports it as missing and waits
+  for it, as before. A batch that is waiting for
+  a cancelled child today goes on at the parent's next `koto next`. A
+  `children-complete` gate on children started without a batch counts a
+  cancelled child as failed too.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

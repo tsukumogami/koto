@@ -175,6 +175,7 @@ pub(crate) fn validate_retry_request(
     let mut snapshots: Vec<RetryChildSnapshot> = Vec::with_capacity(names.len());
     let mut unknown: Vec<String> = Vec::new();
     let mut batch_parents: Vec<String> = Vec::new();
+    let mut cancelled: Vec<String> = Vec::new();
     let mut ineligible: Vec<ChildEligibility> = Vec::new();
 
     // On the child list each task's child is the session carrying its
@@ -206,6 +207,13 @@ pub(crate) fn validate_retry_request(
                 continue;
             }
         };
+
+        // The cancel is in the log, so this doesn't need the template. A
+        // cancelled child counts as failed, but a rewind can't bring it back.
+        if crate::cli::batch::child_is_cancelled(&events) {
+            cancelled.push(task.clone());
+            continue;
+        }
 
         let current_state = derive_state_from_log(&events);
         let template_path = crate::engine::persistence::recorded_template_path(&events);
@@ -266,6 +274,11 @@ pub(crate) fn validate_retry_request(
     if !batch_parents.is_empty() {
         reasons.push(InvalidRetryReason::ChildIsBatchParent {
             children: batch_parents,
+        });
+    }
+    if !cancelled.is_empty() {
+        reasons.push(InvalidRetryReason::ChildCancelled {
+            children: cancelled,
         });
     }
     if !ineligible.is_empty() {
@@ -1217,8 +1230,8 @@ mod tests {
     }
 
     #[test]
-    fn precedence_full_stack_orders_all_four() {
-        // Submit all four reasons in reverse precedence order; assert
+    fn precedence_full_stack_orders_every_reason() {
+        // Submit every reason in reverse precedence order; assert
         // the aggregator re-sorts them into the canonical sequence.
         let reasons = vec![
             InvalidRetryReason::RetryAlreadyInProgress,
@@ -1226,6 +1239,7 @@ mod tests {
                 extra_fields: vec!["k".to_string()],
             },
             InvalidRetryReason::ChildNotEligible { children: vec![] },
+            InvalidRetryReason::ChildCancelled { children: vec![] },
             InvalidRetryReason::ChildIsBatchParent { children: vec![] },
             InvalidRetryReason::UnknownChildren { children: vec![] },
         ];
@@ -1239,6 +1253,7 @@ mod tests {
             .map(|r| match r {
                 InvalidRetryReason::UnknownChildren { .. } => "unknown",
                 InvalidRetryReason::ChildIsBatchParent { .. } => "batch_parent",
+                InvalidRetryReason::ChildCancelled { .. } => "cancelled",
                 InvalidRetryReason::ChildNotEligible { .. } => "not_eligible",
                 InvalidRetryReason::MixedWithOtherEvidence { .. } => "mixed",
                 InvalidRetryReason::RetryAlreadyInProgress => "in_progress",
@@ -1250,6 +1265,7 @@ mod tests {
             vec![
                 "unknown",
                 "batch_parent",
+                "cancelled",
                 "not_eligible",
                 "mixed",
                 "in_progress"
