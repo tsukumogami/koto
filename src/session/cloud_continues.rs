@@ -703,7 +703,7 @@ impl CloudBackend {
         self.manifest_cache.invalidate();
         self.forget_remote_manifest(session);
         self.strict_push_state(session)?;
-        self.push_version(session)?;
+        self.confirm_version(session)?;
         Ok(())
     }
 

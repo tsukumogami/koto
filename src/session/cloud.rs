@@ -451,6 +451,11 @@ const STATE_PUT_TRIES: usize = 4;
 /// host, which a resolve shouldn't race.
 const FORCED_PUT_TRIES: usize = 3;
 
+/// How many times a version record is sent before it is left owed
+/// ([`CloudBackend::send_version`]): each one after the first follows
+/// another host's write of the record.
+const VERSION_PUT_TRIES: usize = 4;
+
 /// A delete of a session's bucket copy, resolved from its local copy before
 /// that goes ([`CloudBackend::delete_target`]).
 struct DeleteTarget {
@@ -600,6 +605,28 @@ type MigrationCheck = Option<(Option<SessionMigrated>, bool)>;
 /// process's, reused for the check window, which only a read takes.
 type ProbeAnswer = (sync_stamp::Probe, bool);
 
+/// The bucket's version record of a session, as a read found it.
+#[derive(Debug, Default)]
+struct BucketVersion {
+    /// Whether the bucket lists one, readable or not.
+    exists: bool,
+    /// Whether it was read and doesn't parse.
+    unparseable: bool,
+    record: Option<crate::session::version::SessionVersion>,
+    /// `None` also when the bucket's answer named none.
+    etag: Option<String>,
+}
+
+/// What became of a version record sent to the bucket
+/// ([`CloudBackend::send_version`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionSent {
+    /// The bucket has it, and this host's record says so.
+    Synced,
+    /// Other hosts wrote the bucket's record before each try. It is owed.
+    KeptChanging,
+}
+
 /// This process's listings of sessions (`crate::session::sync_stamp`).
 struct Probes {
     /// By session id: one listing of the session's prefix, which the
@@ -633,6 +660,11 @@ struct Probes {
     /// file it was read from: a session moved or re-created under the name
     /// is read again. Kept here, in the box, for the same reason.
     homes: Mutex<HashMap<String, KnownHome>>,
+    /// The version record the check before a write found in the bucket, by
+    /// its key, until the PUT that follows the write takes it: that PUT
+    /// then needs no read of its own. Kept here, in the box, for the same
+    /// reason.
+    versions: Mutex<HashMap<String, BucketVersion>>,
     /// [`CloudBackend::locate`]'s answers for sessions that record no
     /// prefix, read from outside their own directory, by session id: the
     /// listings are made once per process. The answer stands even after a
@@ -714,6 +746,7 @@ impl CloudBackend {
                 serve_migrated: false,
                 walk: Mutex::default(),
                 homes: Mutex::default(),
+                versions: Mutex::default(),
                 located: Mutex::default(),
                 pointed: Mutex::default(),
                 deferred_to: Mutex::default(),
@@ -3086,9 +3119,17 @@ impl CloudBackend {
     /// [`CloudBackend::get_object_if_present`], so that no expected 404
     /// pays rust-s3's retry sleep.
     fn fetch_object(&self, key: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        Ok(self.fetch_object_with_etag(key)?.map(|(bytes, _)| bytes))
+    }
+
+    /// [`CloudBackend::fetch_object`] with the ETag the answer named.
+    fn fetch_object_with_etag(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<(Vec<u8>, Option<String>)>> {
         match self.bucket.get_object(key) {
             Ok(response) => match response.status_code() {
-                200 => Ok(Some(response.bytes().to_vec())),
+                200 => Ok(Some((response.bytes().to_vec(), response_etag(&response)))),
                 404 => Ok(None),
                 status => Err(anyhow::anyhow!("GET {} returned status {}", key, status)),
             },
@@ -5180,33 +5221,61 @@ impl CloudBackend {
 
     /// The bucket's version record of `id`: `Ok(None)` when the bucket has
     /// none (a first push), `Err` when the bucket couldn't be asked, which
-    /// leaves it unknown, never absent.
+    /// leaves it unknown, never absent. Kept for the PUT of the record that
+    /// follows ([`CloudBackend::send_version`]).
     fn fetch_remote_version(
         &self,
         id: &str,
     ) -> anyhow::Result<Option<crate::session::version::SessionVersion>> {
-        self.read_remote_version(id)
+        self.take_known_version(id);
+        let found = self.read_remote_version(id)?;
+        let record = found.record.clone();
+        let versions = self.probes.versions.lock();
+        let mut versions = versions.unwrap_or_else(|e| e.into_inner());
+        versions.insert(self.version_key(id), found);
+        Ok(record)
     }
 
-    /// The remote SessionVersion: `Ok(None)` when the bucket has none,
-    /// `Err` when the bucket couldn't be asked or holds one that doesn't
-    /// parse ([`VersionUnparseable`]). Either leaves the record unknown,
-    /// never absent: a push that read a record it can't parse as none would
-    /// write over whatever version the bucket is at.
+    /// The record [`CloudBackend::fetch_remote_version`] kept, once.
+    fn take_known_version(&self, id: &str) -> Option<BucketVersion> {
+        let versions = self.probes.versions.lock();
+        let mut versions = versions.unwrap_or_else(|e| e.into_inner());
+        versions.remove(&self.version_key(id))
+    }
+
+    /// The remote SessionVersion with its ETag: no record when the bucket
+    /// has none, `Err` when the bucket couldn't be asked or holds one that
+    /// doesn't parse ([`VersionUnparseable`]). Either leaves the record
+    /// unknown, never absent: a push that read a record it can't parse as
+    /// none would write over whatever version the bucket is at.
     ///
     /// Listed before it is fetched, so a session that has never pushed one
     /// costs a listing rather than a 404 and rust-s3's one-second retry.
-    fn read_remote_version(
-        &self,
-        id: &str,
-    ) -> anyhow::Result<Option<crate::session::version::SessionVersion>> {
+    fn read_remote_version(&self, id: &str) -> anyhow::Result<BucketVersion> {
         let key = self.version_key(id);
-        let Some(bytes) = self.get_object_if_present(&key)? else {
-            return Ok(None);
+        if !self.object_listed(&key)? {
+            return Ok(BucketVersion::default());
+        }
+        let Some((bytes, etag)) = self.fetch_object_with_etag(&key)? else {
+            // Listed all the same: a PUT that asked for there to be none
+            // could be refused for as long as the bucket answers like this.
+            return Ok(BucketVersion {
+                exists: true,
+                ..BucketVersion::default()
+            });
         };
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| anyhow::Error::new(VersionUnparseable { key }))
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => Ok(BucketVersion {
+                exists: true,
+                record: Some(record),
+                etag,
+                ..BucketVersion::default()
+            }),
+            Err(_) => Err(anyhow::Error::new(VersionUnparseable {
+                session: id.to_string(),
+                key,
+            })),
+        }
     }
 
     /// Take `id`'s version lock ([`crate::session::version::VersionLock`]),
@@ -5215,48 +5284,230 @@ impl CloudBackend {
         crate::session::version::VersionLock::acquire(&self.local.session_dir(id))
     }
 
-    /// Upload the local version.json to S3 as it is: the version record is
-    /// owed until the bucket confirms it ([`crate::session::owed`]). For a
-    /// record already marked synced here; [`CloudBackend::confirm_version`]
-    /// marks one synced.
-    fn push_version(&self, id: &str) -> anyhow::Result<()> {
-        let dir = self.local.session_dir(id);
-        let seen = owed::pending(&dir, OwedClass::VersionRecord);
-        let path = self.local_version_path(id);
-        let result = std::fs::read(&path)
-            .with_context(|| format!("reading version file: {}", path.display()))
-            .and_then(|data| self.put_object(&self.version_key(id), &data));
-        match &result {
-            Ok(()) => owed::confirm(&dir, OwedClass::VersionRecord, seen),
-            Err(_) => owed::mark_failed(&dir, OwedClass::VersionRecord),
-        }
-        result
+    /// [`CloudBackend::confirm_version`] for a caller that chose this
+    /// host's side over the bucket's (`koto session resolve`): a bucket
+    /// record that doesn't parse, which any other push leaves alone, is
+    /// written over.
+    fn confirm_chosen_version(&self, id: &str) -> anyhow::Result<()> {
+        self.synced_or_owed(id, self.send_version(id, true)?)
     }
 
     /// Mark `id`'s local version record synced, once the bucket confirmed
-    /// the objects it describes: PUT the record with its base at its
-    /// version first, then save that here. A failed PUT leaves the local
-    /// record as it was, unsynced, and the record owed. No local record
-    /// sends nothing.
+    /// the objects it describes ([`CloudBackend::send_version`]). A record
+    /// that couldn't be sent is an error, and owed.
     fn confirm_version(&self, id: &str) -> anyhow::Result<()> {
+        self.synced_or_owed(id, self.send_version(id, false)?)
+    }
+
+    /// `sent` as a result: a record left owed is an error that says so.
+    fn synced_or_owed(&self, id: &str, sent: VersionSent) -> anyhow::Result<()> {
+        match sent {
+            VersionSent::Synced => Ok(()),
+            VersionSent::KeptChanging => Err(BucketRequestFailed::with_reason(
+                PushReason::Unreachable,
+                format!(
+                    "cloud sync: the bucket's version record at {} kept changing: \
+                     {VERSION_PUT_TRIES} uploads each found that it had changed, so the one that \
+                     counts this host's writes is still owed to the bucket",
+                    self.version_key(id)
+                ),
+            )),
+        }
+    }
+
+    /// PUT `id`'s version record with its base at its version, then save
+    /// that here, so this host counts as synced only once the bucket took
+    /// the record. Anything that fails leaves the local record unsynced, and
+    /// the record owed. No local record sends nothing.
+    ///
+    /// Another host may have written since this one counted its writes, and
+    /// tells from a higher number alone that the bucket has something new.
+    /// So the number sent is this host's own when the bucket's is lower, and
+    /// the one after the bucket's otherwise (koto#1374), on the condition
+    /// that the bucket's record is still the one read. A PUT that condition
+    /// refuses reads the record again and counts anew.
+    ///
+    /// Unless the bucket then has the very record this try sent, its number,
+    /// its base and its machine: the PUT arrived, its answer said otherwise,
+    /// and the S3 client's own repeat of it met this host's record. That
+    /// counts as sent. The number is above the one the condition named, and
+    /// this host's version lock is held, so only this try can have written
+    /// it. The exception is a PUT of a command killed earlier that sent the
+    /// same number and arrives only now. A host that reads between the two
+    /// then takes this number for one it knows, as it does when each PUT
+    /// goes up without a condition. After a refusal this host's own record is
+    /// recognized in no other way: a base raised and saved for a PUT that
+    /// fails next would let an open batch send its keys again, over another
+    /// host's.
+    ///
+    /// Another host's record above this host's base, or one that turned up
+    /// during a try, is a write this host may not have read: nothing here
+    /// ties a read of its keys to a version number. The record goes up all
+    /// the same, so the other hosts learn of this host's writes. But the
+    /// number sent doesn't become this host's base then, and the local record
+    /// says that there is something unread
+    /// ([`SessionVersion::unread`](crate::session::version::SessionVersion)),
+    /// so the next check of the version here is a `session conflict`. Only a
+    /// resolve that got its record up (`chosen`) takes that back.
+    ///
+    /// What goes up is saved here before it is sent, with the base it had: a
+    /// PUT that arrived without its answer, or a stop before the save that
+    /// follows it, leaves the bucket at a number this host's next add or
+    /// remove can know as its own ([`CloudBackend::count_version`]). The
+    /// flush of an open batch doesn't.
+    ///
+    /// The bucket's record can also be this host's own at that number, from
+    /// such a PUT. The number goes up all the same, since two writes can
+    /// share one: a batch counts its first write only, so one added to a
+    /// batch whose record arrived without its answer has the number the
+    /// bucket already holds. Left at that number, it would be hidden from a
+    /// host that took the number as its base. One number too many can cost
+    /// such a host a conflict it didn't need. Only when nothing is owed, and
+    /// the bucket has the very record this host holds as synced, is there
+    /// nothing to send.
+    ///
+    /// The condition is the whole protection against a write in between: a
+    /// store that refuses conditions (501), or names no ETag, gets a plain
+    /// PUT, with a warning, and one that ignores them can't be told apart.
+    /// So does a record that the bucket lists and answers 404 for: with
+    /// nothing to compare, this host's number goes up as it is, and the
+    /// bucket's can go down.
+    ///
+    /// The first try starts from the record the check before the write read
+    /// ([`CloudBackend::fetch_remote_version`]), when there was one.
+    fn send_version(&self, id: &str, chosen: bool) -> anyhow::Result<VersionSent> {
         use crate::session::version::SessionVersion;
 
         let _lock = self.lock_version(id)?;
         let dir = self.local.session_dir(id);
         let path = self.local_version_path(id);
-        let Some(mut version) = SessionVersion::load(&path)? else {
-            return Ok(());
+        let mut known = self.take_known_version(id);
+        let Some(mut local) = SessionVersion::load(&path)? else {
+            return Ok(VersionSent::Synced);
         };
-        let seen = owed::pending(&dir, OwedClass::VersionRecord);
-        version.last_sync_base = version.version;
-        let data = serde_json::to_vec_pretty(&version)?;
-        if let Err(e) = self.put_object(&self.version_key(id), &data) {
-            owed::mark_failed(&dir, OwedClass::VersionRecord);
-            return Err(e);
+        let mut seen = owed::pending(&dir, OwedClass::VersionRecord);
+        let left_owed = |_: &anyhow::Error| owed::mark_failed(&dir, OwedClass::VersionRecord);
+        let key = self.version_key(id);
+        // A command that may not write asks nothing either.
+        self.refuse_if_read_only(&format!("S3 PUT of {}", key))
+            .and_then(|()| self.refuse_if_offline(&key))
+            .inspect_err(left_owed)?;
+        // What the last try sent, when the bucket's record had changed.
+        let mut refused: Option<SessionVersion> = None;
+        // Whether these tries met another host's write.
+        let mut met = false;
+        let arrived = |sent: &SessionVersion, local: &SessionVersion, met: bool, seen| {
+            let has_unread = met || (local.unread && !chosen);
+            let here = if has_unread { local } else { sent };
+            here.save(&path).inspect_err(left_owed)?;
+            owed::confirm(&dir, OwedClass::VersionRecord, seen);
+            Ok(VersionSent::Synced)
+        };
+        for _ in 0..VERSION_PUT_TRIES {
+            let bucket = match known.take() {
+                Some(known) => known,
+                None => match self.read_remote_version(id) {
+                    Err(e) if chosen && e.downcast_ref::<VersionUnparseable>().is_some() => {
+                        BucketVersion {
+                            exists: true,
+                            unparseable: true,
+                            ..BucketVersion::default()
+                        }
+                    }
+                    read => read.inspect_err(left_owed)?,
+                },
+            };
+            if let Some(sent) = refused
+                .as_ref()
+                .filter(|r| bucket.record.as_ref() == Some(*r))
+            {
+                return arrived(sent, &local, met, seen);
+            }
+            let synced_here = seen.is_none() && local.version == local.last_sync_base;
+            if synced_here && bucket.record.as_ref() == Some(&local) {
+                return Ok(VersionSent::Synced);
+            }
+            let saved = local.clone();
+            if let Some(theirs) = &bucket.record {
+                let another = theirs.machine_id != local.machine_id;
+                if another && (refused.is_some() || theirs.version > local.last_sync_base) {
+                    met = true;
+                    local.unread = true;
+                    // A resolve starts with its base at its own number,
+                    // which another host may have taken since. Here the note
+                    // says so. The numbers say so too, for one sequence: a
+                    // resolve met a write and failed, an older koto then
+                    // saved the version file without sending it, which drops
+                    // the note, and this koto comes next. They don't stop an
+                    // older koto itself: its next add sends the owed record
+                    // first and goes through.
+                    let below = theirs.version.saturating_sub(1);
+                    local.last_sync_base = local.last_sync_base.min(below);
+                } else if refused.is_none() {
+                    local.recognize_own(Some(theirs));
+                }
+                local.version = local.version.max(theirs.version.saturating_add(1));
+            }
+            if local != saved {
+                // Owed before it is saved: a stop from here on leaves a
+                // record that nothing else would send.
+                if seen.is_none() {
+                    seen = owed::mark_new(&dir, OwedClass::VersionRecord)?;
+                }
+                local.save(&path)?;
+            }
+            // The note is this host's own and no part of what goes up.
+            let mut version = local.clone();
+            version.last_sync_base = version.version;
+            version.unread = false;
+            let data = serde_json::to_vec_pretty(&version)?;
+            match self.put_version_over(id, &key, &data, &bucket) {
+                Ok(()) => return arrived(&version, &local, met, seen),
+                Err(e) if is_changed_since(&e) => refused = Some(version),
+                Err(e) => {
+                    let e = anyhow::Error::new(e).context(format!("S3 PUT failed for key: {key}"));
+                    left_owed(&e);
+                    return Err(e);
+                }
+            }
         }
-        version.save(&path)?;
-        owed::confirm(&dir, OwedClass::VersionRecord, seen);
-        Ok(())
+        owed::mark_failed(&dir, OwedClass::VersionRecord);
+        Ok(VersionSent::KeptChanging)
+    }
+
+    /// PUT the version record `data` at `key` on the condition that the
+    /// bucket's is still `over`, or without one where the store can't check
+    /// it, saying so.
+    fn put_version_over(
+        &self,
+        id: &str,
+        key: &str,
+        data: &[u8],
+        over: &BucketVersion,
+    ) -> Result<(), S3Error> {
+        let unchecked = |why: &str| {
+            eprintln!(
+                "warning: cloud sync: {why}, so the upload of the version record of session \
+                 '{id}' couldn't check that the bucket's hadn't changed"
+            );
+        };
+        if over.exists && over.etag.is_none() {
+            // One that doesn't parse is written over because someone chose
+            // this host's side.
+            if over.record.is_some() {
+                unchecked("the bucket's answer names no ETag");
+            } else if !over.unparseable {
+                unchecked("the bucket lists the record but answers 404 for it");
+            }
+        } else {
+            match self.put_state_if(key, data, over.etag.as_deref()) {
+                Err(S3Error::HttpFailWithBody(501, _)) => {
+                    unchecked("the bucket doesn't support conditional writes");
+                }
+                sent => return sent.map(|_| ()),
+            }
+        }
+        self.bucket.put_object(key, data).map(|_| ())
     }
 
     /// Check versions before a write and count it: under the version lock,
@@ -5309,11 +5560,7 @@ impl CloudBackend {
         };
         // The bucket holds this host's own record at this version: a PUT
         // went through and the local save after it didn't.
-        if let Some(remote) = &remote {
-            if remote.version == local.version && remote.machine_id == local.machine_id {
-                local.last_sync_base = local.version;
-            }
-        }
+        local.recognize_own(remote.as_ref());
         match check_sync(&local, remote.as_ref()) {
             SyncCheck::Safe => {}
             SyncCheck::RemoteNewer | SyncCheck::Conflict { .. } => {
@@ -5330,7 +5577,8 @@ impl CloudBackend {
                         local.version,
                         remote.version,
                         &local.machine_id,
-                        &remote.machine_id
+                        &remote.machine_id,
+                        local.unread
                     )
                 );
             }
@@ -6196,7 +6444,12 @@ impl CloudBackend {
         if unsaved_increment {
             local.version += 1;
         }
-        let remote = self.read_remote_version(id)?;
+        let remote = self.fetch_remote_version(id)?;
+        // The bucket's record can be this host's own, from an earlier flush
+        // of this batch that got no answer. That is a conflict too: this
+        // flush would send the batch's keys again, and another host's value
+        // can be there by now with nothing to show for it, since every host
+        // sends its keys before its log.
         if let SyncCheck::Conflict {
             local_version,
             remote_version,
@@ -6210,7 +6463,8 @@ impl CloudBackend {
                     local_version,
                     remote_version,
                     &local_machine,
-                    &remote_machine
+                    &remote_machine,
+                    local.unread
                 )
             );
         }
@@ -6275,8 +6529,11 @@ impl CloudBackend {
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
             owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
         }
-        // Marked synced here only once the bucket took the record.
-        self.confirm_version(id)?;
+        // Marked synced here only once the bucket took the record. One that
+        // other hosts wrote on every try is all this batch still owes, so
+        // the batch is closed: pushed again, it would meet their number as a
+        // conflict with writes that are up.
+        let version_sent = self.send_version(id, false)?;
         let _ = in_parallel(&gone, |key| {
             if let Err(e) = self.delete_object(&ctx_key(key)) {
                 eprintln!(
@@ -6297,7 +6554,8 @@ impl CloudBackend {
         // flush pushes the batch again, which changes nothing, and retries.
         self.delete_object(&self.batch_marker_key(id))
             .with_context(|| format!("deleting the batch-open marker of '{}'", id))?;
-        journal.close(&lock)
+        journal.close(&lock)?;
+        self.synced_or_owed(id, version_sent)
     }
 
     /// Record a removal of `key` that isn't deferred in a batch that
@@ -6442,7 +6700,11 @@ impl CloudBackend {
         let remote = match self.fetch_remote_version(id) {
             Ok(remote) => remote,
             Err(e) if e.downcast_ref::<VersionUnparseable>().is_some() => {
-                eprintln!("warning: cloud sync: {e}; resolving from this host's version");
+                eprintln!(
+                    "warning: cloud sync: the bucket's version record {} doesn't parse, so its \
+                     version is unknown; resolving from this host's version",
+                    self.version_key(id)
+                );
                 None
             }
             Err(e) => {
@@ -6465,7 +6727,7 @@ impl CloudBackend {
                 self.force_pull_session(id)?;
                 new_version.save(&local_path)?;
                 // Upload the new version.json to S3 so both sides agree.
-                self.push_version(id)?;
+                self.confirm_chosen_version(id)?;
             }
             _ => unreachable!(), // Validated by caller.
         }
@@ -6845,7 +7107,7 @@ impl CloudBackend {
         // context keys and the manifest are already up by then.
         self.push_local_state_bytes(id)?;
 
-        self.push_version(id)?;
+        self.confirm_chosen_version(id)?;
 
         if !failed.is_empty() {
             let keys: Vec<String> = failed
@@ -10857,6 +11119,12 @@ fn is_precondition_failed(e: &S3Error) -> bool {
     matches!(e, S3Error::HttpFailWithBody(412, _))
 }
 
+/// Whether a conditional PUT was refused because the object isn't the one
+/// its condition names: 412, or 409 when another write of it was under way.
+fn is_changed_since(e: &S3Error) -> bool {
+    matches!(e, S3Error::HttpFailWithBody(409 | 412, _))
+}
+
 /// Whether the bucket answered a failed request with a throttle (429, or
 /// 503 `SlowDown`) or a failure on its side (500, 502, 504): it was
 /// reached, and asked again it may answer. The dashboard's reader classes
@@ -11759,6 +12027,8 @@ pub(crate) fn push_refusal_of(
 /// version is unknown, so nothing that would write over it is sent.
 #[derive(Debug)]
 pub(crate) struct VersionUnparseable {
+    /// The session's name.
+    session: String,
     /// The record's key.
     key: String,
 }
@@ -11767,8 +12037,10 @@ impl std::fmt::Display for VersionUnparseable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the bucket's version record {} doesn't parse, so its version is unknown",
-            self.key
+            "the bucket's version record {} doesn't parse, so its version is unknown and koto \
+             doesn't write over it; `koto session resolve {} --keep local` or `--keep remote` \
+             replaces it",
+            self.key, self.session
         )
     }
 }
@@ -11782,8 +12054,9 @@ impl std::error::Error for VersionUnparseable {}
 pub enum PushReason {
     /// No answer, a refused connection or a failed TLS handshake, a
     /// timeout, throttling or a 5xx; or a bucket that answered while its
-    /// copy of the state log changed under every try of the push
-    /// ([`STATE_PUT_TRIES`]).
+    /// copy of the state log or version record changed under every try of
+    /// the push ([`STATE_PUT_TRIES`], [`VERSION_PUT_TRIES`]), or whose
+    /// version record doesn't parse ([`VersionUnparseable`]).
     Unreachable,
     /// A 401 or 403: the credentials were refused.
     CredentialsRejected,
@@ -11842,7 +12115,8 @@ pub(crate) fn is_network_failure(e: &anyhow::Error) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushFailure {
     /// The bucket couldn't be reached, refused the credentials, or held a
-    /// copy of the state log that kept changing under the push.
+    /// copy of the state log or version record that kept changing under the
+    /// push, or a version record that doesn't parse.
     Owed {
         reason: PushReason,
         owed: Vec<crate::session::owed::OwedObject>,
@@ -12630,6 +12904,7 @@ mod tests {
             version,
             last_sync_base: 3,
             machine_id: "m".to_string(),
+            unread: false,
         };
         let owed_manifest = || {
             owed::owed(&dir)

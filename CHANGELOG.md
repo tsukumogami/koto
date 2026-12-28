@@ -1045,6 +1045,30 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A write that reaches the bucket late is no longer overwritten unseen
+  ([koto#1374](https://github.com/tsukumogami/koto/issues/1374)).** Under the
+  cloud backend, a write made with `--offline` or while the bucket couldn't be
+  reached went up later with the version number its host had counted before
+  other hosts wrote. The bucket's number stayed or fell, so another host that
+  hadn't read the write put its own over it with exit 0. The number now goes
+  past the bucket's, and that host gets a `session_conflict`. When other hosts
+  keep writing the version record at the same moment, koto counts again up to
+  four times, then exits 3 with `push_owed`, and the next push finishes it.
+  If another host wrote last and this host already had that host's log, a write
+  made offline or during an outage still goes up, and `koto session flush` can
+  exit 0, but this host's next online write or tick answers `session_conflict`
+  until `koto session resolve`. Reading the other host's values first doesn't
+  change that. The message says that another machine wrote and that the version
+  numbers don't tell which side is newer, and has the values copied before the
+  resolve. A host that hadn't read the other's writes gets the conflict about
+  the diverged logs at the flush, as before; the cloud sync guide now says what
+  each side of the resolve drops then. A host that works on a session alone
+  doesn't see either. After a lost answer, a host whose first write was counted
+  from the number in the bucket, and hasn't been sent yet, can meet one
+  conflict it didn't need. A flush no longer replaces a version record in the bucket that doesn't parse: it exits
+  3, and its message names `koto session resolve`, which does. Hosts with an
+  older koto still send their own number, so all machines that share a store
+  should be updated soon after each other.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

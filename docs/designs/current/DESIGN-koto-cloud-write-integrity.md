@@ -92,6 +92,9 @@ succeeds makes no more bucket requests than it does at v0.50.0.
   local data.
 - **No retries added.** A failing command makes at most the requests the
   succeeding one makes, plus the one retry the client library already does.
+  The exceptions are the uploads that go up on a condition, the state log and
+  the version record: when another host was faster, each reads again and tries
+  up to four times.
 - **One place, not thirty.** koto has many writing verbs. A check or a
   failure path that each verb must remember to call will be forgotten by the
   next verb added.
@@ -465,6 +468,59 @@ the log does. Rejected for this work because it needs an ETag stamp for a
 second object and a fallback for stores that answer 501; the lock removes
 the same-host race, and cross-host races still surface through the log's
 conditional PUT.
+
+*Since then (koto#1374):* the PUT is conditional after all. A write that was
+held back, offline or by an unreachable bucket, went up with the number this
+host had counted before other hosts wrote, so the bucket's version stayed or
+fell and the next host wrote over it without a conflict. `confirm_version`
+now reads the bucket's record, sends the number after it when that is higher
+than this host's own, and does so on `If-Match`. No stamp of the record is
+kept: an online write passes on the ETag its version check read, and a late
+one reads the record itself. A refused PUT counts anew, four times in all, and
+then the record stays owed. A store that answers 501 or names no ETag gets a
+plain PUT and a warning, and so does a record the bucket lists and answers 404
+for. A record that doesn't parse is left alone by every push;
+`koto session resolve` replaces it.
+
+Five more things differ from the text above. This host's own record in the
+bucket is raised too, since a write window counts only its first write and two
+writes could share a number. The raised number is saved here, with the base it
+had, before the PUT, so a lost answer leaves a number that this host's next add
+or remove can recognize. The flush of an open window recognizes no record of
+its own: it would send the window's keys again, over whatever another host put
+there meanwhile, so it ends in a `session conflict` as before.
+
+A refused PUT can have arrived: the S3 client repeats a failed request, and the
+repeat meets the record the first one stored. So a bucket record that is
+exactly what the refused try sent, number, base and machine, counts as sent.
+No other own record is recognized after a refusal. Saving a raised base for a
+PUT that then fails would let a window's next flush send its keys again.
+
+And the number sent becomes the base only when no other host's write turned
+up. Another host's record above the base, or any that turned up during a try,
+is one this host may not have read. The number goes up over it all the same,
+so the other host sees this write. The base stays below, and this host's
+`version.json` says `unread`, a field that never goes into the bucket and that
+an older koto drops. While it stands, every check of the version against a
+record in the bucket is a `session conflict`, whatever the two numbers say:
+the bucket's record can be this host's own by then. Only a `koto session
+resolve` that got its record up clears it.
+
+The state log can't take the place of that field. An add sends its key, then
+the record, then the log; a window's flush sends its keys, then the log, then
+the record. So another host's key and record can be in the bucket while the log
+there is still this host's, and a log that did arrive says nothing about a key
+sent without one. The price is a conflict for a host that did read the other's
+write before its own late one went up. A write sent at once meets the same
+conflict.
+
+All this is about a host that had the other's log when it wrote. One that
+hadn't has an event the bucket's log lacks, and the other way round, so its
+flush ends in the `session conflict` about the diverged logs and no version
+record goes up. An owed context key is still sent before any check, and the key
+list with it. So the other host's value of that key is replaced by then and its
+other keys can be off the list, and neither side of `koto session resolve`
+undoes that. It was so before this change.
 
 ### Decision 6: Removal order and checks that couldn't finish
 
@@ -977,8 +1033,9 @@ the bucket is therefore the ability to run commands on every host that
 attaches to its sessions. This design doesn't change that, and doesn't
 widen it: it pulls the same objects on the same occasions, plus the session
 directory it now creates on a fresh host. It is stated here because the pull
-paths are touched. The same trust covers `version.json`, whose PUT stays
-unconditional: a party that can write to the bucket can set it back. The
+paths are touched. The same trust covers `version.json`: its PUT is
+conditional since koto#1374, but that guards against another host's push, not
+against a party that can write to the bucket, which can still set it back. The
 parsers this design adds are one event type, read by the existing event
 deserializer, and the local owed record.
 
