@@ -730,9 +730,9 @@ These changes write no line:
 - `koto session replace`
 - a session, link or question this host pulled from the bucket or imported
 - the copy of a question's change taken back, when this host doesn't hold the
-  record that was taken back, or can't read it. koto doesn't ask the bucket for
-  it: the copy can be sent while other commands wait on the session's lock. The
-  change itself still has its line
+  record that was taken back, or can't read it. koto doesn't look for it in the
+  bucket. The change itself still has its line. A program that reads only the
+  session that got the copy learns of it at its next full read
 
 Neither does anything that isn't a change to a step, a session or a question: a
 judgment or another record that is no question, a context write or read, a

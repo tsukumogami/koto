@@ -1000,6 +1000,7 @@ fn a_copy_of_a_question_taken_back_on_another_host_leaves_no_line() {
         let out = h.ok_on(host, &taking_back(&id));
         let [own, copies] = reversals(h.s3.as_ref().unwrap(), &id);
         assert_eq!((own.len(), copies.len()), (1, 1), "{own:?} {copies:?}");
+        assert_eq!(h.session_file(host, "w", "").exists(), host == 1);
         let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
         let fields: Vec<String> = printed.as_object().unwrap().keys().cloned().collect();
         let result = json!([printed["status"], printed["session"], printed["id"], fields]);

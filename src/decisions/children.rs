@@ -472,9 +472,10 @@ enum Created {
 /// Put `bytes` at `target`, create-only: the one routine that puts a copy.
 /// The bytes must parse as the target's kind. A key already holding the
 /// same bytes counts as written; one holding different bytes sends the copy
-/// to the hash-suffixed key, also create-only. A copy it created gets the
-/// home wake file's line ([`super::question_line`]), so a held one, or a
-/// second put of the same bytes, gets none. `fence` runs after the put.
+/// to the hash-suffixed key, also create-only. A copy it created is told
+/// to [`super::question_line`], which writes the home wake file's line when
+/// it is about a question; a held one, or a second put of the same bytes,
+/// isn't. `fence` runs after the put.
 pub(crate) fn put_copy(
     backend: &Backend,
     target: &Target,
