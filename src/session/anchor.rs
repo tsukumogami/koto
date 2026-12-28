@@ -320,7 +320,8 @@ pub(crate) enum Before {
     /// There is no log of that name here.
     NotHere,
     /// The log can't be read, or not as far as the event that opened the
-    /// anchor: it isn't known whether one came before.
+    /// anchor, or that event names something that is no session name: it
+    /// isn't known which one came before, if any.
     Unknown,
     /// It succeeded none.
     First,
@@ -328,6 +329,8 @@ pub(crate) enum Before {
 }
 
 /// The anchor `anchor` succeeded, by the first `anchor_started` of its log.
+/// That is the event the anchor was created with, and no later one names a
+/// predecessor: only a continue appends one ([`open_locked`]).
 /// [`recorded_predecessor`] says `None` for a log that can't be read as
 /// well, where this one tells the two apart.
 pub(crate) fn before<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> Before {
@@ -349,9 +352,16 @@ pub(crate) fn before<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> Bef
         if event["type"] != ANCHOR_STARTED {
             continue;
         }
-        return match serde_json::from_value::<AnchorStarted>(event["payload"].clone()) {
-            Ok(started) => started.predecessor.map_or(Before::First, Before::After),
-            Err(_) => Before::Unknown,
+        let Ok(started) = serde_json::from_value::<AnchorStarted>(event["payload"].clone()) else {
+            return Before::Unknown;
+        };
+        return match started.predecessor {
+            None => Before::First,
+            // The caller builds a path from the name.
+            Some(name) if crate::discover::validate_workflow_name(&name).is_err() => {
+                Before::Unknown
+            }
+            Some(name) => Before::After(name),
         };
     }
     Before::Unknown

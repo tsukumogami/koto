@@ -867,14 +867,18 @@ fn what_came_before_an_anchor_is_unknown_when_its_log_cant_be_read() {
     assert_eq!(second.opened, Opened::Successor);
     let second = second.anchor;
     assert_eq!(before(&b, &first), Before::First);
-    assert_eq!(before(&b, &second), Before::After(first));
+    assert_eq!(before(&b, &second), Before::After(first.clone()));
     assert_eq!(before(&b, "anchor-none"), Before::NotHere);
 
     let path = state_path(&b, &second);
     let whole = std::fs::read_to_string(&path).unwrap();
     let (header, events) = whole.split_once('\n').unwrap();
     let cut = format!("{header}\n{}", &events[..40]);
-    for text in ["", header, cut.as_str()] {
+    // Nor is a name that would lead out of the sessions directory taken.
+    let named = format!("\"predecessor\":\"{first}\"");
+    let outside = whole.replace(&named, "\"predecessor\":\"../elsewhere\"");
+    assert_ne!(outside, whole);
+    for text in ["", header, cut.as_str(), outside.as_str()] {
         std::fs::write(&path, text).unwrap();
         assert_eq!(before(&b, &second), Before::Unknown, "{text}");
     }

@@ -851,6 +851,8 @@ fn a_log_that_cant_be_read_is_not_taken_for_the_first_anchors() {
 fn an_offline_command_under_an_anchor_sends_nothing() {
     let p = pair();
     let q = lane(&p);
+    assert_ok(&tick(&p.b, "lane", &p.child, &[ALWAYS]));
+    let compared = std::fs::read(stamp(&p.b, &p.child)).unwrap();
     p.s3.remove(&pointer(&p.b, &p.child, "lane"));
     let env = [("KOTO_ANCHOR", p.child.as_str()), ALWAYS];
 
@@ -860,6 +862,8 @@ fn an_offline_command_under_an_anchor_sends_nothing() {
     assert_ok(&out);
     assert!(told(&out).is_empty(), "{}", out.stderr);
     assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+    // It records no comparison: the record is still that of the tick before.
+    assert_eq!(std::fs::read(stamp(&p.b, &p.child)).unwrap(), compared);
 
     // Nothing is said either when the pointer isn't kept here.
     let mirror = p.b.home.join(".koto/sessions").join(&p.child);
@@ -925,14 +929,23 @@ fn a_tick_that_allows_a_store_mismatch_compares_nothing() {
     header["origin"]["store"]["bucket"] = "another-bucket".into();
     std::fs::write(&path, format!("{header}\n{events}")).unwrap();
 
+    // First with this home's copy of the session's own pointer, then without.
+    let mirror = p.b.home.join(".koto/sessions").join(&p.child);
+    let kept = mirror.join("ctx/koto/holds/lane");
     p.s3.clear_requests();
-    let out = p.b.run_env(
-        &[("KOTO_ANCHOR", &p.child), ALWAYS],
-        &["--allow-store-mismatch", "next", "lane", "--no-cleanup"],
-    );
-    assert_ok(&out);
-    assert_eq!(out.json()["store"]["exception"], "store_mismatch");
-    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+    for copy in [true, false] {
+        if !copy {
+            std::fs::remove_file(&kept).unwrap();
+        }
+        let out = p.b.run_env(
+            &[("KOTO_ANCHOR", &p.child), ALWAYS],
+            &["--allow-store-mismatch", "next", "lane", "--no-cleanup"],
+        );
+        assert_ok(&out);
+        assert_eq!(out.json()["store"]["exception"], "store_mismatch");
+        assert!(told(&out).is_empty(), "copy {copy}: {}", out.stderr);
+        assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+    }
     assert_ok(&tick(&p.b, "other", &p.child, &[]));
     assert!(p.s3.object(&lost).is_some());
 }
