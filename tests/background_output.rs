@@ -1,11 +1,16 @@
 //! What a background action delivers when a process its command left behind
 //! keeps the output pipe open (koto#1201).
 //!
-//! The runner waits a bounded time for each stream to end. When the wait runs
-//! out, the result holds what was read by then, redacted as text that may
-//! stop mid-value, and marks the stream as truncated.
+//! A process koto can end is ended once the command has exited. Its stream then
+//! ends, and is redacted as text that may stop mid-value, without a mark.
 //!
-//! Most of the tests call the runner's function in this process. This process
+//! For a process koto can't end, the runner waits a bounded time for each
+//! stream to end. When the wait runs out, the result holds what was read by
+//! then, redacted as text that may stop mid-value, and marks the stream as
+//! truncated. When such a process ends by itself before that, the stream has
+//! ended, and is redacted the same way without a mark.
+//!
+//! Many of the tests call the runner's function in this process. This process
 //! isn't a child subreaper, so on Linux too a process that left the command's
 //! group with `setsid` is out of the run's reach, as it is on macOS. The
 //! others go through the koto binary.
@@ -163,6 +168,127 @@ fn the_head_of_a_value_before_the_closing_line_break_is_masked_where_the_stream_
     assert!(!out.stderr_truncated, "stderr ended by itself: {out:?}");
 }
 
+/// A made-up credential, and a start of it that is long enough to be masked.
+const VALUE: &str = "made-up-value-0123";
+const START: &str = "made-up-value";
+
+/// Shell that runs `body` in a process the command leaves behind, in the
+/// command's own group, and waits until `body` has created the file `ready`.
+fn leave_behind(body: &str) -> String {
+    format!(
+        "( {body} ) & \
+         i=0; while [ ! -e ready ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; \
+         [ -e ready ] || exit 9; "
+    )
+}
+
+/// The end of a `leave_behind` body: say that it's ready, then only hold the
+/// streams.
+const THEN_HOLD: &str = ": > ready; exec sleep 40";
+
+#[test]
+fn the_start_of_a_value_is_masked_when_koto_ends_the_process_that_wrote_it() {
+    let _one = one_at_a_time();
+    for line_break in ["", "\\n"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let command = leave_behind(&format!(
+            "printf 'half {START}{line_break}'; \
+             printf 'also {START}{line_break}' >&2; {THEN_HOLD}"
+        ));
+
+        let (out, _) = run(&command, tmp.path(), &[("API_KEY", VALUE)]);
+
+        let end = if line_break.is_empty() { "" } else { "\n" };
+        assert_eq!(out.exit_code, 0, "got {out:?}");
+        assert_eq!(out.failure_kind, None);
+        assert_eq!(out.stdout.as_str(), format!("half [REDACTED:API_KEY]{end}"));
+        assert_eq!(out.stderr.as_str(), format!("also [REDACTED:API_KEY]{end}"));
+        assert!(!out.stdout_truncated && !out.stderr_truncated && !out.truncated);
+    }
+}
+
+/// Shell that leaves a process in a session of its own behind. It prints
+/// "half " and then `START`, holds the streams for 3 seconds and ends by
+/// itself, sooner than koto stops waiting for them.
+fn leave_escaped_for_a_while() -> String {
+    // perl makes the call because macOS has no `setsid` command.
+    leave_behind(&format!(
+        "exec perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' \
+         sh -c \"printf 'half {START}'; : > ready; exec sleep 3\""
+    ))
+}
+
+/// The run is in this process, so koto can't end the one left behind on either
+/// system: see the top of this file.
+#[test]
+fn the_start_of_a_value_is_masked_when_a_process_koto_cannot_end_held_the_stream() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let (out, _) = run(
+        &leave_escaped_for_a_while(),
+        tmp.path(),
+        &[("API_KEY", VALUE)],
+    );
+
+    assert_eq!(out.exit_code, 0, "got {out:?}");
+    assert_eq!(out.stdout.as_str(), "half [REDACTED:API_KEY]");
+    assert!(!out.truncated, "got {out:?}");
+}
+
+#[test]
+fn a_value_finished_on_term_is_masked_whole() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    let rest = VALUE.strip_prefix(START).unwrap();
+    let command = leave_behind(&format!(
+        "trap \"printf '%s end' '{rest}'; exit 0\" TERM; \
+         printf 'half {START}'; : > ready; while :; do sleep 0.05; done"
+    ));
+
+    let (out, _) = run(&command, tmp.path(), &[("API_KEY", VALUE)]);
+
+    assert_eq!(out.exit_code, 0, "got {out:?}");
+    assert_eq!(out.stdout.as_str(), "half [REDACTED:API_KEY] end");
+    assert!(!out.truncated, "got {out:?}");
+}
+
+/// The same characters are what a command meant to print when nothing it left
+/// behind could still write to that stream.
+#[test]
+fn the_start_of_a_value_stays_where_no_process_held_the_stream() {
+    let _one = one_at_a_time();
+    let print = format!("printf 'half {START}'; printf 'also {START}' >&2; exit 0");
+    let gave_up = leave_behind(&format!("exec >/dev/null 2>/dev/null; {THEN_HOLD}"));
+    for command in [print.clone(), format!("{gave_up}{print}")] {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let (out, _) = run(&command, tmp.path(), &[("API_KEY", VALUE)]);
+
+        assert_eq!(out.exit_code, 0, "got {out:?}");
+        assert_eq!(out.stdout.as_str(), format!("half {START}"));
+        assert_eq!(out.stderr.as_str(), format!("also {START}"));
+        assert!(!out.truncated, "got {out:?}");
+    }
+}
+
+#[test]
+fn only_the_stream_a_process_held_is_searched_for_the_start_of_a_value() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    let command = format!(
+        "{}printf 'half {START}'; printf 'also {START}' >&2; exit 0",
+        leave_behind(&format!("exec 2>/dev/null; {THEN_HOLD}"))
+    );
+
+    let (out, _) = run(&command, tmp.path(), &[("API_KEY", VALUE)]);
+
+    assert_eq!(out.exit_code, 0, "got {out:?}");
+    assert_eq!(out.stdout.as_str(), "half [REDACTED:API_KEY]");
+    assert_eq!(out.stderr.as_str(), format!("also {START}"));
+    assert!(!out.truncated, "got {out:?}");
+}
+
 /// 64 KiB is the most a stream can hold without being cut. It fills a Linux
 /// pipe and is four times the macOS default, so the command can only finish
 /// because the reader drains it.
@@ -189,6 +315,7 @@ const TEMPLATE: &str = r#"---
 name: background-output
 version: "1.0"
 initial_state: test
+pass_env: [MADE_UP]
 states:
   test:
     default_action:
@@ -217,7 +344,8 @@ fn koto(home: &Path) -> std::process::Command {
         .current_dir(home)
         .env("HOME", home)
         .env("KOTO_HOME", home.join("koto-root"))
-        .env("KOTO_SESSIONS_BASE", home.join("sessions"));
+        .env("KOTO_SESSIONS_BASE", home.join("sessions"))
+        .env("MADE_UP", VALUE);
     cmd
 }
 
@@ -250,34 +378,13 @@ fn find(dir: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Run a background action through koto in `home`. Its command prints
-/// `printed` and exits 0 while something outside the run holds its stdout.
-/// `extra` is more lines of the action. Returns the first tick's answer that
-/// isn't "running", which is the one that delivers the run.
-///
-/// On macOS the command leaves an escaped process behind. On Linux the runner
-/// is a child subreaper and would stop that process, so this process opens the
-/// command's stdout itself and holds it, which no signal to the run undoes.
-fn deliver_from_a_held_pipe(home: &Path, extra: &str) -> serde_json::Value {
+/// Start a session in `home` whose first tick runs `command` as a background
+/// action. `extra` is more lines of the action.
+fn start(home: &Path, command: &str, extra: &str) {
     std::fs::create_dir_all(home.join("sessions")).unwrap();
     std::fs::create_dir_all(home.join("koto-root")).unwrap();
-    let pid_file = home.join("escaped");
-    let _stop = (!cfg!(target_os = "linux")).then(|| StopEscaped(pid_file.clone()));
-    let held = home.join("held");
-    let command = if cfg!(target_os = "linux") {
-        // The shell's own pid, so the test can find its stdout.
-        format!(
-            "echo $$ > {pid}.new; mv {pid}.new {pid}; \
-             i=0; while [ ! -e {held} ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; \
-             echo printed; exit 0",
-            pid = pid_file.display(),
-            held = held.display(),
-        )
-    } else {
-        format!("{}echo printed; exit 0", leave_escaped(&pid_file, ""))
-    };
     let source = home.join("held-pipe.md");
-    let quoted = serde_json::to_string(&command).unwrap();
+    let quoted = serde_json::to_string(command).unwrap();
     std::fs::write(
         &source,
         TEMPLATE.replace("COMMAND", &quoted).replace("EXTRA", extra),
@@ -298,6 +405,48 @@ fn deliver_from_a_held_pipe(home: &Path, extra: &str) -> serde_json::Value {
         first["blocking_conditions"][0]["status"], "running",
         "got {first}"
     );
+}
+
+/// The first tick's answer that isn't "running", which is the one that
+/// delivers the run. Ticks answer "running" until the runner has written its
+/// result and gone.
+fn delivered(home: &Path) -> serde_json::Value {
+    let limit = Instant::now() + Duration::from_secs(30);
+    loop {
+        let tick = next(home);
+        if tick["blocking_conditions"][0]["status"] != "running" {
+            return tick;
+        }
+        assert!(Instant::now() < limit, "the run never ended: {tick}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Run a background action through koto in `home`. Its command prints
+/// `printed` and exits 0 while something outside the run holds its stdout.
+/// `extra` is more lines of the action. Returns the answer that delivers the
+/// run.
+///
+/// On macOS the command leaves an escaped process behind. On Linux the runner
+/// is a child subreaper and would stop that process, so this process opens the
+/// command's stdout itself and holds it, which no signal to the run undoes.
+fn deliver_from_a_held_pipe(home: &Path, extra: &str) -> serde_json::Value {
+    let pid_file = home.join("escaped");
+    let _stop = (!cfg!(target_os = "linux")).then(|| StopEscaped(pid_file.clone()));
+    let held = home.join("held");
+    let command = if cfg!(target_os = "linux") {
+        // The shell's own pid, so the test can find its stdout.
+        format!(
+            "echo $$ > {pid}.new; mv {pid}.new {pid}; \
+             i=0; while [ ! -e {held} ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done; \
+             echo printed; exit 0",
+            pid = pid_file.display(),
+            held = held.display(),
+        )
+    } else {
+        format!("{}echo printed; exit 0", leave_escaped(&pid_file, ""))
+    };
+    start(home, &command, extra);
     #[cfg(target_os = "linux")]
     let _stdout = {
         let limit = Instant::now() + Duration::from_secs(15);
@@ -314,16 +463,39 @@ fn deliver_from_a_held_pipe(home: &Path, extra: &str) -> serde_json::Value {
         stdout
     };
 
-    // Ticks answer "running" until the runner has written its result and gone.
-    let limit = Instant::now() + Duration::from_secs(30);
-    loop {
-        let tick = next(home);
-        if tick["blocking_conditions"][0]["status"] != "running" {
-            return tick;
+    delivered(home)
+}
+
+/// Run `script` as a background action that captures its stdout. The script
+/// is a file of its own, so its text is in neither the template nor the
+/// session.
+fn capture_from(home: &Path, script: &str) -> serde_json::Value {
+    let file = home.join("body.sh");
+    std::fs::write(&file, format!("cd {}\n{script}", home.display())).unwrap();
+    start(
+        home,
+        &format!("sh {}", file.display()),
+        "      capture_stdout_as: CAUGHT\n",
+    );
+    delivered(home)
+}
+
+/// Every file under `dir` that holds `text`.
+fn files_with(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(files_with(&path, text));
+        } else if std::fs::read(&path)
+            .unwrap_or_default()
+            .windows(text.len())
+            .any(|w| w == text.as_bytes())
+        {
+            found.push(path);
         }
-        assert!(Instant::now() < limit, "the run never ended: {tick}");
-        std::thread::sleep(Duration::from_millis(200));
     }
+    found
 }
 
 /// The whole way: the tick after the run delivers the kept output, with
@@ -376,4 +548,69 @@ fn a_capture_from_a_held_pipe_is_refused() {
         output["capture_error"]["case"], "disallowed_character",
         "got {answer}"
     );
+}
+
+/// koto can't tell whether the process it ended had more to write. Masking the
+/// end of the text may therefore also reach a complete text that happens to end
+/// with the start of a known value, and its capture is refused like the first.
+#[test]
+fn a_capture_that_ends_in_the_start_of_a_value_is_refused_when_koto_ends_the_process() {
+    let _one = one_at_a_time();
+    let unfinished = leave_behind(&format!("printf 'half {START}'; {THEN_HOLD}"));
+    let complete = format!("{}printf 'half {START}'", leave_behind(THEN_HOLD));
+    for script in [unfinished, complete] {
+        let tmp = tempfile::tempdir().unwrap();
+
+        assert_capture_refused(tmp.path(), &script);
+    }
+}
+
+/// A process in a session of its own that held the stream when the command
+/// exited counts too. koto ends it on Linux. On macOS koto can't, and it ends
+/// by itself.
+#[test]
+fn a_process_that_left_the_group_and_held_the_stream_counts_too() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+
+    assert_capture_refused(tmp.path(), &leave_escaped_for_a_while());
+}
+
+/// Run `script`, whose stdout is "half " and then `START`, and check that its
+/// capture is refused and that `START` is in no answer and no file koto keeps.
+fn assert_capture_refused(home: &Path, script: &str) {
+    let answer = capture_from(home, script);
+
+    assert_eq!(answer["state"], "test", "got {answer}");
+    let output = &answer["blocking_conditions"][0]["output"];
+    assert_eq!(output["failure_kind"], "capture_failed", "got {answer}");
+    assert_eq!(output["capture_error"]["case"], "redacted", "got {answer}");
+    assert_eq!(output["capture_error"]["source"], "MADE_UP");
+    assert_eq!(output["stdout"], "half [REDACTED:MADE_UP]", "got {answer}");
+    assert_eq!(output["truncated"], false, "got {answer}");
+    assert!(!answer.to_string().contains(START), "got {answer}");
+    for kept in ["sessions", "koto-root"] {
+        let files = files_with(&home.join(kept), START);
+        assert!(files.is_empty(), "the start is in {files:?}");
+    }
+}
+
+#[test]
+fn a_capture_that_does_not_end_in_the_start_of_a_value_is_delivered() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    let script = format!("{}printf 'all of it'", leave_behind(THEN_HOLD));
+
+    let answer = capture_from(tmp.path(), &script);
+
+    assert_eq!(answer["state"], "done", "got {answer}");
+    let log = find(&tmp.path().join("sessions"), "koto-held-pipe.state.jsonl").unwrap();
+    let ran: serde_json::Value = std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["type"] == "default_action_executed")
+        .expect("the action's event");
+    assert_eq!(ran["payload"]["stdout"], "all of it", "got {ran}");
+    assert_eq!(ran["payload"]["truncated"], false, "got {ran}");
 }
