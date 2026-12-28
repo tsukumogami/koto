@@ -358,7 +358,7 @@ fn compare(
         if Instant::now() >= until {
             return Some(format!("it stopped after {} seconds", TIME_LIMIT.as_secs()));
         }
-        match anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until) {
+        match anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, Some(until)) {
             Ok(_) => None,
             Err(e) if anchor::bucket_refused(&e) => Some(format!("{e:#}")),
             // The bucket has it, and that is all a read elsewhere needs.

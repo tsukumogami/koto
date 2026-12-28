@@ -2219,8 +2219,10 @@ impl CloudBackend {
     /// two workspaces sharing an anchor name keep their pointers apart. A
     /// header that records none was written by an older koto, and this
     /// directory's prefix stands in. Fails unless the bucket confirms the
-    /// write by `until`, when koto stops waiting for it; a failure of the
-    /// bucket's is a [`PointerRefused`](crate::session::anchor::PointerRefused).
+    /// write by `until`, when koto stops waiting for it, or with no `until`
+    /// within [`POINTER_WAIT`](crate::session::anchor::POINTER_WAIT) of
+    /// knowing `Ap`; a failure of the bucket's, a lookup of `Ap` that failed
+    /// included, is a [`PointerRefused`](crate::session::anchor::PointerRefused).
     /// The key is built from checked parts only. The object sits outside the
     /// anchor's manifest, as the pin record does, so no sync copies it back
     /// or counts it as context.
@@ -2229,9 +2231,9 @@ impl CloudBackend {
         anchor: &str,
         workflow: &str,
         body: &[u8],
-        until: std::time::Instant,
+        until: Option<std::time::Instant>,
     ) -> anyhow::Result<()> {
-        use crate::session::anchor::PointerRefused;
+        use crate::session::anchor::{PointerRefused, POINTER_WAIT};
         use crate::session::continues_bucket::is_workspace_prefix;
         use crate::session::validate::validate_session_id;
 
@@ -2245,8 +2247,21 @@ impl CloudBackend {
         }
         // Not cut short at `until`: a lookup that ran out of time is
         // remembered, and the activity event a tick writes next would then
-        // go under this directory's prefix.
-        let anchor_prefix = self.home(anchor);
+        // go under this directory's prefix. One that failed leaves the
+        // pointer owed, since no read would find it under a prefix that is
+        // only a guess.
+        let anchor_prefix =
+            match self.home_within(anchor, std::time::Duration::MAX, std::time::Duration::MAX) {
+                Ok(Some((prefix, _))) => prefix,
+                // Two copies, neither known to be the anchor's.
+                Ok(None) => self.prefix.clone(),
+                Err(e) => {
+                    return Err(
+                        PointerRefused::new(&format!("looking up the anchor failed: {e}")).into(),
+                    )
+                }
+            };
+        let until = until.unwrap_or_else(|| std::time::Instant::now() + POINTER_WAIT);
         let workflow_prefix = crate::session::anchor::recorded_prefix(&self.local, workflow)
             .unwrap_or_else(|| self.prefix.clone());
         anyhow::ensure!(

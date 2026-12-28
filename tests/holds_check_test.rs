@@ -939,25 +939,99 @@ fn an_offline_command_under_an_anchor_compares_nothing() {
     assert!(listed(&p, &q));
 }
 
+/// Make the anchor in `p.b` one that records no prefix and was opened one
+/// folder up, so that its place in the bucket takes a lookup. The first
+/// listing of it, whose prefix this returns, finds nothing, and the second
+/// finds the anchor.
+fn anchor_to_look_up(p: &Pair) -> String {
+    let log = stamp(&p.b, &p.child).with_file_name(format!("koto-{}.state.jsonl", p.child));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let (header, events) = text.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    let above = p.b.ws.parent().unwrap();
+    header["execution_dir"] = above.to_str().unwrap().into();
+    header["origin"]["anchor"] = above.to_str().unwrap().into();
+    let store = header["origin"]["store"].as_object_mut().unwrap();
+    assert!(store.remove("prefix").is_some());
+    std::fs::write(&log, format!("{header}\n{events}")).unwrap();
+    format!("{}/{}/", workspace_prefix(above), p.child)
+}
+
+/// The lookup of the anchor takes longer than the 5 seconds a pointer has.
+/// These start after it, so the pointer goes up all the same, at `koto init`
+/// and at a tick.
+#[test]
+fn a_slow_lookup_of_the_anchor_leaves_the_pointer_its_own_time() {
+    let p = pair();
+    let template = template(&p.b);
+    let lookup = anchor_to_look_up(&p);
+    let slow = Duration::from_secs(6);
+
+    p.s3.clear_requests();
+    p.s3.hold("LIST", &lookup, slow);
+    let started = Instant::now();
+    let out = init(&p.b, "lane", &p.child, &[]);
+    let took = started.elapsed();
+    assert_ok(&out);
+    assert!(took >= slow, "it took {took:?}, so nothing was held");
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
+    assert!(out.json()["pointer_owed"].is_null(), "{}", out.stdout);
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+
+    // One created offline has no pointer yet, so its first tick writes it.
+    assert_ok(&p.b.run_env(
+        &[("KOTO_ANCHOR", &p.child)],
+        &["--offline", "init", "later", "--template", &template],
+    ));
+    let key = pointer(&p.b, &p.child, "later");
+    assert!(p.s3.object(&key).is_none());
+    p.s3.hold("LIST", &lookup, slow);
+    let started = Instant::now();
+    let out = tick(&p.b, "later", &p.child, &[]);
+    let took = started.elapsed();
+    assert_ok(&out);
+    assert!(took >= slow, "it took {took:?}, so nothing was held");
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
+    assert!(p.s3.object(&key).is_some(), "{}", out.stderr);
+}
+
+/// The lookup of the anchor fails, so koto doesn't know where the pointer
+/// goes. It isn't sent anywhere, the answer names it, and the next tick
+/// whose lookup succeeds writes it.
+#[test]
+fn a_failed_lookup_of_the_anchor_leaves_the_pointer_owed() {
+    let p = pair();
+    let lookup = anchor_to_look_up(&p);
+    p.s3.clear_requests();
+    p.s3.fail("LIST", &lookup, 403);
+    let out = init(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    let owed = &out.json()["pointer_owed"];
+    assert_eq!(owed["anchor"], p.child.as_str(), "{}", out.stdout);
+    let reason = owed["reason"].as_str().unwrap();
+    assert!(reason.contains("looking up the anchor failed"), "{reason}");
+    let sent: Vec<String> =
+        p.s3.requests()
+            .into_iter()
+            .filter(|r| r.method == "PUT" && r.key.contains("/koto/holds/"))
+            .map(|r| r.key)
+            .collect();
+    assert!(sent.is_empty(), "{sent:?}");
+
+    p.s3.clear_faults();
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+}
+
 /// The pointer of a session created offline is missing, so the answer names
-/// it, and the next ordinary tick writes it. The anchor here records no
-/// prefix and was opened one folder up, so its place in the bucket would take
-/// a lookup. None is made: the one request is the listing of the new
+/// it, and the next ordinary tick writes it. The anchor here would take a
+/// lookup. None is made: the one request is the listing of the new
 /// session's own folder.
 #[test]
 fn an_offline_init_names_its_pointer_as_owed_and_looks_up_no_anchor() {
     let p = pair();
     let template = template(&p.b);
-    let log = stamp(&p.b, &p.child).with_file_name(format!("koto-{}.state.jsonl", p.child));
-    let text = std::fs::read_to_string(&log).unwrap();
-    let (header, events) = text.split_once('\n').unwrap();
-    let mut header: Value = serde_json::from_str(header).unwrap();
-    let above = p.b.ws.parent().unwrap().to_str().unwrap();
-    header["execution_dir"] = above.into();
-    header["origin"]["anchor"] = above.into();
-    let store = header["origin"]["store"].as_object_mut().unwrap();
-    assert!(store.remove("prefix").is_some());
-    std::fs::write(&log, format!("{header}\n{events}")).unwrap();
+    anchor_to_look_up(&p);
     p.s3.clear_requests();
     let out = p.b.run_env(
         &[("KOTO_ANCHOR", &p.child)],
@@ -1122,13 +1196,15 @@ fn an_anchor_whose_comparison_fails_doesnt_keep_the_one_before_it_waiting() {
     p.s3.clear_faults();
     assert!(!listed(&p, &q));
 
-    p.s3.fail("LIST", &holds_root(&p.b, &successor), 403);
+    // An answer that isn't a listing: after a refusal the client waits a
+    // second and asks again, which leaves the closed one little time.
+    p.s3.garble_listing(&holds_root(&p.b, &successor));
     let out = tick(&p.b, "later-run", &successor, &[ALWAYS]);
     assert_ok(&out);
     assert_eq!(told(&out).len(), 1, "{}", out.stderr);
     assert!(told(&out)[0].contains(&format!("'{successor}'")));
     assert!(!told(&out)[0].contains("such anchors"), "{}", out.stderr);
-    assert!(listed(&p, &q));
+    assert!(listed(&p, &q), "not compared: {}", out.stderr);
 }
 
 /// Two comparisons of one command fail, those of the live anchor and of the

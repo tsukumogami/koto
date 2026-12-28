@@ -2383,10 +2383,12 @@ pub enum PointerWrite {
 }
 
 /// The bucket doesn't have a holds pointer yet: it refused the pointer or
-/// didn't answer in time, or `--offline` was given and nothing was sent. A
-/// write that fails any other way fails the same way again: for good when the
-/// session has no session id, and until somebody repairs it when this home's
-/// holds directory can't be used, a symlink for example.
+/// didn't answer in time, koto couldn't look up where it goes, or `--offline`
+/// was given and nothing was sent. Most writes that fail any other way fail
+/// the same way again: for good when the session has no session id, and until
+/// somebody repairs it when this home's holds directory can't be used, a
+/// symlink for example. A [`PointerSent`] one needs no second write to the
+/// bucket.
 #[derive(Debug)]
 pub(crate) struct PointerRefused(String);
 
@@ -2484,27 +2486,28 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let until = std::time::Instant::now() + POINTER_WAIT;
-    write_holds_pointer(store, anchor, workflow, session_id, until)
+    write_holds_pointer(store, anchor, workflow, session_id, None)
 }
 
-/// How long koto waits for the bucket to take one holds pointer. The
-/// command that writes it has other work, and a pointer that didn't go up
-/// is written again later.
+/// How long koto waits for the bucket to take one holds pointer, once it
+/// knows where the pointer goes. The command that writes it has other work,
+/// and a pointer that didn't go up is written again later.
 pub const POINTER_WAIT: Duration = Duration::from_secs(5);
 
 /// Write the pointer [`ensure_holds_pointer`] describes without looking for
 /// one first: to the bucket, on the cloud backend, by `until`, and then
-/// here. A copy already here stays as it is ([`PointerWrite::Lost`]). A
-/// pointer written again keeps its time ([`held_since`]). A failure after the
-/// bucket took it is a [`PointerSent`]. The names and the session id are the
-/// caller's to check.
+/// here. With no `until` the bucket has [`POINTER_WAIT`] to take it, which
+/// starts after the lookup an anchor may need that records no prefix. A copy
+/// already here stays as it is ([`PointerWrite::Lost`]). A pointer written
+/// again keeps its time ([`held_since`]). A failure after the bucket took it
+/// is a [`PointerSent`]. The names and the session id are the caller's to
+/// check.
 pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     store: &S,
     anchor: &str,
     workflow: &str,
     session_id: &str,
-    until: std::time::Instant,
+    until: Option<std::time::Instant>,
 ) -> anyhow::Result<PointerWrite> {
     let base = base_dir(store);
     let at = held_since(&base, anchor, workflow, session_id).unwrap_or_else(now_iso8601);

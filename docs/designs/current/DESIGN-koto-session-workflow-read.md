@@ -124,8 +124,10 @@ family's other entry points take from it (R12 to R15, R18).
   existence check, under the live anchor of the hold; one that finds it
   absent adds at most one write there.
 - **D2. Write only where koto already writes a workflow (R16, R23).** The
-  record is written by `koto init` and `koto next`, never by the read, by
-  `koto session anchor open` or by the session-start hook. It must sit
+  record is written by `koto init` and `koto next`, never by the read or by
+  the session-start hook itself. On the cloud backend a tick and
+  `koto session anchor open` also write again the records the bucket is
+  missing, once the open has printed its answer. It must sit
   outside `koto/links/` so retention and `hierarchy` never read it as an
   edge, and it must not land in the anchor's event log, where
   `record_activity`'s throttle reads the last event of any type and would
@@ -207,8 +209,9 @@ a later anchor of its family; then it is that later anchor. So:
   lists a workflow first held there, and its `complete` stays honest.
 
 Once `hold()` has made sure of its held-by links and picked the live anchor
-A, it stats `<sessions>/<A>/ctx/koto/holds/<W>` and, when it's missing,
-writes it, body
+A (on the cloud backend `koto init` writes the pointer before its links, so
+that its answer can name one the bucket refused), it stats
+`<sessions>/<A>/ctx/koto/holds/<W>` and, when it's missing, writes it, body
 `{"v":1,"holder_session_id":"<W's session_id>","at":"<RFC 3339 ms>"}`. On
 the cloud backend the key is `<Ap>/<A>/ctx/koto/holds/<Wp>/<W>`, written by
 the same checked cross-prefix PUT the forward-read design uses for its
@@ -235,7 +238,7 @@ It wins on every driver at once. The read lists one directory per anchor
 (D1); a tick with the pointer present adds one `stat`, under the live
 anchor, and no write, and one without it adds one write (R22); the write
 lands only in an anchor that already receives the tick's activity event
-(D2); the write happens only in
+(D2); the first write happens only in
 `init` and `next` (D2); and because the check runs on every tick, a
 workflow held before the release picks the pointer up on its next tick with
 no migration (R16, R17).
@@ -697,6 +700,8 @@ writes (koto, inside calls the agent already makes)
         anchor_activity                         (unchanged)
   koto session anchor open (new | successor) -> header gains
       "holds_recorded": true                    (no extra write)
+  koto next | koto session anchor open, cloud -> when due, list
+      <Lp>/<L>/ctx/koto/holds/ and PUT the pointers it lacks
 
 reads
   koto session workflows --harness-session <ID> --+

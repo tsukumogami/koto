@@ -21,7 +21,7 @@
 //!   removes it.
 //! - `cloud-holds-check.json`: in an anchor's directory, when this host last
 //!   compared the sessions the anchor holds with the holds pointers in the
-//!   bucket, and whether that comparison settled every one of them
+//!   bucket, and whether every pointer koto can write was there at the end
 //!   ([`crate::session::holds_check`]).
 //! - `cloud-holds-earlier.json`: in an anchor's directory, the anchors before
 //!   it whose holds pointers this host still has to compare. An empty list
@@ -505,7 +505,9 @@ struct HoldsCheck {
     bucket: String,
     /// When it ended, in milliseconds since the Unix epoch.
     checked_at_ms: u64,
-    /// Whether every session the anchor holds had its pointer at the end.
+    /// Whether every pointer koto can write was there at the end. It says
+    /// nothing about a session koto passes over, such as one whose header
+    /// can't be read or records no prefix.
     complete: bool,
 }
 
