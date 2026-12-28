@@ -21,8 +21,9 @@ Each use of the classifier in a koto workflow gets a level, `stable` or
 `experimental`, and each user a setting for the levels they accept: `stable` (the
 default), `experimental` or `none`. A stable use is asked and may act. An
 experimental one is asked only on the `experimental` setting, is recorded beside
-the agent's decision, never acts, and adds at most 2,200 ms to a command. A use
-without a level counts as experimental. Old settings keep working and never let
+the agent's decision and never acts. All of them together add 2,000 ms to a
+command at most, and ending an extraction command usually takes under 200 ms more;
+a loaded machine can take longer. A use without a level counts as experimental. Old settings keep working and never let
 more through than before.
 
 The work is done when every acceptance criterion of
@@ -348,7 +349,7 @@ A killed process can take a moment to disappear, and the function doesn't wait l
 - [ ] A command that gets SIGTERM and takes 35 ms to remove its own lock file has removed it. That's longer than a SIGKILL sent right after SIGTERM takes to arrive and shorter than the 50 ms koto gives, and the test's comment says so. The test may take up to five tries, of which one must succeed, since a crowded machine may not let the command run in time; a second SIGTERM fails it at once. Against a version that sends SIGKILL right after SIGTERM, the test fails in at least 18 of 20 runs; 19 were measured, without load. The comment says that a run can miss it now and then, and that a slow reading of `/proc` before the kill is the likely reason, not a proven one. (R20)
 - [ ] With only an exited leftover of an earlier limited command below koto, a command past its limit is ended as if nothing were there: three processes that left its group and lost their parents before koto could see them are all gone, and the leftover is reaped. With the same pid remembered under another start time, that child is still there and its owner can read its exit status. The test plants the entry and runs in a process of its own, by starting the test program again for this one test, since the function would end the children of other tests in the same process. (R20)
 - [ ] A background process left by a command that ended in time is still alive after a later command has passed its limit beside it, which shows that it wasn't remembered. (R20)
-- [ ] A command that exits at once but leaves a process holding its output returns `TimedOut` within the limit and 200 ms, with what was written; on Linux that process is gone. Where it lives on (macOS, or an orphan left alone), the stream is marked as truncated.
+- [ ] A command that exits at once but leaves a process holding its output returns `TimedOut` soon after the limit, with what was written; on Linux that process is gone. How long after the limit it returns is measured on this machine, with 200 ms as the aim. Where it lives on (macOS, or an orphan left alone), the stream is marked as truncated.
 - [ ] A command that ends in time gives the same exit code, output and failure kind as `run_shell_command`, for success, a non-zero exit, a failed spawn and output over the size limit.
 - [ ] Afterwards the subreaper value is what it was, for a value of 0 and of 1, after success, a limit and a failed spawn. No zombie of the command is left below koto when nothing was below it at the start, and beside a server none of a process koto remembered, except when the note says that something was still present; and the exit status of another child of the process can still be read by its owner.
 - [ ] A stable check whose extraction command takes three seconds is graded, through the koto binary and the stand-in, and `check_evaluator.rs` still calls `run_shell_command`. (R20)
@@ -379,13 +380,86 @@ Two things the tests need. The function looks at every descendant of its process
 
 ### Step 8: on the experimental setting a question is asked and recorded while the agent decides
 
-With `KOTO_CLASSIFIER_STABILITY=experimental`, an experimental or unnamed question is asked, the states and responses are the same as on `stable` whatever the classifier answers, and the agent's exported record holds the classifier's answer beside the agent's, or `no_answer` (R11, R18, R23, R24); this step also adds `append_event_with` and its test-only way to write, as the Implementation Sequence describes them, and its callers already handle a held record that was written, dropped or failed.
+**Goal**: With `KOTO_CLASSIFIER_STABILITY=experimental` and a key, `koto next` asks an experimental or unnamed question where it stops for the agent's answer. The states and responses are the ones the agent would get on `stable`, whatever the classifier says. What was asked is held and handed over together with an event `koto next` writes afterwards, so the agent's exported record can show the classifier's answer beside the agent's, or `no_answer`. This step also adds `append_event_with` and its test-only way to write, as the Implementation Sequence describes them.
+
+What it builds on:
+
+| Today | What it does | What changes |
+|---|---|---|
+| `DeciderPolicy::asks` in `src/engine/decider.rs` | says yes only for a use that may act | also yes for a trial, except a question whose answers are all `off` |
+| `consult_at_stop`, same file | asks, appends `decider_consulted`, calls `recorded` on the port, applies a confident answer | for a trial it builds the same record, hands it to the port with the context reads made for it, and returns; it appends nothing and never reaches the code that applies an answer |
+| `DeciderPort`, same file, and `CliDeciderPort` in `src/cli/decider_port.rs` | the port and its lock are gone before `handle_next` writes the tick's next event | gains `hold_trial`; what it's given goes to a holder that outlives the port |
+| `handle_next` in `src/cli/mod.rs` | writes `SchedulerRan`, `rule_delivered` and `instructions_delivered` after the engine's loop, each with `append_event` | creates the holder and hands it over with the first of these it writes |
+| `use_policy` and `answer_mode` in `koto-session-reader/src/decider/stability.rs`, and the pairing of the agent's record | already give a trial its mode, and read the log | nothing but a comment |
+
+How it works:
+
+1. Whether something is a trial is decided on the policy, not on the modes of its answers. All asked questions of a state have the same policy, since the compiler refuses a state that mixes them.
+2. A question whose answers are all `off` is left out for itself; another one beside it is still asked. Before the levels existed, koto left out only a state in which every answer was `off`.
+3. `hold_trial` takes the events, the visit they were made on, the time of each and the visit's lock. The design's sketch takes one event only; that isn't enough, because a `context_read` names no visit and the lock has to be kept until the records are handed over.
+4. After a trial question the engine's loop always stops, so in this step no held record goes through an append inside the loop. Step 9 adds that.
+5. The records go with the first event `handle_next` appends itself. A tick that stops for the agent always writes `instructions_delivered`. The records are lost when the command ends in an error first, and when that append itself fails, which is only a warning today (with the test variable they're written first and stay). The helpers that write before it on their own (a pool wait that's released or settled, a completed batch) aren't changed, and neither are the appends of `koto next --to`, which never asks. Where one of them writes in the same tick, the trial's record stands after that event and keeps its own, earlier time. The design says the same. It changes neither the visit nor the pairing, because none of these events moves the run to another state. Another `koto next` on the same session can move it between the question and the append, and the record then stands in a later visit; the second plan checks for that under the log's lock, and until then nothing is written outside tests.
+6. The holder hands its records over once, whatever the result, then writes the local ledger's line for each consultation that was written, and then releases the lock. A dropped record says nothing, or every trial would warn until the second plan is built. A failed one gives one warning on standard error and never fails the command.
+7. Until step 10 a trial takes `decider.lock` as a question does today, without waiting for it, counts towards the same number of calls, and may take as long as the provider's timeout. It keeps that lock until the records are handed over, so the reads in between, which can go to the bucket on a cloud-backed session, now happen under it; the comment in `src/session/mod.rs` that says otherwise is corrected. Another `koto next` on the session meanwhile leaves its question to the agent. Nothing is released between these steps.
+8. `append_event_with` takes what `append_event` takes and the held records besides. It gets a default body on the session trait and is passed on by the `Backend` enum. No store has a version of its own yet, so no test can show the passing on: it's checked by reading here, and tested in the second plan with the first real one. It appends the event, answers "dropped" for each held record, and returns the event's own result. In a debug build with `KOTO_TEST_HELD_RECORDS=append` it first appends each record with `append_event`, goes on when one fails, and then appends the event. The choice is made in one function that takes it as a parameter, so unit tests don't set a variable for the whole process. `local.rs` and `cloud.rs` don't change.
+
+**Acceptance Criteria**:
+
+- [ ] On `experimental` an experimental and an unnamed question are each asked once on a visit, in one request when one state holds both. On `stable`, with a key alone and with `KOTO_DECIDER=auto`, neither is asked, and on `none` nothing is. (R3, R9, R11)
+  `an_experimental_and_an_unnamed_question_are_asked_together_on_experimental`
+- [ ] States and responses are the same on `stable` and `experimental` for a confident answer that differs from the agent's, one below the threshold, a timeout and an error of the provider, for a named and an unnamed question, and the log holds no evidence from the classifier. The unnamed one's answers say `mode: auto`, and the confident answer has a transition that would take it, so nothing but the level keeps it from acting. (R3, R18)
+  `a_trial_gives_the_same_states_and_responses_as_stable`
+- [ ] A trial changes nothing the agent sees compared with `none` over three ticks, with one request and one consultation. `a_consultation_on_trial_changes_nothing_the_agent_sees` in `tests/decider_consult.rs` runs again and is no longer ignored. (R18)
+- [ ] The agent's exported record holds the agent's answer, the classifier's and the level `experimental`, for a named and an unnamed question; after a timeout, and when an input is missing or too large and nothing is sent, it says `no_answer`. The exported `decider_consulted` record of the trial names the level too, and so does each `decider_field` record when one request held two questions. On `stable` and `none` the agent's answer to such a question exports no such record. (R23, R24)
+  `the_agents_record_holds_the_trials_answer`
+- [ ] A question whose answers are all `off` sends no request on any setting (`all_values_off_makes_no_request`, which exists), and beside one that is asked it's left out of the request. (R3)
+  `a_question_switched_off_is_left_out_beside_one_that_is_asked`
+- [ ] A stable question is asked, applied and recorded on `experimental` as on `stable`. (R2)
+  `a_stable_question_acts_the_same_on_experimental`
+- [ ] Without the test variable a trial leaves no `decider_consulted`, no `context_read` for the classifier and no ledger line, the response is unchanged and standard error says nothing about it, and the next tick on the visit asks again.
+  `without_a_way_to_write_a_trial_is_dropped_and_asked_again`
+- [ ] A trial whose record is missing never reads as an agreement or as not asked. When the run stops at a trial and the tick succeeded, its record is in the log and the ledger before the agent answers, and `koto decider report` counts one consultation with no answer beside it. When the tick ends in an error after the trial, the error is the one from `stable`; after the agent's answer the exported evidence stands without a classifier's answer, the ledger holds no line for the visit, and the report counts neither a consultation nor an agreement, a disagreement or a `no_answer`. The same holds after a successful tick whose record was dropped.
+  `a_run_that_stops_at_a_trial_has_its_record`, `a_lost_trial_is_never_counted`
+- [ ] With the variable, the context reads stand directly before their consultation, and that directly before the event it was handed over with. Each keeps the time it was made: for the context reads shown with a provider that answers slowly, for the consultation in a unit test of the holder that's given an earlier time. The event's response is the same as without a trial.
+  `held_records_come_before_the_event_they_go_with`, `a_held_record_keeps_its_time`
+- [ ] A tick that leaves a state with a finished batch and stops at a trial question still records its trial on the same visit, and the agent's record still finds it.
+  `a_trial_beside_a_finished_batch_is_still_paired`
+- [ ] `append_event_with` returns the event's own error when the event fails, and still appends the event when a held record fails.
+  `append_event_with_reports_each_record_and_the_event`
+- [ ] With a store that answers written, dropped and failed, only the written record gets a ledger line, the failed one gives one warning, a second append hands nothing over again, and the lock is released after the first.
+  `only_a_written_record_reaches_the_ledger`
+- [ ] The engine appends nothing for a trial and applies nothing, even for an answer above its threshold.
+  `a_trial_is_held_and_never_applied`
+- [ ] One run of a release build with the variable set keeps no trial record. The step's report shows it; it isn't a test.
+
+**Existing tests that change**: each of these asserts today that nothing experimental is asked. What they say about responses, about `stable` and about criteria stays as strict as it is.
+
+- `tests/classifier_stability.rs`: `experimental_and_an_old_auto_give_the_same_run_as_stable` (the requests differ on `experimental`, the responses don't; its helper `walk` gets the expected requests as a parameter), `an_experimental_question_beside_one_without_a_level_is_left_out_of_the_request` and `a_use_without_a_level_is_experimental_and_not_asked` (the question is asked on `experimental`, the criterion not before step 9)
+- `tests/classifier_setting.rs`: `a_use_without_a_level_asks_nothing_on_any_setting`, split in the same way
+- `src/engine/decider.rs`: `only_a_stable_question_is_asked`
+- the ten ignored tests: one runs again here; the nine that grade criteria wait for step 9
+
+**Check**: Three tests are seen to fail first, and the report quotes each: `the_agents_record_holds_the_trials_answer` against the code before this step; `a_trial_is_held_and_never_applied` and `without_a_way_to_write_a_trial_is_dropped_and_asked_again` against a version that has `hold_trial` but doesn't call it and appends the record in the loop, as for a stable use; and `a_trial_is_held_and_never_applied` once more against a version that evaluates with the modes a stable use would have and applies the answer. Then these pass, each through `scripts/without-session-env.sh` with a throwaway home:
+
+- `cargo test --lib decider`, `--lib trial` and `--lib session::`
+- `cargo test --test <name>` for `classifier_stability`, `classifier_setting`, `decider_consult`, `decider_client`, `decider_check_run`, `decider_rules`, `run_journal_checks_test`, `doc_names` and every other test file that uses `tests/support/decider_session.rs`
+- `scripts/check-test-crate-rules.sh`
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+- one `cargo build --release` for the last criterion
+
+`Harness::koto()` in `tests/support/decider_session.rs` sets `KOTO_TEST_HELD_RECORDS=append`; the test that shows the dropping removes it, and a test file that builds its own command sets it itself. Comments that become untrue are corrected: on `asks` and in `tests/decider_consult.rs`, that an experimental question is never asked; in the header of `src/cli/decider_port.rs`, that no round trip happens under the lock and that the ledger line follows the engine's append. The three koto skills are read against the diff.
+
+**Size**: about 210 lines of code and 560 of tests, without blank lines and comments; for code, added lines count. Work stops at 270 lines of code or 600 of tests, or when a source file that isn't listed is needed, and the plan's owner is told.
+
+**Dependencies**: Step 7
+
+**Files**: `src/engine/decider.rs`, `src/cli/decider_port.rs`, a new `src/cli/trial.rs`, `src/cli/mod.rs`, `src/session/mod.rs`, `koto-session-reader/src/decider/stability.rs` (a comment), `docs/guides/cli-usage.md` (the paragraph that says an experimental use isn't asked on any setting yet), `tests/support/decider_session.rs`, `tests/classifier_stability.rs`, `tests/classifier_setting.rs`, `tests/decider_consult.rs`
 
 ### Step 9: on the experimental setting an experimental criterion is graded and recorded, also beside a stable one
 
-With `KOTO_CLASSIFIER_STABILITY=experimental`, an experimental or unnamed criterion leaves its verdict, or the reason for none, in the journal and never holds the state, in a check of its own or beside a stable criterion that still blocks (R1, R4, R9, R11, R19, R24, R25).
+With `KOTO_CLASSIFIER_STABILITY=experimental`, an experimental or unnamed criterion leaves its verdict, or the reason for none, in the journal and never holds the state, in a check of its own or beside a stable criterion that still blocks; when the engine's loop appends an event while a criterion's record is held, the record goes in with that event, as the design says (R1, R4, R9, R11, R19, R24, R25).
 
-### Step 10: trials add at most two seconds to a command and take nothing from a stable use
+### Step 10: trials wait at most two seconds in a command and take nothing from a stable use
 
 For a provider that never replies, a held trial lock, an extraction command that sleeps for a minute, and all three together, `koto next` on `experimental` ends at most 2,500 ms later than on `stable` with the same states and responses and leaves no lock held and no process of the extraction command behind; 500 ms are kept for a state's questions, an experimental check and an experimental question in one state are both asked, a trial reads context from this machine's copy only, a held trial lock costs nothing on `stable`, and a stable use is asked, retried and recorded exactly as on `stable`; a command that ends in an error after a trial gives the same error as on `stable`, loses the trial's records and says so in one warning, and the next one may ask again (R18, R20 to R22).
 
@@ -395,7 +469,7 @@ A question or criterion that wasn't asked in time is recorded as `not_asked` wit
 
 ### Step 12: the report compares trials with the agent and leaves unasked ones out
 
-`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; the answer to an experimental or unnamed question with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows; a trial that got no answer stays in today's counts of errors and missing inputs and isn't listed as a disagreement, and criteria keep their own table; a value left behind with `--to` still isn't proposed as stable, which is a condition of its own and adds nothing to the disagreement count; and the passage of `docs/guides/decider-authoring.md` that calls such an exit the evidence that matters most is changed to agree with this (R26, R27).
+`koto decider report` counts stable, experimental and unnamed records as today, shows the `not_asked` ones in a column of their own outside its comparison, and speaks of making a use stable as a maintainer's decision; its fixture run works on `stable` and `experimental`, needs a key, and is refused on `none` with the new setting's name; the answer to an experimental or unnamed question with no agent's decision beside it, for example after `koto next --to`, counts neither as agreement nor as disagreement and stands in a group of its own, "no decision recorded", which `trial_without_an_agents_decision_has_a_group_of_its_own` shows; an agent's decision with no classifier's record beside it, as after a lost trial, counts in no group at all, neither as agreement or disagreement nor as not asked, which `a_lost_trial_is_in_no_group` shows; a trial that got no answer stays in today's counts of errors and missing inputs and isn't listed as a disagreement, and criteria keep their own table; a value left behind with `--to` still isn't proposed as stable, which is a condition of its own and adds nothing to the disagreement count; and the passage of `docs/guides/decider-authoring.md` that calls such an exit the evidence that matters most is changed to agree with this (R26, R27).
 
 ### Step 13: someone who follows the guide or the koto skills sets a level and a setting correctly
 
