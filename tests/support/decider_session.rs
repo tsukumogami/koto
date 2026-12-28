@@ -42,6 +42,10 @@ pub const OUTLINE: &str = "OUTLINE-7f3a: add a --dry-run flag to the sync comman
 /// Default of the `PLAN_DOC` variable.
 pub const PLAN_DOC: &str = "docs/plan-7c1e.md";
 
+/// The provider's longest limit, for a test that needs its answer however
+/// slow the machine is.
+pub const LONGEST_TIMEOUT: &str = "[decider]\ntimeout_ms = 10000\n";
+
 /// Session name every harness uses.
 pub const WF: &str = "wf";
 
@@ -214,6 +218,11 @@ impl Harness {
 
     pub fn lock_path(&self) -> PathBuf {
         self.session_dir().join("decider.lock")
+    }
+
+    /// The lock that only uses on trial take.
+    pub fn trial_lock_path(&self) -> PathBuf {
+        self.session_dir().join("classifier-trial.lock")
     }
 
     /// Write `~/.koto/config.toml` for this harness's HOME.

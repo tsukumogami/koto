@@ -16,7 +16,7 @@ use wait_timeout::ChildExt;
 
 use crate::redact::{redact_capture, RedactedText, Redactor};
 
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// Maximum number of bytes retained from each of stdout and stderr (64 KB).
 ///

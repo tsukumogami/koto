@@ -19,17 +19,27 @@
 //! `pending` with a warning finding that hands the agent the question, and a
 //! `decider_fallback` record goes beside the `decider_checked` ones.
 //!
+//! A criterion that may only be asked on trial never reaches a gate.
+//! [`for_setting`] sets it aside, and once the gates of a state were evaluated
+//! [`CliCheckEvaluator::grade_trials`] grades what was set aside for it. That
+//! gives records only, which a [`TrialHolder`] keeps, and no result: such a
+//! criterion can't block, waits for nobody, and is never handed to the agent.
+//! It takes neither `decider.lock` nor a call of the budgets above.
+//!
 //! The pure rules (the verdict, blocking, retry, the record) live in
 //! `crate::decider::check`; this module is the I/O around them.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::action::{run_shell_command, CommandEnv};
+use crate::action::{
+    run_shell_command, run_shell_command_within, CommandEnv, CommandOutput, DEFAULT_TIMEOUT_SECS,
+};
 use crate::cli::decider_port::{input_sha256, try_decider_lock, LockHold};
+use crate::cli::trial::TrialHolder;
 use crate::decider::check::{
     blocks, build_check_request, criterion_mode, is_retryable, reason_for_error,
     recorded_probabilities, verdict, AgentAnswer, CheckOutcome, DeciderCheck, DeciderFallback,
@@ -38,12 +48,12 @@ use crate::decider::check::{
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::decider::stability::{declared_mode, use_policy, ClassifierSetting, UsePolicy};
 use crate::decider::types::{Decider, DecisionRequest, ErrorClass, SettingOrigin, UsageTally};
-use crate::engine::decider::MAX_CONSULTATIONS_PER_CALL;
-use crate::engine::persistence::{arrival_index, derive_state_from_log};
-use crate::engine::types::{Event, EventPayload};
+use crate::engine::decider::{VisitGuard, MAX_CONSULTATIONS_PER_CALL};
+use crate::engine::persistence::{arrival_index, derive_overrides, derive_state_from_log};
+use crate::engine::types::{now_iso8601, Event, EventPayload};
 use crate::findings::{Finding, FindingLevel, GateFailure, MessageSource};
 use crate::gate::{GateOutcome, StructuredGateResult};
-use crate::session::SessionBackend;
+use crate::session::{HeldRecord, SessionBackend};
 use crate::template::decider::DeciderMode;
 use crate::template::decider_check::{CheckMode, DeciderCheckSpec, UnitsMode};
 use crate::template::types::{Gate, GATE_TYPE_DECIDER_CHECK};
@@ -185,17 +195,74 @@ struct Visit<'e> {
     state: String,
     seq: u64,
     events: &'e [Event],
+    /// Whether the check is graded on trial.
+    trial: bool,
 }
 
 impl<'e> Visit<'e> {
-    fn of(events: &'e [Event], state: String) -> Self {
+    fn of(events: &'e [Event], state: String, trial: bool) -> Self {
         let index = arrival_index(events, &state);
         Visit {
             seq: index.map(|i| events[i].seq).unwrap_or(0),
             events: index.map(|i| &events[i + 1..]).unwrap_or(events),
             state,
+            trial,
         }
     }
+
+    /// The records this visit has of the criterion `rule_id` of `gate` for the
+    /// same declaration, input (none, when there was none) and unit (none, for
+    /// a single-slice check), the latest first.
+    fn recorded<'v>(
+        &'v self,
+        gate: &'v str,
+        rule_id: &'v str,
+        hash: &'v str,
+        sha: Option<&'v str>,
+        unit: Option<&'v UnitRef>,
+    ) -> impl Iterator<Item = &'v DeciderCheck> {
+        let checks = self.events.iter().rev().filter_map(|e| match &e.payload {
+            EventPayload::DeciderChecked(c) => Some(c),
+            _ => None,
+        });
+        checks.filter(move |c| {
+            c.state == self.state
+                && c.gate == gate
+                && c.rule_id == rule_id
+                && c.declaration_hash == hash
+                && c.input_sha256.as_deref() == sha
+                && c.unit.as_ref() == unit
+        })
+    }
+}
+
+/// A grading on trial: the state it's for, and what holds the trials' lock and
+/// budgets and keeps the records.
+#[derive(Clone, Copy)]
+struct Trial<'t> {
+    state: &'t str,
+    holder: &'t TrialHolder,
+}
+
+/// Substitutes the fields of the gates given, as for the engine's own. `None`
+/// when a value they need is missing or refused.
+pub(crate) type Resolve<'a> =
+    Box<dyn Fn(&BTreeMap<String, Gate>) -> Option<BTreeMap<String, Gate>> + 'a>;
+
+/// By state, the checks left to grade on trial, each with only the criteria
+/// that may be.
+pub(crate) type SetAside = BTreeMap<String, BTreeMap<String, Gate>>;
+
+/// What grading one check gave.
+struct Grading<'s> {
+    graded: Vec<Graded<'s>>,
+    /// The units the extraction printed, for a unit-mode check. A failed
+    /// extraction and one that printed nothing both list none: in neither
+    /// case did the extraction name a unit.
+    units: Option<Vec<UnitRef>>,
+    session_id: Option<String>,
+    /// The lock the criteria were asked under, if one was taken.
+    lock: Option<VisitGuard>,
 }
 
 /// One unit's requests (one per criterion, in declaration order), what the
@@ -303,32 +370,46 @@ impl UnusedKeyLine {
     }
 }
 
-/// The template as this user's setting lets koto run it: a criterion is kept
-/// only when `setting` lets it act. One that would only be recorded is left
-/// out on purpose, as for questions. A check left with no criterion is
-/// removed, so its command doesn't run and the state behaves exactly as if it
-/// weren't declared (DESIGN-koto-decider-checks.md, Decision 4). For a user
-/// who can't consult, pass `None`. Only called when the template declares a
-/// check. The template hash is computed from the file, not from this view.
+/// The template as this user's setting lets koto run it, and what is graded
+/// beside it. In the template a criterion is kept only when `setting` lets it
+/// act. A check left with no criterion is removed, so the state behaves
+/// exactly as if it weren't declared (DESIGN-koto-decider-checks.md, Decision
+/// 4). The criteria `setting` only records are set aside by state, in checks
+/// of their own under the same names, for [`CliCheckEvaluator::grade_trials`].
+/// For a user who can't consult, pass `None`. Only called when the template
+/// declares a check. The template hash is computed from the file, not from
+/// this view.
 pub fn for_setting(
     mut compiled: crate::template::types::CompiledTemplate,
     setting: ClassifierSetting,
-) -> crate::template::types::CompiledTemplate {
-    for state in compiled.states.values_mut() {
-        state.gates.retain(|_, g| {
+) -> (crate::template::types::CompiledTemplate, SetAside) {
+    // `gate` with only the criteria of `policy`, or `None` without any.
+    let only = |gate: &Gate, policy: UsePolicy| {
+        let mut gate = gate.clone();
+        let spec = gate.decider_check.as_mut()?;
+        for criteria in [&mut spec.criteria, &mut spec.levelled] {
+            criteria.retain(|c| use_policy(setting, c.stability) == policy);
+        }
+        spec.uses().next()?;
+        Some(gate)
+    };
+    let mut set_aside = SetAside::new();
+    for (state_name, state) in compiled.states.iter_mut() {
+        state.gates.retain(|name, g| {
             if g.gate_type != GATE_TYPE_DECIDER_CHECK {
                 return true;
             }
-            let Some(spec) = g.decider_check.as_mut() else {
+            if g.decider_check.is_none() {
                 return setting != ClassifierSetting::None;
-            };
-            for criteria in [&mut spec.criteria, &mut spec.levelled] {
-                criteria.retain(|c| use_policy(setting, c.stability) == UsePolicy::Act);
             }
-            spec.uses().next().is_some()
+            if let Some(trial) = only(g, UsePolicy::Record) {
+                let checks = set_aside.entry(state_name.clone()).or_default();
+                checks.insert(name.clone(), trial);
+            }
+            only(g, UsePolicy::Act).map(|acting| *g = acting).is_some()
         });
     }
-    compiled
+    (compiled, set_aside)
 }
 
 /// The ledger's `check_overridden` records for an override of the decider
@@ -506,6 +587,10 @@ pub struct CliCheckEvaluator<'a> {
     lock_wait: Duration,
     working_dir: &'a Path,
     env: &'a CommandEnv,
+    set_aside: SetAside,
+    /// What the commands of the current state's checks printed, by gate name,
+    /// for a check that also has criteria set aside.
+    kept: RefCell<BTreeMap<String, CommandOutput>>,
 }
 
 impl<'a> CliCheckEvaluator<'a> {
@@ -530,7 +615,15 @@ impl<'a> CliCheckEvaluator<'a> {
             lock_wait: Duration::ZERO,
             working_dir,
             env,
+            set_aside: SetAside::new(),
+            kept: RefCell::default(),
         }
+    }
+
+    /// The checks [`for_setting`] set aside to be graded on trial.
+    pub(crate) fn with_set_aside(mut self, checks: SetAside) -> Self {
+        self.set_aside = checks;
+        self
     }
 
     /// The per-call unit budget unit-mode checks draw from; an evaluator
@@ -587,18 +680,132 @@ impl<'a> CliCheckEvaluator<'a> {
         };
         let output = run_shell_command(&gate.command, self.working_dir, gate.timeout, self.env);
         self.env.record(&format!("gate '{}'", name), &output);
+        if self.set_aside.values().any(|c| c.contains_key(name)) {
+            let mut kept = self.kept.borrow_mut();
+            kept.insert(name.to_string(), output.clone());
+        }
         let duration_ms = Some(output.duration_ms);
+        match self.grade_output(name, spec, hashes, Some(&output), None) {
+            Some(grading) => self.finish(name, spec, grading, duration_ms),
+            None => unreadable_log_result(name, spec, duration_ms),
+        }
+    }
+
+    /// Grade the checks set aside for `state`, whose gates were just
+    /// evaluated, and give `holder` their records. Nothing is asked or
+    /// recorded when the log can't be read or no longer has the session in
+    /// `state`, nor for a check whose override counts on this visit, by the
+    /// engine's own rule.
+    ///
+    /// Each check is resolved by itself, so one that can't be is
+    /// `extraction_failed` and touches no other. A check whose stable criteria
+    /// were graded in a gate isn't run again: its output was kept for this.
+    pub(crate) fn grade_trials(&self, state: &str, holder: &TrialHolder, resolve: &Resolve<'_>) {
+        let mut kept = self.kept.take();
+        let Some(checks) = self.set_aside.get(state) else {
+            return;
+        };
+        let trial = Trial { state, holder };
+        let Some((_, events, _)) = self.read_log(Some(trial)) else {
+            return;
+        };
+        let overrides = derive_overrides(&events);
+        for (name, gate) in checks {
+            let overridden = overrides.iter().any(|e| {
+                matches!(&e.payload, EventPayload::GateOverrideRecorded { gate, .. } if gate == name)
+            });
+            let Some(spec) = gate.decider_check.as_ref() else {
+                continue;
+            };
+            if gate.overridable && overridden {
+                continue;
+            }
+            let alone = BTreeMap::from([(name.clone(), gate.clone())]);
+            let hashes = declaration_hashes(&alone);
+            let output = kept.remove(name).or_else(|| {
+                let resolved = resolve(&alone)?;
+                resolved.get(name).map(|gate| self.extract_on_trial(gate))
+            });
+            let grading =
+                self.grade_output(name, spec, &hashes[name], output.as_ref(), Some(trial));
+            let Some(grading) = grading else {
+                continue;
+            };
+            let timestamp = now_iso8601();
+            let records = grading.graded.into_iter().filter_map(|g| g.record);
+            let records: Vec<HeldRecord> = records
+                .map(|check| HeldRecord {
+                    timestamp: timestamp.clone(),
+                    visit_seq: check.visit_seq,
+                    payload: EventPayload::DeciderChecked(check),
+                })
+                .collect();
+            // With no record the lock is let go here.
+            if !records.is_empty() {
+                let guard = grading.lock.unwrap_or_else(VisitGuard::none);
+                holder.hold(records, grading.session_id, guard);
+            }
+        }
+    }
+
+    /// Run the command of a check that has nothing but trial criteria. It may
+    /// leave no process behind, and it isn't recorded in the tick's
+    /// environment: a failure of it is no news for the agent.
+    fn extract_on_trial(&self, gate: &Gate) -> CommandOutput {
+        let limit = match gate.timeout {
+            0 => DEFAULT_TIMEOUT_SECS,
+            secs => u64::from(secs),
+        };
+        let limit = Duration::from_secs(limit);
+        run_shell_command_within(&gate.command, self.working_dir, limit, self.env)
+    }
+
+    /// The session's id, its events and the state they leave it in, read from
+    /// the local log. `None` when the log can't be read or names no state, or,
+    /// for a trial, another one than the trial's.
+    fn read_log(&self, trial: Option<Trial<'_>>) -> Option<(Option<String>, Vec<Event>, String)> {
+        let (header, events) = self.backend.read_events_local(self.session).ok()?;
+        let state = derive_state_from_log(&events).filter(|s| !s.is_empty())?;
+        if trial.is_some_and(|t| t.state != state) {
+            return None;
+        }
+        let session_id = Some(header.session_id).filter(|s| !s.is_empty());
+        Some((session_id, events, state))
+    }
+
+    /// The lock to ask under: `decider.lock`, waited for, or for a trial the
+    /// trials' own, tried once.
+    fn lock_for(&self, trial: Option<Trial<'_>>) -> Option<VisitGuard> {
+        match trial {
+            None => self.lock_waiting().map(VisitGuard::new),
+            Some(t) => {
+                let dir = self.backend.session_dir(self.session);
+                t.holder.lock(&dir).map(VisitGuard::new)
+            }
+        }
+    }
+
+    /// Grade the criteria of `spec` on what the check's command gave, or on
+    /// nothing when it couldn't be resolved. `None` when the log can't say
+    /// which visit this is ([`Self::read_log`]).
+    fn grade_output<'s>(
+        &self,
+        name: &str,
+        spec: &'s DeciderCheckSpec,
+        hashes: &[String],
+        output: Option<&CommandOutput>,
+        trial: Option<Trial<'_>>,
+    ) -> Option<Grading<'s>> {
+        let output = output.filter(|o| o.failure_kind.is_none());
         if spec.units == Some(UnitsMode::Jsonl) {
             // A cut capture ends in a line that can't be parsed, so it is an
             // extraction failure, like a command that failed.
-            let units = if output.failure_kind.is_some() || output.stdout_truncated {
-                None
-            } else {
-                parse_units(&output.stdout)
-            };
-            return self.evaluate_units(name, spec, hashes, units, duration_ms);
+            let units = output
+                .filter(|o| !o.stdout_truncated)
+                .and_then(|o| parse_units(&o.stdout));
+            return self.grade_units(name, spec, hashes, units, trial);
         }
-        let slice = output.stdout.as_str();
+        let slice = output.map_or("", |o| o.stdout.as_str());
         // One request per criterion, in declaration order. Each carries the
         // same labelled slice, and the recorded input hash is taken from the
         // requests themselves, so it is always the hash of what is sent.
@@ -608,7 +815,7 @@ impl<'a> CliCheckEvaluator<'a> {
             .collect();
 
         // What the slice decides before anything is asked.
-        let (early, input) = if output.failure_kind.is_some() {
+        let (early, input) = if output.is_none() {
             (
                 Some(CheckOutcome::Unanswered(UnansweredReason::ExtractionFailed)),
                 None,
@@ -620,7 +827,7 @@ impl<'a> CliCheckEvaluator<'a> {
             let input = requests
                 .first()
                 .map(|r| (input_sha256(&r.inputs), slice.len() as u64));
-            if output.stdout_truncated || slice.len() > spec.max_bytes as usize {
+            if output.is_some_and(|o| o.stdout_truncated) || slice.len() > spec.max_bytes as usize {
                 (
                     Some(CheckOutcome::Unanswered(UnansweredReason::OverBudget)),
                     input,
@@ -632,11 +839,7 @@ impl<'a> CliCheckEvaluator<'a> {
 
         // Every record needs the visit; an outcome decided above still gets
         // one. The lock is only needed to consult.
-        let lock = if early.is_none() {
-            self.lock_waiting()
-        } else {
-            None
-        };
+        let lock = early.is_none().then(|| self.lock_for(trial)).flatten();
         // Without the log there is no state or visit to record under, no
         // verdict to reuse and no answer to read, so nothing is asked or
         // recorded: every criterion waits and the check is pending. That
@@ -645,21 +848,11 @@ impl<'a> CliCheckEvaluator<'a> {
         // names no state is treated the same way. The lock wait above may
         // have been spent for nothing here; an unreadable log is rare
         // enough not to read it twice.
-        let read = self.backend.read_events_local(self.session).ok();
-        let Some((session_id, events, state)) = read.as_ref().and_then(|(header, events)| {
-            let state = derive_state_from_log(events).filter(|s| !s.is_empty())?;
-            Some((
-                Some(header.session_id.as_str()).filter(|s| !s.is_empty()),
-                events.as_slice(),
-                state,
-            ))
-        }) else {
-            drop(lock);
-            return unreadable_log_result(name, spec, duration_ms);
-        };
-        let visit = Visit::of(events, state);
+        let (session_id, events, state) = self.read_log(trial)?;
+        let visit = Visit::of(&events, state, trial.is_some());
 
-        let take = || self.budget.try_take();
+        let budget = trial.map_or(&self.budget, |t| t.holder.budget());
+        let take = || budget.try_take();
         let mut graded = Vec::with_capacity(requests.len());
         for (i, (criterion, request)) in spec.uses().zip(&requests).enumerate() {
             graded.push(self.grade(
@@ -678,11 +871,15 @@ impl<'a> CliCheckEvaluator<'a> {
                 (&take, UnansweredReason::CapSpent),
             ));
         }
-        drop(lock);
-        self.finish(name, spec, graded, session_id, None, duration_ms)
+        Some(Grading {
+            graded,
+            units: None,
+            session_id,
+            lock,
+        })
     }
 
-    /// Evaluate a unit-mode check (DESIGN-doc-rule-checks-m4.md, Decisions 1
+    /// Grade a unit-mode check (DESIGN-doc-rule-checks-m4.md, Decisions 1
     /// to 3). `units` is what the extraction printed, or `None` when it
     /// failed, timed out, was cut at the capture bound, or printed a line
     /// that isn't a unit: then every criterion is unanswered with
@@ -692,14 +889,14 @@ impl<'a> CliCheckEvaluator<'a> {
     /// graded one (unit, criterion) request at a time, units in print order
     /// and criteria in declaration order, each drawing a slot from the
     /// per-call unit budget, never from the cap the routing decider shares.
-    fn evaluate_units(
+    fn grade_units<'s>(
         &self,
         name: &str,
-        spec: &DeciderCheckSpec,
+        spec: &'s DeciderCheckSpec,
         hashes: &[String],
         units: Option<Vec<Unit>>,
-        duration_ms: Option<u64>,
-    ) -> StructuredGateResult {
+        trial: Option<Trial<'_>>,
+    ) -> Option<Grading<'s>> {
         // One request per (unit, criterion). Each unit's input hash is taken
         // from its own request, so two units' verdicts never collide. A unit
         // past the check's `max_units` is decided first, whatever its size,
@@ -731,24 +928,10 @@ impl<'a> CliCheckEvaluator<'a> {
                 (requests, early, input)
             })
             .collect();
-        let lock = if per_unit.iter().any(|(_, early, _)| early.is_none()) {
-            self.lock_waiting()
-        } else {
-            None
-        };
-        let read = self.backend.read_events_local(self.session).ok();
-        let Some((session_id, events, state)) = read.as_ref().and_then(|(header, events)| {
-            let state = derive_state_from_log(events).filter(|s| !s.is_empty())?;
-            Some((
-                Some(header.session_id.as_str()).filter(|s| !s.is_empty()),
-                events.as_slice(),
-                state,
-            ))
-        }) else {
-            drop(lock);
-            return unreadable_log_result(name, spec, duration_ms);
-        };
-        let visit = Visit::of(events, state);
+        let to_ask = per_unit.iter().any(|(_, early, _)| early.is_none());
+        let lock = to_ask.then(|| self.lock_for(trial)).flatten();
+        let (session_id, events, state) = self.read_log(trial)?;
+        let visit = Visit::of(&events, state, trial.is_some());
 
         let mut graded = Vec::new();
         match per_unit.is_empty() {
@@ -781,7 +964,8 @@ impl<'a> CliCheckEvaluator<'a> {
                 }
             }
             false => {
-                let take = || self.unit_budget.try_take();
+                let budget = trial.map_or(&self.unit_budget, |t| t.holder.unit_budget());
+                let take = || budget.try_take();
                 let labels = UnitLabels::declared(
                     spec.unit_document.as_deref(),
                     spec.unit_section.as_deref(),
@@ -807,15 +991,13 @@ impl<'a> CliCheckEvaluator<'a> {
                 }
             }
         }
-        drop(lock);
-        // A failed extraction and one that printed nothing both list no
-        // units: in neither case did the extraction name a unit.
-        let printed: Vec<UnitRef> = units
-            .iter()
-            .flatten()
-            .map(|u| u.reference.clone())
-            .collect();
-        self.finish(name, spec, graded, session_id, Some(&printed), duration_ms)
+        let printed = units.into_iter().flatten().map(|u| u.reference).collect();
+        Some(Grading {
+            graded,
+            units: Some(printed),
+            session_id,
+            lock,
+        })
     }
 
     /// Append each new record's ledger line and build the gate's result.
@@ -823,14 +1005,19 @@ impl<'a> CliCheckEvaluator<'a> {
         &self,
         name: &str,
         spec: &DeciderCheckSpec,
-        graded: Vec<Graded>,
-        session_id: Option<&str>,
-        units: Option<&[UnitRef]>,
+        grading: Grading,
         duration_ms: Option<u64>,
     ) -> StructuredGateResult {
+        let Grading {
+            graded,
+            units,
+            session_id,
+            lock,
+        } = grading;
+        drop(lock);
         let records: Vec<DeciderCheck> = graded.iter().filter_map(|g| g.record.clone()).collect();
         for record in &records {
-            let line = LedgerRecord::checked(self.session, session_id, record.clone());
+            let line = LedgerRecord::checked(self.session, session_id.as_deref(), record.clone());
             append_or_warn(self.ledger_root.as_deref(), &line);
         }
         result_for(
@@ -838,14 +1025,14 @@ impl<'a> CliCheckEvaluator<'a> {
             name,
             spec,
             &graded,
-            units,
+            units.as_deref(),
             records,
             duration_ms,
         )
     }
 
     /// Grade one criterion, on the whole slice or on one unit, and build its
-    /// records. `locked` says whether this tick holds `decider.lock`;
+    /// records. `locked` says whether this tick holds the lock it asks under;
     /// `budget` takes a slot for a request about to be sent and names the
     /// reason recorded when none is left.
     ///
@@ -856,6 +1043,11 @@ impl<'a> CliCheckEvaluator<'a> {
     /// therefore checked for an answer first, so any reason, present or
     /// future, falls back the same way. Reuse and answers match on the unit
     /// too, so neither ever carries over from one unit to another.
+    ///
+    /// On trial the agent has no say, so its answers aren't looked at and the
+    /// fallback goes nowhere. An attempt that got no verdict is reused like a
+    /// verdict, since nobody waits for a second one, and an outcome that sent
+    /// nothing is recorded once on a visit.
     fn grade<'s>(
         &self,
         visit: &Visit,
@@ -883,6 +1075,7 @@ impl<'a> CliCheckEvaluator<'a> {
             Some(_) => None,
         };
         let answered = match (early, reused) {
+            _ if visit.trial => None,
             (Some(CheckOutcome::NotGraded), _) | (_, Some(_)) => None,
             _ => applicable_answer(visit, name, &criterion.rule_id, &hash, sha, unit),
         };
@@ -931,6 +1124,11 @@ impl<'a> CliCheckEvaluator<'a> {
             }),
             _ => None,
         };
+        let known = |c: &Consulted| {
+            let mut same = visit.recorded(name, &criterion.rule_id, &hash, sha, unit);
+            c.attempts == 0 && same.any(|r| (r.outcome, r.reason) == c.outcome.recorded())
+        };
+        let record_from = record_from.filter(|c| !(visit.trial && known(c)));
         let record = record_from.map(|c| {
             let (recorded, reason) = c.outcome.recorded();
             DeciderCheck {
@@ -1032,7 +1230,8 @@ impl<'a> CliCheckEvaluator<'a> {
 
 /// The latest verdict recorded in this visit for the same gate, criterion,
 /// declaration, slice and unit (none, for a single-slice check). An
-/// unanswered or not-graded outcome is never reused.
+/// unanswered or not-graded outcome is never reused, except on trial one that
+/// was asked about.
 fn reusable(
     visit: &Visit,
     gate: &str,
@@ -1041,19 +1240,11 @@ fn reusable(
     sha: &str,
     unit: Option<&UnitRef>,
 ) -> Option<CheckOutcome> {
-    visit.events.iter().rev().find_map(|e| match &e.payload {
-        EventPayload::DeciderChecked(c)
-            if c.state == visit.state
-                && c.gate == gate
-                && c.rule_id == rule_id
-                && c.declaration_hash == hash
-                && c.input_sha256.as_deref() == Some(sha)
-                && c.unit.as_ref() == unit =>
-        {
-            CheckOutcome::from_recorded_verdict(c.outcome)
-        }
-        _ => None,
-    })
+    let mut recorded = visit.recorded(gate, rule_id, hash, Some(sha), unit);
+    if visit.trial {
+        return recorded.find(|c| c.attempts > 0).map(|c| c.check_outcome());
+    }
+    recorded.find_map(|c| CheckOutcome::from_recorded_verdict(c.outcome))
 }
 
 /// The latest answer the agent recorded in this visit for the same gate,

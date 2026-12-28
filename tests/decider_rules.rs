@@ -301,11 +301,11 @@ fn a_single_slice_check_climbs_the_same_ladder_without_units() {
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn a_failing_shadow_criterion_delivers_nothing() {
     let criteria =
         both("veto_rule") + &criterion("shadow_rule", "experimental", Some(SUMMARY), Some(FULL));
     let h = harness(&template(false, &criteria), "anything\n");
+    h.user_config(LONGEST_TIMEOUT);
     h.stub.push(fail("veto_rule"));
     h.stub.push(fail("shadow_rule"));
     let out = next_as(h.koto_setting("experimental"), &[]);

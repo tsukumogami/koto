@@ -135,6 +135,13 @@ fn harness(tpl: &str, slice: &str) -> Harness {
     h
 }
 
+/// [`harness`] with the provider's longest limit.
+fn patient(tpl: &str, slice: &str) -> Harness {
+    let h = harness(tpl, slice);
+    h.user_config(LONGEST_TIMEOUT);
+    h
+}
+
 fn write_slice(h: &Harness, slice: &str) {
     std::fs::write(h.dir.join("slice.txt"), slice).unwrap();
 }
@@ -376,13 +383,12 @@ fn an_escape_never_blocks() {
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn an_escape_never_blocks_on_trial() {
     escape_never_blocks("experimental", "experimental");
 }
 
 fn escape_never_blocks(level: &str, mode: &str) {
-    let h = harness(&check_template(&criterion("r", level)), SLICE);
+    let h = patient(&check_template(&criterion("r", level)), SLICE);
     h.stub.push(escape("r"));
     let out = run(&h, mode);
     assert_eq!(state_of(&out), "done", "{} {}", level, out);
@@ -668,15 +674,20 @@ fn over_budget_empty_and_failed_extractions_send_nothing() {
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn over_budget_and_empty_extractions_send_nothing_on_trial() {
     let h = harness(
         &check_template(&criterion("r", "experimental")),
         &"x".repeat(2561),
     );
     let out = run(&h, "experimental");
-    assert_waits_on_the_agent(&h, &out, "over_budget", "shadow");
-    assert_eq!(fallbacks(&h)[0]["input_bytes"], 2561);
+    assert_eq!(state_of(&out), "done", "{}", out);
+    assert_eq!(h.stub.request_count(), 0);
+    assert!(fallbacks(&h).is_empty());
+    let c = checks(&h);
+    assert_eq!(c.len(), 1, "{:?}", c);
+    assert_eq!(c[0]["outcome"], "unanswered");
+    assert_eq!(c[0]["reason"], "over_budget");
+    assert_eq!(c[0]["input_bytes"], 2561);
 
     empty_slice_is_not_graded("experimental", "experimental");
 }
@@ -694,18 +705,13 @@ fn empty_slice_is_not_graded(level: &str, mode: &str) {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
-fn shadow_never_blocks_on_a_verdict_and_logs_the_check_as_passed() {
+fn a_verdict_on_trial_never_blocks_and_writes_no_gate_event() {
     for reply in [fail("r"), escape("r")] {
-        let h = harness(&check_template(&criterion("r", "experimental")), SLICE);
+        let h = patient(&check_template(&criterion("r", "experimental")), SLICE);
         h.stub.push(reply);
         let out = run(&h, "experimental");
         assert_eq!(state_of(&out), "done", "{}", out);
-        let g = &gate_evals(&h)[0];
-        assert_eq!(g["outcome"], "passed");
-        assert_eq!(g["output"]["failed"], json!([]));
-        assert_eq!(g["output"]["unanswered"], json!([]));
-        assert!(g.get("findings").is_none(), "{}", g);
+        assert!(gate_evals(&h).is_empty(), "{:?}", gate_evals(&h));
         let c = &checks(&h)[0];
         assert_eq!(c["mode"], "shadow");
         assert_eq!(c["blocked"], false);
@@ -817,25 +823,29 @@ fn the_agents_evidence_cannot_route_past_a_blocking_check() {
 
 #[test]
 fn the_agents_evidence_cannot_route_past_a_waiting_check() {
-    evidence_cannot_route_past_a_waiting_check("stable", "auto");
+    let out = evidence_after_no_verdict("stable", "auto").1;
+    assert_eq!(state_of(&out), "review", "{}", out);
+    assert_eq!(out["action"], "gate_blocked");
+    assert_eq!(condition(&out).unwrap()["status"], "pending");
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
-fn the_agents_evidence_cannot_route_past_a_waiting_check_on_trial() {
-    evidence_cannot_route_past_a_waiting_check("experimental", "experimental");
+fn the_agents_evidence_routes_past_a_check_on_trial() {
+    let (h, out) = evidence_after_no_verdict("experimental", "experimental");
+    assert_eq!(state_of(&out), "work", "{}", out);
+    assert!(condition(&out).is_none(), "{}", out);
+    assert_eq!(h.stub.request_count(), 1, "asked once, without a verdict");
 }
 
-fn evidence_cannot_route_past_a_waiting_check(level: &str, mode: &str) {
-    let h = harness(&looping_template(&criterion("r", level)), SLICE);
+/// The run after the agent's evidence for leaving `review`, whose criterion
+/// was asked and got no verdict.
+fn evidence_after_no_verdict(level: &str, mode: &str) -> (Harness, Value) {
+    let h = patient(&looping_template(&criterion("r", level)), SLICE);
     run(&h, mode);
-    h.stub.push(Reply::status(401));
+    h.stub.set_default(Reply::status(401));
     run_with(&h, mode, r#"{"go": true}"#);
-    h.stub.push(Reply::status(401));
     let out = run_with(&h, mode, r#"{"again": false}"#);
-    assert_eq!(state_of(&out), "review", "{} {}", level, out);
-    assert_eq!(out["action"], "gate_blocked", "{}", level);
-    assert_eq!(condition(&out).unwrap()["status"], "pending");
+    (h, out)
 }
 
 #[test]
@@ -883,19 +893,20 @@ fn an_answer_decides_the_gate_by_mode_and_the_latest_one_wins() {
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
-fn a_fail_answer_on_trial_is_recorded_and_does_not_block() {
-    let h = harness(&check_template(&criterion("r", "experimental")), SLICE);
+fn a_trial_criterion_takes_no_answer_from_the_agent() {
+    let h = patient(&looping_template(&criterion("r", "experimental")), SLICE);
+    run(&h, "experimental");
     h.stub.push(Reply::status(401));
-    let out = run(&h, "experimental");
-    assert_waits_on_the_agent(&h, &out, "provider_error", "shadow");
-    answer(&h, "r", "fail");
-    let out = run(&h, "experimental");
-    assert_eq!(state_of(&out), "done", "{}", out);
-    let last = gate_evals(&h).last().unwrap().clone();
-    assert_eq!(last["outcome"], "passed");
-    assert_eq!(last["output"]["failed"], json!([]));
-    assert_eq!(last["output"]["agent_answered"], json!(["r"]));
+    let out = run_with(&h, "experimental", r#"{"go": true}"#);
+    assert_eq!(state_of(&out), "review", "{}", out);
+    assert_eq!(h.stub.request_count(), 1);
+    assert_eq!(checks(&h)[0]["outcome"], "unanswered");
+    assert!(condition(&out).is_none(), "{}", out);
+    assert!(fallbacks(&h).is_empty());
+    let before = h.events().len();
+    let criterion = [WF, "--gate", "comments", "--criterion", "r"];
+    let refused = answer_cmd(&h, &[&criterion[..], &["--answer", "pass"]].concat());
+    assert_refused(&h, before, &refused, "no_fallback");
 }
 
 #[test]
@@ -1665,13 +1676,19 @@ fn overriding_a_check_that_blocks_nothing_writes_no_override_record() {
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn overriding_a_check_on_trial_writes_no_override_record() {
-    override_writes("experimental", "experimental", fail("r"), 0);
+    let h = override_writes("experimental", "experimental", fail("r"), 0);
+    // The override counts for this visit, so even a changed slice isn't
+    // asked about.
+    write_slice(&h, "let total = a + b; // totals feed the invoice\n");
+    let out = run(&h, "experimental");
+    assert_eq!(state_of(&out), "review", "{}", out);
+    assert_eq!(h.stub.request_count(), 1);
+    assert_eq!(checks(&h).len(), 1);
 }
 
-fn override_writes(level: &str, mode: &str, reply: Reply, want: usize) {
-    let h = harness(&looping_template(&criterion("r", level)), SLICE);
+fn override_writes(level: &str, mode: &str, reply: Reply, want: usize) -> Harness {
+    let h = patient(&looping_template(&criterion("r", level)), SLICE);
     run(&h, mode);
     h.stub.push(reply);
     run_with(&h, mode, r#"{"go": true}"#);
@@ -1697,6 +1714,7 @@ fn override_writes(level: &str, mode: &str, reply: Reply, want: usize) {
     for line in &written {
         assert_eq!(line["override_kind"], "candidate_false_fail", "{}", line);
     }
+    h
 }
 
 // ---------------------------------------------------------------------------

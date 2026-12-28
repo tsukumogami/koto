@@ -2826,7 +2826,6 @@ fn a_decider_check_writes_one_decider_checked_per_criterion_before_its_evaluatio
 /// rule record, which is what an override's join reads, and the next tick
 /// reuses its fail as it reuses the blocking one.
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
     let env = Env::for_decider();
     let stub = DeciderStub::start();
@@ -2839,6 +2838,8 @@ fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
         let out = env
             .cmd(&dir)
             .env("KOTO_CLASSIFIER_STABILITY", "experimental")
+            // No store keeps a trial's record yet; a debug build does so here.
+            .env("KOTO_TEST_HELD_RECORDS", "append")
             .env("KOTO_DECIDER_API_KEY", DECIDER_KEY)
             .env("KOTO_DECIDER_ENDPOINT", stub.url())
             .args(["next", "trial", "--no-cleanup"])

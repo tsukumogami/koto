@@ -1944,6 +1944,10 @@ where
                 }
             }
 
+            if let Some(port) = decider.as_deref_mut() {
+                port.trial_checks(&state);
+            }
+
             // Build the gates sub-map: {"gate_name": output, ...}
             // This is injected into the evidence regardless of pass/fail so that
             // when clauses referencing gates.* can route based on gate output.
@@ -2009,6 +2013,9 @@ where
                 failed_gate_results = Some(gate_results);
                 // Fall through to transition resolution with gate_failed=true.
             }
+        } else if let Some(port) = decider.as_deref_mut() {
+            // The checks on trial aren't among the gates.
+            port.trial_checks(&state);
         }
 
         // Evidence assembly (shared by steps 7 and 8)

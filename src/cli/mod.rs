@@ -7475,7 +7475,28 @@ struct TickGates<'a> {
 
 #[cfg(unix)]
 impl TickGates<'_> {
-    /// Substitute every field of `gates` ([`substitute_gate_fields`]), then
+    /// Substitute every field of `gates` ([`substitute_gate_fields`]).
+    fn substitute(
+        &self,
+        gates: &std::collections::BTreeMap<String, crate::template::types::Gate>,
+    ) -> std::result::Result<
+        std::collections::BTreeMap<String, crate::template::types::Gate>,
+        crate::engine::substitute::GateRefusal,
+    > {
+        substitute_gate_fields(
+            gates,
+            self.runtime_vars,
+            self.variables,
+            self.overlay,
+            self.capture_names,
+            CommandPlace {
+                start: self.execution_dir,
+                env: self.command_env,
+            },
+        )
+    }
+
+    /// [Substitute](Self::substitute) every field of `gates`, then
     /// evaluate them. A reference to an undelivered capture is refused
     /// before anything runs.
     fn evaluate(
@@ -7489,17 +7510,7 @@ impl TickGates<'_> {
         // Each criterion's declaration hash covers the command as the
         // template wrote it, so it is taken before substitution.
         let hashes = crate::cli::check_evaluator::declaration_hashes(gates);
-        let substituted = substitute_gate_fields(
-            gates,
-            self.runtime_vars,
-            self.variables,
-            self.overlay,
-            self.capture_names,
-            CommandPlace {
-                start: self.execution_dir,
-                env: self.command_env,
-            },
-        )?;
+        let substituted = self.substitute(gates)?;
         let check_eval = |name: &str, gate: &crate::template::types::Gate| {
             match self.checks {
                 Some(evaluator) => evaluator.evaluate(
@@ -8479,8 +8490,9 @@ fn handle_next(
 
     // Decider checks (DESIGN-koto-decider-checks.md, Decision 4). The tick
     // runs on a view of the template that holds only the criteria the user's
-    // settings let koto ask, and no check without one, so a state behaves
-    // exactly as if the rest weren't declared. A user who can't consult --
+    // settings let act, and no check without one, so a state behaves exactly
+    // as if the rest weren't declared. Those to be asked on trial are kept
+    // apart, for the evaluator alone. A user who can't consult --
     // not opted in, or no provider could be built -- keeps none. The view is
     // built only when the template declares a check.
     let has_decider_checks = crate::cli::check_evaluator::declares_checks(&compiled);
@@ -8489,14 +8501,14 @@ fn handle_next(
     } else {
         None
     };
-    let compiled = if has_decider_checks {
+    let (compiled, trial_checks) = if has_decider_checks {
         let setting = match check_provider {
             Some(_) => decider_settings.classifier(),
             None => crate::decider::ClassifierSetting::None,
         };
         crate::cli::check_evaluator::for_setting(compiled, setting)
     } else {
-        compiled
+        (compiled, Default::default())
     };
     // The per-call consultation cap, shared by the routing decider's port and
     // the check evaluator. What is asked on trial draws from the holder's own.
@@ -8645,6 +8657,7 @@ fn handle_next(
         )
         .with_ledger_root(ledger_root())
         .with_unit_budget(unit_budget)
+        .with_set_aside(trial_checks)
         // Every tick that consults waits for the lock; an evaluator built
         // without this tries it once.
         .with_lock_wait(crate::cli::check_evaluator::lock_wait_for(
@@ -10266,6 +10279,10 @@ fn handle_next(
                 .with_ledger_root(ledger_root())
                 .with_budget(consult_budget.clone())
                 .with_trials(&trials)
+                .with_checks(
+                    check_evaluator.as_ref(),
+                    Box::new(|gates| tick_gates.substitute(gates).ok()),
+                )
             })
         } else {
             None

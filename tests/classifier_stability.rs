@@ -3,8 +3,8 @@
 //!
 //! With a key and nothing else set, a stable question or criterion is asked
 //! and its confident answer acts, and an experimental one is left to the
-//! agent with no request; `experimental` asks such a question on trial and
-//! still leaves it to the agent. One small workflow carries both kinds: `review`
+//! agent with no request; `experimental` asks such a use on trial, records the
+//! answer and changes nothing else. One small workflow carries both kinds: `review`
 //! holds the stable question `verdict`, `scope` the experimental question
 //! `size`, and `work` a check with the stable criterion `reasons` and the
 //! experimental `tone`.
@@ -23,8 +23,9 @@ mod decider_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use decider_session::*;
 use decider_stub::Reply;
@@ -170,6 +171,7 @@ fn everything_ready(reasons: &str) -> Reply {
 fn harness(tpl: &str) -> Harness {
     let h = Harness::new(tpl);
     std::fs::write(h.dir.join("slice.txt"), "").unwrap();
+    h.user_config(LONGEST_TIMEOUT);
     h.init();
     h
 }
@@ -234,11 +236,13 @@ fn compile(tpl: &str) -> Result<Value, String> {
 /// Everything a run of the workflow with `cmd`'s settings showed: the
 /// responses at `scope`, on arrival in `work` and after a fail on `reasons`,
 /// the questions asked and the states entered. `first` is what the first
-/// `koto next` asks, one question a request.
+/// `koto next` asks, one question a request. Where that includes `size`, on
+/// trial, the last one also asks `tone`, which fails.
 fn walk(cmd: impl Fn(&Harness) -> Command, first: &[[&str; 1]]) -> (Harness, Vec<Value>) {
     let h = harness(&workflow());
+    let on_trial = first.contains(&["size"]);
     h.stub.push(proceed(0.95));
-    if first.contains(&["size"]) {
+    if on_trial {
         h.stub
             .push(answers(choice("size", ("large", 0.97), "small")));
     }
@@ -253,8 +257,13 @@ fn walk(cmd: impl Fn(&Harness) -> Command, first: &[[&str; 1]]) -> (Harness, Vec
 
     do_the_work(&h);
     h.stub.push(reasons_only("fail"));
+    let last: &[[&str; 1]] = match on_trial {
+        true => &[["reasons"], ["tone"]],
+        false => &[["reasons"]],
+    };
+    h.stub.push(grade("tone", "fail"));
     let held = next(&h, cmd(&h), None);
-    assert_eq!(asked(&h), [first, &[["reasons"]]].concat());
+    assert_eq!(asked(&h), [first, last].concat());
     (h, vec![at_scope, at_work, held])
 }
 
@@ -493,24 +502,24 @@ fn a_stable_criterion_without_a_verdict_waits_for_the_agent_and_an_experimental_
     assert_eq!(h.stub.request_count(), 3, "the answer stands in for a call");
 }
 
-/// A run on `tpl`, whose first state holds only a check, goes past it
-/// without a request or an extraction.
-fn assert_check_left_out(tpl: &str, cmd: Settings) {
+/// A run on `tpl`, whose first state holds only a check with the criterion
+/// `id`, goes past it. The criterion is asked, and fails, only when `asked`;
+/// otherwise there is no request and no extraction.
+fn assert_check_holds_nothing(tpl: &str, id: &str, cmd: Settings, asked: bool) {
     let h = harness(tpl);
     write_slice(&h);
-    let mut all = json!({"plain": graded("fail"), "tone": graded("fail")});
-    all["reasons"] = graded("fail");
-    h.stub.set_default(answers(all));
+    h.stub.set_default(grade(id, "fail"));
     let out = next(&h, cmd(&h), None);
     assert_eq!(state(&out), "finished", "{out}");
-    assert!(!extracted(&h), "the extraction command ran");
-    assert_eq!(h.stub.request_count(), 0);
+    assert_eq!(extracted(&h), asked, "whether the extraction command ran");
+    assert_eq!(h.stub.request_count(), usize::from(asked));
 }
 
 #[test]
 fn a_check_with_only_an_experimental_criterion_does_not_run() {
     let work = check_state("work", ("", ""), &criterion("tone", Some("experimental")));
-    assert_check_left_out(&template("work", &work, &["work"]), |h| h.koto_key());
+    let tpl = template("work", &work, &["work"]);
+    assert_check_holds_nothing(&tpl, "tone", |h| h.koto_key(), false);
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,23 +1151,27 @@ fn a_use_without_a_level_is_experimental_and_never_acts() {
         for mode in ["", "            mode: veto\n"] {
             let plain = criterion("plain", None) + mode;
             let work = check_state("work", ("", ""), &plain);
-            assert_check_left_out(&template("work", &work, &["work"]), cmd);
+            let tpl = template("work", &work, &["work"]);
+            assert_check_holds_nothing(&tpl, "plain", cmd, name == "experimental");
         }
     }
 }
 
 #[test]
-fn a_check_that_mixes_named_and_unnamed_criteria_asks_only_the_stable_one() {
-    let criteria = criterion("plain", None)
-        + "            mode: veto\n"
-        + &criterion("reasons", Some("stable"));
+fn a_mixed_check_asks_the_unnamed_criterion_only_on_experimental() {
+    let criteria = unnamed() + &criterion("reasons", Some("stable"));
     let tpl = template("work", &check_state("work", ("", ""), &criteria), &["work"]);
     for (name, cmd) in ASKING {
         let h = harness(&tpl);
         write_slice(&h);
-        h.stub.set_default(reasons_only("fail"));
+        h.stub.push(reasons_only("fail"));
+        h.stub.push(grade("plain", "fail"));
         let out = next(&h, cmd(&h), None);
-        assert_eq!(asked(&h).concat(), ["reasons"], "{name}: {out}");
+        let expected: &[&str] = match name {
+            "experimental" => &["reasons", "plain"],
+            _ => &["reasons"],
+        };
+        assert_eq!(asked(&h).concat(), expected, "{name}: {out}");
         assert_eq!(state(&out), "work", "{name}: {out}");
         let failed = &out["blocking_conditions"][0]["output"]["failed"];
         assert_eq!(failed, &json!(["reasons"]), "{name}: {out}");
@@ -1299,26 +1312,21 @@ fn a_trial_gives_the_same_states_and_responses_as_stable() {
 
 #[test]
 fn the_agents_record_holds_the_trials_answer() {
-    let ready = || proceed(0.95);
-    let slow = ready().delay(Duration::from_millis(1500));
     let too_big = "x".repeat(9000);
-    // The input, the content of `notes.md`, the user's configuration, the
-    // reply, and what the record says.
+    // The input, the content of `notes.md`, and what the record says.
     let cases = [
-        (VAR_INPUT, None, "", ready(), "proceed"),
-        (VAR_INPUT, None, SHORT_TIMEOUT, slow, "no_answer"),
-        (NOTES_INPUT, None, "", ready(), "no_answer"),
-        (NOTES_INPUT, Some(&too_big), "", ready(), "no_answer"),
+        (VAR_INPUT, None, "proceed"),
+        (NOTES_INPUT, None, "no_answer"),
+        (NOTES_INPUT, Some(&too_big), "no_answer"),
     ];
     for level in BOTH_LEVELS {
-        for (input, notes, config, reply, answer) in &cases {
+        for (input, notes, answer) in &cases {
             let run = |setting: &str| {
                 let h = harness(&judged_from(input, level));
-                h.user_config(config);
                 if let Some(notes) = notes {
                     h.context_add("notes.md", notes);
                 }
-                h.stub.set_default(reply.clone());
+                h.stub.set_default(proceed(0.95));
                 next(&h, h.koto_setting(setting), None);
                 let out = next(&h, h.koto_setting(setting), STOP);
                 assert_eq!(state(&out), "rework", "{out}");
@@ -1344,15 +1352,43 @@ fn the_agents_record_holds_the_trials_answer() {
             }
         }
     }
+}
 
-    // Two questions in one request: the record of each names the level.
-    let h = harness(&one_state(&(on_trial(None) + &size_field(None, ""))));
-    h.stub.push(both_answers());
-    next(&h, experimental(&h), None);
-    let fields = journal_of(&h, "decider_field");
-    assert_eq!(fields.len(), 2, "{fields:?}");
-    for r in fields.iter().chain(&journal_of(&h, "decider_consulted")) {
-        assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+#[test]
+fn a_trial_that_timed_out_is_recorded_as_asked() {
+    for level in BOTH_LEVELS {
+        let h = harness(&one_state(&on_trial(level)));
+        h.user_config(SHORT_TIMEOUT);
+        h.stub.set_default(proceed(0.95).hold());
+        next(&h, experimental(&h), None);
+        let consulted = journal_of(&h, "decider_consulted");
+        assert_eq!(consulted.len(), 1, "{level:?}: {consulted:?}");
+        let c = &consulted[0];
+        assert_eq!(c["koto.decider.outcome"], "error", "{level:?}: {c}");
+        assert_eq!(c["koto.decider.error_class"], "timeout", "{level:?}: {c}");
+
+        let out = next(&h, experimental(&h), STOP);
+        assert_eq!(state(&out), "rework", "{out}");
+        assert_eq!(journal_of(&h, "decider_consulted").len(), 1, "{level:?}");
+        let answered = journal_of(&h, "decider_answered");
+        assert_eq!(answered.len(), 1, "{level:?}: {answered:?}");
+        assert_eq!(answered[0]["koto.decider.answer"], "no_answer");
+    }
+}
+
+#[test]
+fn two_questions_in_one_trial_leave_one_consulted_record() {
+    for level in BOTH_LEVELS {
+        let h = harness(&one_state(&(on_trial(level) + &size_field(level, ""))));
+        h.stub.push(both_answers());
+        next(&h, experimental(&h), None);
+        let consulted = journal_of(&h, "decider_consulted");
+        assert_eq!(consulted.len(), 1, "{level:?}: {consulted:?}");
+        let fields = journal_of(&h, "decider_field");
+        assert_eq!(fields.len(), 2, "{level:?}: {fields:?}");
+        for r in fields.iter().chain(&consulted) {
+            assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+        }
     }
 }
 
@@ -1612,6 +1648,698 @@ Finished.
     let answered = journal_of(&h, "decider_answered");
     assert_eq!(answered.len(), 1, "{answered:?}");
     assert_eq!(answered[0]["koto.decider.answer"], "proceed");
+}
+
+// ---------------------------------------------------------------------------
+// criteria on trial: graded and recorded beside the gates
+// ---------------------------------------------------------------------------
+
+/// A stable criterion beside an experimental one.
+fn mixed() -> String {
+    criterion("reasons", Some("stable")) + &criterion("tone", Some("experimental"))
+}
+
+/// The criterion `plain` without a level. It says `veto`, so nothing but the
+/// missing level keeps it from blocking.
+fn unnamed() -> String {
+    criterion("plain", None) + "            mode: veto\n"
+}
+
+/// Both criteria that may only be asked on trial, by name.
+fn trial_criteria() -> [(&'static str, String); 2] {
+    let tone = criterion("tone", Some("experimental"));
+    [("tone", tone), ("plain", unnamed())]
+}
+
+/// The gate `name`: a check of what `command` prints.
+fn check(name: &str, command: &str, criteria: &str) -> String {
+    format!(
+        "      {name}:\n        type: decider-check\n        command: \"{command}\"\n        \
+         label: {name}\n        criteria:\n{criteria}"
+    )
+}
+
+/// `state`, made by [`check_state`], stopping for the agent's `done`.
+fn asking_done(state: &str) -> String {
+    let accepts = "    accepts:\n      done: {type: boolean, required: true, description: Done?}\n";
+    state.replace(
+        "    transitions:\n      - target: finished\n",
+        &format!(
+            "{accepts}    transitions:\n      - target: finished\n        when: {{done: true}}\n"
+        ),
+    )
+}
+
+/// A run in the state `work` of `states`, with something to grade.
+fn checking(states: &str) -> Harness {
+    let h = harness(&template("work", states, &["work"]));
+    write_slice(&h);
+    h
+}
+
+/// The answer to the criterion `id` alone.
+fn grade(id: &str, verdict: &str) -> Reply {
+    answers(json!({id: graded(verdict)}))
+}
+
+/// Take the lock file `path` as another `koto next` would: `operation` says
+/// whether to wait for it. `None` when somebody has it.
+#[cfg(unix)]
+fn lock_file(path: &Path, operation: i32) -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd as _;
+    let mut open = std::fs::OpenOptions::new();
+    let f = open.create(true).truncate(false).write(true);
+    let f = f.open(path).unwrap();
+    // SAFETY: the descriptor belongs to `f`, which outlives the call.
+    let taken = unsafe { libc::flock(f.as_raw_fd(), operation) };
+    (taken == 0).then_some(f)
+}
+
+#[cfg(unix)]
+fn try_lock(path: &Path) -> Option<std::fs::File> {
+    lock_file(path, libc::LOCK_EX | libc::LOCK_NB)
+}
+
+#[cfg(unix)]
+fn wait_for_lock(path: &Path) -> Option<std::fs::File> {
+    lock_file(path, libc::LOCK_EX)
+}
+
+fn checks(h: &Harness) -> Vec<Value> {
+    let events = h.events_of("decider_checked");
+    events.into_iter().map(|e| e["payload"].clone()).collect()
+}
+
+/// How often the check's command ran.
+fn extractions(h: &Harness) -> usize {
+    let marks = std::fs::read_to_string(h.dir.join("extracted.txt")).unwrap_or_default();
+    marks.lines().count()
+}
+
+#[test]
+fn a_mixed_check_blocks_on_its_stable_criterion_alone() {
+    let h = checking(&check_state("work", ("", ""), &mixed()));
+    h.stub.push(grade("reasons", "fail"));
+    h.stub.push(grade("tone", "fail"));
+    let out = next(&h, experimental(&h), None);
+    assert_eq!(state(&out), "work", "{out}");
+    let output = &out["blocking_conditions"][0]["output"];
+    assert_eq!(output["failed"], json!(["reasons"]), "{out}");
+    assert_eq!(asked(&h), [["reasons"], ["tone"]]);
+    assert_eq!(extractions(&h), 1);
+    let said = checks(&h);
+    let said: Vec<Value> = said
+        .iter()
+        .map(|c| json!([c["rule_id"], c["outcome"], c["mode"], c["blocked"]]))
+        .collect();
+    let expected = json!([
+        ["reasons", "fail", "veto", true],
+        ["tone", "fail", "shadow", false]
+    ]);
+    assert_eq!(Value::Array(said), expected);
+}
+
+#[test]
+fn a_checks_record_goes_in_before_the_next_event() {
+    let alone = criterion("tone", Some("experimental"));
+    let gate = "      change:\n        type: context-exists\n        key: change.md\n";
+    let gated = (
+        "        when: {gates.change.exists: true}\n",
+        "gate_evaluated",
+    );
+    let moves_on = check_state("work", ("", ""), &alone);
+    let stops = asking_done(&moves_on);
+    let blocked = check_state("work", (gate, gated.0), &alone);
+    for (states, before, after) in [
+        (moves_on, "intent_updated", "transitioned"),
+        (stops, "intent_updated", "instructions_delivered"),
+        (blocked, gated.1, "instructions_delivered"),
+    ] {
+        let h = checking(&states);
+        h.stub.push(grade("tone", "fail"));
+        let out = next(&h, experimental(&h), None);
+        let events = h.events();
+        let at = events.iter().position(|e| e["type"] == "decider_checked");
+        let at = at.unwrap_or_else(|| panic!("{after}: no record, {out}"));
+        assert_eq!(events[at - 1]["type"], before, "{out}");
+        assert_eq!(events[at + 1]["type"], after, "{out}");
+        assert_eq!(checks(&h).len(), 1, "{after}");
+        let entered = &events[..at];
+        let entered = entered.iter().rfind(|e| e["payload"]["to"] == "work");
+        let visit = &events[at]["payload"]["visit_seq"];
+        assert_eq!(
+            visit,
+            &entered.unwrap()["seq"],
+            "{after}: the visit that ends"
+        );
+    }
+}
+
+#[test]
+fn a_trial_criterion_is_asked_only_on_experimental() {
+    let [(_, tone), (_, plain)] = trial_criteria();
+    let work = check_state("work", ("", ""), &(tone + &plain));
+    let none: (&str, Settings) = ("none", |h| h.koto_setting("none"));
+    for (setting, cmd) in ASKING.into_iter().chain([none]) {
+        let h = checking(&asking_done(&work));
+        h.stub.push(grade("plain", "fail"));
+        h.stub.push(grade("tone", "fail"));
+        let out = next(&h, cmd(&h), None);
+        assert_eq!(out["action"], "evidence_required", "{setting}: {out}");
+        if setting != "experimental" {
+            assert_eq!(h.stub.request_count(), 0, "{setting}");
+            assert_eq!(extractions(&h), 0, "{setting}");
+            assert!(checks(&h).is_empty(), "{setting}");
+            continue;
+        }
+        assert_eq!(asked(&h), [["plain"], ["tone"]]);
+        assert_eq!(extractions(&h), 1);
+        let said = checks(&h);
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (c, (id, level)) in said
+            .iter()
+            .zip([("plain", None), ("tone", Some("experimental"))])
+        {
+            assert_eq!(c["rule_id"], id, "{c}");
+            assert_eq!(c["mode"], "shadow", "{c}");
+            assert_eq!(c["blocked"], false, "{c}");
+            assert_eq!(c.get("stability").and_then(Value::as_str), level, "{c}");
+        }
+    }
+}
+
+#[test]
+fn a_trial_check_gives_the_same_states_and_responses_as_stable() {
+    // Neither side is sure enough.
+    let below = |id: &str| {
+        let mut unsure = graded("pass");
+        unsure["probabilities"] = json!({"pass": 0.6, "fail": 0.38, "unclear": 0.02});
+        answers(json!({id: unsure}))
+    };
+    // What the criterion on trial gets, and what its record says.
+    let cases = [
+        ("a pass", LONGEST_TIMEOUT, None, "pass"),
+        ("a fail", LONGEST_TIMEOUT, None, "fail"),
+        ("below the threshold", LONGEST_TIMEOUT, None, "escape"),
+        (
+            "a timeout",
+            SHORT_TIMEOUT,
+            Some(reasons_only("pass").hold()),
+            "unanswered",
+        ),
+        (
+            "an error",
+            LONGEST_TIMEOUT,
+            Some(Reply::status(500)),
+            "unanswered",
+        ),
+    ];
+    for (id, trial) in trial_criteria() {
+        for beside in [false, true] {
+            let stable = criterion("reasons", Some("stable"));
+            let criteria = if beside {
+                stable + &trial
+            } else {
+                trial.clone()
+            };
+            let tpl = asking_done(&check_state("work", ("", ""), &criteria));
+            for (name, config, every, outcome) in &cases {
+                let case = format!("{name}, {id}, beside a stable one: {beside}");
+                let run = |setting: &str| {
+                    let h = checking(&tpl);
+                    h.user_config(config);
+                    if let Some(reply) = every {
+                        h.stub.set_default(reply.clone());
+                    } else {
+                        if beside {
+                            h.stub.push(reasons_only("fail"));
+                        }
+                        h.stub.push(match *outcome {
+                            "escape" => below(id),
+                            verdict => grade(id, verdict),
+                        });
+                    }
+                    let done = Some(r#"{"done": true}"#);
+                    let responses =
+                        [None, None, done].map(|d| next(&h, h.koto_setting(setting), d));
+                    (h, responses)
+                };
+                let (stable, expected) = run("stable");
+                let (trial, responses) = run("experimental");
+                assert_eq!(responses, expected, "{case}");
+                assert_eq!(states(&trial), states(&stable), "{case}");
+                let reached = if beside { "work" } else { "finished" };
+                assert_eq!(state(&responses[2]), reached, "{case}");
+                if beside && every.is_none() {
+                    let attempts = &responses[1]["attempts"]["rules"]["comments"];
+                    assert!(attempts["reasons"].is_object(), "{case}: {attempts}");
+                }
+                for kind in ["gate_evaluated", "decider_fallback", "rule_delivered"] {
+                    let written = |h: &Harness| h.events_of(kind).len();
+                    assert_eq!(written(&trial), written(&stable), "{case}: {kind}");
+                }
+                let said = checks(&trial);
+                let said: Vec<&Value> = said.iter().filter(|c| c["rule_id"] == id).collect();
+                assert_eq!(said.len(), 1, "{case}: {said:?}");
+                assert_eq!(said[0]["outcome"], *outcome, "{case}");
+                assert_eq!(said[0]["blocked"], false, "{case}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn each_reason_is_recorded_and_holds_nothing_on_trial() {
+    let units = (1..=33).map(|n| json!({"key": format!("u-{n}"), "text": "a"}).to_string() + "\n");
+    let (units, slice) = (units.collect::<String>(), "// add a and b\n".to_string());
+    let pass = || grade("c1", "pass");
+    for (reason, slice, reply) in [
+        ("provider_error", &slice, Reply::status(401)),
+        ("unreadable_response", &slice, answers(json!({}))),
+        ("over_budget", &"x".repeat(2561), pass()),
+        ("extraction_failed", &slice, pass()),
+        ("cap_spent", &slice, pass()),
+        ("busy", &slice, pass()),
+        ("unit_limit", &units, pass()),
+    ] {
+        for level in ["stable", "experimental"] {
+            let mut work = check_state("work", ("", ""), &criterion("c1", Some(level)));
+            if reason == "extraction_failed" {
+                work = work.replace("cat slice.txt", "exit 3");
+            }
+            if reason == "unit_limit" {
+                let label = "        label: comments\n";
+                work = work.replace(label, &format!("{label}        units: jsonl\n"));
+            }
+            // A state may declare four criteria, so four calls are spent in
+            // one before.
+            let before = ["c2", "c3", "c4", "c5"];
+            let mut initial = "work";
+            if reason == "cap_spent" {
+                let four: String = before.map(|id| criterion(id, Some(level))).concat();
+                let first = check_state("first", ("", ""), &four);
+                work = first.replace("target: finished", "target: work") + &work;
+                initial = "first";
+            }
+            let h = harness(&template(initial, &work, &["first", "work"]));
+            std::fs::write(h.dir.join("slice.txt"), slice).unwrap();
+            if reason == "cap_spent" {
+                for id in before {
+                    h.stub.push(grade(id, "pass"));
+                }
+            }
+            h.stub.set_default(reply.clone());
+            let lock = (reason == "busy").then(|| {
+                // How long a stable use waits for it goes by this limit.
+                h.user_config("[decider]\ntimeout_ms = 50\n");
+                let path = match level {
+                    "stable" => h.lock_path(),
+                    _ => h.trial_lock_path(),
+                };
+                try_lock(&path).expect("nobody else has the lock")
+            });
+            let out = next(&h, experimental(&h), None);
+            drop(lock);
+            let said = checks(&h);
+            let without: Vec<&Value> = said
+                .iter()
+                .filter(|c| c["outcome"] == "unanswered")
+                .collect();
+            assert_eq!(without.len(), 1, "{reason}, {level}: {said:?}");
+            assert_eq!(without[0]["reason"], reason, "{level}");
+            let fallbacks = h.events_of("decider_fallback").len();
+            if level == "stable" {
+                assert_eq!(state(&out), "work", "{reason}: {out}");
+                let status = &out["blocking_conditions"][0]["status"];
+                assert_eq!(status, "pending", "{reason}: {out}");
+                assert_eq!(fallbacks, 1, "{reason}");
+            } else {
+                assert_eq!(state(&out), "finished", "{reason}: {out}");
+                assert_eq!(fallbacks, 0, "{reason}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trial_criterion_is_asked_and_recorded_once_for_an_input() {
+    for (id, trial) in trial_criteria() {
+        let tpl = asking_done(&check_state("work", ("", ""), &trial));
+        // Three ticks on an unchanged input: the requests and records so far.
+        let three = |h: &Harness, requests: usize, records: usize| {
+            for n in 1..=3 {
+                next(h, experimental(h), None);
+                assert_eq!(h.stub.request_count(), requests, "{id}, tick {n}");
+                assert_eq!(checks(h).len(), records, "{id}, tick {n}");
+            }
+        };
+        for reply in [grade(id, "fail"), Reply::status(401)] {
+            let h = checking(&tpl);
+            h.stub.set_default(reply);
+            three(&h, 1, 1);
+            std::fs::write(h.dir.join("slice.txt"), "// why a and b add up\n").unwrap();
+            three(&h, 2, 2);
+        }
+
+        let h = checking(&tpl);
+        h.stub.set_default(grade(id, "fail"));
+        std::fs::write(h.dir.join("slice.txt"), "x".repeat(2561)).unwrap();
+        three(&h, 0, 1);
+        std::fs::write(h.dir.join("slice.txt"), "y".repeat(2561)).unwrap();
+        three(&h, 0, 2);
+
+        // An attempt nobody made doesn't stand in the way of a later one.
+        let h = checking(&tpl);
+        h.stub.set_default(grade(id, "fail"));
+        let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+        three(&h, 0, 1);
+        drop(lock);
+        three(&h, 1, 2);
+        let said: Vec<Value> = checks(&h).iter().map(|c| c["outcome"].clone()).collect();
+        assert_eq!(said, ["unanswered", "fail"]);
+    }
+}
+
+#[test]
+fn a_trial_check_that_cannot_run_changes_nothing_for_a_stable_one() {
+    let reasons = check(
+        "comments",
+        "cat slice.txt",
+        &criterion("reasons", Some("stable")),
+    );
+    let tick = |command: &str, level: &str, setting: &str| {
+        let lint = check("lint", command, &criterion("tone", Some(level)));
+        // `detect` gives the name TOKEN its value, and hasn't run yet.
+        let states = format!(
+            "  work:\n    gates:\n{reasons}{lint}    accepts:\n      \
+             done: {{type: boolean, required: true, description: Done?}}\n    transitions:\n      \
+             - target: finished\n        when: {{done: true}}\n      \
+             - target: detect\n        when: {{done: false}}\n{}",
+            DETECT.replace("target: review", "target: work")
+        );
+        let h = harness(&template("work", &states, &["work", "detect"]));
+        write_slice(&h);
+        h.stub.set_default(reasons_only("fail"));
+        let out = h.next(h.koto_setting(setting));
+        (h, out)
+    };
+    let missing = "no-such-command-7c1e";
+    for command in ["cat {{TOKEN}}", missing] {
+        let (_, expected) = tick(command, "experimental", "stable");
+        assert_eq!(state(&json_out(&expected)), "work");
+        let (h, out) = tick(command, "experimental", "experimental");
+        assert_eq!(describe(&out), describe(&expected), "{command}");
+        assert_eq!(asked(&h), [["reasons"]], "{command}");
+        let said = checks(&h);
+        assert_eq!(said.len(), 2, "{command}: {said:?}");
+        assert_eq!(said[0]["outcome"], "fail", "{command}");
+        assert_eq!(said[1]["rule_id"], "tone", "{command}");
+        assert_eq!(said[1]["reason"], "extraction_failed", "{command}");
+        assert!(!describe(&out).contains("recorded PATH"), "{command}");
+    }
+    // A gate with that command does bring the note.
+    let (_, noted) = tick(missing, "stable", "stable");
+    let said = describe(&noted);
+    assert!(said.contains("gate 'lint' failed"), "{said}");
+    assert!(said.contains("recorded PATH"), "{said}");
+}
+
+#[test]
+fn the_exported_check_names_the_level_and_the_visit() {
+    for (id, trial) in trial_criteria() {
+        for (reply, outcome, reason) in [
+            (grade(id, "fail"), "fail", None),
+            (Reply::status(401), "unanswered", Some("provider_error")),
+        ] {
+            let h = checking(&asking_done(&check_state("work", ("", ""), &trial)));
+            h.stub.set_default(reply);
+            next(&h, experimental(&h), None);
+            let out = next(&h, experimental(&h), Some(r#"{"done": true}"#));
+            assert_eq!(state(&out), "finished", "{out}");
+            let records = journal_of(&h, "decider_checked");
+            assert_eq!(records.len(), 1, "{id}: {records:?}");
+            let r = &records[0];
+            assert_eq!(r["koto.rule.id"], id, "{r}");
+            assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+            assert_eq!(r["koto.decider.outcome"], outcome, "{r}");
+            let said = r.get("koto.decider.reason").and_then(Value::as_str);
+            assert_eq!(said, reason, "{r}");
+            assert_eq!(r["koto.decider.blocked"], false, "{r}");
+            let entered = &h.events_of("transitioned")[0];
+            assert_eq!(entered["payload"]["to"], "work");
+            assert_eq!(r["koto.visit.seq"], entered["seq"], "{r}");
+            for kind in [
+                "decider_fallback",
+                "decider_check_answered",
+                "decider_answered",
+            ] {
+                assert!(journal_of(&h, kind).is_empty(), "{id}: {kind}");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_written_check_reaches_the_ledger() {
+    for (id, trial) in trial_criteria() {
+        let tpl = asking_done(&check_state("work", ("", ""), &trial));
+        let tick = |cmd: Settings| {
+            let h = checking(&tpl);
+            h.stub.set_default(grade(id, "fail"));
+            let out = h.next(cmd(&h));
+            (h, describe(&out))
+        };
+        let (_, expected) = tick(|h| h.koto_setting("stable"));
+        let (h, out) = tick(experimental);
+        assert_eq!(out, expected, "{id}");
+        let lines = ledger(&h);
+        assert_eq!(lines.len(), 1, "{id}: {lines:?}");
+        assert_eq!(lines[0]["kind"], "checked");
+        assert_eq!(lines[0]["rule_id"], id);
+        assert_eq!(lines[0]["visit_seq"], checks(&h)[0]["visit_seq"]);
+
+        let (h, out) = tick(dropping);
+        assert_eq!(out, expected, "{id}");
+        assert_eq!(h.stub.request_count(), 1, "{id}: it was asked");
+        assert!(checks(&h).is_empty(), "{id}");
+        assert!(ledger(&h).is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn a_lost_check_is_never_counted() {
+    for (id, trial) in trial_criteria() {
+        // The directive can't be given before `detect` ran, so the tick
+        // grades and then ends in an error.
+        let work = check_state("work", ("", ""), &trial);
+        let work = asking_done(&work) + "      - target: detect\n        when: {done: false}\n";
+        let states = work + &DETECT.replace("target: review", "target: work");
+        let tpl = template("work", &states, &["work", "detect"])
+            .replace("of work.", "of work for {{TOKEN}}.");
+        let tick = |setting: &str| {
+            let h = harness(&tpl);
+            write_slice(&h);
+            h.stub.set_default(grade(id, "fail"));
+            let out = h.next(h.koto_setting(setting));
+            assert!(!out.status.success(), "{}", describe(&out));
+            (h, describe(&out))
+        };
+        let (h, out) = tick("experimental");
+        assert_eq!(out, tick("stable").1, "{id}");
+        assert_eq!(h.stub.request_count(), 1, "{id}: it was asked");
+        assert!(checks(&h).is_empty(), "{id}");
+        assert!(ledger(&h).is_empty(), "{id}");
+    }
+}
+
+/// A state `review` with a check of `criteria` and the question `fields`.
+fn checked_question(criteria: &str, fields: &str, routes: &str) -> String {
+    let gate = check("comments", "cat slice.txt", criteria);
+    reviewed(&format!("    gates:\n{gate}"), fields, routes)
+}
+
+#[test]
+fn a_stable_question_beside_a_trial_check_is_still_asked() {
+    let routes = to("work", "verdict: proceed") + &to("rework", "verdict: stop");
+    for (id, trial) in trial_criteria() {
+        let tpl = checked_question(&trial, &verdict_field(Some("stable"), ""), &routes);
+        let run = |setting: &str| {
+            let h = harness(&tpl);
+            write_slice(&h);
+            if setting == "experimental" {
+                h.stub.push(grade(id, "fail"));
+            }
+            h.stub.push(proceed(0.95));
+            let out = next(&h, h.koto_setting(setting), None);
+            (h, out)
+        };
+        let (_, expected) = run("stable");
+        assert_eq!(state(&expected), "work", "{expected}");
+        let (h, out) = run("experimental");
+        assert_eq!(out, expected, "{id}");
+        assert_eq!(asked(&h), [[id], ["verdict"]]);
+        assert_eq!(h.consultations()[0]["outcome"], "applied", "{id}");
+        let types = types(&h);
+        let at = types.iter().position(|t| t == "decider_checked").unwrap();
+        assert_eq!(types[at + 1], "decider_consulted", "{id}: {types:?}");
+    }
+}
+
+/// A check with a stable and an experimental criterion and an experimental
+/// question, in one state.
+fn check_and_question(criteria: &str) -> String {
+    let routes = to("work", "size: small") + &to("rework", "size: large");
+    checked_question(criteria, &size_field(Some("experimental"), ""), &routes)
+}
+
+/// The most a test allows something to take; only a hung run gets there.
+const HUNG: Duration = Duration::from_secs(60);
+
+#[cfg(unix)]
+#[test]
+fn a_trial_holding_its_lock_leaves_another_commands_stable_check_answered() {
+    let h = harness(&check_and_question(&mixed()));
+    write_slice(&h);
+    h.stub.push(reasons_only("pass"));
+    let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+    let out = next(&h, experimental(&h), None);
+    drop(lock);
+    assert_eq!(out["action"], "evidence_required", "{out}");
+    assert_eq!(asked(&h), [["reasons"]]);
+    let said = checks(&h);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said[0]["outcome"], "pass");
+    assert_eq!(said[1]["reason"], "busy");
+    assert!(h.consultations().is_empty(), "the question isn't asked");
+
+    // While a trial waits for its answer, only its own lock is taken.
+    let tone = criterion("tone", Some("experimental"));
+    let question = one_state(&on_trial(Some("experimental")));
+    let of_check = template("work", &check_state("work", ("", ""), &tone), &["work"]);
+    for (tpl, reply) in [(of_check, grade("tone", "fail")), (question, proceed(0.95))] {
+        let h = harness(&tpl);
+        write_slice(&h);
+        h.stub.set_default(reply.hold());
+        let mut cmd = experimental(&h);
+        cmd.args(["next", WF, "--no-cleanup"]).stdout(Stdio::null());
+        let started = Instant::now();
+        let mut child = cmd.spawn().unwrap();
+        assert!(h.stub.wait_for_requests(1, HUNG));
+        let stable_free = try_lock(&h.lock_path()).is_some();
+        let trial_free = try_lock(&h.trial_lock_path()).is_some();
+        let in_time = started.elapsed() < Duration::from_secs(10);
+        h.stub.release();
+        assert!(child.wait().unwrap().success());
+        assert!(stable_free, "the trial holds decider.lock");
+        if trial_free {
+            assert!(in_time, "koto's 10 seconds ran out before the test looked");
+            panic!("the trial doesn't hold its lock");
+        }
+    }
+}
+
+#[test]
+fn trial_checks_leave_stable_uses_their_calls() {
+    let ids = ["t1", "t2", "t3", "t4"];
+    let four: String = ids
+        .iter()
+        .map(|id| criterion(id, Some("experimental")))
+        .collect();
+    let expect = |h: &Harness, last: &str, reached: &str| {
+        for id in ids {
+            h.stub.push(grade(id, "fail"));
+        }
+        h.stub.push(match last {
+            "verdict" => proceed(0.95),
+            id => grade(id, "pass"),
+        });
+        let out = next(h, experimental(h), None);
+        assert_eq!(state(&out), reached, "{out}");
+        assert_eq!(asked(h), [["t1"], ["t2"], ["t3"], ["t4"], [last]]);
+    };
+    let routes = to("work", "verdict: proceed") + &to("rework", "verdict: stop");
+    let question = verdict_field(Some("stable"), "");
+    let h = harness(&checked_question(&four, &question, &routes));
+    write_slice(&h);
+    expect(&h, "verdict", "work");
+
+    let two_states = |first: &str, second: &str| {
+        let states = format!(
+            "  first:\n    gates:\n{first}    transitions:\n      - target: work\n  \
+             work:\n    gates:\n{second}    transitions:\n      - target: finished\n"
+        );
+        let h = harness(&template("first", &states, &["first", "work"]));
+        write_slice(&h);
+        h
+    };
+    let stable = criterion("reasons", Some("stable"));
+    let h = two_states(
+        &check("trial", "cat slice.txt", &four),
+        &check("comments", "cat slice.txt", &stable),
+    );
+    expect(&h, "reasons", "finished");
+
+    let in_units = |check: String| {
+        check.replace(
+            "        criteria:",
+            "        units: jsonl\n        criteria:",
+        )
+    };
+    let tone = criterion("tone", Some("experimental"));
+    let h = two_states(
+        &in_units(check("trial", "cat units.jsonl", &tone)),
+        &in_units(check("comments", "tail -n 1 units.jsonl", &stable)),
+    );
+    let unit = |n: usize| json!({"key": format!("u-{n}"), "text": "a"}).to_string() + "\n";
+    let units: String = (1..=32).map(unit).collect();
+    std::fs::write(h.dir.join("units.jsonl"), units).unwrap();
+    for _ in 0..32 {
+        h.stub.push(grade("tone", "fail"));
+    }
+    h.stub.push(reasons_only("pass"));
+    let out = next(&h, experimental(&h), None);
+    assert_eq!(state(&out), "finished", "{out}");
+    let asked = asked(&h).concat();
+    assert_eq!(asked.iter().filter(|q| *q == "tone").count(), 32);
+    assert_eq!(asked.last().unwrap(), "reasons");
+    let said = checks(&h);
+    assert_eq!(said.len(), 33);
+    assert!(
+        said.iter().all(|c| c["outcome"] != "unanswered"),
+        "{said:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn two_trials_in_one_command_are_both_recorded_in_order() {
+    let tone = criterion("tone", Some("experimental"));
+    let h = harness(&check_and_question(&tone));
+    write_slice(&h);
+    h.stub.push(grade("tone", "fail").hold());
+    h.stub
+        .push(answers(choice("size", ("small", 0.97), "large")));
+    let mut cmd = experimental(&h);
+    cmd.args(["next", WF, "--no-cleanup"]).stdout(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    assert!(h.stub.wait_for_requests(1, HUNG));
+    // Another command that waits for the lock gets it as soon as it's free.
+    // Were that between the two trials, the question couldn't be asked.
+    let path = h.trial_lock_path();
+    let waiting = std::thread::spawn(move || wait_for_lock(&path));
+    std::thread::sleep(Duration::from_millis(100));
+    h.stub.release();
+    assert!(child.wait().unwrap().success());
+    drop(waiting.join().unwrap());
+
+    assert_eq!(asked(&h), [["tone"], ["size"]]);
+    let recorded: Vec<String> = types(&h)
+        .into_iter()
+        .filter(|t| t.starts_with("decider_"))
+        .collect();
+    assert_eq!(recorded, ["decider_checked", "decider_consulted"]);
 }
 
 // ---------------------------------------------------------------------------

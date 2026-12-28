@@ -208,6 +208,12 @@ pub trait DeciderPort {
     /// port's holder, which for a question is one after the loop.
     /// The default loses them and lets go of the guard.
     fn hold_trial(&mut self, _records: Vec<HeldRecord>, _guard: VisitGuard) {}
+
+    /// Grade what is on trial among the checks of `state`. Called once for
+    /// each state the loop reaches, after its gates were evaluated and logged
+    /// and before the engine decides what blocks. It gives nothing back: a
+    /// trial changes neither. The default does nothing.
+    fn trial_checks(&mut self, _state: &str) {}
 }
 
 // ---------------------------------------------------------------------------

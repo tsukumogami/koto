@@ -1194,15 +1194,18 @@ fn a_use_without_a_level_acts_on_no_setting() {
         assert_eq!(state(&opted_out), *waits, "{kind}");
         for env in ["", "new=stable", "new=experimental", "old=auto"] {
             let h = started(unnamed);
+            h.user_config(LONGEST_TIMEOUT);
             let out = next(with_env(&h, env));
-            // Only a question is asked, only here, and it changes nothing.
-            let on_trial = *kind == "question" && env == "new=experimental";
+            // It's asked only here, on trial, and that changes nothing.
+            let on_trial = env == "new=experimental";
             let requests = usize::from(on_trial);
             assert_eq!(h.stub.request_count(), requests, "{kind}, {env:?}");
             assert_eq!(out, opted_out, "{kind}, {env:?}");
-            assert!(!extracted(&h), "{kind}, {env:?}");
+            let runs = on_trial && *kind == "criterion";
+            assert_eq!(extracted(&h), runs, "{kind}, {env:?}");
 
             let h = started(stable);
+            h.user_config(LONGEST_TIMEOUT);
             let out = next(with_env(&h, env));
             assert_eq!(h.stub.request_count(), 1, "stable {kind}, {env:?}");
             assert_eq!(state(&out), *acts, "stable {kind}, {env:?}");

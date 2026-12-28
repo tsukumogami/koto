@@ -42,7 +42,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use crate::cli::check_evaluator::ConsultBudget;
+use crate::cli::check_evaluator::{CliCheckEvaluator, ConsultBudget, Resolve};
 use crate::cli::trial::TrialHolder;
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::decider::record::{ConsultationOutcome, UnavailableInput, UnavailableReason};
@@ -140,6 +140,8 @@ pub struct CliDeciderPort<'a> {
     /// Where the records of a question on trial go, and what holds the trials'
     /// lock and budget; without one no such question is asked.
     trials: Option<&'a TrialHolder>,
+    /// What grades the checks on trial, and substitutes one of them.
+    checks: Option<(&'a CliCheckEvaluator<'a>, Resolve<'a>)>,
 }
 
 impl<'a> CliDeciderPort<'a> {
@@ -169,6 +171,7 @@ impl<'a> CliDeciderPort<'a> {
             budget: None,
             pending_reads: Vec::new(),
             trials: None,
+            checks: None,
         }
     }
 
@@ -190,6 +193,17 @@ impl<'a> CliDeciderPort<'a> {
     /// it their records.
     pub fn with_trials(mut self, trials: &'a TrialHolder) -> Self {
         self.trials = Some(trials);
+        self
+    }
+
+    /// Grade the checks on trial with `evaluator`, under what
+    /// [`with_trials`](Self::with_trials) was given.
+    pub(crate) fn with_checks(
+        mut self,
+        evaluator: Option<&'a CliCheckEvaluator<'a>>,
+        resolve: Resolve<'a>,
+    ) -> Self {
+        self.checks = evaluator.map(|e| (e, resolve));
         self
     }
 
@@ -564,6 +578,12 @@ impl DeciderPort for CliDeciderPort<'_> {
     fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {
         if let Some(trials) = self.trials {
             trials.hold(records, self.session_id.clone(), guard);
+        }
+    }
+
+    fn trial_checks(&mut self, state: &str) {
+        if let (Some(trials), Some((evaluator, resolve))) = (self.trials, &self.checks) {
+            evaluator.grade_trials(state, trials, resolve);
         }
     }
 }

@@ -190,7 +190,6 @@ fn the_acceptance_criterion_criterion_runs_every_outcome_in_veto() {
 }
 
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn the_shipped_shadow_fixtures_never_block() {
     let h = repo_harness(
         &fixture("comment-reason.md"),
@@ -198,6 +197,7 @@ fn the_shipped_shadow_fixtures_never_block() {
         CODE_BEFORE,
         CODE_AFTER,
     );
+    h.user_config(LONGEST_TIMEOUT);
     h.stub.push(choice("comment_reason", 0.02, 0.95, 0.03));
     let out = run(&h, "experimental");
     assert_eq!(out["state"], "done", "{}", out);
