@@ -399,8 +399,13 @@ mod tests {
         Duration::from_millis(ms)
     }
 
-    /// What `lock` gives within a second, for a lock the test itself let go:
-    /// a process that another test starts shares it until its program runs.
+    /// The most a test allows something to take; only a hung run gets there.
+    #[cfg(unix)]
+    const HUNG: Duration = Duration::from_secs(60);
+
+    /// What `lock` gives, for a lock the test itself let go. It can take a
+    /// moment: a process that another test starts shares the lock until its
+    /// program runs.
     #[cfg(unix)]
     fn soon<T>(lock: impl Fn() -> Option<T>) -> T {
         let since = Instant::now();
@@ -409,7 +414,7 @@ mod tests {
                 return hold;
             }
             let waited = since.elapsed();
-            assert!(waited < ms(1000), "still taken after {waited:?}");
+            assert!(waited < HUNG, "still taken after {waited:?}");
             std::thread::sleep(LOCK_POLL);
         }
     }

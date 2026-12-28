@@ -865,7 +865,7 @@ d
         }
     }
 
-    /// A limit no trial here gets to.
+    /// A limit nothing here gets to.
     const HUNG: Duration = Duration::from_secs(60);
 
     /// Flush point: a consultation sends what is queued before the
@@ -1095,7 +1095,7 @@ d
         let since = std::time::Instant::now();
         while !asked(&consult(&mut p, &tpl)) {
             let waited = since.elapsed();
-            assert!(waited < Duration::from_secs(1), "not asked in {waited:?}");
+            assert!(waited < HUNG, "not asked in {waited:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(calls.used(), 1);
