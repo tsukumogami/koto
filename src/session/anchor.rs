@@ -2090,7 +2090,9 @@ pub struct HoldOutcome {
     /// event. It is `None` when the live anchor already had the pointer or
     /// the write failed ([`ensure_holds_pointer`]).
     pub pointer: Option<String>,
-    /// Why the holds pointer under the live anchor couldn't be written.
+    /// Why the bucket didn't take the holds pointer under the live anchor.
+    /// One that couldn't be written for another reason isn't owed: koto
+    /// can't write it later either ([`bucket_refused`]).
     pub pointer_owed: Option<String>,
 }
 
@@ -2153,8 +2155,9 @@ pub fn outside_workspace<S: SessionBackend + ?Sized>(
 /// nothing.
 ///
 /// A failed link fails the call, as it always has; a failed pointer write
-/// doesn't: the outcome says why ([`HoldOutcome::pointer_owed`]), and the
-/// next call finds the pointer missing and writes it then.
+/// doesn't: when the bucket didn't take it, the outcome says why
+/// ([`HoldOutcome::pointer_owed`]), and the next call finds the pointer
+/// missing and writes it then.
 pub fn hold<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
@@ -2284,7 +2287,8 @@ fn hold_parts<S: ContextStore + SessionBackend>(
         match ensure_holds_pointer(store, &live, session, &session_id) {
             Ok(PointerWrite::Written) => outcome.pointer = Some(live.clone()),
             Ok(PointerWrite::Present | PointerWrite::Lost) => {}
-            Err(e) => outcome.pointer_owed = Some(format!("{e:#}")),
+            Err(e) if bucket_refused(&e) => outcome.pointer_owed = Some(format!("{e:#}")),
+            Err(_) => {}
         }
     }
     if record_activity(
@@ -2328,6 +2332,33 @@ pub enum PointerWrite {
     /// Another writer published it between this call's check and its
     /// publish; the first pointer stays.
     Lost,
+}
+
+/// The bucket refused a holds pointer or didn't answer in time. A write
+/// that fails any other way (a session with no session id, a holds
+/// directory that is a symlink) fails the same way every time.
+#[derive(Debug)]
+pub(crate) struct PointerRefused(String);
+
+impl PointerRefused {
+    /// `why` is kept on one line, as the warnings that carry it are.
+    pub(crate) fn new(why: &str) -> Self {
+        Self(crate::session::holds_check::one_line(why))
+    }
+}
+
+impl std::fmt::Display for PointerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PointerRefused {}
+
+/// Whether a holds pointer failed on the bucket ([`PointerRefused`]), so
+/// that writing it again later can succeed.
+pub(crate) fn bucket_refused(e: &anyhow::Error) -> bool {
+    e.is::<PointerRefused>()
 }
 
 #[cfg(test)]

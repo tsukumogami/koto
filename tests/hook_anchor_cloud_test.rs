@@ -386,6 +386,58 @@ fn under_environment_only_cloud_configuration_the_hooks_anchor_is_in_the_bucket(
     assert_anchor_in_bucket(&s3, &run);
 }
 
+/// An open prints its anchor and then compares the anchor's holds pointers
+/// with the bucket (koto#1442). When that listing never answers, the hook
+/// still ends well within the 20 seconds it gives the call, with the anchor
+/// the open printed.
+#[test]
+fn a_holds_listing_that_never_answers_doesnt_cost_the_hook_its_anchor() {
+    need_jq!();
+    let s3 = FakeS3::start(BUCKET);
+    let h = Host::new();
+    let ws = h.workspace("ws1");
+    let cloud = cloud_env(&s3);
+    let first = h.hook(&ws, "stalled", &cloud);
+    let anchor = assert_anchor_in_bucket(&s3, &first);
+    let mut shell = cloud.clone();
+    shell.push(("KOTO_ANCHOR".into(), anchor.clone()));
+    let init = ["init", "held", "--template", TEMPLATE_FILE];
+    h.ok(&ws, &init, &shell);
+
+    let pointers: Vec<String> = s3
+        .keys()
+        .into_iter()
+        .filter(|k| k.contains("/ctx/koto/holds/"))
+        .collect();
+    assert_eq!(pointers.len(), 1, "{pointers:?}");
+    let area = "/ctx/koto/holds/";
+    let root = &pointers[0][..pointers[0].find(area).unwrap() + area.len()];
+    let started = std::time::Instant::now();
+    h.hook(&ws, "stalled", &cloud);
+    let answered = started.elapsed();
+    // Without the record of that comparison the next open compares again.
+    let mirror = h.home.join(".koto/sessions").join(&anchor);
+    std::fs::remove_file(mirror.join("cloud-holds-check.json")).unwrap();
+    s3.stall("LIST", root, std::time::Duration::from_secs(60));
+    s3.clear_requests();
+    let started = std::time::Instant::now();
+    let run = h.hook(&ws, "stalled", &cloud);
+    let took = started.elapsed();
+    eprintln!("the hook took {took:?} with a listing that never answers, {answered:?} with one");
+    assert!(
+        s3.requests()
+            .iter()
+            .any(|r| r.list_prefix.as_deref() == Some(root)),
+        "the open compared nothing"
+    );
+    assert_eq!(run.out.code, Some(0), "{}", run.describe());
+    assert_eq!(run.anchor, Some(anchor), "{}", run.describe());
+    let log = h.home.join(".koto/anchor-hook/stalled.log");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(!log.contains("watchdog=fired"), "{log}");
+    assert!(!log.contains("watchdog=skipped"), "{log}");
+}
+
 /// With the cloud backend configured in the environment alone: the hook's
 /// anchor and a finished session it held import, from a bare shell on
 /// another host, into another workspace, where the session's held-by link

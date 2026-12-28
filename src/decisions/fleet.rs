@@ -646,13 +646,13 @@ pub fn walk<B: FleetBucket>(bucket: &B, root: Node) -> Tree {
 /// Every member has its children pointers listed, and its holds pointers
 /// unless it is a held workflow, which holds none. Every pointer is
 /// checked on its own: [`LEVEL_WORKERS`] reads run at once from one queue,
-/// so a node whose reads stall holds up none of its siblings. A children pointer is trusted only when the child's current
-/// dispatcher record names the node it sits under and its header carries
-/// the pointer's session id; a holds pointer only when the workflow's
-/// header carries its session id and the workflow holds a held-by link to
-/// the anchor. A child already reached is never read again, so a cycle
-/// ends. With `opts.areas` set, each member below the position has those
-/// decision areas read too.
+/// so a node whose reads stall holds up none of its siblings. A children
+/// pointer is trusted only when the child's current dispatcher record names
+/// the node it sits under and its header carries the pointer's session id;
+/// a holds pointer only when the workflow's header carries its session id
+/// and the workflow holds a held-by link to the anchor. A child already
+/// reached is never read again, so a cycle ends. With `opts.areas` set,
+/// each member below the position has those decision areas read too.
 ///
 /// A session a pointer names and `bucket` holds on this host
 /// ([`FleetBucket::held_here`]) is listed first. When that listing confirms

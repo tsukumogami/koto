@@ -2219,10 +2219,11 @@ impl CloudBackend {
     /// two workspaces sharing an anchor name keep their pointers apart. A
     /// header that records none was written by an older koto, and this
     /// directory's prefix stands in. Fails unless the bucket confirms the
-    /// write by `until`, when koto stops waiting for it. The key is built
-    /// from checked parts only. The object sits outside the anchor's
-    /// manifest, as the pin record does, so no sync copies it back or
-    /// counts it as context.
+    /// write by `until`, when koto stops waiting for it; a failure of the
+    /// bucket's is a [`PointerRefused`](crate::session::anchor::PointerRefused).
+    /// The key is built from checked parts only. The object sits outside the
+    /// anchor's manifest, as the pin record does, so no sync copies it back
+    /// or counts it as context.
     pub(crate) fn put_holds_pointer(
         &self,
         anchor: &str,
@@ -2230,10 +2231,14 @@ impl CloudBackend {
         body: &[u8],
         until: std::time::Instant,
     ) -> anyhow::Result<()> {
+        use crate::session::anchor::PointerRefused;
         use crate::session::continues_bucket::is_workspace_prefix;
         use crate::session::validate::validate_session_id;
 
         self.refuse_if_read_only("writing a holds pointer")?;
+        // Not cut short at `until`: a lookup that ran out of time is
+        // remembered, and the activity event a tick writes next would then
+        // go under this directory's prefix.
         let anchor_prefix = self.home(anchor);
         let workflow_prefix = crate::session::anchor::recorded_prefix(&self.local, workflow)
             .unwrap_or_else(|| self.prefix.clone());
@@ -2254,7 +2259,10 @@ impl CloudBackend {
             .ending_at(until)
             .put_object(&key, body)
             .map_err(|e| {
-                anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
+                PointerRefused::new(&format!(
+                    "PUT {key} failed: {}",
+                    without_url_userinfo(&e.to_string())
+                ))
             })?;
         Ok(())
     }

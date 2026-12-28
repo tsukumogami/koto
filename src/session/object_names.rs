@@ -320,6 +320,7 @@ mod tests {
             sync_stamp::MANIFEST_FILE,
             sync_stamp::CHECK_FILE,
             sync_stamp::HOLDS_CHECK_FILE,
+            sync_stamp::HOLDS_EARLIER_FILE,
             sync_stamp::SYNCED_FILE,
             sync_stamp::OWED_FILE,
             "runs/r1/status.json",

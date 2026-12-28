@@ -425,7 +425,8 @@ own `-sN` family and are written only on the local host.
 Key assumptions:
 
 - Decision 4's refusal runs in `koto next` before `hold_from_tick`, and in
-  `koto init` before `point_from_env` and `hold_after_init`, so a stale tick never links A1 into W'.
+  `koto init` before `point_from_env` and `hold_after_init`, so a stale tick
+  never links A1 into W'.
 - Every sealed log is kept for good, as the stand-alone design says and
   Decision 5 keeps.
 - Nothing here depends on koto#1023 merging. If it merges, its stamps

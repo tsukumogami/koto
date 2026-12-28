@@ -218,6 +218,131 @@ fn opening_a_successor_writes_the_pointers_the_closed_anchor_lost() {
     assert_eq!(identities(&read), [q], "{read}");
 }
 
+/// The bucket doesn't answer while one successor opens, and while the next
+/// does. The first anchor's comparison is still made, by the last one.
+#[test]
+fn a_closed_anchor_is_compared_by_later_ones_until_that_is_complete() {
+    let p = pair();
+    let prefix = prefix_of(&p.s3, &p.a, &p.top);
+    let env = [
+        ("KOTO_DISPATCHER_ANCHOR", p.top.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", prefix.as_str()),
+    ];
+    let first = p.b.anchor_with("seat", &env, &["--observed-key=k1"]);
+    assert_ok(&init(&p.b, "seat-run", &first, &[]));
+    let q = p.b.ask("seat-run", "seat-q", "person:owner");
+    p.s3.remove(&pointer(&p.b, &first, "seat-run"));
+    p.s3.fail("LIST", &holds_root(&p.b, &first), 503);
+
+    p.b.close("seat", "k1");
+    let open = |harness: &str, source: &str| {
+        let verb = ["session", "anchor", "open", "--process=host:1:1"];
+        p.b.run_env(&env, &[verb.as_slice(), &[harness, source]].concat())
+    };
+    let out = open("--harness-session=seat", "--source=resume");
+    assert_ok(&out);
+    assert!(out.stdout.contains("opened=successor"), "{}", out.stdout);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    assert!(told(&out)[0].contains(&format!("'{first}'")));
+    assert!(told(&out)[0].contains("or its successor"), "{}", out.stderr);
+    // A `/clear` in the same process succeeds it.
+    let out = open("--harness-session=cleared", "--source=clear");
+    assert_ok(&out);
+    let previous = format!("previous={first}-s2\n");
+    assert!(out.stdout.contains(&previous), "{}", out.stdout);
+    let third = "anchor-cleared".to_string();
+    assert!(!listed(&p, &q));
+
+    p.s3.clear_faults();
+    assert_ok(&init(&p.b, "later-run", &third, &[]));
+    let out = tick(&p.b, "later-run", &third, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(listed(&p, &q));
+
+    // It was complete, so the closed anchor isn't asked about again.
+    p.s3.clear_requests();
+    assert_ok(&tick(&p.b, "later-run", &third, &[ALWAYS]));
+    assert_eq!(asked(&p.s3, &p.b, &third), (1, 0));
+    assert_eq!(asked(&p.s3, &p.b, &first), (0, 0));
+}
+
+/// A session whose header has no session id can get no pointer, now or
+/// later. koto says nothing about it, and goes on with the others.
+#[test]
+fn a_session_with_no_id_is_passed_over_in_silence() {
+    let p = pair();
+    let q = lane(&p);
+    assert_ok(&init(&p.b, "noid", &p.child, &[]));
+    let state = "koto-noid.state.jsonl";
+    let path = p.b.home.join(".koto/sessions/noid").join(state);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (header, events) = text.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    header["session_id"] = "".into();
+    let text = format!("{header}\n{events}");
+    std::fs::write(&path, &text).unwrap();
+    let key = format!("{}/noid/{state}", workspace_prefix(&p.b.ws));
+    assert!(p.s3.object(&key).is_some(), "{key}");
+    p.s3.put(&key, text.as_bytes());
+    let mirror = p.b.home.join(".koto/sessions").join(&p.child);
+    std::fs::remove_file(mirror.join("ctx/koto/holds/noid")).unwrap();
+    p.s3.remove(&pointer(&p.b, &p.child, "noid"));
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+
+    for _ in 0..2 {
+        let out = tick(&p.b, "noid", &p.child, &[ALWAYS]);
+        assert_ok(&out);
+        assert!(told(&out).is_empty(), "{}", out.stderr);
+    }
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "noid")).is_none());
+    assert!(listed(&p, &q));
+}
+
+/// Nothing this home can look at cheaply tells that a session it still has
+/// is gone from the bucket, so it gets a pointer too. The read passes over
+/// that one without a word.
+#[test]
+fn a_session_gone_from_the_bucket_gets_a_pointer_the_read_ignores() {
+    let p = pair();
+    let q = lane(&p);
+    assert_ok(&init(&p.b, "gone", &p.child, &[]));
+    for key in
+        p.s3.keys_under(&format!("{}/gone/", workspace_prefix(&p.b.ws)))
+    {
+        p.s3.remove(&key);
+    }
+    p.s3.remove(&pointer(&p.b, &p.child, "gone"));
+    assert_ok(&tick(&p.b, "lane", &p.child, &[ALWAYS]));
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "gone")).is_some());
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [q], "{read}");
+    assert!(unread(&read).is_empty(), "{read}");
+}
+
+/// koto refuses to write below a holds directory that is a symlink, each
+/// time. Nothing promises a later write.
+#[test]
+fn a_pointer_that_can_never_be_written_is_not_called_owed() {
+    let p = pair();
+    lane(&p);
+    let holds =
+        p.b.home
+            .join(".koto/sessions")
+            .join(&p.child)
+            .join("ctx/koto/holds");
+    let aside = p.b.home.join("aside");
+    std::fs::rename(&holds, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &holds).unwrap();
+    let out = init(&p.b, "other", &p.child, &[]);
+    assert_ok(&out);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    let out = tick(&p.b, "other", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+}
+
 #[test]
 fn a_refused_pointer_is_named_by_init_and_written_by_the_next_tick() {
     let p = pair();

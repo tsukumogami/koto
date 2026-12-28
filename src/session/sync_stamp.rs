@@ -23,6 +23,8 @@
 //!   compared the sessions the anchor holds with the holds pointers in the
 //!   bucket, and whether that comparison settled every one of them
 //!   ([`crate::session::holds_check`]).
+//! - `cloud-holds-earlier.json`: in an anchor's directory, the anchors before
+//!   it whose holds pointers this host still has to compare.
 //! - `cloud-ctx-synced.json` ([`SyncedKeys`]): for each context key, the
 //!   hash this host last knew the session's home to hold, so which of two
 //!   differing copies moved is read from hashes, not host clocks (koto#524).
@@ -70,6 +72,10 @@ pub const CHECK_FILE: &str = "cloud-check.json";
 /// File name, in an anchor's directory, of the last comparison of its holds
 /// pointers with the bucket.
 pub const HOLDS_CHECK_FILE: &str = "cloud-holds-check.json";
+
+/// File name, in an anchor's directory, of the names of the anchors before
+/// it whose holds pointers weren't all compared yet.
+pub const HOLDS_EARLIER_FILE: &str = "cloud-holds-earlier.json";
 
 /// File name of the context hashes this host last synced with a session's
 /// home.
@@ -536,6 +542,26 @@ pub fn save_holds_check(dir: &Path, bucket: &str, complete: bool, now: std::time
 /// Make the next comparison of the anchor in `dir` due at once.
 pub fn forget_holds_check(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(HOLDS_CHECK_FILE));
+}
+
+/// The anchors before the one in `dir` whose comparison is still to be
+/// completed ([`HOLDS_EARLIER_FILE`]); empty when there is no such list, or
+/// one that can't be read.
+pub fn load_earlier_anchors(dir: &Path) -> Vec<String> {
+    std::fs::read(dir.join(HOLDS_EARLIER_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Keep `names` as the list [`load_earlier_anchors`] reads; an empty one
+/// removes the file. Best-effort.
+pub fn save_earlier_anchors(dir: &Path, names: &[String]) {
+    if names.is_empty() {
+        let _ = std::fs::remove_file(dir.join(HOLDS_EARLIER_FILE));
+    } else if let Ok(bytes) = serde_json::to_vec(names) {
+        write_replacing(dir, HOLDS_EARLIER_FILE, &bytes);
+    }
 }
 
 /// Mark the session in `dir` as owing its summary ([`SUMMARY_OWED_FILE`]).

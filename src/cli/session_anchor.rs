@@ -14,8 +14,7 @@ use anyhow::Result;
 use clap::Subcommand;
 
 use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source};
-use crate::session::cloud::CloudBackend;
-use crate::session::holds_check::{self, When};
+use crate::session::holds_check::{self, Unsettled};
 use crate::session::{fleet, Backend, SessionBackend};
 
 /// The `koto session anchor` verbs.
@@ -46,8 +45,9 @@ pub enum AnchorCommand {
     /// create-only. A pointer that can't be written warns on stderr and
     /// never fails the open. Every open, once it has printed, writes again
     /// the holds pointers the bucket is missing for the sessions the anchor
-    /// (for a successor, the one before it) holds in this home; that takes 5
-    /// seconds at most, and one that fails warns on stderr.
+    /// holds in this home, and those of a closed anchor before it until all
+    /// of them are there; that takes 5 seconds at most, and one that fails
+    /// warns on stderr.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
@@ -278,15 +278,14 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 repair_dispatcher_link(backend, &outcome.anchor);
             }
             if let Backend::Cloud(c) = backend {
-                match &outcome.predecessor {
-                    // A successor holds nothing yet. The anchor before it
-                    // won't be ticked under or opened again, so what it
-                    // holds is compared here for the last time.
-                    Some(pred) => compare_holds(c, pred, When::Now),
+                warn_unsettled(match &outcome.predecessor {
+                    // The anchor before it won't be ticked under or opened
+                    // again, so its successor compares what it holds.
+                    Some(pred) => holds_check::take_over(c, &outcome.anchor, pred),
                     // An anchor created again after its removal is new, and
                     // the sessions it held still have their links to it.
-                    None => compare_holds(c, &outcome.anchor, When::Due),
-                }
+                    None => holds_check::run(c, &outcome.anchor),
+                });
             }
             Ok(())
         }
@@ -523,9 +522,9 @@ pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
 
 /// [`hold_after_init`] for a tick, with the holds pointer, and then the
 /// comparison of what the live anchor holds here with its pointers in the
-/// bucket, when one is due ([`holds_check`]). A tick whose own pointer was
-/// refused leaves the comparison to the next one: the bucket just didn't
-/// answer, or said no.
+/// bucket, when one is due ([`holds_check`]). A tick whose own pointer the
+/// bucket refused leaves the comparison to the next one. One whose pointer
+/// can't be written at all says nothing, as before, and still compares.
 pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
     let Some(name) = holding_anchor(backend, session) else {
         return;
@@ -551,15 +550,16 @@ pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
             holds_check::make_due(cloud, &live);
             warn_pointer_owed(session, &live, &reason);
         }
-        None => compare_holds(cloud, &live, When::Due),
+        None => warn_unsettled(holds_check::run(cloud, &live)),
     }
 }
 
 /// Write the holds pointer of the session `koto init` just created, before
 /// the command prints `out`, and name it there as `pointer_owed` (`anchor`,
 /// `reason`) when the bucket didn't take it: until it is written, a read in
-/// another home doesn't find the session. It waits for the bucket at most
-/// [`anchor::POINTER_WAIT`] and never fails the command.
+/// another home doesn't find the session. A pointer that can't be written at
+/// all isn't named, since koto won't write it later. It waits for the bucket
+/// at most [`anchor::POINTER_WAIT`] and never fails the command.
 pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
     store: &S,
     session: &str,
@@ -575,16 +575,18 @@ pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
     let Some((live, Err(e))) = anchor::point(cloud, session, &name) else {
         return;
     };
+    if !anchor::bucket_refused(&e) {
+        return;
+    }
     let reason = format!("{e:#}");
     holds_check::make_due(cloud, &live);
     warn_pointer_owed(session, &live, &reason);
     out["pointer_owed"] = serde_json::json!({"anchor": live, "reason": reason});
 }
 
-/// Compare the holds pointers of `anchor` with the bucket, and say on
-/// stderr what stays unsettled.
-fn compare_holds(cloud: &CloudBackend, anchor: &str, when: When) {
-    if let Some(unsettled) = holds_check::run(cloud, anchor, when) {
+/// Say on stderr what a comparison left unsettled.
+fn warn_unsettled(unsettled: Option<Unsettled>) {
+    if let Some(unsettled) = unsettled {
         eprintln!("warning: {unsettled}");
     }
 }

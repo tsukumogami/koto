@@ -22,6 +22,11 @@
 //! init whose own pointer was refused it is due at once. The record of the
 //! last one is a file of this host ([`sync_stamp::HOLDS_CHECK_FILE`]).
 //!
+//! A closed anchor is neither ticked under nor opened again, so its
+//! successor compares what it holds ([`take_over`]), and keeps it on a list
+//! ([`sync_stamp::HOLDS_EARLIER_FILE`]) until one such comparison was
+//! complete. The list passes on to the next successor.
+//!
 //! It never fails a command: the caller prints [`Unsettled`] on stderr and
 //! goes on. It ends [`TIME_LIMIT`] after it began, and what is still
 //! missing then is written by the next ones.
@@ -29,7 +34,9 @@
 //! What it can't mend: a home where koto no longer runs under the anchor
 //! compares nothing, and a session whose header records no bucket prefix
 //! (created under the local store, or by a koto that recorded none) is
-//! passed over, since nothing here says where the bucket keeps it.
+//! passed over, since nothing here says where the bucket keeps it. So is one
+//! whose pointer this host can't build or keep, such as a session with no
+//! session id: trying again changes nothing there.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -45,20 +52,12 @@ pub const EVERY: Duration = Duration::from_secs(600);
 /// How long koto waits for the listing of an anchor's holds pointers.
 pub const LIST_WAIT: Duration = Duration::from_secs(3);
 
-/// How long one comparison takes at most, its listing and writes together.
+/// How long one command compares at most, listings and writes together. The
+/// lookup of an anchor whose header records no prefix can add to it.
 pub const TIME_LIMIT: Duration = Duration::from_secs(5);
 
 /// How many pointers are written at once.
 const WRITERS: usize = 8;
-
-/// When a comparison runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum When {
-    /// Unless the last one still stands.
-    Due,
-    /// Whatever the last one said.
-    Now,
-}
 
 /// A comparison that couldn't settle every session the anchor holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,8 +90,8 @@ impl fmt::Display for Unsettled {
         }
         write!(
             f,
-            ": {reason}; koto tries again at a next `koto next` under the anchor, or when the \
-             anchor is opened"
+            ": {reason}; koto tries again at a later `koto next` under that anchor or its \
+             successor, or when one of them is opened"
         )
     }
 }
@@ -111,35 +110,110 @@ pub fn make_due(cloud: &CloudBackend, anchor: &str) {
 }
 
 /// Compare what `anchor` holds here with the bucket and write what is
-/// missing there. `None` when every pointer is in place, and when there was
-/// nothing to do.
-pub fn run(cloud: &CloudBackend, anchor: &str, when: When) -> Option<Unsettled> {
-    if cloud.is_read_only() || !anchor::is_anchor(cloud, anchor) {
+/// missing there, when a comparison is due, and then the same for the
+/// anchors before it that are still on its list. `None` when nothing is
+/// known to be unsettled.
+pub fn run(cloud: &CloudBackend, anchor: &str) -> Option<Unsettled> {
+    if cloud.is_read_only() {
         return None;
+    }
+    let until = Instant::now() + TIME_LIMIT;
+    match look(cloud, anchor, until) {
+        Look::Unsettled(unsettled) => Some(unsettled),
+        Look::Settled | Look::NotDue => settle_earlier(cloud, anchor, until),
+    }
+}
+
+/// [`run`] for `successor`, just opened after `earlier`: it holds nothing
+/// yet, so what `earlier` holds is compared, and stays on the successor's
+/// list, with what was still on `earlier`'s own, until that is complete.
+pub fn take_over(cloud: &CloudBackend, successor: &str, earlier: &str) -> Option<Unsettled> {
+    if cloud.is_read_only() {
+        return None;
+    }
+    let mut names = vec![earlier.to_string()];
+    names.extend(sync_stamp::load_earlier_anchors(
+        &cloud.session_dir(earlier),
+    ));
+    // The list first, so that an open stopped on the way loses nothing.
+    sync_stamp::save_earlier_anchors(&cloud.session_dir(successor), &names);
+    make_due(cloud, earlier);
+    settle_earlier(cloud, successor, Instant::now() + TIME_LIMIT)
+}
+
+/// Compare the anchors on `anchor`'s list and take each one that is settled
+/// off it. It stops at the first that isn't, since the bucket is most likely
+/// not answering, and when too little of the time is left for a listing.
+fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant) -> Option<Unsettled> {
+    let dir = cloud.session_dir(anchor);
+    let names = sync_stamp::load_earlier_anchors(&dir);
+    let mut unsettled = None;
+    let left: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            if unsettled.is_some() || Instant::now() + LIST_WAIT > until {
+                return true;
+            }
+            match look(cloud, name, until) {
+                Look::Settled => false,
+                Look::NotDue => true,
+                Look::Unsettled(why) => {
+                    unsettled = Some(why);
+                    true
+                }
+            }
+        })
+        .cloned()
+        .collect();
+    if left != names {
+        sync_stamp::save_earlier_anchors(&dir, &left);
+    }
+    unsettled
+}
+
+/// What [`look`] found.
+enum Look {
+    /// Every pointer koto can write is in place, or there is none to write.
+    Settled,
+    /// The last comparison still stands.
+    NotDue,
+    Unsettled(Unsettled),
+}
+
+/// One comparison of one anchor, when it is due, ending at `until`.
+fn look(cloud: &CloudBackend, anchor: &str, until: Instant) -> Look {
+    if !anchor::is_anchor(cloud, anchor) {
+        return Look::Settled;
     }
     let dir = cloud.session_dir(anchor);
     let bucket = cloud.bucket_name();
-    if when == When::Due {
-        let last = sync_stamp::load_holds_check(&dir, &bucket, SystemTime::now());
-        if !due(last, cloud.check_window()) {
-            return None;
-        }
+    let last = sync_stamp::load_holds_check(&dir, &bucket, SystemTime::now());
+    if !due(last, cloud.check_window()) {
+        return Look::NotDue;
     }
     let settled = match held_here(cloud, anchor, &bucket) {
         // Nothing was compared, so nothing is recorded: a record made when
         // the anchor opened would put off the first comparison that counts.
-        Ok(held) if held.is_empty() => return None,
-        Ok(held) => compare(cloud, anchor, &held),
+        Ok(held) if held.is_empty() => return Look::Settled,
+        Ok(held) => compare(cloud, anchor, &held, until),
         Err(e) => Err((None, e)),
     };
     // The time it ended, so that one that used all of its time isn't due
     // again at once.
     sync_stamp::save_holds_check(&dir, &bucket, settled.is_ok(), SystemTime::now());
-    settled.err().map(|(missing, reason)| Unsettled {
-        anchor: anchor.to_string(),
-        missing,
-        reason,
-    })
+    match settled {
+        Ok(()) => Look::Settled,
+        Err((missing, reason)) => Look::Unsettled(Unsettled {
+            anchor: anchor.to_string(),
+            missing,
+            reason: one_line(&reason),
+        }),
+    }
+}
+
+/// `text` on one line: a bucket's error can carry the lines of its answer.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a comparison is due, `last` being how long ago the last one was
@@ -155,17 +229,31 @@ fn due(last: Option<(Duration, bool)>, window: Duration) -> bool {
 
 type Failure = (Option<(usize, usize)>, String);
 
-fn compare(cloud: &CloudBackend, anchor: &str, held: &[Held]) -> Result<(), Failure> {
-    let until = Instant::now() + TIME_LIMIT;
+fn compare(
+    cloud: &CloudBackend,
+    anchor: &str,
+    held: &[Held],
+    until: Instant,
+) -> Result<(), Failure> {
     // No answer of the command speaks of these pointers.
     let _older = store_context::push_older_writes();
-    let home = cloud
-        .home_prefix(anchor)
-        .map_err(|e| (None, e.to_string()))?
-        .prefix;
+    // An anchor whose header records no prefix costs a lookup, with the
+    // limits every lookup has (10 seconds). A shorter one isn't safe: its
+    // failure is remembered, and what the command writes to the anchor
+    // later would go under this directory's prefix.
+    let (home, _) = cloud
+        .home_within(anchor, Duration::MAX, Duration::MAX)
+        .map_err(|e| (None, e))?
+        .ok_or_else(|| (None, "the bucket has two copies of the anchor".to_string()))?;
+    if Instant::now() >= until {
+        return Err((None, "looking up the anchor took too long".to_string()));
+    }
     let root = fleet::holds_root(&home, anchor);
     let there: BTreeSet<(String, String)> = cloud
-        .list_whole_within(&root, LIST_WAIT)
+        .list_whole_within(
+            &root,
+            LIST_WAIT.min(until.saturating_duration_since(Instant::now())),
+        )
         .map_err(|e| (None, e))?
         .iter()
         .filter_map(|o| fleet::parse_pointer_key(o.key.strip_prefix(&root)?).ok())
@@ -180,6 +268,7 @@ fn compare(cloud: &CloudBackend, anchor: &str, held: &[Held]) -> Result<(), Fail
         }
         anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until)
             .err()
+            .filter(anchor::bucket_refused)
             .map(|e| format!("{e:#}"))
     })
     .into_iter()
