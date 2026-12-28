@@ -1061,6 +1061,17 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A restarted session records the machine it was restarted on
+  ([koto#1457](https://github.com/tsukumogami/koto/issues/1457)).** A session
+  started by `koto session replace <name> --restart` recorded no machine name,
+  so `koto dashboard` couldn't say where it runs. It now takes the name of the
+  machine the command runs on, as a session made by `koto init` does. One that
+  an older koto restarted stays without a name. As for a session made by
+  `koto init`, a person's answer is refused with `session_place_unread` when
+  the session's last step has no koto home id and the recorded machine isn't
+  the one that wrote to it last, until the next `koto next` where the session
+  runs. If that home's id file is damaged or was copied from another machine,
+  a person runs `koto session new-home-id` there first.
 - **A cancelled batch child no longer holds up its batch
   ([koto#1380](https://github.com/tsukumogami/koto/issues/1380)).** After
   `koto cancel <child>` the parent went on counting the child as running, the
