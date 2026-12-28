@@ -929,17 +929,18 @@ fn a_restarted_session_without_an_id_runs_on_the_machine_its_start_names() {
     s.record_all(&s.b);
 }
 
-/// Another machine that only took over the store's copy doesn't run the
-/// session, so it takes no answer. Neither does the right one, until its next
-/// step with an id.
+/// Another machine that only added a context key doesn't run the session, so
+/// it takes no answer. Neither does the right one, until its next step with an
+/// id.
 #[test]
-fn a_restarted_session_without_an_id_isnt_answered_where_it_was_only_copied() {
+fn a_restarted_session_without_an_id_isnt_answered_where_only_a_key_was_added() {
     let (s, c) = restarted_without_ids(Broken::Damaged);
-    c.take(RAISER);
+    c.add_key(RAISER, "note.txt");
     let on_c = c.cant_tell(&s.s3, &s.asks, "unreadable");
     assert!(on_c.contains("its log names 'b'"), "{on_c}");
     s.b.cant_tell(&s.s3, &s.asks, "unreadable");
     std::fs::remove_file(s.b.id_file()).unwrap();
+    s.b.take(RAISER);
     s.b.next(RAISER, "stay");
     c.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
     s.record_all(&s.b);
@@ -950,15 +951,17 @@ fn a_restarted_session_without_an_id_isnt_answered_where_it_was_only_copied() {
 #[test]
 fn a_restarted_session_carried_on_without_an_id_waits_for_a_step_with_one() {
     let (s, c) = restarted_without_ids(Broken::Damaged);
-    c.take(RAISER);
     c.damage_id();
     c.next(RAISER, "stay");
     c.cant_tell(&s.s3, &s.asks, "unreadable");
     s.b.cant_tell(&s.s3, &s.asks, "unreadable");
     std::fs::remove_file(c.id_file()).unwrap();
     c.next(RAISER, "stay");
+    s.b.ok(&["session", "new-home-id"]);
     s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("c"));
-    s.record_all(&c);
+    for way in WAYS {
+        c.records(&c.raise(way), way);
+    }
 }
 
 /// A machine with no name set is known by its hostname, which a restart

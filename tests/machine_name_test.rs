@@ -493,9 +493,9 @@ fn a_new_session_records_env_then_config_then_hostname_on_the_cloud_backend() {
 /// The ways to restart a session, and the name the new one gets.
 const RESTARTS: [(&[&str], &str); 4] = [
     (&[], "wf"),
-    (&["--template", "child.md"], "wf"),
+    (&["--template", "other.md"], "wf"),
     (&["--as", "new"], "new"),
-    (&["--as", "new", "--template", "child.md"], "new"),
+    (&["--as", "new", "--template", "other.md"], "new"),
 ];
 
 /// A session created on `machine-a` and restarted on `machine-b` in each way
@@ -514,6 +514,8 @@ fn check_restarts(cloud: bool) {
         let a = Machine::new(&root, "a", &ws, store).named("machine-a");
         let b = Machine::new(&root, home_of_b, &ws, store).named("machine-b");
         a.write_templates();
+        let other = WORK.replace("machine-work", "machine-other");
+        std::fs::write(ws.join("other.md"), other).unwrap();
         a.init("wf");
         assert_eq!(a.recorded("wf").as_deref(), Some("machine-a"));
 
