@@ -1775,6 +1775,14 @@ koto context list <name> --prefix "review/"
 
 Returns an empty array `[]` when no keys exist (or none match the prefix).
 
+Under the cloud backend the list is this host's keys together with those in the
+bucket's list of the session's keys. When the bucket shows that list and koto
+can't read it, because fetching it fails or its bytes don't parse, the command
+prints no array: it exits 3 with a JSON error on stdout that says keys may be
+missing on this host and to run the command again. When the bucket doesn't
+answer at all, a session of this workspace is listed from this host, with a
+warning on stderr, and keys only the bucket holds aren't in that list.
+
 #### context history
 
 Prints one key's write history as a JSON array: one record per write, oldest first, read from the session's log.

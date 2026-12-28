@@ -430,7 +430,7 @@ When agents write files directly to the session directory, the engine can't trac
 | `koto context add <session> <key> [--from-file <path>]` | Submit content. Reads from stdin by default, or from a file with `--from-file`. |
 | `koto context get <session> <key> [--to-file <path>]` | Retrieve content. Writes to stdout by default, or to a file with `--to-file`. |
 | `koto context exists <session> <key>` | Check if a key exists. Exits 0 if present, 1 if not. |
-| `koto context list <session> [--prefix <prefix>]` | List keys as a JSON array. Optionally filter by prefix. |
+| `koto context list <session> [--prefix <prefix>]` | List keys as a JSON array. Optionally filter by prefix. Exits 3 with an error, and no array, when the bucket's list of the session's keys can't be read. |
 
 ### Submitting content from a skill
 

@@ -182,7 +182,9 @@ fn set_locked(
 /// `session` moves: `session` itself when it is an anchor, else every
 /// anchor its held-by links name, and `also` (the `KOTO_ANCHOR` of a
 /// `koto init --continues`, which writes its held-by link only after the
-/// relation). Sorted, without repeats.
+/// relation). Sorted, without repeats. When the session's links can't all be
+/// read, the anchors known here are returned and one warning on stderr says
+/// that others may be missing.
 pub fn successor_anchors(backend: &Backend, session: &str, also: Option<&str>) -> Vec<String> {
     let is_anchor = |name: &str| {
         is_session_name(name)
@@ -194,8 +196,18 @@ pub fn successor_anchors(backend: &Backend, session: &str, also: Option<&str>) -
     if is_anchor(session) {
         return vec![session.to_string()];
     }
-    let mut out: Vec<String> = links::read_links(backend, session)
-        .unwrap_or_default()
+    let (held, complete) = match links::read_links_here(backend, session) {
+        Ok(found) => (found.links, found.complete),
+        Err(_) => (Vec::new(), false),
+    };
+    if !complete {
+        eprintln!(
+            "warning: the links of session '{session}' could not all be read, so an anchor that \
+             holds it may be missing from those moved to the dispatcher of the session it \
+             continues; recording the relation again tries again"
+        );
+    }
+    let mut out: Vec<String> = held
         .into_iter()
         .filter(|l| l.kind == LinkKind::HeldBy)
         .map(|l| l.peer)
