@@ -232,9 +232,12 @@ impl Harness {
         project_trust::trust(&self.home().join(".koto"), &self.dir);
     }
 
-    /// A `koto` command with no decider env set at all.
+    /// A `koto` command with no decider env set at all. A debug build keeps
+    /// the records of a trial, which no session store can do yet; a test
+    /// about their absence removes the variable.
     pub fn koto(&self) -> Command {
         let mut cmd = crate::koto_command::koto_std();
+        cmd.env("KOTO_TEST_HELD_RECORDS", "append");
         cmd.env_remove("CLAUDE_CODE_SESSION_ID");
         cmd.current_dir(&self.dir);
         cmd.env("HOME", self.home());

@@ -52,6 +52,7 @@ pub(crate) mod short_retention;
 mod sink_check;
 mod store_guard;
 pub mod task_spawn_error;
+pub mod trial;
 pub mod validate_feed;
 pub mod vars;
 #[cfg(test)]
@@ -9183,8 +9184,7 @@ fn handle_next(
                     &overlay,
                 );
                 append_rule_deliveries(
-                    backend,
-                    &name,
+                    |payload, ts| backend.append_event(&name, payload, ts),
                     directive_deliveries(&compiled, &resp, &variables, &overlay),
                 );
                 // The delivery record is appended before the print -- see
@@ -10242,6 +10242,9 @@ fn handle_next(
     // network call.
     let render_for_decider =
         |raw: &str| -> String { substitute_plain(raw, &runtime_vars, &variables, &overlay) };
+    // Outlives the port: a trial's records go out with the first event
+    // appended below, after the loop.
+    let trials = crate::cli::trial::TrialHolder::new(ledger_root());
     let mut decider_port: Option<crate::cli::decider_port::CliDeciderPort<'_>> =
         if decider_settings.opted_in() {
             crate::decider::build_decider(&decider_settings).map(|provider| {
@@ -10257,6 +10260,7 @@ fn handle_next(
                 )
                 .with_ledger_root(ledger_root())
                 .with_budget(consult_budget.clone())
+                .with_trials(&trials)
             })
         } else {
             None
@@ -10881,7 +10885,7 @@ fn handle_next(
                         },
                         timestamp: ts.clone(),
                     };
-                    if let Err(e) = backend.append_event(&name, &payload, &ts) {
+                    if let Err(e) = trials.append(backend, &name, &payload, &ts) {
                         eprintln!("warning: failed to append SchedulerRan event: {}", e);
                     }
                 }
@@ -11128,8 +11132,7 @@ fn handle_next(
             // delivers them, after every check that ran this tick.
             let carried = directive_deliveries(&compiled, &resp, &variables, &overlay);
             append_rule_deliveries(
-                backend,
-                &name,
+                |payload, ts| trials.append(backend, &name, payload, ts),
                 rule_deliveries
                     .into_iter()
                     .chain(check_deliveries)
@@ -11153,7 +11156,7 @@ fn handle_next(
                     state: final_state.clone(),
                     details_included: Some(resp.carries_details()),
                 };
-                if let Err(e) = backend.append_event(&name, &payload, &ts) {
+                if let Err(e) = trials.append(backend, &name, &payload, &ts) {
                     eprintln!(
                         "warning: failed to append InstructionsDelivered event: {}",
                         e
@@ -11263,18 +11266,18 @@ fn journal_response(
     }
 }
 
-/// Append one `rule_delivered` event per delivery, in order. Called only
+/// Append one `rule_delivered` event per delivery, in order, with `append`,
+/// which takes the event and its time. Called only
 /// after the response has printed, so a failed append is a warning: the
 /// delivery already happened and can't be taken back.
 #[cfg(unix)]
 fn append_rule_deliveries(
-    backend: &dyn SessionBackend,
-    name: &str,
+    append: impl Fn(&EventPayload, &str) -> anyhow::Result<()>,
     deliveries: impl IntoIterator<Item = crate::decider::check::RuleDelivered>,
 ) {
     for delivery in deliveries {
         let payload = EventPayload::RuleDelivered(delivery);
-        if let Err(e) = backend.append_event(name, &payload, &now_iso8601()) {
+        if let Err(e) = append(&payload, &now_iso8601()) {
             eprintln!("warning: failed to append RuleDelivered event: {}", e);
         }
     }

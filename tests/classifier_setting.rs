@@ -1172,7 +1172,7 @@ fn get_list_and_list_json_show_the_setting_in_effect() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_use_without_a_level_asks_nothing_on_any_setting() {
+fn a_use_without_a_level_acts_on_no_setting() {
     let uses = [
         (
             "question",
@@ -1195,7 +1195,10 @@ fn a_use_without_a_level_asks_nothing_on_any_setting() {
         for env in ["", "new=stable", "new=experimental", "old=auto"] {
             let h = started(unnamed);
             let out = next(with_env(&h, env));
-            assert_eq!(h.stub.request_count(), 0, "{kind}, {env:?}");
+            // Only a question is asked, only here, and it changes nothing.
+            let on_trial = *kind == "question" && env == "new=experimental";
+            let requests = usize::from(on_trial);
+            assert_eq!(h.stub.request_count(), requests, "{kind}, {env:?}");
             assert_eq!(out, opted_out, "{kind}, {env:?}");
             assert!(!extracted(&h), "{kind}, {env:?}");
 

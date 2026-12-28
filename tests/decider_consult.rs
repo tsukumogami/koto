@@ -365,14 +365,18 @@ fn an_undeclared_state_makes_no_request() {
 
 #[test]
 fn all_values_off_makes_no_request() {
-    // `off` is a word of questions without a level, and those aren't asked on
-    // any setting yet. Once `experimental` asks them, this one still isn't.
+    // `off` is a word of questions without a level. `experimental` asks such
+    // a question, but not one whose answers are all `off`.
     let tpl = standard("never", "never")
         .replace("          stability: stable\n", "")
         .replace("mode: never", "mode: off");
-    for setting in ["stable", "experimental"] {
+    for setting in ["none", "stable", "experimental", "a key alone", "old auto"] {
         let h = ready(&tpl, vec![go()]);
-        let out = h.next(h.koto_setting(setting));
+        let out = h.next(match setting {
+            "a key alone" => h.koto_key(),
+            "old auto" => h.koto_mode("auto"),
+            named => h.koto_setting(named),
+        });
         assert_eq!(json_out(&out)["state"], "review", "{setting}");
         assert_eq!(h.stub.request_count(), 0, "{setting}");
         assert!(h.consultations().is_empty(), "{setting}");
@@ -840,7 +844,6 @@ fn shadow_changes_nothing_the_agent_sees() {
 /// What the test above checked while an old `shadow` still asked: an answer
 /// that is only recorded changes nothing the agent sees.
 #[test]
-#[ignore = "needs experimental uses to be asked"]
 fn a_consultation_on_trial_changes_nothing_the_agent_sees() {
     let tpl = standard("auto", "auto").replace("stability: stable", "stability: experimental");
     for answer in [GO, (0.03, 0.95, 0.02), (0.02, 0.03, 0.95)] {

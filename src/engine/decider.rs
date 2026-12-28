@@ -28,7 +28,8 @@ use crate::decider::types::{DeciderError, DecisionResponse, SettingOrigin, Usage
 use crate::engine::advance::{conditional_match_indices, AdvanceError};
 use crate::engine::evidence::validate_evidence;
 use crate::engine::persistence::{any_entry_index, derive_state_from_log};
-use crate::engine::types::{Event, EventPayload};
+use crate::engine::types::{now_iso8601, Event, EventPayload};
+use crate::session::HeldRecord;
 use crate::template::decider::{declaration_hash, DeciderAnswer, DeciderMode, FieldDecider};
 use crate::template::types::{CompiledTemplate, TemplateState};
 
@@ -65,12 +66,17 @@ impl DeciderPolicy {
         answer_mode(use_policy(self.setting, question.stability), answer)
     }
 
-    /// Whether a run asks `question` at all. `Record` isn't asked, on
-    /// purpose. Its answer could never count ([`answer_mode`] never puts it
-    /// above `shadow`), but a run would wait for it like for any other: there
-    /// is no time limit or record of its own.
+    /// Whether a run asks `question` at all: not when the setting rules it
+    /// out, and not when every one of its answers is `off`.
     fn asks(&self, question: &FieldDecider) -> bool {
-        use_policy(self.setting, question.stability) == UsePolicy::Act
+        let mut answers = question.answers.values();
+        answers.any(|a| self.mode_for(question, a) != DeciderMode::Off)
+    }
+
+    /// Whether `question` is on trial: asked and recorded, while the agent
+    /// decides.
+    fn on_trial(&self, question: &FieldDecider) -> bool {
+        use_policy(self.setting, question.stability) == UsePolicy::Record
     }
 }
 
@@ -80,7 +86,8 @@ impl DeciderPolicy {
 
 /// Holds whatever serializes a consultation (the CLI's `decider.lock`)
 /// until the engine drops it. The engine drops it only after appending
-/// `decider_consulted`, any decider evidence, and the `transitioned` event.
+/// `decider_consulted`, any decider evidence, and the `transitioned` event,
+/// or gives it to [`DeciderPort::hold_trial`] with a trial's records.
 pub struct VisitGuard {
     _held: Option<Box<dyn std::any::Any>>,
 }
@@ -182,11 +189,19 @@ pub trait DeciderPort {
 
     /// The `context_read` events for the context inputs the last
     /// [`consult`](Self::consult) read, taken (so a second call returns
-    /// none). The engine appends them, best-effort, just before that
-    /// consultation's `decider_consulted`. The default reads nothing.
-    fn take_context_reads(&mut self) -> Vec<EventPayload> {
+    /// none), each with the time of the read. The engine appends them,
+    /// best-effort, just before that consultation's `decider_consulted`. The
+    /// default reads nothing.
+    fn take_context_reads(&mut self) -> Vec<HeldRecord> {
         Vec::new()
     }
+
+    /// Keep the records of a question on trial, in the order they belong in
+    /// the log, and the visit's guard with them. The engine appends nothing
+    /// for a trial and doesn't call [`recorded`](Self::recorded): the
+    /// records go out with the next event that `koto next` itself appends.
+    /// The default loses them and lets go of the guard.
+    fn hold_trial(&mut self, _records: Vec<HeldRecord>, _guard: VisitGuard) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -356,6 +371,8 @@ where
         return Ok(StopOutcome::NotConsulted);
     }
     let modes = field_modes(port.policy(), &fields);
+    // The compiler refuses a state that mixes levels, so one is all.
+    let trial = fields.iter().any(|f| port.policy().on_trial(f.decider));
 
     let consultation = match port.consult(&ConsultRequest {
         state: ctx.state,
@@ -460,8 +477,9 @@ where
     };
 
     // A visit that moved on during the call keeps its record but never
-    // gets the answer applied.
-    if superseded {
+    // gets the answer applied. Neither does a trial, whatever its answers'
+    // modes are.
+    if superseded || trial {
         apply = None;
         if outcome == ConsultationOutcome::Applied {
             outcome = ConsultationOutcome::NotApplied;
@@ -488,8 +506,18 @@ where
         input_bytes: unavailable.and_then(|u| u.bytes),
     });
     // The inputs the consultation read come just before it, best-effort.
-    for read in port.take_context_reads() {
-        crate::session::context_log::append_best_effort(&read, |p| append_event(p));
+    let mut records = port.take_context_reads();
+    if trial {
+        records.push(HeldRecord {
+            payload,
+            timestamp: now_iso8601(),
+            visit_seq,
+        });
+        port.hold_trial(records, guard);
+        return Ok(StopOutcome::NotApplied);
+    }
+    for read in records {
+        crate::session::context_log::append_best_effort(&read.payload, |p| append_event(p));
     }
     // A failed append falls back to the opted-out stop: the decider never
     // turns a tick into an error.
@@ -578,10 +606,10 @@ mod tests {
     use super::*;
     use crate::decider::types::ErrorClass;
     use crate::engine::types::Event;
+    use crate::template::decider::Stability;
 
     #[test]
     fn a_values_mode_follows_the_setting_the_level_and_never() {
-        use crate::template::decider::Stability;
         use ClassifierSetting as S;
         use DeciderMode as D;
         let tpl = chain_with(&[("s1", "last")], true, "");
@@ -888,6 +916,8 @@ mod tests {
         /// Report every consultation as superseded (the visit moved on
         /// during the call).
         superseded: bool,
+        /// What each `hold_trial` was given.
+        held: Vec<(Vec<HeldRecord>, VisitGuard)>,
     }
 
     struct DropProbe {
@@ -915,6 +945,7 @@ mod tests {
                 drops: Rc::new(RefCell::new(Vec::new())),
                 recorded: Vec::new(),
                 superseded: false,
+                held: Vec::new(),
             }
         }
     }
@@ -976,6 +1007,10 @@ mod tests {
             assert!(matches!(event, EventPayload::DeciderConsulted(_)));
             self.recorded
                 .push((self.appended.get(), self.drops.borrow().len()));
+        }
+
+        fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {
+            self.held.push((records, guard));
         }
     }
 
@@ -1443,33 +1478,64 @@ mod tests {
         );
     }
 
+    /// One state whose question is experimental: named so, or without a level
+    /// and then with `auto` on every answer.
+    fn experimental(level: Option<Stability>) -> CompiledTemplate {
+        let mut tpl = chain(&[("s1", "last")]);
+        let accepts = tpl.states.get_mut("s1").unwrap().accepts.as_mut().unwrap();
+        let field = accepts.get_mut("verdict").unwrap();
+        let mut question = field.classifier.take().unwrap();
+        question.stability = level;
+        for answer in question.answers.values_mut() {
+            answer.mode = level.is_none().then_some(DeciderMode::Auto);
+        }
+        match level {
+            None => field.decider = Some(question),
+            Some(_) => field.classifier = Some(question),
+        }
+        tpl
+    }
+
     #[test]
-    fn only_a_stable_question_is_asked() {
-        use crate::template::decider::Stability;
+    fn an_experimental_question_is_asked_only_on_experimental() {
         for level in [None, Some(Stability::Experimental)] {
-            let mut tpl = chain(&[("s1", "last")]);
-            let accepts = tpl.states.get_mut("s1").unwrap().accepts.as_mut().unwrap();
-            let field = accepts.get_mut("verdict").unwrap();
-            let mut question = field.classifier.take().unwrap();
-            question.stability = level;
-            for answer in question.answers.values_mut() {
-                answer.mode = level.is_none().then_some(DeciderMode::Auto);
-            }
-            match level {
-                None => field.decider = Some(question),
-                Some(_) => field.classifier = Some(question),
-            }
-            for setting in [
-                ClassifierSetting::None,
-                ClassifierSetting::Stable,
-                ClassifierSetting::Experimental,
+            let tpl = experimental(level);
+            for (setting, calls) in [
+                (ClassifierSetting::None, 0),
+                (ClassifierSetting::Stable, 0),
+                (ClassifierSetting::Experimental, 1),
             ] {
-                let mut port = FakePort::with_setting(vec![], setting);
+                let mut port = FakePort::with_setting(vec![GO], setting);
                 let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
-                assert_eq!(port.calls, 0, "{:?} on {:?}", level, setting);
+                assert_eq!(port.calls, calls, "{:?} on {:?}", level, setting);
                 assert_eq!(r.final_state, "s1");
                 assert!(events.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn a_trial_is_held_and_never_applied() {
+        for level in [None, Some(Stability::Experimental)] {
+            let tpl = experimental(level);
+            let mut port = FakePort::with_setting(vec![GO], ClassifierSetting::Experimental);
+            let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
+            assert_eq!(port.calls, 1, "{level:?}");
+            assert_eq!(r.final_state, "s1", "{level:?}: the answer was applied");
+            assert_eq!(names(&events), Vec::<&str>::new(), "{level:?}");
+            assert!(port.recorded.is_empty(), "{level:?}");
+            assert_eq!(port.held.len(), 1, "{level:?}");
+            let (records, guard) = port.held.pop().unwrap();
+            assert_eq!(records.len(), 1, "{level:?}");
+            assert_eq!(records[0].visit_seq, 1, "{level:?}");
+            let EventPayload::DeciderConsulted(c) = &records[0].payload else {
+                panic!("{level:?}: {:?}", records[0]);
+            };
+            assert_eq!(c.outcome, ConsultationOutcome::NotApplied, "{level:?}");
+            assert_eq!(c.fields["verdict"].winning.as_deref(), Some("go"));
+            assert!(port.drops.borrow().is_empty(), "{level:?}: guard let go");
+            drop(guard);
+            assert_eq!(port.drops.borrow().len(), 1, "{level:?}");
         }
     }
 

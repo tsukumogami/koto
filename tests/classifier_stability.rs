@@ -3,7 +3,8 @@
 //!
 //! With a key and nothing else set, a stable question or criterion is asked
 //! and its confident answer acts, and an experimental one is left to the
-//! agent with no request. One small workflow carries both kinds: `review`
+//! agent with no request; `experimental` asks such a question on trial and
+//! still leaves it to the agent. One small workflow carries both kinds: `review`
 //! holds the stable question `verdict`, `scope` the experimental question
 //! `size`, and `work` a check with the stable criterion `reasons` and the
 //! experimental `tone`.
@@ -22,7 +23,8 @@ mod decider_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use decider_session::*;
 use decider_stub::Reply;
@@ -231,23 +233,28 @@ fn compile(tpl: &str) -> Result<Value, String> {
 
 /// Everything a run of the workflow with `cmd`'s settings showed: the
 /// responses at `scope`, on arrival in `work` and after a fail on `reasons`,
-/// the questions asked and the states entered.
-fn walk(cmd: impl Fn(&Harness) -> Command) -> (Harness, Vec<Value>) {
+/// the questions asked and the states entered. `first` is what the first
+/// `koto next` asks, one question a request.
+fn walk(cmd: impl Fn(&Harness) -> Command, first: &[[&str; 1]]) -> (Harness, Vec<Value>) {
     let h = harness(&workflow());
     h.stub.push(proceed(0.95));
+    if first.contains(&["size"]) {
+        h.stub
+            .push(answers(choice("size", ("large", 0.97), "small")));
+    }
     h.stub.set_default(everything_ready("fail"));
     let at_scope = next(&h, cmd(&h), None);
     assert_eq!(state(&at_scope), "scope", "{at_scope}");
-    assert_eq!(asked(&h), [["verdict"]]);
+    assert_eq!(asked(&h), first);
 
     let at_work = next(&h, cmd(&h), Some(r#"{"size": "small"}"#));
     assert_eq!(state(&at_work), "work", "{at_work}");
-    assert_eq!(h.stub.request_count(), 1, "`large` was ready, never asked");
+    assert_eq!(h.stub.request_count(), first.len(), "nothing more to ask");
 
     do_the_work(&h);
     h.stub.push(reasons_only("fail"));
     let held = next(&h, cmd(&h), None);
-    assert_eq!(asked(&h), [["verdict"], ["reasons"]]);
+    assert_eq!(asked(&h), [first, &[["reasons"]]].concat());
     (h, vec![at_scope, at_work, held])
 }
 
@@ -268,7 +275,7 @@ fn assert_waits_in_review(h: &Harness, requests: usize) {
 
 #[test]
 fn with_only_a_key_a_stable_answer_routes_and_an_experimental_question_is_not_asked() {
-    let (h, responses) = walk(|h| h.koto_key());
+    let (h, responses) = walk(|h| h.koto_key(), &[["verdict"]]);
     assert_eq!(states(&h), ["review", "scope", "work"]);
     let body = h.stub.requests()[0].body_str();
     assert!(!body.contains("size"), "{body}");
@@ -284,8 +291,8 @@ fn with_only_a_key_a_stable_answer_routes_and_an_experimental_question_is_not_as
 
 #[test]
 fn stable_named_outright_gives_the_same_run_as_no_setting() {
-    let (_h, unset) = walk(|h| h.koto_key());
-    let (h, stable) = walk(|h| h.koto_setting("stable"));
+    let (_h, unset) = walk(|h| h.koto_key(), &[["verdict"]]);
+    let (h, stable) = walk(|h| h.koto_setting("stable"), &[["verdict"]]);
     assert_eq!(states(&h), ["review", "scope", "work"]);
     assert_eq!(unset, stable);
 }
@@ -303,18 +310,18 @@ fn without_a_key_nothing_is_asked_and_the_run_waits_in_review() {
 
 #[test]
 fn experimental_and_an_old_auto_give_the_same_run_as_stable() {
-    let (_h, stable) = walk(|h| h.koto_setting("stable"));
-    let (h, experimental) = walk(|h| h.koto_setting("experimental"));
+    let (_h, stable) = walk(|h| h.koto_setting("stable"), &[["verdict"]]);
+    let (h, experimental) = walk(experimental, &[["verdict"], ["size"]]);
     assert_eq!(states(&h), ["review", "scope", "work"]);
     assert_eq!(experimental, stable, "experimental");
-    let (h, auto) = walk(|h| h.koto_mode("auto"));
+    let (h, auto) = walk(|h| h.koto_mode("auto"), &[["verdict"]]);
     assert_eq!(states(&h), ["review", "scope", "work"]);
     assert_eq!(auto, stable, "KOTO_DECIDER=auto");
 }
 
 #[test]
 fn the_agent_is_asked_the_experimental_question_with_its_descriptions() {
-    let (h, responses) = walk(|h| h.koto_key());
+    let (h, responses) = walk(|h| h.koto_key(), &[["verdict"]]);
     let field = &responses[0]["expects"]["fields"]["size"];
     assert_eq!(field["description"], "How big is the change?");
     assert_eq!(
@@ -1109,26 +1116,11 @@ fn a_check_may_mix_criteria_of_every_kind() {
     compile(&template("work", &work, &["work"])).expect("three kinds in one check");
 }
 
-#[test]
-fn an_experimental_question_beside_one_without_a_level_is_left_out_of_the_request() {
-    let fields = verdict_field(None, ", mode: auto") + &size_field(Some("experimental"), "");
-    let cases: [Settings; 2] = [|h| h.koto_mode("auto"), |h| h.koto_setting("experimental")];
-    for cmd in cases {
-        let h = harness(&one_state(&fields));
-        h.stub.set_default(proceed(0.95));
-        let out = next(&h, cmd(&h), None);
-        assert_eq!(h.stub.request_count(), 0, "neither is asked: {out}");
-        assert_eq!(state(&out), "review", "{out}");
-        assert_eq!(out["action"], "evidence_required", "{out}");
-    }
-}
-
 // ---------------------------------------------------------------------------
 // uses that name no level
 // ---------------------------------------------------------------------------
 
-/// The settings a use without a level could be asked on, were it not
-/// experimental.
+/// The settings on which koto asks something.
 const ASKING: [(&str, Settings); 4] = [
     ("a key alone", |h| h.koto_key()),
     ("stable", |h| h.koto_setting("stable")),
@@ -1137,14 +1129,15 @@ const ASKING: [(&str, Settings); 4] = [
 ];
 
 #[test]
-fn a_use_without_a_level_is_experimental_and_not_asked() {
+fn a_use_without_a_level_is_experimental_and_never_acts() {
     for (name, cmd) in ASKING {
         for modes in [", mode: auto", ", mode: shadow", ""] {
             let h = harness(&one_state(&verdict_field(None, modes)));
             h.stub.set_default(proceed(0.95));
             let out = next(&h, cmd(&h), None);
             assert_eq!(state(&out), "review", "{name}{modes}: {out}");
-            assert_eq!(h.stub.request_count(), 0, "{name}{modes}");
+            let requests = usize::from(name == "experimental");
+            assert_eq!(h.stub.request_count(), requests, "{name}{modes}");
         }
         for mode in ["", "            mode: veto\n"] {
             let plain = criterion("plain", None) + mode;
@@ -1170,6 +1163,409 @@ fn a_check_that_mixes_named_and_unnamed_criteria_asks_only_the_stable_one() {
         let failed = &out["blocking_conditions"][0]["output"]["failed"];
         assert_eq!(failed, &json!(["reasons"]), "{name}: {out}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// on trial: asked and recorded while the agent decides
+// ---------------------------------------------------------------------------
+
+const VAR_INPUT: &str = "- {var: PLAN_DOC, label: plan_path}";
+const NOTES_INPUT: &str = "- {context: notes.md, label: notes}";
+const BOTH_LEVELS: [Option<&str>; 2] = [Some("experimental"), None];
+const STOP: Option<&str> = Some(r#"{"verdict": "stop"}"#);
+const SHORT_TIMEOUT: &str = "[decider]\ntimeout_ms = 200\n";
+
+/// The field `verdict` on trial. Without a level its answers say `auto`, so
+/// nothing but the level keeps them from acting.
+fn on_trial(level: Option<&str>) -> String {
+    match level {
+        None => verdict_field(None, ", mode: auto").replace("mode: never", "mode: auto"),
+        named => both_act(named),
+    }
+}
+
+/// One state with `verdict` on trial, judged from `inputs`. The gates in
+/// `work` are there because koto refuses an input no gate checks.
+fn judged_from(inputs: &str, level: Option<&str>) -> String {
+    let gates = r#"  work:
+    gates:
+      notes: {type: context-exists, key: notes.md}
+      more: {type: context-exists, key: more.md}
+"#;
+    one_state(&on_trial(level).replace(VAR_INPUT, inputs)).replace("  work:\n", gates)
+}
+
+/// `verdict` and `size` in one answer.
+fn both_answers() -> Reply {
+    let mut both = choice("verdict", ("proceed", 0.95), "stop");
+    both["size"] = choice("size", ("small", 0.97), "large")["size"].clone();
+    answers(both)
+}
+
+fn experimental(h: &Harness) -> Command {
+    h.koto_setting("experimental")
+}
+
+/// Like [`experimental`], without a way to keep a trial's records.
+fn dropping(h: &Harness) -> Command {
+    let mut cmd = experimental(h);
+    cmd.env_remove("KOTO_TEST_HELD_RECORDS");
+    cmd
+}
+
+fn types(h: &Harness) -> Vec<String> {
+    let name = |e: &Value| e["type"].as_str().unwrap().to_string();
+    h.events().iter().map(name).collect()
+}
+
+/// The lines of the ledger under the harness's home.
+fn ledger(h: &Harness) -> Vec<Value> {
+    let path = h.home().join(".koto/_decider_ledger.jsonl");
+    let body = std::fs::read_to_string(path).unwrap_or_default();
+    body.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The questions `koto decider report` counts.
+fn reported(h: &Harness) -> Vec<Value> {
+    let mut cmd = h.koto();
+    cmd.args(["decider", "report", "--json"]);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    json_out(&out)["questions"].as_array().unwrap().clone()
+}
+
+#[test]
+fn an_experimental_and_an_unnamed_question_are_asked_together_on_experimental() {
+    let two = on_trial(None) + &size_field(Some("experimental"), "");
+    let cases = [
+        (on_trial(BOTH_LEVELS[0]), proceed(0.95), vec!["verdict"]),
+        (on_trial(BOTH_LEVELS[1]), proceed(0.95), vec!["verdict"]),
+        (two, both_answers(), vec!["size", "verdict"]),
+    ];
+    let none: (&str, Settings) = ("none", |h| h.koto_setting("none"));
+    for (fields, reply, names) in cases {
+        for (setting, cmd) in ASKING.into_iter().chain([none]) {
+            let h = harness(&one_state(&fields));
+            h.stub.set_default(reply.clone());
+            for _ in 0..2 {
+                let out = next(&h, cmd(&h), None);
+                assert_eq!(state(&out), "review", "{setting}: {out}");
+                assert_eq!(out["action"], "evidence_required", "{setting}: {out}");
+            }
+            let expected = match setting {
+                "experimental" => vec![names.clone()],
+                _ => vec![],
+            };
+            assert_eq!(asked(&h), expected, "{setting}");
+        }
+    }
+}
+
+#[test]
+fn a_trial_gives_the_same_states_and_responses_as_stable() {
+    let slow = proceed(0.95).delay(Duration::from_millis(1500));
+    let cases = [
+        ("a confident answer", "", proceed(0.95), "not_applied"),
+        ("below the threshold", "", proceed(0.6), "not_applied"),
+        ("a timeout", SHORT_TIMEOUT, slow, "error"),
+        ("an error", "", Reply::status(500), "error"),
+    ];
+    for level in BOTH_LEVELS {
+        for (name, config, reply, outcome) in &cases {
+            let run = |setting: &str| {
+                let h = harness(&one_state(&on_trial(level)));
+                h.user_config(config);
+                h.stub.set_default(reply.clone());
+                let responses = [None, STOP, None].map(|d| next(&h, h.koto_setting(setting), d));
+                let evidence = h.events_of("evidence_submitted");
+                assert_eq!(evidence.len(), 1, "{name}, {level:?}");
+                assert!(evidence[0]["payload"]["source"].is_null(), "{name}");
+                (h, responses)
+            };
+            let (stable, expected) = run("stable");
+            let (trial, responses) = run("experimental");
+            assert_eq!(responses, expected, "{name}, {level:?}");
+            assert_eq!(states(&trial), ["review", "rework"], "{name}, {level:?}");
+            assert_eq!(states(&stable), states(&trial), "{name}, {level:?}");
+            assert_eq!(stable.stub.request_count(), 0, "{name}, {level:?}");
+            let consulted = trial.consultations();
+            assert_eq!(consulted.len(), 1, "{name}, {level:?}");
+            assert_eq!(consulted[0]["outcome"], *outcome, "{name}, {level:?}");
+        }
+    }
+}
+
+#[test]
+fn the_agents_record_holds_the_trials_answer() {
+    let ready = || proceed(0.95);
+    let slow = ready().delay(Duration::from_millis(1500));
+    let too_big = "x".repeat(9000);
+    // The input, the content of `notes.md`, the user's configuration, the
+    // reply, and what the record says.
+    let cases = [
+        (VAR_INPUT, None, "", ready(), "proceed"),
+        (VAR_INPUT, None, SHORT_TIMEOUT, slow, "no_answer"),
+        (NOTES_INPUT, None, "", ready(), "no_answer"),
+        (NOTES_INPUT, Some(&too_big), "", ready(), "no_answer"),
+    ];
+    for level in BOTH_LEVELS {
+        for (input, notes, config, reply, answer) in &cases {
+            let run = |setting: &str| {
+                let h = harness(&judged_from(input, level));
+                h.user_config(config);
+                if let Some(notes) = notes {
+                    h.context_add("notes.md", notes);
+                }
+                h.stub.set_default(reply.clone());
+                next(&h, h.koto_setting(setting), None);
+                let out = next(&h, h.koto_setting(setting), STOP);
+                assert_eq!(state(&out), "rework", "{out}");
+                h
+            };
+            let h = run("experimental");
+            let consulted = journal_of(&h, "decider_consulted");
+            assert_eq!(consulted.len(), 1, "{level:?}, {answer}: {consulted:?}");
+            let answered = journal_of(&h, "decider_answered");
+            assert_eq!(answered.len(), 1, "{level:?}, {answer}: {answered:?}");
+            for r in [&consulted[0], &answered[0]] {
+                assert_eq!(r["koto.decider.answer"], *answer, "{level:?}: {r}");
+                assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+            }
+            assert_eq!(answered[0]["koto.decider.agent_answer"], "stop");
+            let sent = h.stub.request_count() > 0;
+            assert_eq!(sent, *input == VAR_INPUT, "{level:?}, {answer}");
+            for setting in ["stable", "none"] {
+                let h = run(setting);
+                assert!(!journal(&h).is_empty(), "the journal is on");
+                assert!(journal_of(&h, "decider_consulted").is_empty(), "{setting}");
+                assert!(journal_of(&h, "decider_answered").is_empty(), "{setting}");
+            }
+        }
+    }
+
+    // Two questions in one request: the record of each names the level.
+    let h = harness(&one_state(&(on_trial(None) + &size_field(None, ""))));
+    h.stub.push(both_answers());
+    next(&h, experimental(&h), None);
+    let fields = journal_of(&h, "decider_field");
+    assert_eq!(fields.len(), 2, "{fields:?}");
+    for r in fields.iter().chain(&journal_of(&h, "decider_consulted")) {
+        assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+    }
+}
+
+#[test]
+fn a_question_switched_off_is_left_out_beside_one_that_is_asked() {
+    let fields = on_trial(Some("experimental")) + &size_field(None, ", mode: off");
+    let h = harness(&one_state(&fields));
+    h.stub.push(proceed(0.95));
+    let out = next(&h, experimental(&h), None);
+    assert_eq!(state(&out), "review", "{out}");
+    assert_eq!(asked(&h), [["verdict"]]);
+    let consulted = h.consultations();
+    assert_eq!(consulted.len(), 1);
+    assert!(consulted[0]["fields"].get("size").is_none());
+}
+
+#[test]
+fn a_stable_question_acts_the_same_on_experimental() {
+    for reply in [proceed(0.95), stop(0.95), proceed(0.85), Reply::status(500)] {
+        let run = |setting: &str| {
+            let h = harness(&one_state(&verdict_field(Some("stable"), "")));
+            h.stub.set_default(reply.clone());
+            let out = next(&h, h.koto_setting(setting), None);
+            let mut consulted = h.consultations();
+            assert_eq!(consulted.len(), 1, "{setting}: {out}");
+            consulted[0]["latency_ms"].take();
+            (out, consulted, types(&h), h.stub.request_count())
+        };
+        assert_eq!(run("experimental"), run("stable"));
+    }
+}
+
+#[test]
+fn without_a_way_to_write_a_trial_is_dropped_and_asked_again() {
+    for level in BOTH_LEVELS {
+        let tpl = judged_from(NOTES_INPUT, level);
+        let tick = |h: &Harness, mut cmd: Command| {
+            let out = cmd.args(["next", WF]).output().unwrap();
+            (json_out(&out), stderr(&out), types(h))
+        };
+        let (trial, stable) = (harness(&tpl), harness(&tpl));
+        trial.stub.set_default(proceed(0.95));
+        for h in [&trial, &stable] {
+            h.context_add("notes.md", "a note");
+        }
+        for n in 1..=2 {
+            // No `decider_consulted` and no `context_read` either: both
+            // logs hold the same events.
+            let expected = tick(&stable, stable.koto_setting("stable"));
+            let dropped = tick(&trial, dropping(&trial));
+            assert_eq!(dropped, expected, "{level:?}, tick {n}");
+            assert_eq!(dropped.1, "", "{level:?}, tick {n}");
+            assert_eq!(trial.stub.request_count(), n, "{level:?}");
+        }
+        assert!(ledger(&trial).is_empty(), "{level:?}");
+    }
+}
+
+#[test]
+fn a_run_that_stops_at_a_trial_has_its_record() {
+    for level in BOTH_LEVELS {
+        let h = harness(&one_state(&on_trial(level)));
+        h.stub.push(proceed(0.95));
+        next(&h, experimental(&h), None);
+        assert_eq!(h.consultations().len(), 1, "{level:?}");
+        let lines = ledger(&h);
+        assert_eq!(lines.len(), 1, "{level:?}: {lines:?}");
+        assert_eq!(lines[0]["kind"], "consulted");
+        let questions = reported(&h);
+        assert_eq!(questions.len(), 1, "{level:?}: {questions:?}");
+        assert_eq!(questions[0]["consultations"], 1);
+        assert_eq!(questions[0]["paired"], 0, "no answer beside it");
+    }
+}
+
+/// Produces the name that [`unreadable`]'s first directive reads.
+const DETECT: &str = r#"  detect:
+    default_action: {command: "echo x", capture_stdout_as: TOKEN}
+    transitions:
+      - target: review
+"#;
+
+/// A template that stops at a trial in `review`, whose directive can't be
+/// given before `detect` ran: the tick asks and then ends in an error.
+fn unreadable(level: Option<&str>) -> String {
+    let field = on_trial(level);
+    let routes = to("work", "verdict: proceed") + &to("rework", "verdict: stop");
+    let others = OTHER_STATES.replace("target: review", "target: detect");
+    let states =
+        format!("  review:\n    accepts:\n{field}    transitions:\n{routes}{others}{DETECT}");
+    let names = ["review", "work", "rework", "detect"];
+    template("review", &states, &names).replace("of review.", "of review for {{TOKEN}}.")
+}
+
+#[test]
+fn a_lost_trial_is_never_counted() {
+    for level in BOTH_LEVELS {
+        let cases: [(String, Settings, bool); 2] = [
+            (unreadable(level), experimental, false),
+            (one_state(&on_trial(level)), dropping, true),
+        ];
+        for (tpl, cmd, succeeds) in cases {
+            let (h, stable) = (harness(&tpl), harness(&tpl));
+            h.stub.set_default(proceed(0.95));
+            let out = h.next(cmd(&h));
+            let on_stable = stable.next(stable.koto_setting("stable"));
+            assert_eq!(out.status.success(), succeeds, "{}", describe(&out));
+            assert_eq!(describe(&out), describe(&on_stable), "{level:?}");
+            assert_eq!(h.stub.request_count(), 1, "{level:?}: it was asked");
+
+            let answered = next(&h, cmd(&h), STOP);
+            assert_eq!(state(&answered), "rework", "{answered}");
+            let evidence = journal_of(&h, "evidence_field");
+            assert!(!evidence.is_empty(), "the agent's answer is exported");
+            for r in journal(&h) {
+                assert!(r.get("koto.decider.answer").is_none(), "{r}");
+            }
+            assert!(ledger(&h).is_empty(), "{level:?}");
+            assert_eq!(reported(&h), Vec::<Value>::new(), "{level:?}");
+        }
+    }
+}
+
+#[test]
+fn held_records_come_before_the_event_they_go_with() {
+    let inputs = format!("{NOTES_INPUT}\n            - {{context: more.md, label: more}}");
+    let tpl = judged_from(&inputs, None);
+    let run = |setting: &str| {
+        let h = harness(&tpl);
+        h.context_add("notes.md", "a note");
+        h.context_add("more.md", "another");
+        h.stub.push(proceed(0.95));
+        let before = types(&h).len();
+        let out = next(&h, h.koto_setting(setting), None);
+        (out, types(&h).split_off(before))
+    };
+    let (expected, alone) = run("none");
+    assert_eq!(alone, ["instructions_delivered"]);
+    let (out, written) = run("experimental");
+    assert_eq!(out, expected);
+    let trial = [
+        "context_read",
+        "context_read",
+        "decider_consulted",
+        "instructions_delivered",
+    ];
+    assert_eq!(written, trial);
+}
+
+#[test]
+fn a_held_record_keeps_its_time() {
+    let h = harness(&judged_from(NOTES_INPUT, None));
+    h.context_add("notes.md", "a note");
+    h.user_config("[decider]\ntimeout_ms = 10000\n");
+    h.stub.push(proceed(0.95).hold());
+    let mut cmd = experimental(&h);
+    cmd.args(["next", WF]).stdout(Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    assert!(h.stub.wait_for_requests(1, Duration::from_secs(60)));
+    // The provider has the question and hasn't answered yet.
+    let asked_at = koto::engine::types::now_iso8601();
+    std::thread::sleep(Duration::from_millis(5));
+    h.stub.release();
+    assert!(child.wait().unwrap().success());
+    let time = |kind: &str| {
+        let events = h.events_of(kind);
+        assert_eq!(events.len(), 1, "{kind}");
+        events[0]["timestamp"].as_str().unwrap().to_string()
+    };
+    let (read, consulted) = (time("context_read"), time("decider_consulted"));
+    assert!(read <= asked_at, "{read} is after {asked_at}");
+    assert!(asked_at < consulted, "{consulted} is before {asked_at}");
+    assert!(consulted <= time("instructions_delivered"));
+}
+
+#[test]
+fn a_trial_beside_a_finished_batch_is_still_paired() {
+    let plan = r#"  plan:
+    accepts:
+      tasks: {type: tasks, required: true}
+    gates:
+      done: {type: children-complete}
+    materialize_children: {from_field: tasks, default_template: child.md}
+    transitions:
+      - target: review
+        when: {gates.done.all_complete: true}
+"#;
+    let tpl = one_state(&on_trial(None))
+        .replace("initial_state: review", "initial_state: plan")
+        .replace("\nstates:\n", &format!("\nstates:\n{plan}"))
+        + "\n## plan\n\nPlan.\n";
+    let h = Harness::new(&tpl);
+    let child = "---\nname: child\nversion: \"1.0\"\ninitial_state: work\nstates:\n  work:\n    \
+                 terminal: true\n---\n\n## work\n\nWork.\n";
+    std::fs::write(h.dir.join("child.md"), child).unwrap();
+    h.init();
+    let tasks = r#"{"tasks": [{"name": "t1", "waits_on": []}]}"#;
+    let out = next(&h, experimental(&h), Some(tasks));
+    assert_eq!(state(&out), "plan", "{out}");
+    h.stub.push(proceed(0.95));
+    let out = next(&h, experimental(&h), None);
+    assert_eq!(state(&out), "review", "{out}");
+
+    let written = types(&h);
+    let at = |kind: &str| written.iter().position(|t| t == kind).unwrap();
+    assert!(at("batch_finalized") < at("decider_consulted"));
+    let entered = h.events_of("transitioned").pop().unwrap();
+    assert_eq!(h.consultations()[0]["visit_seq"], entered["seq"]);
+    let out = next(&h, experimental(&h), STOP);
+    assert_eq!(state(&out), "rework", "{out}");
+    let answered = journal_of(&h, "decider_answered");
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["koto.decider.answer"], "proceed");
 }
 
 // ---------------------------------------------------------------------------

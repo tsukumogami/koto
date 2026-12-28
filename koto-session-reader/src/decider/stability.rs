@@ -78,8 +78,9 @@ pub fn use_policy(setting: ClassifierSetting, level: Option<Stability>) -> UsePo
 
 /// The mode one answer of a question is evaluated in. An answer marked
 /// `never` is recorded under every policy that asks, and applied under none.
-/// One a question without a level declares `off` stays `off`: no run asks
-/// such a question, but [`declared_mode`] still reports it.
+/// One a question without a level declares `off` stays `off`: no run asks a
+/// question whose answers are all `off`, and beside other answers an `off`
+/// one never counts.
 pub fn answer_mode(policy: UsePolicy, answer: &DeciderAnswer) -> DeciderMode {
     match policy {
         UsePolicy::NotAsked => DeciderMode::Off,

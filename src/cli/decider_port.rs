@@ -6,7 +6,7 @@
 //! 1. takes a non-blocking `flock` on `<session_dir>/decider.lock` (never
 //!    the state file, which `_batch_lock` and the append path already lock);
 //! 2. re-reads the local log through `SessionBackend::read_events_local`,
-//!    so no network round trip happens under the lock, and keeps the
+//!    so these reads of the log make no network round trip, and keeps the
 //!    header's `session_id`;
 //! 3. derives the visit's seq and re-checks for a prior consultation;
 //! 4. assembles each input of the fields asked from the context store or the
@@ -22,7 +22,12 @@
 //!
 //! When the engine reports the `decider_consulted` append through
 //! [`DeciderPort::recorded`], the port writes the ledger's `consulted`
-//! record, still under the lock.
+//! record, still under the lock. The engine appends nothing for a question
+//! on trial: the port passes its records and the lock on to a
+//! [`TrialHolder`], which outlives the port, keeps the lock until the
+//! records went out with a later event, and writes the ledger's record then.
+//! What `koto next` reads in between can go to the bucket on a cloud-backed
+//! session, under the lock.
 //!
 //! Any failure before the provider call (lock, read, left the state,
 //! already consulted) is a [`ConsultReply::Skipped`], which the engine
@@ -36,6 +41,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::cli::trial::TrialHolder;
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::decider::record::{ConsultationOutcome, UnavailableInput, UnavailableReason};
 use crate::decider::request::{build_request, AssembledInputs, DeclaredField};
@@ -46,10 +52,10 @@ use crate::engine::decider::{
 };
 use crate::engine::persistence::instructions_delivered_this_window;
 use crate::engine::substitute::bindings_from_events;
-use crate::engine::types::{Event, EventPayload};
+use crate::engine::types::{now_iso8601, Event, EventPayload};
 use crate::session::context::ContextStore;
 use crate::session::context_log::{ContextReadRecord, READER_DECIDER};
-use crate::session::SessionBackend;
+use crate::session::{HeldRecord, SessionBackend};
 use crate::template::decider::DeciderInputSource;
 use crate::template::types::TemplateState;
 
@@ -61,7 +67,8 @@ pub const DECIDER_LOCK_FILE: &str = "decider.lock";
 pub type Render<'a> = Box<dyn Fn(&str) -> String + 'a>;
 
 /// `decider.lock`, held for the length of one consultation (or one decider
-/// check's criteria). Closing the file releases the `flock`.
+/// check's criteria), and after a question on trial until its records are
+/// handed over. Closing the file releases the `flock`.
 pub struct LockHold {
     _file: File,
 }
@@ -113,7 +120,9 @@ pub struct CliDeciderPort<'a> {
     budget: Option<crate::cli::check_evaluator::ConsultBudget>,
     /// `context_read` events for the context inputs the last consultation
     /// read, until the engine takes them.
-    pending_reads: Vec<EventPayload>,
+    pending_reads: Vec<HeldRecord>,
+    /// Where the records of a question on trial go; without one they're lost.
+    trials: Option<&'a TrialHolder>,
 }
 
 impl<'a> CliDeciderPort<'a> {
@@ -142,6 +151,7 @@ impl<'a> CliDeciderPort<'a> {
             ledger_root: None,
             budget: None,
             pending_reads: Vec::new(),
+            trials: None,
         }
     }
 
@@ -156,6 +166,12 @@ impl<'a> CliDeciderPort<'a> {
     /// then produces a warning instead of a line.
     pub fn with_ledger_root(mut self, koto_root: Option<PathBuf>) -> Self {
         self.ledger_root = koto_root;
+        self
+    }
+
+    /// Give the records of a question on trial to `trials`.
+    pub fn with_trials(mut self, trials: &'a TrialHolder) -> Self {
+        self.trials = Some(trials);
         self
     }
 
@@ -436,9 +452,14 @@ impl DeciderPort for CliDeciderPort<'_> {
 
         let mut reads = Vec::new();
         let assembled = self.assemble_inputs(req.fields, &events, &mut reads);
+        let read_at = now_iso8601();
         self.pending_reads = reads
             .into_iter()
-            .map(|r| r.into_event(READER_DECIDER, req.state, None))
+            .map(|r| HeldRecord {
+                payload: r.into_event(READER_DECIDER, req.state, None),
+                timestamp: read_at.clone(),
+                visit_seq: start.seq,
+            })
             .collect();
         let request = match assembled {
             Err(input) => Err(Some(input)),
@@ -506,8 +527,14 @@ impl DeciderPort for CliDeciderPort<'_> {
         append_or_warn(self.ledger_root.as_deref(), &record);
     }
 
-    fn take_context_reads(&mut self) -> Vec<EventPayload> {
+    fn take_context_reads(&mut self) -> Vec<HeldRecord> {
         std::mem::take(&mut self.pending_reads)
+    }
+
+    fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {
+        if let Some(trials) = self.trials {
+            trials.hold(records, self.session_id.clone(), guard);
+        }
     }
 }
 
