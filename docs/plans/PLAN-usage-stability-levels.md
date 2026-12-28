@@ -667,7 +667,18 @@ because only it changes the file:
   `decider.lock` is never held across a network round trip: the second plan makes
   it say what is true, also for a stable use's own reads and appends;
 - that a `koto next` that succeeds gives the same answer on both settings when an
-  extraction command runs `koto context get`.
+  extraction command runs `koto context get`;
+- in `src/action.rs`, the comment on `run_shell_command_within`. It gets a
+  sentence that a command which prints something else on SIGTERM leaves the start
+  of a credential before it readable, as in a background run, and it names what an
+  earlier command of koto left as something that can be below koto;
+- in `tests/command_within_limit.rs`, a test that the start of a credential is
+  masked whenever koto ends the command or what it left behind, and left alone
+  when koto ends nothing; a chain test that starts fewer processes, shown to fail
+  still without the change it guards; and a message that doesn't blame an earlier
+  test for a child that came from outside;
+- in `tests/background_output.rs`, the subreaper setting is put back when a run
+  panics, and the cleanup compares the start time before it kills a pid.
 
 Steps 8 to 12 show the rest, in a session on this machine only: which uses are
 asked, what each record holds, the states and responses, the time limit, and the
