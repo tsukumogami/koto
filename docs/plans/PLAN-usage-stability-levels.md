@@ -22,7 +22,7 @@ Each use of the classifier in a koto workflow gets a level, `stable` or
 default), `experimental` or `none`. A stable use is asked and may act. An
 experimental one is asked only on the `experimental` setting, is recorded beside
 the agent's decision and never acts. All of them together add 2,000 ms to a
-command at most, and ending an extraction command usually takes under 200 ms more;
+command at most. Ending an extraction command normally fits into that;
 a loaded machine can take longer. A use without a level counts as experimental. Old settings keep working and never let
 more through than before.
 
@@ -564,11 +564,109 @@ The three koto skills are read against the diff. The guides change only where th
 
 ### Step 10: trials wait at most two seconds in a command and take nothing from a stable use
 
-For a provider that never replies, a held trial lock, an extraction command that sleeps for a minute, and all three together, `koto next` on `experimental` ends at most 2,500 ms later than on `stable` with the same states and responses and leaves no lock held and no process of the extraction command behind; a trial waits for the trial lock only within its own time; 500 ms are kept for a state's questions, an experimental check and an experimental question in one state are both asked, a trial reads context from this machine's copy only, a held trial lock costs nothing on `stable`, and a stable use is asked, retried and recorded exactly as on `stable`; so that no test fails because a machine is slow, the tests that need a trial's answer set a longer limit through a `KOTO_TEST_` variable that only a debug build reads, and the tests of the limit itself don't set it; a command that ends in an error after a trial gives the same error as on `stable`, loses the trial's records and says so in one warning, and the next one may ask again (R18, R20 to R22).
+**Goal**: On `experimental`, everything one `koto next` does for its trials shares 2,000 ms: waiting for the trial lock, running an extraction command and ending it, the calls and a retry. Ending a command normally fits in as well; a loaded machine can take longer for it. When they're used up the run goes on, with the states and responses it has on `stable`. A stable use keeps its own waits, retries and calls. A command that ends in an error after a trial says once that the trial's record is lost.
+
+What it builds on:
+
+| Today | What it does | What changes |
+|---|---|---|
+| `TrialHolder` in `src/cli/trial.rs` | keeps the records, the trial lock and the trials' two budgets; tries the lock once | also keeps the time account; waits for the lock within it |
+| `extract_on_trial` in `src/cli/check_evaluator.rs` | runs the command with the check's own `timeout` | with the shorter of that and what the account allows |
+| `consult`, same file, and `CliDeciderPort::consult` | one call with the provider's full `timeout_ms`; a check retries once, with a full timeout again | a trial's call gets the shorter of `timeout_ms` and the time left, and is retried only when time is left |
+| `Decider` in `koto-session-reader/src/decider/types.rs` | `decide(request)` | gains `decide_within(request, limit)`, which by default calls `decide`; `JevDecider` uses the shorter limit |
+| `ContextStore` in `src/session/context.rs` | `get`, which on a cloud-backed store may fetch the key | gains `get_local`, which by default is `get`; the cloud store reads this machine's copy |
+| `DeciderPort::trial_checks(state)` in `src/engine/decider.rs` | grades a state's checks on trial | is also told whether the state has a question on trial |
+| `koto::exit::register` | runs hooks when a command ends | prints the warning when records are still held |
+
+How it works:
+
+1. **The account.** `TrialAccount` lives in the holder, so the port and the evaluator share it. It starts with 2,000 ms. A piece of trial work opens a span and closing it takes the time that passed off the account; the time left is always read with the open span counted. `grade_trials` is one span and a trial question's `consult` is another. What happens between them, a stable use or a gate, costs the trials nothing. Handing the records over isn't in a span.
+2. **What each wait gets.** No command, call or retry is started with less than 50 ms left. The lock is always tried once, since one try doesn't wait.
+   - The trial lock: tried once whatever time is left, then again every 50 ms until the time is up. A command that already holds it doesn't wait.
+   - An extraction command: the shorter of its `timeout` and the time left less 200 ms. The 200 ms are for ending it. They're an aim, not a bound: normally a command that has to be ended stays within the 2,000 ms, and on a loaded machine ending it can take longer. So a command gets at most 1,800 ms, and 1,300 ms in a state with a question on trial. A command isn't started when that leaves it under 50 ms.
+   - A call: the shorter of `timeout_ms` and the time left. A call that isn't started takes no slot from the budget.
+   - A retry: as today's, once and for the same errors, and only with 50 ms left.
+3. **500 ms for the state's question.** In a state that has a question on trial, the time left for its checks is 500 ms less. The engine says so when it calls `trial_checks`, by the policy it asks questions by. They're also kept when the question then isn't asked, because it was asked before on the visit, a gate failed or the calls are used up. That costs a check at most those 500 ms.
+4. **No other waits.** During trial work the queued run records aren't sent: not while waiting for the lock, before a call or before a retry. A trial question's context inputs are read with `get_local`. A key that isn't on this machine makes the input unavailable, and the record says so as it does today. `Backend` and `RecordingStore` each have a `get_local` of their own, since the default would fetch: `Backend` calls its store's, and `RecordingStore` also records the read, as `get` does. The cloud store's reads its local store and sends no request, not for a migrated session either.
+5. **What is recorded until step 11.** A call that ran out of time is recorded as asked, with `timeout`. A criterion that didn't get the lock is `busy`, and one whose command was ended is `extraction_failed`, as in step 9. A criterion whose command wasn't started, or that got the lock with no time left for its call, leaves no record, and neither does a question that wasn't asked; a later tick may ask them. A command that wasn't started has to be told apart from one that couldn't be resolved, because `grade_output` takes a missing output for `extraction_failed` today. Step 11 gives these cases their own reason.
+6. **The warning.** The holder registers one exit hook when it first holds something. The hook reads a flag that is set while records are held and cleared when they're handed over. If it's still set, it prints one line: `warning: koto next ended before it could record what the classifier was asked on trial; the next one may ask again`. The flag is shared through an `Arc`, since a hook must be `Send` and the holder isn't. A killed command prints nothing.
+7. **SIGTERM and SIGINT.** koto notices them between two pieces of work, as on `stable`. A trial makes it react later by at most the time its trials have left. The step checks this by reading and changes nothing.
+8. **A limit for tests.** `KOTO_TEST_TRIAL_LIMIT_MS` replaces the 2,000 ms, only in a debug build. The function that reads it is compiled under `#[cfg(debug_assertions)]`, and its counterpart under `#[cfg(not(debug_assertions))]` returns the 2,000 ms and names no variable, so a release build has no code that could read it. The report quotes both. Unlike `KOTO_TEST_HELD_RECORDS`, the variable stays after the append step, because the tests go on needing it. It's read once, where `handle_next` makes the holder; unit tests give the holder its limit directly. `Harness::koto()` sets 60,000, so that no test that needs a trial's answer depends on how fast the machine is. A test file that builds its own command sets it itself.
+
+**Acceptance Criteria**:
+
+In the first five, the variable isn't set, so the real 2,000 ms hold, and `timeout_ms` is 10,000, so only the account can end a call. A try runs the same template on `stable` and on `experimental` and takes the difference in time. A machine can be slow for a moment, so each of the five has two kinds of condition:
+
+- *On every try*: the visited states and the responses are those from `stable`, no lock file is held afterwards, and nothing of an extraction command is left; the test waits for that with its guard against a hung run, since a killed process can take a moment to exit. In the first three the run on `experimental` itself takes at least 1,500 ms, so the trial did wait. That is no difference between two runs, because a slow run on `stable` would make a difference smaller. One miss fails the test.
+- *On at least one try of five*: the difference is at most 2,500 ms, and what only a machine that is fast enough reaches, which the criterion names. One try has to meet all of these together. The test stops at the first that does, and fails when all five miss, with the measured times in its message.
+
+- [ ] A provider that never replies, to one command that reaches an experimental criterion and, in the next state, an experimental question, adds at most 2,500 ms, with the states and responses from `stable`. (R18, R20)
+  `a_provider_that_never_replies_adds_at_most_2500_ms`
+- [ ] The same when the test holds `classifier-trial.lock` all the time; nothing is asked. (R20)
+  `a_held_trial_lock_adds_at_most_2500_ms`
+- [ ] The same when the extraction command sleeps for a minute. Afterwards both lock files are free. On Linux no process of the command is left, one that left the process group included; on macOS none of its group is. In a second case a server and its child, started below koto before the trial, still run; the test ends them. (R20)
+  `a_slow_extraction_adds_at_most_2500_ms_and_leaves_no_process`
+- [ ] The same when the extraction takes 800 ms, the lock is freed 800 ms after the extraction ended, and the provider never replies, in a state without a question. The command writes a marker file as its last act, and the test counts the second 800 ms from when it sees that file. On at least one try: the request was sent, so all three waits took place. The lock is free after about 1,600 ms, which leaves the call about 350 ms; on a slow machine nothing is left for it. (R20)
+  `three_waits_in_one_command_share_one_limit`
+- [ ] An answer after 1,500 ms to the only experimental use is recorded. On at least one try: the record holds the answer. Any other try has the `timeout` or, with no time left, no record. This test compares no times. (R20)
+  `an_answer_after_1500_ms_is_recorded`
+
+In the rest the limit is 60,000 ms unless one is named, and no time is compared with anything but the test's own guard against a hung run.
+
+- [ ] A trial waits for the trial lock: the test frees it 800 ms after koto started, and the criterion is asked and recorded.
+  `a_trial_waits_for_the_trial_lock`
+- [ ] In a state with a question on trial, its checks see 500 ms less than the account holds, and the question sees all that is left. A unit test of the account shows it with the clock passed in: after checks that used all they were given, 500 ms are left for the question, and without the reserve none. A unit test in `src/engine/decider.rs` or `src/engine/advance.rs` shows that `trial_checks` is told of a question on trial, and isn't told of one for a stable question, a question the setting leaves out, or a state without one.
+  `a_states_checks_leave_500_ms_for_its_question`
+- [ ] A held trial lock costs nothing on `stable`: with a limit of 600,000 ms and the lock held by the test, `koto next` on `stable` ends, and it leaves the lock file alone. (R22)
+  `a_held_trial_lock_costs_nothing_on_stable`
+- [ ] On both settings a stable check whose first call fails is retried, and one that finds `decider.lock` taken waits until the test frees it. A trial in the state before has used up its time, with a limit of 300 ms. The trial uses up its time waiting for `classifier-trial.lock`, which the test holds, so it sends no request and takes no reply meant for the stable use. (R20, R22)
+  `a_stable_check_retries_and_waits_on_both_settings`
+- [ ] A stable question is asked and applied after trials that used up the whole limit of 300 ms, while the trial lock is still held, as another command's trial would hold it. The trial uses up its time waiting for `classifier-trial.lock`, which the test holds, so it sends no request and takes no reply meant for the stable use. (R22)
+  `a_stable_question_is_asked_after_trials_used_up_their_time`
+- [ ] In a check with a stable and an experimental criterion whose command takes three seconds, the command isn't cut short with a limit of 300 ms: it ran once, the stable criterion is graded on all it printed, and the experimental one isn't recorded as `extraction_failed`. With a limit of 60,000 ms the experimental one is graded on the same output. The state has no question. (R20)
+  `a_slow_command_of_a_stable_criterion_is_not_cut_short`
+- [ ] In a cloud-backed session against the stand-in bucket, a trial question's context key that only the bucket has isn't fetched: no request names it, the record says the input is unavailable, and the state and response are those from `stable`. That run has the records written by `KOTO_TEST_HELD_RECORDS`. In a second one, with the records dropped, the bucket gets the same requests on both settings; the second plan shows it with the records written.
+  `a_trial_reads_context_from_this_machine_only`
+- [ ] A tick that ends in an error after a trial gives the error and exit code from `stable` and one more line on standard error, the warning. The log and the ledger hold nothing of the trial, and the next tick asks again. A tick that succeeds prints no warning, also when the records were dropped. (R18, R21)
+  `a_lost_trial_gives_one_warning`, and the two tests from steps 8 and 9 that compare standard error with `stable`
+- [ ] An override that `koto overrides record` refuses, because the check says `overridable: false`, doesn't switch its trial off: with a changed slice the next tick asks again. A unit test puts such an override into the log directly, which the command never does, and gets the same.
+  `a_refused_override_leaves_the_check_on_trial`
+- [ ] When another command moves the session on while a trial's extraction command runs, nothing is asked and no `decider_checked` is recorded. The command is held open with a file, not with a sleep.
+  `a_trial_of_a_state_the_session_left_asks_nothing`
+- [ ] A check's own `timeout` of one second ends its command on trial, and the criterion is `extraction_failed`.
+  `a_trial_commands_own_timeout_still_ends_it`
+- [ ] `koto next --to` runs no command of a check on trial and asks nothing.
+  `koto_next_to_grades_no_trial`
+- [ ] Unit tests of the account: time outside a span isn't counted, two spans add up, the time left never goes below zero, and it falls within an open span. The clock is passed in, so none of them sleeps.
+- [ ] A call with a shorter limit than `timeout_ms` ends by that limit, and one with a longer limit by `timeout_ms`, against a reply that never comes. The other of the two limits is longer than the test's guard against a hung run, and no time is compared. It's a unit test in `src/decider/jev.rs`, because the settings allow at most 10,000 ms. Its server is a local listener that never answers.
+  `a_call_ends_by_the_shorter_of_its_two_limits`
+- [ ] No test this step adds or changes fails because a machine is slow, apart from the five above, which would need five slow tries in a row. If one of those five doesn't hold here with other work running, the measured times go to the plan's owner before the test or the requirement changes.
+
+**Existing tests that change**:
+
+- `tests/classifier_stability.rs`: `a_lost_trial_is_never_counted` and `a_lost_check_is_never_counted` expect the warning when the tick ends in an error, and no other difference; the first case of `a_trial_holding_its_lock_leaves_another_commands_stable_check_answered` sets a limit of 300 ms, because its trial now waits for the lock; the check has a stable criterion too, so its command isn't on the trial's time and the lock is tried
+- the same file: the `busy` case of `each_reason_is_recorded_and_holds_nothing_on_trial` and the ticks of `a_trial_criterion_is_asked_and_recorded_once_for_an_input` that run while the test holds the lock set a limit of 5,000 ms. The command runs first, on the trial's time, and at 300 ms it would get 100 ms, which a slow machine can miss
+- `tests/run_journal_checks_test.rs`: `a_criterion_on_trial_writes_its_fail_as_not_blocking` sets the limit
+- unit tests that make a `TrialHolder` give it a limit; a holder that is expected not to get a taken lock gets a limit of 0, so it tries once: in `src/cli/trial.rs` `several_trials_go_out_in_order_under_one_lock` and `a_trial_that_left_nothing_lets_the_lock_go`, in `src/cli/decider_port.rs` `a_question_on_trial_shares_no_lock_and_no_call_with_a_stable_one`
+
+**Check**: Five are seen to fail first, and the report quotes each: `a_provider_that_never_replies_adds_at_most_2500_ms` and `a_trial_waits_for_the_trial_lock` on the code before this step; `a_states_checks_leave_500_ms_for_its_question` without the 500 ms; `a_trial_reads_context_from_this_machine_only` with `get` in place of `get_local`; `a_lost_trial_gives_one_warning` without the hook. The report gives the measured differences of the first four criteria, without load and with the step's own test run beside it. It also says, by reading, which other wait a trial could still meet. Then these pass, each through `scripts/without-session-env.sh` with a throwaway home:
+
+- `cargo test --lib` for `check_evaluator`, `decider_port`, `trial`, `decider`, `exit` and `engine::advance`
+- `cargo test --test <name>` for `classifier_stability`, `classifier_setting`, `decider_check_run`, `decider_check_fixtures`, `decider_rules`, `run_journal_checks_test`, `decider_consult`, `decider_report`, `decider_ledger`, `decider_client`, `decider_units_fallback`, `decider_units_next`, `command_within_limit`, `cloud_context_read_test` and `doc_names`
+- `cargo test` in `koto-session-reader`
+- `scripts/check-test-crate-rules.sh`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+
+The three koto skills are read against the diff. `docs/guides/cli-usage.md` gets one sentence on what `experimental` costs, about two seconds at most in one `koto next`. `docs/guides/decider-authoring.md` gets "about two seconds at most" in its sentence on the process table, after "until the command is over", and one sentence on an extraction command that is ended when the time is up. The rest waits for step 13.
+
+**Size**: about 230 lines of code and 750 of tests, counted as in step 9. Work stops at 300 lines of code or 950 of tests, or when a source file that isn't listed is needed, and the plan's owner is told. The account, the shorter limits and `get_local` go in first; the warning follows in a commit of its own.
+
+**Dependencies**: Step 9
+
+**Files**: `src/cli/trial.rs`, `src/cli/check_evaluator.rs`, `src/cli/decider_port.rs`, `src/cli/mod.rs`, `src/decider/jev.rs`, `koto-session-reader/src/decider/types.rs`, `src/engine/decider.rs`, `src/engine/advance.rs`, `src/session/context.rs`, `src/session/context_log.rs`, `src/session/cloud.rs`, `src/session/mod.rs`, `docs/guides/cli-usage.md`, `docs/guides/decider-authoring.md`, `tests/support/decider_session.rs`, `tests/classifier_stability.rs`, `tests/cloud_context_read_test.rs`, `tests/run_journal_checks_test.rs`
 
 ### Step 11: a trial that ran out of time or calls leaves a record that says so
 
-A question or criterion that wasn't asked in time is recorded as `not_asked` with `not_asked_in_time` or `cap_spent`, apart from one that was asked and timed out; the question isn't asked again on the visit, a criterion may be, and a real consultation on the visit wins over a `not_asked` one in the agent's record (R21, R23).
+A question or criterion that wasn't asked in time is recorded as `not_asked` with `not_asked_in_time` or `cap_spent`, apart from one that was asked and timed out; the question isn't asked again on the visit, a criterion may be, and a real consultation on the visit wins over a `not_asked` one in the agent's record; a key the provider rejects gives one warning in a `koto next`, not one for each trial request; and the comment on `MAX_CONSULTATIONS_PER_CALL` in `src/engine/decider.rs` says what the code does, that the engine's own count takes stable and trial questions together (R21, R23).
 
 ### Step 12: the report compares trials with the agent and leaves unasked ones out
 
@@ -576,7 +674,7 @@ A question or criterion that wasn't asked in time is recorded as `not_asked` wit
 
 ### Step 13: someone who follows the guide or the koto skills sets a level and a setting correctly
 
-User documentation: the guides, reference pages, `docs/workspace-layout.md`, the koto-author, koto-user and koto-adhoc skills and the changelog entry, whose opening is given in the Implementation Sequence, describe levels and the setting and cover the four points of R32, the guide advises in one sentence against extraction commands that call koto and says next to the advice to raise the minimum version that a stable check passes without asking on an older koto that continues a newer session, and that a check koto leaves out under `none` or without a key, or that an older koto doesn't ask in a newer session, proves nothing, so one that must hold can't rely on the classifier alone, the guide also says that a trial check's verdict is compared with what happened next in the run, not with a decision of the agent, and that this is weaker evidence (R25), where it explains how to read the exported records it says that an agent's decision without a classifier's answer can mean that koto never asked or that a trial's record was lost, and that the two can't be told apart, the guide and the release note say that koto ships with no use marked stable, so nothing is asked on the default setting until a template marks one, while `experimental` does ask, no page still says that a mode decides whether an answer acts, and the rewritten evals and one new one pass with their results in the pull request (R30 to R32).
+User documentation: the guides, reference pages, `docs/workspace-layout.md`, the koto-author, koto-user and koto-adhoc skills and the changelog entry, whose opening is given in the Implementation Sequence, describe levels and the setting and cover the four points of R32, the guide advises in one sentence against extraction commands that call koto and says next to the advice to raise the minimum version that a stable check passes without asking on an older koto that continues a newer session, and that a check koto leaves out under `none` or without a key, or that an older koto doesn't ask in a newer session, proves nothing, so one that must hold can't rely on the classifier alone, the guide also says that a trial check's verdict is compared with what happened next in the run, not with a decision of the agent, and that this is weaker evidence (R25), where it explains how to read the exported records it says that an agent's decision without a classifier's answer can mean that koto never asked or that a trial's record was lost, and that the two can't be told apart, the guide and the release note say that koto ships with no use marked stable, so nothing is asked on the default setting until a template marks one, while `experimental` does ask, no page still says that a mode decides whether an answer acts, the sentence "still waits for your answer" in the koto-user skill and the table of `veto` and `shadow` in `docs/guides/decider-authoring.md`, with the paragraph after it, say what step 9 made true, and the rewritten evals and one new one pass with their results in the pull request (R30 to R32).
 
 ### Step 14: the sample workflow does what each setting promises
 
@@ -620,7 +718,7 @@ record. Step 8 also has a test with a store that answers "dropped" and "failed",
 which shows that a line goes into the local ledger only for a record that was
 written. The second plan replaces the method's body in the local and the cloud
 store, takes the variable out, and changes no caller. The same tests then have to
-pass without it.
+pass without it. Step 10's `KOTO_TEST_TRIAL_LIMIT_MS` stays.
 
 **Which log events count as a session's step.** Since koto#1319 a log line that
 says a session was started, moved or carried on also names the koto home it was
@@ -661,7 +759,10 @@ because only it changes the file:
 - that a trial's record is in the log directly before the tick's own event, in one
   write, and is dropped when another process has ended the visit;
 - that a cloud-backed session gets as many requests on `experimental` as on
-  `stable`, and that a failed command answers the same on both;
+  `stable` with the records written, which
+  `a_recorded_trial_sends_the_bucket_no_extra_request` shows (step 10 shows it
+  only with the records dropped, and until then the pull request says so), and that
+  a failed command answers the same on both;
 - what happens when a record can't be written, whole or in part;
 - the comment on `read_events_local` in `src/session/cloud.rs`, which says that
   `decider.lock` is never held across a network round trip: the second plan makes
