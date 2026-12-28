@@ -61,6 +61,10 @@ const HFS: Format = Format {
 /// complete an attach after its `hdiutil` was ended. So the clean-up waits a
 /// little after a failure and then asks `hdiutil info` whether the image is
 /// attached. Without an answer the image counts as attached.
+///
+/// What the test hears is said with `/bin/echo`. Once the test was killed,
+/// nobody reads the pipe, and the shell's own `echo` would keep the word it
+/// couldn't write and add it to what the next `$(attached)` returns.
 const KEEPER: &str = r#"
 trap '' HUP INT TERM PIPE
 exec 2>&1
@@ -95,7 +99,7 @@ limited 60 hdiutil create "$@" -volname koto-full "$dir/image.dmg" &&
   mkdir "$mnt/.fseventsd" &&
   : > "$mnt/.fseventsd/no_log" &&
   : > "$mnt/.metadata_never_index" &&
-  echo mounted || { sleep 2; echo failed; }
+  /bin/echo mounted || { sleep 2; /bin/echo failed; }
 cat > /dev/null
 for try in 1 2 3; do
   disk=$(attached)
@@ -103,7 +107,7 @@ for try in 1 2 3; do
   limited 30 hdiutil detach "$disk" ||
     { sleep 1; limited 30 hdiutil detach -force "$disk"; }
 done
-if [ -z "$(attached)" ] && rm -rf "$dir"; then echo gone; else echo left; fi
+if [ -z "$(attached)" ] && rm -rf "$dir"; then /bin/echo gone; else /bin/echo left; fi
 "#;
 
 /// What `limited` in [`KEEPER`] says of a command it ended.
