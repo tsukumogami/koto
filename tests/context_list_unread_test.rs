@@ -69,12 +69,17 @@ fn list_key(ws: &Home, session: &str) -> String {
     format!("{}/{session}/ctx/manifest.json", workspace_prefix(&ws.ws))
 }
 
-/// Make `session`'s list unreadable, and return the bytes that were there.
+/// Make `session`'s list unreadable, and return the bytes that were there. The
+/// object also changes, as when another host wrote it: a host whose own copy
+/// is still the bucket's has nothing to fetch.
 fn break_list(s3: &FakeS3, home: &Home, session: &str, fault: Fault) -> Vec<u8> {
     let key = list_key(home, session);
     let good = s3.object(&key).expect("the bucket has a list");
     match fault {
-        Fault::Refused => s3.fail("GET", &key, 500),
+        Fault::Refused => {
+            s3.put(&key, &[&good[..], b"\n"].concat());
+            s3.fail("GET", &key, 500);
+        }
         Fault::Garbled => s3.put(&key, b"not a list"),
     }
     good
