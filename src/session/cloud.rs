@@ -2246,8 +2246,9 @@ impl CloudBackend {
              name doesn't check out"
         );
         let key = format!(
-            "{anchor_prefix}/{anchor}/ctx/{}/{workflow_prefix}/{workflow}",
+            "{anchor_prefix}/{anchor}/ctx/{}/{}/{workflow}",
             crate::session::anchor::HOLDS_AREA,
+            workflow_prefix
         );
         self.bucket
             .ending_at(until)

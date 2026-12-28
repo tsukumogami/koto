@@ -176,10 +176,7 @@ fn compare(cloud: &CloudBackend, anchor: &str, held: &[Held]) -> Result<(), Fail
         .collect();
     let failed: Vec<String> = crate::decisions::fan_out(&missing, WRITERS, |h| {
         if Instant::now() >= until {
-            return Some(format!(
-                "koto stopped after {} seconds",
-                TIME_LIMIT.as_secs()
-            ));
+            return Some(format!("it stopped after {} seconds", TIME_LIMIT.as_secs()));
         }
         anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until)
             .err()

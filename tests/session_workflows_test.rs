@@ -1515,7 +1515,7 @@ fn cloud_run(s3: &fake_s3::FakeS3, home: &Path, ws: &Path, args: &[&str], anchor
 }
 
 #[test]
-fn on_the_cloud_backend_the_pointer_is_one_put_and_then_costs_nothing() {
+fn on_the_cloud_backend_the_pointer_is_one_put_and_a_tick_one_listing() {
     let s3 = fake_s3::FakeS3::start(BUCKET);
     let root = TempDir::new().unwrap();
     let mk = |p: PathBuf| {
@@ -1576,6 +1576,9 @@ fn on_the_cloud_backend_the_pointer_is_one_put_and_then_costs_nothing() {
         BTreeSet::from(["v", "holder_session_id", "at"])
     );
 
+    // A tick compares the anchor's pointers with the bucket, which is one
+    // listing (with a check window of 0, as here, every tick does), and
+    // writes nothing.
     s3.clear_requests();
     ok(
         run(
@@ -1590,7 +1593,12 @@ fn on_the_cloud_backend_the_pointer_is_one_put_and_then_costs_nothing() {
         ),
         "next",
     );
-    assert_eq!(holds_requests(&s3), Vec::new());
+    let asked: Vec<_> = holds_requests(&s3)
+        .into_iter()
+        .map(|r| (r.method, r.list_prefix))
+        .collect();
+    let listing = format!("{p}/anchor-h1/ctx/koto/holds/");
+    assert_eq!(asked, [("GET".to_string(), Some(listing))]);
     assert_eq!(std::fs::read(&mirror).unwrap(), body);
     assert_eq!(s3.object(&key).unwrap(), body);
 }

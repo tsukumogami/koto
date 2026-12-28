@@ -502,8 +502,9 @@ fn fail(verb: &str, e: anyhow::Error) -> ! {
 /// does nothing and prints nothing; a write that fails warns on stderr and
 /// never fails the command.
 ///
-/// `koto init` calls this once it has printed its answer, which spoke of
-/// the holds pointer already ([`point_from_env`]).
+/// `koto init` calls this once it has printed its answer. On the cloud
+/// backend that answer spoke of the holds pointer already
+/// ([`point_from_env`]); on the local one the pointer is written here.
 pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
     let Some(name) = holding_anchor(backend, session) else {
         return;
@@ -511,7 +512,11 @@ pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
     // It answers for the link written into the session, not for what else
     // this pushes.
     let _older = crate::session::store_context::push_older_writes();
-    if let Err(e) = anchor::hold_but_point(backend, session, &name, "init") {
+    let held = match backend.as_cloud() {
+        Some(_) => anchor::hold_but_point(backend, session, &name, "init"),
+        None => anchor::hold(backend, session, &name, "init"),
+    };
+    if let Err(e) = held {
         warn_unheld(session, &name, &e);
     }
 }
