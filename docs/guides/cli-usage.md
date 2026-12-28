@@ -1784,7 +1784,11 @@ list itself may be damaged: running the command again doesn't change it, and
 neither does `koto session flush` when nothing waits to be sent. The next
 `koto context add` or `koto context remove` on any host replaces the list with
 one of that host's keys. The error is gone then, but keys that host doesn't hold
-are missing from the list, and koto doesn't say so.
+are missing from the list, and koto doesn't say so. `koto context list` on each
+host still names the keys that host holds itself, so running it on every host
+that worked on the session shows what the bucket's list lacks. Don't just add
+such a key again: that host's copy can be older than the value another host
+wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
 
 When the bucket doesn't answer at all, a session of this workspace is listed
 from this host, with a warning on stderr, and keys only the bucket holds aren't

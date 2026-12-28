@@ -1913,7 +1913,7 @@ Run it again, and don't take the session to have only the keys on this host. Unt
 - `koto init --continues --supersede` that finds its session already open exits 3 and writes nothing, since it can't tell which session that one continues. Run it again.
 - A run that ends still ends. It wakes the waiting sessions this host knows of and warns that others may be missing.
 
-If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent. The next `koto context add` or `koto context remove` on any host replaces the list with one of that host's keys. The error is gone then, but keys that host doesn't hold are missing from the list, and koto doesn't say so. Before that write, get the list of keys from each host that worked on the session.
+If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent. The next `koto context add` or `koto context remove` on any host replaces the list with one of that host's keys. The error is gone then, but keys that host doesn't hold are missing from the list, and koto doesn't say so. After that write, `koto context list` on each host still names the keys that host holds itself, so running it on every host that worked on the session shows what the bucket's list lacks. Don't just add such a key again: that host's copy can be older than the value another host wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
 
 When the bucket doesn't answer at all, a session of this workspace is listed from this host with a warning on stderr, and keys only the bucket holds aren't in that list.
 
