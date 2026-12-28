@@ -1280,10 +1280,20 @@ fn an_experimental_and_an_unnamed_question_are_asked_together_on_experimental() 
 fn a_trial_gives_the_same_states_and_responses_as_stable() {
     let slow = proceed(0.95).delay(Duration::from_millis(1500));
     let cases = [
-        ("a confident answer", "", proceed(0.95), "not_applied"),
-        ("below the threshold", "", proceed(0.6), "not_applied"),
+        (
+            "a confident answer",
+            LONGEST_TIMEOUT,
+            proceed(0.95),
+            "not_applied",
+        ),
+        (
+            "below the threshold",
+            LONGEST_TIMEOUT,
+            proceed(0.6),
+            "not_applied",
+        ),
         ("a timeout", SHORT_TIMEOUT, slow, "error"),
-        ("an error", "", Reply::status(500), "error"),
+        ("an error", LONGEST_TIMEOUT, Reply::status(500), "error"),
     ];
     for level in BOTH_LEVELS {
         for (name, config, reply, outcome) in &cases {
@@ -1373,6 +1383,10 @@ fn a_trial_that_timed_out_is_recorded_as_asked() {
         let answered = journal_of(&h, "decider_answered");
         assert_eq!(answered.len(), 1, "{level:?}: {answered:?}");
         assert_eq!(answered[0]["koto.decider.answer"], "no_answer");
+        assert_eq!(answered[0]["koto.decider.agent_answer"], "stop");
+        for r in [c, &answered[0]] {
+            assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+        }
     }
 }
 

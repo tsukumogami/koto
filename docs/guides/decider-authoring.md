@@ -550,8 +550,9 @@ states:
   With `classifier.stability` set to `experimental`, koto also runs the
   command of a check that has no criterion marked `stability: stable`. Write
   such a command so that it only reads: what it prints is graded, and nothing
-  else it does belongs to the run. koto ends its processes when the command is
-  over or its `timeout` is reached, within these limits:
+  else it does belongs to the run. A background process it leaves runs on when
+  the command ends in time. When its `timeout` is reached, koto ends the
+  command and its processes, within these limits:
 
   - On macOS koto ends only the command's own process group, so a process that
     has left the group can go on running after the limit.

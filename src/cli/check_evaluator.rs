@@ -748,9 +748,10 @@ impl<'a> CliCheckEvaluator<'a> {
         }
     }
 
-    /// Run the command of a check that has nothing but trial criteria. It may
-    /// leave no process behind, and it isn't recorded in the tick's
-    /// environment: a failure of it is no news for the agent.
+    /// Run the command of a check that has nothing but trial criteria. Past its
+    /// limit its processes are ended with it, so that a trial holds the tick up
+    /// no longer. It isn't recorded in the tick's environment: a failure of it
+    /// is no news for the agent.
     fn extract_on_trial(&self, gate: &Gate) -> CommandOutput {
         let limit = match gate.timeout {
             0 => DEFAULT_TIMEOUT_SECS,
