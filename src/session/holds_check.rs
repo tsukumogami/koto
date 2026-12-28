@@ -125,7 +125,13 @@ pub fn run(cloud: &CloudBackend, anchor: &str, when: When) -> Option<Unsettled> 
             return None;
         }
     }
-    let settled = compare(cloud, anchor, &bucket);
+    let settled = match held_here(cloud, anchor, &bucket) {
+        // Nothing was compared, so nothing is recorded: a record made when
+        // the anchor opened would put off the first comparison that counts.
+        Ok(held) if held.is_empty() => return None,
+        Ok(held) => compare(cloud, anchor, &held),
+        Err(e) => Err((None, e)),
+    };
     // The time it ended, so that one that used all of its time isn't due
     // again at once.
     sync_stamp::save_holds_check(&dir, &bucket, settled.is_ok(), SystemTime::now());
@@ -149,14 +155,10 @@ fn due(last: Option<(Duration, bool)>, window: Duration) -> bool {
 
 type Failure = (Option<(usize, usize)>, String);
 
-fn compare(cloud: &CloudBackend, anchor: &str, bucket: &str) -> Result<(), Failure> {
+fn compare(cloud: &CloudBackend, anchor: &str, held: &[Held]) -> Result<(), Failure> {
     let until = Instant::now() + TIME_LIMIT;
     // No answer of the command speaks of these pointers.
     let _older = store_context::push_older_writes();
-    let held = held_here(cloud, anchor, bucket).map_err(|e| (None, e))?;
-    if held.is_empty() {
-        return Ok(());
-    }
     let home = cloud
         .home_prefix(anchor)
         .map_err(|e| (None, e.to_string()))?

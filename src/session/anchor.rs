@@ -2179,7 +2179,7 @@ pub fn hold_but_point<S: ContextStore + SessionBackend>(
 /// became of the write, `None` when `hold` would write nothing. The pointer
 /// counts for a read only once `session` holds its link, so a caller stopped
 /// between the two leaves nothing a read takes for a held session.
-pub fn point<S: SessionBackend + ?Sized>(
+pub fn point<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,
@@ -2192,7 +2192,7 @@ pub fn point<S: SessionBackend + ?Sized>(
 /// The live anchor `session` is held through when a command runs under
 /// `anchor` ([`hold`]), and the session id its header records; `None` when
 /// `anchor` isn't an anchor or `session` is one of koto's own.
-pub fn holder<S: SessionBackend + ?Sized>(
+pub fn holder<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,

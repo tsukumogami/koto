@@ -177,19 +177,19 @@ fn opening_the_anchor_again_writes_a_lost_pointer() {
     assert!(listed(&p, &q));
 }
 
+/// Removing an anchor takes its holds pointers out of the bucket with it.
+/// The sessions it held keep their links to its name.
 #[test]
 fn an_anchor_opened_under_a_removed_ones_name_writes_the_pointers_too() {
     let p = pair();
-    let q = lane(&p);
-    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
-    std::fs::remove_dir_all(p.b.home.join(".koto/sessions").join(&p.child)).unwrap();
-    let prefix = prefix_of(&p.s3, &p.a, &p.top);
-    let env = [
-        ("KOTO_DISPATCHER_ANCHOR", p.top.as_str()),
-        ("KOTO_DISPATCHER_PREFIX", prefix.as_str()),
-    ];
-    assert_ok(&open_again(&p.b, "child", &env));
-    assert!(listed(&p, &q));
+    lane(&p);
+    let key = pointer(&p.b, &p.child, "lane");
+    assert_ok(&p.b.run(&["session", "cleanup", &p.child]));
+    assert!(p.s3.object(&key).is_none());
+    let out = open_again(&p.b, "child", &[]);
+    assert_ok(&out);
+    assert!(out.stdout.contains("opened=new"), "{}", out.stdout);
+    assert!(p.s3.object(&key).is_some(), "no pointer was written");
 }
 
 /// Its successor is the anchor koto opens and ticks under from now on. What
@@ -395,11 +395,12 @@ fn a_listing_that_fails_is_said_and_leaves_the_tick_as_it_is() {
     let written: Value =
         serde_json::from_slice(&std::fs::read(stamp(&p.b, &p.child)).unwrap()).unwrap();
     assert_eq!(written["complete"], false, "{written}");
-    // A listing that ends early says no more than one that fails.
+    // An answer that isn't a listing says no more than one that fails.
     p.s3.clear_faults();
-    p.s3.end_listing(&holds_root(&p.b, &p.child), true);
+    p.s3.garble_listing(&holds_root(&p.b, &p.child));
     let out = tick(&p.b, "lane", &p.child, &[ALWAYS]);
     assert_ok(&out);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
     assert!(told(&out)[0].contains("could not tell"), "{}", out.stderr);
 
     p.s3.clear_faults();
@@ -459,6 +460,9 @@ fn a_session_that_went_on_in_another_home_is_listed_as_the_bucket_has_it() {
     let (_, id) = first.split_once('/').unwrap();
     let mut c = Home::new(&p.s3, "machine-c");
     c.ws = p.b.ws.clone();
+    // The run's compiled template, which a home needs to go on with it.
+    c.cache = p.b.cache.clone();
+    assert_ok(&c.run(&["next", "lane", "--no-cleanup"]));
     let moot = [
         "decisions",
         "moot",
@@ -558,7 +562,7 @@ fn an_imported_copys_lost_pointer_is_written_again() {
     let origin = Home::new(&p.s3, "machine-c");
     let away = origin.anchor("away", &[]);
     assert_ok(&init(&origin, "moved", &away, &[]));
-    let from = workspace_prefix(&origin.ws);
+    let from = origin.ws.to_str().unwrap();
     let env = [("KOTO_ANCHOR", p.child.as_str())];
     assert_ok(&p.b.run_env(
         &env,
@@ -567,7 +571,7 @@ fn an_imported_copys_lost_pointer_is_written_again() {
             "import",
             "moved",
             "--from",
-            &from,
+            from,
             "--trust-template",
         ],
     ));

@@ -239,17 +239,29 @@ fn an_anchor_a_held_run_dispatched_is_read_with_the_sessions_it_holds() {
     );
     assert!(ids.contains(&own), "{read}");
     assert!(unread(&read).is_empty(), "{read}");
-    // What a held run costs: one listing of the children under it.
-    let below = format!(
-        "{}/boss/ctx/koto/dispatched/",
-        prefix_of(&p.s3, &p.a, "boss")
+    // What a held run costs: for a run whose copy is here, the one listing
+    // that checks the copy names the children under it too. For any other,
+    // one listing of its children beside those of its decisions.
+    let of = |home: &Home, run: &str| {
+        let root = format!("{}/{run}/", prefix_of(&p.s3, home, run));
+        let asked = p.s3.requests().into_iter().filter_map(|r| r.list_prefix);
+        let mut parts: Vec<String> = asked
+            .filter_map(|l| Some(l.strip_prefix(&root)?.to_string()))
+            .collect();
+        parts.sort();
+        parts
+    };
+    assert_eq!(of(&p.a, "boss"), [""]);
+    assert_eq!(
+        of(&p.b, "lane"),
+        [
+            "ctx/koto/aimed/",
+            "ctx/koto/copies/",
+            "ctx/koto/decisions/",
+            "ctx/koto/dispatched/",
+            "ctx/koto/packs/"
+        ]
     );
-    let asked =
-        p.s3.requests()
-            .into_iter()
-            .filter(|r| r.list_prefix.as_deref() == Some(below.as_str()))
-            .count();
-    assert_eq!(asked, 1, "listings of {below}");
 }
 
 #[test]

@@ -44,10 +44,10 @@ pub enum AnchorCommand {
     /// dispatcher writes a children pointer under the dispatcher,
     /// `<prefix>/<dispatcher>/ctx/koto/dispatched/<own prefix>/<anchor>`,
     /// create-only. A pointer that can't be written warns on stderr and
-    /// never fails the open. Any other open, once it has printed, writes
-    /// again the holds pointers the bucket is missing for the sessions the
-    /// anchor (for a successor, the one before it) holds in this home; that
-    /// takes 5 seconds at most, and one that fails warns on stderr.
+    /// never fails the open. Every open, once it has printed, writes again
+    /// the holds pointers the bucket is missing for the sessions the anchor
+    /// (for a successor, the one before it) holds in this home; that takes 5
+    /// seconds at most, and one that fails warns on stderr.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
@@ -269,10 +269,6 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     println!("prefix={prefix}");
                 }
             }
-            if outcome.opened == anchor::Opened::New {
-                // Nothing is held by it yet, and there is nothing to repair.
-                return Ok(());
-            }
             // The open is done and printed. Its exit code is settled here
             // too, so a repair that fails changes neither.
             if let Some(code) = super::write_contract::after_run() {
@@ -287,6 +283,8 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     // won't be ticked under or opened again, so what it
                     // holds is compared here for the last time.
                     Some(pred) => compare_holds(c, pred, When::Now),
+                    // An anchor created again after its removal is new, and
+                    // the sessions it held still have their links to it.
                     None => compare_holds(c, &outcome.anchor, When::Due),
                 }
             }
@@ -565,11 +563,11 @@ pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
     let (Some(cloud), Some(name)) = (store.as_cloud(), anchor::anchor_from_env()) else {
         return;
     };
-    if anchor::outside_workspace(store, session, &name).is_some() {
+    if anchor::outside_workspace(cloud, session, &name).is_some() {
         return;
     }
     let _older = crate::session::store_context::push_older_writes();
-    let Some((live, Err(e))) = anchor::point(store, session, &name) else {
+    let Some((live, Err(e))) = anchor::point(cloud, session, &name) else {
         return;
     };
     let reason = format!("{e:#}");
