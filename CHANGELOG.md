@@ -1138,6 +1138,16 @@ to `0.9.x`).
   that. A command that
   failed after it may have written still prints `push_owed`, and so does one
   that succeeded while another command's push is owed.
+- **A refused answer in a home whose id can't be used says what helps
+  ([koto#1466](https://github.com/tsukumogami/koto/issues/1466)).** In a koto
+  home copied to a machine with another name, `koto decisions answer` could
+  refuse a person's answer with `session_place_unread` and advise one `koto
+  next`, which didn't help. The message now says first that a person can give
+  the home an id of its own with `koto session new-home-id`. When the id file is
+  in order and the system gives no identifier to check it against, it says to
+  run `koto next` once the identifier is back. Only the messages change: the
+  same answers are refused as before, with the same code, `reason` and exit
+  status.
 - **A `koto context add` that is killed or runs out of disk keeps the old value
   ([koto#375](https://github.com/tsukumogami/koto/issues/375)).** The add wrote
   over the key's file in place, so one that stopped half way left the key empty
