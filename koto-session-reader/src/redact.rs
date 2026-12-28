@@ -360,8 +360,8 @@ impl Redactor {
     /// set without it being written anywhere, and how a command's environment
     /// is copied. A value kept as it is stored, with fewer than
     /// [`MIN_VALUE_LEN`] bytes before a closing space, can have a JSON
-    /// spelling with that many; the second redactor searches for that spelling
-    /// without the space, and leaves the space in the text.
+    /// spelling with that many; the second redactor also searches for that
+    /// spelling without the space, so it can mask more than this one.
     pub fn entries(&self) -> Vec<(String, String)> {
         self.values
             .iter()
