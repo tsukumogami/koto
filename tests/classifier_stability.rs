@@ -1549,20 +1549,62 @@ fn a_trial_beside_a_finished_batch_is_still_paired() {
         .replace("\nstates:\n", &format!("\nstates:\n{plan}"))
         + "\n## plan\n\nPlan.\n";
     let h = Harness::new(&tpl);
-    let child = "---\nname: child\nversion: \"1.0\"\ninitial_state: work\nstates:\n  work:\n    \
-                 terminal: true\n---\n\n## work\n\nWork.\n";
+    let child = r#"---
+name: child
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      done: {type: boolean, required: true}
+    transitions:
+      - target: finished
+        when: {done: true}
+  finished:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## finished
+
+Finished.
+"#;
     std::fs::write(h.dir.join("child.md"), child).unwrap();
     h.init();
     let tasks = r#"{"tasks": [{"name": "t1", "waits_on": []}]}"#;
     let out = next(&h, experimental(&h), Some(tasks));
     assert_eq!(state(&out), "plan", "{out}");
+    // The child finishes between two ticks of its parent, so the next one
+    // both completes the batch and stops at the question.
+    let mut finish = h.koto();
+    finish.args(["next", &format!("{WF}.t1"), "--no-cleanup"]);
+    let finish = finish.args(["--with-data", r#"{"done": true}"#]);
+    let out = finish.output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(state(&json_out(&out)), "finished");
+
+    let before = h.events().len();
     h.stub.push(proceed(0.95));
     let out = next(&h, experimental(&h), None);
     assert_eq!(state(&out), "review", "{out}");
 
-    let written = types(&h);
-    let at = |kind: &str| written.iter().position(|t| t == kind).unwrap();
-    assert!(at("batch_finalized") < at("decider_consulted"));
+    for kind in ["batch_finalized", "decider_consulted"] {
+        assert_eq!(h.events_of(kind).len(), 1, "{kind}");
+    }
+    let tick = h.events().split_off(before);
+    let written = |kind: &str| {
+        let at = tick.iter().position(|e| e["type"] == kind);
+        let at = at.unwrap_or_else(|| panic!("this tick wrote no {kind}: {tick:?}"));
+        (at, tick[at]["timestamp"].as_str().unwrap())
+    };
+    let (finalized, finalized_at) = written("batch_finalized");
+    let (consulted, consulted_at) = written("decider_consulted");
+    // The record stands after the batch's event and keeps its earlier time.
+    assert!(finalized < consulted, "{tick:?}");
+    assert!(consulted_at <= finalized_at, "{tick:?}");
     let entered = h.events_of("transitioned").pop().unwrap();
     assert_eq!(h.consultations()[0]["visit_seq"], entered["seq"]);
     let out = next(&h, experimental(&h), STOP);
