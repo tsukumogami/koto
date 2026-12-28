@@ -2436,6 +2436,8 @@ struct Try {
     h: Harness,
     stable: Duration,
     experimental: Duration,
+    /// Why the try counts as missed whatever its times are.
+    spoiled: Option<String>,
 }
 
 #[cfg(unix)]
@@ -2450,15 +2452,45 @@ impl Try {
     fn times(&self) -> String {
         let (stable, experimental) = (self.stable.as_millis(), self.experimental.as_millis());
         let added = experimental as i128 - stable as i128;
-        format!("stable {stable} ms, experimental {experimental} ms, added {added} ms")
+        let times = format!("stable {stable} ms, experimental {experimental} ms, added {added} ms");
+        match &self.spoiled {
+            Some(why) => format!("{times}; {why}"),
+            None => times,
+        }
     }
 }
 
-/// Run `tpl` once on each setting with koto's own limit for trials and the
-/// provider's longest. `run` runs the command it gets. What has to hold however
-/// slow the machine is, is asserted here.
+/// How long to look for a lock that the test itself let go. A process that
+/// another test starts just then shares it until its program runs.
 #[cfg(unix)]
-fn try_once(tpl: &str, reply: &Reply, run: impl Fn(&Harness, Command) -> Output) -> Try {
+const LET_GO: Duration = Duration::from_millis(1000);
+
+/// `None` once `path` can be locked, or that it stayed taken for [`LET_GO`].
+#[cfg(unix)]
+fn still_taken(path: &Path) -> Option<String> {
+    let since = Instant::now();
+    while try_lock(path).is_none() {
+        let waited = since.elapsed();
+        if waited >= LET_GO {
+            let (path, ms) = (path.display(), waited.as_millis());
+            return Some(format!("{path} stayed taken, polled for {ms} ms"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// Run `tpl` once on each setting with koto's own limit for trials and the
+/// provider's longest. `run` runs the command it gets; `holds` says that it
+/// takes the trial lock itself and lets it go. What has to hold however slow
+/// the machine is, is asserted here.
+#[cfg(unix)]
+fn try_once(
+    tpl: &str,
+    reply: &Reply,
+    holds: bool,
+    run: impl Fn(&Harness, Command) -> Output,
+) -> Try {
     let on = |setting: &str| {
         let h = harness(tpl);
         write_slice(&h);
@@ -2469,19 +2501,25 @@ fn try_once(tpl: &str, reply: &Reply, run: impl Fn(&Harness, Command) -> Output)
         let out = run(&h, cmd);
         let took = started.elapsed();
         assert!(out.status.success(), "{}", describe(&out));
-        for path in [h.lock_path(), h.trial_lock_path()] {
-            assert!(try_lock(&path).is_some(), "{} is held", path.display());
-        }
+        assert!(try_lock(&h.lock_path()).is_some(), "decider.lock is held");
+        let trial_lock = h.trial_lock_path();
+        let spoiled = match holds {
+            true => still_taken(&trial_lock),
+            false => {
+                assert!(try_lock(&trial_lock).is_some(), "the trial lock is held");
+                None
+            }
+        };
         // A killed process can take a moment to exit.
         let since = Instant::now();
         while !running(&h, "extraction").is_empty() {
             assert!(since.elapsed() < HUNG, "the command left a process");
             std::thread::sleep(Duration::from_millis(10));
         }
-        (h, json_out(&out), took)
+        (h, json_out(&out), took, spoiled)
     };
-    let (on_stable, expected, stable) = on("stable");
-    let (h, out, experimental) = on("experimental");
+    let (on_stable, expected, stable, first) = on("stable");
+    let (h, out, experimental, second) = on("experimental");
     assert_eq!(out, expected);
     assert_eq!(states(&h), states(&on_stable));
     assert_eq!(on_stable.stub.request_count(), 0);
@@ -2489,6 +2527,7 @@ fn try_once(tpl: &str, reply: &Reply, run: impl Fn(&Harness, Command) -> Output)
         h,
         stable,
         experimental,
+        spoiled: first.or(second),
     }
 }
 
@@ -2498,9 +2537,10 @@ fn one_of_five(try_it: impl Fn() -> Try, good: impl Fn(&Try) -> bool) {
     let mut missed = Vec::new();
     while missed.len() < 5 {
         let tried = try_it();
-        if good(&tried) {
+        if tried.spoiled.is_none() && good(&tried) {
             return;
         }
+        println!("missed: {}", tried.times());
         missed.push(tried.times());
     }
     panic!("five tries missed: {missed:#?}");
@@ -2517,7 +2557,7 @@ fn a_provider_that_never_replies_adds_at_most_2500_ms() {
     let tpl = check_then_question("cat slice.txt");
     let silent = proceed(0.95).hold();
     let try_it = || {
-        let tried = try_once(&tpl, &silent, just_run);
+        let tried = try_once(&tpl, &silent, false, just_run);
         assert!(tried.experimental >= WAITED, "{}", tried.times());
         tried
     };
@@ -2529,7 +2569,7 @@ fn a_provider_that_never_replies_adds_at_most_2500_ms() {
 fn a_held_trial_lock_adds_at_most_2500_ms() {
     let tpl = check_then_question("cat slice.txt");
     let try_it = || {
-        let tried = try_once(&tpl, &proceed(0.95), |h, mut cmd| {
+        let tried = try_once(&tpl, &proceed(0.95), true, |h, mut cmd| {
             let _lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
             cmd.output().unwrap()
         });
@@ -2583,7 +2623,7 @@ fn a_slow_extraction_adds_at_most_2500_ms_and_leaves_no_process() {
             false => just_run(h, cmd),
         };
         let try_it = || {
-            let tried = try_once(&tpl, &proceed(0.95), run);
+            let tried = try_once(&tpl, &proceed(0.95), false, run);
             assert!(tried.experimental >= WAITED, "{}", tried.times());
             tried
         };
@@ -2600,7 +2640,7 @@ fn three_waits_in_one_command_share_one_limit() {
     let tpl = template("work", &tpl, &["work"]);
     let silent = grade("tone", "fail").hold();
     let try_it = || {
-        try_once(&tpl, &silent, |h, mut cmd| {
+        try_once(&tpl, &silent, true, |h, mut cmd| {
             let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
             let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = cmd.spawn().unwrap();
@@ -2639,7 +2679,7 @@ fn an_answer_after_1500_ms_is_recorded() {
             None => false,
         }
     };
-    one_of_five(|| try_once(&tpl, &late, just_run), answered);
+    one_of_five(|| try_once(&tpl, &late, false, just_run), answered);
 }
 
 #[cfg(unix)]
@@ -2705,6 +2745,45 @@ fn a_lost_trial_gives_one_warning() {
             assert!(ledger(&h).is_empty(), "tick {n}");
         }
     }
+}
+
+/// The event that should take the record along fails, and the command with it.
+#[cfg(unix)]
+#[test]
+fn a_trial_lost_with_its_event_gives_one_warning() {
+    let tpl = behind(
+        &template(
+            "work",
+            &check_state("work", ("", ""), &criterion("reasons", Some("stable"))),
+            &["work"],
+        ),
+        "work",
+        &check(
+            "before",
+            "cat slice.txt",
+            &criterion("tone", Some("experimental")),
+        ),
+    );
+    let tick = |cmd: Settings| {
+        let h = harness(&tpl);
+        write_slice(&h);
+        h.stub.set_default(grade("tone", "fail"));
+        let mut cmd = cmd(&h);
+        cmd.env("KOTO_TEST_LOG_SYNC_FAULT", "1");
+        let out = h.next(cmd);
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        assert!(ledger(&h).is_empty());
+        let said = String::from_utf8(out.stderr).unwrap();
+        (h.stub.request_count(), said)
+    };
+    let (_, stable) = tick(|h| h.koto_setting("stable"));
+    let lost = tick(dropping);
+    assert_eq!(lost, (1, stable + LOST));
+    // A store that tried to write the record has said why it's missing.
+    let (_, tried) = tick(experimental);
+    let own = "warning: failed to record what the classifier was asked on trial: ";
+    assert_eq!(tried.matches(own).count(), 1, "{tried}");
+    assert!(!tried.contains(LOST), "{tried}");
 }
 
 /// `cmd` run to its end, which it has to reach however long its trials or

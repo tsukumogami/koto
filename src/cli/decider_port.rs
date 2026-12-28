@@ -1090,7 +1090,14 @@ d
         // One kind's budget is spent, and only the other is asked.
         while mine.budget().try_take() {}
         assert!(!asked(&consult_as(&mut p, &tpl, true)));
-        assert!(asked(&consult(&mut p, &tpl)));
+        // A process another test starts can share the lock just dropped until
+        // its program runs. A question that finds it taken costs no call.
+        let since = std::time::Instant::now();
+        while !asked(&consult(&mut p, &tpl)) {
+            let waited = since.elapsed();
+            assert!(waited < Duration::from_secs(1), "not asked in {waited:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(calls.used(), 1);
         while calls.try_take() {}
         assert!(!asked(&consult(&mut p, &tpl)));

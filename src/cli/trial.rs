@@ -20,7 +20,8 @@
 //! calls and a retry. When it's used up the run goes on without them.
 //!
 //! A command that ends before such an event loses the records, and the next
-//! one on the visit may ask again. A hook on the command's way out says so.
+//! one on the visit may ask again. So does one whose event can't be written,
+//! when the records weren't either. A hook on the command's way out says so.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -49,7 +50,8 @@ const ENDING_TIME: Duration = Duration::from_millis(200);
 /// Kept back from a state's checks when the state has a question on trial.
 const QUESTION_TIME: Duration = Duration::from_millis(500);
 
-/// Printed by a command that ends with records it didn't hand over.
+/// Printed by a command that ends with records it didn't hand over, or that
+/// were dropped with an event that failed.
 const LOST: &str = "warning: koto next ended before it could record what the classifier was asked \
                     on trial; the next one may ask again";
 
@@ -143,8 +145,10 @@ pub struct TrialHolder {
     budget: ConsultBudget,
     unit_budget: UnitBudget,
     account: TrialAccount,
-    /// Whether records are held, for the exit hook, which outlives the holder.
-    /// `None` until something is held and the hook registered.
+    /// Whether records were dropped with an event that failed. Stays set.
+    lost: Cell<bool>,
+    /// Whether records are held or lost, for the exit hook, which outlives the
+    /// holder. `None` until something is held and the hook registered.
     unwritten: RefCell<Option<Arc<AtomicBool>>>,
 }
 
@@ -159,16 +163,17 @@ impl TrialHolder {
             budget: ConsultBudget::new(),
             unit_budget: UnitBudget::new(),
             account: TrialAccount::new(limit),
+            lost: Cell::new(false),
             unwritten: RefCell::default(),
         }
     }
 
     /// Note whether records are held. The first time some are, the hook that
-    /// warns of their loss is registered.
+    /// warns of their loss is registered. An earlier loss stands.
     fn note_held(&self, any: bool) {
         let mut unwritten = self.unwritten.borrow_mut();
         if let Some(flag) = unwritten.as_ref() {
-            flag.store(any, Ordering::SeqCst);
+            flag.store(any || self.lost.get(), Ordering::SeqCst);
         } else if any {
             let flag = Arc::new(AtomicBool::new(true));
             *unwritten = Some(Arc::clone(&flag));
@@ -275,7 +280,8 @@ impl TrialHolder {
     /// Give `append` the held records, once, whatever becomes of them. Each
     /// consultation or graded criterion it wrote then gets its line in the
     /// ledger, and only after that is the lock released. Returns the event's
-    /// result and the warning to print.
+    /// result and the warning to print. When there is none and records were
+    /// dropped with an event that failed, the exit hook warns.
     pub(crate) fn hand_over(
         &self,
         name: &str,
@@ -287,6 +293,7 @@ impl TrialHolder {
         let line = |line: LedgerRecord| append_or_warn(self.ledger_root.as_deref(), &line);
         let appended = append(&held.records);
         let mut warning = None;
+        let mut dropped = false;
         for (record, outcome) in held.records.iter().zip(appended.held) {
             match (outcome, &record.payload) {
                 (HeldOutcome::Written, EventPayload::DeciderConsulted(c)) => {
@@ -299,10 +306,15 @@ impl TrialHolder {
                     let text = "warning: failed to record what the classifier was asked on trial";
                     warning.get_or_insert(format!("{text}: {e}"));
                 }
-                // Nothing is said of a dropped record: until a session store
-                // can write one, that is every trial.
+                // Nothing is said of it when the event was written: until a
+                // session store can write a record, that is every trial.
+                (HeldOutcome::Dropped, _) => dropped = true,
                 _ => {}
             }
+        }
+        if dropped && appended.event.is_err() && warning.is_none() {
+            self.lost.set(true);
+            self.note_held(false);
         }
         (appended.event, warning)
     }
@@ -387,6 +399,21 @@ mod tests {
         Duration::from_millis(ms)
     }
 
+    /// What `lock` gives within a second, for a lock the test itself let go:
+    /// a process that another test starts shares it until its program runs.
+    #[cfg(unix)]
+    fn soon<T>(lock: impl Fn() -> Option<T>) -> T {
+        let since = Instant::now();
+        loop {
+            if let Some(hold) = lock() {
+                return hold;
+            }
+            let waited = since.elapsed();
+            assert!(waited < ms(1000), "still taken after {waited:?}");
+            std::thread::sleep(LOCK_POLL);
+        }
+    }
+
     #[test]
     fn only_the_time_in_a_span_is_taken_off_the_account() {
         let start = Instant::now();
@@ -465,7 +492,7 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "the event's own");
         let warning = warning.expect("one warning");
         assert!(warning.ends_with(": first"), "{warning}");
-        assert!(lock().is_some(), "the lock is released");
+        drop(soon(lock));
         let ledger = || std::fs::read_to_string(ledger_path(&root)).unwrap();
         let visits: Vec<(serde_json::Value, serde_json::Value)> = ledger()
             .lines()
@@ -511,7 +538,7 @@ mod tests {
         assert!(other.lock(tmp.path()).is_none(), "kept for both");
 
         assert_eq!(hand_over_all(&trials), records);
-        assert!(other.lock(tmp.path()).is_some(), "released");
+        drop(soon(|| other.lock(tmp.path())));
         assert!(hand_over_all(&trials).is_empty(), "handed over once");
     }
 
@@ -525,10 +552,10 @@ mod tests {
         let trials = TrialHolder::new(None, Duration::ZERO);
         let other = TrialHolder::new(None, Duration::ZERO);
         drop(trials.lock(tmp.path()).expect("the lock is free"));
-        let taken = other.lock(tmp.path()).expect("let go");
+        let taken = soon(|| other.lock(tmp.path()));
         assert!(trials.lock(tmp.path()).is_none(), "no stale share");
         drop(taken);
-        assert!(trials.lock(tmp.path()).is_some());
+        drop(soon(|| trials.lock(tmp.path())));
     }
 
     #[test]
@@ -561,6 +588,44 @@ mod tests {
             (&"checked".into(), &2.into())
         );
         assert_eq!(lines[0]["session_id"], "id-1");
+    }
+
+    /// Records that went down with the event are lost and the exit hook says
+    /// so, unless a warning of their own was printed.
+    #[test]
+    fn a_record_lost_with_its_event_is_warned_of_once() {
+        let failed = || HeldOutcome::Failed(anyhow::anyhow!("full"));
+        let give = |trials: &TrialHolder, written: bool, outcome: HeldOutcome| {
+            trials.hold(
+                vec![held(removed("read"), "then")],
+                None,
+                VisitGuard::none(),
+            );
+            let event = match written {
+                true => Ok(()),
+                false => Err(anyhow::anyhow!("the event's own")),
+            };
+            let held = vec![outcome];
+            let (_, warning) = trials.hand_over("wf", |_| AppendedWith { event, held });
+            let flag = trials.unwritten.borrow();
+            let at_exit = flag.as_ref().unwrap().load(Ordering::SeqCst);
+            (warning.is_some(), at_exit)
+        };
+        // Whether the hand-over gives a warning, and whether the exit does.
+        for (written, outcome, expected) in [
+            (false, HeldOutcome::Dropped, (false, true)),
+            (false, failed(), (true, false)),
+            (true, HeldOutcome::Dropped, (false, false)),
+        ] {
+            let trials = TrialHolder::new(None, TRIAL_LIMIT);
+            let case = format!("event written: {written}, {outcome:?}");
+            assert_eq!(give(&trials, written, outcome), expected, "{case}");
+        }
+
+        let trials = TrialHolder::new(None, TRIAL_LIMIT);
+        give(&trials, false, HeldOutcome::Dropped);
+        let later = give(&trials, true, HeldOutcome::Written);
+        assert_eq!(later, (false, true), "the earlier loss stands");
     }
 
     #[test]
