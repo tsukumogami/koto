@@ -7,7 +7,8 @@
 //! For a process koto can't end, the runner waits a bounded time for each
 //! stream to end. When the wait runs out, the result holds what was read by
 //! then, redacted as text that may stop mid-value, and marks the stream as
-//! truncated.
+//! truncated. When such a process ends by itself before that, the stream has
+//! ended, and is redacted the same way without a mark.
 //!
 //! Many of the tests call the runner's function in this process. This process
 //! isn't a child subreaper, so on Linux too a process that left the command's
@@ -204,6 +205,35 @@ fn the_start_of_a_value_is_masked_when_koto_ends_the_process_that_wrote_it() {
         assert_eq!(out.stderr.as_str(), format!("also [REDACTED:API_KEY]{end}"));
         assert!(!out.stdout_truncated && !out.stderr_truncated && !out.truncated);
     }
+}
+
+/// Shell that leaves a process in a session of its own behind. It prints
+/// "half " and then `START`, holds the streams for 3 seconds and ends by
+/// itself, sooner than koto stops waiting for them.
+fn leave_escaped_for_a_while() -> String {
+    // perl makes the call because macOS has no `setsid` command.
+    leave_behind(&format!(
+        "exec perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' \
+         sh -c \"printf 'half {START}'; : > ready; exec sleep 3\""
+    ))
+}
+
+/// The run is in this process, so koto can't end the one left behind on either
+/// system: see the top of this file.
+#[test]
+fn the_start_of_a_value_is_masked_when_a_process_koto_cannot_end_held_the_stream() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+
+    let (out, _) = run(
+        &leave_escaped_for_a_while(),
+        tmp.path(),
+        &[("API_KEY", VALUE)],
+    );
+
+    assert_eq!(out.exit_code, 0, "got {out:?}");
+    assert_eq!(out.stdout.as_str(), "half [REDACTED:API_KEY]");
+    assert!(!out.truncated, "got {out:?}");
 }
 
 #[test]
@@ -537,18 +567,13 @@ fn a_capture_that_ends_in_the_start_of_a_value_is_refused_when_koto_ends_the_pro
 
 /// A process in a session of its own that held the stream when the command
 /// exited counts too. koto ends it on Linux. On macOS koto can't, and it ends
-/// by itself, sooner than koto stops waiting for the stream.
+/// by itself.
 #[test]
 fn a_process_that_left_the_group_and_held_the_stream_counts_too() {
     let _one = one_at_a_time();
     let tmp = tempfile::tempdir().unwrap();
-    // perl makes the call because macOS has no `setsid` command.
-    let script = leave_behind(&format!(
-        "exec perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' \
-         sh -c \"printf 'half {START}'; : > ready; exec sleep 3\""
-    ));
 
-    assert_capture_refused(tmp.path(), &script);
+    assert_capture_refused(tmp.path(), &leave_escaped_for_a_while());
 }
 
 /// Run `script`, whose stdout is "half " and then `START`, and check that its

@@ -787,8 +787,8 @@ response. The failure rides `blocking_conditions` under the reserved name `__act
   setting name contains a dot). The marker names where the value came from, never the
   value. koto looks for whole values of 8 bytes or more, each without its closing white
   space (line breaks, spaces and tabs) if 8 or more bytes are left. When it stopped the
-  command, ended a process a background command left behind that still held the stream, or
-  stopped waiting for the stream, it also replaces the first 8 or more bytes of a value at
+  command or stopped waiting for the stream, or when a process still held the stream when a
+  background command exited, it also replaces the first 8 or more bytes of a value at
   the end of the text, with or without line breaks after them, unless the stream is over
   64 KB, where it may not see the end. Any other piece of a value stays as it is.
 - **The state's gates did not evaluate.** The tick returns ahead of gate evaluation, so
@@ -900,9 +900,9 @@ it only when you need the rule's full text and the link is one you'd follow anyw
 
 koto replaces each credential it knows about, of 8 bytes or more, with
 `[REDACTED:<source>]` before the response is built, where `source` names the variable or
-setting it came from. In the output of a command koto stopped, in a stream still held by a
-process a background command left behind and koto ended, or in a stream koto stopped waiting
-for, it also replaces the start of one at the end of the text, as for `output.stdout` above.
+setting it came from. In the output of a command koto stopped, in a stream a process still
+held when a background command exited, or in a stream koto stopped waiting for, it also
+replaces the start of one at the end of the text, as for `output.stdout` above.
 The marker isn't the failure; don't try to recover the value.
 
 ### A decider check's `units` and `rules`

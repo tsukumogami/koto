@@ -349,6 +349,9 @@ fn can_be_written_to(read_end: Option<OwnedFd>) -> bool {
     let Some(read_end) = read_end else {
         return true;
     };
+    // Only the hang-up is read. POLLIN is asked for all the same: whether
+    // every system reports a hang-up to a look that asks for nothing wasn't
+    // tried.
     let mut look = libc::pollfd {
         fd: read_end.as_raw_fd(),
         events: libc::POLLIN,
@@ -426,8 +429,8 @@ fn join_reader(reader: Option<Reader>, killed: bool, redactor: &Redactor) -> (Re
 /// `killed` says that the stream may stop mid-value although it has ended:
 /// koto ended the command, or another process could still write to the stream
 /// when koto began to end the run. A stream that hasn't ended is redacted the
-/// same way and is reported as cut. The bytes leave the slot, so the reader can't add to
-/// them afterwards.
+/// same way and is reported as cut. The bytes leave the slot, so the reader
+/// can't add to them afterwards.
 fn deliver(slot: &CaptureSlot, killed: bool, redactor: &Redactor) -> (RedactedText, bool) {
     let Some(capture) = lock_slot(slot).take() else {
         return (RedactedText::default(), false);
@@ -780,7 +783,8 @@ pub fn run_background_command(
         std::thread::sleep(BACKGROUND_POLL);
     };
     let reaped = matches!(end, End::Exited(_));
-    // Asked before the first signal: afterwards nobody can write either way.
+    // Asked before the first signal: afterwards a process koto ended no longer
+    // shows.
     let stdout_held = can_be_written_to(stdout_copy);
     let stderr_held = can_be_written_to(stderr_copy);
     let gone = end_run(pgid, &mut child, reaped);
