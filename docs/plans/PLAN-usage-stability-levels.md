@@ -629,7 +629,7 @@ In the rest the limit is 60,000 ms unless one is named, and no time is compared 
   `a_trial_reads_context_from_this_machine_only`
 - [ ] A tick that ends in an error after a trial gives the error and exit code from `stable` and one more line on standard error, the warning. The log and the ledger hold nothing of the trial, and the next tick asks again. A tick that succeeds prints no warning, also when the records were dropped. (R18, R21)
   `a_lost_trial_gives_one_warning`, and the two tests from steps 8 and 9 that compare standard error with `stable`
-- [ ] An override that `koto overrides record` refuses, because the check says `overridable: false`, doesn't switch its trial off: with a changed slice the next tick asks again. A unit test puts such an override into the log directly, which the command never does, and gets the same.
+- [ ] No template can hold a check with `overridable: false`: koto refuses it. Should a log hold an override for one all the same, it doesn't switch the trial off. A unit test puts such an override into the log directly.
   `a_refused_override_leaves_the_check_on_trial`
 - [ ] When another command moves the session on while a trial's extraction command runs, nothing is asked and no `decider_checked` is recorded. The command is held open with a file, not with a sleep.
   `a_trial_of_a_state_the_session_left_asks_nothing`
