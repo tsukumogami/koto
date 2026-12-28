@@ -424,8 +424,8 @@ own `-sN` family and are written only on the local host.
 
 Key assumptions:
 
-- Decision 4's refusal runs in `koto next` and `koto init` before
-  `hold_from_env`, so a stale tick never links A1 into W'.
+- Decision 4's refusal runs in `koto next` before `hold_from_tick`, and in
+  `koto init` before `point_from_env` and `hold_after_init`, so a stale tick never links A1 into W'.
 - Every sealed log is kept for good, as the stand-alone design says and
   Decision 5 keeps.
 - Nothing here depends on koto#1023 merging. If it merges, its stamps
@@ -521,7 +521,7 @@ Key assumptions:
 
 Every writing command checks the caller at the header read it already
 makes, next to the rebind fence, and for `koto next` before
-`hold_from_env`. The current holder is the newest absorbed entry's
+`hold_from_tick`. The current holder is the newest absorbed entry's
 `replaced_by.anchor`. The past holders are every `held_by` anchor across
 all absorbed entries.
 

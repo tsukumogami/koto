@@ -44,7 +44,10 @@ pub enum AnchorCommand {
     /// dispatcher writes a children pointer under the dispatcher,
     /// `<prefix>/<dispatcher>/ctx/koto/dispatched/<own prefix>/<anchor>`,
     /// create-only. A pointer that can't be written warns on stderr and
-    /// never fails the open.
+    /// never fails the open. Any other open, once it has printed, writes
+    /// again the holds pointers the bucket is missing for the sessions the
+    /// anchor (for a successor, the one before it) holds in this home; that
+    /// takes 5 seconds at most, and one that fails warns on stderr.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and

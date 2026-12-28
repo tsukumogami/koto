@@ -1045,6 +1045,19 @@ to `0.9.x`).
 
 ### Fixed
 
+- **More questions raised in another koto home are listed
+  ([koto#1442](https://github.com/tsukumogami/koto/issues/1442)).**
+  `koto decisions open --person <handle> --at <position>` missed a session
+  held by another home in two cases. It didn't read below a workflow it had
+  reached through its anchor, so an anchor dispatched from there was left out
+  with all it holds. And a session's holds pointer that the bucket refused, or
+  lost later, was not written again. `koto next` under an anchor and
+  `koto session anchor open` now compare the sessions the anchor holds in this
+  home with the pointers in the bucket and write the missing ones, and
+  `koto init` names a refused one in its JSON as `pointer_owed`. After the
+  update, old questions that are still open can show up at the top all at once.
+  A home where koto no longer runs writes no pointer; the guide says how to
+  check there.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the
