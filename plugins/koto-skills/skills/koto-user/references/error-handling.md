@@ -204,7 +204,7 @@ The remedy is to continue the session where the message says, from that workspac
 {"error":{"code":"session_superseded","message":"session 'coord-1' was superseded by 'coord-2' (session_superseded), so nothing was written; continue in 'coord-2'","details":[]},"superseded_by":"coord-2","newest":"coord-2","actor":{"host":"build-1","user":"dev"}}
 ```
 
-The other commands use the flat shape with `"code": "session_superseded"` beside `error` and `command`. Reads keep working: `koto context get`, `exists` and `list`, `koto status` and `koto session hierarchy` answer for the superseded session as before, which is how the successor or an operator inspects what it left.
+The other commands use the flat shape with `"code": "session_superseded"` beside `error` and `command`. Reads keep working: `koto context get`, `exists` and `list`, `koto status` and `koto session hierarchy` answer for the superseded session as before, which is how the successor or an operator inspects what it left. One exception: when the bucket's list of the session's keys is damaged, `koto context get` and `list` exit 3 for good, since no write replaces that list any more; [koto context list](command-reference.md#koto-context-list) says how to read this host's copy then.
 
 The remedy is to continue in the session the message names. Don't try to get around the refusal; two sessions advancing one run is what the fence exists to stop. A second `--supersede` of the same predecessor is refused by `koto init` itself with `superseded_by` (`superseded_by=<name>` in the message).
 

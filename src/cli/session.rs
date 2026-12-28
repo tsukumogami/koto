@@ -1181,6 +1181,9 @@ impl ContinuesTarget {
 pub(crate) struct ContinuesError {
     pub message: String,
     pub exit: i32,
+    /// The successor's list of keys couldn't be read, so whether it already
+    /// holds the relation isn't known.
+    pub unread: bool,
 }
 
 impl ContinuesError {
@@ -1188,6 +1191,7 @@ impl ContinuesError {
         Self {
             message,
             exit: super::EXIT_CALLER_ERROR,
+            unread: false,
         }
     }
 }
@@ -1235,6 +1239,7 @@ pub(crate) fn resolve_continues(
                          nothing was written"
                     ),
                     exit: super::EXIT_INFRASTRUCTURE,
+                    unread: false,
                 })?
                 .ok_or_else(|| {
                     ContinuesError::caller(format!(
@@ -1330,6 +1335,7 @@ pub(crate) fn record_continues(
                 target.pred
             ),
             exit: super::EXIT_INFRASTRUCTURE,
+            unread: e.is::<crate::session::context::KeysUnread>(),
         },
     };
     let write = || links::write_continues(backend, successor, &target.pred, &hints);
@@ -1369,14 +1375,24 @@ pub(crate) fn record_continues(
 /// command reports it: the session never exists without its relation
 /// unless this write fails, and then the command fails (exit 3, or 2 when
 /// an attached session already continues another one) naming the
-/// rerun of `koto init --supersede` that records it.
+/// rerun of `koto init --supersede` that records it. A session that was open
+/// already may hold the relation; when that can't be read, the message says
+/// so instead of calling it missing.
 pub(crate) fn record_continues_at_init(backend: &Backend, name: &str, target: &ContinuesTarget) {
     if let Err(e) = record_continues(backend, name, target) {
+        let (state, purpose) = if e.unread {
+            (
+                "is open, and koto couldn't check whether it has the relation already",
+                "check it, and to record it if it's missing",
+            )
+        } else {
+            ("was opened without it", "record it")
+        };
         super::exit_with_error_code(
             serde_json::json!({
                 "error": format!(
-                    "{}; session '{name}' was opened without it: run the same `koto init \
-                     {name} --continues {} --supersede` again to record it",
+                    "{}; session '{name}' {state}: run the same `koto init \
+                     {name} --continues {} --supersede` again to {purpose}",
                     e.message, target.pred
                 ),
                 "command": "init",

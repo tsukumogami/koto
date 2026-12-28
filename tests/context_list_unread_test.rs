@@ -198,6 +198,55 @@ fn a_list_the_bucket_shows_and_koto_cannot_read_is_an_error() {
     }
 }
 
+/// koto writes nothing more to a superseded session, so no add or removal
+/// replaces its damaged list, and `context list` and `context get` go on
+/// failing. This host's copy is read with the store set to local, as the
+/// guides say, and that asks nothing of the bucket.
+#[test]
+fn a_superseded_session_with_a_damaged_list_is_read_from_this_hosts_copy() {
+    let (s3, _a, b) = two_machines();
+    let template = b.ws.join("gated.md");
+    let mut next = vec!["init", "later", "--template", template.to_str().unwrap()];
+    next.extend(["--continues", WF, "--supersede"]);
+    ok(&b, &next);
+    break_list(&s3, &b, WF, Fault::Garbled);
+    let damaged = s3.object(&list_key(&b, WF));
+
+    let file = b.home.join("value.txt");
+    let file = file.to_str().unwrap();
+    for refused in [
+        vec!["context", "add", WF, "new.md", "--from-file", file],
+        vec!["context", "remove", WF, "mine.md"],
+    ] {
+        let out = koto(&b, &refused);
+        let what = format!("{refused:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.code, Some(2), "{what}");
+        assert_eq!(out.json()["code"], "session_superseded", "{what}");
+    }
+    assert_eq!(s3.object(&list_key(&b, WF)), damaged);
+
+    let list = ["context", "list", WF];
+    let mine = ["context", "get", WF, "mine.md"];
+    let theirs = ["context", "get", WF, "plan.md"];
+    for read in [&list[..], &mine, &theirs] {
+        let out = koto(&b, read);
+        let what = format!("{read:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.code, Some(3), "{what}");
+    }
+
+    s3.clear_requests();
+    let here = |args: &[&str]| b.run_env(&[("KOTO_SESSION_BACKEND", "local")], args);
+    let out = here(&list);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.json(), json!(["mine.md"]));
+    let out = here(&mine);
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.stdout, "my own");
+    let out = here(&theirs);
+    assert_eq!(out.code, Some(3), "{}\n{}", out.stdout, out.stderr);
+    assert!(s3.requests().is_empty(), "a read asked the bucket");
+}
+
 /// With nothing of the bucket in reach, the listing included, the answer
 /// comes from this host, as it did before.
 #[test]
@@ -359,8 +408,37 @@ fn recording_a_relation_again_stops_and_writes_nothing() {
         let what = format!("{fault:?}\n{}\n{}", out.stdout, out.stderr);
         assert_eq!(out.code, Some(3), "{what}");
         assert!(out.stdout.contains("nothing was written"), "{what}");
+        // The relation is there: only the check of it failed.
+        let unchecked = "couldn't check whether it has the relation already";
+        assert!(out.stdout.contains(unchecked), "{what}");
+        assert!(!out.stdout.contains("opened without it"), "{what}");
         assert_eq!(log_of(&a, "later"), before, "{what}");
         mend_list(&s3, &a, "later", &good);
         ok(&a, &again);
     }
+}
+
+/// Recording a relation moves the anchors that hold the successor. When the
+/// successor's list can't be fetched any more once the relation is in the
+/// bucket, the anchor known here is moved and koto says that another may be
+/// missing. The command then stops at the carry, and the same one finishes it
+/// later. The relation's own write fetches the list twice.
+#[test]
+fn a_new_relation_moves_the_anchor_it_knows_and_says_that_one_may_be_missing() {
+    let p = pair();
+    p.b.held("earlier", &p.child);
+    let anchor = p.b.child_of("next", &p.child, &p.b, &p.s3);
+    let key = list_key(&p.b, "later");
+    p.s3.fail_later("GET", &key, 500, 2);
+    let out = p.b.continues_run(&anchor, "later", "earlier");
+    let what = format!("{}\n{}", out.stdout, out.stderr);
+    assert_eq!(out.code, Some(1), "{what}");
+    assert_eq!(out.json()["code"], "carry_incomplete", "{what}");
+    let warned = "an anchor that holds it may be missing from those moved";
+    assert!(out.stderr.contains(warned), "{what}");
+    let origin = p.b.ok(&["session", "origin", &anchor])["origin"].clone();
+    assert_eq!(origin["dispatcher"], p.top.as_str(), "{origin}\n{what}");
+
+    p.s3.clear_faults();
+    p.b.continues(&anchor, "later", "earlier");
 }

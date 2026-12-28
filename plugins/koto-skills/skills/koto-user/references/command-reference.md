@@ -1909,11 +1909,21 @@ Under the cloud backend the list is this host's keys together with those in the 
 
 Run it again, and don't take the session to have only the keys on this host. Until the list can be read:
 
+- `koto context get` exits 3 for every key, those stored on this host included.
 - `koto context exists` and a `context-exists` gate can answer no for a key only the bucket holds. A tick that waits on such a gate keeps its state, and the same tick works once the list can be read.
-- `koto init --continues --supersede` that finds its session already open exits 3 and writes nothing, since it can't tell which session that one continues. Run it again.
+- `koto init --continues --supersede` that finds its session already open exits 3 and writes nothing, since it can't check whether the relation is recorded already. Run it again.
 - A run that ends still ends. It wakes the waiting sessions this host knows of and warns that others may be missing.
 
 If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent. The next `koto context add` or `koto context remove` on any host replaces the list with one of that host's keys. The error is gone then, but keys that host doesn't hold are missing from the list, and koto doesn't say so. After that write, `koto context list` on each host still names the keys that host holds itself, so running it on every host that worked on the session shows what the bucket's list lacks. Don't just add such a key again: that host's copy can be older than the value another host wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
+
+A superseded session takes no more writes, so there the error stays. This host's copy can still be read, without a request to the bucket:
+
+```bash
+KOTO_SESSION_BACKEND=local koto context list <session>
+KOTO_SESSION_BACKEND=local koto context get <session> <key>
+```
+
+That shows only what this host holds: keys may be missing, and a value may be older than the bucket's. If the values matter, do the same on every host that worked on the session. Use this setting only to read; never write to the session with it.
 
 When the bucket doesn't answer at all, a session of this workspace is listed from this host with a warning on stderr, and keys only the bucket holds aren't in that list.
 

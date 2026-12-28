@@ -252,7 +252,7 @@ Names read from `<pred>`'s log or the bucket are checked before koto builds a pa
 {"error":{"code":"session_superseded","message":"session 'coord-1' was superseded by 'coord-2' (session_superseded), so nothing was written; continue in 'coord-2'","details":[]},"superseded_by":"coord-2","newest":"coord-2","actor":{"host":"build-1","user":"dev"}}
 ```
 
-Reads keep working: `koto context get`, `koto context exists`, `koto context list`, `koto status`, `koto workflows` and `koto session hierarchy` all answer for `<pred>` as before.
+Reads keep working: `koto context get`, `koto context exists`, `koto context list`, `koto status`, `koto workflows` and `koto session hierarchy` all answer for `<pred>` as before. One exception: when the bucket's list of `<pred>`'s keys is damaged, `koto context get` and `koto context list` exit 3 for good, since no write replaces that list any more. [context list](#context-list) says how to read this host's copy then.
 
 A run an older koto closed as replaced by another run carries the same fence, marked `replaced`, and is refused the same way, with the same code and fields; only the message changes, saying the session `was replaced by` its replacement where it would say `was superseded by`.
 
@@ -1789,6 +1789,21 @@ host still names the keys that host holds itself, so running it on every host
 that worked on the session shows what the bucket's list lacks. Don't just add
 such a key again: that host's copy can be older than the value another host
 wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
+
+While the list can't be read, `koto context get` exits 3 for every key too,
+those stored on this host included. A superseded session takes no more writes,
+so there both errors stay. This host's copy can still be read, without a request
+to the bucket:
+
+```bash
+KOTO_SESSION_BACKEND=local koto context list <name>
+KOTO_SESSION_BACKEND=local koto context get <name> <key>
+```
+
+That shows only what this host holds: keys may be missing, and a value may be
+older than the bucket's. If the values matter, do the same on every host that
+worked on the session. Use this setting only to read; never write to the session
+with it.
 
 When the bucket doesn't answer at all, a session of this workspace is listed
 from this host, with a warning on stderr, and keys only the bucket holds aren't
