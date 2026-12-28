@@ -1138,7 +1138,8 @@ to `0.9.x`).
   recorded environment. White space at the start of a value counts as part of
   it.
 - **koto masks the start of a credential when a process left behind held the
-  stream.** When the command of a background action has exited and a process
+  stream ([koto#1453](https://github.com/tsukumogami/koto/issues/1453)).**
+  When the command of a background action has exited and a process
   still holds its stdout or stderr open, koto ends the processes it can and
   masks the first 8 or more bytes of a known credential at the end of that
   stream, with or without line breaks after them. When it masks something in
