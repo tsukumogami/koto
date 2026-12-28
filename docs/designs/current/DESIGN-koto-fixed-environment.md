@@ -220,7 +220,9 @@ of a set credential-carrying default name -- the `gh`/GitHub token variables
 and the proxy URLs, which can embed a password -- is recorded unset, and the
 `koto init` response names the variable, never the value. It is a substring
 test at creation against those few values, skipping any shorter than eight
-characters, which would match ordinary path text by accident. Names like
+bytes, which would match ordinary path text by accident. Each value is
+compared without its closing white space (line breaks, spaces and tabs), if
+eight or more bytes are left. Names like
 `CI` or `TZ`, whose short values carry nothing secret, aren't compared.
 
 **Which `PATH` entries can go stale.** A real `PATH` routinely lists

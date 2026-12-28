@@ -117,7 +117,9 @@ pub fn redaction_keys(config: &KotoConfig) -> Vec<(String, String)> {
             let source = env_name.unwrap_or(setting);
             keys.push((source.to_string(), v.clone()));
             // A trimmed environment value is what koto uses; the value as
-            // set is what a command that echoes the variable prints.
+            // set is what a command that echoes the variable prints. The
+            // redactor takes off closing line breaks, spaces and tabs by
+            // itself, but not white space at the start, nor any other kind.
             if env_name.is_some() && v.trim() != v {
                 keys.push((source.to_string(), v.trim().to_string()));
             }

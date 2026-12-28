@@ -785,10 +785,11 @@ response. The failure rides `blocking_conditions` under the reserved name `__act
 - koto replaces each credential it knows about in `output.stdout` and `output.stderr` with
   `[REDACTED:<source>]`, where `source` names a variable or a configuration setting (a
   setting name contains a dot). The marker names where the value came from, never the
-  value. koto looks for whole values of 8 bytes or more. When it stopped the command or
-  stopped waiting for the stream, it also replaces the first 8 or more bytes of a value at
-  the end of the text, with or without line breaks after them, unless the stream is over
-  64 KB, where it may not see the end. Any other piece of a value stays as it is.
+  value. koto looks for whole values of 8 bytes or more, each without its closing white
+  space (line breaks, spaces and tabs) if 8 or more bytes are left. When it stopped the
+  command or stopped waiting for the stream, it also replaces the first 8 or more bytes of
+  a value at the end of the text, with or without line breaks after them, unless the stream
+  is over 64 KB, where it may not see the end. Any other piece of a value stays as it is.
 - **The state's gates did not evaluate.** The tick returns ahead of gate evaluation, so
   this response carries exactly one condition and no gate results, even for a state that
   declares gates. Nothing advanced, and no later state's action ran.

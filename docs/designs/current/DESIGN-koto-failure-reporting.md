@@ -437,7 +437,8 @@ fallback message, the log copies, `default_action_executed`,
 capture without a compile error.
 
 The known set is built once per tick beside the command environment, dropping
-values shorter than 8 bytes, first source winning on duplicates: the live
+values shorter than 8 bytes, first source winning on duplicates (compared
+without their closing white space, as described below): the live
 values of `CREDENTIAL_CARRIERS` (`src/engine/command_env.rs`), plus the
 password from the userinfo of any proxy URL among them, both percent-decoded
 and as written; the template's `pass_env:` values; and every configured value
@@ -448,10 +449,15 @@ decider key sets it aside. `KOTO_DECIDER_API_KEY`, `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY` are also read from the environment directly, so they
 stay in the set when the configuration fails to load. A legacy session, whose
 commands inherit the caller's whole environment, looks the carriers and
-`pass_env:` names up in that environment. Each value is also added in its JSON
-string spelling (as `serde_json` escapes it, and again with `/` written as
-`\/`) when that differs from the raw value, so a finding line can't carry an
-escaped copy through the captured text.
+`pass_env:` names up in that environment. koto looks for a value without its
+closing white space (line breaks, spaces and tabs), if 8 or more bytes are
+left; otherwise it looks for the value as it is stored. So a token stored with
+a line break at its end is found where a command prints it without one, and
+white space after it stays in the text. White space at the start of a value
+counts as part of it. Each value, shortened this way, is also added in its
+JSON string spelling (as `serde_json` escapes it, and again with `/` written as
+`\/`) when that differs from the shortened value, so a finding line can't carry
+an escaped copy through the captured text.
 
 The marker is `[REDACTED:<source>]`, where the source is a variable name,
 or a configuration setting name (which always contains a dot) for a key read
@@ -462,7 +468,7 @@ the variable-value pattern, so a capture that would store one is refused with a
 new `redacted` case instead of being substituted into later commands.
 
 The algorithm, per stream: the reader keeps `limit + L - 1` bytes (L is the
-longest known value; exactly `limit` when the set is empty) and counts every
+longest searched spelling; exactly `limit` when the set is empty) and counts every
 byte read; an Aho-Corasick automaton finds all overlapping matches, which merge
 into spans; each span becomes one marker; output is emitted by raw offset up to
 `limit`, with a span that starts before `limit` emitted whole; a final cut at

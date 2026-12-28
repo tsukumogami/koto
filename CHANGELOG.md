@@ -1128,6 +1128,15 @@ to `0.9.x`).
   or with `capture_allow_empty` went on with an empty value. The masking rule
   for the end of the text also holds for any action, gate or check koto stopped
   at its timeout.
+- **koto looks for a known credential without its closing white space.** A
+  stored value can end in line breaks, spaces or tabs, for example when it was
+  read from a file, and commands usually print it without them. koto masks it
+  in the output of an action, a gate or a check with or without them, if 8 or
+  more bytes are left, and white space after it stays in the text. koto also
+  looks for a token or the value of a proxy variable this way when it decides
+  whether to leave `PATH`, `HOME` or `XDG_CONFIG_HOME` out of a session's
+  recorded environment. White space at the start of a value counts as part of
+  it.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now
