@@ -3,8 +3,10 @@
   "commands": {
     "cargo-test": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "bash", "scripts/run-tests.sh", "-p", "koto", "-p", "koto-session-reader", "-p", "koto-session-list"], "timeout_secs": 3600, "max_procs": 2048,
       "hosted": [
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 3", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:3/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 4", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:4/4 --lcov --output-path lcov.info"}
       ]},
     "doctests": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--doc", "-p", "koto", "-p", "koto-session-reader"], "timeout_secs": 3600, "max_procs": 2048,
       "hosted": [
@@ -29,18 +31,24 @@
       ]},
     "doc-names": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--test", "doc_names"], "timeout_secs": 3600, "max_procs": 2048,
       "hosted": [
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 3", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:3/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 4", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:4/4 --lcov --output-path lcov.info"}
       ]},
     "plugin-hooks-shape": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--test", "plugin_hooks_shape"], "timeout_secs": 3600, "max_procs": 2048,
       "hosted": [
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 3", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:3/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 4", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:4/4 --lcov --output-path lcov.info"}
       ]},
     "shipped-spec": {"run": ["bash", "scripts/without-session-env.sh", "env", "CARGO_INCREMENTAL=0", "CARGO_PROFILE_DEV_DEBUG=line-tables-only", "CARGO_PROFILE_TEST_DEBUG=line-tables-only", "cargo", "test", "--locked", "--lib", "shipped_spec"], "timeout_secs": 3600, "max_procs": 2048,
       "hosted": [
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/2 --lcov --output-path lcov.info"},
-        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/2 --lcov --output-path lcov.info"}
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 1", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:1/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 2", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:2/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 3", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:3/4 --lcov --output-path lcov.info"},
+        {"workflow": ".github/workflows/validate.yml", "job": "Tests and Coverage partition 4", "runs": "cargo llvm-cov nextest --locked --all-features --profile ci -p koto -p koto-session-reader -p koto-session-list --partition hash:4/4 --lcov --output-path lcov.info"}
       ]},
     "evals-exist": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-evals-exist.sh"]},
     "inline-evidence": {"run": ["bash", "scripts/without-session-env.sh", "bash", "scripts/check-inline-evidence_test.sh"],

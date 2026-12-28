@@ -52,7 +52,7 @@ jobs:
         # carries it into --partition. To raise it, add the next number here.
         # The numbers start at 1: doctests run in partition 1, and each
         # partition's artifacts are named lcov-<i> and junit-<i>.
-        partition: [1, 2]
+        partition: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:

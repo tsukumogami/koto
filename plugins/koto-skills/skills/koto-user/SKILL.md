@@ -35,7 +35,7 @@ This skill is for koto-backed workflows only -- a session koto is already runnin
 
 ## Prerequisites
 
-- koto >= 0.63.1 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.64.1 must be installed and on PATH (`koto version` to verify)
 - You need a compiled koto template (`.md` file with YAML frontmatter)
 
 If koto is not installed or the version is too old, install the latest release:
@@ -456,7 +456,7 @@ Route on the derived booleans rather than raw counts:
 - `any_failed`, `any_skipped`, `any_spawn_failed` — individual signals for templates that need finer control.
 - `needs_attention` — `any_failed OR any_skipped OR any_spawn_failed`, or any child reported missing or unreadable. One boolean routes the parent into its retry/escalation branch.
 
-Per-child entries carry an `outcome` enum (`success | failure | skipped | pending | blocked | spawn_failed`). Failed children include a `reason` string (the `failure_reason` context key the child wrote during its current run, else its failure state's name) and `failure_mode` (the failure state's name); skipped children include a `skipped_because` name and `skipped_because_chain` listing the failed ancestors; blocked children include `blocked_by` with the non-terminal `waits_on` names. A `reason_source` field (`failure_reason | state_name | skipped | not_spawned`) tells agents where the failure explanation came from. A registered child whose session is gone or replaced adds `child_missing: true` (and `result_lost: true` when it was removed while the parent couldn't be written): it stays pending, isn't respawned, and doesn't come back by itself. A child that couldn't be read on this advance adds `unreadable: true` and is read again next advance. See [error-handling.md](references/error-handling.md#a-missing-lost-or-unreadable-batch-child).
+Per-child entries carry an `outcome` enum (`success | failure | skipped | pending | blocked | spawn_failed`). Failed children include a `reason` string (the `failure_reason` context key the child wrote during its current run, else its failure state's name) and `failure_mode` (the failure state's name); skipped children include a `skipped_because` name and `skipped_because_chain` listing the failed ancestors; blocked children include `blocked_by` with the non-terminal `waits_on` names. A `reason_source` field (`failure_reason | state_name | cancelled | skipped | not_spawned`) tells agents where the failure explanation came from. A child ended with `koto cancel` counts as failed: its `reason` and `reason_source` are `cancelled`, it has no `failure_mode`, and `retry_failed` refuses it. A registered child whose session is gone or replaced adds `child_missing: true` (and `result_lost: true` when it was removed while the parent couldn't be written): it stays pending, isn't respawned, and doesn't come back by itself. A child that couldn't be read on this advance adds `unreadable: true` and is read again next advance. See [error-handling.md](references/error-handling.md#a-missing-lost-or-unreadable-batch-child).
 
 Temporal blocks with `needs_attention: false` resolve on their own — poll `koto next` periodically. When `needs_attention: true` the parent's template typically routes to a retry or analysis state.
 
@@ -650,7 +650,7 @@ The response shape includes batch-specific fields:
 
 - `scheduler.materialized_children` — the per-child dispatch ledger (use this for idempotent dispatch, not `spawned_this_tick`).
 - `scheduler.feedback.entries` — per-task outcome keyed by short name (`accepted`, `blocked`, `errored`, `already_running`, etc.).
-- `reserved_actions` — retry offers, each with its `evidence`, the `{"retry_failed": ...}` object to write to a file and submit with `--with-data @<file>` (see batch-workflows.md), and the same submission as an inline shell `invocation`. Synthesized when the gate reports `any_failed`, `any_skipped`, or `any_spawn_failed`: in the batching state, and in a later non-terminal state that routes `evidence.retry_failed` back to the batching state (the list then comes from the recorded batch).
+- `reserved_actions` — retry offers, each with its `evidence`, the `{"retry_failed": ...}` object to write to a file and submit with `--with-data @<file>` (see batch-workflows.md), and the same submission as an inline shell `invocation`. Synthesized when the gate reports `any_failed`, `any_skipped`, or `any_spawn_failed`, unless only cancelled children and tasks skipped because of one are behind it: in the batching state, and in a later non-terminal state that routes `evidence.retry_failed` back to the batching state (the list then comes from the recorded batch).
 - `batch_final_view` — frozen snapshot attached to the terminal `done` response.
 - `synthetic: true` — marker on skip-marker children whose state was materialized directly (no worker ran).
 

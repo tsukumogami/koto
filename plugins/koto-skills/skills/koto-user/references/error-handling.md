@@ -775,7 +775,9 @@ child's log, and the parent appends a `child_completed` for each finished child
 on its next advance. A child that finished but whose result isn't in yet is in
 `outstanding` until the parent ticks. `koto session cleanup` on a finished,
 uncollected child collects it into the parent first, so removing it loses
-nothing as long as the parent can be written.
+nothing as long as the parent can be written. A cancelled child isn't collected: the
+parent reads it on each advance and counts it as failed, so removing it before the
+batch has ended, or before a `retry_failed` opens the batch again, leaves it missing.
 
 ## Typed error envelope (batch tick errors)
 
@@ -803,7 +805,7 @@ Batch-scoped ticks (a parent state with `materialize_children`, or a `retry_fail
 |---|---|---|
 | `BatchError` | `{kind, ...}` under `error.batch` | Top-level variant — one of `concurrent_tick`, `invalid_batch_definition`, `limit_exceeded`, `template_not_found`, `template_compile_failed`, `backend_error`, `spawn_failed`, `invalid_retry_request` |
 | `InvalidBatchReason` | nested under `invalid_batch_definition.reason` | Structural rejection: `empty_task_list`, `cycle`, `dangling_refs`, `duplicate_names`, `spawned_task_mutated`, `invalid_name`, `reserved_name_collision` |
-| `InvalidRetryReason` | nested under `invalid_retry_request.reason` | Retry-submission rejection: `no_batch_materialized`, `empty_child_list`, `child_not_eligible`, `unknown_children`, `child_is_batch_parent`, `retry_already_in_progress`, `mixed_with_other_evidence`, `multiple_reasons` |
+| `InvalidRetryReason` | nested under `invalid_retry_request.reason` | Retry-submission rejection: `no_batch_materialized`, `empty_child_list`, `child_not_eligible`, `unknown_children`, `child_is_batch_parent`, `child_cancelled`, `retry_already_in_progress`, `mixed_with_other_evidence`, `multiple_reasons` |
 | `LimitKind` | under `limit_exceeded.which` | Hard limit that tripped: `tasks`, `waits_on`, `depth`, `payload_bytes` |
 | `SpawnErrorKind` | under `spawn_failed.spawn_kind` | Per-task scheduler spawn error classification |
 | `CompileErrorKind` | under `template_compile_failed.compile_error` | Typed child-template compile failure |
@@ -815,9 +817,10 @@ When a `retry_failed` submission violates more than one rule, the engine aggrega
 
 1. `unknown_children`
 2. `child_is_batch_parent`
-3. `child_not_eligible`
-4. `mixed_with_other_evidence`
-5. `retry_already_in_progress`
+3. `child_cancelled`
+4. `child_not_eligible`
+5. `mixed_with_other_evidence`
+6. `retry_already_in_progress`
 
 `no_batch_materialized` and `empty_child_list` short-circuit before aggregation. The precedence is stable across releases so agents can dispatch on the first reason.
 
