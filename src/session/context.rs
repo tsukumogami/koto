@@ -194,7 +194,7 @@ impl std::fmt::Display for KeysUnread {
             f,
             "cloud sync: the bucket lists a context manifest for session '{}' under prefix {} \
              but reading it failed, so keys may be missing from the list on this host; run the \
-             command again",
+             command again, and if the error stays, the list itself may be damaged",
             self.session, self.home
         )
     }

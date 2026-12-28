@@ -1904,7 +1904,7 @@ A key a transition assigned whose store write was lost is listed too, as `koto c
 Under the cloud backend the list is this host's keys together with those in the bucket's list of the session's keys. When the bucket shows that list and koto can't read it, the command prints no array. It exits 3 with an error on stdout:
 
 ```json
-{"error": "cloud sync: the bucket lists a context manifest for session 'wf' under prefix 0123456789abcdef but reading it failed, so keys may be missing from the list on this host; run the command again", "command": "context list"}
+{"error": "cloud sync: the bucket lists a context manifest for session 'wf' under prefix 0123456789abcdef but reading it failed, so keys may be missing from the list on this host; run the command again, and if the error stays, the list itself may be damaged", "command": "context list"}
 ```
 
 Run it again, and don't take the session to have only the keys on this host. Until the list can be read:
@@ -1912,6 +1912,8 @@ Run it again, and don't take the session to have only the keys on this host. Unt
 - `koto context exists` and a `context-exists` gate can answer no for a key only the bucket holds. A tick that waits on such a gate keeps its state, and the same tick works once the list can be read.
 - `koto init --continues --supersede` that finds its session already open exits 3 and writes nothing, since it can't tell which session that one continues. Run it again.
 - A run that ends still ends. It wakes the waiting sessions this host knows of and warns that others may be missing.
+
+If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent. The next `koto context add` or `koto context remove` on any host replaces the list with one of that host's keys. The error is gone then, but keys that host doesn't hold are missing from the list, and koto doesn't say so. Before that write, get the list of keys from each host that worked on the session.
 
 When the bucket doesn't answer at all, a session of this workspace is listed from this host with a warning on stderr, and keys only the bucket holds aren't in that list.
 

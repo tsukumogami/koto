@@ -1779,9 +1779,16 @@ Under the cloud backend the list is this host's keys together with those in the
 bucket's list of the session's keys. When the bucket shows that list and koto
 can't read it, because fetching it fails or its bytes don't parse, the command
 prints no array: it exits 3 with a JSON error on stdout that says keys may be
-missing on this host and to run the command again. When the bucket doesn't
-answer at all, a session of this workspace is listed from this host, with a
-warning on stderr, and keys only the bucket holds aren't in that list.
+missing on this host and to run the command again. If the error stays, the
+list itself may be damaged: running the command again doesn't change it, and
+neither does `koto session flush` when nothing waits to be sent. The next
+`koto context add` or `koto context remove` on any host replaces the list with
+one of that host's keys. The error is gone then, but keys that host doesn't hold
+are missing from the list, and koto doesn't say so.
+
+When the bucket doesn't answer at all, a session of this workspace is listed
+from this host, with a warning on stderr, and keys only the bucket holds aren't
+in that list.
 
 #### context history
 
