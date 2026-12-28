@@ -1558,10 +1558,11 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
     let stamp = standing::stamp(backend, &recorded_in).unwrap_or_else(|e| refuse(COMMAND, &e));
     let authority = authority_in(&recorded_in);
     let chain = chain::snapshot(backend, &recorded_in);
-    let written = store::write_in(
+    let written = store::write_reversal(
         backend,
         &recorded_in,
         &Area::Aimed(target.id.clone()),
+        &original,
         |rid| {
             Ok(DecisionBody {
                 v: FORMAT_VERSION,

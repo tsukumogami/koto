@@ -25,6 +25,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use super::body::{DecisionBody, Recipient, MAX_BODY_BYTES};
+use super::question_line::Known;
 use super::{
     codes, is_decision_id, DecisionError, AIMED_AREA, COPIES_AREA, DECISIONS_AREA,
     MAX_AREA_ENTRIES, PACKS_AREA, REPLACED_MARKER, REPLACED_PROBLEM,
@@ -324,7 +325,22 @@ pub fn write_pass(
     left: &Recipient,
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
 ) -> Result<DecisionBody, DecisionError> {
-    write_area(backend, session, area, build, None, None, Some(left))
+    let known = Some(Known::Left(left));
+    write_area(backend, session, area, build, None, None, known)
+}
+
+/// [`write_in`] for a reversal of `original`, which the caller read before
+/// this takes the session's lock: the home wake file's line is about the
+/// question `original` is or changed, and the record doesn't say which.
+pub fn write_reversal(
+    backend: &Backend,
+    session: &str,
+    area: &Area,
+    original: &DecisionBody,
+    build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
+) -> Result<DecisionBody, DecisionError> {
+    let known = Some(Known::Original(original));
+    write_area(backend, session, area, build, None, None, known)
 }
 
 /// [`write_in`], with `commit` run once the body is built and size-checked,
@@ -399,8 +415,8 @@ pub fn write_carrying(
     )
 }
 
-/// The one writer behind [`write`], [`write_in`], [`write_pass`] and
-/// [`write_with`].
+/// The one writer behind [`write`], [`write_in`], [`write_pass`],
+/// [`write_reversal`] and [`write_with`].
 ///
 /// When some live session is responsible for `session`, every record also
 /// gets a copy in that session's `ctx/koto/children/`
@@ -422,7 +438,7 @@ fn write_area(
     build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
     mut commit: Option<Commit<'_>>,
     content: Option<&[u8]>,
-    left: Option<&Recipient>,
+    known: Option<Known<'_>>,
 ) -> Result<DecisionBody, DecisionError> {
     if let Area::Aimed(target) = area {
         if !is_target_id(target) {
@@ -437,7 +453,7 @@ fn write_area(
             Ok(l) => l,
             Err(e) => return Ok(Err(e)),
         };
-        locked.write_one(area, build, commit.as_mut(), content, left)
+        locked.write_one(area, build, commit.as_mut(), content, known)
     })?;
     send_prepared(backend, session, &body, prepared);
     Ok(body)
@@ -590,7 +606,7 @@ impl<'b> Locked<'b> {
         build: impl FnOnce(&str) -> Result<DecisionBody, DecisionError>,
         commit: Option<&mut Commit<'_>>,
         content: Option<&[u8]>,
-        left: Option<&Recipient>,
+        known: Option<Known<'_>>,
     ) -> anyhow::Result<Result<(DecisionBody, Option<super::children::Prepared>), DecisionError>>
     {
         use super::children;
@@ -627,7 +643,7 @@ impl<'b> Locked<'b> {
             crash_at("after-event");
         }
         let key = area.key(&id);
-        let published = publish_leaving(backend, session, &key, &bytes, left)?;
+        let published = publish_knowing(backend, session, &key, &bytes, known)?;
         if published.is_ok() {
             self.next += 1;
         }
@@ -733,16 +749,16 @@ pub(crate) fn publish_both(
     key: &str,
     bytes: &[u8],
 ) -> anyhow::Result<Result<(), DecisionError>> {
-    publish_leaving(backend, session, key, bytes, None)
+    publish_knowing(backend, session, key, bytes, None)
 }
 
-/// [`publish_both`], for a pass-up with the addressee it `left`.
-fn publish_leaving(
+/// [`publish_both`], with what the writer has `known` for the line.
+fn publish_knowing(
     backend: &Backend,
     session: &str,
     key: &str,
     bytes: &[u8],
-    left: Option<&Recipient>,
+    known: Option<Known<'_>>,
 ) -> anyhow::Result<Result<(), DecisionError>> {
     let local = match backend {
         Backend::Local(l) => l,
@@ -760,7 +776,7 @@ fn publish_leaving(
         bytes,
     ) {
         Ok(()) => {
-            super::question_line::stored(backend, session, key, bytes, left);
+            super::question_line::stored(backend, session, key, bytes, known);
             Ok(Ok(()))
         }
         Err(PublishError::Exists) => Ok(Err(DecisionError::new(

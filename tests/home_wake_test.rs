@@ -905,21 +905,115 @@ fn a_change_taken_back_after_a_move_aside_names_the_session_moved() {
     }
 }
 
-/// This host holds nothing of the session whose question is taken back.
-#[test]
-fn a_question_taken_back_on_another_host_is_read_from_the_bucket() {
-    let h = Hosts::cloud();
-    h.init("m", &[]);
+/// `m`, below `top`, may take back a question of `w`, and host 2 holds
+/// nothing of `w`; the question's id.
+fn asked_from_another_host(h: &Hosts) -> String {
+    h.init("top", &[]);
+    h.init("m", &["--dispatched-by", "top"]);
     h.init("w", &[]);
     // Above `w` is a session koto can't find, so `m` may take it back.
     h.ok(&["session", "link", "w", "--dispatched-by", "elsewhere"]);
     let id = h.raise("w", "m");
     h.ok_on(2, &["status", "m"]);
-    let reverse = ["decisions", "reverse", "w", &id, "--in", "m"];
-    let why = ["--reason", "r", "--by", "session"];
-    h.ok_on(2, &[&reverse[..], &why].concat());
+    // And the link that says who gets the copies.
+    let above = "koto/links/dispatched-by/top";
+    h.ok_on(2, &["context", "get", "m", above]);
+    id
+}
+
+/// `m` takes question `id` of `w` back.
+fn taking_back(id: &str) -> [&str; 10] {
+    let [d, r, w, i, m] = ["decisions", "reverse", "w", "--in", "m"];
+    [d, r, w, id, i, m, "--reason", "r", "--by", "session"]
+}
+
+/// The bucket's objects of reversals: `m`'s own, and the copies in `top`.
+fn reversals(s3: &FakeS3, id: &str) -> [Vec<String>; 2] {
+    let holding = |of: &str| {
+        let mut keys = s3.keys();
+        keys.retain(|k| k.contains(of));
+        keys
+    };
+    let copied = |k: &String| {
+        let bytes = s3.object(k).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        text.contains("reversed") && text.contains(id)
+    };
+    let mut copies = holding("/top/ctx/koto/children/");
+    copies.retain(copied);
+    [holding("/m/ctx/koto/aimed/"), copies]
+}
+
+/// The requests from the one that stored `key` on that ask for what `w` holds.
+fn asked_of_w_after(s3: &FakeS3, key: &str) -> Vec<String> {
+    let requests = s3.requests();
+    let stored = |r: &fake_s3::Request| r.method == "PUT" && r.key == key;
+    let put = requests.iter().position(stored).unwrap();
+    requests[put..]
+        .iter()
+        .map(|r| format!("{} {} {:?}", r.method, r.key, r.list_prefix))
+        .filter(|r| r.contains("/w/"))
+        .collect()
+}
+
+/// This host holds nothing of the session whose question is taken back, and
+/// other writers wait on the lock while the line is written. The command
+/// stops once the lock is released, before it looks for other reversals.
+#[test]
+fn a_question_taken_back_on_another_host_leaves_its_line_with_no_read_under_the_lock() {
+    let h = Hosts::cloud();
+    let id = asked_from_another_host(&h);
+    let s3 = h.s3.as_ref().unwrap();
+    s3.clear_requests();
+    let out = h
+        .command(2, &taking_back(&id))
+        .env("KOTO_TEST_DECISION_FAULT", "after-publish")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(86), "{out:?}");
     assert!(!h.session_file(2, "w", "").exists());
     assert_eq!(h.lines_on(2), [question(h.named("w"))]);
+    let [own, copies] = reversals(s3, &id);
+    assert_eq!((own.len(), copies.len()), (1, 0), "{own:?} {copies:?}");
+    assert_eq!(asked_of_w_after(s3, &own[0]), [] as [String; 0]);
+
+    // The next writer in `m` sends the copy it finds owed under the lock.
+    s3.clear_requests();
+    let judge = ["decisions", "record", "m", "--kind", "judgment"];
+    let what = ["--outcome", "settled", "--subject", "what=x"];
+    let who = ["--subject", "result=undecided", "--by", "session"];
+    h.ok_on(2, &[&judge[..], &what, &who].concat());
+    let [_, copies] = reversals(s3, &id);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(asked_of_w_after(s3, &copies[0]), [] as [String; 0]);
+    assert_eq!(h.lines_on(2), [question(h.named("w"))]);
+}
+
+/// The copy in `top` doesn't say that it is about a question, and this host
+/// can't tell. The command prints what it prints on a host that can.
+#[test]
+fn a_copy_of_a_question_taken_back_on_another_host_leaves_no_line() {
+    let taken_back = |host: u8| {
+        let h = Hosts::cloud();
+        let id = asked_from_another_host(&h);
+        let before = h.lines_on(host).len();
+        let out = h.ok_on(host, &taking_back(&id));
+        let [own, copies] = reversals(h.s3.as_ref().unwrap(), &id);
+        assert_eq!((own.len(), copies.len()), (1, 1), "{own:?} {copies:?}");
+        let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let fields: Vec<String> = printed.as_object().unwrap().keys().cloned().collect();
+        let result = json!([printed["status"], printed["session"], printed["id"], fields]);
+        let warned = String::from_utf8(out.stderr).unwrap();
+        let lines = h.lines_on(host).split_off(before);
+        let own_line = question(h.named("w"));
+        let more = lines.strip_prefix(&[own_line][..]).unwrap().to_vec();
+        (result, warned, more)
+    };
+    let (result, warned, more) = taken_back(2);
+    assert_eq!(more, [] as [Value; 0]);
+    let (result_here, warned_here, more_here) = taken_back(1);
+    assert_eq!(more_here, [question(json!({"name": "top"}))]);
+    assert_eq!((result, warned), (result_here, warned_here));
 }
 
 #[test]

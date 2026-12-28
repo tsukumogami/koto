@@ -617,17 +617,17 @@ Any link counts except the ones that record a wait or a close
 the session has none: a child that a batch makes gets a line of its own, but
 none that names its parent. One command can write several lines.
 
-A `question` line follows every change to a question: raised, its content
-stored, answered, withdrawn, settled, passed on, carried, or one of these taken
-back, and each copy of these that another session gets: the one above the
-session that recorded the change, or a successor. The kind is the same for all
-of them, and only a pass between two sessions and a copy that one session handed
-on to another name more than the one session. So a line never says that a
-question was answered, or that a person is asked: a pass to or from a person has
-no `from` and no `to`. The names in two lines together, one for a change and one
-for its copy, can hint that a session other than the raiser acted; no line says
-so. Ask koto what is so now, for example with
-`koto decisions open --at <session>`.
+A `question` line follows every change to a question, except those listed under
+"What a reader may not rely on" below: raised, its content stored, answered,
+withdrawn, settled, passed on, carried, or one of these taken back, and each
+copy of these that another session gets: the one above the session that recorded
+the change, or a successor. The kind is the same for all of them, and only a
+pass between two sessions and a copy that one session handed on to another name
+more than the one session. So a line never says that a question was answered, or
+that a person is asked: a pass to or from a person has no `from` and no `to`.
+The names in two lines together, one for a change and one for its copy, can hint
+that a session other than the raiser acted; no line says so. Ask koto what is so
+now, for example with `koto decisions open --at <session>`.
 
 A line for a change taken back doesn't always mean that the question changed.
 Taking back the question itself with `koto decisions reverse` closes it. Taking
@@ -729,8 +729,10 @@ These changes write no line:
   run and its children aside
 - `koto session replace`
 - a session, link or question this host pulled from the bucket or imported
-- a question's change taken back, or a copy of that, when koto can no longer
-  read the record that was taken back
+- the copy of a question's change taken back, when this host doesn't hold the
+  record that was taken back, or can't read it. koto doesn't ask the bucket for
+  it: the copy can be sent while other commands wait on the session's lock. The
+  change itself still has its line
 
 Neither does anything that isn't a change to a step, a session or a question: a
 judgment or another record that is no question, a context write or read, a

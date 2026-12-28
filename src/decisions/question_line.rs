@@ -14,6 +14,11 @@
 //! line for a copy names the session that got it: the one above whoever
 //! recorded the change, or a successor. So two lines together can hint that
 //! another session acted. No line says so.
+//!
+//! A record is written, and an owed copy sent again, while a session's lock
+//! is held, and other writers wait only [`store::LOCK_WAIT`] for it. So
+//! nothing here asks the bucket: what a line needs beyond the stored bytes is
+//! on this host or handed over as [`Known`], or the line is left out.
 
 use koto_session_reader::decisions::entry::Entry;
 use koto_session_reader::decisions::questions::{is_lifecycle, is_question, recipient_of};
@@ -25,6 +30,15 @@ use super::store::{self, Area};
 use super::PACKETS_AREA;
 use crate::session::ensure::local_of;
 use crate::session::{Backend, SessionBackend};
+
+/// What a writer knows of its record that the record doesn't say.
+#[derive(Clone, Copy)]
+pub(super) enum Known<'a> {
+    /// Whom a pass-up took the question from.
+    Left(&'a Recipient),
+    /// The record a reversal takes back.
+    Original(&'a DecisionBody),
+}
 
 /// The question a record changes.
 struct Changed {
@@ -49,14 +63,13 @@ impl Changed {
 }
 
 /// `bytes` were created at `key` in `session` on this host: a line when that
-/// is a question, its content, or a record that changes one. `left` is whom
-/// a pass-up took the question from.
+/// is a question, its content, or a record that changes one.
 pub(super) fn stored(
     backend: &Backend,
     session: &str,
     key: &str,
     bytes: &[u8],
-    left: Option<&Recipient>,
+    known: Option<Known<'_>>,
 ) {
     let changed = if let Some(id) = content_of(key) {
         let ctx = local_of(backend).ctx_path(session);
@@ -69,7 +82,7 @@ pub(super) fn stored(
     } else if Area::of_key(key).is_some() {
         serde_json::from_slice::<DecisionBody>(bytes)
             .ok()
-            .and_then(|body| changed_by(backend, &body, left))
+            .and_then(|body| changed_by(backend, &body, known))
     } else {
         None
     };
@@ -117,31 +130,24 @@ pub(super) fn copied(backend: &Backend, receiver: &Place, kind: Kind, bytes: &[u
 }
 
 /// The question `body` is, or changes; `None` for any other record.
-fn changed_by(backend: &Backend, body: &DecisionBody, left: Option<&Recipient>) -> Option<Changed> {
+fn changed_by(backend: &Backend, body: &DecisionBody, known: Option<Known<'_>>) -> Option<Changed> {
     if body.kind != "reverse" {
+        let left = match known {
+            Some(Known::Left(left)) => Some(left),
+            _ => None,
+        };
         return named_by(body, left);
     }
     // A reversal doesn't say what it reverses, and it changes a question
     // when that is one or closed or moved one. The other line's ends would
-    // say nothing true of it. An original that can't be read leaves no line:
-    // it could be no question at all, and a record that is none must leave
-    // none.
+    // say nothing true of it. An original neither handed over nor on this
+    // host leaves no line: it could be no question at all, and a record that
+    // is none must leave none.
     let target = body.target.as_ref()?;
-    let original = |remote: bool| {
-        super::read::read_session_with(backend, &target.name, remote)
-            .into_iter()
-            .find_map(|e| match e {
-                Entry::Decision(b) if b.id == target.decision && b.session.id == target.id => {
-                    Some(*b)
-                }
-                _ => None,
-            })
-    };
-    let original = original(false).or_else(|| match backend {
-        Backend::Local(_) => None,
-        Backend::Cloud(_) => original(true),
-    })?;
-    let changed = named_by(&original, None)?;
+    let changed = match known {
+        Some(Known::Original(original)) => named_by(original, None),
+        _ => named_by(&held_here(backend, target)?, None),
+    }?;
     // A session moved aside by `--replace-terminal` has a new name, and what
     // it stored still holds the one that is now another session's.
     let session = if changed.id == target.id {
@@ -154,6 +160,16 @@ fn changed_by(backend: &Backend, body: &DecisionBody, left: Option<&Recipient>) 
         passed: None,
         ..changed
     })
+}
+
+/// The record `target` names, read from this host's store alone.
+fn held_here(backend: &Backend, target: &Target) -> Option<DecisionBody> {
+    super::read::read_session_with(backend, &target.name, false)
+        .into_iter()
+        .find_map(|e| match e {
+            Entry::Decision(b) if b.id == target.decision && b.session.id == target.id => Some(*b),
+            _ => None,
+        })
 }
 
 /// [`changed_by`] for a record that says itself which question it is about.
