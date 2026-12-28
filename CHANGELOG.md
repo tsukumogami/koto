@@ -1137,6 +1137,13 @@ to `0.9.x`).
   whether to leave `PATH`, `HOME` or `XDG_CONFIG_HOME` out of a session's
   recorded environment. White space at the start of a value counts as part of
   it.
+- **koto masks the start of a credential when it ends a process left behind.**
+  When the command of a background action has exited and koto ends a process it
+  left behind that still holds stdout or stderr open, koto masks the first 8 or
+  more bytes of a known credential at the end of that stream, with or without
+  line breaks after them. An action with `capture_stdout_as` then fails as
+  `redacted`, also when the text was complete. The stream isn't marked as
+  truncated.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now

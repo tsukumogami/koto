@@ -473,8 +473,9 @@ byte read; an Aho-Corasick automaton finds all overlapping matches, which merge
 into spans; each span becomes one marker; output is emitted by raw offset up to
 `limit`, with a span that starts before `limit` emitted whole; a final cut at
 `limit` backs off to the start of any marker it would split and to a character
-boundary. When the stream may end mid-value, because koto killed the process
-(timeout, wait failure) or stopped waiting for the stream, and the reader kept
+boundary. When the stream may end mid-value, because koto killed the command
+(timeout, wait failure), ended a process the command left behind that still held
+the stream, or stopped waiting for the stream, and the reader kept
 everything the stream carried, a trailing suffix of 8 or more bytes that is a
 prefix of a known value is masked too, and so is one right before the closing
 line breaks. (The condition is on what the

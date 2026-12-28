@@ -337,6 +337,11 @@ fn lock_slot(slot: &CaptureSlot) -> MutexGuard<'_, Option<Capture>> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether the reader has seen the end of its stream.
+fn stream_ended(slot: &CaptureSlot) -> bool {
+    lock_slot(slot).as_ref().is_some_and(|c| c.ended)
+}
+
 /// Read `reader` to end on a dedicated thread, retaining the first `retain`
 /// bytes and counting every byte.
 ///
@@ -394,9 +399,11 @@ fn join_reader(reader: Option<Reader>, killed: bool, redactor: &Redactor) -> (Re
 /// it may be less than the stream carried. This is the one place raw capture
 /// becomes text.
 ///
-/// A stream that hasn't ended is redacted as a killed command's is, since
-/// its text may stop mid-value, and is reported as cut. The bytes leave the
-/// slot, so the reader can't add to them afterwards.
+/// `killed` says that koto ended a process that could still write to the
+/// stream: the command itself, or one it left behind. A stream that hasn't
+/// ended is redacted the same way, since its text may stop mid-value too, and
+/// is reported as cut. The bytes leave the slot, so the reader can't add to
+/// them afterwards.
 fn deliver(slot: &CaptureSlot, killed: bool, redactor: &Redactor) -> (RedactedText, bool) {
     let Some(capture) = lock_slot(slot).take() else {
         return (RedactedText::default(), false);
@@ -677,6 +684,12 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(20);
 /// only for a process whose one child of its own making is the command, as
 /// the runner is.
 ///
+/// When the command has exited and a process it left behind still holds stdout
+/// or stderr open, ending that process may stop it mid-value. That stream is
+/// redacted as a killed command's is, and isn't marked as truncated. It is
+/// judged only once it has been read to the end, so a process that writes the
+/// rest of a value on TERM has the whole value masked.
+///
 /// A process that escaped all of that may still hold the command's stdout or
 /// stderr open. The run waits [`BACKGROUND_READER_WAIT`] for both streams to
 /// end, then delivers what was read from one that hasn't and sets its
@@ -731,6 +744,15 @@ pub fn run_background_command(
         std::thread::sleep(BACKGROUND_POLL);
     };
     let reaped = matches!(end, End::Exited(_));
+    // Looked at before the first signal: afterwards a stream has ended either
+    // way. A reader can lag behind a command that left nothing, so an open
+    // stream counts only when a process of the run is left to hold it.
+    let any_left = reaped && left_behind(pgid);
+    let held = |reader: &Option<Reader>| {
+        any_left && reader.as_ref().is_some_and(|r| !stream_ended(&r.slot))
+    };
+    let stdout_held = held(&stdout_reader);
+    let stderr_held = held(&stderr_reader);
     let gone = end_run(pgid, &mut child, reaped);
     let duration_ms = elapsed_ms(started);
 
@@ -753,7 +775,7 @@ pub fn run_background_command(
 
     let killed = note.is_some();
     let reader_deadline = std::time::Instant::now() + BACKGROUND_READER_WAIT;
-    let bounded = |reader: Option<Reader>| {
+    let bounded = |reader: Option<Reader>, held: bool| {
         let Some(Reader { thread, slot }) = reader else {
             return (RedactedText::default(), false);
         };
@@ -762,10 +784,10 @@ pub fn run_background_command(
         }
         // A reader still blocked is left behind without its capture: the
         // runner exits after writing its result, which ends the thread.
-        deliver(&slot, killed, &env.redactor)
+        deliver(&slot, killed || held, &env.redactor)
     };
-    let (stdout, stdout_truncated) = bounded(stdout_reader);
-    let (stderr, stderr_truncated) = bounded(stderr_reader);
+    let (stdout, stdout_truncated) = bounded(stdout_reader, stdout_held);
+    let (stderr, stderr_truncated) = bounded(stderr_reader, stderr_held);
     let truncated = stdout_truncated || stderr_truncated;
 
     match end {
@@ -852,6 +874,15 @@ fn end_run(pgid: i32, child: &mut std::process::Child, mut reaped: bool) -> bool
         signal_all(libc::SIGKILL);
         std::thread::sleep(BACKGROUND_POLL);
     }
+}
+
+/// Whether a process of the run outlived its command: one in the command's
+/// group or, on Linux, one that descends from this process. Called only once
+/// the command has been waited for. Exited children are reaped first, so none
+/// of them counts.
+fn left_behind(pgid: i32) -> bool {
+    reap_orphans();
+    group_present(pgid) || !descendants().is_empty()
 }
 
 /// Whether any process is left in the process group `pgid`, a zombie
