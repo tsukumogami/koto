@@ -3,8 +3,9 @@
 //! `handle_next` builds one only when `DeciderSettings::opted_in()` holds.
 //! For each consultation the port:
 //!
-//! 1. takes a non-blocking `flock` on `<session_dir>/decider.lock` (never
-//!    the state file, which `_batch_lock` and the append path already lock);
+//! 1. takes a non-blocking `flock` on `<session_dir>/decider.lock`, or for a
+//!    question on trial on `classifier-trial.lock` (never the state file,
+//!    which `_batch_lock` and the append path already lock);
 //! 2. re-reads the local log through `SessionBackend::read_events_local`,
 //!    so these reads of the log make no network round trip, and keeps the
 //!    header's `session_id`;
@@ -23,11 +24,11 @@
 //! When the engine reports the `decider_consulted` append through
 //! [`DeciderPort::recorded`], the port writes the ledger's `consulted`
 //! record, still under the lock. The engine appends nothing for a question
-//! on trial: the port passes its records and the lock on to a
-//! [`TrialHolder`], which outlives the port, keeps the lock until the
+//! on trial: the port passes its records and the trial lock on to a
+//! [`TrialHolder`], which outlives the port, keeps that lock until the
 //! records went out with a later event, and writes the ledger's record then.
 //! What `koto next` reads in between can go to the bucket on a cloud-backed
-//! session, under the lock.
+//! session, under the trial lock and never under `decider.lock`.
 //!
 //! Any failure before the provider call (lock, read, left the state,
 //! already consulted) is a [`ConsultReply::Skipped`], which the engine
@@ -41,6 +42,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::cli::check_evaluator::ConsultBudget;
 use crate::cli::trial::TrialHolder;
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::decider::record::{ConsultationOutcome, UnavailableInput, UnavailableReason};
@@ -62,13 +64,17 @@ use crate::template::types::TemplateState;
 /// File name of the per-session consultation lock. It holds no data.
 pub const DECIDER_LOCK_FILE: &str = "decider.lock";
 
+/// File name of the lock a trial takes in place of [`DECIDER_LOCK_FILE`], so
+/// that no stable use ever finds a trial in its way. It holds no data.
+pub const TRIAL_LOCK_FILE: &str = "classifier-trial.lock";
+
 /// Renders a template string the way `koto next` renders a directive:
 /// runtime names, then the tick's overlay, then the log's bindings.
 pub type Render<'a> = Box<dyn Fn(&str) -> String + 'a>;
 
 /// `decider.lock`, held for the length of one consultation (or one decider
-/// check's criteria), and after a question on trial until its records are
-/// handed over. Closing the file releases the `flock`.
+/// check's criteria), or `classifier-trial.lock`, held until a trial's records
+/// are handed over. Closing the file releases the `flock`.
 pub struct LockHold {
     _file: File,
 }
@@ -76,8 +82,18 @@ pub struct LockHold {
 /// Take `<session_dir>/decider.lock` without waiting. `None` on contention
 /// or any error. The routing decider's port and the check evaluator both
 /// take it through here.
-#[cfg(unix)]
 pub fn try_decider_lock(session_dir: &Path) -> Option<LockHold> {
+    try_lock_file(&session_dir.join(DECIDER_LOCK_FILE))
+}
+
+/// Take `<session_dir>/classifier-trial.lock` the same way. A process may
+/// take `decider.lock` while it holds this one, never the other way round.
+pub fn try_trial_lock(session_dir: &Path) -> Option<LockHold> {
+    try_lock_file(&session_dir.join(TRIAL_LOCK_FILE))
+}
+
+#[cfg(unix)]
+fn try_lock_file(path: &Path) -> Option<LockHold> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
@@ -87,7 +103,7 @@ pub fn try_decider_lock(session_dir: &Path) -> Option<LockHold> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(session_dir.join(DECIDER_LOCK_FILE))
+        .open(path)
         .ok()?;
     // SAFETY: `fd` is borrowed from `file`, which outlives the call.
     let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -99,7 +115,7 @@ pub fn try_decider_lock(session_dir: &Path) -> Option<LockHold> {
 
 /// No `flock` off Unix: the lock is never taken.
 #[cfg(not(unix))]
-pub fn try_decider_lock(_session_dir: &Path) -> Option<LockHold> {
+fn try_lock_file(_path: &Path) -> Option<LockHold> {
     let _ = OpenOptions::new;
     None
 }
@@ -117,11 +133,12 @@ pub struct CliDeciderPort<'a> {
     recorded: usize,
     ledger_root: Option<PathBuf>,
     /// The per-call consultation cap shared with decider checks, when set.
-    budget: Option<crate::cli::check_evaluator::ConsultBudget>,
+    budget: Option<ConsultBudget>,
     /// `context_read` events for the context inputs the last consultation
     /// read, until the engine takes them.
     pending_reads: Vec<HeldRecord>,
-    /// Where the records of a question on trial go; without one they're lost.
+    /// Where the records of a question on trial go, and what holds the trials'
+    /// lock and budget; without one no such question is asked.
     trials: Option<&'a TrialHolder>,
 }
 
@@ -156,7 +173,7 @@ impl<'a> CliDeciderPort<'a> {
     }
 
     /// Share the per-call consultation cap with decider checks.
-    pub fn with_budget(mut self, budget: crate::cli::check_evaluator::ConsultBudget) -> Self {
+    pub fn with_budget(mut self, budget: ConsultBudget) -> Self {
         self.budget = Some(budget);
         self
     }
@@ -169,7 +186,8 @@ impl<'a> CliDeciderPort<'a> {
         self
     }
 
-    /// Give the records of a question on trial to `trials`.
+    /// Ask questions on trial under the lock and budget of `trials`, and give
+    /// it their records.
     pub fn with_trials(mut self, trials: &'a TrialHolder) -> Self {
         self.trials = Some(trials);
         self
@@ -186,10 +204,23 @@ impl<'a> CliDeciderPort<'a> {
         self.recorded
     }
 
-    /// Take `decider.lock` without waiting. `None` on contention or any
-    /// error: a loser never waits and never consults.
-    fn try_lock(&self) -> Option<LockHold> {
-        try_decider_lock(&self.backend.session_dir(&self.session))
+    /// Take `decider.lock`, or the trials' lock for a question on `trial`,
+    /// without waiting. `None` on contention or any error: a loser never
+    /// waits and never consults.
+    fn try_lock(&self, trial: bool) -> Option<VisitGuard> {
+        let dir = self.backend.session_dir(&self.session);
+        if trial {
+            return self.trials?.lock(&dir).map(VisitGuard::new);
+        }
+        try_decider_lock(&dir).map(VisitGuard::new)
+    }
+
+    /// The budget of calls a question draws from: trials have their own.
+    fn budget(&self, trial: bool) -> Option<&ConsultBudget> {
+        match trial {
+            true => self.trials.map(TrialHolder::budget),
+            false => self.budget.as_ref(),
+        }
     }
 
     /// Byte length of the directive and details the opted-out `koto next`
@@ -432,7 +463,7 @@ impl DeciderPort for CliDeciderPort<'_> {
     }
 
     fn consult(&mut self, req: &ConsultRequest<'_>) -> ConsultReply {
-        let Some(lock) = self.try_lock() else {
+        let Some(guard) = self.try_lock(req.trial) else {
             return ConsultReply::Skipped;
         };
         let Ok((header, events)) = self.backend.read_events_local(&self.session) else {
@@ -447,7 +478,6 @@ impl DeciderPort for CliDeciderPort<'_> {
             return ConsultReply::Skipped;
         }
 
-        let guard = VisitGuard::new(lock);
         let directive_bytes = self.directive_bytes(req.state, req.template_state, &events);
 
         let mut reads = Vec::new();
@@ -481,9 +511,9 @@ impl DeciderPort for CliDeciderPort<'_> {
         };
         let sha = input_sha256(&request.inputs);
 
-        // The per-call cap is shared with decider checks; a slot is taken
-        // only for a request about to be sent.
-        if let Some(budget) = &self.budget {
+        // The per-call cap is shared with decider checks of the same kind; a
+        // slot is taken only for a request about to be sent.
+        if let Some(budget) = self.budget(req.trial) {
             if !budget.try_take() {
                 return ConsultReply::Skipped;
             }
@@ -501,7 +531,7 @@ impl DeciderPort for CliDeciderPort<'_> {
         };
         // The call ran without the state file locked, so an agent's
         // `koto next --with-data` may have moved the session meanwhile.
-        // Still under `decider.lock`, look again before anything applies.
+        // Still under the lock, look again before anything applies.
         let superseded = !self.still_open(req, start.seq);
         self.consulted(
             start.seq,
@@ -762,12 +792,17 @@ d
     }
 
     fn consult(p: &mut CliDeciderPort<'_>, tpl: &CompiledTemplate) -> ConsultReply {
+        consult_as(p, tpl, false)
+    }
+
+    fn consult_as(p: &mut CliDeciderPort<'_>, tpl: &CompiledTemplate, trial: bool) -> ConsultReply {
         let ts = &tpl.states["review"];
         let fields = declared_fields(ts.accepts.as_ref().unwrap());
         p.consult(&ConsultRequest {
             state: "review",
             template_state: ts,
             fields: &fields,
+            trial,
         })
     }
 
@@ -971,6 +1006,48 @@ d
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert_eq!(decider.calls(), 1);
         drop(held);
+    }
+
+    /// Neither kind of question finds the other's lock or budget in its way.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_on_trial_shares_no_lock_and_no_call_with_a_stable_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = session(tmp.path(), "s");
+        let tpl = compiled();
+        let decider = Arc::new(ScriptedDecider::new());
+        for _ in 0..4 {
+            decider.push_answer(answer());
+        }
+        let asked = |reply: &ConsultReply| matches!(reply, ConsultReply::Consulted(_));
+        let (mine, others) = (TrialHolder::new(None), TrialHolder::new(None));
+        let calls = ConsultBudget::new();
+        let mut p = port(&backend, &decider)
+            .with_budget(calls.clone())
+            .with_trials(&mine);
+        let mut other = port(&backend, &decider).with_trials(&others);
+
+        // Each kind is asked while the other's lock is held.
+        let on_trial = consult_as(&mut p, &tpl, true);
+        assert!(asked(&on_trial));
+        assert_eq!((mine.budget().used(), calls.used()), (1, 0));
+        let stable = consult(&mut other, &tpl);
+        assert!(asked(&stable), "a trial holds only its own lock");
+        assert!(!asked(&consult_as(&mut other, &tpl, true)), "taken");
+        assert_eq!(others.budget().used(), 0);
+        drop(on_trial);
+        let on_trial = consult_as(&mut other, &tpl, true);
+        assert!(asked(&on_trial), "beside a stable use's lock");
+        drop((on_trial, stable));
+
+        // One kind's budget is spent, and only the other is asked.
+        while mine.budget().try_take() {}
+        assert!(!asked(&consult_as(&mut p, &tpl, true)));
+        assert!(asked(&consult(&mut p, &tpl)));
+        assert_eq!(calls.used(), 1);
+        while calls.try_take() {}
+        assert!(!asked(&consult(&mut p, &tpl)));
+        assert_eq!(decider.calls(), 4);
     }
 
     #[test]

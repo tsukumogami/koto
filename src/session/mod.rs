@@ -1070,9 +1070,9 @@ pub trait SessionBackend: Send + Sync {
     /// backend that pulls before reading (`CloudBackend`) overrides it to
     /// read only the local file, so a caller holding a lock (the decider's
     /// per-session `decider.lock`) can read the log without a network round
-    /// trip. Other reads under that lock may still make one: after a
-    /// question on trial `koto next` keeps it until the records are handed
-    /// over, and what it reads in between goes through [`read_events`].
+    /// trip. A trial's `classifier-trial.lock` is another matter: `koto next`
+    /// keeps it until the trial's records are handed over, and what it reads
+    /// in between goes through [`read_events`].
     ///
     /// [`read_events`]: SessionBackend::read_events
     fn read_events_local(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {

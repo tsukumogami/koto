@@ -84,7 +84,8 @@ impl DeciderPolicy {
 // The port
 // ---------------------------------------------------------------------------
 
-/// Holds whatever serializes a consultation (the CLI's `decider.lock`)
+/// Holds whatever serializes a consultation (the CLI's `decider.lock`, or
+/// for a question on trial its `classifier-trial.lock`)
 /// until the engine drops it. The engine drops it only after appending
 /// `decider_consulted`, any decider evidence, and the `transitioned` event,
 /// or gives it to [`DeciderPort::hold_trial`] with a trial's records.
@@ -120,6 +121,9 @@ pub struct ConsultRequest<'a> {
     pub template_state: &'a TemplateState,
     /// The fields to ask about, in declaration order.
     pub fields: &'a [DeclaredField<'a>],
+    /// Whether the fields are on trial. A trial shares no lock and no budget
+    /// with a use that may act.
+    pub trial: bool,
 }
 
 /// What the provider call produced.
@@ -200,8 +204,8 @@ pub trait DeciderPort {
     /// Keep the records of a question on trial, in the order they belong in
     /// the log, and the visit's guard with them. The engine appends nothing
     /// for a trial and doesn't call [`recorded`](Self::recorded): the
-    /// records go out after the loop, with the first event that `koto next`
-    /// appends through the port's holder.
+    /// records go out with the first event appended after this through the
+    /// port's holder, which for a question is one after the loop.
     /// The default loses them and lets go of the guard.
     fn hold_trial(&mut self, _records: Vec<HeldRecord>, _guard: VisitGuard) {}
 }
@@ -382,6 +386,7 @@ where
         state: ctx.state,
         template_state: ctx.template_state,
         fields: &fields,
+        trial,
     }) {
         ConsultReply::Skipped => return Ok(StopOutcome::NotConsulted),
         ConsultReply::Consulted(c) => *c,

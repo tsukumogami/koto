@@ -8499,7 +8499,7 @@ fn handle_next(
         compiled
     };
     // The per-call consultation cap, shared by the routing decider's port and
-    // the check evaluator.
+    // the check evaluator. What is asked on trial draws from the holder's own.
     let consult_budget = crate::cli::check_evaluator::ConsultBudget::new();
     // The per-call unit budget unit-mode checks draw from, apart from the
     // shared cap so units never spend the routing decider's allowance.
@@ -9662,6 +9662,12 @@ fn handle_next(
     // point; a store write that fails here is answered from the log by any
     // read and stored by the next tick, so it is reported rather than
     // failing the tick.
+    //
+    // The holder keeps the records of what was asked on trial until the next
+    // event appended through it, in the loop or after it. An append that calls
+    // the backend itself, as the clearing below does, leaves them for a later
+    // one.
+    let trials = crate::cli::trial::TrialHolder::new(ledger_root());
     let mut append_closure = |payload: &EventPayload| -> Result<(), String> {
         // The advance loop asks for a clearing by appending its event; the
         // clearing itself (re-derived from the persisted log, keys removed
@@ -9688,8 +9694,8 @@ fn handle_next(
             })?;
             return Ok(());
         }
-        backend
-            .append_event(&name, payload, &now_iso8601())
+        trials
+            .append(backend, &name, payload, &now_iso8601())
             .map_err(|e| e.to_string())?;
         if let EventPayload::Transitioned { to, .. } = payload {
             unused_key.reached(to);
@@ -10244,10 +10250,6 @@ fn handle_next(
     // network call.
     let render_for_decider =
         |raw: &str| -> String { substitute_plain(raw, &runtime_vars, &variables, &overlay) };
-    // Outlives the port: a trial's records go out after the loop, with the
-    // first event appended through `trials`. An append that calls the backend
-    // itself leaves them for a later one.
-    let trials = crate::cli::trial::TrialHolder::new(ledger_root());
     let mut decider_port: Option<crate::cli::decider_port::CliDeciderPort<'_>> =
         if decider_settings.opted_in() {
             crate::decider::build_decider(&decider_settings).map(|provider| {

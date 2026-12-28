@@ -767,9 +767,10 @@ pub fn append_event_idempotent_in<H: LogHeader>(
 
 // Lock order. A process holding more than one of a session's locks takes
 // them in this order, never the reverse: the state-file lock a batch tick
-// holds, `environment.lock` or `decider.lock`, the context manifest lock
-// (`ctx/manifest.lock`), the append lock below, then `cloud-batch.lock`. A
-// lock held for a whole tick, if one is added, goes before all of them.
+// holds, `classifier-trial.lock`, `environment.lock` or `decider.lock`, the
+// context manifest lock (`ctx/manifest.lock`), the append lock below, then
+// `cloud-batch.lock`. A lock held for a whole tick, if one is added, goes
+// before all of them.
 
 /// File name of the per-log append lock, a sidecar in the log's directory.
 /// It holds no data.
