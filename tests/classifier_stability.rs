@@ -1518,7 +1518,9 @@ fn a_lost_trial_is_never_counted() {
             let out = h.next(cmd(&h));
             let on_stable = stable.next(stable.koto_setting("stable"));
             assert_eq!(out.status.success(), succeeds, "{}", describe(&out));
-            assert_eq!(describe(&out), describe(&on_stable), "{level:?}");
+            let warned = if succeeds { "" } else { LOST };
+            let expected = describe(&on_stable) + warned;
+            assert_eq!(describe(&out), expected, "{level:?}");
             assert_eq!(h.stub.request_count(), 1, "{level:?}: it was asked");
 
             let answered = next(&h, cmd(&h), STOP);
@@ -2182,7 +2184,7 @@ fn a_lost_check_is_never_counted() {
             (h, describe(&out))
         };
         let (h, out) = tick("experimental");
-        assert_eq!(out, tick("stable").1, "{id}");
+        assert_eq!(out, tick("stable").1 + LOST, "{id}");
         assert_eq!(h.stub.request_count(), 1, "{id}: it was asked");
         assert!(checks(&h).is_empty(), "{id}");
         assert!(ledger(&h).is_empty(), "{id}");
@@ -2657,6 +2659,51 @@ fn a_trial_waits_for_the_trial_lock() {
         let said = checks(&h);
         assert_eq!(said.len(), 1, "{said:?}");
         assert_eq!(said[0]["outcome"], "fail", "{said:?}");
+    }
+}
+
+/// The other lines of standard error stay as they are; this one comes after.
+const LOST: &str = "warning: koto next ended before it could record what the classifier was asked \
+                    on trial; the next one may ask again\n";
+
+#[test]
+fn a_lost_trial_gives_one_warning() {
+    let level = Some("experimental");
+    let tone = criterion("tone", level);
+    let gate = check("comments", "cat slice.txt", &tone);
+    let both =
+        unreadable(level).replacen("  review:\n", &format!("  review:\n    gates:\n{gate}"), 1);
+    // The question alone, the check alone, and both in one tick.
+    let (check, question) = (["tone"].as_slice(), ["verdict"].as_slice());
+    for (tpl, asks) in [
+        (unreadable(level), question),
+        (unreadable_check(&tone), check),
+        (both, &["tone", "verdict"]),
+    ] {
+        let tick = |h: &Harness, setting: &str| {
+            let out = h.next(h.koto_setting(setting));
+            assert!(!out.status.success(), "{}", describe(&out));
+            describe(&out)
+        };
+        let start = || {
+            let h = harness(&tpl);
+            write_slice(&h);
+            for id in [asks, asks].concat() {
+                h.stub.push(match id {
+                    "tone" => grade(id, "fail"),
+                    _ => proceed(0.95),
+                });
+            }
+            h
+        };
+        let (h, stable) = (start(), start());
+        for n in 1..=2 {
+            let expected = tick(&stable, "stable");
+            assert_eq!(tick(&h, "experimental"), expected + LOST, "tick {n}");
+            assert_eq!(h.stub.request_count(), n * asks.len(), "asked again");
+            assert_eq!(types(&h), types(&stable), "tick {n}");
+            assert!(ledger(&h).is_empty(), "tick {n}");
+        }
     }
 }
 

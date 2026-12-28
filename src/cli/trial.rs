@@ -20,11 +20,13 @@
 //! calls and a retry. When it's used up the run goes on without them.
 //!
 //! A command that ends before such an event loses the records, and the next
-//! one on the visit may ask again.
+//! one on the visit may ask again. A hook on the command's way out says so.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::cli::check_evaluator::{ConsultBudget, UnitBudget, LOCK_POLL};
@@ -46,6 +48,10 @@ const ENDING_TIME: Duration = Duration::from_millis(200);
 
 /// Kept back from a state's checks when the state has a question on trial.
 const QUESTION_TIME: Duration = Duration::from_millis(500);
+
+/// Printed by a command that ends with records it didn't hand over.
+const LOST: &str = "warning: koto next ended before it could record what the classifier was asked \
+                    on trial; the next one may ask again";
 
 /// The limit for a command's trials. Only a debug build can be given another.
 #[cfg(debug_assertions)]
@@ -137,6 +143,9 @@ pub struct TrialHolder {
     budget: ConsultBudget,
     unit_budget: UnitBudget,
     account: TrialAccount,
+    /// Whether records are held, for the exit hook, which outlives the holder.
+    /// `None` until something is held and the hook registered.
+    unwritten: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 impl TrialHolder {
@@ -150,6 +159,24 @@ impl TrialHolder {
             budget: ConsultBudget::new(),
             unit_budget: UnitBudget::new(),
             account: TrialAccount::new(limit),
+            unwritten: RefCell::default(),
+        }
+    }
+
+    /// Note whether records are held. The first time some are, the hook that
+    /// warns of their loss is registered.
+    fn note_held(&self, any: bool) {
+        let mut unwritten = self.unwritten.borrow_mut();
+        if let Some(flag) = unwritten.as_ref() {
+            flag.store(any, Ordering::SeqCst);
+        } else if any {
+            let flag = Arc::new(AtomicBool::new(true));
+            *unwritten = Some(Arc::clone(&flag));
+            crate::exit::register(move || {
+                if flag.load(Ordering::SeqCst) {
+                    eprintln!("{LOST}");
+                }
+            });
         }
     }
 
@@ -223,6 +250,7 @@ impl TrialHolder {
         held.records.extend(records);
         held.session_id = session_id;
         held.guards.push(guard);
+        self.note_held(!held.records.is_empty());
     }
 
     /// Append `payload` to the session `name`, with whatever is held. The
@@ -254,6 +282,7 @@ impl TrialHolder {
         append: impl FnOnce(&[HeldRecord]) -> AppendedWith,
     ) -> (anyhow::Result<()>, Option<String>) {
         let held = self.held.take();
+        self.note_held(false);
         let session_id = held.session_id.as_deref();
         let line = |line: LedgerRecord| append_or_warn(self.ledger_root.as_deref(), &line);
         let appended = append(&held.records);
