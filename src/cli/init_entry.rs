@@ -1043,6 +1043,7 @@ fn create(
     if let Some((target, written)) = leg {
         out["leg"] = leg_json(target, written);
     }
+    super::session_anchor::point_from_env(backend, name, &mut out);
     super::write_contract::emit_value(&out);
     Ok(())
 }
@@ -1264,6 +1265,7 @@ fn attach(
     if let Some((target, written)) = leg {
         out["leg"] = leg_json(target, written);
     }
+    super::session_anchor::point_from_env(backend, name, &mut out);
     super::write_contract::emit_value(&out);
     Ok(())
 }

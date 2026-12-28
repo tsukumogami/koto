@@ -40,7 +40,9 @@
 //! still running: only a command whose writes are create-only, and owed
 //! until they're seen to land, may set an end time. Once set it can't be
 //! moved or lifted, and it cuts off every later request of the backend, so
-//! a command that does more bucket work afterwards mustn't set one.
+//! a command that does more bucket work afterwards mustn't set one. A part
+//! of a command that must not hold up the rest asks through a copy with an
+//! end time of its own instead ([`GatedBucket::ending_at`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -255,6 +257,21 @@ impl GatedBucket {
     /// which commands may set this.
     pub(crate) fn end_requests_at(&self, until: Instant) {
         let _ = self.until.set(until);
+    }
+
+    /// A copy whose requests end at `until`, gated the same way, while this
+    /// handle's own go on as before. An end time already set on this handle
+    /// stands for the copy too when it is the earlier one.
+    ///
+    /// For a write that may land after koto stopped waiting without harm: a
+    /// holds pointer says the same whichever attempt writes it.
+    pub(crate) fn ending_at(&self, until: Instant) -> GatedBucket {
+        let until = self.until.get().map_or(until, |set| until.min(*set));
+        Self {
+            inner: self.inner.clone(),
+            floor: self.floor.clone(),
+            until: Arc::new(OnceLock::from(until)),
+        }
     }
 
     /// Whether the end time, if one is set, has passed.

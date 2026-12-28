@@ -2215,39 +2215,53 @@ impl CloudBackend {
 
     /// PUT the holds pointer `body` naming `workflow` under anchor
     /// `anchor`, at `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`: `Ap` is
-    /// the anchor's home, `Wp` this directory's prefix, so two workspaces
-    /// sharing an anchor name keep their pointers apart. Fails unless the
-    /// bucket confirms it. The key is built from checked parts only. The
-    /// object sits outside the anchor's manifest, as the pin record does,
-    /// so no sync copies it back or counts it as context.
+    /// the anchor's home, `Wp` the prefix the workflow's header records, so
+    /// two workspaces sharing an anchor name keep their pointers apart. A
+    /// header that records none was written by an older koto, and this
+    /// directory's prefix stands in. Fails unless the bucket confirms the
+    /// write by `until`, when koto stops waiting for it. The key is built
+    /// from checked parts only. The object sits outside the anchor's
+    /// manifest, as the pin record does, so no sync copies it back or
+    /// counts it as context.
     pub(crate) fn put_holds_pointer(
         &self,
         anchor: &str,
         workflow: &str,
         body: &[u8],
+        until: std::time::Instant,
     ) -> anyhow::Result<()> {
         use crate::session::continues_bucket::is_workspace_prefix;
         use crate::session::validate::validate_session_id;
 
         self.refuse_if_read_only("writing a holds pointer")?;
         let anchor_prefix = self.home(anchor);
+        let workflow_prefix = crate::session::anchor::recorded_prefix(&self.local, workflow)
+            .unwrap_or_else(|| self.prefix.clone());
         anyhow::ensure!(
             is_workspace_prefix(&anchor_prefix)
-                && is_workspace_prefix(&self.prefix)
+                && is_workspace_prefix(&workflow_prefix)
                 && validate_session_id(anchor).is_ok()
                 && validate_session_id(workflow).is_ok(),
             "the holds pointer for '{workflow}' under '{anchor}' can't be built: a prefix or a \
              name doesn't check out"
         );
         let key = format!(
-            "{anchor_prefix}/{anchor}/ctx/{}/{}/{workflow}",
+            "{anchor_prefix}/{anchor}/ctx/{}/{workflow_prefix}/{workflow}",
             crate::session::anchor::HOLDS_AREA,
-            self.prefix
         );
-        self.bucket.put_object(&key, body).map_err(|e| {
-            anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
-        })?;
+        self.bucket
+            .ending_at(until)
+            .put_object(&key, body)
+            .map_err(|e| {
+                anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
+            })?;
         Ok(())
+    }
+
+    /// How long a listing made on this host stands in for a new one
+    /// (`session.cloud.check_window_secs`).
+    pub(crate) fn check_window(&self) -> std::time::Duration {
+        self.probes.window
     }
 
     /// Whether `id`'s home is this directory's own prefix

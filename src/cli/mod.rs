@@ -3490,7 +3490,7 @@ fn run_command(app: App) -> Result<()> {
                         expect_state: expect_state.as_deref(),
                     },
                 )?;
-                session_anchor::hold_from_env(&backend, &name, "init");
+                session_anchor::hold_after_init(&backend, &name);
                 return Ok(());
             }
             // Resolve `--execution-dir` once, before either init path:
@@ -3554,7 +3554,7 @@ fn run_command(app: App) -> Result<()> {
                 if let Some(dispatcher) = &dispatched_by {
                     session::record_dispatched_by(&backend, &name, dispatcher);
                 }
-                session_anchor::hold_from_env(&backend, &name, "init");
+                session_anchor::hold_after_init(&backend, &name);
                 Ok(())
             } else {
                 let template = template.unwrap_or_else(|| {
@@ -3597,7 +3597,7 @@ fn run_command(app: App) -> Result<()> {
                 // it opened: a held-by link to `KOTO_ANCHOR`, when that
                 // names an anchor.
                 if result.is_ok() {
-                    session_anchor::hold_from_env(&backend, &name, "init");
+                    session_anchor::hold_after_init(&backend, &name);
                 }
                 result
             }
@@ -5164,6 +5164,7 @@ fn handle_init(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
+    session_anchor::point_from_env(backend, name, &mut out);
     write_contract::emit_value(&out);
     Ok(())
 }
@@ -5542,6 +5543,7 @@ fn handle_init_inline(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
+    session_anchor::point_from_env(backend, name, &mut out);
     write_contract::emit_value(&out);
     Ok(())
 }
@@ -8178,7 +8180,7 @@ fn handle_next(
     // `KOTO_ANCHOR`, when that names an anchor (`anchor::hold` writes
     // nothing into an anchor or close session, which were refused above).
     // With `KOTO_ANCHOR` unset this reads nothing at all.
-    session_anchor::hold_from_env(backend, &name, "next");
+    session_anchor::hold_from_tick(backend, &name);
     // The id minted for this tick, written for its commands.
     backend.begin_tick(&name);
     // A back-reference its continues relation still owes goes up before

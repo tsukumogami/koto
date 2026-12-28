@@ -1,0 +1,604 @@
+//! A session an anchor holds is found from another home only through its
+//! holds pointer in the bucket. A pointer whose write was refused, or that
+//! the bucket lost later, is written again by the home that holds the
+//! session (koto#1442): at `koto next` under the anchor and at `koto session
+//! anchor open`.
+//!
+//! Homes are scratch ones and the bucket is the in-process endpoint in
+//! `support/fake_s3.rs`.
+
+#![cfg(unix)]
+
+#[path = "support/fake_s3.rs"]
+mod fake_s3;
+#[path = "support/fleet_home.rs"]
+mod fleet_home;
+#[path = "support/koto_command.rs"]
+mod koto_command;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use fake_s3::FakeS3;
+use fleet_home::*;
+use serde_json::Value;
+
+/// A run that waits for `go`, so a tick leaves it where it is.
+const WAITING: &str = r#"---
+name: waits
+version: "1.0"
+initial_state: work
+states:
+  work:
+    accepts:
+      go: {type: enum, values: ["yes"], required: true}
+    transitions:
+      - target: done
+        when: {go: "yes"}
+  done:
+    terminal: true
+---
+
+## work
+
+Work.
+
+## done
+
+Done.
+"#;
+
+/// Every comparison is due.
+const ALWAYS: (&str, &str) = ("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0");
+
+fn assert_ok(out: &Out) {
+    assert_eq!(out.code, Some(0), "{}\n{}", out.stdout, out.stderr);
+}
+
+fn template(home: &Home) -> String {
+    let path = home.ws.join("waits.md");
+    std::fs::write(&path, WAITING).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+fn init(home: &Home, name: &str, anchor: &str, extra: &[&str]) -> Out {
+    let template = template(home);
+    let mut args = vec!["init", name, "--template", template.as_str()];
+    args.extend_from_slice(extra);
+    home.run_env(&[("KOTO_ANCHOR", anchor)], &args)
+}
+
+fn tick(home: &Home, name: &str, anchor: &str, env: &[(&str, &str)]) -> Out {
+    let mut all = vec![("KOTO_ANCHOR", anchor)];
+    all.extend_from_slice(env);
+    home.run_env(&all, &["next", name, "--no-cleanup"])
+}
+
+fn open_again(home: &Home, harness: &str, env: &[(&str, &str)]) -> Out {
+    let harness = format!("--harness-session={harness}");
+    home.run_env(
+        env,
+        &["session", "anchor", "open", &harness, "--source=startup"],
+    )
+}
+
+/// Every holds pointer under `anchor` of `home`.
+fn holds_root(home: &Home, anchor: &str) -> String {
+    let p = workspace_prefix(&home.ws);
+    format!("{p}/{anchor}/ctx/koto/holds/")
+}
+
+/// The holds pointer naming `workflow` of `home` under its `anchor`.
+fn pointer(home: &Home, anchor: &str, workflow: &str) -> String {
+    let p = workspace_prefix(&home.ws);
+    format!("{}{p}/{workflow}", holds_root(home, anchor))
+}
+
+fn stamp(home: &Home, anchor: &str) -> PathBuf {
+    home.home
+        .join(".koto/sessions")
+        .join(anchor)
+        .join("cloud-holds-check.json")
+}
+
+/// How often the holds area under `anchor` was listed, and how many holds
+/// pointers were written, since the requests were last cleared.
+fn asked(s3: &FakeS3, home: &Home, anchor: &str) -> (usize, usize) {
+    let root = holds_root(home, anchor);
+    let requests = s3.requests();
+    let lists = requests
+        .iter()
+        .filter(|r| r.list_prefix.as_deref() == Some(root.as_str()))
+        .count();
+    let puts = requests
+        .iter()
+        .filter(|r| r.method == "PUT" && r.key.starts_with(&root))
+        .count();
+    (lists, puts)
+}
+
+/// The warnings about pointers in `out`.
+fn told(out: &Out) -> Vec<&str> {
+    out.stderr
+        .lines()
+        .filter(|l| l.contains("pointer"))
+        .collect()
+}
+
+/// `lane` on home B, held by the anchor home A's top dispatched, with an
+/// open question; the question's identity.
+fn lane(p: &Pair) -> String {
+    assert_ok(&init(&p.b, "lane", &p.child, &[]));
+    p.b.ask("lane", "lane-q", "person:owner")
+}
+
+fn listed(p: &Pair, question: &str) -> bool {
+    identities(&p.a.fleet_read(&p.top)).contains(&question.to_string())
+}
+
+#[test]
+fn a_pointer_the_bucket_lost_is_written_again_at_the_next_tick() {
+    let p = pair();
+    let q = lane(&p);
+    assert!(listed(&p, &q), "the question isn't listed to begin with");
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    assert!(!listed(&p, &q), "the read found it without its pointer");
+
+    let out = tick(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.object(&key).is_some(), "no pointer was written");
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [q], "{read}");
+    assert!(unread(&read).is_empty(), "{read}");
+}
+
+#[test]
+fn a_tick_of_one_session_writes_the_pointer_of_another() {
+    let p = pair();
+    let q = lane(&p);
+    assert_ok(&init(&p.b, "other", &p.child, &[]));
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    assert_ok(&tick(&p.b, "other", &p.child, &[]));
+    assert!(listed(&p, &q));
+}
+
+#[test]
+fn opening_the_anchor_again_writes_a_lost_pointer() {
+    let p = pair();
+    let q = lane(&p);
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    let out = open_again(&p.b, "child", &[]);
+    assert_ok(&out);
+    assert!(out.stdout.contains("opened=continued"), "{}", out.stdout);
+    assert!(listed(&p, &q));
+}
+
+#[test]
+fn an_anchor_opened_under_a_removed_ones_name_writes_the_pointers_too() {
+    let p = pair();
+    let q = lane(&p);
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    std::fs::remove_dir_all(p.b.home.join(".koto/sessions").join(&p.child)).unwrap();
+    let prefix = prefix_of(&p.s3, &p.a, &p.top);
+    let env = [
+        ("KOTO_DISPATCHER_ANCHOR", p.top.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", prefix.as_str()),
+    ];
+    assert_ok(&open_again(&p.b, "child", &env));
+    assert!(listed(&p, &q));
+}
+
+/// Its successor is the anchor koto opens and ticks under from now on. What
+/// only the closed one holds is compared when the successor opens.
+#[test]
+fn opening_a_successor_writes_the_pointers_the_closed_anchor_lost() {
+    let p = pair();
+    let prefix = prefix_of(&p.s3, &p.a, &p.top);
+    let env = [
+        ("KOTO_DISPATCHER_ANCHOR", p.top.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", prefix.as_str()),
+    ];
+    let first = p.b.anchor_with("seat", &env, &["--observed-key=k1"]);
+    assert_ok(&init(&p.b, "seat-run", &first, &[]));
+    let q = p.b.ask("seat-run", "seat-q", "person:owner");
+    // A complete comparison just now doesn't put this one off.
+    assert_ok(&tick(&p.b, "seat-run", &first, &[]));
+    p.b.close("seat", "k1");
+    p.s3.remove(&pointer(&p.b, &first, "seat-run"));
+    assert!(!listed(&p, &q));
+
+    let out = open_again(&p.b, "seat", &env);
+    assert_ok(&out);
+    assert!(out.stdout.contains("opened=successor"), "{}", out.stdout);
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [q], "{read}");
+}
+
+#[test]
+fn a_refused_pointer_is_named_by_init_and_written_by_the_next_tick() {
+    let p = pair();
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.fail("PUT", &key, 403);
+    let out = init(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    let answer = out.json();
+    assert_eq!(answer["name"], "lane", "{answer}");
+    let owed = answer["pointer_owed"].as_object().unwrap();
+    assert_eq!(owed.keys().collect::<Vec<_>>(), ["anchor", "reason"]);
+    assert_eq!(owed["anchor"], p.child.as_str());
+    assert!(owed["reason"].as_str().unwrap().contains(&key), "{answer}");
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    let q = p.b.ask("lane", "lane-q", "person:owner");
+    assert!(!listed(&p, &q));
+
+    // Still refused: the tick does its work and says so.
+    let out = tick(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    assert_eq!(out.json()["state"], "work", "{}", out.stdout);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+
+    p.s3.clear_faults();
+    let out = tick(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(listed(&p, &q));
+}
+
+#[test]
+fn an_init_whose_pointer_is_written_names_none() {
+    let p = pair();
+    let out = init(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+}
+
+/// Each way `koto init` prints an answer, with the pointer refused.
+#[test]
+fn every_way_through_init_still_prints_its_answer_when_the_pointer_is_refused() {
+    let p = pair();
+    let refuse = |name: &str| p.s3.fail("PUT", &pointer(&p.b, &p.child, name), 403);
+    let check = |what: &str, out: &Out| {
+        assert_eq!(out.code, Some(0), "{what}: {}\n{}", out.stdout, out.stderr);
+        let answer = out.json();
+        assert_eq!(answer["pointer_owed"]["anchor"], p.child.as_str(), "{what}");
+        assert_eq!(told(out).len(), 1, "{what}: {}", out.stderr);
+    };
+
+    refuse("plain");
+    check("--template", &init(&p.b, "plain", &p.child, &[]));
+
+    // With an entry flag: created, then attached.
+    refuse("entry");
+    check(
+        "--attach-live, created",
+        &init(&p.b, "entry", &p.child, &["--attach-live"]),
+    );
+    check(
+        "--attach-live, attached",
+        &init(&p.b, "entry", &p.child, &["--attach-live"]),
+    );
+
+    refuse("piped");
+    let mut child =
+        p.b.command_env(
+            &[("KOTO_ANCHOR", &p.child)],
+            &["init", "piped", "--from-stdin"],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(WAITING.as_bytes()).unwrap();
+    drop(stdin);
+    let o = child.wait_with_output().unwrap();
+    let out = Out {
+        code: o.status.code(),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+    };
+    check("--from-stdin", &out);
+
+    refuse("after");
+    check(
+        "--supersede",
+        &p.b.continues_run(&p.child, "after", "plain"),
+    );
+}
+
+#[test]
+fn init_answers_soon_when_the_bucket_never_answers_for_the_pointer() {
+    let p = pair();
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.stall("PUT", &key, Duration::from_secs(40));
+    let started = Instant::now();
+    let out = init(&p.b, "lane", &p.child, &[]);
+    let took = started.elapsed();
+    assert_ok(&out);
+    assert_eq!(out.json()["pointer_owed"]["anchor"], p.child.as_str());
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
+}
+
+#[test]
+fn a_complete_comparison_costs_one_listing_and_is_not_repeated_at_once() {
+    let p = pair();
+    for name in ["one", "two", "three"] {
+        assert_ok(&init(&p.b, name, &p.child, &[]));
+    }
+    p.s3.clear_requests();
+    assert_ok(&tick(&p.b, "one", &p.child, &[]));
+    assert_eq!(asked(&p.s3, &p.b, &p.child), (1, 0));
+    p.s3.clear_requests();
+    assert_ok(&tick(&p.b, "one", &p.child, &[]));
+    assert_ok(&open_again(&p.b, "child", &[]));
+    assert_eq!(asked(&p.s3, &p.b, &p.child), (0, 0));
+    // A window of 0 compares every time.
+    assert_ok(&tick(&p.b, "one", &p.child, &[ALWAYS]));
+    assert_eq!(asked(&p.s3, &p.b, &p.child), (1, 0));
+}
+
+#[test]
+fn an_anchor_that_holds_nothing_asks_the_bucket_nothing() {
+    let p = pair();
+    p.s3.clear_requests();
+    assert_ok(&open_again(&p.b, "child", &[ALWAYS]));
+    assert_eq!(asked(&p.s3, &p.b, &p.child), (0, 0));
+}
+
+#[test]
+fn a_stamp_that_cant_be_read_or_lies_in_the_future_makes_a_comparison_due() {
+    let p = pair();
+    lane(&p);
+    let key = pointer(&p.b, &p.child, "lane");
+    let path = stamp(&p.b, &p.child);
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(written["complete"], true, "{written}");
+    let mut ahead = written.clone();
+    ahead["checked_at_ms"] = (written["checked_at_ms"].as_u64().unwrap() + 86_400_000).into();
+    for bytes in [b"{not json".to_vec(), serde_json::to_vec(&ahead).unwrap()] {
+        std::fs::write(&path, &bytes).unwrap();
+        p.s3.remove(&key);
+        assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+        assert!(
+            p.s3.object(&key).is_some(),
+            "nothing was compared after {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+}
+
+#[test]
+fn a_listing_that_fails_is_said_and_leaves_the_tick_as_it_is() {
+    let p = pair();
+    lane(&p);
+    let usual = tick(&p.b, "lane", &p.child, &[]);
+    assert_ok(&usual);
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    p.s3.fail("LIST", &holds_root(&p.b, &p.child), 403);
+    let out = tick(&p.b, "lane", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert_eq!(out.json(), usual.json());
+    let lines = told(&out);
+    assert_eq!(lines.len(), 1, "{}", out.stderr);
+    assert!(lines[0].contains("could not tell"), "{}", lines[0]);
+    assert!(lines[0].contains(&p.child), "{}", lines[0]);
+    // Not taken for a complete one.
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(stamp(&p.b, &p.child)).unwrap()).unwrap();
+    assert_eq!(written["complete"], false, "{written}");
+    // A listing that ends early says no more than one that fails.
+    p.s3.clear_faults();
+    p.s3.end_listing(&holds_root(&p.b, &p.child), true);
+    let out = tick(&p.b, "lane", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out)[0].contains("could not tell"), "{}", out.stderr);
+
+    p.s3.clear_faults();
+    let out = tick(&p.b, "lane", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.object(&key).is_some());
+}
+
+#[test]
+fn a_write_the_comparison_is_refused_is_counted_and_tried_again() {
+    let p = pair();
+    lane(&p);
+    assert_ok(&init(&p.b, "other", &p.child, &[]));
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    p.s3.fail("PUT", &key, 403);
+    let out = tick(&p.b, "other", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    assert!(
+        out.stderr
+            .contains(&format!("1 of the 2 sessions anchor '{}'", p.child)),
+        "{}",
+        out.stderr
+    );
+    p.s3.clear_faults();
+    assert_ok(&tick(&p.b, "other", &p.child, &[ALWAYS]));
+    assert!(p.s3.object(&key).is_some());
+}
+
+/// The bucket refused one pointer, so another may be missing too: the next
+/// tick doesn't rely on the comparison before.
+#[test]
+fn a_refused_pointer_makes_the_next_comparison_due() {
+    let p = pair();
+    let q = lane(&p);
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(!listed(&p, &q), "a complete comparison didn't stand");
+
+    p.s3.fail("PUT", &pointer(&p.b, &p.child, "next"), 403);
+    assert_ok(&init(&p.b, "next", &p.child, &[]));
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(listed(&p, &q));
+}
+
+/// A session goes on in a second home of the same workspace, which closes
+/// its question and raises another. The first home still has its folder and
+/// its link. The pointer it writes again shows what the bucket has, not that
+/// old copy.
+#[test]
+fn a_session_that_went_on_in_another_home_is_listed_as_the_bucket_has_it() {
+    let p = pair();
+    let first = lane(&p);
+    let (_, id) = first.split_once('/').unwrap();
+    let mut c = Home::new(&p.s3, "machine-c");
+    c.ws = p.b.ws.clone();
+    let moot = [
+        "decisions",
+        "moot",
+        "lane",
+        id,
+        "--in",
+        "lane",
+        "--by",
+        "session",
+        "--reason",
+        "settled",
+    ];
+    assert_ok(&c.run(&moot));
+    let second = c.ask("lane", "second-q", "person:owner");
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    assert_ok(&open_again(&p.b, "child", &[]));
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [second], "{read}");
+}
+
+/// A session ticked under one anchor and then under another holds a link to
+/// each. Each anchor's comparison counts it, the read finds it by either,
+/// and lists it once.
+#[test]
+fn a_session_held_by_two_anchors_is_compared_for_each_and_listed_once() {
+    let p = pair();
+    let q = lane(&p);
+    let second = p.b.child_of("second", &p.top, &p.a, &p.s3);
+    assert_ok(&tick(&p.b, "lane", &second, &[]));
+    let keys = [&p.child, &second].map(|a| pointer(&p.b, a, "lane"));
+    for key in &keys {
+        assert!(p.s3.object(key).is_some(), "{key}");
+        p.s3.remove(key);
+    }
+    assert_ok(&open_again(&p.b, "child", &[ALWAYS]));
+    assert!(p.s3.object(&keys[0]).is_some());
+    assert!(p.s3.object(&keys[1]).is_none());
+    assert_ok(&open_again(&p.b, "second", &[ALWAYS]));
+    assert!(p.s3.object(&keys[1]).is_some());
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [q], "{read}");
+}
+
+/// An older koto wrote a pointer under the prefix of the directory the
+/// command ran in. It leads to no session, and the right one beside it does.
+#[test]
+fn a_pointer_under_another_prefix_neither_lists_twice_nor_stays_unread() {
+    let p = pair();
+    let q = lane(&p);
+    let key = pointer(&p.b, &p.child, "lane");
+    let body = p.s3.object(&key).unwrap();
+    let wrong = format!("{}0123456789abcdef/lane", holds_root(&p.b, &p.child));
+    p.s3.remove(&key);
+    p.s3.put(&wrong, &body);
+    let read = p.a.fleet_read(&p.top);
+    assert!(identities(&read).is_empty(), "{read}");
+    assert_ok(&tick(&p.b, "lane", &p.child, &[ALWAYS]));
+    assert!(p.s3.object(&key).is_some());
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [q], "{read}");
+    assert!(unread(&read).is_empty(), "{read}");
+}
+
+/// The pointer names the prefix the session's header records, whatever
+/// directory the tick that writes it runs in.
+#[test]
+fn a_tick_from_a_folder_below_the_workspace_writes_the_sessions_own_prefix() {
+    let p = pair();
+    let below = p.b.ws.join("below");
+    std::fs::create_dir_all(&below).unwrap();
+    let q = lane(&p);
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    let mirror = p.b.home.join(".koto/sessions").join(&p.child);
+    std::fs::remove_file(mirror.join("ctx/koto/holds/lane")).unwrap();
+    let out =
+        p.b.command_env(
+            &[("KOTO_ANCHOR", &p.child)],
+            &["next", "lane", "--no-cleanup"],
+        )
+        .current_dir(&below)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(p.s3.keys_under(&holds_root(&p.b, &p.child)), [key]);
+    assert!(listed(&p, &q));
+}
+
+/// A run imported from another workspace, held here by a tick.
+#[test]
+fn an_imported_copys_lost_pointer_is_written_again() {
+    let p = pair();
+    let origin = Home::new(&p.s3, "machine-c");
+    let away = origin.anchor("away", &[]);
+    assert_ok(&init(&origin, "moved", &away, &[]));
+    let from = workspace_prefix(&origin.ws);
+    let env = [("KOTO_ANCHOR", p.child.as_str())];
+    assert_ok(&p.b.run_env(
+        &env,
+        &[
+            "session",
+            "import",
+            "moved",
+            "--from",
+            &from,
+            "--trust-template",
+        ],
+    ));
+    assert_ok(&tick(&p.b, "moved", &p.child, &[]));
+    let q = p.b.ask("moved", "moved-q", "person:owner");
+    assert!(listed(&p, &q));
+    p.s3.remove(&pointer(&p.b, &p.child, "moved"));
+    assert!(!listed(&p, &q));
+    assert_ok(&tick(&p.b, "moved", &p.child, &[ALWAYS]));
+    let read = p.a.fleet_read(&p.top);
+    assert_eq!(identities(&read), [q], "{read}");
+}
+
+/// Under the local store there is no bucket to compare with, and nothing
+/// new is said.
+#[test]
+fn the_local_store_compares_nothing() {
+    let s3 = FakeS3::start(BUCKET);
+    let home = Home::new(&s3, "machine-a");
+    let local = ("KOTO_SESSION_BACKEND", "local");
+    let anchor = home.anchor("solo", &[local]);
+    let template = template(&home);
+    let out = home.run_env(
+        &[local, ("KOTO_ANCHOR", &anchor)],
+        &["init", "run", "--template", &template],
+    );
+    assert_ok(&out);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    let out = tick(&home, "run", &anchor, &[local, ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(!stamp(&home, &anchor).exists());
+    assert!(s3.requests().is_empty(), "{:?}", s3.requests());
+}

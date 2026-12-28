@@ -249,6 +249,23 @@ impl CloudBackend {
         self.fleet_create(key, bytes)
     }
 
+    /// The objects under `prefix`, asked for at most `wait`; an error when
+    /// the listing isn't complete.
+    pub(crate) fn list_whole_within(
+        &self,
+        prefix: &str,
+        wait: Duration,
+    ) -> Result<Vec<Listed>, String> {
+        let bucket = self.bucket_within(wait)?;
+        let prefix = prefix.to_string();
+        within(wait, move || list_whole(&bucket, &prefix))
+    }
+
+    /// The name of the bucket this backend uses.
+    pub(crate) fn bucket_name(&self) -> String {
+        self.bucket.name()
+    }
+
     /// A copy of the bucket whose requests time out after `wait` (at
     /// least a millisecond), for a read asked on its own thread.
     fn bucket_within(&self, wait: Duration) -> Result<GatedBucket, String> {

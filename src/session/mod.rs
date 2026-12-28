@@ -15,6 +15,7 @@ pub mod fleet;
 pub mod floor;
 pub mod gated;
 pub mod hierarchy;
+pub mod holds_check;
 pub mod id_check;
 pub mod import_links;
 pub mod index_audit;

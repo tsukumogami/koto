@@ -19,6 +19,10 @@
 //!   with when it was made, which every koto process on the host reuses for
 //!   `session.cloud.check_window_secs` (koto#439). A push from this host
 //!   removes it.
+//! - `cloud-holds-check.json`: in an anchor's directory, when this host last
+//!   compared the sessions the anchor holds with the holds pointers in the
+//!   bucket, and whether that comparison settled every one of them
+//!   ([`crate::session::holds_check`]).
 //! - `cloud-ctx-synced.json` ([`SyncedKeys`]): for each context key, the
 //!   hash this host last knew the session's home to hold, so which of two
 //!   differing copies moved is read from hashes, not host clocks (koto#524).
@@ -62,6 +66,10 @@ pub const TICK_FILE: &str = "cloud-tick.id";
 
 /// File name of the last listing this host made of a session.
 pub const CHECK_FILE: &str = "cloud-check.json";
+
+/// File name, in an anchor's directory, of the last comparison of its holds
+/// pointers with the bucket.
+pub const HOLDS_CHECK_FILE: &str = "cloud-holds-check.json";
 
 /// File name of the context hashes this host last synced with a session's
 /// home.
@@ -480,6 +488,54 @@ pub fn save_check(
 /// what the bucket holds for it.
 pub fn forget_check(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(CHECK_FILE));
+}
+
+/// When this host last compared an anchor's holds pointers with the bucket
+/// ([`HOLDS_CHECK_FILE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HoldsCheck {
+    /// The bucket the comparison was made with.
+    bucket: String,
+    /// When it ended, in milliseconds since the Unix epoch.
+    checked_at_ms: u64,
+    /// Whether every session the anchor holds had its pointer at the end.
+    complete: bool,
+}
+
+/// How long ago the anchor in `dir` was last compared with `bucket`, and
+/// whether that comparison was complete. `None` when there was none, when
+/// its record can't be read, or when it is stamped after `now` (the clock
+/// moved back): then nothing says how old it is.
+pub fn load_holds_check(
+    dir: &Path,
+    bucket: &str,
+    now: std::time::SystemTime,
+) -> Option<(std::time::Duration, bool)> {
+    let bytes = std::fs::read(dir.join(HOLDS_CHECK_FILE)).ok()?;
+    let check: HoldsCheck = serde_json::from_slice(&bytes).ok()?;
+    if check.bucket != bucket {
+        return None;
+    }
+    let age = now_ms(now).checked_sub(check.checked_at_ms)?;
+    Some((std::time::Duration::from_millis(age), check.complete))
+}
+
+/// Keep that the anchor in `dir` was compared with `bucket` at `now`.
+/// Best-effort: without the record the next comparison is due at once.
+pub fn save_holds_check(dir: &Path, bucket: &str, complete: bool, now: std::time::SystemTime) {
+    let check = HoldsCheck {
+        bucket: bucket.to_string(),
+        checked_at_ms: now_ms(now),
+        complete,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&check) {
+        write_replacing(dir, HOLDS_CHECK_FILE, &bytes);
+    }
+}
+
+/// Make the next comparison of the anchor in `dir` due at once.
+pub fn forget_holds_check(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(HOLDS_CHECK_FILE));
 }
 
 /// Mark the session in `dir` as owing its summary ([`SUMMARY_OWED_FILE`]).

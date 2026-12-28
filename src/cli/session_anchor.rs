@@ -14,6 +14,8 @@ use anyhow::Result;
 use clap::Subcommand;
 
 use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source};
+use crate::session::cloud::CloudBackend;
+use crate::session::holds_check::{self, When};
 use crate::session::{fleet, Backend, SessionBackend};
 
 /// The `koto session anchor` verbs.
@@ -264,13 +266,26 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     println!("prefix={prefix}");
                 }
             }
+            if outcome.opened == anchor::Opened::New {
+                // Nothing is held by it yet, and there is nothing to repair.
+                return Ok(());
+            }
+            // The open is done and printed. Its exit code is settled here
+            // too, so a repair that fails changes neither.
+            if let Some(code) = super::write_contract::after_run() {
+                crate::exit::exit(code);
+            }
             if outcome.opened == anchor::Opened::Continued {
-                // The open is done and printed. Its exit code is settled
-                // here too, so a repair that fails changes neither.
-                if let Some(code) = super::write_contract::after_run() {
-                    crate::exit::exit(code);
-                }
                 repair_dispatcher_link(backend, &outcome.anchor);
+            }
+            if let Backend::Cloud(c) = backend {
+                match &outcome.predecessor {
+                    // A successor holds nothing yet. The anchor before it
+                    // won't be ticked under or opened again, so what it
+                    // holds is compared here for the last time.
+                    Some(pred) => compare_holds(c, pred, When::Now),
+                    None => compare_holds(c, &outcome.anchor, When::Due),
+                }
             }
             Ok(())
         }
@@ -485,12 +500,108 @@ fn fail(verb: &str, e: anyhow::Error) -> ! {
 /// [`anchor::hold`] writes. A variable that is unset or names no anchor
 /// does nothing and prints nothing; a write that fails warns on stderr and
 /// never fails the command.
-pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
-    let Some(name) = anchor::anchor_from_env() else {
+///
+/// `koto init` calls this once it has printed its answer, which spoke of
+/// the holds pointer already ([`point_from_env`]).
+pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
+    let Some(name) = holding_anchor(backend, session) else {
         return;
     };
-    if !backend.exists(session) {
+    // It answers for the link written into the session, not for what else
+    // this pushes.
+    let _older = crate::session::store_context::push_older_writes();
+    if let Err(e) = anchor::hold_but_point(backend, session, &name, "init") {
+        warn_unheld(session, &name, &e);
+    }
+}
+
+/// [`hold_after_init`] for a tick, with the holds pointer, and then the
+/// comparison of what the live anchor holds here with its pointers in the
+/// bucket, when one is due ([`holds_check`]). A tick whose own pointer was
+/// refused leaves the comparison to the next one: the bucket just didn't
+/// answer, or said no.
+pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
+    let Some(name) = holding_anchor(backend, session) else {
         return;
+    };
+    let held = {
+        // The command doesn't answer for the pointer this pushes to the
+        // bucket. It does for the link written into the session.
+        let _older = crate::session::store_context::push_older_writes();
+        anchor::hold(backend, session, &name, "next")
+    };
+    let held = match held {
+        Ok(held) => held,
+        Err(e) => return warn_unheld(session, &name, &e),
+    };
+    let Some(cloud) = backend.as_cloud() else {
+        return;
+    };
+    let Some((live, _)) = anchor::holder(backend, session, &name) else {
+        return;
+    };
+    match held.pointer_owed {
+        Some(reason) => {
+            holds_check::make_due(cloud, &live);
+            warn_pointer_owed(session, &live, &reason);
+        }
+        None => compare_holds(cloud, &live, When::Due),
+    }
+}
+
+/// Write the holds pointer of the session `koto init` just created, before
+/// the command prints `out`, and name it there as `pointer_owed` (`anchor`,
+/// `reason`) when the bucket didn't take it: until it is written, a read in
+/// another home doesn't find the session. It waits for the bucket at most
+/// [`anchor::POINTER_WAIT`] and never fails the command.
+pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
+    store: &S,
+    session: &str,
+    out: &mut serde_json::Value,
+) {
+    let (Some(cloud), Some(name)) = (store.as_cloud(), anchor::anchor_from_env()) else {
+        return;
+    };
+    if anchor::outside_workspace(store, session, &name).is_some() {
+        return;
+    }
+    let _older = crate::session::store_context::push_older_writes();
+    let Some((live, Err(e))) = anchor::point(store, session, &name) else {
+        return;
+    };
+    let reason = format!("{e:#}");
+    holds_check::make_due(cloud, &live);
+    warn_pointer_owed(session, &live, &reason);
+    out["pointer_owed"] = serde_json::json!({"anchor": live, "reason": reason});
+}
+
+/// Compare the holds pointers of `anchor` with the bucket, and say on
+/// stderr what stays unsettled.
+fn compare_holds(cloud: &CloudBackend, anchor: &str, when: When) {
+    if let Some(unsettled) = holds_check::run(cloud, anchor, when) {
+        eprintln!("warning: {unsettled}");
+    }
+}
+
+fn warn_unheld(session: &str, anchor: &str, e: &anyhow::Error) {
+    eprintln!("warning: could not record that '{session}' is held by anchor '{anchor}': {e:#}");
+}
+
+fn warn_pointer_owed(session: &str, anchor: &str, reason: &str) {
+    eprintln!(
+        "warning: could not write the pointer that lets a read on another machine find \
+         '{session}' under anchor '{anchor}': {reason}; koto writes it at the next `koto next` \
+         under the anchor, or when the anchor is opened"
+    );
+}
+
+/// The anchor `KOTO_ANCHOR` names, when there is one and `session` is a
+/// session here. One that runs outside the anchor's workspace isn't held by
+/// it: that prints a warning and is `None`.
+fn holding_anchor(backend: &Backend, session: &str) -> Option<String> {
+    let name = anchor::anchor_from_env()?;
+    if !backend.exists(session) {
+        return None;
     }
     if anchor::is_anchor(backend, &name) && name != session {
         if let Some((workspace, dir)) = anchor::outside_workspace(backend, session, &name) {
@@ -502,13 +613,8 @@ pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
                 dir.display(),
                 workspace.display()
             );
-            return;
+            return None;
         }
     }
-    // The command doesn't answer for the pointer this pushes to the bucket.
-    // It does for the link written into the session.
-    let _older = crate::session::store_context::push_older_writes();
-    if let Err(e) = anchor::hold(backend, session, &name, command) {
-        eprintln!("warning: could not record that '{session}' is held by anchor '{name}': {e:#}");
-    }
+    Some(name)
 }

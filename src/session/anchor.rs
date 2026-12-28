@@ -237,7 +237,7 @@ pub fn idle_period() -> Duration {
 // ---------------------------------------------------------------------
 
 /// The sessions directory `store` keeps its sessions in.
-fn base_dir<S: SessionBackend + ?Sized>(store: &S) -> PathBuf {
+pub(crate) fn base_dir<S: SessionBackend + ?Sized>(store: &S) -> PathBuf {
     let probe = store.session_dir("x");
     probe.parent().map(Path::to_path_buf).unwrap_or(probe)
 }
@@ -889,6 +889,8 @@ pub struct OpenOutcome {
     pub anchor: String,
     pub opened: Opened,
     pub observed: bool,
+    /// The anchor a successor was opened for, whatever the reason.
+    pub predecessor: Option<String>,
     /// After a `/clear` that found its predecessor: the predecessor.
     pub previous: Option<String>,
     /// After such a `/clear`: until when the start hook keeps copying the
@@ -1214,6 +1216,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
                 observed: read_marker(store, &name).is_some(),
                 anchor: name,
                 opened: Opened::Successor,
+                predecessor: Some(current),
                 previous: None,
                 inherit_until: None,
                 origin: Some(origin),
@@ -1240,6 +1243,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
             observed: read_marker(store, &current).is_some(),
             anchor: current,
             opened: Opened::Continued,
+            predecessor: None,
             previous: None,
             inherit_until: None,
             origin: None,
@@ -1283,6 +1287,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
             observed: read_marker(store, &base).is_some(),
             anchor: base,
             opened: Opened::Successor,
+            predecessor: Some(pred.clone()),
             previous: clear.then(|| pred.clone()),
             inherit_until: clear.then(|| iso8601_at(SystemTime::now() + INHERIT_WINDOW)),
             origin: Some(origin),
@@ -1300,6 +1305,7 @@ fn open_locked<S: ContextStore + SessionBackend>(
         observed: read_marker(store, &base).is_some(),
         anchor: base,
         opened,
+        predecessor: None,
         previous: None,
         inherit_until: None,
         origin: Some(origin),
@@ -2084,6 +2090,8 @@ pub struct HoldOutcome {
     /// event. It is `None` when the live anchor already had the pointer or
     /// the write failed ([`ensure_holds_pointer`]).
     pub pointer: Option<String>,
+    /// Why the holds pointer under the live anchor couldn't be written.
+    pub pointer_owed: Option<String>,
 }
 
 /// The anchor `KOTO_ANCHOR` names, when it is set to a session name.
@@ -2145,17 +2153,52 @@ pub fn outside_workspace<S: SessionBackend + ?Sized>(
 /// nothing.
 ///
 /// A failed link fails the call, as it always has; a failed pointer write
-/// doesn't, and prints nothing: the next call finds the pointer missing and
-/// writes it then.
+/// doesn't: the outcome says why ([`HoldOutcome::pointer_owed`]), and the
+/// next call finds the pointer missing and writes it then.
 pub fn hold<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,
     command: &str,
 ) -> anyhow::Result<HoldOutcome> {
-    let mut outcome = HoldOutcome::default();
+    hold_parts(store, session, anchor, command, true)
+}
+
+/// [`hold`] without its pointer, for a command that wrote that one before
+/// it printed its answer ([`point`]).
+pub fn hold_but_point<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+    command: &str,
+) -> anyhow::Result<HoldOutcome> {
+    hold_parts(store, session, anchor, command, false)
+}
+
+/// Only the holds pointer [`hold`] writes: the live anchor's name and what
+/// became of the write, `None` when `hold` would write nothing. The pointer
+/// counts for a read only once `session` holds its link, so a caller stopped
+/// between the two leaves nothing a read takes for a held session.
+pub fn point<S: SessionBackend + ?Sized>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+) -> Option<(String, anyhow::Result<PointerWrite>)> {
+    let (live, session_id) = holder(store, session, anchor)?;
+    let written = ensure_holds_pointer(store, &live, session, &session_id);
+    Some((live, written))
+}
+
+/// The live anchor `session` is held through when a command runs under
+/// `anchor` ([`hold`]), and the session id its header records; `None` when
+/// `anchor` isn't an anchor or `session` is one of koto's own.
+pub fn holder<S: SessionBackend + ?Sized>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+) -> Option<(String, String)> {
     if anchor == session || !is_anchor(store, anchor) {
-        return Ok(outcome);
+        return None;
     }
     // One header read serves the kind check and the pointer's session id.
     let header = local_header(store, session);
@@ -2163,9 +2206,68 @@ pub fn hold<S: ContextStore + SessionBackend>(
         .as_ref()
         .is_some_and(|h| h.session_kind().is_koto_owned())
     {
-        return Ok(outcome);
+        return None;
     }
-    let session_id = header.map(|h| h.session_id).unwrap_or_default();
+    // The activity and the pointer go to the anchor that is still alive. A
+    // closed anchor's agent session ended, and the session whose shells
+    // still name it now lives in its family's later anchor: that is the
+    // running agent session's own anchor, and writing there leaves the
+    // closed one as it is.
+    let mut live = anchor.to_string();
+    if close_check(store, anchor).is_closed() {
+        let current = current_of_family(store, family_base(anchor));
+        if current != session {
+            live = current;
+        }
+    }
+    Some((live, header.map(|h| h.session_id).unwrap_or_default()))
+}
+
+/// The workspace prefix `name`'s local header says the bucket keeps it
+/// under; `None` when it has no readable header, or one that records no
+/// prefix of the shape koto derives.
+pub(crate) fn recorded_prefix<S: SessionBackend + ?Sized>(store: &S, name: &str) -> Option<String> {
+    local_header(store, name)?
+        .origin?
+        .store
+        .prefix
+        .filter(|p| crate::session::continues_bucket::is_workspace_prefix(p))
+}
+
+/// Where `bucket` keeps the session `name`, by its local header: its prefix
+/// there and its session id. `None` when it has no readable header, is one
+/// of koto's own, records another bucket or no prefix, or has no session id
+/// a holds pointer can record.
+pub(crate) fn bucket_identity<S: SessionBackend + ?Sized>(
+    store: &S,
+    name: &str,
+    bucket: &str,
+) -> Option<(String, String)> {
+    use crate::session::continues_bucket::{is_session_id, is_workspace_prefix};
+
+    let header = local_header(store, name)?;
+    if header.session_kind().is_koto_owned() || !is_session_id(&header.session_id) {
+        return None;
+    }
+    let at = header.origin?.store;
+    if at.bucket.is_some_and(|b| b != bucket) {
+        return None;
+    }
+    let prefix = at.prefix.filter(|p| is_workspace_prefix(p))?;
+    Some((prefix, header.session_id))
+}
+
+fn hold_parts<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+    command: &str,
+    with_pointer: bool,
+) -> anyhow::Result<HoldOutcome> {
+    let mut outcome = HoldOutcome::default();
+    let Some((live, session_id)) = holder(store, session, anchor) else {
+        return Ok(outcome);
+    };
     let link = |peer: &str, outcome: &mut HoldOutcome| -> anyhow::Result<()> {
         let hints = LinkHints::for_peer(store, peer);
         if links::write_link(store, session, LinkKind::HeldBy, peer, &hints)?.written() {
@@ -2174,22 +2276,16 @@ pub fn hold<S: ContextStore + SessionBackend>(
         Ok(())
     };
     link(anchor, &mut outcome)?;
-    // The activity goes to the anchor that is still alive. A closed anchor's
-    // agent session ended, and the session whose shells still name it now
-    // lives in its family's later anchor: that is the running agent
-    // session's own anchor, and writing there leaves the closed one as it
-    // is.
-    let mut live = anchor.to_string();
-    if close_check(store, anchor).is_closed() {
-        let current = current_of_family(store, family_base(anchor));
-        if current != anchor && current != session {
-            link(&current, &mut outcome)?;
-            live = current;
-        }
+    if live != anchor {
+        link(&live, &mut outcome)?;
     }
     // The pointer goes where the activity goes, and nowhere else.
-    if let Ok(PointerWrite::Written) = ensure_holds_pointer(store, &live, session, &session_id) {
-        outcome.pointer = Some(live.clone());
+    if with_pointer {
+        match ensure_holds_pointer(store, &live, session, &session_id) {
+            Ok(PointerWrite::Written) => outcome.pointer = Some(live.clone()),
+            Ok(PointerWrite::Present | PointerWrite::Lost) => {}
+            Err(e) => outcome.pointer_owed = Some(format!("{e:#}")),
+        }
     }
     if record_activity(
         store,
@@ -2261,13 +2357,14 @@ fn count_holds_io(checks: usize, writes: usize) {
 /// pointer is first PUT to the bucket at
 /// `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`, and only once the bucket
 /// confirms it is the same body written to the mirror, so the next tick's
-/// check finds it without a request; a failed PUT writes no mirror copy and
-/// the next tick tries again. The mirror keeps the pointer at the flat
-/// local path, the one a read of the mirror lists.
+/// check finds it without a request; a failed PUT, or one the bucket
+/// doesn't answer within [`POINTER_WAIT`], writes no mirror copy and the
+/// next tick tries again. The mirror keeps the pointer at the flat local
+/// path, the one a read of the mirror lists. It says nothing about a
+/// pointer the bucket lost since: [`crate::session::holds_check`] does.
 ///
 /// Nothing here appends to the anchor's log or touches its manifest, so its
-/// activity throttle and its context are as they were. The caller drops
-/// every error.
+/// activity throttle and its context are as they were.
 pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
     store: &S,
     anchor: &str,
@@ -2283,8 +2380,7 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         crate::session::continues_bucket::is_session_id(session_id),
         "'{workflow}' has no session id a holds pointer can record"
     );
-    let base = base_dir(store);
-    let path = base
+    let path = base_dir(store)
         .join(anchor)
         .join("ctx")
         .join(HOLDS_AREA)
@@ -2295,6 +2391,27 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    let until = std::time::Instant::now() + POINTER_WAIT;
+    write_holds_pointer(store, anchor, workflow, session_id, until)
+}
+
+/// How long koto waits for the bucket to take one holds pointer. The
+/// command that writes it has other work, and a pointer that didn't go up
+/// is written again later.
+pub const POINTER_WAIT: Duration = Duration::from_secs(5);
+
+/// Write the pointer [`ensure_holds_pointer`] describes without looking for
+/// one first: to the bucket, on the cloud backend, by `until`, and then
+/// here. A copy already here stays as it is ([`PointerWrite::Lost`]). The
+/// names and the session id are the caller's to check.
+pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    workflow: &str,
+    session_id: &str,
+    until: std::time::Instant,
+) -> anyhow::Result<PointerWrite> {
+    let base = base_dir(store);
     let at = now_iso8601();
     let body = serde_json::to_vec(&HoldsPointer {
         v: 1,
@@ -2306,7 +2423,7 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
     // so an anchor whose directory is gone or whose holds area is a symlink
     // costs no request on any tick.
     publish_holds_pointer(&base, anchor, workflow, &body, || match store.as_cloud() {
-        Some(cloud) => cloud.put_holds_pointer(anchor, workflow, &body),
+        Some(cloud) => cloud.put_holds_pointer(anchor, workflow, &body, until),
         None => Ok(()),
     })
 }
