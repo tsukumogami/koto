@@ -2239,7 +2239,7 @@ impl CloudBackend {
         // Before the lookup below, which may ask the bucket.
         if crate::session::store_context::offline() {
             return Err(PointerRefused::new(
-                "koto ran offline (--offline), so nothing was sent to the bucket",
+                "--offline was given, so the pointer wasn't sent to the bucket",
             )
             .into());
         }
