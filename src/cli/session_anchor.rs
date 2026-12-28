@@ -43,11 +43,13 @@ pub enum AnchorCommand {
     /// dispatcher writes a children pointer under the dispatcher,
     /// `<prefix>/<dispatcher>/ctx/koto/dispatched/<own prefix>/<anchor>`,
     /// create-only. A pointer that can't be written warns on stderr and
-    /// never fails the open. Every open, once it has printed, writes again
+    /// never fails the open. An open, once it has printed, also writes again
     /// the holds pointers the bucket is missing for the sessions the anchor
-    /// holds in this home, and those of a closed anchor before it until all
-    /// of them are there; that takes 5 seconds at most, and one that fails
-    /// warns on stderr.
+    /// holds in this home, and those of the anchors before it until all of
+    /// them are there. It does so at most every 10 minutes once that was
+    /// complete, and not under `--offline`. It takes 5 seconds at most, plus
+    /// up to 10 to look up an anchor that records no workspace prefix. One
+    /// that fails warns on stderr.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
@@ -278,14 +280,10 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                 repair_dispatcher_link(backend, &outcome.anchor);
             }
             if let Backend::Cloud(c) = backend {
-                warn_unsettled(match &outcome.predecessor {
-                    // The anchor before it won't be ticked under or opened
-                    // again, so its successor compares what it holds.
-                    Some(pred) => holds_check::take_over(c, &outcome.anchor, pred),
-                    // An anchor created again after its removal is new, and
-                    // the sessions it held still have their links to it.
-                    None => holds_check::run(c, &outcome.anchor),
-                });
+                // For a new anchor too: a successor compares what the one
+                // before it holds, and one created again after its removal
+                // what still links to its name.
+                warn_unsettled(holds_check::run(c, &outcome.anchor));
             }
             Ok(())
         }
@@ -548,7 +546,10 @@ pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
     match held.pointer_owed {
         Some(reason) => {
             holds_check::make_due(cloud, &live);
-            warn_pointer_owed(session, &live, &reason);
+            // Whoever asked for no request knows that nothing went up.
+            if !crate::session::store_context::offline() {
+                warn_pointer_owed(session, &live, &reason);
+            }
         }
         None => warn_unsettled(holds_check::run(cloud, &live)),
     }
@@ -558,8 +559,10 @@ pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
 /// the command prints `out`, and name it there as `pointer_owed` (`anchor`,
 /// `reason`) when the bucket didn't take it: until it is written, a read in
 /// another home doesn't find the session. A pointer that can't be written at
-/// all isn't named, since koto won't write it later. It waits for the bucket
-/// at most [`anchor::POINTER_WAIT`] and never fails the command.
+/// all isn't named, since koto won't write it later. It waits at most
+/// [`anchor::POINTER_WAIT`] for the bucket to take the pointer, after the
+/// lookup of an anchor whose header records no prefix (up to 10 seconds),
+/// and never fails the command.
 pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
     store: &S,
     session: &str,

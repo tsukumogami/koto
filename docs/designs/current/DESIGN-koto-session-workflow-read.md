@@ -194,9 +194,11 @@ tick names, unless that anchor reads closed and `current_of_family` returns
 a later anchor of its family; then it is that later anchor. So:
 
 - An open anchor gets the pointer.
-- A closed anchor with a successor is never written. The successor gets the
-  pointer, which keeps `hold()`'s existing rule that a closed anchor is left
-  as it is.
+- A closed anchor with a successor is never written by a tick's own pointer.
+  The successor gets that, which keeps `hold()`'s existing rule that a
+  closed anchor is left as it is. A pointer the closed anchor already had
+  and the bucket is missing is written again under it, by its successor
+  (`src/session/holds_check.rs`).
 - A closed anchor with no successor is the live anchor, so it gets the
   pointer beside the activity event it already receives. The read still
   lists a workflow first held there, and its `complete` stays honest.
@@ -642,13 +644,15 @@ computed at read time from data koto already has.
 On the write side, `hold()` keeps doing what it does and adds one step: in
 the live anchor, the one that receives its activity event, it stats
 `ctx/koto/holds/<W>` and writes it when it's missing. A closed anchor with
-a successor is never written. The
+a successor gets no new pointer; one it lost is written again. The
 step is idempotent, needs no migration, and costs one `stat` on a tick that
 finds the pointer and one write on a tick that doesn't. Anchors created as
 `new` or as successors carry `holds_recorded: true` in their header, so the
 read can tell a family whose pointers are complete from one whose oldest
-anchor predates them. Nothing is written by the read, by anchor open beyond
-that header field, or by the hook.
+anchor predates them. Nothing is written by the read or by the hook. Under
+the cloud backend a tick and an anchor open also compare the anchor's
+pointers with the bucket and write the missing ones again, with the time the
+session was first held (`src/session/holds_check.rs`).
 
 On the read side, `koto session workflows --harness-session <ID>` and the
 library function `chain::session_workflows` share one walk: check the first
@@ -716,10 +720,10 @@ reads
   publishes without replacing: when two ticks race on the first write, the
   first pointer and its `at` stay. On the cloud backend it also writes the
   mirror's copy after the PUT succeeds. The held-by link keeps its `?` in
-  `hold()`, so a link failure still fails the tick as today; every error
-  from `ensure_holds_pointer` is dropped without output, so a failed pointer
-  write doesn't fail the tick, and the next tick finds the pointer missing
-  and tries again.
+  `hold()`, so a link failure still fails the tick as today; an error from
+  `ensure_holds_pointer` doesn't fail the tick, and the next tick finds the
+  pointer missing and tries again. When the bucket refused the pointer, the
+  tick says so in one line on stderr, unless it ran under `--offline`.
 - **Anchor header mark** (`create_anchor` in `src/session/anchor.rs`).
   Sets `holds_recorded: true` when the open is `new` or `successor`.
   `StateFileHeader` gains the optional field, omitted when absent, so older

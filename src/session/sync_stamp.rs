@@ -24,7 +24,8 @@
 //!   bucket, and whether that comparison settled every one of them
 //!   ([`crate::session::holds_check`]).
 //! - `cloud-holds-earlier.json`: in an anchor's directory, the anchors before
-//!   it whose holds pointers this host still has to compare.
+//!   it whose holds pointers this host still has to compare. An empty list
+//!   says that all of them were; no file, that koto hasn't looked yet.
 //! - `cloud-ctx-synced.json` ([`SyncedKeys`]): for each context key, the
 //!   hash this host last knew the session's home to hold, so which of two
 //!   differing copies moved is read from hashes, not host clocks (koto#524).
@@ -545,21 +546,18 @@ pub fn forget_holds_check(dir: &Path) {
 }
 
 /// The anchors before the one in `dir` whose comparison is still to be
-/// completed ([`HOLDS_EARLIER_FILE`]); empty when there is no such list, or
-/// one that can't be read.
-pub fn load_earlier_anchors(dir: &Path) -> Vec<String> {
-    std::fs::read(dir.join(HOLDS_EARLIER_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// completed ([`HOLDS_EARLIER_FILE`]); empty once all of them were. `None`
+/// when there is no such list, or one that can't be read: nobody has looked
+/// yet which anchors came before.
+pub fn load_earlier_anchors(dir: &Path) -> Option<Vec<String>> {
+    let bytes = std::fs::read(dir.join(HOLDS_EARLIER_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
-/// Keep `names` as the list [`load_earlier_anchors`] reads; an empty one
-/// removes the file. Best-effort.
+/// Keep `names` as the list [`load_earlier_anchors`] reads, an empty one
+/// too. Best-effort.
 pub fn save_earlier_anchors(dir: &Path, names: &[String]) {
-    if names.is_empty() {
-        let _ = std::fs::remove_file(dir.join(HOLDS_EARLIER_FILE));
-    } else if let Ok(bytes) = serde_json::to_vec(names) {
+    if let Ok(bytes) = serde_json::to_vec(names) {
         write_replacing(dir, HOLDS_EARLIER_FILE, &bytes);
     }
 }

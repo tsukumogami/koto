@@ -859,6 +859,28 @@ fn observe_key_writes_only_into_the_named_anchor_and_is_idempotent() {
 }
 
 #[test]
+fn what_came_before_an_anchor_is_unknown_when_its_log_cant_be_read() {
+    let (_tmp, b) = backend();
+    let first = open_keyed(&b, "h1", "k1").anchor;
+    close(&b, "k1", "h1").unwrap();
+    let second = open_keyed(&b, "h1", "k2");
+    assert_eq!(second.opened, Opened::Successor);
+    let second = second.anchor;
+    assert_eq!(before(&b, &first), Before::First);
+    assert_eq!(before(&b, &second), Before::After(first));
+    assert_eq!(before(&b, "anchor-none"), Before::NotHere);
+
+    let path = state_path(&b, &second);
+    let whole = std::fs::read_to_string(&path).unwrap();
+    let (header, events) = whole.split_once('\n').unwrap();
+    let cut = format!("{header}\n{}", &events[..40]);
+    for text in ["", header, cut.as_str()] {
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(before(&b, &second), Before::Unknown, "{text}");
+    }
+}
+
+#[test]
 fn observe_inherit_copies_the_marker_of_the_recorded_predecessor() {
     let (_tmp, b) = backend();
     let tok = token(now_secs() - 60);

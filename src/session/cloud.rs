@@ -2236,6 +2236,13 @@ impl CloudBackend {
         use crate::session::validate::validate_session_id;
 
         self.refuse_if_read_only("writing a holds pointer")?;
+        // Before the lookup below, which may ask the bucket.
+        if crate::session::store_context::offline() {
+            return Err(PointerRefused::new(
+                "koto ran offline (--offline), so nothing was sent to the bucket",
+            )
+            .into());
+        }
         // Not cut short at `until`: a lookup that ran out of time is
         // remembered, and the activity event a tick writes next would then
         // go under this directory's prefix.

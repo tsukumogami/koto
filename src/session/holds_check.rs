@@ -23,9 +23,12 @@
 //! last one is a file of this host ([`sync_stamp::HOLDS_CHECK_FILE`]).
 //!
 //! A closed anchor is neither ticked under nor opened again, so its
-//! successor compares what it holds ([`take_over`]), and keeps it on a list
+//! successor compares what it holds, and keeps it on a list
 //! ([`sync_stamp::HOLDS_EARLIER_FILE`]) until one such comparison was
-//! complete. The list passes on to the next successor.
+//! complete. The list passes on to the next successor. An anchor that has no
+//! list yet finds the ones before it through their logs ([`earlier`]), so an
+//! open that ended early leaves none out, and neither does one made by a
+//! koto that kept no list.
 //!
 //! It never fails a command: the caller prints [`Unsettled`] on stderr and
 //! goes on. It ends [`TIME_LIMIT`] after it began, and what is still
@@ -42,8 +45,10 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::engine::types::SessionKind;
+use crate::session::anchor::Before;
 use crate::session::cloud::CloudBackend;
-use crate::session::links::{link_key, LinkKind};
+use crate::session::links::{link_key, LinkKind, MAX_SUPERSEDE_HOPS};
 use crate::session::{anchor, fleet, store_context, sync_stamp, SessionBackend};
 
 /// How long a complete comparison stands.
@@ -111,10 +116,11 @@ pub fn make_due(cloud: &CloudBackend, anchor: &str) {
 
 /// Compare what `anchor` holds here with the bucket and write what is
 /// missing there, when a comparison is due, and then the same for the
-/// anchors before it that are still on its list. `None` when nothing is
-/// known to be unsettled.
+/// anchors before it that weren't all compared yet. `None` when nothing is
+/// known to be unsettled. A process that sends no request (`koto --offline`)
+/// compares nothing and records nothing, so the next one that does compares.
 pub fn run(cloud: &CloudBackend, anchor: &str) -> Option<Unsettled> {
-    if cloud.is_read_only() {
+    if cloud.is_read_only() || store_context::offline() {
         return None;
     }
     let until = Instant::now() + TIME_LIMIT;
@@ -124,29 +130,59 @@ pub fn run(cloud: &CloudBackend, anchor: &str) -> Option<Unsettled> {
     }
 }
 
-/// [`run`] for `successor`, just opened after `earlier`: it holds nothing
-/// yet, so what `earlier` holds is compared, and stays on the successor's
-/// list, with what was still on `earlier`'s own, until that is complete.
-pub fn take_over(cloud: &CloudBackend, successor: &str, earlier: &str) -> Option<Unsettled> {
-    if cloud.is_read_only() {
-        return None;
+/// The anchors before `anchor` that are still to be compared, the latest
+/// first, and whether that is all of them. They are on `anchor`'s list, or,
+/// while it has none, each is named by the log of the one after it. That
+/// walk ends at an anchor with a list of its own, whose names follow, at one
+/// that isn't here, at one already seen, or after [`MAX_SUPERSEDE_HOPS`]. A
+/// log that can't be read ends it too, and then the names aren't all.
+fn earlier(
+    anchor: &str,
+    list: impl Fn(&str) -> Option<Vec<String>>,
+    before: impl Fn(&str) -> Before,
+) -> (Vec<String>, bool) {
+    let mut names: Vec<String> = Vec::new();
+    let mut at = anchor.to_string();
+    for _ in 0..MAX_SUPERSEDE_HOPS {
+        if let Some(listed) = list(&at) {
+            for name in listed {
+                if name != anchor && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            break;
+        }
+        match before(&at) {
+            Before::Unknown => return (names, false),
+            Before::NotHere | Before::First => break,
+            Before::After(name) if name == anchor || names.contains(&name) => break,
+            Before::After(name) => {
+                names.push(name.clone());
+                at = name;
+            }
+        }
     }
-    let mut names = vec![earlier.to_string()];
-    names.extend(sync_stamp::load_earlier_anchors(
-        &cloud.session_dir(earlier),
-    ));
-    // The list first, so that an open stopped on the way loses nothing.
-    sync_stamp::save_earlier_anchors(&cloud.session_dir(successor), &names);
-    make_due(cloud, earlier);
-    settle_earlier(cloud, successor, Instant::now() + TIME_LIMIT)
+    (names, true)
 }
 
-/// Compare the anchors on `anchor`'s list and take each one that is settled
-/// off it. It stops at the first that isn't, since the bucket is most likely
-/// not answering, and when too little of the time is left for a listing.
+/// Compare the anchors before `anchor` that are still to be compared and
+/// keep the ones that aren't settled as its list. It stops at the first that
+/// isn't, since the bucket is most likely not answering, and when too little
+/// of the time is left for a listing; the rest stay on the list. While some
+/// of the names aren't known no list is kept, and the next one looks again.
 fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant) -> Option<Unsettled> {
     let dir = cloud.session_dir(anchor);
-    let names = sync_stamp::load_earlier_anchors(&dir);
+    let list = |name: &str| sync_stamp::load_earlier_anchors(&cloud.session_dir(name));
+    let (names, all) = earlier(anchor, list, |name| anchor::before(cloud, name));
+    if all && list(anchor).is_none() {
+        // The list first, so that a command stopped on the way loses
+        // nothing. The one just before may have lost pointers since its own
+        // last comparison.
+        sync_stamp::save_earlier_anchors(&dir, &names);
+        if let Some(before) = names.first() {
+            make_due(cloud, before);
+        }
+    }
     let mut unsettled = None;
     let left: Vec<String> = names
         .iter()
@@ -165,7 +201,7 @@ fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant) -> Option<
         })
         .cloned()
         .collect();
-    if left != names {
+    if all && left != names {
         sync_stamp::save_earlier_anchors(&dir, &left);
     }
     unsettled
@@ -175,15 +211,19 @@ fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant) -> Option<
 enum Look {
     /// Every pointer koto can write is in place, or there is none to write.
     Settled,
-    /// The last comparison still stands.
+    /// The last comparison still stands, or the anchor's own log can't be
+    /// read: it is looked at again later.
     NotDue,
     Unsettled(Unsettled),
 }
 
 /// One comparison of one anchor, when it is due, ending at `until`.
 fn look(cloud: &CloudBackend, anchor: &str, until: Instant) -> Look {
-    if !anchor::is_anchor(cloud, anchor) {
-        return Look::Settled;
+    match anchor::kind_of(cloud, anchor) {
+        Some(SessionKind::Anchor) => {}
+        // It's here and can't be read, so it isn't taken off a list.
+        None if anchor::before(cloud, anchor) != Before::NotHere => return Look::NotDue,
+        _ => return Look::Settled,
     }
     let dir = cloud.session_dir(anchor);
     let bucket = cloud.bucket_name();
@@ -335,6 +375,54 @@ mod tests {
     fn a_window_of_zero_makes_every_comparison_due() {
         assert!(due(Some((Duration::ZERO, true)), Duration::ZERO));
         assert!(due(Some((Duration::ZERO, false)), Duration::ZERO));
+    }
+
+    /// [`earlier`] of `d`, where `logs` says what came before each anchor
+    /// and `lists` what is on the list of each that has one.
+    fn walk(logs: &[(&str, Before)], lists: &[(&str, &[&str])]) -> (Vec<String>, bool) {
+        let list = |at: &str| {
+            let (_, names) = lists.iter().find(|(name, _)| *name == at)?;
+            Some(names.iter().map(|n| n.to_string()).collect())
+        };
+        let before = |at: &str| match logs.iter().find(|(name, _)| *name == at) {
+            Some((_, Before::After(name))) => Before::After(name.clone()),
+            Some((_, Before::First)) => Before::First,
+            Some((_, Before::Unknown)) => Before::Unknown,
+            Some((_, Before::NotHere)) | None => Before::NotHere,
+        };
+        earlier("d", list, before)
+    }
+
+    fn after(name: &str) -> Before {
+        Before::After(name.to_string())
+    }
+
+    #[test]
+    fn the_walk_to_the_earlier_anchors_ends_where_it_should() {
+        let logs = [("d", after("c")), ("c", after("b")), ("b", Before::First)];
+        let names = |of: &[&str]| of.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(walk(&logs, &[]), (names(&["c", "b"]), true));
+        // Its own list settles it, an empty one too.
+        assert_eq!(walk(&logs, &[("d", &["b"])]), (names(&["b"]), true));
+        assert_eq!(walk(&logs, &[("d", &[])]), (names(&[]), true));
+        // An earlier one's list takes the place of the rest of the walk.
+        assert_eq!(walk(&logs, &[("c", &["a"])]), (names(&["c", "a"]), true));
+        assert_eq!(walk(&logs, &[("c", &[])]), (names(&["c"]), true));
+        // One that isn't here ends it, and so does a circle.
+        assert_eq!(walk(&logs[..1], &[]), (names(&["c"]), true));
+        let circle = [("d", after("c")), ("c", after("b")), ("b", after("d"))];
+        assert_eq!(walk(&circle, &[]), (names(&["c", "b"]), true));
+        // A log that can't be read leaves the rest unknown.
+        let unread = [("d", after("c")), ("c", Before::Unknown)];
+        assert_eq!(walk(&unread, &[]), (names(&["c"]), false));
+        assert_eq!(walk(&[("d", Before::Unknown)], &[]), (names(&[]), false));
+    }
+
+    #[test]
+    fn the_walk_to_the_earlier_anchors_has_a_limit() {
+        let before = |at: &str| Before::After(format!("{at}x"));
+        let (names, all) = earlier("d", |_| None, before);
+        assert_eq!((names.len(), all), (MAX_SUPERSEDE_HOPS, true));
     }
 
     #[test]

@@ -314,6 +314,49 @@ pub fn recorded_predecessor<S: SessionBackend + ?Sized>(
         .find_map(|s| s.predecessor.map(|p| (p, s.reason)))
 }
 
+/// What this host's copy of an anchor's log says about the anchor before it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// There is no log of that name here.
+    NotHere,
+    /// The log can't be read, or not as far as the event that opened the
+    /// anchor: it isn't known whether one came before.
+    Unknown,
+    /// It succeeded none.
+    First,
+    After(String),
+}
+
+/// The anchor `anchor` succeeded, by the first `anchor_started` of its log.
+/// [`recorded_predecessor`] says `None` for a log that can't be read as
+/// well, where this one tells the two apart.
+pub(crate) fn before<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> Before {
+    if crate::discover::validate_workflow_name(anchor).is_err() {
+        return Before::NotHere;
+    }
+    let file = match std::fs::File::open(state_path(store, anchor)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Before::NotHere,
+        Err(_) => return Before::Unknown,
+    };
+    for line in std::io::BufReader::new(file).lines().skip(1) {
+        let Ok(event) = line
+            .map_err(drop)
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).map_err(drop))
+        else {
+            return Before::Unknown;
+        };
+        if event["type"] != ANCHOR_STARTED {
+            continue;
+        }
+        return match serde_json::from_value::<AnchorStarted>(event["payload"].clone()) {
+            Ok(started) => started.predecessor.map_or(Before::First, Before::After),
+            Err(_) => Before::Unknown,
+        };
+    }
+    Before::Unknown
+}
+
 /// Whether `anchor` was migrated: its log holds a `session_imported`
 /// event, so it is a copy carried here from another store.
 fn is_migrated<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> bool {
@@ -889,8 +932,6 @@ pub struct OpenOutcome {
     pub anchor: String,
     pub opened: Opened,
     pub observed: bool,
-    /// The anchor a successor was opened for, whatever the reason.
-    pub predecessor: Option<String>,
     /// After a `/clear` that found its predecessor: the predecessor.
     pub previous: Option<String>,
     /// After such a `/clear`: until when the start hook keeps copying the
@@ -1216,7 +1257,6 @@ fn open_locked<S: ContextStore + SessionBackend>(
                 observed: read_marker(store, &name).is_some(),
                 anchor: name,
                 opened: Opened::Successor,
-                predecessor: Some(current),
                 previous: None,
                 inherit_until: None,
                 origin: Some(origin),
@@ -1243,7 +1283,6 @@ fn open_locked<S: ContextStore + SessionBackend>(
             observed: read_marker(store, &current).is_some(),
             anchor: current,
             opened: Opened::Continued,
-            predecessor: None,
             previous: None,
             inherit_until: None,
             origin: None,
@@ -1287,7 +1326,6 @@ fn open_locked<S: ContextStore + SessionBackend>(
             observed: read_marker(store, &base).is_some(),
             anchor: base,
             opened: Opened::Successor,
-            predecessor: Some(pred.clone()),
             previous: clear.then(|| pred.clone()),
             inherit_until: clear.then(|| iso8601_at(SystemTime::now() + INHERIT_WINDOW)),
             origin: Some(origin),
@@ -1305,7 +1343,6 @@ fn open_locked<S: ContextStore + SessionBackend>(
         observed: read_marker(store, &base).is_some(),
         anchor: base,
         opened,
-        predecessor: None,
         previous: None,
         inherit_until: None,
         origin: Some(origin),
@@ -2433,8 +2470,9 @@ pub const POINTER_WAIT: Duration = Duration::from_secs(5);
 
 /// Write the pointer [`ensure_holds_pointer`] describes without looking for
 /// one first: to the bucket, on the cloud backend, by `until`, and then
-/// here. A copy already here stays as it is ([`PointerWrite::Lost`]). The
-/// names and the session id are the caller's to check.
+/// here. A copy already here stays as it is ([`PointerWrite::Lost`]). A
+/// pointer written again keeps its time ([`held_since`]). The names and the
+/// session id are the caller's to check.
 pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     store: &S,
     anchor: &str,
@@ -2443,7 +2481,7 @@ pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     until: std::time::Instant,
 ) -> anyhow::Result<PointerWrite> {
     let base = base_dir(store);
-    let at = now_iso8601();
+    let at = held_since(&base, anchor, workflow, session_id).unwrap_or_else(now_iso8601);
     let body = serde_json::to_vec(&HoldsPointer {
         v: 1,
         holder_session_id: session_id,
@@ -2457,6 +2495,26 @@ pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
         Some(cloud) => cloud.put_holds_pointer(anchor, workflow, &body, until),
         None => Ok(()),
     })
+}
+
+/// Since when `anchor` holds `workflow`, by this home's files: its copy of
+/// the pointer, when that names the same session, and otherwise the
+/// workflow's held-by link. A read shows this time and sorts by it, so a
+/// pointer written again must not make the session look newer.
+fn held_since(base: &Path, anchor: &str, workflow: &str, session_id: &str) -> Option<String> {
+    let read = |session: &str, key: &str| -> Option<serde_json::Value> {
+        let path = base.join(session).join("ctx").join(key);
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    let time = |body: serde_json::Value| -> Option<String> {
+        let at = body["at"].as_str()?;
+        crate::engine::wake::parse_rfc3339_millis(at)?;
+        Some(at.to_string())
+    };
+    read(anchor, &format!("{HOLDS_AREA}/{workflow}"))
+        .filter(|copy| copy["holder_session_id"] == session_id)
+        .and_then(time)
+        .or_else(|| time(read(workflow, &links::link_key(LinkKind::HeldBy, anchor))?))
 }
 
 /// Publish `body` as `<base>/<anchor>/ctx/koto/holds/<workflow>`, never

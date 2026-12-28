@@ -731,3 +731,248 @@ fn the_local_store_compares_nothing() {
     assert!(!stamp(&home, &anchor).exists());
     assert!(s3.requests().is_empty(), "{:?}", s3.requests());
 }
+
+/// The list `anchor` keeps of the anchors before it.
+fn earlier_list(home: &Home, anchor: &str) -> PathBuf {
+    stamp(home, anchor).with_file_name("cloud-holds-earlier.json")
+}
+
+/// Home B's anchor `seat`, dispatched by A's top and closed, and the
+/// question of the run it holds, whose pointer the bucket lost.
+fn closed_seat(p: &Pair) -> (String, String) {
+    let prefix = prefix_of(&p.s3, &p.a, &p.top);
+    let env = [
+        ("KOTO_DISPATCHER_ANCHOR", p.top.as_str()),
+        ("KOTO_DISPATCHER_PREFIX", prefix.as_str()),
+    ];
+    let first = p.b.anchor_with("seat", &env, &["--observed-key=k1"]);
+    assert_ok(&init(&p.b, "seat-run", &first, &[]));
+    let q = p.b.ask("seat-run", "seat-q", "person:owner");
+    p.b.close("seat", "k1");
+    p.s3.remove(&pointer(&p.b, &first, "seat-run"));
+    (first, q)
+}
+
+/// The bucket refuses the successor's own log, so its open ends with exit 3
+/// before anything is compared. The next open is an ordinary one, and still
+/// finds the anchor before it.
+#[test]
+fn a_successor_whose_open_ended_early_still_compares_the_closed_anchor() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    let successor = format!("{first}-s2");
+    let log = format!(
+        "{}/{successor}/koto-{successor}.state.jsonl",
+        workspace_prefix(&p.b.ws)
+    );
+    p.s3.fail("PUT", &log, 403);
+    let out = open_again(&p.b, "seat", &[]);
+    assert_eq!(out.code, Some(3), "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("opened=successor"), "{}", out.stdout);
+    assert!(!listed(&p, &q));
+
+    p.s3.clear_faults();
+    let out = open_again(&p.b, "seat", &[ALWAYS]);
+    assert_ok(&out);
+    assert!(out.stdout.contains("opened=continued"), "{}", out.stdout);
+    assert!(listed(&p, &q));
+}
+
+/// An anchor opened by an older koto has a successor and no list. Neither
+/// does one whose list can't be read. Both are compared once, and after that
+/// the bucket is asked nothing about them.
+#[test]
+fn an_anchor_succeeded_before_there_was_a_list_is_compared_once() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    assert_ok(&open_again(&p.b, "seat", &[]));
+    let successor = format!("{first}-s2");
+    assert_ok(&init(&p.b, "later-run", &successor, &[]));
+    let list = earlier_list(&p.b, &successor);
+    for unreadable in [false, true] {
+        if unreadable {
+            std::fs::write(&list, "{not json").unwrap();
+        } else {
+            std::fs::remove_file(&list).unwrap();
+        }
+        p.s3.remove(&pointer(&p.b, &first, "seat-run"));
+        assert!(!listed(&p, &q));
+        assert_ok(&tick(&p.b, "later-run", &successor, &[]));
+        assert!(listed(&p, &q), "unreadable list: {unreadable}");
+
+        p.s3.clear_requests();
+        assert_ok(&tick(&p.b, "later-run", &successor, &[ALWAYS]));
+        assert_eq!(asked(&p.s3, &p.b, &successor), (1, 0));
+        assert_eq!(asked(&p.s3, &p.b, &first), (0, 0));
+    }
+}
+
+/// What came before an anchor isn't known while a log on the way can't be
+/// read, so nothing is recorded as compared. Once it can, the first anchor
+/// is found through the one between.
+#[test]
+fn a_log_that_cant_be_read_is_not_taken_for_the_first_anchors() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    let open = |harness: &str, source: &str| {
+        let verb = ["session", "anchor", "open", "--process=host:1:1"];
+        let out = p.b.run(&[verb.as_slice(), &[harness, source]].concat());
+        assert_ok(&out);
+        out
+    };
+    open("--harness-session=seat", "--source=resume");
+    let between = format!("{first}-s2");
+    let out = open("--harness-session=cleared", "--source=clear");
+    let previous = format!("previous={between}\n");
+    assert!(out.stdout.contains(&previous), "{}", out.stdout);
+    let third = "anchor-cleared";
+    assert_ok(&init(&p.b, "later-run", third, &[]));
+
+    for anchor in [between.as_str(), third] {
+        let _ = std::fs::remove_file(earlier_list(&p.b, anchor));
+    }
+    p.s3.remove(&pointer(&p.b, &first, "seat-run"));
+    let log = earlier_list(&p.b, &between).with_file_name(format!("koto-{between}.state.jsonl"));
+    let whole = std::fs::read_to_string(&log).unwrap();
+    let (header, events) = whole.split_once('\n').unwrap();
+    std::fs::write(&log, format!("{header}\n{}\n", &events[..40])).unwrap();
+    assert_ok(&tick(&p.b, "later-run", third, &[ALWAYS]));
+    assert!(!earlier_list(&p.b, third).exists());
+    assert!(!listed(&p, &q));
+
+    std::fs::write(&log, &whole).unwrap();
+    assert_ok(&tick(&p.b, "later-run", third, &[ALWAYS]));
+    assert!(listed(&p, &q));
+}
+
+/// `--offline` sends no request to the bucket, and nothing is recorded as
+/// compared: the next ordinary command writes what is missing.
+#[test]
+fn an_offline_command_under_an_anchor_sends_nothing() {
+    let p = pair();
+    let q = lane(&p);
+    p.s3.remove(&pointer(&p.b, &p.child, "lane"));
+    let env = [("KOTO_ANCHOR", p.child.as_str()), ALWAYS];
+
+    p.s3.clear_requests();
+    let offline = ["--offline", "next", "lane", "--no-cleanup"];
+    let out = p.b.run_env(&env, &offline);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+
+    // Nothing is said either when the pointer isn't kept here.
+    let mirror = p.b.home.join(".koto/sessions").join(&p.child);
+    std::fs::remove_file(mirror.join("ctx/koto/holds/lane")).unwrap();
+    let out = p.b.run_env(&env, &offline);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+
+    let open = [
+        "--offline",
+        "session",
+        "anchor",
+        "open",
+        "--harness-session=child",
+        "--source=startup",
+    ];
+    let out = p.b.run_env(&[ALWAYS], &open);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+    assert!(!stamp(&p.b, &p.child).exists());
+
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(listed(&p, &q));
+}
+
+/// The pointer of a session created offline is missing, so the answer names
+/// it, and the next ordinary tick writes it.
+#[test]
+fn an_offline_init_names_its_pointer_as_owed() {
+    let p = pair();
+    let template = template(&p.b);
+    p.s3.clear_requests();
+    let out = p.b.run_env(
+        &[("KOTO_ANCHOR", &p.child)],
+        &["--offline", "init", "lane", "--template", &template],
+    );
+    assert_ok(&out);
+    let owed = &out.json()["pointer_owed"];
+    assert_eq!(owed["anchor"], p.child.as_str(), "{}", out.stdout);
+    let reason = owed["reason"].as_str().unwrap();
+    assert!(reason.contains("--offline"), "{reason}");
+    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+}
+
+/// `--allow-store-mismatch` on a session of another store sends nothing to
+/// either, for the other sessions of the anchor included.
+#[test]
+fn a_tick_that_allows_a_store_mismatch_compares_nothing() {
+    let p = pair();
+    lane(&p);
+    assert_ok(&init(&p.b, "other", &p.child, &[]));
+    let lost = pointer(&p.b, &p.child, "other");
+    p.s3.remove(&lost);
+    let path = p.b.home.join(".koto/sessions/lane/koto-lane.state.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (header, events) = text.split_once('\n').unwrap();
+    let mut header: Value = serde_json::from_str(header).unwrap();
+    header["origin"]["store"]["bucket"] = "another-bucket".into();
+    std::fs::write(&path, format!("{header}\n{events}")).unwrap();
+
+    p.s3.clear_requests();
+    let out = p.b.run_env(
+        &[("KOTO_ANCHOR", &p.child), ALWAYS],
+        &["--allow-store-mismatch", "next", "lane", "--no-cleanup"],
+    );
+    assert_ok(&out);
+    assert_eq!(out.json()["store"]["exception"], "store_mismatch");
+    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
+    assert_ok(&tick(&p.b, "other", &p.child, &[]));
+    assert!(p.s3.object(&lost).is_some());
+}
+
+/// A pointer written again keeps the time its session was first held: from
+/// this home's copy of the pointer, and without one from the held-by link.
+#[test]
+fn a_pointer_written_again_keeps_its_first_time() {
+    let p = pair();
+    lane(&p);
+    let key = pointer(&p.b, &p.child, "lane");
+    let sessions = p.b.home.join(".koto/sessions");
+    let kept = sessions.join(&p.child).join("ctx/koto/holds/lane");
+    let link = sessions.join("lane/ctx/koto/links/held-by").join(&p.child);
+    let date = |path: &PathBuf, at: &str| {
+        let mut body: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        body["at"] = at.into();
+        std::fs::write(path, body.to_string()).unwrap();
+    };
+    date(&kept, "2026-01-01T10:00:00Z");
+    date(&link, "2026-01-02T10:00:00Z");
+    p.s3.put(&key, &std::fs::read(&kept).unwrap());
+    let first_held = || {
+        let read = p.b.ok(&[
+            "session",
+            "workflows",
+            "--harness-session",
+            "child",
+            "--json",
+        ]);
+        read["workflows"][0]["first_held_at"].clone()
+    };
+    assert_eq!(first_held(), "2026-01-01T10:00:00Z");
+
+    p.s3.remove(&key);
+    assert_ok(&tick(&p.b, "lane", &p.child, &[ALWAYS]));
+    assert_eq!(first_held(), "2026-01-01T10:00:00Z");
+
+    p.s3.remove(&key);
+    std::fs::remove_file(&kept).unwrap();
+    assert_ok(&tick(&p.b, "lane", &p.child, &[ALWAYS]));
+    assert_eq!(first_held(), "2026-01-02T10:00:00Z");
+}

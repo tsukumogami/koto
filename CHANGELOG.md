@@ -1053,8 +1053,9 @@ to `0.9.x`).
   with all it holds. And a session's holds pointer that the bucket refused, or
   lost later, was not written again. `koto next` under an anchor and
   `koto session anchor open` now compare the sessions the anchor holds in this
-  home with the pointers in the bucket and write the missing ones, and
-  `koto init` names a refused one in its JSON as `pointer_owed`. After the
+  home with the pointers in the bucket and write the missing ones, those of
+  the closed anchors before it included, and `koto init` names a refused one
+  in its JSON as `pointer_owed`. Under `--offline` nothing is compared. After the
   update, old questions that are still open can show up at the top all at once.
   A home where koto no longer runs writes no pointer; the guide says how to
   check there.
