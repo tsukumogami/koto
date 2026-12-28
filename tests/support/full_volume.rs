@@ -60,7 +60,10 @@ const HFS: Format = Format {
 /// says so. macOS has no `timeout` command, but it has Perl. macOS can still
 /// complete an attach after its `hdiutil` was ended. So the clean-up waits a
 /// little after a failure and then asks `hdiutil info` whether the image is
-/// attached. Without an answer the image counts as attached.
+/// attached. Without an answer the image counts as attached. It asks before
+/// every detach, because the device of an image that is gone may already
+/// belong to another one. The answer goes to a file, not a pipe, which an
+/// `hdiutil` that can't be killed would hold open.
 ///
 /// What the test hears is said with `/bin/echo`. Once the test was killed,
 /// nobody reads the pipe, and the shell's own `echo` would keep the word it
@@ -88,10 +91,10 @@ limited() {
   ' "$@"
 }
 attached() {
-  info=$(limited 30 hdiutil info) || { echo "$mnt"; return; }
-  echo "$info" | awk -v image="$dir/image.dmg" '
+  limited 30 hdiutil info > "$dir/info" || { echo "$mnt"; return; }
+  awk -v image="$dir/image.dmg" '
     /^image-path/ { ours = index($0, image) }
-    ours && /^\/dev\/disk/ { print $1; exit }'
+    ours && /^\/dev\/disk/ { print $1; exit }' "$dir/info"
 }
 limited 60 hdiutil create "$@" -volname koto-full "$dir/image.dmg" &&
   mkdir "$mnt" &&
@@ -104,8 +107,10 @@ cat > /dev/null
 for try in 1 2 3; do
   disk=$(attached)
   [ -z "$disk" ] && break
-  limited 30 hdiutil detach "$disk" ||
-    { sleep 1; limited 30 hdiutil detach -force "$disk"; }
+  limited 30 hdiutil detach "$disk" && continue
+  sleep 1
+  disk=$(attached)
+  [ -z "$disk" ] || limited 30 hdiutil detach -force "$disk"
 done
 if [ -z "$(attached)" ] && rm -rf "$dir"; then /bin/echo gone; else /bin/echo left; fi
 "#;
