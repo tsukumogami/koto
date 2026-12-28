@@ -559,6 +559,12 @@ breaks, stays as it is. In a stream over 64KB koto may not see the end, and then
 too. `capture_stdout_as` refuses a stream koto stopped waiting for. To avoid the wait and the mark,
 send the output of anything you leave running to a file or `/dev/null`.
 
+When the command of a background action exits, koto ends the processes it left behind that it can
+stop, so what they were still writing may be incomplete, and the output isn't marked for it. If a
+process still held stdout or stderr open when the command exited, koto masks the start of a known
+credential at the end of that stream in the same way. It can't tell whether the text was complete,
+so when it masks something in stdout, `capture_stdout_as` fails as `redacted` either way.
+
 On a **successful** run with no `capture_stdout_as`, that log entry is where the output ends. The
 agent never sees it, and no state can read it. If the point of running the command was its
 output, you want Part 3.

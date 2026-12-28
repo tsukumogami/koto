@@ -473,8 +473,9 @@ byte read; an Aho-Corasick automaton finds all overlapping matches, which merge
 into spans; each span becomes one marker; output is emitted by raw offset up to
 `limit`, with a span that starts before `limit` emitted whole; a final cut at
 `limit` backs off to the start of any marker it would split and to a character
-boundary. When the stream may end mid-value, because koto killed the process
-(timeout, wait failure) or stopped waiting for the stream, and the reader kept
+boundary. When the stream may end mid-value, because koto killed the command
+(timeout, wait failure) or stopped waiting for the stream, or because a process
+still held the stream when a background command exited, and the reader kept
 everything the stream carried, a trailing suffix of 8 or more bytes that is a
 prefix of a known value is masked too, and so is one right before the closing
 line breaks. (The condition is on what the
@@ -900,9 +901,10 @@ marker as an equality test.
 **Fragments at cuts.** Every cut (64 KiB, 4 KiB, the 500-character fold, the
 per-field finding caps) runs after redaction and never splits a marker, and
 lookahead retention means a value that starts before the capture bound is seen
-whole. A stream may stop anywhere when koto killed the process or stopped
-waiting for the stream. When such a text ends in the first 8 or more bytes of a
-known value, with or without line breaks after them, koto masks those bytes. A
+whole. A stream may stop anywhere when koto killed the command or stopped
+waiting for the stream, or when a process still held the stream when a
+background command exited. When such a text ends in the first 8 or more bytes of
+a known value, with or without line breaks after them, koto masks those bytes. A
 shorter piece, or one followed by anything other than line breaks, stays as it
 is. So does one whose closing line breaks run past what the reader kept, and
 one that has 8 bytes only with a line break of its own, when another follows.
