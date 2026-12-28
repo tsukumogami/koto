@@ -49,7 +49,10 @@ pub enum AnchorCommand {
     /// them are there. It does so at most every 10 minutes once that was
     /// complete, and not under `--offline`. It takes 5 seconds at most, plus
     /// up to 10 to look up an anchor that records no workspace prefix. One
-    /// that fails warns on stderr.
+    /// that fails warns on stderr. The exit code stays 0, unless this is the
+    /// first write to learn that the bucket's version floor was raised above
+    /// this koto or can't be read: the open then exits 3 with its answer
+    /// already printed.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
@@ -271,8 +274,10 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     println!("prefix={prefix}");
                 }
             }
-            // The open is done and printed. Its exit code is settled here
-            // too, so a repair that fails changes neither.
+            // The open is done and printed. Uploads it still owes settle its
+            // exit code here, so a repair that fails changes neither, but
+            // for a refusal by the bucket's version floor: the check after
+            // the command sees one that a repair is the first to meet.
             if let Some(code) = super::write_contract::after_run() {
                 crate::exit::exit(code);
             }

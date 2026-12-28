@@ -30,10 +30,12 @@
 //! open that ended early leaves none out, and neither does one made by a
 //! koto that kept no list.
 //!
-//! One anchor whose comparison fails doesn't keep the others from theirs.
-//! The caller prints one line about all of them on stderr ([`Unsettled`]) and
-//! goes on. All of it ends [`TIME_LIMIT`] after it began, and what is still
-//! missing then is written by the next ones.
+//! One anchor whose comparison fails doesn't stop those after it, as long as
+//! time is left. The order is the same each time, so while failing ones use
+//! the time up, the closed anchors behind them wait. The caller prints one
+//! line about the failed ones on stderr ([`Unsettled`]) and goes on. All of
+//! it ends [`TIME_LIMIT`] after it began, and what is still missing then is
+//! written by the next ones.
 //!
 //! It fails a command in one case: its writes ask for the bucket's version
 //! floor like any other, so it can be the first to learn that the floor was

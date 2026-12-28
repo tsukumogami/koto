@@ -82,13 +82,9 @@ struct CutOff {
 impl std::fmt::Display for CutOff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.sent {
-            write!(f, "{} had no answer by the command's deadline", self.what)
+            write!(f, "{} had no answer in the time koto waits", self.what)
         } else {
-            write!(
-                f,
-                "{} wasn't sent: the command's deadline had passed",
-                self.what
-            )
+            write!(f, "{} wasn't sent: the time for it had passed", self.what)
         }
     }
 }
@@ -105,8 +101,11 @@ fn cut_off(method: &str, key: &str, sent: bool) -> S3Error {
     ))
 }
 
-/// Whether the handle's end time ([`GatedBucket::end_requests_at`]) is why
-/// a request failed. Asking again can't help: no later request is started.
+/// Whether the handle's end time is why a request failed. Asking again on
+/// that handle can't help, since it starts no later request. After
+/// [`GatedBucket::end_requests_at`] that holds for the whole command. After
+/// [`GatedBucket::ending_at`] it holds for the copy alone, and the handle it
+/// was made from can ask again.
 pub(crate) fn is_cut_off(e: &S3Error) -> bool {
     match e {
         S3Error::Io(io) => io.get_ref().is_some_and(|inner| inner.is::<CutOff>()),
