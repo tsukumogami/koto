@@ -904,7 +904,8 @@ mod tests {
                 "This koto home's id was copied from another machine, or this machine's identifier \
                  changed. ",
             ),
-            // One step settles this one without an identifier too.
+            // When the log names this machine, one step settles it without an
+            // identifier too.
             (
                 doubt(Doubt::Replaced, Ticks, true),
                 &unchecked,
