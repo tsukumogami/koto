@@ -1091,7 +1091,10 @@ to `0.9.x`).
   `koto init --supersede` still refuse a bucket copy that ends in one
   ([koto#1423](https://github.com/tsukumogami/koto/issues/1423)). Update
   every host that shares a bucket at about the same time: an older koto
-  skips the two new events but gives a session no protection for them.
+  skips the two new events but gives a session no protection for them. While
+  one of your machines still runs an older koto, its last `koto next` can
+  remove a session whose lost line nobody has seen yet; use `--no-cleanup`
+  there until it's updated.
 - **A restarted session records the machine it was restarted on
   ([koto#1457](https://github.com/tsukumogami/koto/issues/1457)).** A session
   started by `koto session replace <name> --restart` recorded no machine name,
