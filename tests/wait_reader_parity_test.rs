@@ -27,16 +27,17 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use koto_session_reader::engine::persistence::read_events;
-use koto_session_reader::engine::types::EventPayload;
+use koto_session_reader::engine::types::{Event, EventPayload};
 use koto_session_reader::waits::{self, Lookups, OpenNeed, SessionStanding};
 use serde_json::{json, Value};
 use wait_store::Store;
 
-/// A reader program's answers, from the store directory and the needs the
-/// test knows are open.
+/// A reader program's answers, from the store directory, the needs the test
+/// knows are open and the logs of the run's earlier members.
 struct ReaderLookups<'s> {
     sessions: &'s Path,
     open: Vec<OpenNeed>,
+    earlier: Vec<Option<Vec<Event>>>,
 }
 
 impl Lookups for ReaderLookups<'_> {
@@ -77,19 +78,27 @@ impl Lookups for ReaderLookups<'_> {
     fn open_needs(&self) -> Option<Vec<OpenNeed>> {
         Some(self.open.clone())
     }
+
+    fn earlier_logs(&self) -> &[Option<Vec<Event>>] {
+        &self.earlier
+    }
 }
 
-/// `wait show wf` with `extra` arguments, and the time right after it ran.
-fn command_read(store: &Store, extra: &[&str]) -> (Value, SystemTime) {
-    let mut args = vec!["wait", "show", "wf", "--format", "v1"];
+/// `wait show <name>` with `extra` arguments, and the time right after it
+/// ran.
+fn command_read(store: &Store, name: &str, extra: &[&str]) -> (Value, SystemTime) {
+    let mut args = vec!["wait", "show", name, "--format", "v1"];
     args.extend_from_slice(extra);
     let read = store.run(&args);
     (read, SystemTime::now())
 }
 
-/// `waits::read` over `wf`'s log as the reader crate parses it.
-fn reader_read(store: &Store, open: &[String], now: SystemTime) -> waits::WaitRead {
-    let (_, events) = read_events(&store.state_file("wf")).unwrap();
+/// `waits::read` over the log of the last of `run`, a run's members oldest
+/// first, as the reader crate parses it.
+fn reader_read(store: &Store, run: &[&str], open: &[String], now: SystemTime) -> waits::WaitRead {
+    let (name, earlier) = run.split_last().unwrap();
+    let log = |member: &str| read_events(&store.state_file(member)).map(|(_, events)| events);
+    let events = log(name).unwrap();
     let sessions = store.sessions();
     let lookups = ReaderLookups {
         sessions: &sessions,
@@ -100,14 +109,20 @@ fn reader_read(store: &Store, open: &[String], now: SystemTime) -> waits::WaitRe
                 need_kind: "ask".to_string(),
             })
             .collect(),
+        earlier: earlier.iter().map(|member| log(member).ok()).collect(),
     };
-    waits::read("wf", &events, &lookups, now).expect("the lookups list the open needs")
+    waits::read(name, &events, &lookups, now).expect("the lookups list the open needs")
 }
 
 /// The command's read of `wf` and the reader crate's are equal.
 fn assert_parity(store: &Store, open: &[String]) -> Value {
-    let (command, now) = command_read(store, &[]);
-    let reader = serde_json::to_value(reader_read(store, open, now)).unwrap();
+    assert_run_parity(store, &["wf"], open)
+}
+
+/// [`assert_parity`] for the last of `run`, a run's members oldest first.
+fn assert_run_parity(store: &Store, run: &[&str], open: &[String]) -> Value {
+    let (command, now) = command_read(store, run.last().unwrap(), &[]);
+    let reader = serde_json::to_value(reader_read(store, run, open, now)).unwrap();
     assert_eq!(reader, command, "reader crate (left) and command (right)");
     command
 }
@@ -166,9 +181,28 @@ fn an_open_blocking_need_reads_the_same_with_and_without_dialog_text() {
     assert_eq!(r["reason"], "koto");
 
     let text = format!("Which queue? [need {need}]");
-    let (command, now) = command_read(&store, &["--dialog-text", &text]);
-    let mut reader = reader_read(&store, &open, now);
+    let (command, now) = command_read(&store, "wf", &["--dialog-text", &text]);
+    let mut reader = reader_read(&store, &["wf"], &open, now);
     reader.dialog_need = Some(waits::dialog_need(&reader.needs, &text));
     assert_eq!(serde_json::to_value(reader).unwrap(), command);
     assert_eq!(command["dialog_need"], json!(need));
+}
+
+/// The question and the wait that marked it are in the earlier member's log,
+/// which the reader gives through `Lookups::earlier_logs`.
+#[test]
+fn a_continued_run_reads_its_earlier_members_blocking_need_the_same() {
+    let store = Store::new();
+    store.init("wf");
+    let need = store.raise_typed("wf");
+    store.set("wf", &json!([{"kind": "need", "needs": [need]}]), None);
+    // `--supersede` takes no template from stdin.
+    std::fs::write(store.root.join("wf.md"), wait_store::DEFINITION).unwrap();
+    let next = ["init", "wf-r2", "--continues", "wf", "--supersede"];
+    let args = [&next[..], &["--template", "wf.md"]].concat();
+    store.output(store.koto(), &args, 0);
+    let r = assert_run_parity(&store, &["wf", "wf-r2"], std::slice::from_ref(&need));
+    assert_eq!(r["session"], "wf-r2", "{r}");
+    assert_eq!(r["needs"][0]["identity"], json!(need), "{r}");
+    assert_eq!(r["needs"][0]["blocking"], true, "{r}");
 }

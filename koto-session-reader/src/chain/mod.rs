@@ -1075,8 +1075,10 @@ fn read_workflows(
     workflows.sort_by(|(a, x), (b, y)| (a, &x.name).cmp(&(b, &y.name)));
     let workflows: Vec<WorkflowEntry> = workflows.into_iter().map(|(_, w)| w).collect();
 
-    // Named before an old anchor, which stays as it is: an unfinished line is
-    // the one of the two that a command puts right.
+    // Named before an old anchor, since it says that something recorded is
+    // missing from the entries, and an old anchor only that something may be.
+    // An unfinished line is cut by the next write; a finished one that can't
+    // be read gives the same stop, and no command puts that right.
     if truncated && matches!(stop, None | Some(Stop::PointersPredateRecord)) {
         stop = Some(Stop::TruncatedTail);
     }

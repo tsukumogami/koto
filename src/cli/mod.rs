@@ -400,7 +400,9 @@ pub enum Command {
         /// Also remove the session from disk after cancelling. Without
         /// this flag, cancel leaves the state file in place so the
         /// history stays auditable; the name cannot be reused for a
-        /// fresh init until `koto session cleanup` runs.
+        /// fresh init until `koto session cleanup` runs. Leave it out for
+        /// a batch child: once its session is gone, the parent reports it
+        /// as missing and waits for it.
         #[arg(long)]
         cleanup: bool,
     },
@@ -4129,14 +4131,19 @@ fn run_command(app: App) -> Result<()> {
                     // The answer names an uncut line and an unreadable log
                     // by itself, so a push that failed too is the failure it
                     // reports.
+                    let kept_by = cut.as_ref().err().and_then(write_contract::local_reason);
                     let stays = cut
                         .as_ref()
                         .err()
                         .filter(|e| {
                             not_compared.is_some()
+                                || kept_by.is_some()
                                 || e.is::<crate::engine::persistence::LogNotRead>()
                         })
-                        .map(|e| e.to_string());
+                        .map(|e| match crate::engine::persistence::state_log_busy(e) {
+                            Some(busy) => format!("the log's unfinished line stays: {busy}"),
+                            None => e.to_string(),
+                        });
                     let failed = was_open
                         .as_ref()
                         .err()
@@ -4144,7 +4151,7 @@ fn run_command(app: App) -> Result<()> {
                         .or(settled.as_ref().err());
                     if !left.is_empty() {
                         let tail = match (&cut, stays) {
-                            (_, Some(why)) => write_contract::Tail::Stays(why),
+                            (_, Some(why)) => write_contract::Tail::Stays(why, kept_by),
                             (Ok(Some(cut)), _) => write_contract::Tail::Cut(*cut),
                             _ => write_contract::Tail::Whole,
                         };
@@ -8096,6 +8103,8 @@ fn handle_next(
     }
     let lost = crate::session::lost_piece::unseen(&events);
     crate::session::lost_piece::warn(&name, &lost, own_cut);
+    let own = lost.iter().find(|piece| Some(piece.after_seq) == own_cut);
+    crate::session::lost_piece::note_own_cut(own.copied());
 
     if events.is_empty() {
         let ne = NextError {
@@ -11102,24 +11111,13 @@ fn handle_next(
             // Issue #14: attach `reserved_actions` when the scheduler's
             // gate vocabulary signals retryable children. The list is
             // the set of short task names whose current outcome is
-            // failure, skipped, or spawn_failed — exactly the subset
-            // R10 accepts for retry.
+            // failure, skipped, or spawn_failed, less those a cancelled
+            // child keeps from a retry.
             let retryable_children: Vec<String> = match &scheduler_outcome {
                 Some(crate::cli::batch::SchedulerOutcome::Scheduled {
                     materialized_children,
                     ..
-                }) => materialized_children
-                    .iter()
-                    .filter(|mc| {
-                        matches!(
-                            mc.outcome,
-                            crate::cli::batch::TaskOutcome::Failure
-                                | crate::cli::batch::TaskOutcome::Skipped
-                                | crate::cli::batch::TaskOutcome::SpawnFailed
-                        )
-                    })
-                    .map(|mc| mc.task.clone())
-                    .collect(),
+                }) => crate::cli::batch::retryable_children(materialized_children),
                 // koto#277: the scheduler didn't run here, because the tick
                 // stopped outside a batching state -- typically one that
                 // left the batching state as the batch completed. A state

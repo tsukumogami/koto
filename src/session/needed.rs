@@ -17,7 +17,8 @@
 //! until `koto next` on it has shown the piece
 //! ([`crate::session::lost_piece`]): the write that is gone may be one
 //! somebody counts on. A replaced or superseded session doesn't, since its
-//! successor carries the mark, and neither does one the bucket says was
+//! successor carries the mark or the command that opened a successor
+//! starting afresh has shown it. Neither does one the bucket says was
 //! imported into another workspace, since `koto next` refuses it here.
 //!
 //! Anything that can't be judged keeps the path: a session under it whose

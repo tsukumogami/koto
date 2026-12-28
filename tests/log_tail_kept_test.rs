@@ -126,6 +126,9 @@ fn a_waiting_writers_event_survives_the_cut() {
         .iter()
         .map(|key| s.spawn(&["context", "add", "s", key, "--from-file", "note.txt"]))
         .collect();
+    // Long enough for both to be in their wait. Nothing tells this test that
+    // they are: a process that starts later than this doesn't wait, and the
+    // test passes without having checked a waiter.
     std::thread::sleep(Duration::from_millis(500));
     drop(held);
     for child in waiting {
@@ -367,6 +370,90 @@ fn a_tick_that_meets_a_conflict_shows_the_cut_it_lifts() {
     assert_eq!(object["applied"], true, "{object}");
     assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1, "{object}");
     assert_eq!(shown(&object), [last], "{object}");
+}
+
+/// Another machine wrote an event, and this one's last look at the bucket is
+/// too recent to be repeated: the tick cuts, and only then meets the conflict.
+/// The evidence isn't in the log and the cut is, so the answer says both, and
+/// the mark still stands for the next tick to show.
+#[test]
+fn a_tick_that_meets_a_conflict_after_its_cut_names_the_cut() {
+    const WINDOW: &[(&str, &str)] = &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "300")];
+    let s = Session::new(true);
+    let out = s.koto_env(&["status", "s"], WINDOW);
+    assert!(out.status.success(), "{}", describe(&out));
+    let whole = s.log();
+    let last = seq_of_last(&whole);
+    let other = s.f.other_host("b");
+    let out = s.f.koto_on(&other, ADD, &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    s.end_in(HALF);
+
+    let out = s.koto_env(&["next", "s", "--with-data", GO], WINDOW);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["code"], "session_conflict", "{object}");
+    assert_eq!(object["applied"], false, "{object}");
+    assert_eq!(shown(&object), [last], "{object}");
+    assert_eq!(object["tail_cut"]["bytes"], HALF.len(), "{object}");
+    let error = object["error"].as_str().unwrap();
+    assert!(!error.contains("changed nothing"), "{error}");
+    assert!(error.contains("cut an unfinished line"), "{error}");
+    assert!(error.contains("evidence"), "{error}");
+
+    let log = s.log();
+    assert!(log.starts_with(&whole), "{}", describe(&out));
+    assert_eq!(lines(&log).len(), lines(&whole).len() + 1, "{object}");
+    assert_eq!(of_type(&log, "log_tail_cut").len(), 1, "{object}");
+}
+
+/// The other commands that write meet that conflict too. One that says it
+/// changed nothing has left the log as it was, unfinished line included.
+#[test]
+fn a_command_that_changed_nothing_left_the_log_as_it_was() {
+    const WINDOW: &[(&str, &str)] = &[("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "300")];
+    let decision = r#"{"choice":"a","rationale":"b"}"#;
+    let mut unchanged = 0;
+    for args in [
+        ADD,
+        &["decisions", "record", "s", "--with-data", decision],
+        &[
+            "overrides",
+            "record",
+            "s",
+            "--gate",
+            "ci",
+            "--rationale",
+            "r",
+            "--by",
+            "session",
+        ],
+        &["rewind", "s"],
+        &["cancel", "s"],
+    ] {
+        let s = Session::new(true);
+        if args[0] == "rewind" {
+            s.ok(&["next", "s", "--with-data", GO, "--no-cleanup"]);
+        }
+        let out = s.koto_env(&["status", "s"], WINDOW);
+        assert!(out.status.success(), "{}", describe(&out));
+        let other = s.f.other_host("b");
+        let out = s.f.koto_on(&other, ADD, &[]);
+        assert!(out.status.success(), "{}", describe(&out));
+        s.end_in(HALF);
+        let torn = s.log();
+
+        let out = s.koto_env(args, WINDOW);
+        assert_eq!(out.status.code(), Some(3), "{args:?} {}", describe(&out));
+        let object = only_object(&out);
+        assert_eq!(object["code"], "session_conflict", "{args:?} {object}");
+        let error = object["error"].as_str().unwrap();
+        let says_so = error.contains("changed nothing");
+        assert_eq!(object["applied"], !says_so, "{args:?} {object}");
+        assert_eq!(s.log() == torn, says_so, "{args:?} {}", describe(&out));
+        unchanged += usize::from(says_so);
+    }
+    assert!(unchanged > 0);
 }
 
 /// The session was imported elsewhere while the tick ran, so the bucket

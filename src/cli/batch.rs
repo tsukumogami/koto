@@ -179,6 +179,11 @@ pub struct MaterializedChild {
     /// when nothing kept the child on this tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The child was cancelled ([`child_is_cancelled`]), so its `failure`
+    /// can't be retried. Only [`retryable_children`] reads it; the gate's
+    /// entry is what tells a caller why the child failed.
+    #[serde(skip)]
+    pub cancelled: bool,
 }
 
 /// Role a [`MaterializedChild`] plays in the batch.
@@ -1132,7 +1137,10 @@ pub fn run_batch_scheduler_with(
             // answer. It then stays Running, so the tasks behind it stay
             // blocked, and nothing about it is stored: the next tick asks
             // again. A stale skip marker isn't asked about: kept, it would
-            // count as skipped while its task still has to run.
+            // count as skipped while its task still has to run. A log that is
+            // missing a piece doesn't keep the child either: only a `koto next`
+            // on it could show the piece, and this child isn't to go on. The
+            // removal says on stderr what was missing.
             let mut missing = Vec::new();
             if matches!(target, RespawnTarget::SkipMarker) {
                 if let Some(why) = kept_for(backend, &child_name) {
@@ -1247,6 +1255,7 @@ pub fn run_batch_scheduler_with(
         // Re-read the child's events once: we need the derived state
         // AND the compiled-template coordinator probe.
         let freshly_spawned = spawned_this_tick.iter().any(|n| n == &name);
+        let mut cancelled = false;
         let (state, child_role, subbatch_status) = if freshly_spawned {
             match backend.read_events(&name) {
                 Ok((_, evts)) => {
@@ -1277,6 +1286,7 @@ pub fn run_batch_scheduler_with(
             };
             match read {
                 Ok(evts) => {
+                    cancelled = child_is_cancelled(&evts);
                     let role = detect_child_role(&evts)
                         .or_else(|| sticky_coordinators.get(&name).copied());
                     let summary = if matches!(role, Some(ChildRole::Coordinator)) {
@@ -1339,6 +1349,7 @@ pub fn run_batch_scheduler_with(
             role: child_role,
             subbatch_status,
             kept: kept.remove(task.name.as_str()),
+            cancelled,
         });
     }
 
@@ -2518,13 +2529,41 @@ fn extract_tasks(events: &[Event], state: &str, field: &str) -> Option<Vec<TaskE
     None
 }
 
+/// Whether a child's run was ended by `koto cancel`, so it counts as failed
+/// although its state isn't a terminal one (koto#1380). `koto next` refuses a
+/// session with a cancel in its log, also after a rewind, so a cancel
+/// anywhere in the log counts.
+///
+/// Two cancels don't: one that names a successor (`replaced_by`), which an
+/// older koto wrote when a run was replaced, since the work goes on in the
+/// successor and the tasks behind the child mustn't be skipped, and one on a
+/// child that has recorded a result for its current arrival and so had
+/// already finished.
+pub(crate) fn child_is_cancelled(events: &[Event]) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e.payload,
+            EventPayload::WorkflowCancelled {
+                replaced_by: None,
+                ..
+            }
+        )
+    }) && crate::engine::terminal_result::recorded_result_for_current_arrival(events).is_none()
+}
+
 /// Read back the terminal / failure / skipped_marker flags for a
 /// child's current state. The child's compiled template lives under
 /// the path recorded on its `WorkflowInitialized` event.
+///
+/// A cancelled child ([`child_is_cancelled`]) is terminal and failed
+/// whatever its state, which its log says without the template.
 pub(crate) fn child_state_flags(
     events: &[Event],
     current_state: &str,
 ) -> Option<(bool, bool, bool)> {
+    if child_is_cancelled(events) {
+        return Some((true, true, false));
+    }
     let template_path = crate::engine::persistence::recorded_template_path(events)?;
     let bytes = std::fs::read(&template_path).ok()?;
     let compiled: CompiledTemplate = serde_json::from_slice(&bytes).ok()?;
@@ -2669,6 +2708,9 @@ pub(crate) fn build_existing_children_snapshot(
 
 // --------- children-complete gate output -----------------------------
 
+/// The `reason` and the `reason_source` of a cancelled child's gate entry.
+const CANCELLED_REASON: &str = "cancelled";
+
 /// Per-child entry in the extended `children-complete` gate output.
 ///
 /// Carries the outcome enum, derived attribution fields, and
@@ -2682,19 +2724,21 @@ pub struct ChildGateEntry {
     /// Current state of the child on disk, or empty when the task has
     /// not yet been spawned.
     pub state: String,
-    /// True when the child's current state is terminal.
+    /// True when the child's current state is terminal, or the child was
+    /// cancelled.
     pub complete: bool,
     /// Per-child outcome. Matches [`TaskOutcome`] serialization: one of
     /// `success | failure | skipped | pending | blocked | spawn_failed`.
     pub outcome: TaskOutcome,
     /// Name of the failure state a failed child ended in. Omitted for
-    /// non-failed outcomes.
+    /// non-failed outcomes, and for a cancelled child, which ended in none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_mode: Option<String>,
     /// Why a failed child failed: the `failure_reason` recorded with the
     /// child's result on its terminal tick (see
     /// [`crate::engine::terminal_result::failure_reason_for_current_run`]),
-    /// or else its state name, with `reason_source` saying which. It is the field `koto status` has
+    /// or else its state name, with `reason_source` saying which. For a
+    /// cancelled child it is `cancelled`. It is the field `koto status` has
     /// always shown for a failed task, so the gate output,
     /// `batch_final_view` and the status batch view share one shape.
     /// Omitted for non-failed outcomes. A view frozen before this field
@@ -2716,8 +2760,8 @@ pub struct ChildGateEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_because_chain: Vec<String>,
     /// Source of the failure/skip `reason` projection. One of
-    /// `failure_reason | state_name | skipped | not_spawned`. Omitted
-    /// for successful or non-terminal children.
+    /// `failure_reason | state_name | cancelled | skipped | not_spawned`.
+    /// Omitted for successful or non-terminal children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_source: Option<String>,
     /// The child's auto-promoted result, inlined at the converge point
@@ -3099,6 +3143,9 @@ pub(crate) fn build_children_complete_output_classified(
     // arrival's result (koto#278), keyed like `result_by_session` and read
     // under the same rule; see the inlining loop below.
     let mut failure_reason_by_session: HashMap<String, String> = HashMap::new();
+    // The on-disk children that were cancelled, by session name. Such a child
+    // never records a result, and its state isn't why it failed.
+    let mut cancelled_sessions: HashSet<String> = HashSet::new();
     // The children to read: a batch parent whose log holds the child list
     // reads its registered children of the current epoch by name, each
     // checked against its registered id (DESIGN-parent-child-list.md); any
@@ -3158,6 +3205,9 @@ pub(crate) fn build_children_complete_output_classified(
         let flags = child_flags(&child_id, &child_events, &current);
         if flags.is_some() {
             own_log_authoritative.insert(child_id.clone());
+        }
+        if child_is_cancelled(&child_events) {
+            cancelled_sessions.insert(child_id.clone());
         }
         let (terminal, failure, skipped_marker) = flags.unwrap_or((false, false, false));
         if let Some(reason) =
@@ -3460,6 +3510,19 @@ pub(crate) fn build_children_complete_output_classified(
                 entry.reason = Some(reason.clone());
                 entry.reason_source = Some("failure_reason".to_string());
             }
+        }
+        // A cancelled child stopped in a state that says nothing about why,
+        // and never records a result. It gets the reason and the result
+        // here, so the gate doesn't wait for one (koto#1380).
+        if cancelled_sessions.contains(&entry.name) {
+            entry.failure_mode = None;
+            entry.reason = Some(CANCELLED_REASON.to_string());
+            entry.reason_source = Some(CANCELLED_REASON.to_string());
+            entry.result = Some(WorkflowResult {
+                status: TerminalOutcome::Failure,
+                summary: format!("cancelled in state '{}'", entry.state),
+                payload: None,
+            });
         }
         // A `Skipped` child with no evidence never produces an
         // auto-promoted result via the dual-source dereference above (it
@@ -4162,6 +4225,48 @@ pub fn state_may_offer_retry(template: &CompiledTemplate, state: &str) -> bool {
     })
 }
 
+/// The short task names a retry is offered for, from what this tick's
+/// scheduler listed: those whose outcome is `failure`, `skipped` or
+/// `spawn_failed`. A cancelled child isn't offered, because `retry_failed`
+/// refuses it, and neither is a child skipped because of one, because its
+/// upstream can't succeed any more.
+pub fn retryable_children(children: &[MaterializedChild]) -> Vec<String> {
+    let mut out_of_reach: HashSet<&str> = children
+        .iter()
+        .filter(|c| c.cancelled)
+        .map(|c| c.task.as_str())
+        .collect();
+    // The list is in submission order, so a dependent can come before what
+    // it waits on: go over it until nothing is added.
+    loop {
+        let before = out_of_reach.len();
+        for c in children {
+            if c.outcome == TaskOutcome::Skipped
+                && c.waits_on
+                    .iter()
+                    .any(|dep| out_of_reach.contains(dep.as_str()))
+            {
+                out_of_reach.insert(c.task.as_str());
+            }
+        }
+        if out_of_reach.len() == before {
+            break;
+        }
+    }
+    children
+        .iter()
+        .filter(|c| outcome_may_be_retried(c.outcome) && !out_of_reach.contains(c.task.as_str()))
+        .map(|c| c.task.clone())
+        .collect()
+}
+
+fn outcome_may_be_retried(outcome: TaskOutcome) -> bool {
+    matches!(
+        outcome,
+        TaskOutcome::Failure | TaskOutcome::Skipped | TaskOutcome::SpawnFailed
+    )
+}
+
 /// The children a parent standing in `state` can retry from there, when the
 /// batch that made them retryable was recorded before the parent reached
 /// `state` (koto#277).
@@ -4173,7 +4278,9 @@ pub fn state_may_offer_retry(template: &CompiledTemplate, state: &str) -> bool {
 /// never runs, so without this its response offered no retry at all.
 ///
 /// Returns the short task names whose outcome in the most recent
-/// `BatchFinalized` view is `failure`, `skipped` or `spawn_failed` and whose
+/// `BatchFinalized` view is `failure`, `skipped` or `spawn_failed`, less the
+/// cancelled ones and those skipped because of one
+/// ([`retryable_children`] says why), and whose
 /// session exists (`child_exists`, given the composed `<parent>.<task>`
 /// name), but only when all of these hold, and an empty list otherwise:
 ///
@@ -4238,13 +4345,22 @@ pub fn retryable_children_after_batch(
     };
     let prefix = format!("{}.", parent_name);
     let task_of_name = crate::cli::child_list::task_of_name(events);
+    let cancelled: HashSet<&str> = view
+        .children
+        .iter()
+        .filter(|c| c.reason_source.as_deref() == Some(CANCELLED_REASON))
+        .map(|c| c.name.as_str())
+        .collect();
     view.children
         .iter()
         .filter(|c| {
-            matches!(
-                c.outcome,
-                TaskOutcome::Failure | TaskOutcome::Skipped | TaskOutcome::SpawnFailed
-            ) && child_exists(&c.name)
+            outcome_may_be_retried(c.outcome)
+                && !cancelled.contains(c.name.as_str())
+                && !c
+                    .skipped_because_chain
+                    .iter()
+                    .any(|up| cancelled.contains(up.as_str()))
+                && child_exists(&c.name)
         })
         .map(|c| match task_of_name.get(&c.name) {
             Some(task) => task.clone(),
@@ -5013,8 +5129,8 @@ mod tests {
 
     #[test]
     fn gate_output_reason_source_vocabulary_complete() {
-        // Each of the four reason_source enum values lands in at least
-        // one per-child entry under the right conditions.
+        // Each of these reason_source values lands in at least one
+        // per-child entry under the right conditions.
         // - failed: state_name
         // - skipped: skipped
         // - spawn_failed: not_spawned
@@ -5023,6 +5139,8 @@ mod tests {
         //   child's recorded result (koto#278), not by the entry builders
         //   this test drives, so only its JSON round-trip is checked here;
         //   tests/batch_failure_reason_test.rs covers it end to end.
+        // - cancelled: cancelled, set in the same place, and covered end
+        //   to end by tests/batch_cancelled_child_test.rs.
         let entry_state_name = ChildGateEntry {
             name: "p.a".to_string(),
             state: "failed".to_string(),
@@ -5170,6 +5288,7 @@ mod tests {
                 role: Some(ChildRole::Worker),
                 subbatch_status: None,
                 kept: None,
+                cancelled: false,
             }],
             errored: vec![],
             warnings: vec![],

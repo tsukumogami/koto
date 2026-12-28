@@ -22,6 +22,7 @@ mod push_fixture;
 use koto::session::owed::{self, OwedClass};
 use log_tail::*;
 use push_fixture::*;
+use serde_json::Value;
 use std::process::Output;
 
 /// A finished line that isn't an event.
@@ -889,8 +890,7 @@ fn a_flush_whose_cut_finds_no_room_owes_nothing_new() {
     for owed_before in [false, true] {
         let s = Session::new(true);
         if owed_before {
-            let dir = Fixture::session_dir_on(&s.f.host, "s");
-            koto::session::owed::mark(&dir, OwedClass::StateLog).unwrap();
+            mark_log_owed(&s);
         }
         s.end_in(HALF);
         let torn = s.log();
@@ -904,6 +904,136 @@ fn a_flush_whose_cut_finds_no_room_owes_nothing_new() {
     }
 }
 
+/// Another koto process holds what the flush needs, so nothing is wrong with
+/// the bucket: the answer says who is in the way and names the same flush.
+#[track_caller]
+fn assert_in_use(out: &Output) -> Value {
+    assert_eq!(out.status.code(), Some(3), "{}", describe(out));
+    let answer = only_object(out);
+    assert_eq!(answer["code"], "push_owed", "{answer}");
+    assert_eq!(answer["reason"], "concurrent_access", "{answer}");
+    assert_eq!(answer["applied"], false, "{answer}");
+    assert_eq!(answer["push_command"], "koto session flush s", "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("another koto process"), "{error}");
+    assert!(!error.contains("reachable"), "{error}");
+    assert!(!error.contains("changed nothing"), "{error}");
+    answer
+}
+
+/// The log is owed and ends in an unfinished line, and another process holds
+/// the log's file or its append lock. The line stays, and so does what is owed
+/// for it.
+#[test]
+fn a_flush_that_finds_the_log_in_use_says_so() {
+    for path in [Session::log_path, Session::lock_path] {
+        let s = Session::new(true);
+        mark_log_owed(&s);
+        s.end_in(HALF);
+        let torn = s.log();
+        let held = hold_exclusive(&path(&s));
+        let out = s.koto(&["session", "flush", "s"]);
+        let answer = assert_in_use(&out);
+        assert!(answer["tail_cut"].is_null(), "{answer}");
+        assert!(answer["error"].as_str().unwrap().contains("log"));
+        assert_same_log(&s.log(), &torn, &describe(&out));
+        assert!(s.log_is_owed(), "{}", describe(&out));
+
+        drop(held);
+        let out = s.ok(&["session", "flush", "s"]);
+        assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+        assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), &describe(&out));
+    }
+}
+
+/// Another process holds the version record. A line cut before the flush got
+/// there is named all the same.
+#[test]
+fn a_flush_that_finds_the_version_record_in_use_says_so() {
+    for tail in [&b""[..], HALF] {
+        let s = Session::new(true);
+        s.f.s3.fail_all(503);
+        assert_eq!(s.koto(ADD).status.code(), Some(3));
+        s.f.s3.clear_faults();
+        s.end_in(tail);
+        let dir = Fixture::session_dir_on(&s.f.host, "s");
+        let held = hold_exclusive(&dir.join("version.lock"));
+        let out = s.koto_env(
+            &["session", "flush", "s"],
+            &[("KOTO_TEST_VERSION_LOCK_WAIT_MS", "300")],
+        );
+        let answer = assert_in_use(&out);
+        if tail.is_empty() {
+            assert!(answer["tail_cut"].is_null(), "{answer}");
+        } else {
+            assert_eq!(answer["tail_cut"]["bytes"], tail.len(), "{answer}");
+        }
+        drop(held);
+        s.ok(&["session", "flush", "s"]);
+    }
+}
+
+/// The bucket's own answer comes first: a push that fails while another
+/// process holds the log is reported as that, with the line beside it.
+#[test]
+fn a_push_that_fails_beside_a_log_in_use_keeps_its_reason() {
+    let s = Session::new(true);
+    mark_log_owed(&s);
+    s.end_in(HALF);
+    let _held = hold_exclusive(&s.log_path());
+    s.f.s3.fail_writes(403);
+    let out = s.koto(&["session", "flush", "s"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let answer = only_object(&out);
+    assert_eq!(answer["reason"], "credentials_rejected", "{answer}");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("unfinished line"), "{error}");
+}
+
+/// The cut fails on this host, with the log owed from before: no room for the
+/// shorter copy, or a directory that takes no new file. The answer names the
+/// cut and the log, and doesn't blame the bucket.
+#[test]
+fn a_flush_whose_cut_fails_here_says_so() {
+    for room in [true, false] {
+        if !room && !permissions_bind() {
+            continue;
+        }
+        let s = Session::new(true);
+        mark_log_owed(&s);
+        s.end_in(HALF);
+        let torn = s.log();
+        let flush = &["session", "flush", "s"];
+        let out = if room {
+            s.koto_with_room(flush, torn.len() as u64 / 2)
+        } else {
+            let dir = Fixture::session_dir_on(&s.f.host, "s");
+            chmod(&dir, 0o500);
+            let out = s.koto(flush);
+            chmod(&dir, 0o700);
+            out
+        };
+        assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+        let answer = only_object(&out);
+        assert_eq!(answer["code"], "push_owed", "{answer}");
+        assert_eq!(answer["reason"], "local_failure", "{answer}");
+        assert_eq!(answer["applied"], false, "{answer}");
+        assert_eq!(answer["push_command"], "koto session flush s", "{answer}");
+        assert!(answer["tail_cut"].is_null(), "{answer}");
+        let error = answer["error"].as_str().unwrap();
+        assert!(error.contains("unfinished line"), "{error}");
+        assert!(error.contains(s.log_path().to_str().unwrap()), "{error}");
+        assert!(!error.contains("reachable"), "{error}");
+        assert_same_log(&s.log(), &torn, &describe(&out));
+        assert!(s.log_is_owed(), "{}", describe(&out));
+    }
+}
+
+fn mark_log_owed(s: &Session) {
+    let dir = Fixture::session_dir_on(&s.f.host, "s");
+    koto::session::owed::mark(&dir, OwedClass::StateLog).unwrap();
+}
+
 /// Whether permissions bind this process: root reads everything, so it can't
 /// have a log it may not read.
 fn permissions_bind() -> bool {
@@ -911,9 +1041,13 @@ fn permissions_bind() -> bool {
     unsafe { libc::geteuid() != 0 }
 }
 
-fn chmod_log(s: &Session, mode: u32) {
+fn chmod(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(s.log_path(), PermissionsExt::from_mode(mode)).unwrap();
+    std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+}
+
+fn chmod_log(s: &Session, mode: u32) {
+    chmod(&s.log_path(), mode);
 }
 
 /// A log that can't be read may end in anything, so a flush doesn't answer

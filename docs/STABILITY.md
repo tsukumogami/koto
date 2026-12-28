@@ -576,11 +576,11 @@ the budget stops with `request_budget`.
 
 ## Home wake file
 
-koto appends one line to `_changes.jsonl` after each change to a step or a
-session on this host. A program that follows many sessions can watch that one
-file instead of running koto's reads on a timer. A line only says where to
-look again: it never says what the change was, and every answer still comes
-from koto's own reads.
+koto appends one line to `_changes.jsonl` after each change to a step, a
+session or a question on this host. A program that follows many sessions can
+watch that one file instead of running koto's reads on a timer. A line only
+says where to look again: it never says what the change was, and every answer
+still comes from koto's own reads.
 
 ### Finding the file
 
@@ -603,15 +603,16 @@ One JSON object, ended by a newline:
 
 | Field | Meaning |
 |-------|---------|
-| `kind` | `step`: the session took a step forward, by `--to` or back, or was cancelled. `session`: it was made, linked, unlinked or moved in the tree, or it's an anchor that closed |
-| `session` | The session the change happened in, by `name` and `id` |
+| `kind` | `step`: the session took a step forward, by `--to` or back, or was cancelled. `session`: it was made, linked, unlinked or moved in the tree, or it's an anchor that closed. `question`: a question it raised changed, or a copy of one arrived in it |
+| `session` | The session the change happened in, by `name` and `id`. On a `question` line, the session that raised the question or got the copy, whoever acted. No `id` means koto doesn't know it here |
 | `parent` | On a `session` line, the session it was linked to or moved under, by `name` |
 | `old_parent` | On a `session` line, the session it was unlinked from or moved away from, by `name` |
+| `from`, `to` | On a `question` line, the sessions the question was passed from and to, by `name`. On a line for a copy, `from` alone: the session that handed the copy on, which is the one it was carried up from or the one a successor replaced |
 | `token` | Makes every line different from every other. It has no other meaning |
 
-`parent` and `old_parent` give a name and no `id`, since koto can't always tell
-which session of that name is meant: it can be in another workspace, or a new
-session can have taken the name.
+`parent`, `old_parent`, `from` and `to` give a name and no `id`, since koto
+can't always tell which session of that name is meant: it can be in another
+workspace, or a new session can have taken the name.
 
 Any link counts except the ones that record a wait or a close
 (`koto/links/waited-by/`, `koto/links/closes/`), and so does the parent that
@@ -619,10 +620,90 @@ Any link counts except the ones that record a wait or a close
 the session has none: a child that a batch makes gets a line of its own, but
 none that names its parent. One command can write several lines.
 
+A `question` line follows every change to a question, except those listed under
+"What a reader may not rely on" below: raised, its content stored, answered,
+withdrawn, settled, passed on, carried, or one of these taken back, and each
+copy of these that another session gets: the one above the session that recorded
+the change, or a successor. The kind is the same for all of them, and only a
+pass between two sessions and a copy that one session handed on to another name
+more than the one session. So a line never says that a question was answered, or
+that a person is asked: a pass to or from a person has no `from` and no `to`.
+The names in two lines together, one for a change and one for its copy, can hint
+that a session other than the raiser acted; no line says so. Ask koto what is so
+now, for example with `koto decisions open --at <session>`.
+
+A line for a change taken back doesn't always mean that the question changed.
+Taking back the question itself with `koto decisions reverse` closes it. Taking
+back a withdrawal made with `koto decisions moot`, a dismissal, an inherit or a
+carry leaves a line too, but changes nothing: the question stays withdrawn,
+dismissed, inherited or carried
+([koto#1261](https://github.com/tsukumogami/koto/issues/1261)).
+
+`koto decisions open --at <name>` can miss an open question when the session that
+raised it was imported under another name or moved aside. After
+`koto session import --as`, it doesn't list the question under the new name, the
+one a line gives for a change made there. After `koto init --replace-terminal`,
+asked under a moved child's new name, it doesn't list that child's open question.
+[koto#1241](https://github.com/tsukumogami/koto/issues/1241) covers both.
+Nothing in the line or in `koto session list` tells you for certain that this
+happened: the line's `name` and `id` can belong to two sessions, but the read can
+also miss the question when they belong to one. So an empty answer doesn't prove
+that nothing is open.
+
+To be sure, run `koto decisions raised <name>`, first with the line's name and
+then with every other name in `koto session list`, until one lists entries whose
+`identity` starts with the line's `id`. Read all of those entries: a session can
+have raised several questions, and the line doesn't say which one changed. Each
+entry's `state` says whether that question is open, except after a move aside, as
+described below. This found the question in every case tried, unless the question
+itself was taken back. The name that finds it is:
+
+- after an import with `--as`, the new name
+- after `koto session replace`, the successor's name. Without `--as` that is the
+  name in the line, beside the replaced session's `id`
+- after `koto init --replace-terminal`, the name the earlier session was moved to.
+  The line can still give its old name, which the new session has now
+
+No entry anywhere can mean that the question itself was taken back, that the line
+is for a copy, or that this host doesn't hold the question. On a line for a copy,
+any entries found are the receiver's own questions, not the copied one. A line
+without an `id` can't be looked up this way.
+
+After `koto init --replace-terminal` moves a run aside, a question that the run or
+a session below it raised can read in the wrong state, in both directions
+([koto#1405](https://github.com/tsukumogami/koto/issues/1405)):
+
+- A question that a session above had closed with `koto decisions moot`, `dismiss`,
+  `inherit` or `settle-on-intent` can read as open again.
+- An open question of a child can read as closed, once the new run starts a child
+  with the old child's name. A closing entry that didn't count before can count
+  then.
+
+So before you start a run again under its old name, run
+`koto decisions raised <name>` for the run and for every session below it, and note
+each question's `identity` and `state`. An open question still shows as open then.
+Afterwards the old names belong to the new sessions, if to any, and
+`koto decisions raised` under a moved session's new name can show the wrong state.
+
+`koto decisions history <identity>` shows which closing entries were written, by
+which session and when. If it lists one, it can't show after a move aside whether
+the question is open. koto works out `counted` again at each read, so an entry
+that counted can show `"counted": false`, and one that never counted can show
+`"counted": true`. If you have only the history, take a closing entry as a reason
+to check with whoever closed the question: before you ask anybody the question
+again, and before you treat it as closed.
+
+koto refuses to replace a session while a question it raised is open.
+`koto init --replace-terminal` refuses the same for the session it names, but
+moves that session's finished children aside with their questions open. A replace
+writes no line itself; a full read shows it.
+
 ### What a reader may rely on
 
 - The line is written once the change is on this host's disk, before any
-  upload to the bucket, and while the command may still be running.
+  upload to the bucket, and while the command may still be running. A
+  `question` line on the cloud backend follows the upload instead: koto puts
+  the change in the bucket first, and a copy in another session only there.
 - Two commands writing at once leave two whole lines. Read up to the last
   newline. A full disk can leave part of a line, so treat one that isn't valid
   JSON as "look again".
@@ -649,11 +730,16 @@ These changes write no line:
 - a session removed, by cleanup, prune or a finished run
 - a session renamed, as when `koto init --replace-terminal` moves an earlier
   run and its children aside
-- questions and answers, and `koto session replace`
-- a session or link this host pulled from the bucket or imported
+- `koto session replace`
+- a session, link or question this host pulled from the bucket or imported
+- the copy of a question's change taken back, when this host doesn't hold the
+  record that was taken back, or can't read it. koto doesn't look for it in the
+  bucket. The change itself still has its line. A program that reads only the
+  session that got the copy learns of it at its next full read
 
-Neither does anything that isn't a change to a step or a session: a context
-write or read, a check's result, or koto's own staging folders.
+Neither does anything that isn't a change to a step, a session or a question: a
+judgment or another record that is no question, a context write or read, a
+check's result, or koto's own staging folders.
 
 ---
 

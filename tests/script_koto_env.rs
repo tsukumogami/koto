@@ -72,6 +72,14 @@ const EXEMPT: &[(&str, &str)] = &[
         "koto stands only in the text it checks",
     ),
     (
+        "scripts/check-test-crate-rules.sh",
+        "koto stands only in the patterns and messages of its rules",
+    ),
+    (
+        "scripts/check-test-crate-rules_test.sh",
+        "koto stands only in the test files it writes and the messages it expects",
+    ),
+    (
         "scripts/run-evals_test.sh",
         "runs `scripts/run-evals.sh` with a stand-in claude and a stand-in koto",
     ),

@@ -309,20 +309,23 @@ Under the cloud backend every command that writes a session pushes the write bef
 
 `reason` is `unreachable` (no answer, a timeout, a TLS or name failure, a 5xx, or a bucket whose copy of the state log kept changing while koto pushed, which another flush usually clears) or `credentials_rejected` (a 401 or 403). The cause goes to stderr, except that `koto next` prints none when only the push it makes just before its answer fails; the object's text is fixed and carries no endpoint or credential. `owed` lists the objects not confirmed; a context key appears as `{"object": "context", "key": "<key>"}`. A third `reason`, `refused`, is not the bucket being out of reach: the compiled template the log names on this host doesn't match the session's record, so koto sent nothing, `push_command` is null and a flush can't clear it.
 
+`koto session flush` has two more reasons, both for a cause on this host. `concurrent_access`: another koto process held the session's log or its version record past the wait. It's a `reason` with exit 3 here, and an error code with exit 1 from `koto next`. `local_failure`: the log's unfinished last line couldn't be cut off, because the disk is full or the log can't be written; the `error` names the file.
+
 What to do:
 
 1. When `applied` is `true`, the write happened on this host. Don't send the same evidence again: koto doesn't deduplicate it, and a resubmission would be evaluated against `state`.
 2. Run `koto session flush <name>` once the bucket answers. Exit 0 means nothing is owed any more. It exits 3 with the same object while anything is still owed, an optional object (the summary, the name-index entry, a pin record) included, so a flush that keeps failing on one of those still leaves `koto next` free to run.
 3. Run `koto next <name>` with no evidence to get the directive of `state`, and carry on.
-4. When `applied` is `false`, this command changed nothing: every writing command first pushes what an earlier command left owed, and that push failed again. Flush, then run the command again.
+4. When `applied` is `false`, this command wrote nothing it was run for: every writing command first pushes what an earlier command left owed, and that push failed again. Flush, then run the command again. When the `error` says that the command only cut an unfinished line off the log, that cut stands and evidence it was given wasn't written: submit the evidence again if `koto next` still asks for it.
 5. If the flush keeps failing, tell the user (`credentials_rejected` needs new credentials, not a retry).
 6. When `reason` is `refused`, none of the above applies: don't flush and don't retry. The template the log names doesn't match the record, so nothing was sent and nothing on this host can fix it. Leave the session as it is, start a new one for the work, and check who can write to the store.
+7. When `reason` is `concurrent_access`, run the flush again once the other koto process has ended. When it is `local_failure`, tell the user what the `error` names, and run the flush again once that is put right.
 
 A command that failed for a reason of its own and wrote nothing prints that error, not `push_owed`, even while another command's write is still owed. One stderr line then says so: `koto: session '<name>' still owes its bucket a push; run koto session flush <name>`. Act on the error first; the line is no sign that your own write is on this host. Then run the flush it names. If the line names no command, a flush can't send that push: treat the session as under `refused` above.
 
 `koto context add` has such an error for an add that is half done: the content is stored and its `context_added` event couldn't be written to this host's log. It exits 3 with `error` and `command` only, on either backend. See [koto context add](command-reference.md#koto-context-add) for its texts; run the add again only when the text, or its row there, says to. When it says the log ends in an unfinished line, run `koto session flush <name>` first, which cuts that line off, then the add again. For the two texts whose row says not to flush, don't run the flush a stderr line names either: the log may hold a finished line koto can't read, and the flush would send it to the bucket.
 
-Any of these objects from `koto next` can carry `tail_cut`, and `tail_cuts`: the tick had a missing piece of the log to show, and the next `koto next` won't show it again. Look into it as [tail_cut](response-shapes.md#tail_cut-the-log-is-missing-a-piece) says, besides the steps above.
+Any of these objects from `koto next` can carry `tail_cut`, and `tail_cuts`: the tick had a missing piece of the log to show, and the next `koto next` won't show it again, unless this one was stopped before it could record that it showed it. Look into it as [tail_cut](response-shapes.md#tail_cut-the-log-is-missing-a-piece) says, besides the steps above.
 
 A `push_owed` object from `koto session flush` can carry `tail_cut`, with an `error` saying that the command only cut an unfinished line off the log. The cut stands; run the flush again once the bucket answers, and see [tail_cut](response-shapes.md#tail_cut-the-log-is-missing-a-piece).
 
@@ -781,7 +784,9 @@ child's log, and the parent appends a `child_completed` for each finished child
 on its next advance. A child that finished but whose result isn't in yet is in
 `outstanding` until the parent ticks. `koto session cleanup` on a finished,
 uncollected child collects it into the parent first, so removing it loses
-nothing as long as the parent can be written.
+nothing as long as the parent can be written. A cancelled child isn't collected: the
+parent reads it on each advance and counts it as failed, so removing it before the
+batch has ended, or before a `retry_failed` opens the batch again, leaves it missing.
 
 ## Typed error envelope (batch tick errors)
 
@@ -809,7 +814,7 @@ Batch-scoped ticks (a parent state with `materialize_children`, or a `retry_fail
 |---|---|---|
 | `BatchError` | `{kind, ...}` under `error.batch` | Top-level variant — one of `concurrent_tick`, `invalid_batch_definition`, `limit_exceeded`, `template_not_found`, `template_compile_failed`, `backend_error`, `spawn_failed`, `invalid_retry_request` |
 | `InvalidBatchReason` | nested under `invalid_batch_definition.reason` | Structural rejection: `empty_task_list`, `cycle`, `dangling_refs`, `duplicate_names`, `spawned_task_mutated`, `invalid_name`, `reserved_name_collision` |
-| `InvalidRetryReason` | nested under `invalid_retry_request.reason` | Retry-submission rejection: `no_batch_materialized`, `empty_child_list`, `child_not_eligible`, `unknown_children`, `child_is_batch_parent`, `retry_already_in_progress`, `mixed_with_other_evidence`, `multiple_reasons` |
+| `InvalidRetryReason` | nested under `invalid_retry_request.reason` | Retry-submission rejection: `no_batch_materialized`, `empty_child_list`, `child_not_eligible`, `unknown_children`, `child_is_batch_parent`, `child_cancelled`, `retry_already_in_progress`, `mixed_with_other_evidence`, `multiple_reasons` |
 | `LimitKind` | under `limit_exceeded.which` | Hard limit that tripped: `tasks`, `waits_on`, `depth`, `payload_bytes` |
 | `SpawnErrorKind` | under `spawn_failed.spawn_kind` | Per-task scheduler spawn error classification |
 | `CompileErrorKind` | under `template_compile_failed.compile_error` | Typed child-template compile failure |
@@ -821,9 +826,10 @@ When a `retry_failed` submission violates more than one rule, the engine aggrega
 
 1. `unknown_children`
 2. `child_is_batch_parent`
-3. `child_not_eligible`
-4. `mixed_with_other_evidence`
-5. `retry_already_in_progress`
+3. `child_cancelled`
+4. `child_not_eligible`
+5. `mixed_with_other_evidence`
+6. `retry_already_in_progress`
 
 `no_batch_materialized` and `empty_child_list` short-circuit before aggregation. The precedence is stable across releases so agents can dispatch on the first reason.
 

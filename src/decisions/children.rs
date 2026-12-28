@@ -472,7 +472,10 @@ enum Created {
 /// Put `bytes` at `target`, create-only: the one routine that puts a copy.
 /// The bytes must parse as the target's kind. A key already holding the
 /// same bytes counts as written; one holding different bytes sends the copy
-/// to the hash-suffixed key, also create-only. `fence` runs after the put.
+/// to the hash-suffixed key, also create-only. A copy it created is told
+/// to [`super::question_line`], which writes the home wake file's line when
+/// it is about a question; a held one, or a second put of the same bytes,
+/// isn't. `fence` runs after the put.
 pub(crate) fn put_copy(
     backend: &Backend,
     target: &Target,
@@ -483,7 +486,14 @@ pub(crate) fn put_copy(
         Kind::Bundle => parse_bundle(bytes).map(drop)?,
         Kind::Envelope => parse_envelope(bytes).map(drop)?,
     }
-    let put = match create(backend, &target.receiver, &target.key, bytes)? {
+    let put_at = |key: &str| {
+        let created = create(backend, &target.receiver, key, bytes)?;
+        if matches!(created, Created::Yes) {
+            super::question_line::copied(backend, &target.receiver, target.kind, bytes);
+        }
+        Ok::<_, String>(created)
+    };
+    let put = match put_at(&target.key)? {
         Created::Yes => Put::Written {
             key: target.key.clone(),
         },
@@ -492,7 +502,7 @@ pub(crate) fn put_copy(
         },
         Created::Held(_) => {
             let alt = suffixed_key(&target.key, bytes);
-            match create(backend, &target.receiver, &alt, bytes)? {
+            match put_at(&alt)? {
                 Created::Yes => Put::Suffixed { key: alt },
                 Created::Held(held) if held == bytes => Put::Suffixed { key: alt },
                 Created::Held(_) => {

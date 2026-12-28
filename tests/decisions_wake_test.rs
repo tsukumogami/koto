@@ -520,7 +520,7 @@ fn an_answer_writes_nothing_in_the_asker_and_its_wake_carries_nothing() {
         "session:zed-answerer",
     );
     // The answering session's own directory may change; nothing else but
-    // the asker's wake file may.
+    // the asker's wake file and the store's change file may.
     let skip = [env.sessions.join("zed-answerer")];
     let before_all = snapshot_tree(&env.root, &skip);
     let before = env.snapshot("asker");
@@ -537,24 +537,38 @@ fn an_answer_writes_nothing_in_the_asker_and_its_wake_carries_nothing() {
         .collect();
     assert_eq!(
         changed,
-        BTreeSet::from([PathBuf::from("home/wakes/asker")]),
+        BTreeSet::from([
+            PathBuf::from("home/wakes/asker"),
+            PathBuf::from("sessions/_changes.jsonl"),
+        ]),
         "paths outside the answering session that changed"
     );
 
     let wake = std::fs::read_to_string(env.wake_file("asker")).unwrap();
     assert_eq!(wake.lines().count(), 1);
-    for secret in [
+    // The change file's line names whose question it is, and no more.
+    let changes = Path::new("sessions/_changes.jsonl");
+    let old = before_all[changes].len();
+    let change = String::from_utf8(after_all[changes][old..].to_vec()).unwrap();
+    assert_eq!(change.lines().count(), 1);
+    assert!(change.contains(&q.session_id), "{change:?}");
+    let identity = q.identity();
+    let secrets = [
         "PostgreSQL-with-WAL",
         "storage-engine",
         "which storage engine do we pick",
-        q.identity().as_str(),
-        q.session_id.as_str(),
+        identity.as_str(),
         "zed-answerer",
         answer_id.as_str(),
-    ] {
+    ];
+    assert!(!wake.contains(&q.session_id), "{wake:?}");
+    for (line, secret) in [&wake, &change]
+        .into_iter()
+        .flat_map(|line| secrets.map(|secret| (line, secret)))
+    {
         assert!(
-            !wake.contains(secret),
-            "the wake line {wake:?} carries {secret:?}"
+            !line.contains(secret),
+            "the line {line:?} carries {secret:?}"
         );
     }
 }

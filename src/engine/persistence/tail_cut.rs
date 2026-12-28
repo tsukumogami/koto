@@ -1,8 +1,10 @@
 //! The cut of a session log's unfinished last line, the part of an event that
 //! a writer killed in the middle of its write leaves (koto#1368).
 //!
-//! Only a command that writes the log anyway cuts, under the append lock, and
-//! it leaves a `log_tail_cut` event in the line's place. The log without the
+//! A command that writes an event cuts first, `koto next` cuts before it looks
+//! at the log, and `koto session flush` cuts without an event of its own. No
+//! command that only reads does. The cut is made under the append lock and
+//! leaves a `log_tail_cut` event in the line's place. The log without the
 //! line and with the event is one new file, renamed over the old one: at no
 //! moment does the log look whole without saying that something is missing.
 
@@ -30,6 +32,10 @@ pub(super) struct Unfinished {
 /// newline between them. When part of an event follows such events, they are
 /// kept, each on its own line, and only the part goes. A log that can't be
 /// appended to for another reason is left to the append to refuse.
+///
+/// [`whole_lines`] asks less: it leaves the part out of a push also when an
+/// earlier line can't be read, where this finds nothing to cut. Such a log
+/// stays owed.
 pub(super) fn find(log: &[u8], path: &Path) -> Option<Unfinished> {
     let start = log.iter().rposition(|b| *b == b'\n')? + 1;
     let (lines, last) = log.split_at(start);
@@ -71,8 +77,10 @@ pub(crate) struct WholeLines {
 /// pushes its line itself.
 ///
 /// The result is a prefix of `log`, byte for byte. A last event that lacks
-/// only its newline stays in it, and so do several with none between them. A
-/// log this koto can't read for another reason goes up as it is.
+/// only its newline stays in it, and so do several with none between them.
+/// Only the last line is looked at: a finished line this koto can't read goes
+/// up as it is, and the part after it is left out although [`find`] doesn't
+/// cut such a log.
 pub(crate) fn whole_lines(mut log: Vec<u8>) -> WholeLines {
     let Some(newline) = log.iter().rposition(|b| *b == b'\n') else {
         return WholeLines {
@@ -114,6 +122,46 @@ fn whole_events(line: &[u8]) -> (Vec<(u64, &str)>, usize) {
     (events, end)
 }
 
+/// A cut that wasn't made on this host. The log is as it was.
+#[derive(Debug)]
+pub(crate) struct TailCutFailed {
+    /// Whether another koto process holds the log, which ends by itself, and
+    /// not something on this host that has to be put right.
+    pub(crate) in_use: bool,
+    message: String,
+}
+
+impl TailCutFailed {
+    /// The cut of the log at `path` failed with `e` before it began.
+    pub(crate) fn before(path: &Path, e: &anyhow::Error) -> Self {
+        TailCutFailed {
+            in_use: false,
+            message: format!(
+                "the log {} ends in an unfinished line, which wasn't cut off: {e:#}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for TailCutFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TailCutFailed {}
+
+/// For the append whose own cut it was.
+impl From<TailCutFailed> for AppendFailed {
+    fn from(failed: TailCutFailed) -> Self {
+        AppendFailed {
+            left: LogLeft::Unappendable,
+            message: failed.message,
+        }
+    }
+}
+
 /// Replace the log at `path` with `whole`, its whole lines, and a mark for the
 /// `bytes` cut after the event `after_seq`. `whole` is given back with the
 /// mark in it, which has the next seq.
@@ -131,9 +179,9 @@ pub(super) fn cut(
     whole: &mut String,
     after_seq: u64,
     bytes: usize,
-) -> Result<(), AppendFailed> {
-    let refused = |why: String| AppendFailed {
-        left: LogLeft::Unappendable,
+) -> Result<(), TailCutFailed> {
+    let refused = |why: String| TailCutFailed {
+        in_use: false,
         message: format!(
             "the log {} ends in an unfinished line, {bytes} bytes after the event with seq \
              {after_seq}, which koto cuts off before it writes; {why}",
@@ -155,7 +203,12 @@ pub(super) fn cut(
         Some(_) => None,
         None => match state_lock::try_lock_file(path).map_err(|e| failed(&e))? {
             Some(file) => Some(file),
-            None => return Err(refused(in_use(path))),
+            None => {
+                return Err(TailCutFailed {
+                    in_use: true,
+                    ..refused(in_use(path))
+                })
+            }
         },
     };
 

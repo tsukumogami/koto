@@ -6045,17 +6045,18 @@ impl CloudBackend {
         Ok(was_open)
     }
 
-    /// Cut the unfinished last line off `id`'s log (`koto session flush`),
-    /// and mark the log owed for the push that follows. `None` when it has
-    /// none, which sends no request.
+    /// Cut the unfinished last line off `id`'s log (`koto session flush`, and
+    /// `koto next` before it looks at the log), and mark the log owed for the
+    /// push that follows. `None` when it has none, which sends no request.
     ///
     /// The bucket's copy comes first: when it holds more events, among them
     /// perhaps the very one this host has part of, the pull takes that copy
     /// and leaves nothing to cut. When that copy can't be looked at, nothing
     /// is cut ([`TailNotCompared`]): it may hold an event with the seq the
-    /// mark would get, which is a conflict a person has to settle, and a
-    /// flush has no event of its own that needs the cut now. An append does,
-    /// and cuts without an answer.
+    /// mark would get, which is a conflict a person has to settle, and
+    /// neither caller has an event yet that needs the cut now. An append does,
+    /// and cuts without an answer: `koto next` goes on after the refusal and
+    /// leaves the line to its first event.
     pub(crate) fn cut_unfinished_line(
         &self,
         id: &str,
@@ -6094,7 +6095,8 @@ impl CloudBackend {
         }
         let dir = self.local.session_dir(id);
         // Before the cut, so a process stopped after it leaves the log listed.
-        let made = owed::mark_new(&dir, OwedClass::StateLog)?;
+        let made = owed::mark_new(&dir, OwedClass::StateLog)
+            .map_err(|e| persistence::TailCutFailed::before(&path, &e))?;
         // A cut that fails leaves the log as it was, and nothing new to push.
         persistence::cut_unfinished_line(&held, &path)
             .inspect_err(|_| owed::confirm(&dir, OwedClass::StateLog, made))
@@ -6213,7 +6215,10 @@ impl CloudBackend {
                 owed: left,
             };
             crate::session::store_context::note_push_failure(id, &failure);
-            return Err(self.typed_failure(failure, "the bucket didn't confirm every object"));
+            return Err(anyhow::Error::new(FailedPush {
+                failure,
+                cause: anyhow::Error::new(StillOwed),
+            }));
         }
         Ok(())
     }
@@ -11084,10 +11089,26 @@ impl std::fmt::Display for ListingFailed {
 
 impl std::error::Error for ListingFailed {}
 
-/// `koto session flush` left the unfinished last line of a session's log in
-/// place, because it couldn't look at the bucket's copy first
-/// ([`CloudBackend::cut_unfinished_line`]). The log is as it was. Its message
-/// is fixed text: nothing the bucket or the endpoint said is in it.
+/// Every push of a settle was confirmed, and a required class is owed all the
+/// same: the log for an unfinished line the push left out, or what another
+/// process has written since.
+#[derive(Debug)]
+struct StillOwed;
+
+impl std::fmt::Display for StillOwed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cloud sync: the bucket didn't confirm every object")
+    }
+}
+
+impl std::error::Error for StillOwed {}
+
+/// The unfinished last line of a session's log was left in place, because the
+/// bucket's copy couldn't be looked at first
+/// ([`CloudBackend::cut_unfinished_line`]). The log is as it was. `koto session
+/// flush` reports it; `koto next` recognises it by this type and goes on
+/// without a word. Its message is fixed text: nothing the bucket or the
+/// endpoint said is in it.
 #[derive(Debug)]
 pub(crate) struct TailNotCompared {
     session: String,
@@ -12006,6 +12027,12 @@ pub enum PushReason {
     /// so no request was made and a later flush can't change it: a compiled
     /// template that doesn't match the session's record.
     Refused,
+    /// Another koto process on this host held the session's log or its version
+    /// record past the wait. Only `koto session flush` gives it.
+    ConcurrentAccess,
+    /// The log's unfinished last line couldn't be cut off on this host, so the
+    /// log stays owed. Only `koto session flush` gives it.
+    LocalFailure,
 }
 
 impl PushReason {
@@ -12102,6 +12129,14 @@ impl PushFailure {
 pub struct FailedPush {
     pub failure: PushFailure,
     cause: anyhow::Error,
+}
+
+impl FailedPush {
+    /// Whether no push failed: each was confirmed, and something is owed all
+    /// the same.
+    pub(crate) fn only_still_owed(&self) -> bool {
+        self.cause.is::<StillOwed>()
+    }
 }
 
 impl std::fmt::Display for FailedPush {

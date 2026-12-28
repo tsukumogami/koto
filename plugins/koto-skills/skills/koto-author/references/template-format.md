@@ -726,7 +726,7 @@ Each gate type produces structured output that the engine injects into the evide
 | `children-complete` | `any_skipped` | boolean | `skipped > 0`. |
 | `children-complete` | `any_spawn_failed` | boolean | `spawn_failed > 0`. |
 | `children-complete` | `needs_attention` | boolean | `any_failed OR any_skipped OR any_spawn_failed`. Route to retry / analysis states on this boolean. |
-| `children-complete` | `children` | array | Per-child detail: `[{"name", "state", "complete", "outcome", ...}]`. Each entry carries `outcome` (`success \| failure \| skipped \| pending \| blocked \| spawn_failed`); failed entries add `reason` (the child's `failure_reason` context key, else its state name), `failure_mode` (the state name) and `reason_source` (`"failure_reason"` or `"state_name"`, naming which); skipped entries add `skipped_because` (direct blocker), `skipped_because_chain` (all unique failed ancestors, closest-first), and `reason_source: "skipped"`; blocked entries add `blocked_by` (non-terminal `waits_on` entries). |
+| `children-complete` | `children` | array | Per-child detail: `[{"name", "state", "complete", "outcome", ...}]`. Each entry carries `outcome` (`success \| failure \| skipped \| pending \| blocked \| spawn_failed`); failed entries add `reason` (the child's `failure_reason` context key, else its state name), `failure_mode` (the state name) and `reason_source` (`"failure_reason"` or `"state_name"`, naming which), or, for a child ended with `koto cancel`, `reason` and `reason_source` `"cancelled"` and no `failure_mode`; skipped entries add `skipped_because` (direct blocker), `skipped_because_chain` (all unique failed ancestors, closest-first), and `reason_source: "skipped"`; blocked entries add `blocked_by` (non-terminal `waits_on` entries). |
 | `children-complete` | `error` | string | Empty on normal evaluation. Error message on backend failures. |
 | `request-leg` | `found` | boolean | `true` when the request and leg exist and were read. |
 | `request-leg` | `disposition` | string | `open`, `resolved`, `abandoned`, or `missing`; empty when the gate errored. |
@@ -1323,7 +1323,7 @@ Rules the compiler applies to each name:
 
 Declared values are read live on each tick and never written to the session, so declaring a token's name is safe.
 
-**Every declared value is treated as a credential.** koto can't tell a token from a hostname, so any `pass_env:` value 8 bytes or longer that reaches a command is replaced with `[REDACTED:<NAME>]` in that command's output before the response, the session log or a finding sees it. A `capture_stdout_as` whose output holds one is refused with `capture_error.case: "redacted"`, naming the variable and never the value. So don't declare a variable whose value you need a command to print back or capture; pass it through a template variable instead if it isn't secret. A value under 8 bytes is never matched. A template that declares nothing compiles to the same hash as before the field existed. A command can still set variables for itself (`GIT_DIR=/srv/mirror.git git log -1`).
+**Every declared value is treated as a credential.** koto can't tell a token from a hostname, so any `pass_env:` value 8 bytes or longer that reaches a command is replaced with `[REDACTED:<NAME>]` in that command's output before the response, the session log or a finding sees it. A `capture_stdout_as` whose output holds one is refused with `capture_error.case: "redacted"`, naming the variable and never the value. So don't declare a variable whose value you need a command to print back or capture; pass it through a template variable instead if it isn't secret. A value under 8 bytes is never matched. koto looks for a value without its closing white space (line breaks, spaces and tabs), if 8 or more bytes are left. A template that declares nothing compiles to the same hash as before the field existed. A command can still set variables for itself (`GIT_DIR=/srv/mirror.git git log -1`).
 
 Author with two more facts in mind. `PATH` is recorded without its empty and relative entries (`.`, `node_modules/.bin`), so a command that relied on one must spell the path, such as `./node_modules/.bin/eslint`. And the record outlives the shell that made it: a tool that moves off the recorded `PATH` fails until the session is replaced, and koto's response says so when it happens. No command records new values on a running session. A caller's per-run toolchain, job cap or build directory doesn't belong in `pass_env:`: the caller passes it on the tick, with `koto next --tick-env` (only `CARGO_BUILD_JOBS`, `CARGO_INCREMENTAL`, `RUSTUP_TOOLCHAIN`, `GOMAXPROCS`, `GOTOOLCHAIN`, `CARGO_TARGET_DIR`, `GOTMPDIR`) and `--tick-path`, which reach only the commands that tick starts. For the full picture, including `koto init --legacy-environment` (this release only) and what the fixed environment does and doesn't protect against, see [What a command's environment is](../../../../../docs/guides/default-action-authoring.md#what-a-commands-environment-is).
 
@@ -1558,7 +1558,23 @@ tool call that isn't exempt ends it as `activity` (the koto plugin's tool-call
 hook does this; see koto-user's "Declaring what you're waiting on"), and the
 next `koto next` that ends in the state records it again. So write the
 state's directive for an agent that stops right after the tick that lands it
-there: work the directive asks for after that tick ends the wait. A `session`
+there: work the directive asks for after that tick ends the wait. A subagent's
+tool calls don't end it.
+
+A `need` item does more than the wait. The question it names reads
+`blocking: true` from the first tick that records the wait until it is answered
+or withdrawn or the workflow leaves the state, also after a tool call has ended
+the wait. A transition from the state to itself doesn't count as leaving, and a
+`koto wait set` or `koto wait clear` by the agent takes the marker's naming back
+until a tick records the state's wait again. When the marker reads the identity
+from a context key and the key comes to hold another question while the workflow
+stays in the state, both read blocking: a tick that stays only adds to what the
+marker named there. A question the agent named with its
+own `koto wait set` before it entered the state stays blocking through the
+state's wait. koto names a question on stderr when it newly becomes blocking,
+not on every tick.
+
+A `session`
 item, `children: true` included, also writes the links that make each named
 session's terminal tick ring the waiting session's wake file.
 

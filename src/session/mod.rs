@@ -1424,8 +1424,8 @@ impl Backend {
     }
 
     /// Cut the unfinished last line off `id`'s log and leave its mark, for
-    /// `koto session flush`; `None` when it has none. The cloud backend looks
-    /// at the bucket's copy first.
+    /// `koto session flush` and for the start of every `koto next`; `None` when
+    /// it has none. The cloud backend looks at the bucket's copy first.
     pub fn cut_unfinished_line(
         &self,
         id: &str,

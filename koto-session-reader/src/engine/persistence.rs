@@ -72,10 +72,10 @@ fn log_text(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, std::str::Utf8Err
     Ok(Cow::Owned(text))
 }
 
-/// Read the log at `path` as [`log_text`].
-fn read_log_text(path: &Path) -> std::io::Result<String> {
+/// Read all of an opened `log` as [`log_text`].
+fn read_log_text(mut log: impl Read) -> std::io::Result<String> {
     let mut bytes = Vec::new();
-    crate::fs_read::open_plain(path)?.read_to_end(&mut bytes)?;
+    log.read_to_end(&mut bytes)?;
     match log_text(&bytes) {
         Ok(text) => Ok(text.into_owned()),
         Err(_) => Err(std::io::Error::new(
@@ -194,7 +194,7 @@ pub fn superseded_by_in_log(content: &str) -> Option<SupersedeFence> {
 /// The fence in the log at `path`, read without a lock. A log that doesn't
 /// exist has none.
 pub fn read_fence(path: &Path) -> anyhow::Result<Option<SupersedeFence>> {
-    match read_log_text(path) {
+    match crate::fs_read::open_plain(path).and_then(read_log_text) {
         Ok(content) => Ok(superseded_by_in_log(&content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(anyhow::anyhow!(
@@ -545,7 +545,8 @@ pub fn read_log_quiet<H: LogHeader>(path: &Path) -> anyhow::Result<(H, Vec<Event
 /// The one open of a log file, shared by the whole-log readers and
 /// [`read_events_prefix`]: the log read as far as its events can be read.
 fn read_log_inner<H: LogHeader>(path: &Path, report: TailReport) -> anyhow::Result<LogPrefix<H>> {
-    let content = read_log_text(path)
+    let content = crate::fs_read::open_plain(path)
+        .and_then(read_log_text)
         .map_err(|e| anyhow::anyhow!("failed to open state file {}: {}", path.display(), e))?;
     parse_log_prefix(&content, &path.display().to_string(), report)
 }

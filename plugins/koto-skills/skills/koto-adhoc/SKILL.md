@@ -44,7 +44,7 @@ Don't reach for it when:
 
 ## Prerequisites
 
-- koto >= 0.63.1 must be installed and on PATH (`koto version` to verify).
+- koto >= 0.64.1 must be installed and on PATH (`koto version` to verify).
 
 If koto is not installed or the version is too old, install the latest release:
 
@@ -106,7 +106,7 @@ A few properties of this path matter while you author:
 
 Once the session starts, the run loop is exactly the same as for any koto workflow — this skill does not re-teach it. Follow **koto-user**: call `koto next <name>` in a loop, dispatch on the `action` field, submit evidence with `--with-data`, and stop at `action: "done"`. `koto rewind <name>` walks back a state if you need to redo one. On a state that spawned a batch, the rewind opens a new epoch and moves no child: the old children keep their names and the next submission spawns new ones at `-2` names (koto-user's batch-workflows reference has the details).
 
-**Stopping before the workflow is done.** When your ad-hoc run stops on something outside your session (child sessions you spawned and are waiting on, or a need you raised for the owner to answer), declare what you're waiting on, and do it last: `koto wait set <name> --items '<json>'` is the final command before you end your turn. Any tool call after it, even a file read or a `koto next`, ends the wait as activity, so finish everything else first.
+**Stopping before the workflow is done.** When your ad-hoc run stops on something outside your session (child sessions you spawned and are waiting on, or a need you raised for the owner to answer), declare what you're waiting on, and do it last: `koto wait set <name> --items '<json>'` is the final command before you end your turn. Any tool call of yours after it, even a file read or a `koto next`, ends the wait as activity, so finish everything else first. A need you named keeps reading as blocking after that, until it's answered; if it stops holding you up, run `koto wait clear <name>`.
 
 ```bash
 koto wait set <name> --items '[{"kind":"session","sessions":["<name>.child-a","<name>.child-b"]}]'   # waiting on children
@@ -381,7 +381,7 @@ Rule of thumb: first time, ad-hoc; second time you reach for the same shape, mak
 
 **A koto command exits 3 with a top-level `code`** — under the cloud backend koto stops rather than guess when the session's store doesn't line up or the bucket doesn't answer. It prints one JSON object on stdout; branch on its `code`, never on the message:
 
-- `push_owed` — the bucket didn't confirm a write. With `"applied": true` the evidence was applied on this host: don't send it again, since koto would evaluate it against the state it already reached. Run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence to get the current directive. `"applied": false` means the tick changed nothing because an earlier write is still owed; flush, then repeat it. A writing command settles what is owed before it writes, so skipping the flush only moves the failure to the next tick. One exception: if `"reason": "refused"`, it isn't the bucket being unreachable — the session's compiled template doesn't match its record, so `push_command` is null and a flush won't help. Don't retry; leave the session as it is, start a new one for the work, and check who can write to the store.
+- `push_owed` — the bucket didn't confirm a write. With `"applied": true` the evidence was applied on this host: don't send it again, since koto would evaluate it against the state it already reached. Run `koto session flush <name>` once the bucket answers, then `koto next <name>` with no evidence to get the current directive. `"applied": false` means your evidence wasn't written because an earlier write is still owed; flush, then repeat it. From the flush itself, `"reason": "concurrent_access"` means another koto process is writing the session (flush again once it has ended) and `"local_failure"` that this host's disk or log stopped it (tell the user what `error` names). A writing command settles what is owed before it writes, so skipping the flush only moves the failure to the next tick. One exception: if `"reason": "refused"`, it isn't the bucket being unreachable — the session's compiled template doesn't match its record, so `push_command` is null and a flush won't help. Don't retry; leave the session as it is, start a new one for the work, and check who can write to the store.
 - `session_conflict` — another host wrote the session since this one read it. Don't flush or retry: stop and ask the user, who settles it with `koto session resolve <name> --keep local` or `--keep remote`.
 - `store_mismatch` — this process resolved another store than the one the session was created on (the cloud settings are missing, or point at another bucket). Nothing was written. Don't change backend settings yourself; tell the user the session needs the settings it was created with.
 - `version_floor_unmet` — the cloud bucket requires a newer koto than this one; nothing was written. Don't retry or touch the floor; tell the user koto needs upgrading (the reply's `upgrade` field). Its siblings `version_floor_unreadable` and `version_floor_denied` are the bucket operator's to fix.

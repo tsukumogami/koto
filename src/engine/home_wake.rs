@@ -1,5 +1,6 @@
 //! The home wake file: one append-only file for a whole session store that
-//! gets a line after each change to a step or a session on this host.
+//! gets a line after each change to a step, a session or a question on this
+//! host.
 //!
 //! ```text
 //! <koto root>/_changes.jsonl   one JSON object per line, cut in place
@@ -12,15 +13,18 @@
 //! # What a line means
 //!
 //! Only "look again". A line names what changed ([`Kind`]) and in which
-//! session, by name and id, and for a change in the tree the other sessions
-//! concerned, by name. It never says what the change was, so a reader asks
-//! koto. It is a hint: it can be lost, and nothing in koto reads the file
-//! back.
+//! session, by name and id, and for a change in the tree or a question
+//! passed between sessions the others concerned, by name. It never says what
+//! the change was, so a reader asks koto: every change to a question has the
+//! one kind, so no line says that a question was answered. It is a hint: it
+//! can be lost, and nothing in koto reads the file back.
 //!
 //! # When it is written
 //!
 //! Right after the change is on this host's disk, before any upload, by the
-//! process that made it. What a pull brings writes no line.
+//! process that made it. A change to a question under the cloud backend is in
+//! the bucket first, and its copy in another session is there alone, so those
+//! lines follow the upload. What a pull brings writes no line.
 //!
 //! # Which stores have one
 //!
@@ -78,22 +82,27 @@ pub enum Kind {
     /// A session was made, linked, unlinked or moved in the tree, or an
     /// anchor closed.
     Session,
+    /// A question was raised or changed in any way, got its content, or was
+    /// copied to another session. One kind for all of them, so that no line
+    /// says a question was answered.
+    Question,
 }
 
 impl Kind {
     /// Every kind this koto writes, as `koto session dir --json` lists them.
-    pub const ALL: [Kind; 2] = [Kind::Step, Kind::Session];
+    pub const ALL: [Kind; 3] = [Kind::Step, Kind::Session, Kind::Question];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Kind::Step => "step",
             Kind::Session => "session",
+            Kind::Question => "question",
         }
     }
 }
 
-/// The session a line is about. The id is left out when its header can't be
-/// read.
+/// The session a line is about. The id is left out when it isn't known
+/// here.
 #[derive(Debug, Serialize)]
 struct Changed<'a> {
     name: &'a str,
@@ -101,12 +110,44 @@ struct Changed<'a> {
     id: Option<String>,
 }
 
-/// Another session a line names, by name alone. A link and a move record a
-/// name, and the id koto finds for it can be another session's: one in
-/// another workspace, or one that had the name before.
+/// Another session a line names, by name alone. A link, a move and a passed
+/// question record a name, and the id koto finds for it can be another
+/// session's: one in another workspace, or one that had the name before.
 #[derive(Debug, Serialize)]
 struct Peer {
     name: String,
+}
+
+/// The other sessions a line names.
+#[derive(Debug, Default, Serialize)]
+struct Peers {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<Peer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_parent: Option<Peer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<Peer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<Peer>,
+}
+
+impl Peers {
+    fn in_tree(parent: Option<String>, old_parent: Option<String>) -> Self {
+        Peers {
+            parent: parent.map(|name| Peer { name }),
+            old_parent: old_parent.map(|name| Peer { name }),
+            ..Peers::default()
+        }
+    }
+
+    fn passed(from: Option<&str>, to: Option<&str>) -> Self {
+        let peer = |name: &str| Peer { name: name.into() };
+        Peers {
+            from: from.map(peer),
+            to: to.map(peer),
+            ..Peers::default()
+        }
+    }
 }
 
 /// One line. `token` exists so no two lines are the same.
@@ -114,10 +155,8 @@ struct Peer {
 struct Line<'a> {
     kind: &'static str,
     session: Changed<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parent: Option<Peer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    old_parent: Option<Peer>,
+    #[serde(flatten)]
+    others: Peers,
     token: String,
 }
 
@@ -173,12 +212,13 @@ impl HomeWake {
             EventPayload::Transitioned { .. }
             | EventPayload::DirectedTransition { .. }
             | EventPayload::Rewound { .. }
-            | EventPayload::WorkflowCancelled { .. } => self.ring(Kind::Step, session, None, None),
-            EventPayload::DispatcherCorrected(moved) => self.ring(
+            | EventPayload::WorkflowCancelled { .. } => {
+                self.ring_here(Kind::Step, session, Peers::default())
+            }
+            EventPayload::DispatcherCorrected(moved) => self.ring_here(
                 Kind::Session,
                 session,
-                Some(moved.new.clone()),
-                moved.old.clone(),
+                Peers::in_tree(Some(moved.new.clone()), moved.old.clone()),
             ),
             _ => {}
         }
@@ -186,7 +226,28 @@ impl HomeWake {
 
     /// `session` was made, or an anchor of that name closed.
     pub fn session_changed(&self, session: &str) {
-        self.ring(Kind::Session, session, None, None);
+        self.ring_here(Kind::Session, session, Peers::default());
+    }
+
+    /// A question of `session`, whose id is `id`, changed. `passed` names the
+    /// sessions it went from and to, and is `None` for any other change.
+    pub fn question_changed(&self, session: &str, id: &str, passed: Option<(&str, &str)>) {
+        let others = Peers::passed(passed.map(|p| p.0), passed.map(|p| p.1));
+        self.ring(Kind::Question, session, Some(id.to_string()), others);
+    }
+
+    /// A copy of a question, or of a change to one, was created in
+    /// `receiver`, handed on by `from` when that is given: the session it was
+    /// carried up from, or the one `receiver` replaced. `here` says
+    /// whether the copy is on this host's disk; when it isn't, the id this
+    /// host has for the name can be another session's, so none is given.
+    pub fn question_copied(&self, receiver: &str, here: bool, from: Option<&str>) {
+        let others = Peers::passed(from, None);
+        if here {
+            self.ring_here(Kind::Question, receiver, others);
+        } else {
+            self.ring(Kind::Question, receiver, None, others);
+        }
     }
 
     /// `writer` stored `content` under `key` in `session`: a line when that
@@ -197,7 +258,7 @@ impl HomeWake {
             return;
         }
         if let Some(parent) = self.linked_peer(key, content) {
-            self.ring(Kind::Session, session, Some(parent), None);
+            self.ring_here(Kind::Session, session, Peers::in_tree(Some(parent), None));
         }
     }
 
@@ -211,7 +272,7 @@ impl HomeWake {
     /// when it was a link.
     pub fn removed(&self, session: &str, key: &str, content: &[u8]) {
         if let Some(old) = self.linked_peer(key, content) {
-            self.ring(Kind::Session, session, None, Some(old));
+            self.ring_here(Kind::Session, session, Peers::in_tree(None, Some(old)));
         }
     }
 
@@ -226,21 +287,28 @@ impl HomeWake {
         tree_link_peer(key).map(str::to_string)
     }
 
-    /// Append the line. See the module's header for the lock and the cut.
-    fn ring(&self, kind: Kind, session: &str, parent: Option<String>, old_parent: Option<String>) {
-        let Some((path, sessions)) = &self.store else {
+    /// [`HomeWake::ring`] for a session on this host, with the id its log's
+    /// header gives.
+    fn ring_here(&self, kind: Kind, session: &str, others: Peers) {
+        let Some((_, sessions)) = &self.store else {
             return;
         };
         let log = crate::session::validate::session_folder(sessions, session)
             .join(crate::session::state_file_name(session));
+        let id = LinkHints::from_state_file(&log).session_id;
+        self.ring(kind, session, id, others);
+    }
+
+    /// Append the line. See the module's header for the lock and the cut.
+    fn ring(&self, kind: Kind, session: &str, id: Option<String>, others: Peers) {
+        debug_assert!(Kind::ALL.contains(&kind), "{kind:?} isn't in Kind::ALL");
+        let Some((path, _)) = &self.store else {
+            return;
+        };
         let line = Line {
             kind: kind.as_str(),
-            session: Changed {
-                name: session,
-                id: LinkHints::from_state_file(&log).session_id,
-            },
-            parent: parent.map(|name| Peer { name }),
-            old_parent: old_parent.map(|name| Peer { name }),
+            session: Changed { name: session, id },
+            others,
             token: crate::engine::wake_signal::next_token(),
         };
         let written = serde_json::to_string(&line)

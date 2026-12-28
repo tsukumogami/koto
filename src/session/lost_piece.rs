@@ -29,8 +29,11 @@ pub(crate) struct LostPiece {
 
 /// The marks in `events` that no `koto next` has shown, oldest first.
 ///
-/// A superseded or replaced session has none: its successor carries the
-/// events, marks included, and no `koto next` on it will run again.
+/// A superseded or replaced session has none, since no `koto next` on it will
+/// run again. After a plain `koto session replace` the successor carries the
+/// events, marks included. A successor that starts afresh (`koto init
+/// --supersede`, `koto session replace --restart`) carries none of them, and
+/// the command that opened it shows the marks itself ([`unseen_in_any`]).
 pub(crate) fn unseen(events: &[Event]) -> Vec<LostPiece> {
     if persistence::superseded_by(events).is_some() {
         return Vec::new();
@@ -171,6 +174,21 @@ pub(crate) fn attach(answer: &mut serde_json::Map<String, serde_json::Value>, lo
 /// The pieces this process has recorded as seen ([`record_seen`]).
 static RECORDED: Mutex<Vec<LostPiece>> = Mutex::new(Vec::new());
 
+/// The piece the `koto next` this process runs cut off itself.
+static OWN_CUT: Mutex<Option<LostPiece>> = Mutex::new(None);
+
+/// Note that this `koto next` cut `piece` off itself. When a push then stops it
+/// before its answer, what is printed instead names the cut, and says that it
+/// was made. The mark stays for the next `koto next`, whose answer shows it.
+pub(crate) fn note_own_cut(piece: Option<LostPiece>) {
+    *OWN_CUT.lock().unwrap_or_else(|e| e.into_inner()) = piece;
+}
+
+/// The piece [`note_own_cut`] noted.
+pub(crate) fn own_cut() -> Option<LostPiece> {
+    *OWN_CUT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Record that the answer about to be printed shows `lost`, one
 /// `log_tail_seen` event for each. An event that can't be written leaves its
 /// mark standing, and the next `koto next` shows it again.
@@ -196,11 +214,15 @@ pub(crate) fn record_seen(backend: &dyn SessionBackend, name: &str, lost: &[Lost
 }
 
 /// [`attach`] what this process has recorded as seen to `printed`, an object
-/// that goes out in place of the answer that showed it. Without such a
-/// record it adds nothing.
+/// that goes out in place of the answer that showed it, or the piece it cut off
+/// itself when it stopped before that. With neither it adds nothing.
 pub(crate) fn attach_recorded(printed: &mut serde_json::Value) {
     if let Some(fields) = printed.as_object_mut() {
-        attach(fields, &RECORDED.lock().unwrap_or_else(|e| e.into_inner()));
+        let recorded = RECORDED.lock().unwrap_or_else(|e| e.into_inner());
+        match own_cut() {
+            Some(own) if recorded.is_empty() => attach(fields, &[own]),
+            _ => attach(fields, &recorded),
+        }
     }
 }
 

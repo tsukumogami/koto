@@ -59,7 +59,8 @@ pub struct Inspection {
     /// Whether the log is missing a piece no `koto next` has shown: it ends
     /// in an unfinished line, or holds the mark of one that was cut off.
     /// False for a session that can't be read, and for one that was
-    /// superseded or replaced, whose successor carries the mark.
+    /// superseded or replaced: its successor carries the mark, or the
+    /// command that opened a successor starting afresh has shown it.
     pub missing_piece: bool,
 }
 

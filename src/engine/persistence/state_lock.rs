@@ -4,10 +4,14 @@
 //!
 //! The lock belongs to the file, not to its path, and a cut of an unfinished
 //! last line puts another file at the path ([`super::tail_cut`]). Two rules
-//! keep one holder per log all the same. Whoever takes the lock checks that
+//! keep one holder per log across a cut. Whoever takes the lock checks that
 //! the file it locked is still the one at the path. And a holder that cuts
 //! its own log locks the new file before it goes there, and keeps it with the
 //! old one until its lock ends.
+//!
+//! Only the cut does the second. A pull, a resolve or a rewrite of the header
+//! puts a new file at the path without locking it, so another process can take
+//! the new file's lock while the holder of the old one still runs.
 //!
 //! [`lock_state_file`]: crate::session::SessionBackend::lock_state_file
 

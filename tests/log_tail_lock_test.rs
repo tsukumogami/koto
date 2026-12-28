@@ -340,7 +340,9 @@ fn equal_idempotent_appends_around_a_cut_write_one_event() {
         })
         .collect();
     // Long enough for both to be in their wait. The file they wait for then
-    // makes way for another, as in a cut.
+    // makes way for another, as in a cut. Nothing tells this test that they
+    // wait: a thread that starts later than this finds the new file at once,
+    // and the test passes without having checked a waiter.
     std::thread::sleep(Duration::from_millis(300));
     let there = log.with_file_name("new");
     std::fs::copy(&log, &there).unwrap();

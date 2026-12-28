@@ -447,40 +447,31 @@ blocked and the parent's gate keeps waiting. Its entry in
 `scheduler.materialized_children` then has a `kept` object that names the
 question and says what has to happen first. Every `koto next` of the parent
 checks again and replaces the child once nothing holds it. A child holding a
-person's verified answer stays until it finishes, so it has to be driven on.
+person's verified answer stays until it finishes or is cancelled, so it has to
+be driven on or cancelled (below).
 So answering the question a child is kept for doesn't free it when the answer is
 recorded in the child itself. `koto decisions answer --program` does that for a
 question the child raised, and `--in <child>` for one it passed up. To free the
 child, record the answer in another session, with `--in <that session>`.
-A cancelled child that holds a person's answer can't be driven on: `koto next`
-refuses it, the parent goes on counting it as running, and the batch doesn't
-end. Either of these gets the work going again and leaves the answer in the
-child:
-
-- If the rest of the batch isn't needed, override the parent's gate, when its
-  template allows that: `koto overrides record <parent> --gate <gate>
-  --rationale "<why>"`. The parent then goes on past the gate, and the tasks
-  behind the child don't run. Its other running children go on until they finish
-  or are cancelled themselves. Without `--with-data`, and with no
-  `override_default` for the gate in the template, the override reports
-  `all_success: true` and `any_failed: false`, so a parent that routes on those
-  goes on as if every task had succeeded. To give the real result, put the
-  gate's `output` from `koto next <parent>` in a file, set `all_complete` to
-  `true` in it, and add `--with-data @<file>`. Unchanged, the output still says
-  the batch isn't complete, and a parent that waits for that stays where it is.
-- If the rest is needed, cancel the parent and start a new one under another
-  name with the same tasks. The new parent runs every task again, the finished
-  ones too. Cancelling the old parent doesn't stop its other running children:
-  they go on until they finish or are cancelled themselves.
-
-`koto session cleanup <child> --force` is no way on: it loses the answer, and
-the batch still doesn't end.
 
 A child kept for an answer it gave to another session's question goes once that
 question is reversed or the session that asked is removed; the answer itself
 can't be reversed. The check looks at what the child itself holds: a child that
 is a batch parent is replaced even when one of its own children holds a
 question. A pin doesn't keep a running batch child.
+
+**A cancelled batch child.** `koto cancel <child>` ends the wait for a child,
+one kept as above included. The parent's next `koto next` counts it as failed,
+with `cancelled` as the reason, and the batch goes on by its `failure_policy`.
+The child's session stays as the cancel left it: a person's answer in it can
+still be read, and an open question stays open and can still be answered.
+`retry_failed` refuses a cancelled child, since `koto next` takes no more steps
+in it. To run its task again, submit the same tasks to a parent with a new name,
+which runs all of them, the finished ones too. Keep the child's session until
+the batch has ended and no `retry_failed` will follow, since a retry of another
+task opens the batch again. If the session is removed earlier, by `koto cancel
+--cleanup` or by `koto session cleanup`, the parent reports the child as missing
+and waits for it, even when it had counted it as failed.
 
 **Removing one by hand.** `koto session cleanup <name>` refuses a session an
 open question depends on: one that raised an open question, holds the answer

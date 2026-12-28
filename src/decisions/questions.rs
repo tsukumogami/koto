@@ -1026,6 +1026,44 @@ pub fn open_typed_needs(backend: &Backend, session: &str) -> Result<Vec<(String,
         .collect())
 }
 
+/// The earlier members of `session`'s run whose logs can say whether one of
+/// `open`, the needs [`open_typed_needs`] lists for it, is marked blocking:
+/// from the oldest member that raised one of them on, oldest first. A wait
+/// names a need only once it was raised, so no log before that counts. Empty
+/// when `session` raised them all itself, and for a session that absorbed
+/// its earlier ones, whose own log carries their waits. A need whose raiser
+/// isn't a member by its session id, as one an import carried, asks for the
+/// logs of all of them.
+pub fn members_since_raised(
+    backend: &Backend,
+    session: &str,
+    open: &[(String, String)],
+) -> Vec<String> {
+    if open.is_empty() {
+        return Vec::new();
+    }
+    // Newest first, `session` itself at the front.
+    let mut run = run_of(backend, session);
+    let ids: Vec<Option<String>> = run
+        .iter()
+        .map(|member| read::local_session_id(backend, member))
+        .collect();
+    let oldest = open
+        .iter()
+        .map(|(identity, _)| {
+            let raiser = identity.split_once('/').map(|(id, _)| id);
+            ids.iter()
+                .position(|id| id.is_some() && id.as_deref() == raiser)
+                .unwrap_or(run.len() - 1)
+        })
+        .max()
+        .unwrap_or(0);
+    run.truncate(oldest + 1);
+    run.remove(0);
+    run.reverse();
+    run
+}
+
 /// What the local store says of a need a wait names, for the session that
 /// declared the wait (PRD R6).
 #[derive(Debug, Clone, PartialEq, Eq)]

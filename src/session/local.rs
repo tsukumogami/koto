@@ -1501,9 +1501,8 @@ fn commit_context_add(
 /// path. A context write nested inside a held manifest lock (the store write
 /// of `koto context add`, a write under a decision writer's lock) runs under
 /// that hold: a second `flock` of the file on a descriptor of its own would
-/// wait on the first forever. Unlike `held_state_locks` this changes what
-/// runs, so release builds keep it too. It is kept per thread, so another
-/// thread of this process still takes the `flock` and waits its turn.
+/// wait on the first forever. It is kept per thread, so another thread of
+/// this process still takes the `flock` and waits its turn.
 mod held_manifest_locks {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;

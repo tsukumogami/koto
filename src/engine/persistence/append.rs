@@ -1277,9 +1277,8 @@ pub(crate) fn rewrite_log_header(
         new.push('\n');
     }
     match cut {
-        Some((after_seq, bytes)) => {
-            Ok(tail_cut::cut(path, &held.lock, &mut new, after_seq, bytes)?)
-        }
+        Some((after_seq, bytes)) => Ok(tail_cut::cut(path, &held.lock, &mut new, after_seq, bytes)
+            .map_err(AppendFailed::from)?),
         None => replace_log_bytes(path, new.as_bytes()),
     }
 }

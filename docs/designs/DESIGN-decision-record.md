@@ -1351,14 +1351,17 @@ fails `time`.
 **What koto reads.** `prompt::FIELDS_READ` lists every path koto reads from a record: from the
 call, `isSidechain`, `timestamp`, the tool name, the call id, and each question's `question`,
 `header` and option `label`; from the result, `isSidechain`, the tool-use id, `is_error`,
-`toolUseResult.answers` and `permissionDecision`'s `decision` and `source`. The source must be
+`toolUseResult.answers`, the optional `toolUseResult.annotations`' `unanswered` and
+`toolUseResult.afkTimeoutMs`, and `permissionDecision`'s `decision` and `source`. The source must be
 exactly one of `prompt::USER_REPLY_SOURCES`, the values the captured records show for a reply the
 user gave (`user_temporary` so far); any other, a prefix match included, fails `result`. A unit
 test walks each path through the committed fixtures, which keep the real record's structure with
 every text value replaced by a marker string, so a path the structure lacks fails the build. The
 list is kept by hand beside the reads; deriving it from them would need a recording wrapper around
-every `Value` access, more machinery than the list it replaces. At run time a missing field fails the `shape` check rather than
-reading as absent: the trust rests on a format koto observes and doesn't own, and a change to it
+every `Value` access, more machinery than the list it replaces. At run time a missing field that isn't
+optional fails the `shape` check rather than reading as absent. The one exception is an `answers`
+map with no entry for the question: that prompt ended without an answer to it, and is refused as
+`prompt_unanswered` (see "The refusal" below). The trust rests on a format koto observes and doesn't own, and a change to it
 must refuse answers, not misread them.
 
 **Reuse.** One call position verifies one answer on a host. Every local answer to the question is
@@ -1413,7 +1416,8 @@ since `koto/imported-from` names one source, not the list Decision 1 describes. 
 errs toward less trust.
 
 **The refusal.** Every check failure is `prompt_unverified` on field `prompt`, naming the pointer
-and the check. No record text is echoed, since the record holds the person's whole conversation.
+and the check. A prompt that ended without an answer to the question is `prompt_unanswered` on the
+same field: a caller may keep a pick koto couldn't verify, and here there is none. No record text is echoed, since the record holds the person's whole conversation.
 
 #### Alternatives Considered
 

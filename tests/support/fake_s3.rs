@@ -451,7 +451,9 @@ impl FakeS3 {
     }
 
     /// Stop failing requests: undo every [`FakeS3::fail`], every
-    /// [`FakeS3::end_listing`] and every change to how a GET is answered.
+    /// [`FakeS3::end_listing`] and every change to how a GET is answered. A
+    /// [`FakeS3::fail_later`] whose count isn't through yet stays, and still
+    /// starts failing when it is.
     pub fn clear_faults(&self) {
         let mut st = lock(&self.state);
         st.faults.clear();
@@ -589,7 +591,12 @@ impl FakeS3 {
 
     /// Answer the next `handled` `method` requests for exactly `key` as
     /// usual, and every one after them with `status`. `handled` is 1 or
-    /// more; [`FakeS3::fail`] fails them from the next request on.
+    /// more, and 0 acts like 1; [`FakeS3::fail`] fails them from the next
+    /// request on.
+    ///
+    /// Handling a request and counting it take the lock separately, here and
+    /// in [`FakeS3::put_in_turn`], so the count is exact only for requests sent
+    /// one after another.
     pub fn fail_later(&self, method: &str, key: &str, status: u16, handled: usize) {
         self.push_turn(method, key, handled, TurnAct::Fail(status));
     }
