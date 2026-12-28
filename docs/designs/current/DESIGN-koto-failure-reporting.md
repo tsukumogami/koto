@@ -467,9 +467,11 @@ byte read; an Aho-Corasick automaton finds all overlapping matches, which merge
 into spans; each span becomes one marker; output is emitted by raw offset up to
 `limit`, with a span that starts before `limit` emitted whole; a final cut at
 `limit` backs off to the start of any marker it would split and to a character
-boundary. When koto killed the process (timeout, wait failure) and the reader
-kept everything the stream carried, a trailing suffix of 8 or more bytes that
-is a prefix of a known value is masked too. (The condition is on what the
+boundary. When the stream may end mid-value, because koto killed the process
+(timeout, wait failure) or stopped waiting for the stream, and the reader kept
+everything the stream carried, a trailing suffix of 8 or more bytes that is a
+prefix of a known value is masked too, and so is one right before the closing
+line breaks. (The condition is on what the
 reader kept, not on the capture bound: a value that starts before the bound
 and is cut off by the kill just past it would otherwise leave a fragment.)
 Each stream reports its own truncation flag, set when the stream carried more
@@ -892,9 +894,12 @@ marker as an equality test.
 **Fragments at cuts.** Every cut (64 KiB, 4 KiB, the 500-character fold, the
 per-field finding caps) runs after redaction and never splits a marker, and
 lookahead retention means a value that starts before the capture bound is seen
-whole. When a stream ends mid-value because koto killed the process, a trailing
-suffix of 8 or more bytes that is a prefix of a known value is masked; up to 7
-bytes of a value's start can remain.
+whole. A stream may stop anywhere when koto killed the process or stopped
+waiting for the stream. When such a text ends in the first 8 or more bytes of a
+known value, with or without line breaks after them, koto masks those bytes. A
+shorter piece, or one followed by anything other than line breaks, stays as it
+is. So does one whose closing line breaks run past what the reader kept, and
+one that has 8 bytes only with a line break of its own, when another follows.
 
 **No new secret surface.** The `Redactor` holds known values for one tick, the
 lifetime `CommandEnv` already gives them. Nothing that contains its automaton
