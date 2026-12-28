@@ -59,8 +59,9 @@ pub(crate) fn unseen_in_any(events: &[Event]) -> Vec<LostPiece> {
         .collect()
 }
 
-/// [`unseen_in_any`] of the bucket's copy of a log, with the marks only this
-/// host's copy at `here` holds after them. The seal of a supersede goes into
+/// [`unseen_in_any`] of the bucket's copy of a log, and the marks only this
+/// host's copy at `here` holds: ordered by their seq, the bucket's first
+/// where two share one. The seal of a supersede goes into
 /// the bucket's whole copy, and an unfinished line is cut off this host's log
 /// alone, so its mark is in no other place. A mark the bucket holds too counts
 /// as the bucket has it, shown or not. This host's copy adds nothing when it

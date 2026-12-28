@@ -785,18 +785,26 @@ fn a_supersede_names_each_mark_of_the_two_copies_once() {
 }
 
 /// A log on this host that can't be read stops nothing: the marks the bucket
-/// holds are named.
+/// holds are named. The broken line isn't the last one, since a reader drops
+/// that and goes on.
 #[test]
 fn a_supersede_beside_an_unreadable_log_names_the_buckets_marks() {
     let s = Session::new(true);
     let last = seq_of_last(&s.log());
     s.end_in(HALF);
     s.ok(&["session", "flush", "s"]);
-    s.end_in(b"{\"seq\":9,\"timestamp\":\n");
+    let mut log = s.log();
+    let end = log[..log.len() - 1].iter().rposition(|b| *b == b'\n');
+    let at = end.unwrap() + 1;
+    log.splice(at..at, *b"{\"seq\":9,\"timestamp\":\n");
+    std::fs::write(s.log_path(), log).unwrap();
+    let unreadable = || koto::engine::persistence::parse_state_log(&s.log()).is_err();
+    assert!(unreadable());
     for _ in 0..2 {
         let answer = only_object(&s.ok(SUPERSEDE));
         assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
         assert!(answer.get("tail_cuts").is_none(), "{answer}");
+        assert!(unreadable());
     }
 }
 
