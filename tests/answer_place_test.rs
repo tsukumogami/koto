@@ -85,6 +85,8 @@ const OWES: &str = "still owes its bucket a push";
 enum Way {
     Prompt,
     Typed,
+    /// A reply the program hosting an unattended session states they sent.
+    Stated,
     Program,
 }
 
@@ -260,7 +262,7 @@ impl Host {
         let need = self.write("need.json", &need.to_string());
         match way {
             Way::Program => args.extend(["--need-file", &need]),
-            Way::Prompt | Way::Typed => args.extend(["--subject", &packet]),
+            Way::Prompt | Way::Typed | Way::Stated => args.extend(["--subject", &packet]),
         }
         let raised = self.ok(&args).json();
         let id = raised["id"].as_str().unwrap().to_string();
@@ -320,16 +322,19 @@ impl Host {
                 fx::install(&harness, &fx::render(&lines, &harness, &[&ask.header]));
                 args.extend(["--in", &answerer, "--prompt", &prompt]);
             }
-            Way::Typed => {
+            Way::Typed | Way::Stated => {
                 let asking = format!(
                     "Waiting on you: {}. {} or {}?",
                     ask.header, labels[0], labels[1]
                 );
-                let record = [
+                let mut record = [
                     turn(&harness, 1, "the brief"),
                     said(&harness, &asking),
                     turn(&harness, 2, &reply),
                 ];
+                if matches!(way, Way::Stated) {
+                    record[2]["promptSource"] = json!("sdk");
+                }
                 let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
                 fx::install(&harness, &record.concat());
                 args.extend(["--in", &answerer, "--typed", &typed, "--digest", &digest]);
@@ -340,6 +345,10 @@ impl Host {
             Way::Program => self.run_env(&[], &args),
             Way::Prompt | Way::Typed => {
                 self.run_env(&[("CLAUDE_CODE_SESSION_ID", &harness)], &args)
+            }
+            Way::Stated => {
+                let session = ("CLAUDE_CODE_SESSION_ID", harness.as_str());
+                self.run_env(&[session, ("CLAUDE_CODE_SESSION_ATTENDED", "0")], &args)
             }
         }
     }
@@ -521,6 +530,19 @@ fn an_answer_is_recorded_only_where_the_session_runs() {
     s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
     s.b.records(&s.asks[1], Way::Typed);
     s.b.records(&s.asks[2], Way::Program);
+}
+
+/// The place is asked before the reply is looked at, so a host's statement
+/// moves nothing.
+#[test]
+fn a_reply_a_host_states_is_refused_away_from_the_session_too() {
+    let s = scene();
+    let ask = &s.asks[1];
+    let (code, refusal) = s.b.refuses(&s.s3, ask, Way::Stated, &[]);
+    assert_eq!(refusal["code"], "session_elsewhere", "{refusal}");
+    assert_eq!(code, Some(2), "{refusal}");
+    assert_eq!(refusal["machine"], json!("a"), "{refusal}");
+    s.a.records(ask, Way::Stated);
 }
 
 /// A rewind carries a session on as a tick does; an import does too, in its
@@ -850,6 +872,148 @@ fn a_restarted_session_runs_where_it_was_restarted() {
         a.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
         c.runs_elsewhere(&s3, &asks, RAISER, json!("b"));
         b.records(&asks[0], WAYS[0]);
+    }
+}
+
+/// Why a home has no usable id: its file is damaged, or it was copied along
+/// from another machine.
+#[derive(Debug, Clone, Copy)]
+enum Broken {
+    Damaged,
+    Copied,
+}
+
+/// [`RAISER`], made on `a` and restarted on `b`, where every step since, the
+/// restart's own among them, was taken in a home without a usable id. `b` has
+/// a question open for each way of answering. `c` works on the same sessions
+/// and has no copy of this one.
+fn restarted_without_ids(why: Broken) -> (Scene, Host) {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let mut b = a.beside(&s3, "b");
+    let c = a.beside(&s3, "c");
+    a.init(RAISER);
+    for host in [&a, &b, &c] {
+        host.init(&host.answerer());
+    }
+    match why {
+        Broken::Damaged => b.damage_id(),
+        Broken::Copied => b.system = "another system".to_string(),
+    }
+    b.replace(&s3, RAISER, &["--restart"]);
+    b.next(RAISER, "stay");
+    let asks = WAYS.map(|way| b.raise(way)).into();
+    let scene = Scene {
+        _records: fx::Records::new(),
+        s3,
+        a,
+        b,
+        asks,
+    };
+    (scene, c)
+}
+
+/// Without an id on its last step, a restarted session is told by the machine
+/// its new start names and the one that wrote to it last, as a session made by
+/// `koto init` is.
+#[test]
+fn a_restarted_session_without_an_id_runs_on_the_machine_its_start_names() {
+    let (s, _c) = restarted_without_ids(Broken::Damaged);
+    s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, Value::Null);
+    let (_, refusal) = s.a.refuses(&s.s3, &s.asks[0], Way::Prompt, &[]);
+    let message = refusal["error"].as_str().unwrap();
+    assert!(
+        message.contains("its log says it was started on or last imported to 'b'"),
+        "{message}"
+    );
+    s.record_all(&s.b);
+}
+
+/// Another machine that only added a context key doesn't run the session, so
+/// it takes no answer. Neither does the right one, until its next step with an
+/// id.
+#[test]
+fn a_restarted_session_without_an_id_isnt_answered_where_only_a_key_was_added() {
+    let (s, c) = restarted_without_ids(Broken::Damaged);
+    c.add_key(RAISER, "note.txt");
+    let on_c = c.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(on_c.contains("its log names 'b'"), "{on_c}");
+    s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    std::fs::remove_file(s.b.id_file()).unwrap();
+    s.b.take(RAISER);
+    s.b.next(RAISER, "stay");
+    c.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+    s.record_all(&s.b);
+}
+
+/// The same when it was really carried on there by a step without an id: the
+/// two signs disagree, until the next step there with one.
+#[test]
+fn a_restarted_session_carried_on_without_an_id_waits_for_a_step_with_one() {
+    let (s, c) = restarted_without_ids(Broken::Damaged);
+    c.damage_id();
+    c.next(RAISER, "stay");
+    c.cant_tell(&s.s3, &s.asks, "unreadable");
+    s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    std::fs::remove_file(c.id_file()).unwrap();
+    c.next(RAISER, "stay");
+    s.b.ok(&["session", "new-home-id"]);
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("c"));
+    for way in WAYS {
+        c.records(&c.raise(way), way);
+    }
+}
+
+/// A machine with no name set is known by its hostname, which a restart
+/// records, so its own answers go through with an id on the last step and
+/// without one.
+#[test]
+fn a_restarted_session_is_answered_on_a_machine_with_no_name_set() {
+    for has_id in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let _records = fx::Records::new();
+        let mut a = Host::new(&s3, "a");
+        a.home.machine = String::new();
+        // The answers are recorded in this one.
+        a.init(&a.answerer());
+        a.init(RAISER);
+        if !has_id {
+            a.damage_id();
+        }
+        a.replace(&s3, RAISER, &["--restart"]);
+        a.next(RAISER, "stay");
+        for way in WAYS {
+            a.records(&a.raise(way), way);
+        }
+    }
+}
+
+/// A machine that got another name after the restart: without an id its new
+/// name speaks against it. One tick settles that in a home that can write an
+/// id. In one whose id file is damaged or was copied along no tick does, until
+/// the home has a new id.
+#[test]
+fn a_renamed_machine_keeps_a_restarted_session_once_a_step_has_its_id() {
+    let (mut s, _c) = restarted_without_ids(Broken::Damaged);
+    s.b.home.machine = "b-new".to_string();
+    s.b.init(&s.b.answerer());
+    let message = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(message.contains("its log names 'b'"), "{message}");
+    std::fs::remove_file(s.b.id_file()).unwrap();
+    s.b.next(RAISER, "stay");
+    s.record_all(&s.b);
+
+    for why in [Broken::Damaged, Broken::Copied] {
+        let (mut s, _c) = restarted_without_ids(why);
+        s.b.home.machine = "b-new".to_string();
+        s.b.init(&s.b.answerer());
+        s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        s.b.next(RAISER, "stay");
+        let message = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert!(message.contains("its log names 'b'"), "{why:?}: {message}");
+        s.b.ok(&["session", "new-home-id"]);
+        s.b.next(RAISER, "stay");
+        s.record_all(&s.b);
     }
 }
 
@@ -1819,6 +1983,54 @@ fn a_renamed_machine_keeps_its_sessions() {
     let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
     assert!(message.contains("its log names 'a'"), "{message}");
     assert!(message.contains("`koto next raiser` once"), "{message}");
+    s.a.next(RAISER, "stay");
+    s.record_all(&s.a);
+}
+
+/// A session made on `a`, whose koto home was then copied to a machine with
+/// another name: the last step there carries no id, and no further one does
+/// until the home has an id of its own. The refusal names both, in the order
+/// that gets the answer recorded.
+#[test]
+fn a_copied_home_on_a_renamed_machine_is_told_to_get_an_id_before_the_next_step() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    s.a.system = "another machine".to_string();
+    s.a.home.machine = "a-new".to_string();
+    s.a.init(&s.a.answerer());
+    s.a.next(RAISER, "stay");
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    let new_id = message.find("`koto session new-home-id`");
+    let next = message.find("`koto next raiser` once");
+    assert!(new_id.is_some() && new_id < next, "{message}");
+    s.a.next(RAISER, "stay");
+    assert_eq!(s.a.cant_tell(&s.s3, &s.asks, "unreadable"), message);
+
+    s.a.ok(&["session", "new-home-id"]);
+    s.a.next(RAISER, "stay");
+    s.record_all(&s.a);
+}
+
+/// The same with an id file in order on a system that gives no identifier to
+/// check it against: no new id is needed, only a step once the identifier is
+/// back.
+#[test]
+fn a_renamed_machine_with_no_system_identifier_is_told_to_wait_for_it() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    let system = std::mem::take(&mut s.a.system);
+    s.a.home.machine = "a-new".to_string();
+    s.a.init(&s.a.answerer());
+    s.a.next(RAISER, "stay");
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(!message.contains("new-home-id"), "{message}");
+    let back = message.find("Once the identifier is back");
+    let next = message.find("`koto next raiser` once");
+    assert!(back.is_some() && back < next, "{message}");
+    s.a.next(RAISER, "stay");
+    assert_eq!(s.a.cant_tell(&s.s3, &s.asks, "unreadable"), message);
+
+    s.a.system = system;
     s.a.next(RAISER, "stay");
     s.record_all(&s.a);
 }

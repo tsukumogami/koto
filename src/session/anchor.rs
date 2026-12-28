@@ -2518,8 +2518,9 @@ pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     })?;
     count_holds_io(0, 1);
     // The bucket's copy goes up only once the local holds directory is open,
-    // so an anchor whose directory is gone or whose holds area is a symlink
-    // costs no request on any tick.
+    // so this write sends nothing for an anchor whose directory is gone or
+    // whose holds area is a symlink. The comparison still lists the anchor's
+    // pointers, once per check window while one is missing.
     let sent = std::cell::Cell::new(false);
     publish_holds_pointer(&base, anchor, workflow, &body, || {
         if let Some(cloud) = store.as_cloud() {

@@ -52,7 +52,7 @@ jobs:
         # carries it into --partition. To raise it, add the next number here.
         # The numbers start at 1: doctests run in partition 1, and each
         # partition's artifacts are named lcov-<i> and junit-<i>.
-        partition: [1, 2]
+        partition: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -363,6 +363,11 @@ jobs:
       # Linux only.
       - name: Host pool and background tests
         run: cargo nextest run --locked --profile ci -p koto --test pool_skeleton --test pool_background --test pool_queue --test pool_crash --test pool_status --test pool_compat --test background_output
+
+      # macOS's own bash is 3.2, older than any on the Linux runners, and the
+      # plugin's hooks run under it there.
+      - name: Plugin hook tests
+        run: PATH="/bin:$PATH" KOTO_BIN="$PWD/target/debug/koto" /bin/bash plugins/koto-skills/hooks/test/pre-tool-use-agent.test.sh
 
       # The same command as the `clippy` entry of scripts/ci/static-checks.list,
       # which lints the Linux side; change both together.

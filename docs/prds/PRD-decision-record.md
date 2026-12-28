@@ -739,8 +739,9 @@ to an id-shaped value, and both say so.
 - **R71.** Every refusal of a person's answer exits 2 with code `prompt_unverified`, field
   `prompt`, and a message naming the pointer and the check that failed (`session`, `record`,
   `call`, `tool`, `position`, `identity`, `question-text`, `options`, `result`, `sidechain`,
-  `time`, `shape`, `call-position-reused` or `content`). No text from the record appears in koto's
-  output.
+  `time`, `shape`, `call-position-reused` or `content`). A prompt that ended without an answer to
+  the question has code `prompt_unanswered` instead, and its message says the question is still
+  open. No text from the record appears in koto's output.
 
 **Which entries count and which is in effect**
 
@@ -1515,9 +1516,10 @@ terminal`. Then `koto init S --continues P --supersede` fences P.
 - [ ] A shown question text with one byte changed, with trailing whitespace or in another Unicode
   normalization, and labels with one byte changed, in another case, dropped, added or swapped,
   each fail (R65).
-- [ ] A renamed field in the call, a missing field in the result, a result with no answer for the
-  question, an invalid JSON line holding the call id, a result before its call, a call id on two
-  lines and a line over 16 MiB each fail with `shape` (R66).
+- [ ] A renamed field in the call, a missing field in the result, an invalid JSON line holding the
+  call id, a result before its call, a call id on two lines and a line over 16 MiB each fail with
+  `shape` (R66). A result with no answer for the question is refused with `prompt_unanswered`
+  (R71).
 - [ ] A second answer citing a used position fails with `call-position-reused` and leaves the
   first unchanged; of two answers started together on one position, from one answering session
   or from two, twenty times over, exactly one is recorded each time (R67).

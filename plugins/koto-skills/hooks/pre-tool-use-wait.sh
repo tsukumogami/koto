@@ -9,9 +9,15 @@
 # the flag and appends `wait_ended{activity}` when the pointed wait is still
 # in effect and was recorded in this harness session.
 #
-# The hook runs on every tool call, so it costs one file-system operation
-# and starts no process on the common path. It uses bash builtins only: no
-# jq, no other program, until it starts koto. It:
+# The hook runs on every tool call, so on the common path it starts one
+# short process, the `cat` that reads the payload, and makes one file-system
+# test. The payload can come through a socket, which can't be opened as
+# /dev/stdin on Linux; `cat` reads the open standard input, and the plugin's
+# other hooks read theirs the same way. Nothing slow may come before that
+# read, and the script sets no time limit of its own: a payload that
+# never ends holds the call until the `timeout` in hooks.json stops the hook.
+# Up to there it has written and ended nothing. It uses no other program than
+# jq, for one question that is rarely asked (below), and koto. It:
 #
 #   1. reads `session_id` (the harness id) and `tool_name` from the payload
 #      text, and gives up unless the id matches ^[A-Za-z0-9_-]{1,128}$. The
@@ -23,13 +29,19 @@
 #      through a symlink planted at that path). `koto wait
 #      set` reads the stamp to record `activity_hook: seen`, since a wait is
 #      recorded during such a call. When that koto call is not inert (below),
-#      it also runs `koto wait touch`, which tests the flag itself and
-#      returns at once without one;
+#      it goes on as with any other call;
 #   3. on any other call, makes one `[ -e ]` test of the flag, and when the
 #      flag is there and the call is not exempt, runs `koto wait touch`.
 #
 # Exempt from ending a wait (DESIGN-declared-waits.md, Decision 6):
 #
+#   - a call of a subagent: the session that started it may well be waiting
+#     for that work, or for an answer beside it. The harness puts `agent_id`
+#     at the top level of a subagent's payload and leaves it out of the
+#     session's own (pre-tool-use-agent.sh goes by the same field). jq looks
+#     for it, and only when the flag is there and the payload holds the text
+#     `"agent_id"` at all. When jq is missing or can't read the payload, the
+#     call counts as the session's own and ends the wait;
 #   - a shell call that is a single inert koto command: its first word is
 #     `koto` after `KOTO_*=value` assignments only; it holds none of `;`,
 #     `&`, `|`, `<`, `>`, `(`, a backtick or a newline (so no `&&`, `||` or
@@ -59,7 +71,11 @@ exec 2>&-
 # The harness question tool, exempt from ending a wait.
 QUESTION_TOOL='AskUserQuestion'
 
-payload="$(</dev/stdin)"
+# The patterns below name ASCII characters only. Bytes instead of characters
+# keep them fast on a large payload.
+LC_ALL=C
+
+payload="$(cat)"
 
 sid_re='[{,][[:space:]]*"session_id"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
 [[ $payload =~ $sid_re ]] || exit 0
@@ -77,7 +93,16 @@ tool=""
 tool_re='[{,][[:space:]]*"tool_name"[[:space:]]*:[[:space:]]*"([^"\\]*)"'
 [[ $payload =~ $tool_re ]] && tool="${BASH_REMATCH[1]}"
 
+# Whether a subagent makes this call (see the header).
+from_subagent() {
+  [[ $payload == *'"agent_id"'* ]] || return 1
+  printf '%s' "$payload" |
+    jq -e 'type == "object" and has("agent_id")' >/dev/null 2>/dev/null
+}
+
 touch_wait() {
+  [ -e "$waits/$id" ] || return 0
+  from_subagent && return 0
   koto wait touch --harness-session "$id" </dev/null >/dev/null 2>/dev/null
 }
 
@@ -158,7 +183,6 @@ if [ "$koto_call" -eq 1 ]; then
   exit 0
 fi
 
-[ -e "$waits/$id" ] || exit 0
 [ "$tool" = "$QUESTION_TOOL" ] && exit 0
 touch_wait
 exit 0

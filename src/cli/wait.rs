@@ -4,8 +4,10 @@
 //! - `set` records a wait as a `wait_recorded` event on the session's own
 //!   log. A wait already in effect is ended first with
 //!   `wait_ended{replaced}`, so the log reads in order.
-//! - `clear` ends the wait in effect with `wait_ended{cleared}`; with none in
-//!   effect it writes nothing and exits 0.
+//! - `clear` ends the wait in effect with `wait_ended{cleared}`. With none in
+//!   effect it writes the same end only to take back a blocking mark the
+//!   session's own wait left on an open need ([`handle_clear`]), and else
+//!   nothing; it exits 0 either way.
 //! - `show` prints the read, `koto_session_reader::waits::read`, by session
 //!   name or, with `--harness-session`, through the pointer on that harness
 //!   session's root anchor.
@@ -50,8 +52,9 @@
 //! reads `unknown`.
 //!
 //! Every read also lists, under `needs`, the open typed needs the session's
-//! run raised, each marked `blocking` while the wait in effect names it
-//! (PRD R12). `show --dialog-text <text | @file>` adds `dialog_need`: the
+//! run raised, each marked `blocking` from the wait that names it until the
+//! session takes that back (PRD R12, [`koto_session_reader::waits::Marks`]).
+//! `show --dialog-text <text | @file>` adds `dialog_need`: the
 //! blocking need whose `[need <identity>]` tag the text carries, or `null`.
 //! The text is capped at [`DIALOG_TEXT_CAP`] bytes, searched only for the
 //! tags, and neither stored nor echoed. A read on a wait whose
@@ -77,7 +80,10 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use crate::decisions::chain::{session_presence, Presence};
-use crate::decisions::questions::{needs_standing, open_typed_needs, NeedStanding};
+use crate::decisions::decider::AGENT_ENV;
+use crate::decisions::questions::{
+    members_since_raised, needs_standing, open_typed_needs, NeedStanding,
+};
 use crate::engine::types::{now_iso8601, Event, EventPayload, WaitEnded, WaitRecorded};
 use crate::session::anchor;
 use crate::session::context::ContextStore;
@@ -121,7 +127,12 @@ pub enum WaitCommand {
         ended_by_host: Option<String>,
     },
 
-    /// End the wait in effect, if there is one
+    /// End the wait in effect, if there is one, and stop its open questions
+    /// from reading as blocking
+    ///
+    /// An open question the session's own wait named reads as blocking after
+    /// that wait ends too, until this command or a new `set` without it.
+    /// Ending a wait a host program recorded leaves its questions blocking.
     Clear {
         /// Session name
         name: String,
@@ -495,11 +506,16 @@ fn read_log(backend: &dyn SessionBackend, name: &str) -> Vec<Event> {
 /// koto's answers to the read's questions: a session's standing from the
 /// store and its log and template, a need's standing for the waiting
 /// session, read from the local store once for every need the current wait
-/// names, and the open typed needs the waiting session's run raised.
+/// names, and the open typed needs the waiting session's run raised with the
+/// earlier logs that can say which of them are blocking.
 struct StoreLookups<'b> {
     backend: &'b crate::session::Backend,
     needs: BTreeMap<String, NeedStanding>,
     open: Result<Vec<(String, String)>, String>,
+    /// The logs of [`members_since_raised`], from this machine's copies: no
+    /// request goes out for them, and none is read while the session itself
+    /// raised every open need.
+    earlier: Vec<Option<Vec<Event>>>,
 }
 
 impl<'b> StoreLookups<'b> {
@@ -521,10 +537,31 @@ impl<'b> StoreLookups<'b> {
         } else {
             needs_standing(backend, session, &identities)
         };
+        let open = open_typed_needs(backend, session);
+        let earlier = members_since_raised(backend, session, open.as_deref().unwrap_or_default())
+            .iter()
+            .map(|member| {
+                let read = backend.read_events_local(member);
+                read.ok().map(|(_, events)| events)
+            })
+            .collect();
         StoreLookups {
             backend,
             needs,
-            open: open_typed_needs(backend, session),
+            open,
+            earlier,
+        }
+    }
+
+    /// Why the read of `name` gave no answer ([`waits::NeedsUnresolved`]).
+    fn unresolved(&self, name: &str) -> String {
+        match &self.open {
+            Err(why) => format!("the session's open needs could not be listed: {why}"),
+            Ok(_) => format!(
+                "whether an open need is blocking can't be told, because a wait event or an \
+                 earlier log of this run can't be read. The session settles it by declaring its \
+                 wait again with `koto wait set {name}`"
+            ),
         }
     }
 }
@@ -558,6 +595,10 @@ impl Lookups for StoreLookups<'_> {
                 })
                 .collect()
         })
+    }
+
+    fn earlier_logs(&self) -> &[Option<Vec<Event>>] {
+        &self.earlier
     }
 
     fn need_open(&self, identity: &str) -> Option<bool> {
@@ -637,20 +678,24 @@ fn print_read_after_write(
     match waits::read(name, &events, &lookups, SystemTime::now()) {
         Ok(read) => {
             println!("{}", serde_json::to_string(&read)?);
+            if matches!(written, Written::Ended) {
+                let still = read
+                    .needs
+                    .iter()
+                    .filter(|need| need.blocking)
+                    .map(|need| need.identity.as_str())
+                    .collect::<Vec<_>>();
+                say_still_blocking(name, &still);
+            }
             Ok(())
         }
-        Err(_) => {
-            let why = lookups.open.err().unwrap_or_default();
-            unreadable(format!(
-                "the session's open needs could not be listed: {why}"
-            ))
-        }
+        Err(_) => unreadable(lookups.unresolved(name)),
     }
 }
 
 /// Print `name`'s read, with `dialog_need` for `dialog` when one is given.
-/// A read whose needs can't be listed refuses with `store_unreadable`
-/// instead: the read can't be given whole.
+/// A read whose needs can't be listed, or can't be told blocking or not,
+/// refuses with `store_unreadable` instead: the read can't be given whole.
 fn print_read(
     backend: &crate::session::Backend,
     name: &str,
@@ -659,10 +704,7 @@ fn print_read(
 ) -> anyhow::Result<()> {
     let lookups = StoreLookups::new(backend, name, events);
     let Ok(mut read) = waits::read(name, events, &lookups, SystemTime::now()) else {
-        let why = lookups.open.err().unwrap_or_default();
-        ReadRefusal::StoreUnreadable.emit(&format!(
-            "the session's open needs could not be listed: {why}"
-        ));
+        ReadRefusal::StoreUnreadable.emit(&lookups.unresolved(name));
     };
     if let Some(text) = dialog {
         read.dialog_need = Some(waits::dialog_need(&read.needs, text));
@@ -807,6 +849,11 @@ fn write_failed(message: &str) -> ! {
 /// right after the record ([`write_waited_by`]), so its terminal tick can
 /// ring this session ([`ring_waiters`]). The names are checked against the
 /// session-name rule before anything at all is written.
+///
+/// A wait a subagent records ([`from_subagent`]) names no harness session:
+/// the tool-call hook leaves a subagent's calls alone, and the pointer and
+/// the flag belong to the wait of the session that started it. A need this
+/// wait newly marks blocking is named on stderr ([`say_newly_blocking`]).
 pub(crate) fn record(
     backend: &crate::session::Backend,
     name: &str,
@@ -828,7 +875,8 @@ pub(crate) fn record(
             &now_iso8601(),
         )?;
     }
-    let harness = harness_from_env();
+    let harness = harness_from_env().filter(|_| !from_subagent());
+    let newly = newly_blocking(backend, name, events, &items);
     let previous = current.and_then(|c| Some((c.record.harness_session.clone()?, c.seq)));
     let now = now_iso8601();
     let wait_id = new_wait_id(name, events, &now);
@@ -845,6 +893,7 @@ pub(crate) fn record(
         ended_by: ended_by_host.map(str::to_string),
     };
     backend.append_event(name, &EventPayload::WaitRecorded(record), &now)?;
+    say_newly_blocking(name, &newly, ended_by_host.is_some());
     write_waited_by(backend, name, &named);
     // A replaced wait recorded in another harness session no longer has
     // anything for that session's hook to end.
@@ -870,6 +919,73 @@ pub(crate) fn record(
         None => {}
     }
     Ok(())
+}
+
+/// Whether this command comes from a subagent of the session rather than
+/// from the session itself, by the agent the shipped hook
+/// `plugins/koto-skills/hooks/pre-tool-use-agent.sh` puts in the command's
+/// environment: `main` for the session's own calls, the subagent's id
+/// otherwise. Without the variable the command counts as the session's.
+fn from_subagent() -> bool {
+    std::env::var(AGENT_ENV).is_ok_and(|agent| !agent.is_empty() && agent != "main")
+}
+
+/// The open needs of `name` that `items` name and that aren't known to be
+/// blocking in `events` yet, each once. None when the open needs can't be
+/// listed: the read says so, and the wait is recorded all the same.
+fn newly_blocking(
+    backend: &crate::session::Backend,
+    name: &str,
+    events: &[Event],
+    items: &[WaitItem],
+) -> Vec<String> {
+    let named = waits::named_needs(items);
+    if named.is_empty() {
+        return Vec::new();
+    }
+    let lookups = StoreLookups::new(backend, name, events);
+    let marks = waits::run_marks(events, &lookups);
+    let open = lookups.open_needs().unwrap_or_default();
+    open.into_iter()
+        .map(|need| need.identity)
+        .filter(|id| named.contains(&id.as_str()) && marks.blocking(id) != Some(true))
+        .collect()
+}
+
+/// Say on stderr, in one line, that `needs` now read blocking and how the
+/// session takes that back. The mark outlives the wait, so the session that
+/// declared it has to know the way.
+fn say_newly_blocking(name: &str, needs: &[String], by_host: bool) {
+    if needs.is_empty() {
+        return;
+    }
+    let way_back = if by_host {
+        format!(
+            "the session itself declares a wait without it with `koto wait set {name}`; ending \
+             the host's wait doesn't do it"
+        )
+    } else {
+        format!("run `koto wait clear {name}`, or declare a wait without it")
+    };
+    eprintln!(
+        "note: blocking until answered or withdrawn: {}. If one stops holding up the work, {way_back}.",
+        needs.join(", ")
+    );
+}
+
+/// Say on stderr, in one line, that `needs` read blocking after a `clear`,
+/// and what takes that back. A host program's wait named them, or was
+/// recorded after the session's own, and ending it takes no mark back.
+fn say_still_blocking(name: &str, needs: &[&str]) {
+    if needs.is_empty() {
+        return;
+    }
+    eprintln!(
+        "note: still blocking after the clear, because of a host program's wait: {}. If one \
+         stops holding up the work, the session itself declares a wait without it with \
+         `koto wait set {name}`.",
+        needs.join(", ")
+    );
 }
 
 /// The sessions `items`' `session` items name, each once, in the order
@@ -1016,10 +1132,35 @@ pub(crate) fn end(
     Ok(())
 }
 
+/// `clear`: end the wait in effect as `cleared`, which also takes back the
+/// blocking marks of the session's own waits ([`waits::Marks`]). With the
+/// wait over already, the same end is appended for the marks alone, and only
+/// when it would take one back from a need still open; the wait's own end
+/// stays the first one. Otherwise nothing is written. A need that reads
+/// blocking all the same is named on stderr ([`say_still_blocking`]).
 fn handle_clear(backend: &crate::session::Backend, name: &str) -> anyhow::Result<()> {
     let events = read_log(backend, name);
     let Some(current) = waits::current_wait(&events).filter(|c| c.in_effect()) else {
-        return print_read(backend, name, &events, None);
+        let lookups = StoreLookups::new(backend, name, &events);
+        let marks = waits::run_marks(&events, &lookups);
+        let open = lookups.open_needs().unwrap_or_default();
+        let marked = open
+            .iter()
+            .any(|need| marks.blocking(&need.identity) != Some(false));
+        let Some(wait_id) = marks.clearable().filter(|_| marked) else {
+            let still = open
+                .iter()
+                .map(|need| need.identity.as_str())
+                .filter(|id| marks.blocking(id) == Some(true))
+                .collect::<Vec<_>>();
+            say_still_blocking(name, &still);
+            return print_read(backend, name, &events, None);
+        };
+        // The wait ended before this, and its flag with it.
+        if let Err(e) = end(backend, name, wait_id, (None, 0), WaitEndReason::Cleared) {
+            write_failed(&e.to_string());
+        }
+        return print_read_after_write(backend, name, Written::Ended);
     };
     if let Err(e) = end(
         backend,

@@ -361,13 +361,21 @@ fn once_it_has_an_id(session: &str, course: Course) -> String {
 }
 
 /// [`where_it_runs`], after what this home's own id needs first if it's
-/// damaged: a step taken here would carry none.
+/// damaged or was copied along: a step taken here would carry none.
 fn after_a_repair(session: &str, course: Course, this: &ThisId) -> String {
     let what_helps = where_it_runs(session, course);
-    if this.id == HomeId::Unreadable(None) {
-        return format!("{}. {what_helps}", this.unusable());
+    match this.id {
+        HomeId::Unreadable(None) => format!("{}. {what_helps}", this.unusable()),
+        HomeId::Copied(_) => format!(
+            "This koto home's id was copied from another machine, or this machine's identifier \
+             changed. A person can give this koto home an id of its own with `koto session \
+             new-home-id`. {what_helps}"
+        ),
+        HomeId::Ok(_)
+        | HomeId::NoSystemIdentifier(_)
+        | HomeId::None
+        | HomeId::Unreadable(Some(_)) => what_helps,
     }
-    what_helps
 }
 
 /// Why koto can't tell, and what helps.
@@ -424,7 +432,17 @@ fn in_doubt(
         ),
         Doubt::LogNamesAnother { name } => (
             format!("this machine wrote to it last, but its log names '{name}'"),
-            after_a_repair(session, course, this),
+            match (&this.id, course) {
+                // The file is in order, so `new-home-id` refuses, and a step
+                // taken before the identifier is back carries no id either.
+                (HomeId::Unreadable(Some(_)), Course::Ticks) => format!(
+                    "This system gives no identifier to check {} against. Once the identifier \
+                     is back, run `koto next {session}` once on the machine where it runs, then \
+                     answer there",
+                    this.file.display()
+                ),
+                _ => after_a_repair(session, course, this),
+            },
         ),
         Doubt::Replaced => (
             "it replaced another session, and nothing says in which koto home yet".to_string(),
@@ -526,6 +544,8 @@ mod tests {
         let ok = this(HomeId::None, false);
         let closed = this(HomeId::Unreadable(None), true);
         let damaged = this(HomeId::Unreadable(None), false);
+        let copied = this(HomeId::Copied("id".into()), false);
+        let unchecked = this(HomeId::Unreadable(Some("id".into())), false);
         let store = |class| Outcome::Unread(Unread::Store(class));
         let far = |course| Outcome::Unread(Unread::TooFarBack { course });
         let named = || Doubt::LogNamesAnother { name: "b".into() };
@@ -825,6 +845,37 @@ mod tests {
                 "/root/home-id.json",
             ),
             (
+                doubt(named(), Ticks, true),
+                &copied,
+                "unreadable",
+                &next_and_new_id,
+                "This koto home's id was copied from another machine, or this machine's identifier \
+                 changed. ",
+            ),
+            (
+                doubt(named(), Ended, true),
+                &copied,
+                "unreadable",
+                &only_new_id,
+                "raise the question again",
+            ),
+            (
+                doubt(named(), Ticks, true),
+                &unchecked,
+                "unreadable",
+                &only_next,
+                "This system gives no identifier to check /root/home-id.json against. Once the \
+                 identifier is back, run `koto next s` once on the machine where it runs, then \
+                 answer there",
+            ),
+            (
+                doubt(named(), Ended, true),
+                &unchecked,
+                "unreadable",
+                &[],
+                "Nothing was recorded. It has ended: raise the question again",
+            ),
+            (
                 doubt(Doubt::Replaced, Ticks, true),
                 &ok,
                 "unreadable",
@@ -844,6 +895,24 @@ mod tests {
                 "unreadable",
                 &next_and_new_id,
                 "/root/home-id.json",
+            ),
+            (
+                doubt(Doubt::Replaced, Ticks, true),
+                &copied,
+                "unreadable",
+                &next_and_new_id,
+                "This koto home's id was copied from another machine, or this machine's identifier \
+                 changed. ",
+            ),
+            // When the log names this machine, one step settles it without an
+            // identifier too.
+            (
+                doubt(Doubt::Replaced, Ticks, true),
+                &unchecked,
+                "unreadable",
+                &only_next,
+                "Nothing was recorded. On the machine where it runs, run `koto next s` once, then \
+                 answer there",
             ),
             (
                 doubt(Doubt::AnotherWroteLast, Ticks, true),

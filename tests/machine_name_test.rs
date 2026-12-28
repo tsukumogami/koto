@@ -1,8 +1,8 @@
 //! The machine name a session records: `KOTO_MACHINE_NAME` when it is set,
 //! non-empty and valid, else `machine.name` from the user-level config file,
 //! else the short hostname, coerced. The name survives every operation that
-//! rewrites a session, an import records the importing machine, and
-//! `koto dashboard --detail` reports it.
+//! rewrites a session, an import records the importing machine, a restart the
+//! one it's run on, and `koto dashboard --detail` reports it.
 //!
 //! Every test runs the built koto binary under a scratch `HOME` and
 //! `KOTO_HOME`, against the in-process endpoint in `tests/support/fake_s3.rs`
@@ -20,7 +20,7 @@ mod project_trust;
 use fake_s3::FakeS3;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 const BUCKET: &str = "koto-machine-name";
 const SYSTEM_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
@@ -245,7 +245,9 @@ impl Machine {
             .env("KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS", "0")
             .env("KOTO_RETENTION_KEEP", "1s")
             .env("KOTO_RETENTION_IDLE_PERIOD", "1h")
-            .env("KOTO_RETENTION_STALE_AFTER", "2h");
+            .env("KOTO_RETENTION_STALE_AFTER", "2h")
+            // What a replace on the cloud backend asks of the bucket's floor.
+            .env("KOTO_TEST_REPLACE_FLOOR", "0.1.0");
         if let Some(name) = &self.env_name {
             cmd.env("KOTO_MACHINE_NAME", name);
         }
@@ -310,6 +312,11 @@ impl Machine {
         let out = self.run_in(&self.ws, &["init", name, "--from-stdin"], Some(WORK));
         assert_eq!(out.code, Some(0), "inline init {name}: {}", out.describe());
         out
+    }
+
+    /// Restart `name`: `koto session replace --restart` with `flags`.
+    fn restart(&self, name: &str, flags: &[&str]) -> Out {
+        self.ok(&[&["session", "replace", name, "--restart"], flags].concat())
     }
 
     /// Create parent `name` and submit two tasks, so one `koto next` spawns
@@ -388,6 +395,13 @@ fn host_machine_name() -> String {
     }
 }
 
+/// Put a version floor in the bucket that lets [`Machine::restart`] run.
+fn allow_replace(s3: &FakeS3) {
+    let floor = "koto-floor.v1.0.1.0";
+    s3.put(floor, b"{}");
+    s3.set_last_modified(floor, SystemTime::now() - Duration::from_secs(3600));
+}
+
 /// Each source case, with what a new session records under it: the
 /// environment value (`None` leaves the variable unset) and the user-level
 /// `machine.name` (`None` leaves the key out).
@@ -416,6 +430,7 @@ fn check_sources(cloud: bool) {
     let root = std::fs::canonicalize(tmp.path()).unwrap();
     let base = Machine::new(&root, "m", &root.join("ws"), cloud.then_some(&s3));
     base.write_templates();
+    allow_replace(&s3);
     for (case, env, cfg, want) in source_cases() {
         let mut m = Machine::new(&root, "m", &base.ws, cloud.then_some(&s3));
         m.env_name = env.map(str::to_string);
@@ -426,10 +441,13 @@ fn check_sources(cloud: bool) {
         let init = format!("{case}-init");
         let inline = format!("{case}-inline");
         let parent = format!("{case}-parent");
+        let restarted = format!("{case}-restarted");
         let outs = [
             m.init(&init),
             m.init_inline(&inline),
             m.spawn_children(&parent),
+            m.init(&restarted),
+            m.restart(&restarted, &[]),
         ];
         for out in &outs {
             assert_eq!(
@@ -445,6 +463,7 @@ fn check_sources(cloud: bool) {
             parent.clone(),
             format!("{parent}.task-a"),
             format!("{parent}.task-b"),
+            restarted.clone(),
         ] {
             assert_eq!(
                 m.recorded(&name).as_deref(),
@@ -469,6 +488,75 @@ fn a_new_session_records_env_then_config_then_hostname_on_the_local_backend() {
 #[test]
 fn a_new_session_records_env_then_config_then_hostname_on_the_cloud_backend() {
     check_sources(true);
+}
+
+/// The ways to restart a session, and the name the new one gets.
+const RESTARTS: [(&[&str], &str); 4] = [
+    (&[], "wf"),
+    (&["--template", "other.md"], "wf"),
+    (&["--as", "new"], "new"),
+    (&["--as", "new", "--template", "other.md"], "new"),
+];
+
+/// A session created on `machine-a` and restarted on `machine-b` in each way
+/// names `machine-b`. Every way that doesn't is listed, not just the first.
+fn check_restarts(cloud: bool) {
+    let mut wrong = Vec::new();
+    for (flags, name) in RESTARTS {
+        let s3 = FakeS3::start(BUCKET);
+        allow_replace(&s3);
+        let store = cloud.then_some(&s3);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        // With a local store both names stand for one koto home.
+        let home_of_b = if cloud { "b" } else { "a" };
+        let a = Machine::new(&root, "a", &ws, store).named("machine-a");
+        let b = Machine::new(&root, home_of_b, &ws, store).named("machine-b");
+        a.write_templates();
+        let other = WORK.replace("machine-work", "machine-other");
+        std::fs::write(ws.join("other.md"), other).unwrap();
+        a.init("wf");
+        assert_eq!(a.recorded("wf").as_deref(), Some("machine-a"));
+
+        b.restart("wf", flags);
+        b.ok(&["next", name, "--no-cleanup"]);
+        let mut shown = vec![
+            ("the log", b.recorded(name)),
+            (
+                "--detail",
+                b.detail(name)["machine"].as_str().map(str::to_string),
+            ),
+        ];
+        if cloud {
+            for (at, machine) in [("--once on b", &b), ("--once on a", &a)] {
+                // The replaced session keeps a row of its own on `a`.
+                let rows = machine.once_rows(&[]);
+                let named = rows.iter().any(|r| r[0] == name && r[8] == "machine-b");
+                shown.push((at, named.then(|| "machine-b".to_string())));
+            }
+        }
+        for (at, machine) in shown {
+            if machine.as_deref() != Some("machine-b") {
+                wrong.push(format!("{flags:?}: {at}: {machine:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a restarted session records no machine name, or another one than machine-b:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn a_restarted_session_names_the_machine_it_was_restarted_on_on_the_local_backend() {
+    check_restarts(false);
+}
+
+#[test]
+fn a_restarted_session_names_the_machine_it_was_restarted_on_on_the_cloud_backend() {
+    check_restarts(true);
 }
 
 #[test]
@@ -534,6 +622,16 @@ fn an_invalid_env_value_warns_once_and_falls_through() {
         for child in ["orch.task-a", "orch.task-b"] {
             assert_eq!(m.recorded(child).as_deref(), Some("cfg-name"), "{child}");
         }
+
+        // A restart warns once too.
+        let out = m.restart("wf", &[]);
+        assert_eq!(
+            out.stderr_lines_naming("KOTO_MACHINE_NAME"),
+            1,
+            "{}",
+            out.describe()
+        );
+        assert_eq!(m.recorded("wf").as_deref(), Some("cfg-name"));
 
         // With no config value, the session records the hostname.
         let m = Machine::new(&root, &format!("host{i}"), &ws, None).named(bad);

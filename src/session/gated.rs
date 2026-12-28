@@ -68,7 +68,8 @@ pub struct GatedBucket {
     /// a handle a test builds on a raw bucket.
     floor: Option<Arc<FloorGuard>>,
     /// When koto stops waiting for this handle's requests, once set. Every
-    /// clone and copy shares it, one made before it was set included.
+    /// clone shares it, one made before it was set included. A copy from
+    /// [`GatedBucket::ending_at`] has its own.
     until: Arc<OnceLock<Instant>>,
 }
 
@@ -248,9 +249,10 @@ impl GatedBucket {
         }
     }
 
-    /// Stop waiting for every request of this handle, its clones and its
-    /// copies at `until`, and start none after it. The first end time set
-    /// stands. A request it ends fails with an error [`is_cut_off`] accepts.
+    /// Stop waiting for every request of this handle and its clones at
+    /// `until`, and start none after it. The first end time set stands, and
+    /// a copy [`GatedBucket::ending_at`] made before this keeps its own. A
+    /// request it ends fails with an error [`is_cut_off`] accepts.
     ///
     /// A write koto stopped waiting for may still land: the module docs say
     /// which commands may set this.

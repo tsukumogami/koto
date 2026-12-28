@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use fake_s3::FakeS3;
 use fleet_home::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// A run that waits for `go`, so a tick leaves it where it is.
 const WAITING: &str = r#"---
@@ -776,6 +776,13 @@ fn earlier_list(home: &Home, anchor: &str) -> PathBuf {
     stamp(home, anchor).with_file_name("cloud-holds-earlier.json")
 }
 
+/// The anchors on that list.
+fn earlier_names(home: &Home, anchor: &str) -> Vec<String> {
+    let bytes = std::fs::read(earlier_list(home, anchor)).unwrap();
+    let list: Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_value(list["anchors"].clone()).unwrap()
+}
+
 /// Home B's anchor `seat`, dispatched by A's top and closed, and the
 /// question of the run it holds, whose pointer the bucket lost.
 fn closed_seat(p: &Pair) -> (String, String) {
@@ -856,6 +863,46 @@ fn an_anchor_succeeded_before_there_was_a_list_is_compared_once() {
         assert_eq!(asked(&p.s3, &p.b, &successor), (1, 0));
         assert_eq!(asked(&p.s3, &p.b, &first), (0, 0));
     }
+}
+
+/// A `/clear` while the settings name another bucket opens the anchor after
+/// the closed one there, and that settles nothing for the first bucket. The
+/// anchor of the next `/clear`, back on the first one, still finds the closed
+/// anchor through the one between, and compares it.
+#[test]
+fn an_anchor_opened_under_another_bucket_between_settles_nothing_for_this_one() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    let other = FakeS3::start("another-bucket");
+    let endpoint = other.endpoint();
+    let elsewhere = [
+        ("KOTO_SESSION_CLOUD_ENDPOINT", endpoint.as_str()),
+        ("KOTO_SESSION_CLOUD_BUCKET", other.bucket()),
+    ];
+    let clear = |env: &[(&str, &str)], harness: &str, previous: &str| {
+        let harness = format!("--harness-session={harness}");
+        let args = [
+            "session",
+            "anchor",
+            "open",
+            PROCESS,
+            &harness,
+            "--source=clear",
+        ];
+        let out = p.b.run_env(env, &args);
+        assert_ok(&out);
+        let previous = format!("previous={previous}\n");
+        assert!(out.stdout.contains(&previous), "{}", out.stdout);
+        out
+    };
+    clear(&elsewhere, "elsewhere", &first);
+    assert!(earlier_list(&p.b, "anchor-elsewhere").exists());
+    assert!(!listed(&p, &q));
+
+    let out = clear(&[], "back", "anchor-elsewhere");
+    let key = pointer(&p.b, &first, "seat-run");
+    assert!(p.s3.object(&key).is_some(), "no pointer: {}", out.stderr);
+    assert!(listed(&p, &q));
 }
 
 /// What came before an anchor isn't known while a log on the way can't be
@@ -1228,9 +1275,8 @@ fn several_failed_comparisons_are_one_line_and_leave_the_others_made() {
     let third = "anchor-cleared";
     assert_ok(&init(&p.b, "later-run", third, &[]));
 
-    let list = earlier_list(&p.b, third);
-    let both = serde_json::to_vec(&[between.as_str(), first.as_str()]).unwrap();
-    std::fs::write(&list, both).unwrap();
+    let both = json!({"bucket": BUCKET, "anchors": [between, first]});
+    std::fs::write(earlier_list(&p.b, third), both.to_string()).unwrap();
     p.s3.remove(&pointer(&p.b, &first, "seat-run"));
     assert!(!listed(&p, &q));
     // An answer that isn't a listing: the client asks again a second after a
@@ -1244,8 +1290,7 @@ fn several_failed_comparisons_are_one_line_and_leave_the_others_made() {
     assert!(line.contains(&format!("anchor '{third}'")), "{line}");
     assert!(line.contains("the first of 2 such anchors"), "{line}");
     assert!(listed(&p, &q));
-    let left: Vec<String> = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
-    assert_eq!(left, [between]);
+    assert_eq!(earlier_names(&p.b, third), [between]);
 }
 
 /// A closed anchor's holds folder is a symlink, which koto doesn't write
@@ -1266,10 +1311,7 @@ fn a_closed_anchor_is_compared_again_once_its_holds_folder_is_repaired() {
     assert_ok(&open_again(&p.b, "seat", &[]));
     let successor = format!("{first}-s2");
     assert_ok(&init(&p.b, "later-run", &successor, &[]));
-    let left = || -> Vec<String> {
-        let bytes = std::fs::read(earlier_list(&p.b, &successor)).unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    };
+    let left = || earlier_names(&p.b, &successor);
     for _ in 0..2 {
         p.s3.clear_requests();
         let out = tick(&p.b, "later-run", &successor, &[ALWAYS]);

@@ -228,6 +228,22 @@ to `0.9.x`).
 
 ### Added
 
+- **The change file says when a question changed
+  ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
+  question is raised, answered, withdrawn, settled, passed on or copied to
+  another session, koto adds a line of the new kind `question` to
+  `_changes.jsonl`. It names the session that raised the question or got the
+  copy, and for a question passed between sessions both of them. It never says
+  what changed, so it doesn't tell that a question was answered.
+  `koto session dir --json` lists the kind.
+- **A person's reply in a session another program hosts can be recorded
+  ([koto#1344](https://github.com/tsukumogami/koto/issues/1344)).**
+  `koto decisions answer --typed` refused every message a hosting program
+  handed over (prompt source `sdk`). It now takes one as the person's reply
+  when the program states so in the session's record: `turnOrigin` is `human`
+  and `origin.kind` is `human`. A session that reads as unattended takes such
+  a reply too, and still refuses every other one. All other checks on the turn
+  are unchanged. koto believes the statement; it doesn't prove who typed.
 - **A file that tells a program what changed in the store
   ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
   session is made, linked, unlinked or moved in the tree, takes a step or is
@@ -1045,6 +1061,33 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A restarted session records the machine it was restarted on
+  ([koto#1457](https://github.com/tsukumogami/koto/issues/1457)).** A session
+  started by `koto session replace <name> --restart` recorded no machine name,
+  so `koto dashboard` couldn't say where it runs. It now takes the name of the
+  machine the command runs on, as a session made by `koto init` does. One that
+  an older koto restarted stays without a name. As for a session made by
+  `koto init`, a person's answer is refused with `session_place_unread` when
+  the session's last step has no koto home id and the recorded machine isn't
+  the one that wrote to it last, until the next `koto next` where the session
+  runs. If that home's id file is damaged or was copied from another machine,
+  a person runs `koto session new-home-id` there first.
+- **A cancelled batch child no longer holds up its batch
+  ([koto#1380](https://github.com/tsukumogami/koto/issues/1380)).** After
+  `koto cancel <child>` the parent went on counting the child as running, the
+  tasks behind it stayed blocked, and the batch never ended. The parent now
+  counts it as failed, and the tasks behind it get what the batch's
+  `failure_policy` gives them. Its gate entry has `reason` and `reason_source`
+  `cancelled` and no `failure_mode`. A question or an answer in the child stays
+  there. `retry_failed` refuses a call that names a cancelled child with the
+  new reason `child_cancelled` and writes nothing, and koto offers no retry for
+  such a child or for a task skipped because of it. The child's session has to
+  stay until the batch has ended and no retry of another task will open it
+  again; if it's removed earlier, the parent reports it as missing and waits
+  for it, as before. A batch that is waiting for
+  a cancelled child today goes on at the parent's next `koto next`. A
+  `children-complete` gate on children started without a batch counts a
+  cancelled child as failed too.
 - **More questions raised in another koto home are listed
   ([koto#1442](https://github.com/tsukumogami/koto/issues/1442)).**
   `koto decisions open --person <handle> --at <position>` missed a session
@@ -1072,6 +1115,15 @@ to `0.9.x`).
   that isn't there, unless it repaired the end of the log before it failed. An
   add whose event is written and whose push failed still prints `push_owed` with
   `applied: true`.
+- **A question prompt that ended without an answer is no longer recorded as
+  one ([koto#1344](https://github.com/tsukumogami/koto/issues/1344)).** A
+  prompt that was skipped, dismissed or closed after a wait can still leave an
+  accepted result, and `koto decisions answer --prompt` recorded the text in it
+  as the person's answer. It now exits 2 with the new code
+  `prompt_unanswered`, writes nothing and leaves the question open. Other
+  questions on the same card that were answered are still recorded. A result
+  with no entry for the question moves from `prompt_unverified` to the new
+  code. `koto owner trust` refuses such a prompt with `owner_turn_required`.
 - **A parent no longer removes a running batch child that holds an open
   question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
   When a task that a running child waits on failed or was skipped, the
@@ -1100,6 +1152,16 @@ to `0.9.x`).
   that. A command that
   failed after it may have written still prints `push_owed`, and so does one
   that succeeded while another command's push is owed.
+- **A refused answer in a home whose id can't be used says what helps
+  ([koto#1466](https://github.com/tsukumogami/koto/issues/1466)).** In a koto
+  home copied to a machine with another name, `koto decisions answer` could
+  refuse a person's answer with `session_place_unread` and advise one `koto
+  next`, which didn't help. The message now says first that a person can give
+  the home an id of its own with `koto session new-home-id`. When the id file is
+  in order and the system gives no identifier to check it against, it says to
+  run `koto next` once the identifier is back. Only the messages change: the
+  same answers are refused as before, with the same code, `reason` and exit
+  status.
 - **A `koto context add` that is killed or runs out of disk keeps the old value
   ([koto#375](https://github.com/tsukumogami/koto/issues/375)).** The add wrote
   over the key's file in place, so one that stopped half way left the key empty
@@ -1131,14 +1193,36 @@ to `0.9.x`).
   called `setsid` on macOS, with stdout or stderr still open, koto waited 5
   seconds and then delivered that stream as empty, with no sign of the loss.
   It now delivers what it had read, and sets `stdout_truncated` or
-  `stderr_truncated` for that stream. The text may stop anywhere, so the start
-  of a known credential at its end is masked, as for a killed command. The
-  wait is still 5 seconds. An action with `capture_stdout_as` never delivers a
-  stdout cut off this way: it fails as `redacted` when the text holds a
-  redaction marker, else as `too_large` over 4096 bytes, else as
-  `disallowed_character`, since koto's `[output truncated]` note is part of
-  the text. Before, it failed as `empty`, or with `capture_allow_empty` went
-  on with an empty value.
+  `stderr_truncated` for that stream. The text may stop anywhere, so when it
+  ends in the first 8 or more bytes of a known credential, with or without
+  line breaks after them, koto masks those bytes. A shorter piece stays as it
+  is, and in a stream over 64 KB koto may not see the end. The wait is still 5
+  seconds. An action with `capture_stdout_as` never delivers a stdout cut off
+  this way: it fails as `redacted` when the text holds a redaction marker, else
+  as `too_large` over 4096 bytes, else as `disallowed_character`, since koto's
+  `[output truncated]` note is part of the text. Before, it failed as `empty`,
+  or with `capture_allow_empty` went on with an empty value. The masking rule
+  for the end of the text also holds for any action, gate or check koto stopped
+  at its timeout.
+- **koto looks for a known credential without its closing white space.** A
+  stored value can end in line breaks, spaces or tabs, for example when it was
+  read from a file, and commands usually print it without them. koto masks it
+  in the output of an action, a gate or a check with or without them, if 8 or
+  more bytes are left, and white space after it stays in the text. koto also
+  looks for a token or the value of a proxy variable this way when it decides
+  whether to leave `PATH`, `HOME` or `XDG_CONFIG_HOME` out of a session's
+  recorded environment. White space at the start of a value counts as part of
+  it.
+- **koto masks the start of a credential when a process left behind held the
+  stream ([koto#1453](https://github.com/tsukumogami/koto/issues/1453)).**
+  When the command of a background action has exited and a process
+  still holds its stdout or stderr open, koto ends the processes it can and
+  masks the first 8 or more bytes of a known credential at the end of that
+  stream, with or without line breaks after them. When it masks something in
+  stdout, an action with `capture_stdout_as` fails as `redacted`, also when the
+  text was complete. The stream isn't marked as truncated for this. In a stream
+  over 64 KB koto may not see the end, and then the start of a credential there
+  stays.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now
@@ -1154,6 +1238,34 @@ to `0.9.x`).
   are told apart by their id. For an inherited question, the original's
   records are read too. The history `koto decisions inherit` stores carries
   the same list, unless the child is held here only as a copy.
+- **The plugin's wait hook reads its input again, and a blocking question
+  stays blocking ([koto#1451](https://github.com/tsukumogami/koto/issues/1451)).**
+  On Linux, `hooks/pre-tool-use-wait.sh` couldn't read the payload Claude Code
+  hands it through a socket and did nothing: every wait read
+  `activity_hook: unseen`, and no tool call ended one. It now reads the payload,
+  so a declared wait reads `seen` and ends at the session's next tool call.
+  A subagent's tool call doesn't end it.
+
+  An open question a wait names in a `need` item now reads `blocking: true`
+  until it's answered or withdrawn, or until the session takes that back with
+  `koto wait clear` or with a new `koto wait set` that doesn't name it. Before,
+  the wait's end made it non-blocking, whoever made the call that ended it. A
+  question a state's `wait:` marker named stops when the workflow leaves the
+  state; while it stays there, every question the marker comes to name is added,
+  and a `clear` holds until the next `koto next` that records the state's wait
+  again. Nothing a host program does with `--ended-by-host` takes the mark back.
+  `koto wait set` and `koto next` say on stderr when a question newly becomes
+  blocking, and `koto wait show` exits 3 with `store_unreadable` when koto
+  can't tell. `koto wait clear` works for this after the wait has ended too. A
+  wait a subagent records with `koto wait set` as a command of its own, under
+  its parent's `KOTO_ANCHOR`, no longer takes the place of the parent's wait. It
+  reads `activity_hook: unseen`, and no tool call ends it.
+
+  After the update, open questions whose wait a tool call ended earlier read as
+  blocking again, all at once. Programs that link `koto-session-reader` need
+  this version to compute the same answer. One whose `Lookups::open_needs`
+  lists the questions of a continued run's earlier sessions has to implement
+  `Lookups::earlier_logs` too: without it, those questions read non-blocking.
 - **`koto decisions open` reads this machine's own sessions from disk
   ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under the
   cloud backend, the read with `--person` and `--at` lists what the bucket

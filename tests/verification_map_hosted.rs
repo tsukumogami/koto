@@ -653,7 +653,7 @@ fn a_missing_workflow_or_job_is_a_problem() {
         "no job named \"static-checks\"",
     );
     assert_problem(
-        Files::replacing(VALIDATE, "partition: [1, 2]", "partition: [1]"),
+        Files::replacing(VALIDATE, "partition: [1, 2, 3, 4]", "partition: [1]"),
         "no job named \"Tests and Coverage partition 2\"",
     );
 }
@@ -965,22 +965,30 @@ fn a_partition_left_out_of_the_declaration_is_a_problem() {
         "shipped-spec",
     ] {
         assert_problem(
-            Files::replacing(VALIDATE, "partition: [1, 2]", "partition: [1, 2, 3]"),
-            &format!("{id}: \"Tests and Coverage partition 3\" runs a share of it and isn't named"),
+            Files::replacing(
+                VALIDATE,
+                "partition: [1, 2, 3, 4]",
+                "partition: [1, 2, 3, 4, 5]",
+            ),
+            &format!("{id}: \"Tests and Coverage partition 5\" runs a share of it and isn't named"),
         );
     }
 
-    // One the workflow has, dropped from the map.
+    // Two of the four the workflow has, dropped from the map.
     let mut map: Value = serde_json::from_str(&Files::default().read(MAP).unwrap()).unwrap();
     map["commands"]["cargo-test"]["hosted"]
         .as_array_mut()
         .unwrap()
-        .pop();
-    let files = Files {
-        altered: Some((MAP, Some(map.to_string()))),
-    };
-    assert_problem(
-        files,
-        "cargo-test: \"Tests and Coverage partition 2\" runs a share of it and isn't named",
-    );
+        .truncate(2);
+    for partition in [3, 4] {
+        assert_problem(
+            Files {
+                altered: Some((MAP, Some(map.to_string()))),
+            },
+            &format!(
+                "cargo-test: \"Tests and Coverage partition {partition}\" runs a share of it and \
+                 isn't named"
+            ),
+        );
+    }
 }

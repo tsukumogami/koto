@@ -253,8 +253,8 @@ about the reports read:
   dispatch". Here the set of workflows the assistant session held is the
   answer.
 - An added write in a hook that's already over budget doesn't arise. This
-  record is written in `hold()`, inside `koto init` and `koto next`. Under
-  the cloud backend `koto session anchor open`, which the hook waits for,
+  record is written inside `koto init` and `koto next`. Under the cloud
+  backend `koto session anchor open`, which the hook waits for,
   compares the anchor's pointers with the bucket and writes missing ones,
   for 5 seconds at most (`src/session/holds_check.rs`).
 - Picking up `-sN` successors is the scope R1 asks for, not a leak.
@@ -725,8 +725,11 @@ reads
 - **Holds writer** (`src/session/anchor.rs`, beside `hold()`). One function,
   `ensure_holds_pointer(store, anchor, workflow)`, called by `hold()` once,
   for the live anchor that also gets the activity event, after the held-by
-  links are made sure of. It shares the forward-read design's
-  pointer writer, so the local and cloud write rules live in one place. It
+  links are made sure of. On the cloud backend `koto init` calls it before
+  that, through `anchor::point`: ahead of the links and before it prints, so
+  that its answer can say when the pointer wasn't written. It shares the
+  forward-read design's pointer writer, so the local and cloud write rules
+  live in one place. It
   publishes without replacing: when two ticks race on the first write, the
   first pointer and its `at` stay. On the cloud backend it also writes the
   mirror's copy after the PUT succeeds. The held-by link keeps its `?` in

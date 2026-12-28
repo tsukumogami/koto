@@ -335,7 +335,9 @@ Recording cleans the values up first:
 - **A value that holds a credential is recorded unset.** If one of the three contains the value
   of `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` or a proxy
   variable (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, in either case), and that value is 8 or more
-  characters long, koto records the variable unset rather than write the credential down.
+  bytes long, koto records the variable unset rather than write the credential down. koto looks
+  for the value without its closing white space (line breaks, spaces and tabs), if 8 or more bytes
+  are left.
 - **Directories that don't exist yet stay.** A `PATH` entry that isn't a directory at recording
   stays in `PATH`, so a tool installed there later is found, and is listed in the record's
   `path_absent`, so the stale check below doesn't report it. A `HOME` or `XDG_CONFIG_HOME` that
@@ -550,9 +552,18 @@ A stream can be marked for a second reason when the action has `background: true
 leaves behind a process that koto can't stop and that still has stdout or stderr open, that stream
 never ends. On macOS, a process that called `setsid` does this. koto waits up to 5 seconds for both
 streams, then delivers what it has read and marks the one that didn't end, even when the text is
-short. Such text may stop anywhere, so koto masks the start of a known credential at its end, and
-`capture_stdout_as` refuses it. To avoid the wait and the mark, send the output of anything you
-leave running to a file or `/dev/null`.
+short. Such text may stop anywhere. When it ends in the first 8 or more bytes of a known
+credential, with or without line breaks after them, koto masks those bytes, as it does for a
+command it stopped at its timeout. A shorter piece, or one followed by anything other than line
+breaks, stays as it is. In a stream over 64KB koto may not see the end, and then the piece stays
+too. `capture_stdout_as` refuses a stream koto stopped waiting for. To avoid the wait and the mark,
+send the output of anything you leave running to a file or `/dev/null`.
+
+When the command of a background action exits, koto ends the processes it left behind that it can
+stop, so what they were still writing may be incomplete, and the output isn't marked for it. If a
+process still held stdout or stderr open when the command exited, koto masks the start of a known
+credential at the end of that stream in the same way. It can't tell whether the text was complete,
+so when it masks something in stdout, `capture_stdout_as` fails as `redacted` either way.
 
 On a **successful** run with no `capture_stdout_as`, that log entry is where the output ends. The
 agent never sees it, and no state can read it. If the point of running the command was its
@@ -840,9 +851,11 @@ After the command exits zero, koto trims the output and then checks it, in this 
    an answer; the other three checks still apply to a non-empty output.
 2. **Redacted.** The output held a credential koto knows about -- a token or proxy password
    from the environment, a `pass_env:` value, or koto's own decider or cloud key -- and koto
-   replaced it with a `[REDACTED:<source>]` marker before anything read the output. A marker
-   is never stored as a variable, so the capture is refused, and `capture_error` carries a
-   `source` naming the variable or setting the credential came from, never its value.
+   replaced it with a `[REDACTED:<source>]` marker before anything read the output. koto looks
+   for a credential without its closing white space (line breaks, spaces and tabs), if 8 or
+   more bytes are left; otherwise it looks for the value as it is stored. A marker is never
+   stored as a variable, so the capture is refused, and `capture_error` carries a `source`
+   naming the variable or setting the credential came from, never its value.
 3. **Too large.** The trimmed value exceeds 4096 bytes.
 4. **A character the allowlist forbids.** The same allowlist every declared variable passes:
    `^[a-zA-Z0-9._/:@+ \-]*$`. It forbids newlines, which is why a multi-line capture isn't

@@ -1558,10 +1558,11 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
     let stamp = standing::stamp(backend, &recorded_in).unwrap_or_else(|e| refuse(COMMAND, &e));
     let authority = authority_in(&recorded_in);
     let chain = chain::snapshot(backend, &recorded_in);
-    let written = store::write_in(
+    let written = store::write_reversal(
         backend,
         &recorded_in,
         &Area::Aimed(target.id.clone()),
+        &original,
         |rid| {
             Ok(DecisionBody {
                 v: FORMAT_VERSION,
@@ -1693,9 +1694,10 @@ pub struct AnswerArgs {
     pub prompt: Option<String>,
     /// The turn a person typed their answer in, as <harness session
     /// id>/<turn id>: the latest turn of this harness session's record,
-    /// typed by a person after the session's opening turn. Goes with
-    /// --by person:<handle>, --digest and one of --option or --words, and
-    /// only for a question open and waiting on that person
+    /// after its opening turn, typed by a person or, as the program hosting
+    /// the session states, sent by one. Goes with --by person:<handle>,
+    /// --digest and one of --option or --words, and only for a question open
+    /// and waiting on that person
     #[arg(long, value_name = "HARNESS/TURN", conflicts_with = "text")]
     pub typed: Option<String>,
     /// With --typed, the SHA-256 of the turn's typed text, as sha256:<hex>
@@ -1961,20 +1963,39 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         );
     }
     let run_mode = decider::run_mode(&flags, &observed).unwrap_or_else(|e| refuse(COMMAND, &e));
-    // A prompt another program delivers into an unattended run (a retask, a
-    // resume) carries the typed label too: with no person there, no turn
-    // counts as their typed reply. The harness's own mark counts as well:
-    // `CLAUDE_CODE_SESSION_ATTENDED=0` is a background session, as shirabe
-    // reads it, even where koto's run mode is unset and reads unknown.
+    // In a session that reads as unattended, a reply counts only when the
+    // program hosting the session states that a person sent it, which the
+    // harness records on a turn it labels `sdk` (`typed::stated`). Any other
+    // turn, and one that can't be found or read, gets this refusal, whichever
+    // later check it would also fail. A stated turn goes on to those checks.
+    // The refusal's text doesn't name the statement: callers know this
+    // refusal, and it stays as it was before stated turns counted.
+    //
+    // A turn labelled `typed`, `queued` or `suggestion_accepted` stays
+    // refused even where its `origin` says a person: a prompt another program
+    // delivers into such a run (a retask, a resume) carries a typed label
+    // too, so reading `origin` alone would take it for the person's reply.
+    //
+    // `CLAUDE_CODE_SESSION_ATTENDED=0` marks a background session, as shirabe
+    // reads it, even where koto's run mode is unset and reads unknown. A
+    // caller that says `--run-mode unattended` itself says nobody is there,
+    // so no statement counts.
     let harness_unattended = std::env::var("CLAUDE_CODE_SESSION_ATTENDED")
         .ok()
         .as_deref()
         == Some("0");
-    if typed.is_some()
-        && (run_mode.value == "unattended"
-            || observed.run_mode.as_deref() == Some("unattended")
-            || harness_unattended)
-    {
+    let unattended = |t: &typed::Pointer| {
+        if args.run_mode.as_deref() == Some("unattended") {
+            return true;
+        }
+        (observed.run_mode.as_deref() == Some("unattended") || harness_unattended)
+            && !typed::stated(
+                prompt::projects_root().as_deref(),
+                observed.harness.as_deref(),
+                t,
+            )
+    };
+    if typed.as_ref().is_some_and(unattended) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -3994,7 +4015,8 @@ pub fn handle_readdress(
     );
     let chain = chain::snapshot(backend, &recorder);
     let written_by = crate::decisions::route::writer_anchor(backend, &recorder);
-    let written = store::write_in(backend, &recorder, &Area::Aimed(target.id.clone()), |aid| {
+    let area = Area::Aimed(target.id.clone());
+    let written = store::write_pass(backend, &recorder, &area, &current, |aid| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
             id: aid.to_string(),

@@ -24,8 +24,10 @@
 //!   bucket, and whether every pointer koto can write was there at the end
 //!   ([`crate::session::holds_check`]).
 //! - `cloud-holds-earlier.json`: in an anchor's directory, the anchors before
-//!   it whose holds pointers this host still has to compare. An empty list
-//!   says that all of them were; no file, that koto hasn't looked yet.
+//!   it whose holds pointers this host still has to compare with the bucket
+//!   the file names. An empty list says that all of them were. No file, or
+//!   one for another bucket, says that koto hasn't looked yet, or that it met
+//!   a log it couldn't read.
 //! - `cloud-ctx-synced.json` ([`SyncedKeys`]): for each context key, the
 //!   hash this host last knew the session's home to hold, so which of two
 //!   differing copies moved is read from hashes, not host clocks (koto#524).
@@ -547,19 +549,34 @@ pub fn forget_holds_check(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(HOLDS_CHECK_FILE));
 }
 
-/// The anchors before the one in `dir` whose comparison is still to be
-/// completed ([`HOLDS_EARLIER_FILE`]); empty once all of them were. `None`
-/// when there is no such list, or one that can't be read: nobody has looked
-/// yet which anchors came before.
-pub fn load_earlier_anchors(dir: &Path) -> Option<Vec<String>> {
-    let bytes = std::fs::read(dir.join(HOLDS_EARLIER_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// The anchors before another whose comparison is still to be completed
+/// ([`HOLDS_EARLIER_FILE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EarlierAnchors {
+    /// The bucket they are still to be compared with.
+    bucket: String,
+    anchors: Vec<String>,
 }
 
-/// Keep `names` as the list [`load_earlier_anchors`] reads, an empty one
-/// too. Best-effort.
-pub fn save_earlier_anchors(dir: &Path, names: &[String]) {
-    if let Ok(bytes) = serde_json::to_vec(names) {
+/// The anchors before the one in `dir` whose comparison with `bucket` is
+/// still to be completed; empty once all of them were. `None` when there is
+/// no such list, one for another bucket, or one that can't be read: koto
+/// hasn't looked yet which anchors came before, or met a log it couldn't
+/// read.
+pub fn load_earlier_anchors(dir: &Path, bucket: &str) -> Option<Vec<String>> {
+    let bytes = std::fs::read(dir.join(HOLDS_EARLIER_FILE)).ok()?;
+    let list: EarlierAnchors = serde_json::from_slice(&bytes).ok()?;
+    (list.bucket == bucket).then_some(list.anchors)
+}
+
+/// Keep `names` as the list [`load_earlier_anchors`] reads for `bucket`, an
+/// empty one too, in the place of one for another bucket. Best-effort.
+pub fn save_earlier_anchors(dir: &Path, bucket: &str, names: &[String]) {
+    let list = EarlierAnchors {
+        bucket: bucket.to_string(),
+        anchors: names.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&list) {
         write_replacing(dir, HOLDS_EARLIER_FILE, &bytes);
     }
 }

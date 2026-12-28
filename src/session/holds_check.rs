@@ -25,10 +25,11 @@
 //! A closed anchor is neither ticked under nor opened again, so its
 //! successor compares what it holds, and keeps it on a list
 //! ([`sync_stamp::HOLDS_EARLIER_FILE`]) until one such comparison was
-//! complete. The list passes on to the next successor. An anchor that has no
-//! list yet finds the ones before it through their logs ([`earlier`]), so an
-//! open that ended early leaves none out, and neither does one made by a
-//! koto that kept no list.
+//! complete. The list passes on to the next successor. It is for one bucket:
+//! under another, or with no list yet, an anchor finds the ones before it
+//! through their logs ([`earlier`]). So an open that ended early leaves none
+//! out, and neither does one made under another bucket or by a koto that
+//! kept no list.
 //!
 //! One anchor whose comparison fails doesn't stop those after it, as long as
 //! time is left. The order is the same each time, so while failing ones use
@@ -207,13 +208,14 @@ fn earlier(
 /// next one looks again.
 fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant, failed: &mut Vec<Unsettled>) {
     let dir = cloud.session_dir(anchor);
-    let list = |name: &str| sync_stamp::load_earlier_anchors(&cloud.session_dir(name));
+    let bucket = cloud.bucket_name();
+    let list = |name: &str| sync_stamp::load_earlier_anchors(&cloud.session_dir(name), &bucket);
     let (names, all) = earlier(anchor, list, |name| anchor::before(cloud, name));
     if all && list(anchor).is_none() {
         // The list first, so that a command stopped on the way loses
         // nothing. The one just before may have lost pointers since its own
         // last comparison.
-        sync_stamp::save_earlier_anchors(&dir, &names);
+        sync_stamp::save_earlier_anchors(&dir, &bucket, &names);
         if let Some(before) = names.first() {
             make_due(cloud, before);
         }
@@ -234,7 +236,7 @@ fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant, failed: &m
         .cloned()
         .collect();
     if all && left != names {
-        sync_stamp::save_earlier_anchors(&dir, &left);
+        sync_stamp::save_earlier_anchors(&dir, &bucket, &left);
     }
 }
 

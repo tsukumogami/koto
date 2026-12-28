@@ -193,8 +193,9 @@ pub enum InvalidNameDetail {
 
 /// Rejection reasons for `retry_failed` submissions. Decision 9
 /// and Decision 11 Q11 pin the precedence order `UnknownChildren →
-/// ChildIsBatchParent → ChildNotEligible → MixedWithOtherEvidence →
-/// RetryAlreadyInProgress` so `MultipleReasons` aggregation is stable.
+/// ChildIsBatchParent → ChildCancelled → ChildNotEligible →
+/// MixedWithOtherEvidence → RetryAlreadyInProgress` so `MultipleReasons`
+/// aggregation is stable.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InvalidRetryReason {
     /// Parent has no materialized children yet (premature retry).
@@ -208,6 +209,9 @@ pub enum InvalidRetryReason {
     /// Named children are themselves batch parents (carry a
     /// `materialize_children` hook). v1 rejects cross-level retry.
     ChildIsBatchParent { children: Vec<String> },
+    /// Named children were cancelled with `koto cancel`. A cancelled session
+    /// takes no more steps, so rewinding one would leave it unable to run.
+    ChildCancelled { children: Vec<String> },
     /// Reserved for non-flocked futures. Under Decision 12's advisory
     /// flock, a concurrent retry submission surfaces as
     /// [`BatchError::ConcurrentTick`] at a lower layer.
@@ -218,7 +222,7 @@ pub enum InvalidRetryReason {
     /// Aggregation wrapper for submissions that violate more than one
     /// rule in the same tick. `reasons` is ordered per the pinned
     /// precedence: UnknownChildren → ChildIsBatchParent →
-    /// ChildNotEligible → MixedWithOtherEvidence →
+    /// ChildCancelled → ChildNotEligible → MixedWithOtherEvidence →
     /// RetryAlreadyInProgress. `NoBatchMaterialized` and
     /// `EmptyChildList` short-circuit before aggregation.
     MultipleReasons { reasons: Vec<InvalidRetryReason> },
@@ -343,6 +347,10 @@ enum InvalidRetryReasonPayload {
     },
     ChildIsBatchParent {
         children: Vec<String>,
+    },
+    ChildCancelled {
+        children: Vec<String>,
+        message: String,
     },
     RetryAlreadyInProgress,
     MixedWithOtherEvidence {
@@ -504,6 +512,19 @@ fn reason_to_payload(reason: &InvalidBatchReason) -> InvalidBatchReasonPayload {
     }
 }
 
+/// What a `child_cancelled` refusal says: which children, and what does work.
+fn cancelled_message(children: &[String]) -> String {
+    let (were, they) = match children {
+        [_] => ("was", "it"),
+        _ => ("were", "they"),
+    };
+    format!(
+        "{} {were} cancelled, so {they} can't be retried, and nothing in this call was. \
+         To run the work again, submit the same tasks to a parent with a new name.",
+        children.join(", ")
+    )
+}
+
 fn retry_reason_to_payload(reason: &InvalidRetryReason) -> InvalidRetryReasonPayload {
     match reason {
         InvalidRetryReason::NoBatchMaterialized => InvalidRetryReasonPayload::NoBatchMaterialized,
@@ -520,6 +541,12 @@ fn retry_reason_to_payload(reason: &InvalidRetryReason) -> InvalidRetryReasonPay
         }
         InvalidRetryReason::ChildIsBatchParent { children } => {
             InvalidRetryReasonPayload::ChildIsBatchParent {
+                children: children.clone(),
+            }
+        }
+        InvalidRetryReason::ChildCancelled { children } => {
+            InvalidRetryReasonPayload::ChildCancelled {
+                message: cancelled_message(children),
                 children: children.clone(),
             }
         }
@@ -547,9 +574,10 @@ fn precedence_rank(reason: &InvalidRetryReason) -> u8 {
     match reason {
         InvalidRetryReason::UnknownChildren { .. } => 0,
         InvalidRetryReason::ChildIsBatchParent { .. } => 1,
-        InvalidRetryReason::ChildNotEligible { .. } => 2,
-        InvalidRetryReason::MixedWithOtherEvidence { .. } => 3,
-        InvalidRetryReason::RetryAlreadyInProgress => 4,
+        InvalidRetryReason::ChildCancelled { .. } => 2,
+        InvalidRetryReason::ChildNotEligible { .. } => 3,
+        InvalidRetryReason::MixedWithOtherEvidence { .. } => 4,
+        InvalidRetryReason::RetryAlreadyInProgress => 5,
         // These are short-circuits; if they ever land in an aggregate
         // they should sort to the front.
         InvalidRetryReason::NoBatchMaterialized => 100,
@@ -1076,8 +1104,9 @@ mod tests {
     #[test]
     fn aggregate_preserves_pinned_precedence_order() {
         // Submit out-of-order; aggregate must sort to
-        // UnknownChildren → ChildIsBatchParent → ChildNotEligible →
-        // MixedWithOtherEvidence → RetryAlreadyInProgress.
+        // UnknownChildren → ChildIsBatchParent → ChildCancelled →
+        // ChildNotEligible → MixedWithOtherEvidence →
+        // RetryAlreadyInProgress.
         let agg = InvalidRetryReason::aggregate(vec![
             InvalidRetryReason::RetryAlreadyInProgress,
             InvalidRetryReason::MixedWithOtherEvidence {
@@ -1088,6 +1117,9 @@ mod tests {
                     name: "x".into(),
                     current_outcome: ChildOutcome::Pending,
                 }],
+            },
+            InvalidRetryReason::ChildCancelled {
+                children: vec!["w".into()],
             },
             InvalidRetryReason::ChildIsBatchParent {
                 children: vec!["y".into()],
@@ -1112,14 +1144,18 @@ mod tests {
         ));
         assert!(matches!(
             ordered[2],
-            InvalidRetryReason::ChildNotEligible { .. }
+            InvalidRetryReason::ChildCancelled { .. }
         ));
         assert!(matches!(
             ordered[3],
-            InvalidRetryReason::MixedWithOtherEvidence { .. }
+            InvalidRetryReason::ChildNotEligible { .. }
         ));
         assert!(matches!(
             ordered[4],
+            InvalidRetryReason::MixedWithOtherEvidence { .. }
+        ));
+        assert!(matches!(
+            ordered[5],
             InvalidRetryReason::RetryAlreadyInProgress
         ));
     }
