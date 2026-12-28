@@ -1357,14 +1357,14 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
     assert_eq!(
         found, listed,
         "a fixture with a classifier use isn't covered here: decide whether it \
-         sends a request on any setting, then list it in UNLEVELLED if it \
+         sends a request on `stable`, then list it in UNLEVELLED if it \
          doesn't, and in STABLE_FIXTURES or LEVELLED if a stable use of it does"
     );
 
     // The two in STABLE_FIXTURES ask on the settings that allow it, which is
-    // their job. An old `off` or `shadow` still turns them off, and without
-    // their levels they ask on no setting, like those in UNLEVELLED. What the
-    // ones in LEVELLED ask is the next test's.
+    // their job. An old `off` or `shadow` still turns them off, and so does
+    // taking away their levels. What the ones in LEVELLED ask is the next
+    // test's.
     for path in STABLE_FIXTURES {
         let named = repo_file(path);
         assert!(named.contains("stability: stable"), "{path}");

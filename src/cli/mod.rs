@@ -11267,9 +11267,9 @@ fn journal_response(
 }
 
 /// Append one `rule_delivered` event per delivery, in order, with `append`,
-/// which takes the event and its time. Called only
-/// after the response has printed, so a failed append is a warning: the
-/// delivery already happened and can't be taken back.
+/// which takes the event and its time. Called just before the response
+/// prints. A failed append is a warning: the agent gets its response either
+/// way.
 #[cfg(unix)]
 fn append_rule_deliveries(
     append: impl Fn(&EventPayload, &str) -> anyhow::Result<()>,

@@ -190,8 +190,9 @@ pub trait DeciderPort {
     /// The `context_read` events for the context inputs the last
     /// [`consult`](Self::consult) read, taken (so a second call returns
     /// none), each with the time of the read. The engine appends them,
-    /// best-effort, just before that consultation's `decider_consulted`. The
-    /// default reads nothing.
+    /// best-effort, just before that consultation's `decider_consulted`, or
+    /// passes them to [`hold_trial`](Self::hold_trial) with it. The default
+    /// reads nothing.
     fn take_context_reads(&mut self) -> Vec<HeldRecord> {
         Vec::new()
     }
@@ -305,8 +306,8 @@ pub(crate) struct StopContext<'a> {
 pub(crate) enum StopOutcome {
     /// No consultation was recorded; stop as an opted-out user would.
     NotConsulted,
-    /// A consultation was recorded but not applied; stop as an opted-out
-    /// user would.
+    /// A consultation was made but not applied: its record is appended, or
+    /// held for a question on trial. Stop as an opted-out user would.
     NotApplied,
     /// Decider evidence was appended; take the transition to `target`, then
     /// drop `guard`. `edge` is the index of the matched transition and
@@ -339,7 +340,8 @@ fn field_modes(
         .collect()
 }
 
-/// Consult at a stop, if this stop is eligible, and record the result.
+/// Consult at a stop, if this stop is eligible, and record the result; for a
+/// question on trial, hand the record to the port and append nothing.
 ///
 /// Eligible means: the state accepts evidence and declares at least one
 /// field the settings let koto ask about, its gates passed, the call is
@@ -371,7 +373,8 @@ where
         return Ok(StopOutcome::NotConsulted);
     }
     let modes = field_modes(port.policy(), &fields);
-    // The compiler refuses a state that mixes levels, so one is all.
+    // The compiler refuses a stable question beside one of another kind, and
+    // an experimental and an unnamed one have the same policy: one is all.
     let trial = fields.iter().any(|f| port.policy().on_trial(f.decider));
 
     let consultation = match port.consult(&ConsultRequest {

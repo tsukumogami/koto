@@ -1479,9 +1479,12 @@ fn a_lost_trial_is_never_counted() {
 #[test]
 fn held_records_come_before_the_event_they_go_with() {
     let inputs = format!("{NOTES_INPUT}\n            - {{context: more.md, label: more}}");
-    let tpl = judged_from(&inputs, None);
-    let run = |setting: &str| {
-        let h = harness(&tpl);
+    let plain = judged_from(&inputs, None);
+    let rules = "  review:\n    directive_rules:\n      - \
+                 {rule_id: a/rule, check: g, extent: full, when_set: PLAN_DOC}\n";
+    let with_a_rule = plain.replace("  review:\n", rules);
+    let run = |tpl: &str, setting: &str| {
+        let h = harness(tpl);
         h.context_add("notes.md", "a note");
         h.context_add("more.md", "another");
         h.stub.push(proceed(0.95));
@@ -1489,17 +1492,18 @@ fn held_records_come_before_the_event_they_go_with() {
         let out = next(&h, h.koto_setting(setting), None);
         (out, types(&h).split_off(before))
     };
-    let (expected, alone) = run("none");
-    assert_eq!(alone, ["instructions_delivered"]);
-    let (out, written) = run("experimental");
-    assert_eq!(out, expected);
-    let trial = [
-        "context_read",
-        "context_read",
-        "decider_consulted",
-        "instructions_delivered",
-    ];
-    assert_eq!(written, trial);
+    let delivered = "instructions_delivered";
+    for (tpl, events) in [
+        (plain, vec![delivered]),
+        (with_a_rule, vec!["rule_delivered", delivered]),
+    ] {
+        let (expected, alone) = run(&tpl, "none");
+        assert_eq!(alone, events);
+        let (out, written) = run(&tpl, "experimental");
+        assert_eq!(out, expected);
+        let trial = ["context_read", "context_read", "decider_consulted"];
+        assert_eq!(written, [&trial[..], &events].concat());
+    }
 }
 
 #[test]
