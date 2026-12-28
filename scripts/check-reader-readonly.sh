@@ -40,7 +40,9 @@
 # Prints PASS:/FAIL: lines and exits 1 on any failure. --self-test copies the
 # crate and the workspace manifests into a temporary directory, checks that
 # the clean copy passes, then plants each violation above in a fresh copy
-# and passes only if every planted copy fails with the expected message.
+# and passes only if every planted copy fails with the expected message. It
+# also gives the checks that search a text one far longer than a pipe holds,
+# and refuses a pipe into a quiet grep anywhere in this script.
 # It runs cargo with --offline, so the dependency cache must already hold
 # the locked crates (any earlier build or clippy run fills it).
 
@@ -165,6 +167,16 @@ contains() {
     [ "$item" = "$needle" ] && return 0
   done
   return 1
+}
+
+# Whether a line of the text matches, with the grep options given. The text
+# comes from a here-string and never through a pipe: a quiet grep ends at its
+# first match, and a writer cut off there fails the whole pipe under pipefail,
+# so a match would read as a miss.
+text_has() {
+  local text="$1"
+  shift
+  grep -q "$@" <<<"$text"
 }
 
 # Print a file with every comment line blanked, so line numbers still match.
@@ -371,7 +383,7 @@ check() {
         set -- "${REQUIRED_TYPES[@]}"
       fi
       for entry in "$@"; do
-        if ! printf '%s\n' "$entries" | grep -qF "{ path = \"$entry\""; then
+        if ! text_has "$entries" -F "{ path = \"$entry\""; then
           fail "clippy.toml lacks the $section entry $entry"
           bad=1
         fi
@@ -426,7 +438,7 @@ check() {
   local defs
   defs="$(strip_comments "$src/fs_read.rs" | grep -n 'open_plain' || true)"
   if [ "$(printf '%s\n' "$defs" | grep -c .)" -ne 1 ] \
-    || ! printf '%s\n' "$defs" | grep -qE '^[0-9]+:pub fn open_plain[<(]'; then
+    || ! text_has "$defs" -E '^[0-9]+:pub fn open_plain[<(]'; then
     fail "fs_read.rs must name open_plain only in its definition, found:"
     printf '%s\n' "$defs"
     bad=1
@@ -449,7 +461,7 @@ check() {
       fname="${site#*:}"
       text="${fname#*:}"
       fname="${fname%%:*}"
-      if ! printf '%s\n' "$text" | grep -qF 'crate::fs_read::open_plain('; then
+      if ! text_has "$text" -F 'crate::fs_read::open_plain('; then
         fail "src/$rel:$lineno names open_plain other than as a crate::fs_read::open_plain(...) call: $(echo "$text" | sed -E 's/^[[:space:]]+//')"
         bad=1
       elif ! contains "$rel:$fname" "${OPEN_PLAIN_CALLERS[@]}"; then
@@ -494,7 +506,7 @@ check() {
     local graph
     graph="$(printf '%s\n' "$tree" | grep -v '^\[' | awk 'NF { print $1 }' | sort -u)" || true
     for dep in "${BANNED_CRATES[@]}"; do
-      if printf '%s\n' "$graph" | grep -qxF "$dep"; then
+      if text_has "$graph" -xF "$dep"; then
         fail "banned crate $dep is in $CRATE's normal and build dependency graph"
         bad=1
       fi
@@ -543,6 +555,27 @@ insert_after() {
   mv "$1.planted" "$1"
 }
 
+# Print 8000 numbered lines from an awk printf format. With a match ahead of
+# them, that is far more than a pipe (64 KiB on Linux) and one read of grep
+# hold together, so a writer in a pipe is always still writing when a quiet
+# grep ends.
+filler() {
+  awk -v fmt="$1" 'BEGIN { for (i = 1; i <= 8000; i++) printf fmt "\n", i }'
+}
+
+# Print each command of a script that pipes into a quiet grep, with the number
+# of its last line. Comment lines are left out, and a command that goes on
+# over a line break after | or \ is joined first.
+quiet_grep_pipes() {
+  awk '
+    /^[[:space:]]*#/ { next }
+    { text = text $0 }
+    /\|[[:space:]]*$/ { next }
+    /\\$/ { sub(/\\$/, " ", text); next }
+    { print NR ": " text; text = "" }
+  ' "$1" | grep -E '(^|[^|])\|&?[[:space:]]*[ef]?grep[[:space:]]([^|]*[[:space:]])?(-[A-Za-z]*q|--quiet|--silent)' || true
+}
+
 self_test() {
   local scratch
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/reader-readonly.XXXXXX")"
@@ -572,7 +605,7 @@ self_test() {
     if check "$T" >"$out" 2>&1; then
       echo "FAIL: self-test: $desc was not caught"
       missed=1
-    elif ! grep -F 'FAIL:' "$out" | grep -qF "$want"; then
+    elif ! text_has "$(grep -F 'FAIL:' "$out")" -F "$want"; then
       echo "FAIL: self-test: $desc failed without the expected message ($want):"
       grep -F 'FAIL:' "$out" || true
       missed=1
@@ -580,6 +613,52 @@ self_test() {
       echo "PASS: self-test: $desc is caught"
     fi
   }
+
+  # expect_pass <description> <plant command...>
+  expect_pass() {
+    local desc="$1"
+    shift
+    fresh_copy "$T"
+    "$@"
+    if check "$T" >"$out" 2>&1; then
+      echo "PASS: self-test: $desc passes"
+    else
+      echo "FAIL: self-test: $desc was refused:"
+      grep -F 'FAIL:' "$out" || true
+      missed=1
+    fi
+  }
+
+  # The open_plain checks hand text_has one line at a time, which no reader
+  # can cut short, so a long text is given to the function itself.
+  local long
+  long="79:pub fn open_plain<P>"$'\n'"$(filler 'planted filler line %06d')"
+  if text_has "$long" -F 'fn open_plain<' && text_has "$long" -xF '79:pub fn open_plain<P>' \
+    && text_has "$long" -E '^[0-9]+:pub fn open_plain[<(]' && ! text_has "$long" -F 'no such line'; then
+    echo "PASS: self-test: text_has finds a match at the start of a long text"
+  else
+    echo "FAIL: self-test: text_has is wrong about a long text"
+    missed=1
+  fi
+
+  # Each spelling is put together here, so that this script doesn't hold it.
+  local pipes spelling g=grep
+  for spelling in "a | $g -q b" "a |"$'\n'"  $g -q b" "a \\"$'\n'"  | $g -q b" \
+    "a | $g -Fq b" "a | $g -F -q b" "a | $g --quiet b"; do
+    printf '%s\n' "$spelling" >"$scratch/pipes"
+    if [ -z "$(quiet_grep_pipes "$scratch/pipes")" ]; then
+      echo "FAIL: self-test: a pipe into a quiet grep was not seen: $spelling"
+      missed=1
+    fi
+  done
+  pipes="$(quiet_grep_pipes "${BASH_SOURCE[0]}")"
+  if [ -n "$pipes" ]; then
+    echo "FAIL: self-test: this script pipes into a quiet grep, use text_has:"
+    printf '%s\n' "$pipes"
+    missed=1
+  else
+    echo "PASS: self-test: no check pipes into a quiet grep"
+  fi
 
   expect_fail "a removed forbid(unsafe_code)" "lib.rs lacks #![forbid" \
     edit "$S/lib.rs" '/^#!\[forbid\(unsafe_code\)\]$/d'
@@ -631,6 +710,26 @@ self_test() {
     edit "$C/clippy.toml" '/path = "std::fs::write"/d'
   expect_fail "a commented-out disallowed-types entry" "clippy.toml lacks the disallowed-types entry std::process::Command" \
     edit "$C/clippy.toml" 's/^([[:space:]]*)(\{ path = "std::process::Command")/\1# \2/'
+
+  # Put the filler behind each section's own entries, before its bracket.
+  # shellcheck disable=SC2329 # invoked through expect_pass and expect_fail
+  plant_long_clippy_toml() {
+    filler '    { path = "planted::filler_%06d" },' >"$scratch/filler"
+    awk -v filler="$scratch/filler" '
+      /^\]/ { while ((getline line < filler) > 0) print line; close(filler) }
+      { print }
+    ' "$C/clippy.toml" >"$C/clippy.toml.planted"
+    mv "$C/clippy.toml.planted" "$C/clippy.toml"
+  }
+  # shellcheck disable=SC2329 # invoked through expect_fail
+  plant_long_clippy_toml_without_write() {
+    plant_long_clippy_toml
+    edit "$C/clippy.toml" '/path = "std::fs::write"/d'
+  }
+  expect_pass "a very long clippy.toml with every required entry" \
+    plant_long_clippy_toml
+  expect_fail "a removed entry in a very long clippy.toml" "clippy.toml lacks the disallowed-methods entry std::fs::write" \
+    plant_long_clippy_toml_without_write
   expect_fail "a .clippy.toml beside clippy.toml" ".clippy.toml exists" \
     append "$C/.clippy.toml" '# empty'
   expect_fail "a build.rs in the crate" "has a build script (build.rs)" \
@@ -657,6 +756,34 @@ self_test() {
     insert_after "$C/Cargo.toml" '^[[]dependencies[]]$' 'tempfile = "3"'
   expect_fail "a banned crate in the graph" "banned crate tempfile" \
     insert_after "$C/Cargo.toml" '^[[]dependencies[]]$' 'tempfile = "3"'
+
+  # The full graph, with a banned crate and the filler added to what cargo
+  # prints. The filler sorts behind every crate. Only this case may see the
+  # stand-in, so it's removed right after.
+  # shellcheck disable=SC2329 # invoked through expect_fail
+  plant_long_graph() {
+    # shellcheck disable=SC2329 # invoked by check
+    cargo() {
+      command cargo "$@" || return
+      case " $* " in
+        *" --depth "*) ;;
+        " tree "*)
+          echo "rustls v0.0.0"
+          filler 'zz-planted-filler-crate-%06d v0.0.0'
+          ;;
+      esac
+    }
+  }
+  expect_fail "a banned crate in a very long graph" "banned crate rustls" \
+    plant_long_graph
+  unset -f cargo
+
+  # shellcheck disable=SC2329 # invoked through expect_fail
+  plant_many_allows() {
+    awk 'BEGIN { for (i = 1; i <= 8000; i++) print "#[allow(warnings)]" }' >>"$S/source.rs"
+  }
+  expect_fail "a violation with thousands of FAIL lines" "lowers or hides the write ban" \
+    plant_many_allows
   expect_fail "open_plain called from a new function" "which may not call it in this phase" \
     append "$S/source.rs" $'fn planted() {\n    let _ = crate::fs_read::open_plain("x");\n}'
   expect_fail "open_plain from another function in an allowed file" "calls open_plain from planted_read" \
