@@ -518,7 +518,10 @@ answer.
 A question recorded as not asked isn't asked again on that visit. A criterion may
 be, by a later `koto next`, and the later record stands. A trial criterion that
 was asked and got no verdict isn't asked again for the same input on that visit,
-so a provider that is down doesn't cost a call on every tick.
+so a provider that is down doesn't cost a call on every tick. An outcome
+that sent nothing (over budget, a failed extraction, an empty slice, `busy`, or no
+calls left) is recorded once on a visit for each criterion, unit, input and
+reason, so a state that waits for many ticks doesn't record it on each.
 
 #### Alternatives Considered
 
