@@ -12,6 +12,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/wait_store.rs"]
+mod wait_store;
 
 use assert_cmd::Command;
 use assert_fs::TempDir;
@@ -435,6 +437,159 @@ fn an_unset_context_key_records_nothing_and_says_why() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("task.id"), "{stderr}");
     assert!(of_type(&lines(dir.path()), "wait_recorded").is_empty());
+}
+
+/// Run koto in `store` with `input` on standard input, requiring success.
+fn feed(store: &wait_store::Store, args: &[&str], input: &str) {
+    Command::from_std(store.koto())
+        .args(args)
+        .write_stdin(input)
+        .assert()
+        .success();
+}
+
+/// A session `wf` in `start` whose `await_ci` waits on the question named in
+/// the context key `need.id`, and the open question that key names now.
+fn asking() -> (wait_store::Store, String) {
+    let store = wait_store::Store::new();
+    let definition = DEFINITION.replace(
+        "      - kind: task\n        task: \"context:task.id\"\n",
+        "      - kind: need\n        needs: [\"context:need.id\"]\n",
+    );
+    assert!(definition.contains("kind: need"));
+    let pr = format!("PR_URL={PR}");
+    let init = ["init", "wf", "--from-stdin", "--var", &pr];
+    feed(&store, &init, &definition);
+    let identity = store.raise_typed("wf");
+    feed(&store, &["context", "add", "wf", "need.id"], &identity);
+    (store, identity)
+}
+
+/// Whether the open question `identity` reads blocking for `wf`.
+fn need_blocks(store: &wait_store::Store, identity: &str) -> bool {
+    let r = store.show("wf");
+    let needs = r["needs"].as_array().unwrap();
+    let need = needs.iter().find(|n| n["identity"] == identity);
+    need.unwrap_or_else(|| panic!("{identity} not in {r}"))["blocking"]
+        .as_bool()
+        .unwrap()
+}
+
+/// A question the marker names reads blocking while the session is in the
+/// state, through a tick that ends and records the wait again, and no longer
+/// once it leaves. Only the tick that enters the state says so on stderr.
+#[test]
+fn a_question_the_marker_names_blocks_until_the_state_is_left() {
+    let (store, identity) = asking();
+    let tick = |args: &[&str]| {
+        let out = store
+            .koto()
+            .args(["next", "wf"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        let notes = stderr
+            .lines()
+            .filter(|l| l.starts_with("note: blocking until") && l.contains(&identity));
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (r["state"].clone(), notes.count())
+    };
+    let blocking = || store.show("wf")["needs"][0]["blocking"].clone();
+
+    assert_eq!(blocking(), false);
+    let entered = tick(&["--with-data", r#"{"go":"wait"}"#]);
+    assert_eq!(entered, (json!("await_ci"), 1));
+    assert_eq!(blocking(), true);
+    let stayed = tick(&["--with-data", r#"{"verdict":"again"}"#]);
+    assert_eq!(stayed, (json!("await_ci"), 0));
+    assert_eq!(blocking(), true);
+    assert_eq!(tick(&[]), (json!("await_ci"), 0));
+
+    std::fs::write(store.root.join("ready.flag"), "").unwrap();
+    assert_eq!(tick(&[]), (json!("other"), 0));
+    assert_eq!(blocking(), false);
+}
+
+/// The state stays the same while the marker comes to name another question:
+/// the first one is still open, so it stays blocking. Once the session took
+/// the marks back, a tick that stays names only what the marker names then.
+#[test]
+fn a_question_the_marker_named_before_stays_blocking_until_it_is_taken_back() {
+    let (store, first) = asking();
+    let blocking = |identity: &str| need_blocks(&store, identity);
+    store.run(&["next", "wf", "--with-data", r#"{"go":"wait"}"#]);
+    assert!(blocking(&first));
+
+    let second = store.raise_typed("wf");
+    feed(&store, &["context", "add", "wf", "need.id"], &second);
+    let r = store.run(&["next", "wf"]);
+    assert_eq!(r["state"], "await_ci", "{r}");
+    assert_eq!((blocking(&first), blocking(&second)), (true, true));
+
+    store.run(&["wait", "clear", "wf"]);
+    assert_eq!((blocking(&first), blocking(&second)), (false, false));
+    store.run(&["next", "wf"]);
+    assert_eq!((blocking(&first), blocking(&second)), (false, true));
+
+    // The session's own wait without them does the same.
+    feed(&store, &["context", "add", "wf", "need.id"], &first);
+    store.run(&["next", "wf"]);
+    assert_eq!((blocking(&first), blocking(&second)), (true, true));
+    let other = json!([{"kind": "event", "event": "the owner says go"}]);
+    store.set("wf", &other, None);
+    assert_eq!((blocking(&first), blocking(&second)), (false, false));
+    store.run(&["next", "wf", "--with-data", r#"{"verdict":"again"}"#]);
+    assert_eq!((blocking(&first), blocking(&second)), (true, false));
+}
+
+/// Leaving the state takes back all its marker named there, one after the
+/// other, but not what the session declared itself.
+#[test]
+fn leaving_the_state_takes_back_every_question_its_marker_named() {
+    for declared in [false, true] {
+        let (store, first) = asking();
+        if declared {
+            let naming = json!([{"kind": "need", "needs": [&first]}]);
+            store.set("wf", &naming, None);
+        }
+        store.run(&["next", "wf", "--with-data", r#"{"go":"wait"}"#]);
+        let second = store.raise_typed("wf");
+        feed(&store, &["context", "add", "wf", "need.id"], &second);
+        let r = store.run(&["next", "wf"]);
+        assert_eq!(r["state"], "await_ci", "{r}");
+        assert!(need_blocks(&store, &first), "declared {declared}");
+        assert!(need_blocks(&store, &second), "declared {declared}");
+
+        std::fs::write(store.root.join("ready.flag"), "").unwrap();
+        let r = store.run(&["next", "wf"]);
+        assert_eq!(r["state"], "other", "{r}");
+        assert_eq!(need_blocks(&store, &first), declared);
+        assert!(!need_blocks(&store, &second), "declared {declared}");
+    }
+}
+
+/// A move with `--to` and a rewind leave the state as a transition does.
+#[test]
+fn a_directed_move_and_a_rewind_out_take_the_markers_naming_back() {
+    let ways: [(&[&str], &str); 2] = [
+        (&["next", "wf", "--to", "other", "--no-cleanup"], "other"),
+        (&["rewind", "wf"], "start"),
+    ];
+    for (way, state) in ways {
+        let (store, _) = asking();
+        store.run(&["next", "wf", "--with-data", r#"{"go":"wait"}"#]);
+        assert_eq!(store.show("wf")["needs"][0]["blocking"], true, "{way:?}");
+        let mut cmd = store.koto();
+        cmd.env(
+            "CLAUDE_CODE_SESSION_ID",
+            "0f0e0d0c-1111-4222-8333-444455556666",
+        );
+        store.output(cmd, way, 0);
+        assert_eq!(store.run(&["status", "wf"])["current_state"], state);
+        assert_eq!(store.show("wf")["needs"][0]["blocking"], false, "{way:?}");
+    }
 }
 
 // ===== Harness session: pointer and flag =====

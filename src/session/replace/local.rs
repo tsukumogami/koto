@@ -1446,7 +1446,11 @@ fn restart_log(
         seq,
         &at,
         "workflow_initialized",
-        json!({"template_path": template_path, "variables": variables}),
+        json!({
+            "template_path": template_path,
+            "variables": variables,
+            "machine": crate::session::version::machine_name(),
+        }),
     ));
     seq += 1;
     bytes.extend_from_slice(&event_line(
