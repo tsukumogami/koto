@@ -1362,9 +1362,9 @@ fn the_shipped_template_and_the_fixtures_cause_no_request() {
     );
 
     // The two in STABLE_FIXTURES ask on the settings that allow it, which is
-    // their job. An old `off` or `shadow` still turns them off, and so does
-    // taking away their levels. What the ones in LEVELLED ask is the next
-    // test's.
+    // their job. An old `off` or `shadow` still turns them off, and without
+    // their levels they ask nothing on `stable`. What the ones in LEVELLED ask
+    // is the next test's.
     for path in STABLE_FIXTURES {
         let named = repo_file(path);
         assert!(named.contains("stability: stable"), "{path}");
