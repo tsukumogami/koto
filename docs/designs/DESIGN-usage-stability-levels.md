@@ -755,8 +755,9 @@ holding its output open is treated as one that ran out of time.
 /// default does nothing.
 fn trial_checks(&mut self, state: &str) {}
 
-/// Hold an event of a trial question for the next event `koto next` itself appends.
-fn hold_trial(&mut self, event: EventPayload) {}
+/// Hold the records of a trial question, in order, and the visit's lock for
+/// the next event `koto next` itself appends.
+fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {}
 
 /// A question's reply when time or calls ran out: recorded, never routed.
 ConsultReply::NotAsked(Box<DeciderConsultation>)
