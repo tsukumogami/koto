@@ -875,6 +875,148 @@ fn a_restarted_session_runs_where_it_was_restarted() {
     }
 }
 
+/// Why a home has no usable id: its file is damaged, or it was copied along
+/// from another machine.
+#[derive(Debug, Clone, Copy)]
+enum Broken {
+    Damaged,
+    Copied,
+}
+
+/// [`RAISER`], made on `a` and restarted on `b`, where every step since, the
+/// restart's own among them, was taken in a home without a usable id. `b` has
+/// a question open for each way of answering. `c` works on the same sessions
+/// and has no copy of this one.
+fn restarted_without_ids(why: Broken) -> (Scene, Host) {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let mut b = a.beside(&s3, "b");
+    let c = a.beside(&s3, "c");
+    a.init(RAISER);
+    for host in [&a, &b, &c] {
+        host.init(&host.answerer());
+    }
+    match why {
+        Broken::Damaged => b.damage_id(),
+        Broken::Copied => b.system = "another system".to_string(),
+    }
+    b.replace(&s3, RAISER, &["--restart"]);
+    b.next(RAISER, "stay");
+    let asks = WAYS.map(|way| b.raise(way)).into();
+    let scene = Scene {
+        _records: fx::Records::new(),
+        s3,
+        a,
+        b,
+        asks,
+    };
+    (scene, c)
+}
+
+/// Without an id on its last step, a restarted session is told by the machine
+/// its new start names and the one that wrote to it last, as a session made by
+/// `koto init` is.
+#[test]
+fn a_restarted_session_without_an_id_runs_on_the_machine_its_start_names() {
+    let (s, _c) = restarted_without_ids(Broken::Damaged);
+    s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, Value::Null);
+    let (_, refusal) = s.a.refuses(&s.s3, &s.asks[0], Way::Prompt, &[]);
+    let message = refusal["error"].as_str().unwrap();
+    assert!(
+        message.contains("its log says it was started on or last imported to 'b'"),
+        "{message}"
+    );
+    s.record_all(&s.b);
+}
+
+/// Another machine that only added a context key doesn't run the session, so
+/// it takes no answer. Neither does the right one, until its next step with an
+/// id.
+#[test]
+fn a_restarted_session_without_an_id_isnt_answered_where_only_a_key_was_added() {
+    let (s, c) = restarted_without_ids(Broken::Damaged);
+    c.add_key(RAISER, "note.txt");
+    let on_c = c.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(on_c.contains("its log names 'b'"), "{on_c}");
+    s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    std::fs::remove_file(s.b.id_file()).unwrap();
+    s.b.take(RAISER);
+    s.b.next(RAISER, "stay");
+    c.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
+    s.record_all(&s.b);
+}
+
+/// The same when it was really carried on there by a step without an id: the
+/// two signs disagree, until the next step there with one.
+#[test]
+fn a_restarted_session_carried_on_without_an_id_waits_for_a_step_with_one() {
+    let (s, c) = restarted_without_ids(Broken::Damaged);
+    c.damage_id();
+    c.next(RAISER, "stay");
+    c.cant_tell(&s.s3, &s.asks, "unreadable");
+    s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    std::fs::remove_file(c.id_file()).unwrap();
+    c.next(RAISER, "stay");
+    s.b.ok(&["session", "new-home-id"]);
+    s.b.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("c"));
+    for way in WAYS {
+        c.records(&c.raise(way), way);
+    }
+}
+
+/// A machine with no name set is known by its hostname, which a restart
+/// records, so its own answers go through with an id on the last step and
+/// without one.
+#[test]
+fn a_restarted_session_is_answered_on_a_machine_with_no_name_set() {
+    for has_id in [true, false] {
+        let s3 = FakeS3::start(BUCKET);
+        let _records = fx::Records::new();
+        let mut a = Host::new(&s3, "a");
+        a.home.machine = String::new();
+        // The answers are recorded in this one.
+        a.init(&a.answerer());
+        a.init(RAISER);
+        if !has_id {
+            a.damage_id();
+        }
+        a.replace(&s3, RAISER, &["--restart"]);
+        a.next(RAISER, "stay");
+        for way in WAYS {
+            a.records(&a.raise(way), way);
+        }
+    }
+}
+
+/// A machine that got another name after the restart: without an id its new
+/// name speaks against it. One tick settles that in a home that can write an
+/// id. In one whose id file is damaged or was copied along no tick does, until
+/// the home has a new id.
+#[test]
+fn a_renamed_machine_keeps_a_restarted_session_once_a_step_has_its_id() {
+    let (mut s, _c) = restarted_without_ids(Broken::Damaged);
+    s.b.home.machine = "b-new".to_string();
+    s.b.init(&s.b.answerer());
+    let message = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(message.contains("its log names 'b'"), "{message}");
+    std::fs::remove_file(s.b.id_file()).unwrap();
+    s.b.next(RAISER, "stay");
+    s.record_all(&s.b);
+
+    for why in [Broken::Damaged, Broken::Copied] {
+        let (mut s, _c) = restarted_without_ids(why);
+        s.b.home.machine = "b-new".to_string();
+        s.b.init(&s.b.answerer());
+        s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        s.b.next(RAISER, "stay");
+        let message = s.b.cant_tell(&s.s3, &s.asks, "unreadable");
+        assert!(message.contains("its log names 'b'"), "{why:?}: {message}");
+        s.b.ok(&["session", "new-home-id"]);
+        s.b.next(RAISER, "stay");
+        s.record_all(&s.b);
+    }
+}
+
 /// Each way a replace can be asked for, and the name the new session gets.
 const REPLACES: [(&[&str], &str); 4] = [
     (&[], RAISER),
