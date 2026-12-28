@@ -457,7 +457,110 @@ How it works:
 
 ### Step 9: on the experimental setting an experimental criterion is graded and recorded, also beside a stable one
 
-With `KOTO_CLASSIFIER_STABILITY=experimental`, an experimental or unnamed criterion leaves its verdict, or the reason for none, in the journal and never holds the state, in a check of its own or beside a stable criterion that still blocks; when the engine's loop appends an event while a criterion's record is held, the record goes in with that event, as the design says (R1, R4, R9, R11, R18, R19, R22, R24, R25). What the step has to bring besides is listed under "What step 9 has to bring" in the Implementation Sequence.
+**Goal**: With `KOTO_CLASSIFIER_STABILITY=experimental` and a key, `koto next` grades the experimental and unnamed criteria of each state it reaches, beside the gates and not as gates. The states and responses are the ones the agent would get on `stable`. Each criterion leaves its verdict, or the reason for none, in the log, the exported journal and the local ledger. A stable criterion of the same check blocks or waits as before. From this step on every trial, a question's too, has its own lock and its own budgets.
+
+What it builds on:
+
+| Today | What it does | What changes |
+|---|---|---|
+| `for_setting` in `src/cli/check_evaluator.rs` | keeps the criteria whose policy is `Act` and drops a check left with none | also returns, by state, the checks with only the criteria whose policy is `Record`; the view the engine gets stays as it is |
+| `CliCheckEvaluator`, same file | runs the command, grades, and returns the records and fallbacks in the gate's result | gains a way to grade a set-aside check that returns only records, and keeps a mixed check's output for it; what a stable criterion does stays as it is |
+| `TickGates::evaluate` in `src/cli/mod.rs` | substitutes all gates, then runs them | its substitution can be used for one set-aside check; what it does for the gates stays as it is |
+| `DeciderPort` in `src/engine/decider.rs`, and `CliDeciderPort` | asks questions; a trial question takes `decider.lock` and a call of the shared budget | gains `trial_checks(&mut self, state: &str)`, which does nothing by default; a trial question takes the trial lock and a call of the trials' budget |
+| the engine's loop in `src/engine/advance.rs` | decides what blocks inside `if !template_state.gates.is_empty()` | calls `trial_checks` once for each state it reaches, before that decision, and also when the state has no gates left |
+| `TrialHolder` in `src/cli/trial.rs` | keeps one trial, and a second one replaces it; writes ledger lines for questions | keeps several, in order; knows the trial lock and both budgets; also writes a line for a written `decider_checked` |
+| `handle_next` in `src/cli/mod.rs` | creates the holder after `append_closure`, which writes the loop's events with `append_event` | creates it before; the closure's ordinary append goes through the holder |
+
+How it works:
+
+1. **Order in a state.** The gates run first, with the stable criteria. Then `trial_checks` grades what was set aside, then the engine decides what blocks. A gate whose `{{KEY}}` is refused still ends the tick before `trial_checks`. `koto next --to` grades no trial.
+2. **The command.** A mixed check runs its command once: the stable criteria are graded in the gate, and the trial uses the output kept for that state, which is forgotten after `trial_checks`. A check with only trial criteria runs its command through `run_shell_command_within`, with the check's own `timeout` as the limit until step 10 makes it shorter; 0 or unset means 30 seconds, as in `run_shell_command`, whose constant becomes visible to the crate for this. That run isn't passed to `CommandEnv::record`, which feeds the hint about failed commands. No other thread of `koto next` may start a process meanwhile; the step checks that by reading and says so in its report.
+3. **Substitution.** The set-aside checks are never part of the gates the engine substitutes. Each is substituted by itself, after its declaration hashes were taken, so one that can't be resolved, or whose value is refused, becomes `extraction_failed` and touches no other check. Hashes and criteria come from the same selection, since they are matched by position.
+4. **What is left out.** The port reads the log for the visit. A check with an override that counts on this visit is skipped; one on a check marked `overridable: false` doesn't count, as in the engine. When the log can't be read, or no longer has the session in this state, nothing is asked or recorded and the run goes on. The fallback `grade` builds for a criterion without a verdict is dropped, so the agent is never asked.
+5. **Asked once.** A criterion with a verdict, or with an attempt that got none, isn't asked again for the same declaration, unit and input on the visit. An outcome that sent nothing (`over_budget`, `extraction_failed`, `not_graded`, `busy`, `cap_spent`, `unit_limit`) doesn't stop a later tick from asking, but it's recorded once on a visit for each criterion, unit, input and reason. Otherwise a state that waits for ten ticks would record it ten times. A stable criterion keeps today's rule.
+6. **The lock.** A trial takes `classifier-trial.lock` in the session's folder and never `decider.lock`, and tries it once until step 10. The holder keeps a weak reference to it. A later trial of the same command gets the same hold; each kept record set and the question's `VisitGuard` own a share, so the lock is free once the records are handed over, or at once when a trial left none. If another command has it, a criterion is recorded as `busy` and a question isn't asked. A trial never waits for a lock, so holding both can't block two commands on each other.
+7. **The budgets.** Trials have four calls and 32 units per command, each the size of today's. Questions and checks on trial share the four calls. The engine's own limit of four consulted stops in one command stays as it is, so after four stable questions that were applied a trial question isn't asked; a trial question ends the command's loop and so takes no stop from a stable one. A state with four trial criteria therefore leaves none for an experimental question in it; step 11 records that as `cap_spent`.
+8. **Where the records go.** They are handed over with the first event after them that goes through the holder: those the loop appends, `scheduler_ran`, and those `koto next` appends itself after the loop. In a state with no wait in effect that is the first event of a stable question in the same state, `transitioned` when the run moves on, or the first `rule_delivered` or `instructions_delivered` when it stops; with a wait in effect `wait_ended` can come first. They never go with the same state's `gate_evaluated`, which is written before. What a helper writes takes none along: `context_cleared`, which follows a transition that already did, `batch_finalized`, and a wait that `koto next` records or settles. Each record keeps the visit and time of its grading.
+9. **The ledger.** `finish` writes a stable criterion's line at once, as today. A trial's line is written after its event, and only when that was written.
+10. The comment on `lock_wait_for`, which counts only what a stable use can hold the lock for, becomes true again. The comments that say a trial keeps `decider.lock` are corrected: in `src/cli/trial.rs`, `src/cli/decider_port.rs`, `src/engine/decider.rs` and `src/session/mod.rs`. The lock order written down in `src/engine/persistence/append.rs` names the trial lock beside `decider.lock`.
+
+If a stable use can't be kept free of a trial this way, the step stops and the plan's owner is told before anything else is built.
+
+**Acceptance Criteria**:
+
+- [ ] On `experimental` an experimental and an unnamed criterion are each asked once and leave a `decider_checked` with `mode: shadow` and `blocked: false`, the experimental one with its level. On `stable`, with a key alone, with `KOTO_DECIDER=auto` and on `none` neither is asked, and a check with no stable criterion doesn't run its command. (R1, R4, R11)
+  `a_trial_criterion_is_asked_only_on_experimental`
+- [ ] States and responses, `attempts` included, are the same on `stable` and `experimental` for a pass, a fail, an answer below the threshold, a timeout and an error of the provider, for a check of its own and one beside a stable criterion. The unnamed criterion says `mode: veto`, so only the level keeps it from blocking. In the timeout case every reply is held, so the stable criterion times out in both runs, however fast the machine is. The trial adds no `gate_evaluated`, `decider_fallback` or `rule_delivered`. (R4, R9, R18)
+  `a_trial_check_gives_the_same_states_and_responses_as_stable`
+- [ ] For each reason a criterion can go without a verdict, an experimental one leaves the reason and the state goes on, while a stable one waits for the agent. (R19)
+  `each_reason_is_recorded_and_holds_nothing_on_trial`
+- [ ] In a mixed check the stable criterion blocks on its fail, the experimental one's fail is recorded, and the command runs once. (R9)
+  `a_mixed_check_blocks_on_its_stable_criterion_alone`
+- [ ] In a state that has no wait and records none: when the run moves on, the record stands directly before `transitioned` and names the visit that ends. When it stops, it stands directly before the first event `koto next` appends itself. A trial beside another gate that fails is recorded too. (R22)
+  `a_checks_record_goes_in_before_the_next_event`
+- [ ] A verdict, and an attempt that got none, isn't asked again for the same input on the visit; a changed input is. Three ticks on an unchanged input that sends nothing leave one record for it.
+  `a_trial_criterion_is_asked_and_recorded_once_for_an_input`
+- [ ] A trial-only check whose `{{KEY}}` can't be resolved is recorded as `extraction_failed`. The stable check beside it is still graded and the response is the one from `stable`. A second case has a trial-only check whose command doesn't exist: it's `extraction_failed` too, and the response and standard error are those from `stable`, in a session where a gate with the same command does bring the note about the command's environment. (R18)
+  `a_trial_check_that_cannot_run_changes_nothing_for_a_stable_one`
+- [ ] `koto decider answer` for an experimental criterion is refused with `no_fallback`.
+  `a_trial_criterion_takes_no_answer_from_the_agent`
+- [ ] The exported record names the level, the verdict or the reason, and the visit, for an experimental and an unnamed criterion. No agent's answer is recorded for either. (R24, R25)
+  `the_exported_check_names_the_level_and_the_visit`
+- [ ] Only a written `decider_checked` gets a ledger line, after its event. Without the test variable there is no event and no line, and the response is the same. When the tick ends in an error after the trial, the error is the one from `stable` and the ledger holds no line.
+  `only_a_written_check_reaches_the_ledger`, `a_lost_check_is_never_counted`
+- [ ] A stable question in the same state as a trial check is asked and applied as on `stable`, although the trial's records are still held when it's asked. (R2)
+  `a_stable_question_beside_a_trial_check_is_still_asked`
+- [ ] A trial and a stable use never share a lock. First case: the test holds `classifier-trial.lock`, as another command's trial would, and `koto next` still asks and applies a stable check, while its trial criterion is `busy` and its trial question isn't asked. Second case: the provider's limit is set to its longest, 10 seconds, and every reply is held; once the trial's request has arrived, the test finds `decider.lock` free and `classifier-trial.lock` taken, and lets the reply go.
+  `a_trial_holding_its_lock_leaves_another_commands_stable_check_answered`
+- [ ] Trials take no calls from stable uses: four experimental criteria beside a stable question, the same four with a stable criterion in the next state, and a trial check that uses all 32 units before a stable unit check in the next state. The stable use is asked in each.
+  `trial_checks_leave_stable_uses_their_calls`
+- [ ] A state with an experimental check and an experimental question leaves both records, the check's first, each once, under one hold of the trial lock.
+  `two_trials_in_one_command_are_both_recorded_in_order`
+- [ ] A trial question that timed out leaves exactly one `decider_consulted` with `koto.decider.outcome` `error` and `koto.decider.error_class` `timeout`, for both levels, and the agent's record says `no_answer`. Every reply is held, so none can arrive, and the test doesn't read the stand-in's count. The case leaves `the_agents_record_holds_the_trials_answer`, whose other cases keep the count.
+  `a_trial_that_timed_out_is_recorded_as_asked`
+- [ ] A request with two questions leaves exactly one `decider_consulted` beside two `decider_field` records, each with the level. The case leaves the same test. (R24)
+  `two_questions_in_one_trial_leave_one_consulted_record`
+- [ ] No test this step adds, brings back or changes fails because a machine is slow. The longest time a test allows is only there to end a hung run. Each of these tests that needs a provider's answer sets the provider's limit to 10 seconds, the longest koto takes, and each that needs a timeout has every reply held.
+
+**The nine waiting tests**: each loses its `#[ignore]`, and the step's report names each with its result. One that still can't run goes to the plan's owner before the step is finished.
+
+| Test | What brings it back |
+|---|---|
+| `the_shipped_shadow_fixtures_never_block` in `tests/decider_check_fixtures.rs` | criteria on trial are graded again; no assertion changes |
+| `an_escape_never_blocks_on_trial` in `tests/decider_check_run.rs` | the same; no assertion changes |
+| `over_budget_and_empty_extractions_send_nothing_on_trial`, same file | the same, and its first half is rewritten, since a trial no longer waits for the agent: `done`, a record `unanswered` with `over_budget` and 2,561 bytes, no fallback, no request |
+| `shadow_never_blocks_on_a_verdict_and_logs_the_check_as_passed`, same file | the same, and it asserts that there is no `gate_evaluated` instead of reading one; state, mode and `blocked` stay. Renamed `a_verdict_on_trial_never_blocks_and_writes_no_gate_event` |
+| `the_agents_evidence_cannot_route_past_a_waiting_check_on_trial`, same file | the same, and it's reversed, since the check doesn't wait: the evidence takes the run to `work`, nothing is pending, one request was sent. Renamed `the_agents_evidence_routes_past_a_check_on_trial` |
+| `a_fail_answer_on_trial_is_recorded_and_does_not_block`, same file | the same, and it's replaced by `a_trial_criterion_takes_no_answer_from_the_agent`: it uses the file's `looping_template`, so the run stays in `review`, where the criterion is declared: nothing is pending, there's no fallback, and the answer is refused with `no_fallback` |
+| `overriding_a_check_on_trial_writes_no_override_record`, same file | the same, and it gains one assertion: with the slice changed, the next tick on the visit asks nothing more. With the same slice it couldn't fail |
+| `a_failing_shadow_criterion_delivers_nothing` in `tests/decider_rules.rs` | the same; no assertion changes |
+| `a_criterion_on_trial_writes_its_fail_as_not_blocking` in `tests/run_journal_checks_test.rs` | the same, and the test sets `KOTO_TEST_HELD_RECORDS=append`, because this file builds its own command |
+
+**Other existing tests that change**: these say today that no criterion is asked on `experimental`. What they say about the other settings stays as strict as it is.
+
+- `tests/classifier_stability.rs`: `experimental_and_an_old_auto_give_the_same_run_as_stable` and its helper `walk`, whose last command also asks `tone` on `experimental`, after `reasons`, while the responses stay equal to those on `stable`; the criterion half of `a_use_without_a_level_is_experimental_and_never_acts` and its helper `assert_check_left_out`; `a_check_that_mixes_named_and_unnamed_criteria_asks_only_the_stable_one`, which asks both on `experimental` and is renamed `a_mixed_check_asks_the_unnamed_criterion_only_on_experimental`; `the_agents_record_holds_the_trials_answer`, as above
+- `tests/classifier_setting.rs`: the criterion half of `a_use_without_a_level_acts_on_no_setting`
+- `src/cli/trial.rs`: `only_a_written_record_reaches_the_ledger` and `a_held_record_keeps_its_time`, only where the holder's form changes
+
+**Check**: Five are seen to fail first, and the report quotes each: `a_mixed_check_blocks_on_its_stable_criterion_alone` and `a_checks_record_goes_in_before_the_next_event` on the code before this step; `a_trial_check_gives_the_same_states_and_responses_as_stable` against a version that keeps the trial criteria in the gate; the second case of `a_trial_holding_its_lock_leaves_another_commands_stable_check_answered` against one that takes `decider.lock` for a trial; and `a_trial_that_timed_out_is_recorded_as_asked` with the request left out. Then these pass, each through `scripts/without-session-env.sh` with a throwaway home:
+
+- `cargo test --lib` for `check_evaluator`, `trial`, `decider` and `engine::advance`
+- `cargo test --test <name>` for `classifier_stability`, `classifier_setting`, `decider_check_run`, `decider_check_fixtures`, `decider_rules`, `run_journal_checks_test`, `decider_consult`, `decider_report`, `decider_ledger`, `decider_units_fallback`, `decider_units_next`, `command_within_limit` and `doc_names`
+- `scripts/check-test-crate-rules.sh`, `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+
+The three koto skills are read against the diff. The guides change only where this step makes them untrue or where a trial's command has a limit users have to know; the rest waits for step 13:
+
+- `docs/guides/cli-usage.md`, the paragraph on `classifier.stability`: it says a criterion that is experimental or names no level isn't asked on any setting yet. Until the append step no store keeps its verdict either, and the paragraph says so.
+- `docs/guides/decider-authoring.md`, beside the text on a check's `command`: that on `experimental` the command of a check with no stable criterion only reads, and these limits, in these words:
+  - "On macOS koto ends only the command's own process group, so a process that has left the group can go on running after the limit."
+  - "On Linux, a command whose processes leave its group and keep starting new ones faster than koto can look may leave some of them behind; the result says so, unless koto had other processes below it before the command started. Those can be left over from an earlier command in the same koto process that koto couldn't fully end."
+  - "On Linux, exited processes that an experimental check's extraction command leaves without a parent keep their place in the process table until the command is over, and a few until `koto next` ends. If a process limit is reached during that time, the command, and anything else under the same limit, can't start new processes until koto has cleared them." Step 10 adds "about two seconds at most" to the first of these, once that limit exists.
+
+**Size**: about 350 lines of code and 850 of tests, without blank lines and comments; for code, added lines count. Work stops at 400 lines of code or 1,050 of tests, or when a source file that isn't listed is needed, and the plan's owner is told. The lock, the budgets and the holder go in first, in a commit of their own that changes no response; the criteria follow.
+
+**Dependencies**: Step 8
+
+**Files**: `src/cli/check_evaluator.rs`, `src/cli/decider_port.rs`, `src/cli/trial.rs`, `src/cli/mod.rs`, `src/engine/advance.rs`, `src/engine/decider.rs`, `src/action.rs` (one constant's visibility), `src/session/mod.rs` and `src/engine/persistence/append.rs` (a comment each), `docs/guides/cli-usage.md`, `docs/guides/decider-authoring.md`, `tests/support/decider_session.rs`, `tests/classifier_stability.rs`, `tests/classifier_setting.rs`, `tests/decider_check_run.rs`, `tests/decider_check_fixtures.rs`, `tests/decider_rules.rs`, `tests/run_journal_checks_test.rs`
 
 ### Step 10: trials wait at most two seconds in a command and take nothing from a stable use
 
