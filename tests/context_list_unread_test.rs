@@ -442,3 +442,50 @@ fn a_new_relation_moves_the_anchor_it_knows_and_says_that_one_may_be_missing() {
     p.s3.clear_faults();
     p.b.continues(&anchor, "later", "earlier");
 }
+
+/// Running an import again on a host that has the copy but not its relation
+/// can't tell whether the bucket has it while the copy's list can't be read. It
+/// stops then and leaves the back-reference that another host wrote beside
+/// the source. Once the list can be read, the same command goes through.
+#[test]
+fn an_import_run_again_leaves_the_back_reference_that_is_there() {
+    for fault in [None, Some(Fault::Refused), Some(Fault::Garbled)] {
+        let s3 = FakeS3::start(BUCKET);
+        let source = Home::new(&s3, "machine-source");
+        let mut a = Home::new(&s3, "machine-a");
+        let mut b = Home::new(&s3, "machine-b");
+        a.cache = source.cache.clone();
+        b.cache = source.cache.clone();
+        b.ws = a.ws.clone();
+        init(&source, WF);
+        let from = source.ws.to_str().unwrap();
+        let import = ["session", "import", WF, "--from", from];
+        ok(&a, &import);
+        // The second host's tick brings it the copy's log, not its keys.
+        ok(&b, &["next", WF, "--no-cleanup"]);
+        let relation = format!("ctx/koto/links/continues/{WF}");
+        let held = b.home.join(".koto/sessions").join(WF).join(&relation);
+        assert!(!held.exists(), "the second host holds the relation");
+
+        let (at, own) = (workspace_prefix(&source.ws), workspace_prefix(&a.ws));
+        let pointer = format!("{at}/{WF}/ctx/koto/continued-by/{own}/{WF}");
+        let relation = format!("{own}/{WF}/{relation}");
+        let before = (s3.object(&pointer), s3.object(&relation));
+        assert!(before.0.is_some() && before.1.is_some());
+
+        if let Some(fault) = fault {
+            let good = break_list(&s3, &b, WF, fault);
+            let out = koto(&b, &import);
+            let what = format!("{fault:?}\n{}\n{}", out.stdout, out.stderr);
+            assert_eq!(out.code, Some(1), "{what}");
+            assert_eq!(out.json()["error"]["code"], "import_push_failed", "{what}");
+            assert!(out.stdout.contains("run the same import again"), "{what}");
+            let now = (s3.object(&pointer), s3.object(&relation));
+            assert!(now == before, "the bucket's records changed\n{what}");
+            mend_list(&s3, &b, WF, &good);
+        }
+        ok(&b, &import);
+        let now = (s3.object(&pointer), s3.object(&relation));
+        assert!(now == before, "{fault:?}");
+    }
+}

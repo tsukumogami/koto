@@ -172,7 +172,9 @@ pub trait ContextStore: Send + Sync {
 
     /// List all keys, optionally filtered by prefix. A store that knows of a
     /// list it can't read fails with [`KeysUnread`] rather than answer with
-    /// the keys it can see.
+    /// the keys it can see. The answer can be short all the same: when the
+    /// whole bucket is out of reach, a session of this workspace is answered
+    /// with this host's keys and a warning.
     fn list_keys(&self, session: &str, prefix: Option<&str>) -> anyhow::Result<Vec<String>>;
 }
 

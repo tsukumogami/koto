@@ -747,9 +747,10 @@ pub fn read_links(store: &dyn ContextStore, session: &str) -> anyhow::Result<Vec
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinksHere {
     pub links: Vec<Link>,
-    /// Whether these are all the links koto knows a list of. `false` when
-    /// the bucket's list couldn't be read, so others may be missing; the
-    /// caller says so.
+    /// `false` when the bucket showed a list that couldn't be read, so others
+    /// may be missing; the caller says so. `true` doesn't promise that
+    /// these are all of them: with the whole bucket out of reach they are
+    /// this host's ([`ContextStore::list_keys`]).
     pub complete: bool,
 }
 

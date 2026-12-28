@@ -9726,6 +9726,12 @@ impl CloudBackend {
                 ),
             ));
         }
+        // `held` is what this host has. The write below reads the bucket's
+        // list too, and when that fails the back-reference is taken back,
+        // also one that another host wrote for this relation. So a list that
+        // can't be read stops here, before anything is written. Which
+        // relations the bucket has isn't used: the write looks itself.
+        links::continues_of(self, target).map_err(|e| failed(&format!("{e:#}")))?;
 
         let holder_id = self
             .local

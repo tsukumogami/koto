@@ -252,7 +252,7 @@ Names read from `<pred>`'s log or the bucket are checked before koto builds a pa
 {"error":{"code":"session_superseded","message":"session 'coord-1' was superseded by 'coord-2' (session_superseded), so nothing was written; continue in 'coord-2'","details":[]},"superseded_by":"coord-2","newest":"coord-2","actor":{"host":"build-1","user":"dev"}}
 ```
 
-Reads keep working: `koto context get`, `koto context exists`, `koto context list`, `koto status`, `koto workflows` and `koto session hierarchy` all answer for `<pred>` as before. One exception: when the bucket's list of `<pred>`'s keys is damaged, `koto context get` and `koto context list` exit 3 for good, since no write replaces that list any more. [context list](#context-list) says how to read this host's copy then.
+Reads keep working: `koto context get`, `koto context exists`, `koto context list`, `koto status`, `koto workflows` and `koto session hierarchy` all answer for `<pred>` as before. One exception: when the bucket's list of `<pred>`'s keys is damaged, `koto context get` and `koto context list` exit 3 and go on doing so, since koto refuses the adds and removals that would replace that list. [context list](#context-list) says how to read this host's copy then.
 
 A run an older koto closed as replaced by another run carries the same fence, marked `replaced`, and is refused the same way, with the same code and fields; only the message changes, saying the session `was replaced by` its replacement where it would say `was superseded by`.
 
@@ -1791,9 +1791,10 @@ such a key again: that host's copy can be older than the value another host
 wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
 
 While the list can't be read, `koto context get` exits 3 for every key too,
-those stored on this host included. A superseded session takes no more writes,
-so there both errors stay. This host's copy can still be read, without a request
-to the bucket:
+those stored on this host included. On a superseded session koto refuses the
+adds and removals that would replace a damaged list, so both commands go on
+exiting 3 there. This host's copy can still be read, without a request to the
+bucket:
 
 ```bash
 KOTO_SESSION_BACKEND=local koto context list <name>

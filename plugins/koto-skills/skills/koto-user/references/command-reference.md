@@ -1912,11 +1912,12 @@ Run it again, and don't take the session to have only the keys on this host. Unt
 - `koto context get` exits 3 for every key, those stored on this host included.
 - `koto context exists` and a `context-exists` gate can answer no for a key only the bucket holds. A tick that waits on such a gate keeps its state, and the same tick works once the list can be read.
 - `koto init --continues --supersede` that finds its session already open exits 3 and writes nothing, since it can't check whether the relation is recorded already. Run it again.
+- `koto session import` run again on a host that has the copy but not its relation to the source exits 1 with `import_push_failed` and writes nothing. Run it again.
 - A run that ends still ends. It wakes the waiting sessions this host knows of and warns that others may be missing.
 
 If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent. The next `koto context add` or `koto context remove` on any host replaces the list with one of that host's keys. The error is gone then, but keys that host doesn't hold are missing from the list, and koto doesn't say so. After that write, `koto context list` on each host still names the keys that host holds itself, so running it on every host that worked on the session shows what the bucket's list lacks. Don't just add such a key again: that host's copy can be older than the value another host wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
 
-A superseded session takes no more writes, so there the error stays. This host's copy can still be read, without a request to the bucket:
+On a superseded session koto refuses the adds and removals that would replace a damaged list, so there `koto context list` and `get` go on exiting 3, and so does `koto init --continues --supersede` run again with that session as the successor. This host's copy can still be read, without a request to the bucket:
 
 ```bash
 KOTO_SESSION_BACKEND=local koto context list <session>
