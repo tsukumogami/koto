@@ -1845,6 +1845,54 @@ fn a_renamed_machine_keeps_its_sessions() {
     s.record_all(&s.a);
 }
 
+/// A session made on `a`, whose koto home was then copied to a machine with
+/// another name: the last step there carries no id, and no further one does
+/// until the home has an id of its own. The refusal names both, in the order
+/// that gets the answer recorded.
+#[test]
+fn a_copied_home_on_a_renamed_machine_is_told_to_get_an_id_before_the_next_step() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    s.a.system = "another machine".to_string();
+    s.a.home.machine = "a-new".to_string();
+    s.a.init(&s.a.answerer());
+    s.a.next(RAISER, "stay");
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    let new_id = message.find("`koto session new-home-id`");
+    let next = message.find("`koto next raiser` once");
+    assert!(new_id.is_some() && new_id < next, "{message}");
+    s.a.next(RAISER, "stay");
+    assert_eq!(s.a.cant_tell(&s.s3, &s.asks, "unreadable"), message);
+
+    s.a.ok(&["session", "new-home-id"]);
+    s.a.next(RAISER, "stay");
+    s.record_all(&s.a);
+}
+
+/// The same with an id file in order on a system that gives no identifier to
+/// check it against: no new id is needed, only a step once the identifier is
+/// back.
+#[test]
+fn a_renamed_machine_with_no_system_identifier_is_told_to_wait_for_it() {
+    let mut s = scene();
+    s.a.take(RAISER);
+    let system = std::mem::take(&mut s.a.system);
+    s.a.home.machine = "a-new".to_string();
+    s.a.init(&s.a.answerer());
+    s.a.next(RAISER, "stay");
+    let message = s.a.cant_tell(&s.s3, &s.asks, "unreadable");
+    assert!(!message.contains("new-home-id"), "{message}");
+    let back = message.find("Once the identifier is back");
+    let next = message.find("`koto next raiser` once");
+    assert!(back.is_some() && back < next, "{message}");
+    s.a.next(RAISER, "stay");
+    assert_eq!(s.a.cant_tell(&s.s3, &s.asks, "unreadable"), message);
+
+    s.a.system = system;
+    s.a.next(RAISER, "stay");
+    s.record_all(&s.a);
+}
+
 /// Without an id a context key from another home is enough to leave the place
 /// open on both. The session's own machine gets out by taking over the
 /// store's copy, and is told so only while that loses nothing.

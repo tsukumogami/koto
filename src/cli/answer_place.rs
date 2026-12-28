@@ -526,6 +526,8 @@ mod tests {
         let ok = this(HomeId::None, false);
         let closed = this(HomeId::Unreadable(None), true);
         let damaged = this(HomeId::Unreadable(None), false);
+        let copied = this(HomeId::Copied("id".into()), false);
+        let unchecked = this(HomeId::Unreadable(Some("id".into())), false);
         let store = |class| Outcome::Unread(Unread::Store(class));
         let far = |course| Outcome::Unread(Unread::TooFarBack { course });
         let named = || Doubt::LogNamesAnother { name: "b".into() };
@@ -825,6 +827,37 @@ mod tests {
                 "/root/home-id.json",
             ),
             (
+                doubt(named(), Ticks, true),
+                &copied,
+                "unreadable",
+                &next_and_new_id,
+                "This koto home's id was copied from another machine, or this machine's identifier \
+                 changed. ",
+            ),
+            (
+                doubt(named(), Ended, true),
+                &copied,
+                "unreadable",
+                &only_new_id,
+                "raise the question again",
+            ),
+            (
+                doubt(named(), Ticks, true),
+                &unchecked,
+                "unreadable",
+                &only_next,
+                "This system gives no identifier to check /root/home-id.json against. Once the \
+                 identifier is back, run `koto next s` once on the machine where it runs, then \
+                 answer there",
+            ),
+            (
+                doubt(named(), Ended, true),
+                &unchecked,
+                "unreadable",
+                &[],
+                "Nothing was recorded. It has ended: raise the question again",
+            ),
+            (
                 doubt(Doubt::Replaced, Ticks, true),
                 &ok,
                 "unreadable",
@@ -844,6 +877,23 @@ mod tests {
                 "unreadable",
                 &next_and_new_id,
                 "/root/home-id.json",
+            ),
+            (
+                doubt(Doubt::Replaced, Ticks, true),
+                &copied,
+                "unreadable",
+                &next_and_new_id,
+                "This koto home's id was copied from another machine, or this machine's identifier \
+                 changed. ",
+            ),
+            // One step settles this one without an identifier too.
+            (
+                doubt(Doubt::Replaced, Ticks, true),
+                &unchecked,
+                "unreadable",
+                &only_next,
+                "Nothing was recorded. On the machine where it runs, run `koto next s` once, then \
+                 answer there",
             ),
             (
                 doubt(Doubt::AnotherWroteLast, Ticks, true),
