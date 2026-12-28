@@ -1065,9 +1065,11 @@ to `0.9.x`).
   alone and exited 0. It now exits 3 with an error that says keys may be missing
   and to run the command again, as it already did for a session of another
   workspace. `koto init --continues --supersede` run again on a session that is
-  already open stops the same way and writes nothing. A run that ends still
-  wakes the waiting sessions this host knows of, and warns that others may be
-  missing. With the whole bucket out of reach this host still answers.
+  already open stops the same way and writes nothing. So does
+  `koto session import`, with exit 1, when it is run again on a host that has
+  the copy but not its relation to the source. A run that ends still wakes the
+  waiting sessions this host knows of, and warns that others may be missing.
+  With the whole bucket out of reach this host still answers.
 - **A parent no longer removes a running batch child that holds an open
   question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
   When a task that a running child waits on failed or was skipped, the

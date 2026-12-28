@@ -1915,7 +1915,11 @@ Run it again, and don't take the session to have only the keys on this host. Unt
 - `koto session import` run again on a host that has the copy but not its relation to the source exits 1 with `import_push_failed` and writes nothing. Run it again.
 - A run that ends still ends. It wakes the waiting sessions this host knows of and warns that others may be missing.
 
-If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent. The next `koto context add` or `koto context remove` on any host replaces the list with one of that host's keys. The error is gone then, but keys that host doesn't hold are missing from the list, and koto doesn't say so. After that write, `koto context list` on each host still names the keys that host holds itself, so running it on every host that worked on the session shows what the bucket's list lacks. Don't just add such a key again: that host's copy can be older than the value another host wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
+If the error stays, the list itself may be damaged. Running the command again doesn't change that, and neither does `koto session flush` when nothing waits to be sent.
+
+The next `koto context add` or `koto context remove` replaces a damaged list with one of that host's keys. It has to run on a host that is up to date with the bucket, normally the one that wrote to the session last. Any other host is refused with `session_conflict`, and the list stays as it is. The refusal's `resolve_command` offers `koto session resolve <session> --keep <local|remote>`. Don't run it with `--keep remote` while the list is damaged: it copies the damaged list over that host's own, and `koto context add` then fails there too. If the host that wrote last is gone, a person has to decide which values count: either side of `koto session resolve` can lose some.
+
+Once the list is replaced the error is gone, but keys the replacing host doesn't hold are missing from it, and koto doesn't say so. `koto context list` on each host still names the keys in that host's own list, so running it on every host that worked on the session shows what the bucket's list lacks. That doesn't hold for a host where `--keep remote` has run since: its own list is then the bucket's. Don't just add such a key again: that host's copy can be older than the value another host wrote ([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
 
 On a superseded session koto refuses the adds and removals that would replace a damaged list, so there `koto context list` and `get` go on exiting 3, and so does `koto init --continues --supersede` run again with that session as the successor. This host's copy can still be read, without a request to the bucket:
 
@@ -1924,7 +1928,7 @@ KOTO_SESSION_BACKEND=local koto context list <session>
 KOTO_SESSION_BACKEND=local koto context get <session> <key>
 ```
 
-That shows only what this host holds: keys may be missing, and a value may be older than the bucket's. If the values matter, do the same on every host that worked on the session. Use this setting only to read; never write to the session with it.
+That shows only what this host holds: keys may be missing, and a value may be older than the bucket's. If the values matter, do the same on every host that worked on the session. On a host where `--keep remote` copied the damaged list, this `list` fails as well, while `get` still reads the values stored there. Use this setting only to read; never write to the session with it.
 
 When the bucket doesn't answer at all, a session of this workspace is listed from this host with a warning on stderr, and keys only the bucket holds aren't in that list.
 

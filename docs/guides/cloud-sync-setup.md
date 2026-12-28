@@ -544,6 +544,8 @@ koto session resolve <name> --keep local   # force-upload your version
 koto session resolve <name> --keep remote  # download the bucket's version
 ```
 
+Run `koto context list <name>` first. If it exits 3 because the bucket's list of the session's keys can't be read, don't pick `--keep remote`: it would copy a damaged list over this host's own. [The CLI guide](cli-usage.md#context-list) says what to do then.
+
 `--keep local` uploads in one pass: it reads the bucket's manifest once and uploads only the context keys whose content the bucket doesn't already hold, several at a time, then the manifest, the state file and the version. The response's `elapsed_ms` says how long the session took.
 
 The resolve works from any directory on the host that holds the session's copy. It doesn't first push a batch that a failed push left open: `--keep local` uploads that batch's writes with the rest of the session, and `--keep remote` drops them.
