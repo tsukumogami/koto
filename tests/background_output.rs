@@ -228,12 +228,9 @@ fn a_value_finished_on_term_is_masked_whole() {
 #[test]
 fn the_start_of_a_value_stays_where_no_process_held_the_stream() {
     let _one = one_at_a_time();
-    let print = format!("printf 'half {START}'; printf 'also {START}' >&2; ");
-    // The command gives up its streams a while before it exits, so their ends
-    // have been read by then.
-    let close = "exec >/dev/null 2>/dev/null; sleep 0.5; exit 0";
+    let print = format!("printf 'half {START}'; printf 'also {START}' >&2; exit 0");
     let gave_up = leave_behind(&format!("exec >/dev/null 2>/dev/null; {THEN_HOLD}"));
-    for command in [format!("{print}exit 0"), format!("{gave_up}{print}{close}")] {
+    for command in [print.clone(), format!("{gave_up}{print}")] {
         let tmp = tempfile::tempdir().unwrap();
 
         let (out, _) = run(&command, tmp.path(), &[("API_KEY", VALUE)]);
@@ -250,8 +247,7 @@ fn only_the_stream_a_process_held_is_searched_for_the_start_of_a_value() {
     let _one = one_at_a_time();
     let tmp = tempfile::tempdir().unwrap();
     let command = format!(
-        "{}printf 'half {START}'; printf 'also {START}' >&2; \
-         exec 2>/dev/null; sleep 0.5; exit 0",
+        "{}printf 'half {START}'; printf 'also {START}' >&2; exit 0",
         leave_behind(&format!("exec 2>/dev/null; {THEN_HOLD}"))
     );
 
@@ -535,25 +531,47 @@ fn a_capture_that_ends_in_the_start_of_a_value_is_refused_when_koto_ends_the_pro
     for script in [unfinished, complete] {
         let tmp = tempfile::tempdir().unwrap();
 
-        let answer = capture_from(tmp.path(), &script);
+        assert_capture_refused(tmp.path(), &script);
+    }
+}
 
-        assert_eq!(answer["state"], "test", "got {answer}");
-        let output = &answer["blocking_conditions"][0]["output"];
-        assert_eq!(output["failure_kind"], "capture_failed", "got {answer}");
-        assert_eq!(output["capture_error"]["case"], "redacted", "got {answer}");
-        assert_eq!(output["capture_error"]["source"], "MADE_UP");
-        assert_eq!(output["stdout"], "half [REDACTED:MADE_UP]", "got {answer}");
-        assert_eq!(output["truncated"], false, "got {answer}");
-        assert!(!answer.to_string().contains(START), "got {answer}");
-        for kept in ["sessions", "koto-root"] {
-            let files = files_with(&tmp.path().join(kept), START);
-            assert!(files.is_empty(), "the start is in {files:?}");
-        }
+/// A process in a session of its own that held the stream when the command
+/// exited counts too. koto ends it on Linux. On macOS koto can't, and it ends
+/// by itself, sooner than koto stops waiting for the stream.
+#[test]
+fn a_process_that_left_the_group_and_held_the_stream_counts_too() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    // perl makes the call because macOS has no `setsid` command.
+    let script = leave_behind(&format!(
+        "exec perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' \
+         sh -c \"printf 'half {START}'; : > ready; exec sleep 3\""
+    ));
+
+    assert_capture_refused(tmp.path(), &script);
+}
+
+/// Run `script`, whose stdout is "half " and then `START`, and check that its
+/// capture is refused and that `START` is in no answer and no file koto keeps.
+fn assert_capture_refused(home: &Path, script: &str) {
+    let answer = capture_from(home, script);
+
+    assert_eq!(answer["state"], "test", "got {answer}");
+    let output = &answer["blocking_conditions"][0]["output"];
+    assert_eq!(output["failure_kind"], "capture_failed", "got {answer}");
+    assert_eq!(output["capture_error"]["case"], "redacted", "got {answer}");
+    assert_eq!(output["capture_error"]["source"], "MADE_UP");
+    assert_eq!(output["stdout"], "half [REDACTED:MADE_UP]", "got {answer}");
+    assert_eq!(output["truncated"], false, "got {answer}");
+    assert!(!answer.to_string().contains(START), "got {answer}");
+    for kept in ["sessions", "koto-root"] {
+        let files = files_with(&home.join(kept), START);
+        assert!(files.is_empty(), "the start is in {files:?}");
     }
 }
 
 #[test]
-fn a_capture_is_delivered_when_the_process_koto_ends_wrote_nothing() {
+fn a_capture_that_does_not_end_in_the_start_of_a_value_is_delivered() {
     let _one = one_at_a_time();
     let tmp = tempfile::tempdir().unwrap();
     let script = format!("{}printf 'all of it'", leave_behind(THEN_HOLD));

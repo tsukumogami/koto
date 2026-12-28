@@ -486,8 +486,9 @@ fn decode_capture(bytes: &[u8]) -> String {
 ///
 /// `raw` is what the reader kept (at most [`Redactor::retention`] bytes),
 /// `raw_total` how many bytes the stream carried in all, and `killed`
-/// whether the stream may end mid-value, because koto killed the process or
-/// stopped waiting for the stream.
+/// whether the stream may end mid-value, because koto killed the command,
+/// ended a process the command left behind that could still write to the
+/// stream, or stopped waiting for the stream.
 /// Returns the text and whether it was cut: the stream carried more than
 /// `limit` bytes, or its markers pushed it past `limit`.
 ///

@@ -901,8 +901,9 @@ marker as an equality test.
 **Fragments at cuts.** Every cut (64 KiB, 4 KiB, the 500-character fold, the
 per-field finding caps) runs after redaction and never splits a marker, and
 lookahead retention means a value that starts before the capture bound is seen
-whole. A stream may stop anywhere when koto killed the process or stopped
-waiting for the stream. When such a text ends in the first 8 or more bytes of a
+whole. A stream may stop anywhere when koto killed the command, ended a process
+the command left behind that still held the stream, or stopped waiting for the
+stream. When such a text ends in the first 8 or more bytes of a
 known value, with or without line breaks after them, koto masks those bytes. A
 shorter piece, or one followed by anything other than line breaks, stays as it
 is. So does one whose closing line breaks run past what the reader kept, and

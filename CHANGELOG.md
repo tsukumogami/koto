@@ -1141,9 +1141,10 @@ to `0.9.x`).
   When the command of a background action has exited and koto ends a process it
   left behind that still holds stdout or stderr open, koto masks the first 8 or
   more bytes of a known credential at the end of that stream, with or without
-  line breaks after them. An action with `capture_stdout_as` then fails as
-  `redacted`, also when the text was complete. The stream isn't marked as
-  truncated.
+  line breaks after them. When it masks something in stdout, an action with
+  `capture_stdout_as` fails as `redacted`, also when the text was complete. The
+  stream isn't marked as truncated for this. In a stream over 64 KB koto may not
+  see the end, and then the start of a credential there stays.
 - **`koto decisions history` names the records it can't read
   ([koto#1245](https://github.com/tsukumogami/koto/issues/1245)).** When part
   of what it looks for couldn't be read, the history was just shorter. It now

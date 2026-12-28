@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -337,9 +338,32 @@ fn lock_slot(slot: &CaptureSlot) -> MutexGuard<'_, Option<Capture>> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Whether the reader has seen the end of its stream.
-fn stream_ended(slot: &CaptureSlot) -> bool {
-    lock_slot(slot).as_ref().is_some_and(|c| c.ended)
+/// Whether any process can still write to a pipe. `read_end` is a copy of the
+/// pipe's read end, closed on return.
+///
+/// The pipe itself answers, so neither how far a reader has got nor which
+/// process holds the other end matters: without a writer it reports a hang-up
+/// even while bytes in it are unread. When it can't be asked, because there is
+/// no copy or `poll` failed, the answer is yes.
+fn can_be_written_to(read_end: Option<OwnedFd>) -> bool {
+    let Some(read_end) = read_end else {
+        return true;
+    };
+    let mut look = libc::pollfd {
+        fd: read_end.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: one valid pollfd whose descriptor is open for the whole
+        // call. A timeout of 0 returns at once.
+        if unsafe { libc::poll(&mut look, 1, 0) } >= 0 {
+            return look.revents & libc::POLLHUP == 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return true;
+        }
+    }
 }
 
 /// Read `reader` to end on a dedicated thread, retaining the first `retain`
@@ -399,10 +423,10 @@ fn join_reader(reader: Option<Reader>, killed: bool, redactor: &Redactor) -> (Re
 /// it may be less than the stream carried. This is the one place raw capture
 /// becomes text.
 ///
-/// `killed` says that koto ended a process that could still write to the
-/// stream: the command itself, or one it left behind. A stream that hasn't
-/// ended is redacted the same way, since its text may stop mid-value too, and
-/// is reported as cut. The bytes leave the slot, so the reader can't add to
+/// `killed` says that the stream may stop mid-value although it has ended:
+/// koto ended the command, or another process could still write to the stream
+/// when koto began to end the run. A stream that hasn't ended is redacted the
+/// same way and is reported as cut. The bytes leave the slot, so the reader can't add to
 /// them afterwards.
 fn deliver(slot: &CaptureSlot, killed: bool, redactor: &Redactor) -> (RedactedText, bool) {
     let Some(capture) = lock_slot(slot).take() else {
@@ -684,11 +708,14 @@ const BACKGROUND_POLL: Duration = Duration::from_millis(20);
 /// only for a process whose one child of its own making is the command, as
 /// the runner is.
 ///
-/// When the command has exited and a process it left behind still holds stdout
-/// or stderr open, ending that process may stop it mid-value. That stream is
-/// redacted as a killed command's is, and isn't marked as truncated. It is
-/// judged only once it has been read to the end, so a process that writes the
-/// rest of a value on TERM has the whole value masked.
+/// When the command has exited and a process it left behind can still write to
+/// stdout or stderr, ending that process may stop it mid-value. Whether one
+/// can is asked before the first signal, and that stream is then redacted as a
+/// killed command's is. The text is searched only once the stream has been
+/// read to its end: a process that writes the rest of a value on TERM has the
+/// whole value masked, and one that writes something else there leaves the
+/// start readable. The stream isn't marked as truncated for this, since a mark
+/// would refuse the capture of every action that leaves such a process behind.
 ///
 /// A process that escaped all of that may still hold the command's stdout or
 /// stderr open. The run waits [`BACKGROUND_READER_WAIT`] for both streams to
@@ -716,6 +743,15 @@ pub fn run_background_command(
     };
     let pgid = child.id() as i32;
     let retain = env.redactor.retention(MAX_ACTION_OUTPUT_BYTES);
+    // The readers own the pipes, so the look below needs copies of its own.
+    let stdout_copy = child
+        .stdout
+        .as_ref()
+        .and_then(|pipe| pipe.as_fd().try_clone_to_owned().ok());
+    let stderr_copy = child
+        .stderr
+        .as_ref()
+        .and_then(|pipe| pipe.as_fd().try_clone_to_owned().ok());
     let stdout_reader = child.stdout.take().map(|pipe| spawn_reader(pipe, retain));
     let stderr_reader = child.stderr.take().map(|pipe| spawn_reader(pipe, retain));
 
@@ -744,15 +780,9 @@ pub fn run_background_command(
         std::thread::sleep(BACKGROUND_POLL);
     };
     let reaped = matches!(end, End::Exited(_));
-    // Looked at before the first signal: afterwards a stream has ended either
-    // way. A reader can lag behind a command that left nothing, so an open
-    // stream counts only when a process of the run is left to hold it.
-    let any_left = reaped && left_behind(pgid);
-    let held = |reader: &Option<Reader>| {
-        any_left && reader.as_ref().is_some_and(|r| !stream_ended(&r.slot))
-    };
-    let stdout_held = held(&stdout_reader);
-    let stderr_held = held(&stderr_reader);
+    // Asked before the first signal: afterwards nobody can write either way.
+    let stdout_held = can_be_written_to(stdout_copy);
+    let stderr_held = can_be_written_to(stderr_copy);
     let gone = end_run(pgid, &mut child, reaped);
     let duration_ms = elapsed_ms(started);
 
@@ -874,15 +904,6 @@ fn end_run(pgid: i32, child: &mut std::process::Child, mut reaped: bool) -> bool
         signal_all(libc::SIGKILL);
         std::thread::sleep(BACKGROUND_POLL);
     }
-}
-
-/// Whether a process of the run outlived its command: one in the command's
-/// group or, on Linux, one that descends from this process. Called only once
-/// the command has been waited for. Exited children are reaped first, so none
-/// of them counts.
-fn left_behind(pgid: i32) -> bool {
-    reap_orphans();
-    group_present(pgid) || !descendants().is_empty()
 }
 
 /// Whether any process is left in the process group `pgid`, a zombie
@@ -1012,6 +1033,33 @@ mod tests {
 
     fn tmp_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn a_pipe_without_a_writer_cannot_be_written_to_even_with_bytes_unread() {
+        use std::io::Write;
+        for text in ["", "unread"] {
+            let (read_end, mut write_end) = std::io::pipe().unwrap();
+            write_end.write_all(text.as_bytes()).unwrap();
+            drop(write_end);
+            assert!(!can_be_written_to(Some(read_end.into())), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_pipe_with_a_writer_can_be_written_to() {
+        use std::io::Write;
+        for text in ["", "unread"] {
+            let (read_end, mut write_end) = std::io::pipe().unwrap();
+            write_end.write_all(text.as_bytes()).unwrap();
+            assert!(can_be_written_to(Some(read_end.into())), "{text:?}");
+            drop(write_end);
+        }
+    }
+
+    #[test]
+    fn a_pipe_that_cannot_be_asked_counts_as_one_that_can_be_written_to() {
+        assert!(can_be_written_to(None));
     }
 
     #[test]
