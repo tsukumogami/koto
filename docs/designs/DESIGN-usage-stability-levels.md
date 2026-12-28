@@ -313,8 +313,8 @@ seconds turns out to be too much.
 
 Resolved inline.
 
-All trials in one `koto next` share a hard limit of 2,000 ms that covers
-everything they add. When it runs out the run goes on, and an extraction command
+All trials in one `koto next` share a limit of 2,000 ms for everything they
+wait for. When it runs out the run goes on, and an extraction command
 still running is ended with the processes it started. Stable uses keep today's
 waits and can't lose a call, the lock or time to a trial, even one in another
 process.
@@ -341,17 +341,19 @@ Inside a span, every wait is given the time left:
 | Step | Today, for every use | For a trial |
 |---|---|---|
 | Waiting for the lock | questions don't wait; checks up to 17 s at the default timeout, 60 s at most | up to the time left |
-| Extraction command | the check's `timeout`, 30 s by default | the shorter of `timeout` and the time left |
-| Ending the command | up to 5 s for its group, then no bound on reading its output | SIGTERM, SIGKILL after 50 ms, done by 100 ms; then 100 ms for the output |
+| Extraction command | the check's `timeout`, 30 s by default | the shorter of `timeout` and the time left less 200 ms |
+| Ending the command | up to 5 s for its group, then no bound on reading its output | in the 200 ms kept for it: SIGTERM, SIGKILL after 50 ms, done by 100 ms; then 100 ms for the output |
 | One call | `decider.timeout_ms`, 2 s by default | the shorter of `timeout_ms` and the time left |
 | Retry | checks retry once, with a full timeout | once, only if time is left |
 | Reading context keys | may fetch from cloud storage | this machine's copy only |
 | Sending queued run records | before a command, a call or a wait | not done during trial work |
 | Appending a record | no bound on the log's lock or on a cloud-backed session's batch lock; the first write of a tick also asks the bucket | no wait and no request of its own: the record goes in with the next event the engine's loop or `koto next` itself appends |
 
-A step isn't started with less than 50 ms left. One `koto next` then waits for its
-trials for 2,000 ms at most, and ending a command usually takes under 200 ms more.
-Those 200 ms are an aim, not a bound: a loaded machine can take longer. Local file
+A command, a call or a retry isn't started with less than 50 ms left. The lock is
+always tried once, since one try doesn't wait. An extraction command stops 200 ms
+before the time is up, so that ending it normally fits into the limit too. One
+`koto next` then waits for its trials for 2,000 ms at most. The 200 ms are an aim,
+not a bound: a loaded machine can take longer to end a command. Local file
 work comes on top, reading the log and writing one short line for each record. It is the same
 for one trial or twenty, in one state or several.
 
@@ -426,7 +428,7 @@ there and falls short of the PRD.
 | `none`, or no key | none |
 | `stable`, and the template marks no use stable | none: no call, no extraction command, no wait for a lock |
 | `stable`, with a stable use | that use's own waits, the ones an `auto` answer or a `veto` criterion has today; the 2,000 ms limit isn't for them |
-| `experimental` | the same as `stable`, plus at most 2,000 ms for all trials together, and usually under 200 ms for ending a command |
+| `experimental` | the same as `stable`, plus at most 2,000 ms for all trials together; ending a command normally fits into that, and a loaded machine can take longer |
 
 The second row follows from two places. `for_setting` drops every criterion that
 can't act, unnamed ones included, and then every check with none left, before a
@@ -569,8 +571,8 @@ not the user helps with trials.
 
 What this costs: a trial check's verdict isn't compared with an agent's, some
 trials go unasked on slow days, and `experimental` adds up to 2,000 ms to a
-command that reaches a trial, and usually under 200 ms more when it has to end an
-extraction command. On the day it ships no use is stable, so the default
+command that reaches a trial, or somewhat more when a loaded machine is slow to end
+an extraction command. On the day it ships no use is stable, so the default
 setting asks nothing.
 
 ## Solution Architecture
@@ -646,8 +648,8 @@ setting asks nothing.
 - `src/cli/mod.rs`: `handle_next` owns the account and the held records and shares
   them with the port, the evaluator and the appends that take them along (see
   `append_event_with` below), and registers
-  the exit hook for the warning. A hook has to be `Send + 'static`, so the records
-  sit behind an `Arc<Mutex<_>>`.
+  the exit hook for the warning. A hook has to be `Send + 'static`, so it reads a
+  shared flag that says whether records are held, not the records.
 - `src/cli/decider_port.rs`: a trial consultation waits for the trial lock, reads
   context from the local copy and uses the account.
 - `src/engine/decider.rs`: the mode of each answer comes from `use_policy`; the
@@ -754,9 +756,10 @@ holding its output open is treated as one that ran out of time.
 **Grading trial checks from the engine**
 
 ```rust
-/// Grade the experimental criteria of `state` and hold the records. The
-/// default does nothing.
-fn trial_checks(&mut self, state: &str) {}
+/// Grade the experimental criteria of `state` and hold the records.
+/// `question_follows` says that the state has a question on trial, for which
+/// 500 ms are kept. The default does nothing.
+fn trial_checks(&mut self, state: &str, question_follows: bool) {}
 
 /// Hold the records of a trial question, in order, and the visit's lock for
 /// the next event `koto next` itself appends.
@@ -1007,14 +1010,14 @@ compared to make that unlikely, and koto can only reach processes the user may
 already signal. On macOS a process that leaves its group survives, as it does
 today.
 
-**A cut-off command.** For a trial the cut comes at two seconds or less rather
+**A cut-off command.** For a trial the cut comes at 1.8 seconds or less rather
 than at 30, so it will happen often for a slow command. One that writes to the
 working directory can leave half its work there. SIGTERM first lets a tool such as
 git remove its lock file. The guide says that these commands must only read.
 
 **A hanging trial can't hold a run.** A slow provider, a held lock or a command
-that never ends costs at most the shared limit and the time to end the command,
-usually under 200 ms.
+that never ends costs at most the shared limit. Ending the command normally fits
+into it; a loaded machine can take longer.
 A trial makes no bucket request and waits for no other writer's lock but another
 trial's, because its records go in with an event the tick writes anyway. If the
 command ends in an error first, they are lost, and the text may be sent again on
@@ -1037,8 +1040,8 @@ evidence, is outside this change.
 ### Positive
 
 - A user with a key and no setup gets proven answers only, and can tell what
-  opting in to trials costs: 2,000 ms at most for a command, usually under 200 ms
-  more when an extraction command has to be ended, and nothing on the
+  opting in to trials costs: 2,000 ms at most for a command, somewhat more when a
+  loaded machine is slow to end an extraction command, and nothing on the
   default setting while no use is stable.
 - That koto does nothing with a trial's answer follows from the structure. The
   engine gets the same gates on both settings, and the trial path has nothing to
@@ -1062,7 +1065,8 @@ evidence, is outside this change.
 - A trial check's command runs on every tick of its state, even when every
   criterion has a verdict, because koto has to see the output to know that it
   hasn't changed. A slow one costs up to the full limit each time.
-- A command that takes close to two seconds can't be tried this way, and a check
+- An extraction command that takes more than about 1.8 seconds can't be tried this
+  way, or more than about 1.3 in a state that also has a question on trial. A check
   that grades many units records about the first five. The figures lean towards
   small and fast checks.
 - A command that ends in an error after a trial loses the trial's record, also one
