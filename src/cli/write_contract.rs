@@ -468,6 +468,7 @@ fn report_refusal() -> Option<i32> {
         if let (Some(out), Some(fields)) = (body.as_object_mut(), refusal.fields.as_object()) {
             out.extend(fields.clone());
         }
+        crate::session::lost_piece::attach_recorded(&mut body);
         println!("{}", serde_json::to_string(&body).unwrap_or_default());
         return Some(2);
     }
@@ -543,7 +544,18 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
 /// Run the push-before-print check once: push what the tick deferred, read
 /// the owed record, and give the object to print in place of the answer, or
 /// of the error, if a required class is still owed ([`applied_in_object`]).
+///
+/// Every object that takes an answer's place comes from here, or from
+/// [`report_refusal`]. Both name the missing pieces of the log that the
+/// answer would have shown, since a tick has recorded them as seen by now.
 fn check(outcome: Outcome) -> Option<serde_json::Value> {
+    let mut object = object_in_place(outcome)?;
+    crate::session::lost_piece::attach_recorded(&mut object);
+    Some(object)
+}
+
+/// [`check`]'s object, without what the answer would have shown.
+fn object_in_place(outcome: Outcome) -> Option<serde_json::Value> {
     let object = check_push(outcome);
     // A write the bucket's version floor refused is the command's answer,
     // not an owed push: the same build retrying would only be refused

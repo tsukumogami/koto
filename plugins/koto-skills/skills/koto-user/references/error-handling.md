@@ -322,6 +322,8 @@ A command that failed for a reason of its own and wrote nothing prints that erro
 
 `koto context add` has such an error for an add that is half done: the content is stored and its `context_added` event couldn't be written to this host's log. It exits 3 with `error` and `command` only, on either backend. See [koto context add](command-reference.md#koto-context-add) for its texts; run the add again only when the text, or its row there, says to. When it says the log ends in an unfinished line, run `koto session flush <name>` first, which cuts that line off, then the add again. For the two texts whose row says not to flush, don't run the flush a stderr line names either: the log may hold a finished line koto can't read, and the flush would send it to the bucket.
 
+Any of these objects from `koto next` can carry `tail_cut`, and `tail_cuts`: the tick had a missing piece of the log to show, and the next `koto next` won't show it again. Look into it as [tail_cut](response-shapes.md#tail_cut-the-log-is-missing-a-piece) says, besides the steps above.
+
 A `push_owed` object from `koto session flush` can carry `tail_cut`, with an `error` saying that the command only cut an unfinished line off the log. The cut stands; run the flush again once the bucket answers, and see [tail_cut](response-shapes.md#tail_cut-the-log-is-missing-a-piece).
 
 A command refused with `the log <path> ends in an unfinished line, ... which koto cuts off before it writes; ...` wrote nothing. The end of the message says why the line couldn't be cut and what to do.

@@ -233,6 +233,164 @@ fn a_tick_that_finds_the_line_shows_and_lifts_it() {
     }
 }
 
+/// The `after_seq` of each cut `answer` shows, oldest first.
+fn shown(answer: &Value) -> Vec<u64> {
+    let seq = |cut: &Value| cut["after_seq"].as_u64().unwrap();
+    match (answer.get("tail_cuts"), answer.get("tail_cut")) {
+        (Some(all), Some(newest)) => {
+            let all: Vec<u64> = all.as_array().unwrap().iter().map(seq).collect();
+            assert_eq!(all.last(), Some(&seq(newest)), "{answer}");
+            all
+        }
+        (None, Some(one)) => vec![seq(one)],
+        (None, None) => vec![],
+        (Some(_), None) => panic!("tail_cuts without tail_cut: {answer}"),
+    }
+}
+
+/// A tick whose push fails prints the push object in place of its answer.
+/// It has lifted the mark all the same, so that object shows the cut:
+/// whatever the tick was, and whether the line was cut before it or by it.
+#[test]
+fn a_tick_whose_push_fails_shows_the_cut_it_lifts() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("ordinary", &[], &["next", "s"]),
+        ("directed", &[], &["next", "s", "--to", "middle"]),
+        (
+            "last",
+            &["next", "s", "--with-data", GO],
+            &["next", "s", "--with-data", GO],
+        ),
+        ("cancelled", &["cancel", "s"], &["next", "s"]),
+    ];
+    for (case, before, tick) in cases {
+        let s = Session::new(true);
+        if !before.is_empty() {
+            s.ok(before);
+        }
+        let mut after = vec![seq_of_last(&s.log())];
+        s.end_in(HALF);
+        s.ok(&["session", "flush", "s"]);
+        after.push(seq_of_last(&s.log()));
+        s.end_in(HALF);
+
+        s.f.s3.fail("PUT", &s.f.log_key("s"), 503);
+        let out = s.koto(tick);
+        assert_eq!(out.status.code(), Some(3), "{case}: {}", describe(&out));
+        let object = only_object(&out);
+        assert_eq!(object["code"], "push_owed", "{case}: {object}");
+        assert_eq!(object["applied"], true, "{case}: {object}");
+        assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 2, "{case}");
+        assert_eq!(shown(&object), after, "{case}: {object}");
+        assert_eq!(object["tail_cut"]["bytes"], HALF.len(), "{case}: {object}");
+
+        // The command the object names pushes the log, and the next tick
+        // has nothing left to show.
+        s.f.s3.clear_faults();
+        assert_eq!(object["push_command"], "koto session flush s", "{case}");
+        let flushed = only_object(&s.ok(&["session", "flush", "s"]));
+        assert_eq!(flushed["flushed"], true, "{case}: {flushed}");
+        assert_eq!(s.f.bucket_log("s"), Some(s.log()), "{case}");
+        let again = s.koto(&["next", "s", "--no-cleanup"]);
+        let code = if *case == "cancelled" { 2 } else { 0 };
+        assert_eq!(
+            again.status.code(),
+            Some(code),
+            "{case}: {}",
+            describe(&again)
+        );
+        assert!(shown(&only_object(&again)).is_empty(), "{case}");
+    }
+}
+
+/// The push object of a tick with nothing to show names no cut.
+#[test]
+fn a_failed_push_shows_no_cut_where_there_was_none() {
+    let s = Session::new(true);
+    s.f.s3.fail("PUT", &s.f.log_key("s"), 503);
+    let out = s.koto(&["next", "s"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let object = only_object(&out);
+    let mut fields: Vec<&str> = object
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    let push_object = [
+        "applied",
+        "code",
+        "error",
+        "owed",
+        "push_command",
+        "reason",
+        "session",
+        "state",
+    ];
+    assert_eq!(fields, push_object, "{object}");
+}
+
+/// Another host writes the bucket's copy between the tick's first event and
+/// its push: the tick prints the conflict, with the cut beside it.
+#[test]
+fn a_tick_that_meets_a_conflict_shows_the_cut_it_lifts() {
+    let s = Session::new(true);
+    let last = seq_of_last(&s.log());
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+
+    // What the other host leaves in the bucket, kept back until the tick has
+    // compared versions and opened its batch there.
+    let log_key = s.f.log_key("s");
+    let version_key = s.f.key("s", "version.json");
+    let log = s.f.bucket_log("s").unwrap();
+    let version = s.f.s3.object(&version_key);
+    let other = s.f.other_host("b");
+    let out = s.f.koto_on(&other, ADD, &[]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let batch = s.f.key("s", "batch-open.json");
+    for key in [&log_key, &version_key] {
+        let theirs = s.f.s3.object(key).unwrap();
+        s.f.s3.put_after("PUT", &batch, key, &theirs);
+    }
+    s.f.s3.put(&log_key, &log);
+    match version {
+        Some(version) => s.f.s3.put(&version_key, &version),
+        None => s.f.s3.remove(&version_key),
+    }
+
+    let out = s.koto(&["next", "s"]);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    let object = only_object(&out);
+    assert_eq!(object["code"], "session_conflict", "{object}");
+    assert_eq!(object["applied"], true, "{object}");
+    assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1, "{object}");
+    assert_eq!(shown(&object), [last], "{object}");
+}
+
+/// The session was imported elsewhere while the tick ran, so the bucket
+/// refuses its push. The refusal shows the cut.
+#[test]
+fn a_tick_whose_push_is_refused_shows_the_cut_it_lifts() {
+    let s = Session::new(true);
+    let last = seq_of_last(&s.log());
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+    s.f.s3.put_after(
+        "LIST",
+        &format!("{}/s/", s.f.prefix()),
+        &s.f.key("s", "migrated.json"),
+        br#"{"target":{"prefix":"elsewhere","session":"s","workspace":"/elsewhere"}}"#,
+    );
+    let out = s.koto(&["next", "s"]);
+    assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+    let answer = only_object(&out);
+    assert_eq!(answer["error"]["code"], "session_migrated", "{answer}");
+    assert_eq!(of_type(&s.log(), "log_tail_seen").len(), 1, "{answer}");
+    assert_eq!(shown(&answer), [last], "{answer}");
+}
+
 /// The run keeps its path until every mark in its log was shown, so the tick
 /// that lifts more than one names each.
 #[test]

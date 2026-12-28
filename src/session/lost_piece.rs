@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 use crate::engine::persistence::{self, LogBreak};
 use crate::engine::types::{now_iso8601, Event, EventPayload};
@@ -167,20 +168,39 @@ pub(crate) fn attach(answer: &mut serde_json::Map<String, serde_json::Value>, lo
     }
 }
 
+/// The pieces this process has recorded as seen ([`record_seen`]).
+static RECORDED: Mutex<Vec<LostPiece>> = Mutex::new(Vec::new());
+
 /// Record that the answer about to be printed shows `lost`, one
 /// `log_tail_seen` event for each. An event that can't be written leaves its
 /// mark standing, and the next `koto next` shows it again.
 ///
 /// The event goes in before the answer is out, on purpose: it is one of the
-/// tick's own writes, which an answer comes after. A tick killed in between
-/// has lifted the mark with no answer printed; its warning on stderr
-/// ([`warn`]) came before the event.
+/// tick's own writes, which an answer comes after. So something else can
+/// still be printed in the answer's place, when the push of those writes
+/// fails or is refused, and that names the pieces too ([`attach_recorded`]).
+/// A tick that ends in between without printing anything, one that is killed
+/// say, has lifted the mark with no answer; its warning on stderr ([`warn`])
+/// came before the event.
 pub(crate) fn record_seen(backend: &dyn SessionBackend, name: &str, lost: &[LostPiece]) {
+    RECORDED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend_from_slice(lost);
     for piece in lost {
         let payload = EventPayload::LogTailSeen { cut_seq: piece.seq };
         if let Err(e) = backend.append_event(name, &payload, &now_iso8601()) {
             eprintln!("warning: failed to append LogTailSeen event: {e}");
         }
+    }
+}
+
+/// [`attach`] what this process has recorded as seen to `printed`, an object
+/// that goes out in place of the answer that showed it. Without such a
+/// record it adds nothing.
+pub(crate) fn attach_recorded(printed: &mut serde_json::Value) {
+    if let Some(fields) = printed.as_object_mut() {
+        attach(fields, &RECORDED.lock().unwrap_or_else(|e| e.into_inner()));
     }
 }
 

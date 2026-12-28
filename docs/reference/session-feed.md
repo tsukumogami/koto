@@ -1802,7 +1802,8 @@ know the type skips it, like any Tier 2 event.
 #### `log_tail_seen`
 
 Records that a `koto next` on this session showed the missing piece a
-`log_tail_cut` event stands for: its answer carried `tail_cut`. Until this
+`log_tail_cut` event stands for: its answer carried `tail_cut`, or what it
+printed in the answer's place when its push failed did. Until this
 event names it, the mark keeps the session's path needed.
 
 ```json

@@ -1025,6 +1025,11 @@ with `koto context list <name>`, `koto decisions list <name>` or `koto status <n
 again only if the write is missing. The rest of the answer is as usual, so carry on with its
 `directive`.
 
+When the tick's push fails or is refused, the object printed in place of the answer
+(`push_owed`, `session_conflict`, or an error such as `session_migrated`) carries `tail_cut`,
+and `tail_cuts` if there are several. The next `koto next` doesn't show them again, so read
+them there.
+
 The refusal of a tick on a cancelled session carries `tail_cut` too, beside `error`, and
 `koto session flush`, `koto session replace --restart` and `koto init --supersede` print it in
 their answers.
