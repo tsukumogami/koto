@@ -33,7 +33,8 @@ use crate::session::HeldRecord;
 use crate::template::decider::{declaration_hash, DeciderAnswer, DeciderMode, FieldDecider};
 use crate::template::types::{CompiledTemplate, TemplateState};
 
-/// Most consultations one `koto next` makes. Consultations that ended at
+/// Most consultations one `koto next` makes for stable uses, and again for
+/// those on trial, which have a count of their own. Consultations that ended at
 /// `input_unavailable` or `error` count; a [`ConsultReply::Skipped`] doesn't.
 pub const MAX_CONSULTATIONS_PER_CALL: usize = 4;
 
@@ -212,7 +213,8 @@ pub trait DeciderPort {
     /// Grade what is on trial among the checks of `state`. Called once for
     /// each state the loop reaches, after its gates were evaluated and logged
     /// and before the engine decides what blocks. It gives nothing back: a
-    /// trial changes neither. The default does nothing.
+    /// trial changes neither the gates' results nor what blocks. The default
+    /// does nothing.
     fn trial_checks(&mut self, _state: &str) {}
 }
 

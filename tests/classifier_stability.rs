@@ -1278,7 +1278,6 @@ fn an_experimental_and_an_unnamed_question_are_asked_together_on_experimental() 
 
 #[test]
 fn a_trial_gives_the_same_states_and_responses_as_stable() {
-    let slow = proceed(0.95).delay(Duration::from_millis(1500));
     let cases = [
         (
             "a confident answer",
@@ -1292,7 +1291,7 @@ fn a_trial_gives_the_same_states_and_responses_as_stable() {
             proceed(0.6),
             "not_applied",
         ),
-        ("a timeout", SHORT_TIMEOUT, slow, "error"),
+        ("a timeout", SHORT_TIMEOUT, proceed(0.95).hold(), "error"),
         ("an error", LONGEST_TIMEOUT, Reply::status(500), "error"),
     ];
     for level in BOTH_LEVELS {

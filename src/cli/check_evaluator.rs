@@ -68,7 +68,8 @@ const MAX_ATTEMPTS: u32 = 2;
 /// port and the check evaluator so the two together stay under
 /// [`MAX_CONSULTATIONS_PER_CALL`]. It is authoritative: the engine's own
 /// counter for the routing decider can lag it, and the port answers
-/// `Skipped` once it is spent.
+/// `Skipped` once it is spent. A `koto next` has two of them: one for stable
+/// uses, and one in the [`TrialHolder`] for those on trial.
 #[derive(Debug, Clone, Default)]
 pub struct ConsultBudget(Rc<Cell<usize>>);
 
@@ -104,7 +105,8 @@ pub const MAX_UNIT_CONSULTATIONS_PER_CALL: usize =
 /// The per-`koto next` count of unit-mode consultations. It is separate
 /// from [`ConsultBudget`]: a unit-mode check draws only from this one, so
 /// the routing decider's allowance is never spent on units. Like
-/// [`ConsultBudget`], a slot is taken only for a request about to be sent.
+/// [`ConsultBudget`], a slot is taken only for a request about to be sent, and
+/// uses on trial have one of their own.
 #[derive(Debug, Clone, Default)]
 pub struct UnitBudget(Rc<Cell<usize>>);
 
@@ -751,7 +753,8 @@ impl<'a> CliCheckEvaluator<'a> {
     /// Run the command of a check that has nothing but trial criteria. Past its
     /// limit its processes are ended with it, so that a trial holds the tick up
     /// no longer. It isn't recorded in the tick's environment: a failure of it
-    /// is no news for the agent.
+    /// is no news for the agent. It does count as a command the tick ran, which
+    /// may have written something, when a later error is reported.
     fn extract_on_trial(&self, gate: &Gate) -> CommandOutput {
         let limit = match gate.timeout {
             0 => DEFAULT_TIMEOUT_SECS,
@@ -1001,7 +1004,9 @@ impl<'a> CliCheckEvaluator<'a> {
         })
     }
 
-    /// Append each new record's ledger line and build the gate's result.
+    /// Let the lock go, which covers only the asking, append each new record's
+    /// ledger line and build the gate's result. A trial's lock is kept longer,
+    /// until its records were handed over: see [`TrialHolder`].
     fn finish(
         &self,
         name: &str,

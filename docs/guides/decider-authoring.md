@@ -551,8 +551,9 @@ states:
   command of a check that has no criterion marked `stability: stable`. Write
   such a command so that it only reads: what it prints is graded, and nothing
   else it does belongs to the run. A background process it leaves runs on when
-  the command ends in time. When its `timeout` is reached, koto ends the
-  command and its processes, within these limits:
+  the command ends in time. One that keeps the command's output open stops it
+  from ending in time. When its `timeout` is reached, koto ends the command and
+  its processes, within these limits:
 
   - On macOS koto ends only the command's own process group, so a process that
     has left the group can go on running after the limit.
