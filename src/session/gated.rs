@@ -265,6 +265,10 @@ impl GatedBucket {
     ///
     /// For a write that may land after koto stopped waiting without harm: a
     /// holds pointer says the same whichever attempt writes it.
+    ///
+    /// The listing of the version floor before that write ends at `until`
+    /// too. Cut off there, the write isn't sent, and this handle's next one
+    /// asks for the floor anew.
     pub(crate) fn ending_at(&self, until: Instant) -> GatedBucket {
         let until = self.until.get().map_or(until, |set| until.min(*set));
         Self {
@@ -1084,6 +1088,23 @@ mod tests {
         for copy in &copies {
             assert!(is_cut_off(&copy.get_object("k").unwrap_err()));
         }
+    }
+
+    /// The floor's listing never answers a write that ends soon. The write
+    /// isn't sent, and the next one asks for the floor again.
+    #[test]
+    fn a_floor_listing_cut_off_at_one_writes_end_time_is_no_answer_for_the_next() {
+        use crate::session::floor::{FloorAnswer, FLOOR_WINDOW};
+        let (bucket, taken) = silent();
+        let guard = Arc::new(FloorGuard::detached(None, FLOOR_WINDOW));
+        let bucket = bucket.with_floor(Arc::clone(&guard));
+        let soon = bucket.ending_at(Instant::now() + Duration::from_millis(300));
+        let e = soon.put_object("k", b"v").unwrap_err();
+        assert!(is_cut_off(&e), "{e}");
+        assert!(e.to_string().contains("wasn't sent"), "{e}");
+        // The listing alone.
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.answer(|| Ok((vec![], false))), FloorAnswer::None);
     }
 
     #[test]

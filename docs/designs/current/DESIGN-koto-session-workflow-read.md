@@ -196,9 +196,12 @@ a later anchor of its family; then it is that later anchor. So:
 - An open anchor gets the pointer.
 - A closed anchor with a successor is never written by a tick's own pointer.
   The successor gets that, which keeps `hold()`'s existing rule that a
-  closed anchor is left as it is. A pointer the closed anchor already had
-  and the bucket is missing is written again under it, by its successor
-  (`src/session/holds_check.rs`).
+  closed anchor is left as it is. Its successor compares the sessions with a
+  held-by link to the closed anchor with the pointers in the bucket, and
+  writes each missing one under the closed anchor
+  (`src/session/holds_check.rs`). `hold()` links a session to the anchor the
+  tick names as well, so one first ticked under the closed anchor's name gets
+  a pointer there too.
 - A closed anchor with no successor is the live anchor, so it gets the
   pointer beside the activity event it already receives. The read still
   lists a workflow first held there, and its `complete` stays honest.
@@ -247,8 +250,10 @@ about the reports read:
   dispatch". Here the set of workflows the assistant session held is the
   answer.
 - An added write in a hook that's already over budget doesn't arise. This
-  record is written in `hold()`, inside `koto init` and `koto next`; the
-  hook and `koto session anchor open` write nothing new.
+  record is written in `hold()`, inside `koto init` and `koto next`. Under
+  the cloud backend `koto session anchor open`, which the hook waits for,
+  compares the anchor's pointers with the bucket and writes missing ones,
+  for 5 seconds at most (`src/session/holds_check.rs`).
 - Picking up `-sN` successors is the scope R1 asks for, not a leak.
 - Verification costs one read, the workflow's own held-by link to that
   anchor, and the read opens that workflow's state file anyway.
@@ -643,13 +648,13 @@ computed at read time from data koto already has.
 
 On the write side, `hold()` keeps doing what it does and adds one step: in
 the live anchor, the one that receives its activity event, it stats
-`ctx/koto/holds/<W>` and writes it when it's missing. A closed anchor with
-a successor gets no new pointer; one it lost is written again. The
-step is idempotent, needs no migration, and costs one `stat` on a tick that
+`ctx/koto/holds/<W>` and writes it when it's missing. A tick writes no
+pointer under a closed anchor with a successor; the successor's comparison
+writes the ones missing there. The step is idempotent, needs no migration, and costs one `stat` on a tick that
 finds the pointer and one write on a tick that doesn't. Anchors created as
 `new` or as successors carry `holds_recorded: true` in their header, so the
 read can tell a family whose pointers are complete from one whose oldest
-anchor predates them. Nothing is written by the read or by the hook. Under
+anchor predates them. Nothing is written by the read. Under
 the cloud backend a tick and an anchor open also compare the anchor's
 pointers with the bucket and write the missing ones again, with the time the
 session was first held (`src/session/holds_check.rs`).
@@ -1006,8 +1011,10 @@ Deliverables:
 - The pointer goes under the live anchor only, the same anchor that receives
   the activity event, as `hold()` in `src/session/anchor.rs` picks it. A
   tick that names a closed anchor with a successor writes the pointer under
-  the successor and leaves the closed anchor byte-for-byte as it was, which
-  keeps `hold()`'s existing rule that a closed anchor is left as it is. A
+  the successor, and `hold()` itself leaves the closed anchor byte-for-byte
+  as it was, which keeps its existing rule that a closed anchor is left as it
+  is. Under the cloud backend the successor's comparison, which runs after
+  it, can write a missing pointer there (`src/session/holds_check.rs`). A
   tick that names a closed anchor with no successor writes the pointer there,
   beside its activity event, so the read still lists a workflow first held
   there and reads `complete` honestly.
@@ -1197,7 +1204,9 @@ session and are never accepted as a credential.
 
 - The `stat` is local on both backends (the cloud backend checks its
   mirror and updates it after its one PUT), so a tick that finds the
-  pointer adds no network request.
+  pointer adds no network request for it. The comparison with the bucket, when
+  one is due, adds one listing per 1,000 pointers of the anchor and one PUT
+  per missing pointer.
 - A flooded listing stops the read with `request_budget` and `complete:
   false`, so the loss is always reported, and the guide tells consumers to
   treat `current` as the claimed workflow with the newest change.

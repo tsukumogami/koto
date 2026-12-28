@@ -28,6 +28,7 @@
 //! would.
 //! [`FakeS3::hold`] holds one request's reply after handling it, so a test
 //! can stop the command waiting on it at that exact point.
+//! [`FakeS3::hold_after`] does so only from another request on.
 //! [`FakeS3::stall`] holds every matching request's reply, so a request
 //! asked again stalls too.
 //! [`FakeS3::gather`] answers none of a set of requests until all of them are
@@ -512,6 +513,11 @@ impl FakeS3 {
         });
     }
 
+    /// Undo every [`FakeS3::stall`]. A reply already held stays held.
+    pub fn clear_stalls(&self) {
+        lock(&self.state).stalls.clear();
+    }
+
     /// Answer no `method` request for any of `keys` until there has been one
     /// for each of them; every one after that is answered at once. `method`
     /// `LIST` takes prefixes as `keys`. A command that sends them one after
@@ -563,6 +569,8 @@ enum TurnAct {
     /// Answer every later request of the same method for the key with this
     /// status.
     Fail(u16),
+    /// Hold the reply to the next request this names.
+    Hold(Hold),
 }
 
 /// See [`FakeS3::put_in_turn`] and [`FakeS3::fail_later`].
@@ -592,6 +600,18 @@ impl FakeS3 {
     /// more; [`FakeS3::fail`] fails them from the next request on.
     pub fn fail_later(&self, method: &str, key: &str, status: u16, handled: usize) {
         self.push_turn(method, key, handled, TurnAct::Fail(status));
+    }
+
+    /// [`FakeS3::hold`] for `method` and `key`, set up only once the next
+    /// request that `after` names, a method and a key, has been handled. The
+    /// requests for `key` before that one are answered as usual.
+    pub fn hold_after(&self, after: (&str, &str), method: &str, key: &str, duration: Duration) {
+        let hold = Hold {
+            method: method.to_string(),
+            key: key.to_string(),
+            duration,
+        };
+        self.push_turn(after.0, after.1, 1, TurnAct::Hold(hold));
     }
 
     fn push_turn(&self, method: &str, key: &str, left: usize, act: TurnAct) {
@@ -640,6 +660,7 @@ fn take_turns(req: &Incoming, bucket: &str, state: &Mutex<State>) {
                 garble: false,
                 remaining: None,
             }),
+            TurnAct::Hold(hold) => st.holds.push(hold),
         }
     }
 }

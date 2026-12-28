@@ -522,7 +522,7 @@ pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
 /// comparison of what the live anchor holds here with its pointers in the
 /// bucket, when one is due ([`holds_check`]). A tick whose own pointer the
 /// bucket refused leaves the comparison to the next one. One whose pointer
-/// can't be written at all says nothing, as before, and still compares.
+/// failed for another reason says nothing, as before, and still compares.
 pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
     let Some(name) = holding_anchor(backend, session) else {
         return;
@@ -558,8 +558,9 @@ pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
 /// Write the holds pointer of the session `koto init` just created, before
 /// the command prints `out`, and name it there as `pointer_owed` (`anchor`,
 /// `reason`) when the bucket didn't take it: until it is written, a read in
-/// another home doesn't find the session. A pointer that can't be written at
-/// all isn't named, since koto won't write it later. It waits at most
+/// another home doesn't find the session. A pointer that failed for another
+/// reason isn't named: no later answer of the bucket brings it, only a repair
+/// of this home's holds folder, if anything. It waits at most
 /// [`anchor::POINTER_WAIT`] for the bucket to take the pointer, after the
 /// lookup of an anchor whose header records no prefix (up to 10 seconds),
 /// and never fails the command.

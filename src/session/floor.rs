@@ -171,7 +171,8 @@ pub enum FloorAnswer {
     /// The bucket refused the listing (401 or 403). Fails closed.
     Denied,
     /// The bucket didn't answer. Every write in the process is withheld
-    /// and owed.
+    /// and owed; only the one write that asked, when its own end time cut
+    /// the listing off ([`FloorGuard::answer`]).
     NoAnswer,
 }
 
@@ -434,7 +435,11 @@ impl FloorGuard {
     /// The process's answer: the one it holds while younger than the
     /// window, else the memo while younger than the window, else one
     /// listing through `list`. A listing that got no answer is held for
-    /// the rest of the process, so a command asks once.
+    /// the rest of the process, so a command asks once. One that koto itself
+    /// stopped waiting for, at the end time of the write that asked
+    /// ([`GatedBucket::ending_at`](crate::session::gated::GatedBucket)), says
+    /// nothing about the bucket: that write is withheld, nothing is held,
+    /// and the next write asks again with its own time.
     pub fn answer(&self, list: impl FnOnce() -> ListResult) -> FloorAnswer {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((answer, at)) = held.as_ref() {
@@ -457,6 +462,7 @@ impl FloorGuard {
                 answer
             }
             Err(s3::error::S3Error::HttpFailWithBody(401 | 403, _)) => FloorAnswer::Denied,
+            Err(e) if crate::session::gated::is_cut_off(&e) => return FloorAnswer::NoAnswer,
             Err(_) => FloorAnswer::NoAnswer,
         };
         *held = Some((answer.clone(), Instant::now()));

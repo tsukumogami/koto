@@ -17,7 +17,7 @@
 //!
 //! It runs at `koto next` under the anchor and at `koto session anchor
 //! open`. A complete comparison isn't repeated for [`EVERY`]; after one that
-//! failed or ran out of time the next is due once the check window
+//! wasn't complete the next is due once the check window
 //! (`session.cloud.check_window_secs`) has passed, and after a tick or an
 //! init whose own pointer was refused it is due at once. The record of the
 //! last one is a file of this host ([`sync_stamp::HOLDS_CHECK_FILE`]).
@@ -30,16 +30,32 @@
 //! open that ended early leaves none out, and neither does one made by a
 //! koto that kept no list.
 //!
-//! It never fails a command: the caller prints [`Unsettled`] on stderr and
-//! goes on. It ends [`TIME_LIMIT`] after it began, and what is still
+//! One anchor whose comparison fails doesn't keep the others from theirs.
+//! The caller prints one line about all of them on stderr ([`Unsettled`]) and
+//! goes on. All of it ends [`TIME_LIMIT`] after it began, and what is still
 //! missing then is written by the next ones.
+//!
+//! It fails a command in one case: its writes ask for the bucket's version
+//! floor like any other, so it can be the first to learn that the floor was
+//! raised above this build, or that the bucket doesn't say what it is. The
+//! command then ends as it does when one of its own writes learns that. When
+//! only the time ran out over the question, the pointer isn't written and
+//! the command's next write asks again.
 //!
 //! What it can't mend: a home where koto no longer runs under the anchor
 //! compares nothing, and a session whose header records no bucket prefix
 //! (created under the local store, or by a koto that recorded none) is
 //! passed over, since nothing here says where the bucket keeps it. So is one
-//! whose pointer this host can't build or keep, such as a session with no
-//! session id: trying again changes nothing there.
+//! with no session id. The way back through the logs ends at an anchor that
+//! was removed here, and after [`MAX_SUPERSEDE_HOPS`]: what was held before
+//! that is compared by nobody, and nothing says so. An anchor another home
+//! removed still gets pointers here; a read ignores them, and they stay in
+//! the bucket.
+//!
+//! While this home's own holds folder of an anchor can't be used (it is a
+//! symlink, or can't be written), koto writes no pointer under that anchor
+//! and says nothing. It looks again each time the check window has passed,
+//! with one listing, so the pointers go up once the folder is repaired.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -72,6 +88,8 @@ pub struct Unsettled {
     /// `None` when koto couldn't tell.
     pub missing: Option<(usize, usize)>,
     pub reason: String,
+    /// How many further anchors the same command couldn't settle.
+    pub others: usize,
 }
 
 impl fmt::Display for Unsettled {
@@ -80,6 +98,7 @@ impl fmt::Display for Unsettled {
             anchor,
             missing,
             reason,
+            others,
         } = self;
         match missing {
             Some((missing, held)) => write!(
@@ -93,9 +112,13 @@ impl fmt::Display for Unsettled {
                  '{anchor}' holds here; a read on another machine may miss questions"
             )?,
         }
+        write!(f, ": {reason}")?;
+        if *others > 0 {
+            write!(f, "; it is the first of {} such anchors", others + 1)?;
+        }
         write!(
             f,
-            ": {reason}; koto tries again at a later `koto next` under that anchor or its \
+            "; koto tries again at a later `koto next` under that anchor or its \
              successor, or when one of them is opened"
         )
     }
@@ -124,18 +147,24 @@ pub fn run(cloud: &CloudBackend, anchor: &str) -> Option<Unsettled> {
         return None;
     }
     let until = Instant::now() + TIME_LIMIT;
-    match look(cloud, anchor, until) {
-        Look::Unsettled(unsettled) => Some(unsettled),
-        Look::Settled | Look::NotDue => settle_earlier(cloud, anchor, until),
+    let mut failed = Vec::new();
+    if let Look::Unsettled(why) = look(cloud, anchor, until) {
+        failed.push(why);
     }
+    settle_earlier(cloud, anchor, until, &mut failed);
+    let others = failed.len().saturating_sub(1);
+    let first = failed.into_iter().next()?;
+    Some(Unsettled { others, ..first })
 }
 
 /// The anchors before `anchor` that are still to be compared, the latest
 /// first, and whether that is all of them. They are on `anchor`'s list, or,
 /// while it has none, each is named by the log of the one after it. That
 /// walk ends at an anchor with a list of its own, whose names follow, at one
-/// that isn't here, at one already seen, or after [`MAX_SUPERSEDE_HOPS`]. A
-/// log that can't be read ends it too, and then the names aren't all.
+/// that isn't here, at one already seen, or after [`MAX_SUPERSEDE_HOPS`]. The
+/// anchors beyond one that isn't here, or beyond that limit, are left out
+/// without a word. A log that can't be read ends it too, and then the names
+/// aren't all.
 fn earlier(
     anchor: &str,
     list: impl Fn(&str) -> Option<Vec<String>>,
@@ -165,12 +194,13 @@ fn earlier(
     (names, true)
 }
 
-/// Compare the anchors before `anchor` that are still to be compared and
-/// keep the ones that aren't settled as its list. It stops at the first that
-/// isn't, since the bucket is most likely not answering, and when too little
-/// of the time is left for a listing; the rest stay on the list. While some
-/// of the names aren't known no list is kept, and the next one looks again.
-fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant) -> Option<Unsettled> {
+/// Compare the anchors before `anchor` that are still to be compared, keep
+/// the ones that aren't settled as its list, and add why to `failed`. It
+/// goes on after one that failed, and stops when too little of the time is
+/// left for a listing, as after one the bucket never answered; the rest stay
+/// on the list. While some of the names aren't known no list is kept, and the
+/// next one looks again.
+fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant, failed: &mut Vec<Unsettled>) {
     let dir = cloud.session_dir(anchor);
     let list = |name: &str| sync_stamp::load_earlier_anchors(&cloud.session_dir(name));
     let (names, all) = earlier(anchor, list, |name| anchor::before(cloud, name));
@@ -183,37 +213,33 @@ fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant) -> Option<
             make_due(cloud, before);
         }
     }
-    let mut unsettled = None;
     let left: Vec<String> = names
         .iter()
         .filter(|name| {
-            if unsettled.is_some() || Instant::now() + LIST_WAIT > until {
+            if Instant::now() + LIST_WAIT > until {
                 return true;
             }
             match look(cloud, name, until) {
-                Look::Settled => false,
-                Look::NotDue => true,
-                Look::Unsettled(why) => {
-                    unsettled = Some(why);
-                    true
-                }
+                Look::Settled => return false,
+                Look::Later => {}
+                Look::Unsettled(why) => failed.push(why),
             }
+            true
         })
         .cloned()
         .collect();
     if all && left != names {
         sync_stamp::save_earlier_anchors(&dir, &left);
     }
-    unsettled
 }
 
 /// What [`look`] found.
 enum Look {
     /// Every pointer koto can write is in place, or there is none to write.
     Settled,
-    /// The last comparison still stands, or the anchor's own log can't be
-    /// read: it is looked at again later.
-    NotDue,
+    /// The last comparison still stands, the anchor's own log can't be read,
+    /// or its holds folder can't be used: it is looked at again later.
+    Later,
     Unsettled(Unsettled),
 }
 
@@ -222,31 +248,33 @@ fn look(cloud: &CloudBackend, anchor: &str, until: Instant) -> Look {
     match anchor::kind_of(cloud, anchor) {
         Some(SessionKind::Anchor) => {}
         // It's here and can't be read, so it isn't taken off a list.
-        None if anchor::before(cloud, anchor) != Before::NotHere => return Look::NotDue,
+        None if anchor::before(cloud, anchor) != Before::NotHere => return Look::Later,
         _ => return Look::Settled,
     }
     let dir = cloud.session_dir(anchor);
     let bucket = cloud.bucket_name();
     let last = sync_stamp::load_holds_check(&dir, &bucket, SystemTime::now());
     if !due(last, cloud.check_window()) {
-        return Look::NotDue;
+        return Look::Later;
     }
     let settled = match held_here(cloud, anchor, &bucket) {
         // Nothing was compared, so nothing is recorded: a record made when
         // the anchor opened would put off the first comparison that counts.
         Ok(held) if held.is_empty() => return Look::Settled,
         Ok(held) => compare(cloud, anchor, &held, until),
-        Err(e) => Err((None, e)),
+        Err(e) => Err(Incomplete::Failed(None, e)),
     };
     // The time it ended, so that one that used all of its time isn't due
     // again at once.
     sync_stamp::save_holds_check(&dir, &bucket, settled.is_ok(), SystemTime::now());
     match settled {
         Ok(()) => Look::Settled,
-        Err((missing, reason)) => Look::Unsettled(Unsettled {
+        Err(Incomplete::Folder) => Look::Later,
+        Err(Incomplete::Failed(missing, reason)) => Look::Unsettled(Unsettled {
             anchor: anchor.to_string(),
             missing,
             reason: one_line(&reason),
+            others: 0,
         }),
     }
 }
@@ -267,14 +295,23 @@ fn due(last: Option<(Duration, bool)>, window: Duration) -> bool {
     }
 }
 
-type Failure = (Option<(usize, usize)>, String);
+/// Why a comparison isn't complete.
+enum Incomplete {
+    /// This home's own holds folder can't be used, so no pointer was sent.
+    /// The bucket has no part in it, and the caller says nothing.
+    Folder,
+    /// How many pointers are missing, and of how many sessions, when koto
+    /// can tell, and why.
+    Failed(Option<(usize, usize)>, String),
+}
 
 fn compare(
     cloud: &CloudBackend,
     anchor: &str,
     held: &[Held],
     until: Instant,
-) -> Result<(), Failure> {
+) -> Result<(), Incomplete> {
+    let unknown = |reason: String| Incomplete::Failed(None, reason);
     // No answer of the command speaks of these pointers.
     let _older = store_context::push_older_writes();
     // An anchor whose header records no prefix costs a lookup, with the
@@ -283,10 +320,10 @@ fn compare(
     // later would go under this directory's prefix.
     let (home, _) = cloud
         .home_within(anchor, Duration::MAX, Duration::MAX)
-        .map_err(|e| (None, e))?
-        .ok_or_else(|| (None, "the bucket has two copies of the anchor".to_string()))?;
+        .map_err(unknown)?
+        .ok_or_else(|| unknown("the bucket has two copies of the anchor".to_string()))?;
     if Instant::now() >= until {
-        return Err((None, "looking up the anchor took too long".to_string()));
+        return Err(unknown("looking up the anchor took too long".to_string()));
     }
     let root = fleet::holds_root(&home, anchor);
     let there: BTreeSet<(String, String)> = cloud
@@ -294,7 +331,7 @@ fn compare(
             &root,
             LIST_WAIT.min(until.saturating_duration_since(Instant::now())),
         )
-        .map_err(|e| (None, e))?
+        .map_err(unknown)?
         .iter()
         .filter_map(|o| fleet::parse_pointer_key(o.key.strip_prefix(&root)?).ok())
         .collect();
@@ -302,22 +339,28 @@ fn compare(
         .iter()
         .filter(|h| !there.contains(&(h.prefix.clone(), h.name.clone())))
         .collect();
-    let failed: Vec<String> = crate::decisions::fan_out(&missing, WRITERS, |h| {
+    let failed: Vec<anyhow::Error> = crate::decisions::fan_out(&missing, WRITERS, |h| {
         if Instant::now() >= until {
-            return Some(format!("it stopped after {} seconds", TIME_LIMIT.as_secs()));
+            let why = format!("it stopped after {} seconds", TIME_LIMIT.as_secs());
+            return Some(anchor::PointerRefused::new(&why).into());
         }
-        anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until)
-            .err()
-            .filter(anchor::bucket_refused)
-            .map(|e| format!("{e:#}"))
+        anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until).err()
     })
     .into_iter()
     .flatten()
     .collect();
-    match failed.first() {
-        None => Ok(()),
-        Some(first) => Err((Some((failed.len(), held.len())), first.clone())),
+    let mut refused = failed.iter().filter(|e| anchor::bucket_refused(e));
+    if let Some(first) = refused.next() {
+        let missing = refused.count() + 1;
+        let reason = format!("{first:#}");
+        return Err(Incomplete::Failed(Some((missing, held.len())), reason));
     }
+    // Any other failure is this home's folder. A pointer that can't be built
+    // at all says nothing about it, and doesn't keep the anchor on a list.
+    if failed.iter().any(|e| e.is::<std::io::Error>()) {
+        return Err(Incomplete::Folder);
+    }
+    Ok(())
 }
 
 /// The sessions of this home that hold a held-by link to `anchor` and whose
@@ -431,10 +474,15 @@ mod tests {
             anchor: "anchor-a".into(),
             missing: Some((2, 7)),
             reason: "PUT refused".into(),
+            others: 0,
         };
         let line = u.to_string();
         assert!(line.starts_with("2 of the 7 sessions anchor 'anchor-a' holds"));
         assert!(line.contains("PUT refused"), "{line}");
+        assert!(!line.contains("such anchors"), "{line}");
+        u.others = 2;
+        let line = u.to_string();
+        assert!(line.contains("first of 3 such anchors"), "{line}");
         u.missing = None;
         assert!(u.to_string().starts_with("could not tell whether"));
     }

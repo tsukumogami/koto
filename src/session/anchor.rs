@@ -2138,8 +2138,9 @@ pub struct HoldOutcome {
     /// the write failed ([`ensure_holds_pointer`]).
     pub pointer: Option<String>,
     /// Why the bucket didn't take the holds pointer under the live anchor.
-    /// One that couldn't be written for another reason isn't owed: koto
-    /// can't write it later either ([`bucket_refused`]).
+    /// `--offline` counts too: then nothing was sent. One that couldn't be
+    /// written for another reason isn't owed: waiting for the bucket doesn't
+    /// help there ([`bucket_refused`]).
     pub pointer_owed: Option<String>,
 }
 
@@ -2381,9 +2382,11 @@ pub enum PointerWrite {
     Lost,
 }
 
-/// The bucket refused a holds pointer or didn't answer in time. A write
-/// that fails any other way (a session with no session id, a holds
-/// directory that is a symlink) fails the same way every time.
+/// The bucket doesn't have a holds pointer yet: it refused the pointer or
+/// didn't answer in time, or `--offline` was given and nothing was sent. A
+/// write that fails any other way fails the same way again: for good when the
+/// session has no session id, and until somebody repairs it when this home's
+/// holds directory is a symlink or can't be written.
 #[derive(Debug)]
 pub(crate) struct PointerRefused(String);
 
@@ -2402,8 +2405,9 @@ impl std::fmt::Display for PointerRefused {
 
 impl std::error::Error for PointerRefused {}
 
-/// Whether a holds pointer failed on the bucket ([`PointerRefused`]), so
-/// that writing it again later can succeed.
+/// Whether a holds pointer failed on the bucket or was held back by
+/// `--offline` ([`PointerRefused`]), so that writing it again later can
+/// succeed.
 pub(crate) fn bucket_refused(e: &anyhow::Error) -> bool {
     e.is::<PointerRefused>()
 }

@@ -1022,3 +1022,194 @@ fn a_pointer_written_again_keeps_its_first_time() {
     assert_ok(&tick(&p.b, "lane", &p.child, &[ALWAYS]));
     assert_eq!(first_held(), "2026-01-02T10:00:00Z");
 }
+
+/// The bucket stops answering for its version floor just when the comparison
+/// writes a pointer. That write is given up. The tick's own writes come
+/// after it, ask for the floor again and go up as without a comparison.
+#[test]
+fn a_floor_that_isnt_answered_during_the_comparison_leaves_the_tick_its_own_writes() {
+    const FLOOR: &str = "koto-floor.";
+    let p = pair();
+    lane(&p);
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    let after = holds_root(&p.b, &p.child);
+    p.s3.hold_after(("LIST", &after), "LIST", FLOOR, Duration::from_secs(40));
+    p.s3.clear_requests();
+    let env = [
+        ("KOTO_ANCHOR", p.child.as_str()),
+        ALWAYS,
+        // Every write asks for the floor.
+        ("KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS", "0"),
+    ];
+    let go = ["--with-data", r#"{"go":"yes"}"#];
+    let args = [["next", "lane", "--no-cleanup"].as_slice(), &go].concat();
+    let started = Instant::now();
+    let out = p.b.run_env(&env, &args);
+    let took = started.elapsed();
+    assert_ok(&out);
+    assert_eq!(out.json()["state"], "done", "{}", out.stdout);
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    assert!(
+        told(&out)[0].contains("1 of the 1 sessions"),
+        "{}",
+        out.stderr
+    );
+
+    // Nothing was sent without the floor's answer, and the tick's own log was
+    // sent after the comparison had asked for it.
+    assert_eq!(asked(&p.s3, &p.b, &p.child), (1, 0));
+    let log = format!("{}/lane/koto-lane.state.jsonl", workspace_prefix(&p.b.ws));
+    let requests = p.s3.requests();
+    let compared = requests
+        .iter()
+        .position(|r| r.list_prefix.as_deref() == Some(after.as_str()))
+        .unwrap();
+    let later = &requests[compared..];
+    let asks = later
+        .iter()
+        .filter(|r| r.list_prefix.as_deref() == Some(FLOOR))
+        .count();
+    assert!(asks >= 2, "{later:?}");
+    assert!(
+        later.iter().any(|r| r.method == "PUT" && r.key == log),
+        "{later:?}"
+    );
+
+    assert_ok(&open_again(&p.b, "child", &[ALWAYS]));
+    assert!(p.s3.object(&key).is_some());
+}
+
+/// The comparison of the anchor the tick runs under fails. The closed one
+/// before it is compared all the same.
+#[test]
+fn an_anchor_whose_comparison_fails_doesnt_keep_the_one_before_it_waiting() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    p.s3.fail("LIST", &holds_root(&p.b, &first), 403);
+    assert_ok(&open_again(&p.b, "seat", &[]));
+    let successor = format!("{first}-s2");
+    assert_ok(&init(&p.b, "later-run", &successor, &[]));
+    p.s3.clear_faults();
+    assert!(!listed(&p, &q));
+
+    p.s3.fail("LIST", &holds_root(&p.b, &successor), 403);
+    let out = tick(&p.b, "later-run", &successor, &[ALWAYS]);
+    assert_ok(&out);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    assert!(told(&out)[0].contains(&format!("'{successor}'")));
+    assert!(!told(&out)[0].contains("such anchors"), "{}", out.stderr);
+    assert!(listed(&p, &q));
+}
+
+/// Two comparisons of one command fail, those of the live anchor and of the
+/// closed one before it. The third is still made. One line tells of both,
+/// and only the one that failed is still to be compared.
+#[test]
+fn several_failed_comparisons_are_one_line_and_leave_the_others_made() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    assert_ok(&open_in_process(&p.b, "seat", "resume"));
+    let between = format!("{first}-s2");
+    assert_ok(&init(&p.b, "between-run", &between, &[]));
+    let out = open_in_process(&p.b, "cleared", "clear");
+    assert_ok(&out);
+    let previous = format!("previous={between}\n");
+    assert!(out.stdout.contains(&previous), "{}", out.stdout);
+    let third = "anchor-cleared";
+    assert_ok(&init(&p.b, "later-run", third, &[]));
+
+    let list = earlier_list(&p.b, third);
+    let both = serde_json::to_vec(&[between.as_str(), first.as_str()]).unwrap();
+    std::fs::write(&list, both).unwrap();
+    p.s3.remove(&pointer(&p.b, &first, "seat-run"));
+    assert!(!listed(&p, &q));
+    // An answer that isn't a listing: the client asks again a second after a
+    // refusal, and two of those would use up the time.
+    p.s3.garble_listing(&holds_root(&p.b, third));
+    p.s3.garble_listing(&holds_root(&p.b, &between));
+    let out = tick(&p.b, "later-run", third, &[ALWAYS]);
+    assert_ok(&out);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    let line = told(&out)[0];
+    assert!(line.contains(&format!("anchor '{third}'")), "{line}");
+    assert!(line.contains("the first of 2 such anchors"), "{line}");
+    assert!(listed(&p, &q));
+    let left: Vec<String> = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+    assert_eq!(left, [between]);
+}
+
+/// A closed anchor's holds folder is a symlink, which koto doesn't write
+/// below. Nothing is said and nothing sent, and the anchor stays on the list,
+/// so its pointer goes up once the folder is repaired.
+#[test]
+fn a_closed_anchor_is_compared_again_once_its_holds_folder_is_repaired() {
+    let p = pair();
+    let (first, q) = closed_seat(&p);
+    let holds =
+        p.b.home
+            .join(".koto/sessions")
+            .join(&first)
+            .join("ctx/koto/holds");
+    let aside = p.b.home.join("aside");
+    std::fs::rename(&holds, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &holds).unwrap();
+    assert_ok(&open_again(&p.b, "seat", &[]));
+    let successor = format!("{first}-s2");
+    assert_ok(&init(&p.b, "later-run", &successor, &[]));
+    let left = || -> Vec<String> {
+        let bytes = std::fs::read(earlier_list(&p.b, &successor)).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    for _ in 0..2 {
+        p.s3.clear_requests();
+        let out = tick(&p.b, "later-run", &successor, &[ALWAYS]);
+        assert_ok(&out);
+        assert!(told(&out).is_empty(), "{}", out.stderr);
+        assert_eq!(asked(&p.s3, &p.b, &first), (1, 0));
+        assert_eq!(left(), [first.clone()]);
+    }
+    assert!(!listed(&p, &q));
+
+    std::fs::remove_file(&holds).unwrap();
+    std::fs::rename(&aside, &holds).unwrap();
+    assert_ok(&tick(&p.b, "later-run", &successor, &[ALWAYS]));
+    assert!(listed(&p, &q));
+    assert!(left().is_empty(), "{:?}", left());
+}
+
+/// The bucket takes each pointer and never answers. koto writes eight at
+/// once, gives them up after 5 seconds and doesn't start the ninth. A later
+/// command writes that one.
+#[test]
+fn a_comparison_ends_after_five_seconds_and_a_later_one_writes_the_rest() {
+    let p = pair();
+    let names: Vec<String> = (1..=9).map(|n| format!("run-{n}")).collect();
+    for name in &names {
+        assert_ok(&init(&p.b, name, &p.child, &[]));
+    }
+    for name in &names {
+        let key = pointer(&p.b, &p.child, name);
+        p.s3.remove(&key);
+        p.s3.stall("PUT", &key, Duration::from_secs(40));
+    }
+    let root = holds_root(&p.b, &p.child);
+    let started = Instant::now();
+    let out = tick(&p.b, "run-1", &p.child, &[ALWAYS]);
+    let took = started.elapsed();
+    assert_ok(&out);
+    assert!(took >= Duration::from_secs(4), "it took {took:?}");
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    let line = told(&out)[0];
+    assert!(line.contains("9 of the 9 sessions"), "{line}");
+    // The bucket stored the eight whose answers never came.
+    assert_eq!(p.s3.keys_under(&root).len(), 8);
+
+    p.s3.clear_stalls();
+    let out = tick(&p.b, "run-1", &p.child, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert_eq!(p.s3.keys_under(&root).len(), 9);
+}
