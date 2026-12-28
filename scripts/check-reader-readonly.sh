@@ -330,9 +330,13 @@ check() {
     fi
   fi
   local body
+  # Here and in the clippy.toml section below, awk reads on past the part it
+  # wants: if it stopped there, the writer could die of a broken pipe, and set
+  # -e would end the script with no FAIL line.
   body="$(strip_comments "$src/fs_read.rs" | awk '
+    done { next }
     /^fn mode_flags\(/ { on = 1; next }
-    on && /^}/ { exit }
+    on && /^}/ { done = 1; next }
     on { print }
   ')"
   if [ -z "$body" ]; then
@@ -373,8 +377,9 @@ check() {
     for section in disallowed-methods disallowed-types; do
       local entries
       entries="$(grep -vE '^[[:space:]]*#' "$conf" | awk -v key="$section" '
+        done { next }
         $0 ~ "^[[:space:]]*" key "[[:space:]]*=[[:space:]]*\\[" { on = 1; next }
-        on && /^[[:space:]]*\]/ { exit }
+        on && /^[[:space:]]*\]/ { done = 1; next }
         on { print }
       ')"
       if [ "$section" = disallowed-methods ]; then
@@ -641,6 +646,28 @@ self_test() {
     missed=1
   fi
 
+  # A pipe that dies under set -e ends only a plain run, since check runs in
+  # an if here. So the copy's own script is run, with a long text behind the
+  # part each awk reads.
+  # expect_plain_pass <description> <file to lengthen> <filler format>
+  expect_plain_pass() {
+    local desc="$1" status=0
+    fresh_copy "$T"
+    mkdir "$T/scripts"
+    cp "${BASH_SOURCE[0]}" "$T/scripts/check.sh"
+    filler "$3" >>"$2"
+    CARGO_NET_OFFLINE=true bash "$T/scripts/check.sh" >"$out" 2>&1 || status=$?
+    if [ "$status" -eq 0 ]; then
+      echo "PASS: self-test: a plain run with $desc passes"
+    else
+      echo "FAIL: self-test: a plain run with $desc exited $status:"
+      grep -F 'FAIL:' "$out" || true
+      missed=1
+    fi
+  }
+  expect_plain_pass "a long text behind mode_flags" "$S/fs_read.rs" 'const PLANTED_FILLER_%06d: u8 = 0;'
+  expect_plain_pass "a long text behind clippy.toml's sections" "$C/clippy.toml" 'planted_filler_%06d = true'
+
   # Each spelling is put together here, so that this script doesn't hold it.
   local pipes spelling g=grep
   for spelling in "a | $g -q b" "a |"$'\n'"  $g -q b" "a \\"$'\n'"  | $g -q b" \
@@ -802,7 +829,7 @@ self_test() {
     insert_after "$S/engine/persistence.rs" '^pub fn is_terminal_state[(]' '    let _ = crate::fs_read::open_plain(template_path);'
 
   if [ "$missed" -ne 0 ]; then
-    echo "FAIL: self-test: a planted violation was not caught"
+    echo "FAIL: self-test: at least one case above failed"
     return 1
   fi
   echo "PASS: self-test: the clean copy passes and all $cases planted violations fail"
