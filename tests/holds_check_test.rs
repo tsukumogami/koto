@@ -189,11 +189,12 @@ fn opening_the_anchor_again_writes_a_lost_pointer() {
 }
 
 /// Removing an anchor takes its holds pointers out of the bucket with it.
-/// The sessions it held keep their links to its name.
+/// The sessions it held keep their links to its name, so this home still
+/// lists their questions under it.
 #[test]
 fn an_anchor_opened_under_a_removed_ones_name_writes_the_pointers_too() {
     let p = pair();
-    lane(&p);
+    let q = lane(&p);
     let key = pointer(&p.b, &p.child, "lane");
     assert_ok(&p.b.run(&["session", "cleanup", &p.child]));
     assert!(p.s3.object(&key).is_none());
@@ -201,6 +202,8 @@ fn an_anchor_opened_under_a_removed_ones_name_writes_the_pointers_too() {
     assert_ok(&out);
     assert!(out.stdout.contains("opened=new"), "{}", out.stdout);
     assert!(p.s3.object(&key).is_some(), "no pointer was written");
+    let read = p.b.fleet_read(&p.child);
+    assert_eq!(identities(&read), [q], "{read}");
 }
 
 /// Its successor is the anchor koto opens and ticks under from now on. What
@@ -1289,7 +1292,8 @@ fn several_failed_comparisons_are_one_line_and_leave_the_others_made() {
     let line = told(&out)[0];
     assert!(line.contains(&format!("anchor '{third}'")), "{line}");
     assert!(line.contains("the first of 2 such anchors"), "{line}");
-    assert!(listed(&p, &q));
+    // The third is begun only while enough of the 5 seconds is left.
+    assert!(listed(&p, &q), "not compared: {}", out.stderr);
     assert_eq!(earlier_names(&p.b, third), [between]);
 }
 
