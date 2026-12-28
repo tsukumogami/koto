@@ -79,6 +79,13 @@ impl DeciderPolicy {
     fn on_trial(&self, question: &FieldDecider) -> bool {
         use_policy(self.setting, question.stability) == UsePolicy::Record
     }
+
+    /// Whether `state` has a question that a stop there would ask on trial.
+    pub(crate) fn asks_on_trial(&self, state: &TemplateState) -> bool {
+        let fields = state.accepts.as_ref().map(declared_fields);
+        let mut fields = fields.iter().flatten();
+        fields.any(|f| self.asks(f.decider) && self.on_trial(f.decider))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -213,9 +220,10 @@ pub trait DeciderPort {
     /// Grade what is on trial among the checks of `state`. Called once for
     /// each state the loop reaches, after its gates were evaluated and logged
     /// and before the engine decides what blocks. It gives nothing back: a
-    /// trial changes neither the gates' results nor what blocks. The default
-    /// does nothing.
-    fn trial_checks(&mut self, _state: &str) {}
+    /// trial changes neither the gates' results nor what blocks.
+    /// `question_follows` says whether the state has a question on trial too,
+    /// which shares the trials' time with them. The default does nothing.
+    fn trial_checks(&mut self, _state: &str, _question_follows: bool) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -935,6 +943,8 @@ mod tests {
         superseded: bool,
         /// What each `hold_trial` was given.
         held: Vec<(Vec<HeldRecord>, VisitGuard)>,
+        /// Whether a question follows, as each `trial_checks` was told.
+        follows: Vec<bool>,
     }
 
     struct DropProbe {
@@ -963,6 +973,7 @@ mod tests {
                 recorded: Vec::new(),
                 superseded: false,
                 held: Vec::new(),
+                follows: Vec::new(),
             }
         }
     }
@@ -1028,6 +1039,10 @@ mod tests {
 
         fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {
             self.held.push((records, guard));
+        }
+
+        fn trial_checks(&mut self, _state: &str, question_follows: bool) {
+            self.follows.push(question_follows);
         }
     }
 
@@ -1528,6 +1543,30 @@ mod tests {
                 assert_eq!(r.final_state, "s1");
                 assert!(events.is_empty());
             }
+        }
+    }
+
+    /// The time itself is the holder's: here the checks are told of the question.
+    #[test]
+    fn a_states_checks_leave_500_ms_for_its_question() {
+        let gates = "    gates:\n      notes: {type: context-exists, key: notes.md}\n";
+        let stable = || chain(&[("s1", "last")]);
+        let mut gated = chain_with(&[("s1", "last")], false, gates);
+        gated.states.get_mut("s1").unwrap().accepts =
+            experimental(None).states["s1"].accepts.clone();
+        let named = || experimental(Some(Stability::Experimental));
+        use ClassifierSetting::{Experimental, Stable};
+        for (case, tpl, start, setting, follows) in [
+            ("on trial", named(), "s1", Experimental, true),
+            ("unnamed", experimental(None), "s1", Experimental, true),
+            ("after gates", gated, "s1", Experimental, true),
+            ("left out by the setting", named(), "s1", Stable, false),
+            ("a stable one", stable(), "s1", Experimental, false),
+            ("none", stable(), "last", Experimental, false),
+        ] {
+            let mut port = FakePort::with_setting(vec![Scripted::Skip], setting);
+            run(&tpl, start, BTreeMap::new(), Some(&mut port), false);
+            assert_eq!(port.follows, [follows], "{case}");
         }
     }
 

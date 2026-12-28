@@ -5,6 +5,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/decider_stub.rs"]
+mod decider_stub;
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
 #[path = "support/koto_command.rs"]
@@ -268,6 +270,139 @@ fn a_ticks_own_script_reads_stay_out_of_the_log_and_the_bucket() {
             .collect()
     };
     assert_eq!(types_after(1), types_after(8));
+}
+
+/// `ask` stops at an experimental question about `notes`, which `gather`'s
+/// gate checks because koto refuses an input that no gate does.
+const TRIAL_TEMPLATE: &str = r#"---
+name: trial
+version: "1.0"
+initial_state: ask
+states:
+  ask:
+    accepts:
+      ready:
+        type: boolean
+        required: true
+        description: Is it ready?
+        decider:
+          stability: experimental
+          answers:
+            true: {description: "Yes."}
+            false: {description: "No."}
+          inputs:
+            - {context: notes, label: notes}
+    transitions:
+      - target: done
+        when: {ready: true}
+      - target: gather
+        when: {ready: false}
+  gather:
+    gates:
+      has_notes: {type: context-exists, key: notes}
+    transitions:
+      - target: ask
+        when: {gates.has_notes.exists: true}
+  done:
+    terminal: true
+---
+
+## ask
+
+Say whether it is ready.
+
+## gather
+
+Gather the notes.
+
+## done
+
+Done.
+"#;
+
+/// The question's input is a key that only the bucket has. A trial doesn't
+/// wait for the bucket, so it leaves the key there and says it has no input.
+#[test]
+fn a_trial_reads_context_from_this_machine_only() {
+    // The response, the consultations in the log and the bucket's requests.
+    let run = |setting: &str, written: bool| {
+        let s3 = FakeS3::start(BUCKET);
+        let root = tempfile::TempDir::new().unwrap();
+        let (host, _) = host_and_sibling(&s3, root.path());
+        let ws = host.ws.clone();
+        let template = root.path().join("trial.md");
+        std::fs::write(&template, TRIAL_TEMPLATE).unwrap();
+        let template = template.to_str().unwrap();
+        let init = koto_in(&host, &ws, &["init", "wf", "--template", template]);
+        assert!(init.ok(), "init: {}", init.describe());
+        let add = add_in(&host, &ws, "wf", "other", "a value");
+        assert!(add.ok(), "add: {}", add.describe());
+
+        let prefix = prefix_of(&ws);
+        let manifest_key = format!("{prefix}/wf/ctx/manifest.json");
+        let notes = b"notes from another host";
+        s3.put(&format!("{prefix}/wf/ctx/notes"), notes);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&s3.object(&manifest_key).unwrap()).unwrap();
+        manifest["keys"]["notes"] = serde_json::json!({
+            "created_at": "2999-01-01T00:00:00.000Z",
+            "size": notes.len(),
+            "hash": migration_carrier::sha256_hex(notes),
+            "writer": "agent",
+        });
+        s3.put(&manifest_key, &serde_json::to_vec(&manifest).unwrap());
+        s3.clear_requests();
+
+        let stub = decider_stub::DeciderStub::start();
+        let mut cmd = host.cmd();
+        cmd.env("KOTO_CLASSIFIER_STABILITY", setting)
+            .env_remove("KOTO_DECIDER")
+            .env("KOTO_DECIDER_API_KEY", "a-key")
+            .env("KOTO_DECIDER_ENDPOINT", stub.url())
+            .env("KOTO_TEST_TRIAL_LIMIT_MS", "60000");
+        if written {
+            cmd.env("KOTO_TEST_HELD_RECORDS", "append");
+        }
+        let out = cmd.args(["next", "wf", "--no-cleanup"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let response: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(response["state"], "ask", "{response}");
+        assert_eq!(stub.request_count(), 0, "{setting}");
+
+        let requests: Vec<String> = s3
+            .requests()
+            .iter()
+            .map(|r| {
+                let list = r.list_prefix.as_deref().unwrap_or_default();
+                format!("{} {}{list}", r.method, r.key).replace(&prefix, "")
+            })
+            .collect();
+        assert!(!requests.is_empty(), "the session is in the bucket");
+        let named = requests.iter().find(|r| r.ends_with("/notes"));
+        assert_eq!(named, None, "{setting}");
+        let consulted: Vec<serde_json::Value> = host
+            .state_lines("wf")
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["type"] == "decider_consulted")
+            .map(|e| e["payload"].clone())
+            .collect();
+        (response, consulted, requests)
+    };
+
+    let (expected, none, _) = run("stable", true);
+    assert!(none.is_empty(), "{none:?}");
+    let (response, consulted, _) = run("experimental", true);
+    assert_eq!(response, expected);
+    assert_eq!(consulted.len(), 1, "{consulted:?}");
+    assert_eq!(consulted[0]["outcome"], "input_unavailable");
+    assert_eq!(consulted[0]["reason"], "unset");
+    assert_eq!(consulted[0]["input_label"], "notes");
+
+    let (_, _, expected) = run("stable", false);
+    let (_, dropped, requests) = run("experimental", false);
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(requests, expected);
 }
 
 /// koto#524: which of two differing copies of a key a read keeps, and what

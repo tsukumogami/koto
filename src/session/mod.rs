@@ -1990,6 +1990,13 @@ impl ContextStore for Backend {
         }
     }
 
+    fn get_local(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Backend::Local(b) => b.get_local(session, key),
+            Backend::Cloud(b) => b.get_local(session, key),
+        }
+    }
+
     fn ctx_exists(&self, session: &str, key: &str) -> bool {
         match self {
             Backend::Local(b) => b.ctx_exists(session, key),

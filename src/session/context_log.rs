@@ -313,6 +313,16 @@ impl<'a> RecordingStore<'a> {
     pub fn into_reads(self) -> Vec<ContextReadRecord> {
         self.reads.into_inner().unwrap_or_default()
     }
+
+    /// Note the read of `key` that gave `result`, and pass it on.
+    fn noted(&self, key: &str, result: anyhow::Result<Vec<u8>>) -> anyhow::Result<Vec<u8>> {
+        if let Some(read) = ContextReadRecord::content(key, result.as_deref().ok()) {
+            if let Ok(mut reads) = self.reads.lock() {
+                reads.push(read);
+            }
+        }
+        result
+    }
 }
 
 impl ContextStore for RecordingStore<'_> {
@@ -341,13 +351,11 @@ impl ContextStore for RecordingStore<'_> {
     }
 
     fn get(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
-        let result = self.inner.get(session, key);
-        if let Some(read) = ContextReadRecord::content(key, result.as_deref().ok()) {
-            if let Ok(mut reads) = self.reads.lock() {
-                reads.push(read);
-            }
-        }
-        result
+        self.noted(key, self.inner.get(session, key))
+    }
+
+    fn get_local(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.noted(key, self.inner.get_local(session, key))
     }
 
     fn ctx_exists(&self, session: &str, key: &str) -> bool {

@@ -9680,7 +9680,8 @@ fn handle_next(
     // event appended through it, in the loop or after it. An append that calls
     // the backend itself, as the clearing below does, leaves them for a later
     // one.
-    let trials = crate::cli::trial::TrialHolder::new(ledger_root());
+    let trials =
+        crate::cli::trial::TrialHolder::new(ledger_root(), crate::cli::trial::trial_limit());
     let mut append_closure = |payload: &EventPayload| -> Result<(), String> {
         // The advance loop asks for a clearing by appending its event; the
         // clearing itself (re-derived from the persisted log, keys removed

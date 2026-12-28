@@ -2840,6 +2840,8 @@ fn a_criterion_on_trial_writes_its_fail_as_not_blocking() {
             .env("KOTO_CLASSIFIER_STABILITY", "experimental")
             // No store keeps a trial's record yet; a debug build does so here.
             .env("KOTO_TEST_HELD_RECORDS", "append")
+            // A slow machine doesn't use up the trial's time.
+            .env("KOTO_TEST_TRIAL_LIMIT_MS", "60000")
             .env("KOTO_DECIDER_API_KEY", DECIDER_KEY)
             .env("KOTO_DECIDER_ENDPOINT", stub.url())
             .args(["next", "trial", "--no-cleanup"])

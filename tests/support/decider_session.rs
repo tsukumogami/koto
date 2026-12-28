@@ -243,10 +243,13 @@ impl Harness {
 
     /// A `koto` command with no decider env set at all. A debug build keeps
     /// the records of a trial, which no session store can do yet; a test
-    /// about their absence removes the variable.
+    /// about their absence removes the variable. It also gives the trials a
+    /// minute, so that none goes unasked because the machine is slow; a test
+    /// about their limit sets another or removes it.
     pub fn koto(&self) -> Command {
         let mut cmd = crate::koto_command::koto_std();
         cmd.env("KOTO_TEST_HELD_RECORDS", "append");
+        cmd.env("KOTO_TEST_TRIAL_LIMIT_MS", "60000");
         cmd.env_remove("CLAUDE_CODE_SESSION_ID");
         cmd.current_dir(&self.dir);
         cmd.env("HOME", self.home());

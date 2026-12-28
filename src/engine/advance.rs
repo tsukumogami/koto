@@ -1945,7 +1945,8 @@ where
             }
 
             if let Some(port) = decider.as_deref_mut() {
-                port.trial_checks(&state);
+                let question_follows = port.policy().asks_on_trial(template_state);
+                port.trial_checks(&state, question_follows);
             }
 
             // Build the gates sub-map: {"gate_name": output, ...}
@@ -2015,7 +2016,8 @@ where
             }
         } else if let Some(port) = decider.as_deref_mut() {
             // The checks on trial aren't among the gates.
-            port.trial_checks(&state);
+            let question_follows = port.policy().asks_on_trial(template_state);
+            port.trial_checks(&state, question_follows);
         }
 
         // Evidence assembly (shared by steps 7 and 8)

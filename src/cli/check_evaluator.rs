@@ -197,12 +197,13 @@ struct Visit<'e> {
     state: String,
     seq: u64,
     events: &'e [Event],
-    /// Whether the check is graded on trial.
-    trial: bool,
+    /// What holds the trials' time, when the check is graded on trial.
+    trial: Option<&'e TrialHolder>,
 }
 
 impl<'e> Visit<'e> {
-    fn of(events: &'e [Event], state: String, trial: bool) -> Self {
+    fn of(events: &'e [Event], state: String, trial: Option<Trial<'e>>) -> Self {
+        let trial = trial.map(|t| t.holder);
         let index = arrival_index(events, &state);
         Visit {
             seq: index.map(|i| events[i].seq).unwrap_or(0),
@@ -500,7 +501,7 @@ pub fn lock_wait_for(provider_timeout: Duration) -> Duration {
 pub const MAX_LOCK_WAIT: Duration = Duration::from_secs(60);
 
 /// How often a waiting tick tries the lock again.
-const LOCK_POLL: Duration = Duration::from_millis(50);
+pub(crate) const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// `output.error` on a check that passed because it had no spec to grade
 /// against.
@@ -702,11 +703,22 @@ impl<'a> CliCheckEvaluator<'a> {
     /// Each check is resolved by itself, so one that can't be is
     /// `extraction_failed` and touches no other. A check whose stable criteria
     /// were graded in a gate isn't run again: its output was kept for this.
-    pub(crate) fn grade_trials(&self, state: &str, holder: &TrialHolder, resolve: &Resolve<'_>) {
+    ///
+    /// All of it is on the trials' time, less what is kept for the state's
+    /// question on trial when one `follows`. A check whose command there is no
+    /// time to start is left for a later tick, with no record.
+    pub(crate) fn grade_trials(
+        &self,
+        state: &str,
+        holder: &TrialHolder,
+        resolve: &Resolve<'_>,
+        follows: bool,
+    ) {
         let mut kept = self.kept.take();
         let Some(checks) = self.set_aside.get(state) else {
             return;
         };
+        let _span = holder.span(follows);
         let trial = Trial { state, holder };
         let Some((_, events, _)) = self.read_log(Some(trial)) else {
             return;
@@ -724,10 +736,16 @@ impl<'a> CliCheckEvaluator<'a> {
             }
             let alone = BTreeMap::from([(name.clone(), gate.clone())]);
             let hashes = declaration_hashes(&alone);
-            let output = kept.remove(name).or_else(|| {
-                let resolved = resolve(&alone)?;
-                resolved.get(name).map(|gate| self.extract_on_trial(gate))
-            });
+            let output = match kept.remove(name) {
+                Some(output) => Some(output),
+                None => match resolve(&alone).and_then(|mut gates| gates.remove(name)) {
+                    Some(gate) => match holder.command_limit() {
+                        Some(limit) => Some(self.extract_on_trial(&gate, limit)),
+                        None => continue,
+                    },
+                    None => None,
+                },
+            };
             let grading =
                 self.grade_output(name, spec, &hashes[name], output.as_ref(), Some(trial));
             let Some(grading) = grading else {
@@ -750,17 +768,18 @@ impl<'a> CliCheckEvaluator<'a> {
         }
     }
 
-    /// Run the command of a check that has nothing but trial criteria. Past its
-    /// limit its processes are ended with it, so that a trial holds the tick up
-    /// no longer. It isn't recorded in the tick's environment: a failure of it
-    /// is no news for the agent. It does count as a command the tick ran, which
-    /// may have written something, when a later error is reported.
-    fn extract_on_trial(&self, gate: &Gate) -> CommandOutput {
-        let limit = match gate.timeout {
+    /// Run the command of a check that has nothing but trial criteria, for its
+    /// own timeout or `limit`, whichever is shorter. Past that its processes
+    /// are ended with it, so that a trial holds the tick up no longer. It isn't
+    /// recorded in the tick's environment: a failure of it is no news for the
+    /// agent. It does count as a command the tick ran, which may have written
+    /// something, when a later error is reported.
+    fn extract_on_trial(&self, gate: &Gate, limit: Duration) -> CommandOutput {
+        let timeout = match gate.timeout {
             0 => DEFAULT_TIMEOUT_SECS,
             secs => u64::from(secs),
         };
-        let limit = Duration::from_secs(limit);
+        let limit = limit.min(Duration::from_secs(timeout));
         run_shell_command_within(&gate.command, self.working_dir, limit, self.env)
     }
 
@@ -777,8 +796,8 @@ impl<'a> CliCheckEvaluator<'a> {
         Some((session_id, events, state))
     }
 
-    /// The lock to ask under: `decider.lock`, waited for, or for a trial the
-    /// trials' own, tried once.
+    /// The lock to ask under: `decider.lock`, or for a trial the trials' own,
+    /// each waited for within its own time.
     fn lock_for(&self, trial: Option<Trial<'_>>) -> Option<VisitGuard> {
         match trial {
             None => self.lock_waiting().map(VisitGuard::new),
@@ -853,7 +872,7 @@ impl<'a> CliCheckEvaluator<'a> {
         // have been spent for nothing here; an unreadable log is rare
         // enough not to read it twice.
         let (session_id, events, state) = self.read_log(trial)?;
-        let visit = Visit::of(&events, state, trial.is_some());
+        let visit = Visit::of(&events, state, trial);
 
         let budget = trial.map_or(&self.budget, |t| t.holder.budget());
         let take = || budget.try_take();
@@ -935,7 +954,7 @@ impl<'a> CliCheckEvaluator<'a> {
         let to_ask = per_unit.iter().any(|(_, early, _)| early.is_none());
         let lock = to_ask.then(|| self.lock_for(trial)).flatten();
         let (session_id, events, state) = self.read_log(trial)?;
-        let visit = Visit::of(&events, state, trial.is_some());
+        let visit = Visit::of(&events, state, trial);
 
         let mut graded = Vec::new();
         match per_unit.is_empty() {
@@ -1081,7 +1100,7 @@ impl<'a> CliCheckEvaluator<'a> {
             Some(_) => None,
         };
         let answered = match (early, reused) {
-            _ if visit.trial => None,
+            _ if visit.trial.is_some() => None,
             (Some(CheckOutcome::NotGraded), _) | (_, Some(_)) => None,
             _ => applicable_answer(visit, name, &criterion.rule_id, &hash, sha, unit),
         };
@@ -1097,9 +1116,13 @@ impl<'a> CliCheckEvaluator<'a> {
                 let o = CheckOutcome::Unanswered(UnansweredReason::Busy);
                 (o, Some(Consulted::unsent(o)))
             }
+            // No time to ask: no record, so that a later tick may.
+            (None, None, None, true) if visit.trial.is_some_and(|t| !t.may_call()) => {
+                (CheckOutcome::Unanswered(spent), None)
+            }
             (None, None, None, true) => {
                 let c = if take() {
-                    self.consult(criterion, request)
+                    self.consult(criterion, request, visit.trial)
                 } else {
                     Consulted::unsent(CheckOutcome::Unanswered(spent))
                 };
@@ -1134,7 +1157,7 @@ impl<'a> CliCheckEvaluator<'a> {
             let mut same = visit.recorded(name, &criterion.rule_id, &hash, sha, unit);
             c.attempts == 0 && same.any(|r| (r.outcome, r.reason) == c.outcome.recorded())
         };
-        let record_from = record_from.filter(|c| !(visit.trial && known(c)));
+        let record_from = record_from.filter(|c| !(visit.trial.is_some() && known(c)));
         let record = record_from.map(|c| {
             let (recorded, reason) = c.outcome.recorded();
             DeciderCheck {
@@ -1180,20 +1203,31 @@ impl<'a> CliCheckEvaluator<'a> {
 
     /// Ask the provider about one criterion, retrying once on a transient
     /// failure. A consultation counts once against the cap whatever the
-    /// number of attempts.
+    /// number of attempts. On trial an attempt gets the time `trial` has left,
+    /// and there is no retry without any.
     fn consult(
         &self,
         criterion: &crate::template::decider_check::CheckCriterion,
         request: &DecisionRequest,
+        trial: Option<&TrialHolder>,
     ) -> Consulted {
         let mut c = Consulted::unsent(CheckOutcome::Unanswered(UnansweredReason::ProviderError));
         while c.attempts < MAX_ATTEMPTS {
+            if c.attempts > 0 && trial.is_some_and(|t| !t.may_call()) {
+                return c;
+            }
             c.attempts += 1;
             // Queued session records go out before the provider is called,
-            // and before the clock starts. A retry finds the queue empty.
-            crate::telemetry::flush();
+            // and before the clock starts. A retry finds the queue empty. A
+            // trial doesn't wait for that either.
+            if trial.is_none() {
+                crate::telemetry::flush();
+            }
             let started = Instant::now();
-            let answer = self.decider.decide(request);
+            let answer = match trial {
+                Some(t) => self.decider.decide_within(request, t.time_left()),
+                None => self.decider.decide(request),
+            };
             c.latency_ms += started.elapsed().as_millis() as u64;
             match answer {
                 Ok(response) => {
@@ -1247,7 +1281,7 @@ fn reusable(
     unit: Option<&UnitRef>,
 ) -> Option<CheckOutcome> {
     let mut recorded = visit.recorded(gate, rule_id, hash, Some(sha), unit);
-    if visit.trial {
+    if visit.trial.is_some() {
         return recorded.find(|c| c.attempts > 0).map(|c| c.check_outcome());
     }
     recorded.find_map(|c| CheckOutcome::from_recorded_verdict(c.outcome))
@@ -2207,6 +2241,53 @@ mod tests {
             evaluate(&backend, tmp.path(), &gate, &decider).outcome,
             GateOutcome::Passed
         );
+    }
+
+    /// `koto overrides record` never writes an override of a check that says
+    /// `overridable: false`. One that is in the log all the same leaves the
+    /// check on trial. The check can't be resolved here, so no command runs.
+    #[test]
+    fn a_refused_override_leaves_the_check_on_trial() {
+        for (overridable, records) in [(true, 0), (false, 1)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let backend = backend(tmp.path(), true);
+            let payload = EventPayload::GateOverrideRecorded {
+                state: "review".into(),
+                gate: "comments".into(),
+                rationale: "it is fine".into(),
+                override_applied: serde_json::json!({}),
+                actual_output: serde_json::json!({}),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                decision: None,
+            };
+            backend.append_event("wf", &payload, "now").unwrap();
+            let mut gate = check_gate(&[("r", CheckMode::Shadow)]);
+            gate.overridable = overridable;
+            let checks = BTreeMap::from([("comments".to_string(), gate)]);
+            let env = CommandEnv::inherit();
+            let evaluator = CliCheckEvaluator::new(
+                &backend,
+                "wf",
+                Box::new(Shared(Arc::new(ScriptedDecider::new()))),
+                SettingOrigin::Default,
+                ConsultBudget::new(),
+                tmp.path(),
+                &env,
+            )
+            .with_set_aside(BTreeMap::from([("review".to_string(), checks)]));
+            let trials = TrialHolder::new(None, Duration::from_secs(60));
+            let unresolved: Resolve = Box::new(|_| None);
+            evaluator.grade_trials("review", &trials, &unresolved, false);
+            let mut held = 0;
+            let _ = trials.hand_over("wf", |given| {
+                held = given.len();
+                crate::session::AppendedWith {
+                    event: Ok(()),
+                    held: Vec::new(),
+                }
+            });
+            assert_eq!(held, records, "overridable: {overridable}");
+        }
     }
 
     #[test]

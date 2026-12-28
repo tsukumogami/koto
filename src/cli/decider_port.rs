@@ -4,8 +4,9 @@
 //! For each consultation the port:
 //!
 //! 1. takes a non-blocking `flock` on `<session_dir>/decider.lock`, or for a
-//!    question on trial on `classifier-trial.lock` (never the state file,
-//!    which `_batch_lock` and the append path already lock);
+//!    question on trial on `classifier-trial.lock`, trying again while the
+//!    trials have time (never the state file, which `_batch_lock` and the
+//!    append path already lock);
 //! 2. re-reads the local log through `SessionBackend::read_events_local`,
 //!    so these reads of the log make no network round trip, and keeps the
 //!    header's `session_id`;
@@ -218,9 +219,9 @@ impl<'a> CliDeciderPort<'a> {
         self.recorded
     }
 
-    /// Take `decider.lock`, or the trials' lock for a question on `trial`,
-    /// without waiting. `None` on contention or any error: a loser never
-    /// waits and never consults.
+    /// Take `decider.lock` without waiting, or for a question on `trial` the
+    /// trials' lock, for which it waits while the trials have time. `None` on
+    /// contention or any error: a loser never consults.
     fn try_lock(&self, trial: bool) -> Option<VisitGuard> {
         let dir = self.backend.session_dir(&self.session);
         if trial {
@@ -265,16 +266,17 @@ impl<'a> CliDeciderPort<'a> {
     ///
     /// Each context input read is pushed onto `reads`, including one that
     /// found the key absent, so it can be logged whether or not assembly
-    /// went on to succeed.
+    /// went on to succeed. On trial only this machine's copy is read, so a key
+    /// that only a remote store has is absent.
     fn assemble_inputs(
         &self,
-        fields: &[DeclaredField<'_>],
+        req: &ConsultRequest<'_>,
         events: &[Event],
         reads: &mut Vec<ContextReadRecord>,
     ) -> Result<AssembledInputs, UnavailableInput> {
         let bindings = bindings_from_events(events);
         let mut out = AssembledInputs::new();
-        for field in fields {
+        for field in req.fields {
             for input in &field.decider.inputs {
                 if out.contains(&input.label) {
                     continue;
@@ -289,7 +291,10 @@ impl<'a> CliDeciderPort<'a> {
                 let content = match &input.source {
                     DeciderInputSource::Context(raw_key) => {
                         let key = (self.render)(raw_key);
-                        let fetched = self.context_store.get(&self.session, &key);
+                        let fetched = match req.trial {
+                            true => self.context_store.get_local(&self.session, &key),
+                            false => self.context_store.get(&self.session, &key),
+                        };
                         reads.extend(ContextReadRecord::content(&key, fetched.as_deref().ok()));
                         let bytes =
                             fetched.map_err(|_| unavailable(UnavailableReason::Unset, None))?;
@@ -477,6 +482,8 @@ impl DeciderPort for CliDeciderPort<'_> {
     }
 
     fn consult(&mut self, req: &ConsultRequest<'_>) -> ConsultReply {
+        let trials = self.trials.filter(|_| req.trial);
+        let _span = trials.map(|t| t.span(false));
         let Some(guard) = self.try_lock(req.trial) else {
             return ConsultReply::Skipped;
         };
@@ -495,7 +502,7 @@ impl DeciderPort for CliDeciderPort<'_> {
         let directive_bytes = self.directive_bytes(req.state, req.template_state, &events);
 
         let mut reads = Vec::new();
-        let assembled = self.assemble_inputs(req.fields, &events, &mut reads);
+        let assembled = self.assemble_inputs(req, &events, &mut reads);
         let read_at = now_iso8601();
         self.pending_reads = reads
             .into_iter()
@@ -527,6 +534,9 @@ impl DeciderPort for CliDeciderPort<'_> {
 
         // The per-call cap is shared with decider checks of the same kind; a
         // slot is taken only for a request about to be sent.
+        if trials.is_some_and(|t| !t.may_call()) {
+            return ConsultReply::Skipped;
+        }
         if let Some(budget) = self.budget(req.trial) {
             if !budget.try_take() {
                 return ConsultReply::Skipped;
@@ -534,10 +544,15 @@ impl DeciderPort for CliDeciderPort<'_> {
         }
         // Queued session records go out before the provider is called, and
         // before the clock starts, so the latency recorded is the
-        // provider's alone.
-        crate::telemetry::flush();
+        // provider's alone. A trial doesn't wait for that either.
+        if trials.is_none() {
+            crate::telemetry::flush();
+        }
         let started = Instant::now();
-        let answer = self.decider.decide(&request);
+        let answer = match trials {
+            Some(t) => self.decider.decide_within(&request, t.time_left()),
+            None => self.decider.decide(&request),
+        };
         let latency_ms = started.elapsed().as_millis() as u64;
         let result = match answer {
             Ok(response) => ConsultResult::Answered(response),
@@ -581,9 +596,9 @@ impl DeciderPort for CliDeciderPort<'_> {
         }
     }
 
-    fn trial_checks(&mut self, state: &str) {
+    fn trial_checks(&mut self, state: &str, question_follows: bool) {
         if let (Some(trials), Some((evaluator, resolve))) = (self.trials, &self.checks) {
-            evaluator.grade_trials(state, trials, resolve);
+            evaluator.grade_trials(state, trials, resolve, question_follows);
         }
     }
 }
@@ -620,6 +635,7 @@ mod tests {
     use crate::template::types::CompiledTemplate;
     use std::io::Write as _;
     use std::sync::Arc;
+    use std::time::Duration;
 
     struct Shared(Arc<ScriptedDecider>);
 
@@ -849,8 +865,11 @@ d
         }
     }
 
+    /// A limit no trial here gets to.
+    const HUNG: Duration = Duration::from_secs(60);
+
     /// Flush point: a consultation sends what is queued before the
-    /// provider is called.
+    /// provider is called. One on trial doesn't.
     #[cfg(unix)]
     #[test]
     fn decider_flush_precedes_provider_call() {
@@ -862,6 +881,7 @@ d
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let tpl = compiled();
         let settings = default_endpoint_settings();
+        let trials = TrialHolder::new(None, HUNG);
         let mut p = CliDeciderPort::new(
             &backend,
             &backend,
@@ -874,10 +894,14 @@ d
             settings.endpoint_origin(),
             Box::new(|s: &str| s.to_string()),
             false,
-        );
+        )
+        .with_trials(&trials);
         sink.queue(3);
-        assert!(matches!(consult(&mut p, &tpl), ConsultReply::Consulted(_)));
-        assert_eq!(*seen.lock().unwrap(), vec![3]);
+        for trial in [true, false] {
+            let reply = consult_as(&mut p, &tpl, trial);
+            assert!(matches!(reply, ConsultReply::Consulted(_)));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![0, 3]);
     }
 
     #[test]
@@ -1040,7 +1064,9 @@ d
             decider.push_answer(answer());
         }
         let asked = |reply: &ConsultReply| matches!(reply, ConsultReply::Consulted(_));
-        let (mine, others) = (TrialHolder::new(None), TrialHolder::new(None));
+        // With no time a taken lock is tried once.
+        let limits = [HUNG, Duration::ZERO, HUNG];
+        let [mine, others, later] = limits.map(|limit| TrialHolder::new(None, limit));
         let calls = ConsultBudget::new();
         let mut p = port(&backend, &decider)
             .with_budget(calls.clone())
@@ -1056,6 +1082,7 @@ d
         assert!(!asked(&consult_as(&mut other, &tpl, true)), "taken");
         assert_eq!(others.budget().used(), 0);
         drop(on_trial);
+        let mut other = port(&backend, &decider).with_trials(&later);
         let on_trial = consult_as(&mut other, &tpl, true);
         assert!(asked(&on_trial), "beside a stable use's lock");
         drop((on_trial, stable));

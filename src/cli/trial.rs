@@ -15,19 +15,107 @@
 //! asks the same thing in between. A trial never takes `decider.lock` and
 //! draws from no budget of a stable use.
 //!
+//! All that a command's trials wait for shares one limit, which a
+//! [`TrialAccount`] keeps: the lock, an extraction command and ending it, the
+//! calls and a retry. When it's used up the run goes on without them.
+//!
 //! A command that ends before such an event loses the records, and the next
 //! one on the visit may ask again.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
-use crate::cli::check_evaluator::{ConsultBudget, UnitBudget};
+use crate::cli::check_evaluator::{ConsultBudget, UnitBudget, LOCK_POLL};
 use crate::cli::decider_port::{try_trial_lock, LockHold};
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::engine::decider::VisitGuard;
 use crate::engine::types::EventPayload;
 use crate::session::{AppendedWith, HeldOutcome, HeldRecord, SessionBackend};
+
+/// What one `koto next` may spend on its trials.
+const TRIAL_LIMIT: Duration = Duration::from_millis(2000);
+
+/// No command, call or retry is started with less than this left.
+const LEAST_TIME: Duration = Duration::from_millis(50);
+
+/// Kept back from an extraction command, for ending it. An aim, not a bound: a
+/// loaded machine can take longer.
+const ENDING_TIME: Duration = Duration::from_millis(200);
+
+/// Kept back from a state's checks when the state has a question on trial.
+const QUESTION_TIME: Duration = Duration::from_millis(500);
+
+/// The limit for a command's trials. Only a debug build can be given another.
+#[cfg(debug_assertions)]
+pub(crate) fn trial_limit() -> Duration {
+    let set = std::env::var("KOTO_TEST_TRIAL_LIMIT_MS").ok();
+    set.and_then(|ms| ms.parse().ok())
+        .map_or(TRIAL_LIMIT, Duration::from_millis)
+}
+
+/// The limit for a command's trials.
+#[cfg(not(debug_assertions))]
+pub(crate) fn trial_limit() -> Duration {
+    TRIAL_LIMIT
+}
+
+/// The time a command's trials have left. Only the time within a span, a piece
+/// of trial work, is taken off it. The clock is passed in.
+struct TrialAccount {
+    /// Without the open span.
+    left: Cell<Duration>,
+    /// When the open span began, and what it may not use.
+    span: Cell<Option<(Instant, Duration)>>,
+}
+
+impl TrialAccount {
+    fn new(limit: Duration) -> Self {
+        TrialAccount {
+            left: Cell::new(limit),
+            span: Cell::new(None),
+        }
+    }
+
+    /// Begin a span that sees `reserve` less than there is. Spans don't nest.
+    fn open(&self, now: Instant, reserve: Duration) {
+        debug_assert!(self.span.get().is_none(), "a span is open");
+        self.span.set(Some((now, reserve)));
+    }
+
+    fn close(&self, now: Instant) {
+        if let Some((since, _)) = self.span.take() {
+            let spent = now.saturating_duration_since(since);
+            self.left.set(self.left.get().saturating_sub(spent));
+        }
+    }
+
+    /// The time left, the open span counted.
+    fn left(&self, now: Instant) -> Duration {
+        let left = self.left.get();
+        self.span.get().map_or(left, |(since, reserve)| {
+            left.saturating_sub(now.saturating_duration_since(since))
+                .saturating_sub(reserve)
+        })
+    }
+}
+
+/// `left` for an extraction command, less what ending it may take; `None` when
+/// it isn't worth starting.
+fn command_time(left: Duration) -> Option<Duration> {
+    let limit = left.saturating_sub(ENDING_TIME);
+    (limit >= LEAST_TIME).then_some(limit)
+}
+
+/// A piece of trial work, on the account until it's dropped.
+pub(crate) struct TrialSpan<'t>(&'t TrialAccount);
+
+impl Drop for TrialSpan<'_> {
+    fn drop(&mut self) {
+        self.0.close(Instant::now());
+    }
+}
 
 /// What the command's trials left to be written.
 #[derive(Default)]
@@ -48,29 +136,70 @@ pub struct TrialHolder {
     lock: RefCell<Weak<LockHold>>,
     budget: ConsultBudget,
     unit_budget: UnitBudget,
+    account: TrialAccount,
 }
 
 impl TrialHolder {
     /// `ledger_root` (`~/.koto`) is where the ledger's records go; `None`
-    /// means there is no home directory.
-    pub fn new(ledger_root: Option<PathBuf>) -> Self {
+    /// means there is no home directory. `limit` is what the trials may spend.
+    pub fn new(ledger_root: Option<PathBuf>, limit: Duration) -> Self {
         TrialHolder {
             ledger_root,
             held: RefCell::default(),
             lock: RefCell::default(),
             budget: ConsultBudget::new(),
             unit_budget: UnitBudget::new(),
+            account: TrialAccount::new(limit),
         }
     }
 
+    /// Begin a piece of trial work. When the state's question on trial
+    /// `follows` it, some of the time is kept for that.
+    pub(crate) fn span(&self, follows: bool) -> TrialSpan<'_> {
+        let reserve = if follows {
+            QUESTION_TIME
+        } else {
+            Duration::ZERO
+        };
+        self.account.open(Instant::now(), reserve);
+        TrialSpan(&self.account)
+    }
+
+    /// The most a call made now may take.
+    pub(crate) fn time_left(&self) -> Duration {
+        self.account.left(Instant::now())
+    }
+
+    /// Whether there is time to begin a call or a retry.
+    pub(crate) fn may_call(&self) -> bool {
+        self.time_left() >= LEAST_TIME
+    }
+
+    /// The most an extraction command started now may take; `None` when there
+    /// is no time to start one.
+    pub(crate) fn command_limit(&self) -> Option<Duration> {
+        command_time(self.time_left())
+    }
+
     /// A share of the trial lock in `session_dir`: of the one this command
-    /// already holds, or of a new one, which is tried once and never waited
-    /// for. `None` when another command has it.
+    /// already holds, or of a new one, which is waited for as long as there is
+    /// time and tried at least once. `None` when another command keeps it.
+    /// Unlike the wait for `decider.lock`, this one sends no queued records.
     pub fn lock(&self, session_dir: &Path) -> Option<Rc<LockHold>> {
         if let Some(hold) = self.lock.borrow().upgrade() {
             return Some(hold);
         }
-        let hold = Rc::new(try_trial_lock(session_dir)?);
+        let deadline = Instant::now() + self.time_left();
+        let hold = loop {
+            if let Some(hold) = try_trial_lock(session_dir) {
+                break Rc::new(hold);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            std::thread::sleep(LOCK_POLL.min(left));
+        };
         self.lock.replace(Rc::downgrade(&hold));
         Some(hold)
     }
@@ -119,7 +248,7 @@ impl TrialHolder {
     /// consultation or graded criterion it wrote then gets its line in the
     /// ledger, and only after that is the lock released. Returns the event's
     /// result and the warning to print.
-    fn hand_over(
+    pub(crate) fn hand_over(
         &self,
         name: &str,
         append: impl FnOnce(&[HeldRecord]) -> AppendedWith,
@@ -225,13 +354,64 @@ mod tests {
         }
     }
 
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn only_the_time_in_a_span_is_taken_off_the_account() {
+        let start = Instant::now();
+        let at = |millis| start + ms(millis);
+        let account = TrialAccount::new(ms(2000));
+        assert_eq!(account.left(at(700)), ms(2000), "before any span");
+        account.open(at(1000), Duration::ZERO);
+        assert_eq!(account.left(at(1000)), ms(2000));
+        assert_eq!(account.left(at(1300)), ms(1700), "it falls in the span");
+        account.close(at(1400));
+        assert_eq!(account.left(at(9000)), ms(1600), "between two spans");
+        account.open(at(9000), Duration::ZERO);
+        assert_eq!(account.left(at(9100)), ms(1500), "the spans add up");
+        assert_eq!(account.left(at(20_000)), Duration::ZERO);
+        account.close(at(20_000));
+        assert_eq!(account.left(at(20_000)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_states_checks_leave_500_ms_for_its_question() {
+        let start = Instant::now();
+        let at = |millis| start + ms(millis);
+        // What the checks may use, and what is there for a question after it.
+        for (reserve, given, left) in [(QUESTION_TIME, 1500, 500), (Duration::ZERO, 2000, 0)] {
+            let account = TrialAccount::new(TRIAL_LIMIT);
+            account.open(start, reserve);
+            assert_eq!(account.left(start), ms(given));
+            assert_eq!(command_time(account.left(start)), Some(ms(given - 200)));
+            assert_eq!(account.left(at(given)), Duration::ZERO);
+            account.close(at(given));
+            account.open(at(5000), Duration::ZERO);
+            assert_eq!(account.left(at(5000)), ms(left));
+        }
+        let holder = TrialHolder::new(None, QUESTION_TIME);
+        let span = holder.span(true);
+        assert_eq!(holder.time_left(), Duration::ZERO);
+        drop(span);
+    }
+
+    #[test]
+    fn a_command_gets_the_time_left_less_that_for_ending_it() {
+        assert_eq!(command_time(ms(2000)), Some(ms(1800)));
+        assert_eq!(command_time(ms(250)), Some(ms(50)));
+        assert_eq!(command_time(ms(249)), None);
+        assert_eq!(command_time(Duration::ZERO), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_a_written_record_reaches_the_ledger() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("koto");
         let lock = || try_trial_lock(tmp.path());
-        let trials = TrialHolder::new(Some(root.clone()));
+        let trials = TrialHolder::new(Some(root.clone()), TRIAL_LIMIT);
         // The visits 1 to 5 tell the consultations apart.
         let mut records = vec![held(removed("read"), "then")];
         records.extend((1..=5).map(|visit| held(consulted(visit), "then")));
@@ -286,8 +466,8 @@ mod tests {
     #[test]
     fn several_trials_go_out_in_order_under_one_lock() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let trials = TrialHolder::new(Some(tmp.path().join("koto")));
-        let other = TrialHolder::new(None);
+        let trials = TrialHolder::new(Some(tmp.path().join("koto")), TRIAL_LIMIT);
+        let other = TrialHolder::new(None, Duration::ZERO);
         let records = [checked(1), removed("read"), consulted(1)].map(|p| held(p, "then"));
 
         let first = trials.lock(tmp.path()).expect("the lock is free");
@@ -312,8 +492,9 @@ mod tests {
     #[test]
     fn a_trial_that_left_nothing_lets_the_lock_go() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let trials = TrialHolder::new(None);
-        let other = TrialHolder::new(None);
+        // With no time each lock is tried once.
+        let trials = TrialHolder::new(None, Duration::ZERO);
+        let other = TrialHolder::new(None, Duration::ZERO);
         drop(trials.lock(tmp.path()).expect("the lock is free"));
         let taken = other.lock(tmp.path()).expect("let go");
         assert!(trials.lock(tmp.path()).is_none(), "no stale share");
@@ -325,7 +506,7 @@ mod tests {
     fn only_a_written_check_reaches_the_ledger() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("koto");
-        let trials = TrialHolder::new(Some(root.clone()));
+        let trials = TrialHolder::new(Some(root.clone()), TRIAL_LIMIT);
         let records = (1..=3).map(|visit| held(checked(visit), "then")).collect();
         trials.hold(records, Some("id-1".to_string()), VisitGuard::none());
         let (result, warning) = trials.hand_over("wf", |_| {
@@ -363,7 +544,7 @@ mod tests {
         }))
         .unwrap();
         backend.init_state_file("wf", header, Vec::new()).unwrap();
-        let trials = TrialHolder::new(Some(tmp.path().join("koto")));
+        let trials = TrialHolder::new(Some(tmp.path().join("koto")), TRIAL_LIMIT);
         let (earlier, now) = ("2026-01-01T00:00:01.000Z", "2026-01-01T00:00:09.000Z");
         trials.hold(vec![held(consulted(2), earlier)], None, VisitGuard::none());
         let append = |p: &EventPayload, t: &str| backend.append_event("wf", p, t);

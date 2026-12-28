@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,6 +131,17 @@ pub trait Decider {
 
     /// Ask the provider to answer `req`.
     fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, DeciderError>;
+
+    /// [`decide`](Self::decide) in at most `limit`, or in the implementation's
+    /// own time when that is shorter. The default is `decide`, for one that
+    /// waits for nothing.
+    fn decide_within(
+        &self,
+        req: &DecisionRequest,
+        _limit: Duration,
+    ) -> Result<DecisionResponse, DeciderError> {
+        self.decide(req)
+    }
 }
 
 /// One consultation: every declared field of a state, plus the labelled

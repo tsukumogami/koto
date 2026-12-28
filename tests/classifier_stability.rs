@@ -33,6 +33,15 @@ use serde_json::{json, Value};
 
 const SETTING: &str = "KOTO_CLASSIFIER_STABILITY";
 
+/// Replaces the time, in milliseconds, that a debug build gives the trials of
+/// one command.
+#[cfg(unix)]
+const LIMIT: &str = "KOTO_TEST_TRIAL_LIMIT_MS";
+
+/// For a trial that has to run its command and then not get the lock.
+#[cfg(unix)]
+const SHORT_LIMIT: &str = "5000";
+
 /// Builds a `koto` command with the settings a case is about.
 type Settings = fn(&Harness) -> Command;
 
@@ -1972,7 +1981,11 @@ fn each_reason_is_recorded_and_holds_nothing_on_trial() {
                 };
                 try_lock(&path).expect("nobody else has the lock")
             });
-            let out = next(&h, experimental(&h), None);
+            let mut cmd = experimental(&h);
+            if lock.is_some() {
+                cmd.env(LIMIT, SHORT_LIMIT);
+            }
+            let out = next(&h, cmd, None);
             drop(lock);
             let said = checks(&h);
             let without: Vec<&Value> = said
@@ -2001,13 +2014,14 @@ fn a_trial_criterion_is_asked_and_recorded_once_for_an_input() {
     for (id, trial) in trial_criteria() {
         let tpl = asking_done(&check_state("work", ("", ""), &trial));
         // Three ticks on an unchanged input: the requests and records so far.
-        let three = |h: &Harness, requests: usize, records: usize| {
+        let three_with = |cmd: Settings, h: &Harness, requests: usize, records: usize| {
             for n in 1..=3 {
-                next(h, experimental(h), None);
+                next(h, cmd(h), None);
                 assert_eq!(h.stub.request_count(), requests, "{id}, tick {n}");
                 assert_eq!(checks(h).len(), records, "{id}, tick {n}");
             }
         };
+        let three = |h: &Harness, requests, records| three_with(experimental, h, requests, records);
         for reply in [grade(id, "fail"), Reply::status(401)] {
             let h = checking(&tpl);
             h.stub.set_default(reply);
@@ -2027,7 +2041,12 @@ fn a_trial_criterion_is_asked_and_recorded_once_for_an_input() {
         let h = checking(&tpl);
         h.stub.set_default(grade(id, "fail"));
         let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
-        three(&h, 0, 1);
+        let short = |h: &Harness| {
+            let mut cmd = experimental(h);
+            cmd.env(LIMIT, SHORT_LIMIT);
+            cmd
+        };
+        three_with(short, &h, 0, 1);
         drop(lock);
         three(&h, 1, 2);
         let said: Vec<Value> = checks(&h).iter().map(|c| c["outcome"].clone()).collect();
@@ -2141,16 +2160,19 @@ fn only_a_written_check_reaches_the_ledger() {
     }
 }
 
+/// Like [`unreadable`], stopping in `work` at a check of `criteria`: the tick
+/// grades and then ends in an error.
+fn unreadable_check(criteria: &str) -> String {
+    let work = check_state("work", ("", ""), criteria);
+    let work = asking_done(&work) + "      - target: detect\n        when: {done: false}\n";
+    let states = work + &DETECT.replace("target: review", "target: work");
+    template("work", &states, &["work", "detect"]).replace("of work.", "of work for {{TOKEN}}.")
+}
+
 #[test]
 fn a_lost_check_is_never_counted() {
     for (id, trial) in trial_criteria() {
-        // The directive can't be given before `detect` ran, so the tick
-        // grades and then ends in an error.
-        let work = check_state("work", ("", ""), &trial);
-        let work = asking_done(&work) + "      - target: detect\n        when: {done: false}\n";
-        let states = work + &DETECT.replace("target: review", "target: work");
-        let tpl = template("work", &states, &["work", "detect"])
-            .replace("of work.", "of work for {{TOKEN}}.");
+        let tpl = unreadable_check(&trial);
         let tick = |setting: &str| {
             let h = harness(&tpl);
             write_slice(&h);
@@ -2217,7 +2239,9 @@ fn a_trial_holding_its_lock_leaves_another_commands_stable_check_answered() {
     write_slice(&h);
     h.stub.push(reasons_only("pass"));
     let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
-    let out = next(&h, experimental(&h), None);
+    let mut cmd = experimental(&h);
+    cmd.env(LIMIT, "300");
+    let out = next(&h, cmd, None);
     drop(lock);
     assert_eq!(out["action"], "evidence_required", "{out}");
     assert_eq!(asked(&h), [["reasons"]]);
@@ -2353,6 +2377,514 @@ fn two_trials_in_one_command_are_both_recorded_in_order() {
         .filter(|t| t.starts_with("decider_"))
         .collect();
     assert_eq!(recorded, ["decider_checked", "decider_consulted"]);
+}
+
+// ---------------------------------------------------------------------------
+// what trials may cost a command
+// ---------------------------------------------------------------------------
+
+/// The most that its trials may add to a command.
+#[cfg(unix)]
+const MOST: Duration = Duration::from_millis(2500);
+
+/// What a command takes at least when its trial waited for its time to pass.
+#[cfg(unix)]
+const WAITED: Duration = Duration::from_millis(1500);
+
+/// A first state with the experimental criterion `tone` on what `command`
+/// prints, and then `review` with the experimental question `verdict`.
+#[cfg(unix)]
+fn check_then_question(command: &str) -> String {
+    let gate = check(
+        "comments",
+        command,
+        &criterion("tone", Some("experimental")),
+    );
+    behind(&one_state(&on_trial(Some("experimental"))), "review", &gate)
+}
+
+/// `tpl` with a state `first` before its initial one, `next`, that holds
+/// `gate`.
+#[cfg(unix)]
+fn behind(tpl: &str, next: &str, gate: &str) -> String {
+    let first = format!("  first:\n    gates:\n{gate}    transitions:\n      - target: {next}\n");
+    let initial = format!("initial_state: {next}");
+    tpl.replace(&initial, "initial_state: first")
+        .replace("\nstates:\n", &format!("\nstates:\n{first}"))
+        + "\n## first\n\nFirst.\n"
+}
+
+/// The processes whose command line names the harness's directory and `word`.
+#[cfg(unix)]
+fn running(h: &Harness, word: &str) -> Vec<i32> {
+    let ps = Command::new("ps")
+        .args(["-axww", "-o", "pid=,args="])
+        .output();
+    let dir = h.dir.to_string_lossy();
+    String::from_utf8_lossy(&ps.unwrap().stdout)
+        .lines()
+        .filter(|l| l.contains(&*dir) && l.contains(word))
+        .map(|l| l.split_whitespace().next().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// The run on `experimental` of one try, and the time on each setting.
+#[cfg(unix)]
+struct Try {
+    h: Harness,
+    stable: Duration,
+    experimental: Duration,
+}
+
+#[cfg(unix)]
+impl Try {
+    /// Whether the trials added no more than they may. The times are printed
+    /// for a run that shows its output.
+    fn in_time(&self) -> bool {
+        println!("{}", self.times());
+        self.experimental.saturating_sub(self.stable) <= MOST
+    }
+
+    fn times(&self) -> String {
+        let (stable, experimental) = (self.stable.as_millis(), self.experimental.as_millis());
+        let added = experimental as i128 - stable as i128;
+        format!("stable {stable} ms, experimental {experimental} ms, added {added} ms")
+    }
+}
+
+/// Run `tpl` once on each setting with koto's own limit for trials and the
+/// provider's longest. `run` runs the command it gets. What has to hold however
+/// slow the machine is, is asserted here.
+#[cfg(unix)]
+fn try_once(tpl: &str, reply: &Reply, run: impl Fn(&Harness, Command) -> Output) -> Try {
+    let on = |setting: &str| {
+        let h = harness(tpl);
+        write_slice(&h);
+        h.stub.set_default(reply.clone());
+        let mut cmd = h.koto_setting(setting);
+        cmd.env_remove(LIMIT).args(["next", WF, "--no-cleanup"]);
+        let started = Instant::now();
+        let out = run(&h, cmd);
+        let took = started.elapsed();
+        assert!(out.status.success(), "{}", describe(&out));
+        for path in [h.lock_path(), h.trial_lock_path()] {
+            assert!(try_lock(&path).is_some(), "{} is held", path.display());
+        }
+        // A killed process can take a moment to exit.
+        let since = Instant::now();
+        while !running(&h, "extraction").is_empty() {
+            assert!(since.elapsed() < HUNG, "the command left a process");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        (h, json_out(&out), took)
+    };
+    let (on_stable, expected, stable) = on("stable");
+    let (h, out, experimental) = on("experimental");
+    assert_eq!(out, expected);
+    assert_eq!(states(&h), states(&on_stable));
+    assert_eq!(on_stable.stub.request_count(), 0);
+    Try {
+        h,
+        stable,
+        experimental,
+    }
+}
+
+/// `try_it` up to five times, until a try is as good as `good` asks.
+#[cfg(unix)]
+fn one_of_five(try_it: impl Fn() -> Try, good: impl Fn(&Try) -> bool) {
+    let mut missed = Vec::new();
+    while missed.len() < 5 {
+        let tried = try_it();
+        if good(&tried) {
+            return;
+        }
+        missed.push(tried.times());
+    }
+    panic!("five tries missed: {missed:#?}");
+}
+
+#[cfg(unix)]
+fn just_run(_: &Harness, mut cmd: Command) -> Output {
+    cmd.output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_provider_that_never_replies_adds_at_most_2500_ms() {
+    let tpl = check_then_question("cat slice.txt");
+    let silent = proceed(0.95).hold();
+    let try_it = || {
+        let tried = try_once(&tpl, &silent, just_run);
+        assert!(tried.experimental >= WAITED, "{}", tried.times());
+        tried
+    };
+    one_of_five(try_it, Try::in_time);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_trial_lock_adds_at_most_2500_ms() {
+    let tpl = check_then_question("cat slice.txt");
+    let try_it = || {
+        let tried = try_once(&tpl, &proceed(0.95), |h, mut cmd| {
+            let _lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+            cmd.output().unwrap()
+        });
+        assert!(tried.experimental >= WAITED, "{}", tried.times());
+        assert_eq!(tried.h.stub.request_count(), 0);
+        tried
+    };
+    one_of_five(try_it, Try::in_time);
+}
+
+/// Runs the command it's given with a server and its child below it, which
+/// were there before.
+#[cfg(unix)]
+const SERVED: &str = r#"perl -e 'fork or open F, ">", "up"; sleep 120' server "$PWD" \
+    > /dev/null 2>&1 & until [ -e up ]; do sleep 0.01; done; exec "$@""#;
+
+#[cfg(unix)]
+#[test]
+fn a_slow_extraction_adds_at_most_2500_ms_and_leaves_no_process() {
+    // macOS has no way to reach a process that left the group.
+    let left_the_group = match cfg!(target_os = "linux") {
+        true => "perl -MPOSIX -e 'POSIX::setsid(); sleep 120' extraction $PWD & ",
+        false => "",
+    };
+    let sleeps = "perl -e 'sleep 120' extraction $PWD";
+    let tpl = check_then_question(&format!("{left_the_group}{sleeps} & {sleeps}"));
+    let below_a_server = |h: &Harness, cmd: Command| {
+        let mut sh = Command::new("sh");
+        sh.args(["-c", SERVED, "sh"]).arg(cmd.get_program());
+        sh.args(cmd.get_args()).current_dir(&h.dir);
+        koto_command::scrub(&mut sh);
+        for (name, value) in cmd.get_envs() {
+            match value {
+                Some(value) => sh.env(name, value),
+                None => sh.env_remove(name),
+            };
+        }
+        let out = sh.output().unwrap();
+        let servers = running(h, "server");
+        for pid in &servers {
+            // SAFETY: SIGKILL to a process whose command line says that this
+            // test started it.
+            unsafe { libc::kill(*pid, libc::SIGKILL) };
+        }
+        assert_eq!(servers.len(), 2, "{}", describe(&out));
+        out
+    };
+    for served in [false, true] {
+        let run = |h: &Harness, cmd: Command| match served {
+            true => below_a_server(h, cmd),
+            false => just_run(h, cmd),
+        };
+        let try_it = || {
+            let tried = try_once(&tpl, &proceed(0.95), run);
+            assert!(tried.experimental >= WAITED, "{}", tried.times());
+            tried
+        };
+        one_of_five(try_it, Try::in_time);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn three_waits_in_one_command_share_one_limit() {
+    let tone = criterion("tone", Some("experimental"));
+    let tpl = asking_done(&check_state("work", ("", ""), &tone));
+    let tpl = tpl.replace("cat slice.txt", "sleep 0.8; cat slice.txt; touch printed");
+    let tpl = template("work", &tpl, &["work"]);
+    let silent = grade("tone", "fail").hold();
+    let try_it = || {
+        try_once(&tpl, &silent, |h, mut cmd| {
+            let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+            let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            // On `stable` the command never runs.
+            let printed = h.dir.join("printed");
+            while !printed.exists() && child.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if printed.exists() {
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            drop(lock);
+            child.wait_with_output().unwrap()
+        })
+    };
+    one_of_five(try_it, |t| t.in_time() && t.h.stub.request_count() == 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_after_1500_ms_is_recorded() {
+    let tpl = one_state(&on_trial(Some("experimental")));
+    let late = proceed(0.95).delay(Duration::from_millis(1500));
+    let answered = |t: &Try| {
+        let said = t.h.consultations();
+        assert!(said.len() <= 1, "{said:?}");
+        match said.first() {
+            Some(c) if c["outcome"] == "not_applied" => {
+                assert_eq!(c["fields"]["verdict"]["winning"], "proceed", "{c}");
+                true
+            }
+            Some(c) => {
+                assert_eq!(c["error_class"], "timeout", "{c}");
+                false
+            }
+            None => false,
+        }
+    };
+    one_of_five(|| try_once(&tpl, &late, just_run), answered);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trial_waits_for_the_trial_lock() {
+    for (id, trial) in trial_criteria() {
+        let h = checking(&asking_done(&check_state("work", ("", ""), &trial)));
+        h.stub.set_default(grade(id, "fail"));
+        let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+        let mut cmd = experimental(&h);
+        cmd.args(["next", WF, "--no-cleanup"]).stdout(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(800));
+        drop(lock);
+        assert!(child.wait().unwrap().success());
+        assert_eq!(asked(&h), [[id]]);
+        let said = checks(&h);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0]["outcome"], "fail", "{said:?}");
+    }
+}
+
+/// `cmd` run to its end, which it has to reach however long its trials or
+/// locks could be waited for.
+#[cfg(unix)]
+fn ends(mut cmd: Command) -> Output {
+    let cmd = cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let since = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if since.elapsed() > HUNG {
+            let _ = child.kill();
+            panic!("koto next still waits");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn wait_for_file(path: &Path) {
+    let since = Instant::now();
+    while !path.exists() {
+        assert!(since.elapsed() < HUNG, "no {}", path.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_trial_lock_costs_nothing_on_stable() {
+    let tpl = check_then_question("cat slice.txt");
+    let run = |h: &Harness| {
+        let mut cmd = h.koto_setting("stable");
+        cmd.env(LIMIT, "600000").args(["next", WF, "--no-cleanup"]);
+        let out = ends(cmd);
+        assert_eq!(state(&json_out(&out)), "review", "{}", describe(&out));
+        assert_eq!(h.stub.request_count(), 0);
+    };
+    let h = harness(&tpl);
+    let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+    let modified = || std::fs::metadata(h.trial_lock_path()).unwrap().modified();
+    let before = modified().unwrap();
+    run(&h);
+    assert_eq!(modified().unwrap(), before);
+    drop(lock);
+
+    let h = harness(&tpl);
+    run(&h);
+    assert!(!h.trial_lock_path().exists(), "a stable run made the file");
+}
+
+/// `tpl` behind a state whose trial uses up its time waiting for the trial
+/// lock, when somebody holds that. The stable criterion `opening` beside it
+/// passes, and has the command run on no trial's time.
+#[cfg(unix)]
+fn behind_a_waiting_trial(tpl: &str, next: &str) -> String {
+    let both = criterion("opening", Some("stable")) + &criterion("tone", Some("experimental"));
+    behind(tpl, next, &check("before", "cat slice.txt", &both))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stable_check_retries_and_waits_on_both_settings() {
+    let work = check_state("work", ("", ""), &criterion("reasons", Some("stable")));
+    let held = "while [ -e hold ]; do sleep 0.05; done; cat slice.txt";
+    let work = work.replace("cat slice.txt", held);
+    let tpl = behind_a_waiting_trial(&template("work", &work, &["work"]), "work");
+    let start = |setting: &str| {
+        let h = harness(&tpl);
+        write_slice(&h);
+        h.stub.push(grade("opening", "pass"));
+        let lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+        let mut cmd = h.koto_setting(setting);
+        cmd.env(LIMIT, "300").args(["next", WF, "--no-cleanup"]);
+        (h, cmd, lock)
+    };
+    for setting in ["stable", "experimental"] {
+        let (h, cmd, _lock) = start(setting);
+        h.stub.push(Reply::status(500));
+        h.stub.push(reasons_only("pass"));
+        let out = ends(cmd);
+        assert_eq!(state(&json_out(&out)), "finished", "{setting}");
+        assert_eq!(asked(&h), [["opening"], ["reasons"], ["reasons"]]);
+        assert_eq!(checks(&h).last().unwrap()["attempts"], 2, "{setting}");
+
+        let (h, mut cmd, _lock) = start(setting);
+        h.stub.set_default(reasons_only("pass"));
+        // The first state needs `decider.lock` too, so the test takes it while
+        // the command of the second one runs.
+        std::fs::write(h.dir.join("hold"), "").unwrap();
+        let mut child = cmd.stdout(Stdio::null()).spawn().unwrap();
+        wait_for_file(&h.dir.join("extracted.txt"));
+        let lock = try_lock(&h.lock_path()).expect("the first state let it go");
+        std::fs::remove_file(h.dir.join("hold")).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(child.try_wait().unwrap().is_none(), "{setting}: it waits");
+        assert_eq!(h.stub.request_count(), 1, "{setting}: not without the lock");
+        drop(lock);
+        assert!(child.wait().unwrap().success(), "{setting}");
+        assert_eq!(asked(&h), [["opening"], ["reasons"]], "{setting}");
+        assert_eq!(states(&h).last().unwrap(), "finished", "{setting}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stable_question_is_asked_after_trials_used_up_their_time() {
+    let routes = to("work", "verdict: proceed") + &to("rework", "verdict: stop");
+    let tone = criterion("tone", Some("experimental"));
+    let review = checked_question(&tone, &verdict_field(Some("stable"), ""), &routes);
+    let tpl = behind_a_waiting_trial(&review, "review");
+    let run = |setting: &str| {
+        let h = harness(&tpl);
+        write_slice(&h);
+        h.stub.push(grade("opening", "pass"));
+        h.stub.push(proceed(0.95));
+        let _lock = try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+        let mut cmd = h.koto_setting(setting);
+        cmd.env(LIMIT, "300");
+        let out = next(&h, cmd, None);
+        assert_eq!(state(&out), "work", "{setting}: {out}");
+        assert_eq!(asked(&h), [["opening"], ["verdict"]], "{setting}");
+        assert_eq!(h.consultations()[0]["outcome"], "applied", "{setting}");
+        out
+    };
+    assert_eq!(run("experimental"), run("stable"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_command_of_a_stable_criterion_is_not_cut_short() {
+    let work = check_state("work", ("", ""), &mixed());
+    let work = work.replace("cat slice.txt", "cat slice.txt; sleep 3; echo the-end");
+    for limit in ["300", "60000"] {
+        let h = checking(&work);
+        h.stub.push(reasons_only("pass"));
+        h.stub.set_default(grade("tone", "fail"));
+        let mut cmd = experimental(&h);
+        cmd.env(LIMIT, limit);
+        let out = next(&h, cmd, None);
+        assert_eq!(state(&out), "finished", "{limit}: {out}");
+        assert_eq!(extractions(&h), 1, "{limit}");
+        for r in h.stub.requests() {
+            let said = r.body_str();
+            assert!(said.contains("add a and b") && said.contains("the-end"));
+        }
+        let said = checks(&h);
+        assert_eq!(said[0]["rule_id"], "reasons", "{limit}: {said:?}");
+        assert_eq!(said[0]["outcome"], "pass", "{limit}");
+        let tone = said.iter().filter(|c| c["rule_id"] == "tone");
+        for c in tone.clone() {
+            assert_ne!(c["reason"], "extraction_failed", "{limit}: {c}");
+        }
+        if limit == "60000" {
+            assert_eq!(asked(&h), [["reasons"], ["tone"]]);
+            let sha: Vec<&Value> = said.iter().map(|c| &c["input_sha256"]).collect();
+            assert!(sha[0].is_string() && sha[0] == sha[1], "{said:?}");
+        }
+    }
+}
+
+#[test]
+fn a_trial_of_a_state_the_session_left_asks_nothing() {
+    for (id, trial) in trial_criteria() {
+        let work = asking_done(&check_state("work", ("", ""), &trial));
+        let held = "touch started; until [ -e go ]; do sleep 0.05; done; cat slice.txt";
+        let h = checking(&work.replace("cat slice.txt", held));
+        h.stub.set_default(grade(id, "fail"));
+        let mut cmd = experimental(&h);
+        cmd.args(["next", WF, "--no-cleanup"]);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut child = cmd.spawn().unwrap();
+        wait_for_file(&h.dir.join("started"));
+        let out = next(&h, h.koto_setting("stable"), Some(r#"{"done": true}"#));
+        assert_eq!(state(&out), "finished", "{out}");
+        std::fs::write(h.dir.join("go"), "").unwrap();
+        child.wait().unwrap();
+        assert_eq!(h.stub.request_count(), 0, "{id}");
+        assert!(checks(&h).is_empty(), "{id}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_trial_commands_own_timeout_still_ends_it() {
+    let work = check_state("work", ("", ""), &criterion("tone", Some("experimental")));
+    let label = "        label: comments\n";
+    let work = work
+        .replace(label, &format!("{label}        timeout: 1\n"))
+        .replace("cat slice.txt", "sleep 120; cat slice.txt");
+    let h = checking(&work);
+    let mut cmd = experimental(&h);
+    // Without the timeout the command would come to its end.
+    cmd.env(LIMIT, "600000");
+    let out = next(&h, cmd, None);
+    assert_eq!(state(&out), "finished", "{out}");
+    assert_eq!(h.stub.request_count(), 0);
+    let said = checks(&h);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0]["reason"], "extraction_failed", "{said:?}");
+}
+
+#[test]
+fn koto_next_to_grades_no_trial() {
+    let [(_, tone), (_, plain)] = trial_criteria();
+    let work = asking_done(&check_state("work", ("", ""), &(tone + &plain)));
+    let again = work.replacen("  work:\n", "  again:\n", 1);
+    let work = work + "      - target: again\n        when: {done: false}\n";
+    let tpl = template("work", &(work + &again), &["work", "again"]);
+    let tick = |setting: &str| {
+        let h = harness(&tpl);
+        write_slice(&h);
+        h.stub.push(grade("plain", "fail"));
+        h.stub.push(grade("tone", "fail"));
+        let mut cmd = h.koto_setting(setting);
+        cmd.args(["next", WF, "--no-cleanup", "--to", "again"]);
+        let out = cmd.output().unwrap();
+        assert_eq!(state(&json_out(&out)), "again", "{}", describe(&out));
+        (h, describe(&out))
+    };
+    let (h, out) = tick("experimental");
+    assert_eq!(out, tick("stable").1);
+    assert_eq!(extractions(&h), 0);
+    assert_eq!(h.stub.request_count(), 0);
+    // The next tick does grade the state it went to.
+    next(&h, experimental(&h), None);
+    assert_eq!((extractions(&h), h.stub.request_count()), (1, 2));
 }
 
 // ---------------------------------------------------------------------------
