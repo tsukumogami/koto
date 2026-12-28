@@ -1200,7 +1200,7 @@ fn a_closed_anchor_is_compared_again_once_its_holds_folder_is_repaired() {
         let named = format!("{} is a symlink", holds.display());
         assert!(line.contains(&named), "{line}");
         assert_eq!(asked(&p.s3, &p.b, &first), (1, 0));
-        assert_eq!(left(), [first.clone()]);
+        assert_eq!(left(), [first.as_str()]);
     }
     assert!(!listed(&p, &q));
 
