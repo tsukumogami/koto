@@ -66,7 +66,8 @@ pub struct HeldRecord {
     pub payload: EventPayload,
     /// When it was made.
     pub timestamp: String,
-    /// The seq of the event that began the visit it belongs to.
+    /// The seq of the event that began the visit it belongs to, for a store
+    /// that checks the visit before it writes: a `context_read` names none.
     pub visit_seq: u64,
 }
 
@@ -999,8 +1000,9 @@ pub trait SessionBackend: Send + Sync {
     ///
     /// The answer has the event's own result and says for each record whether
     /// it was written, dropped or failed. A record never keeps the event from
-    /// being appended. This body drops every record: a backend that can write
-    /// them safely has its own.
+    /// being appended. This body drops every record, except in a debug build
+    /// told to write them (`test_writes_held_records`): a backend that can
+    /// write them safely has its own.
     fn append_event_with(
         &self,
         id: &str,

@@ -183,13 +183,13 @@ pub trait DeciderPort {
     /// Consult for the visit `req` names, or say why not.
     fn consult(&mut self, req: &ConsultRequest<'_>) -> ConsultReply;
 
-    /// Called exactly once after each `decider_consulted` event is durably
-    /// appended, while the visit's guard is still held.
+    /// Called exactly once after each `decider_consulted` event the engine
+    /// durably appends, while the visit's guard is still held.
     fn recorded(&mut self, _event: &EventPayload) {}
 
     /// The `context_read` events for the context inputs the last
     /// [`consult`](Self::consult) read, taken (so a second call returns
-    /// none), each with the time of the read. The engine appends them,
+    /// none), with the time the reads were done. The engine appends them,
     /// best-effort, just before that consultation's `decider_consulted`, or
     /// passes them to [`hold_trial`](Self::hold_trial) with it. The default
     /// reads nothing.
@@ -200,7 +200,8 @@ pub trait DeciderPort {
     /// Keep the records of a question on trial, in the order they belong in
     /// the log, and the visit's guard with them. The engine appends nothing
     /// for a trial and doesn't call [`recorded`](Self::recorded): the
-    /// records go out with the next event that `koto next` itself appends.
+    /// records go out after the loop, with the first event that `koto next`
+    /// appends through the port's holder.
     /// The default loses them and lets go of the guard.
     fn hold_trial(&mut self, _records: Vec<HeldRecord>, _guard: VisitGuard) {}
 }

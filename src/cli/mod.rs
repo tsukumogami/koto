@@ -10242,8 +10242,9 @@ fn handle_next(
     // network call.
     let render_for_decider =
         |raw: &str| -> String { substitute_plain(raw, &runtime_vars, &variables, &overlay) };
-    // Outlives the port: a trial's records go out with the first event
-    // appended below, after the loop.
+    // Outlives the port: a trial's records go out after the loop, with the
+    // first event appended through `trials`. An append that calls the backend
+    // itself leaves them for a later one.
     let trials = crate::cli::trial::TrialHolder::new(ledger_root());
     let mut decider_port: Option<crate::cli::decider_port::CliDeciderPort<'_>> =
         if decider_settings.opted_in() {

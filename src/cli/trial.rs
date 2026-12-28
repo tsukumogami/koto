@@ -4,10 +4,11 @@
 //! A trial's answer never applies, so the engine's loop appends nothing for
 //! it. The decider port passes its records on to a [`TrialHolder`]
 //! ([`DeciderPort::hold_trial`](crate::engine::decider::DeciderPort::hold_trial)),
-//! and the holder gives them to the session together with the next event that
-//! `handle_next` appends. It outlives the port, and keeps the visit's
-//! `decider.lock` until then, so no other `koto next` asks the same question
-//! in between.
+//! and the holder gives them to the session together with the first event that
+//! `handle_next` appends through [`TrialHolder::append`]. An event appended in
+//! another way, such as a finished batch's, goes into the log without them.
+//! The holder outlives the port, and keeps the visit's `decider.lock` until
+//! then, so no other `koto next` asks the same question in between.
 //!
 //! A command that ends before such an event loses the records, and the next
 //! one on the visit may ask again.
