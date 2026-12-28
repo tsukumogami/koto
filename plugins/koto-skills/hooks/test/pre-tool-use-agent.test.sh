@@ -282,7 +282,7 @@ fi
 # honoured). Each case gets a scratch home holding the session `wf`, the
 # root anchor for harness session `h1`, and a wait recorded under
 # KOTO_ANCHOR=anchor-h1, so the flag `<koto home>/waits/h1` is there. The
-# hook runs under `env -i` with a PATH of bash, mkdir and koto only.
+# hook runs under `env -i` with a PATH of bash, cat, jq, mkdir and koto only.
 # =============================================================================
 
 WAIT_HOOK="$HERE/../pre-tool-use-wait.sh"
@@ -303,13 +303,17 @@ if [ -z "$KOTO_REAL" ] || [ ! -x "$KOTO_REAL" ]; then
   exit 2
 fi
 
-mkdir "$TMP/wbin" "$TMP/wstub"
-for c in bash mkdir; do ln -s "$(command -v "$c")" "$TMP/wbin/$c"; done
+mkdir "$TMP/wbin" "$TMP/wnojq" "$TMP/wstub"
+for c in bash cat jq mkdir; do ln -s "$(command -v "$c")" "$TMP/wbin/$c"; done
+for c in bash cat mkdir; do ln -s "$(command -v "$c")" "$TMP/wnojq/$c"; done
 ln -s "$KOTO_REAL" "$TMP/wbin/koto"
-# A stub koto that only records that it ran, for the no-flag cases.
-for c in bash mkdir; do ln -s "$(command -v "$c")" "$TMP/wstub/$c"; done
-printf '#!%s\necho ran >>"%s"\n' "$(command -v bash)" "$TMP/stub-ran" >"$TMP/wstub/koto"
-chmod +x "$TMP/wstub/koto"
+ln -s "$KOTO_REAL" "$TMP/wnojq/koto"
+# Stubs that only record that they ran, for the no-flag cases.
+for c in bash cat mkdir; do ln -s "$(command -v "$c")" "$TMP/wstub/$c"; done
+for c in koto jq; do
+  printf '#!%s\necho ran >>"%s"\n' "$(command -v bash)" "$TMP/stub-ran" >"$TMP/wstub/$c"
+  chmod +x "$TMP/wstub/$c"
+done
 
 WAIT_DEF='---
 name: wf
@@ -418,10 +422,10 @@ ended_reason() {
   wk wait show wf --format v1 | jq -r '.wait.ended_reason'
 }
 
-# expect_wait NAME PAYLOAD ends|stands
+# expect_wait NAME PAYLOAD ends|stands [PATHDIR]
 expect_wait() {
   wait_home
-  run_wait_hook "$2"
+  run_wait_hook "$2" "${4:-$TMP/wbin}"
   local reason
   reason="$(ended_reason)"
   if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
@@ -557,19 +561,121 @@ for VIA in socket pipe; do
 done
 VIA=pipe
 
-# --- No flag: one file-system test, no koto ----------------------------------
+# The other hook of this event reads the same socket.
+payload 'koto next wf' '"sub-1"' >"$TMP/payload"
+run_hook "$TMP/full" "$NEW" 1 "$(cat "$TMP/payload")"
+via_socket="$(env -i PATH="$TMP/full" AI_AGENT="$NEW" CLAUDE_CODE_SESSION_ATTENDED=1 \
+  "$PYTHON" -I "$TMP/socket.py" "$TMP/payload" "$TMP/full/bash" "$HOOK")"
+if [ -n "$out" ] && [ "$via_socket" = "$out" ]; then passed=$((passed + 1)); else
+  fail "pre-tool-use-agent.sh through a socket" "printed '$via_socket', and '$out' through a pipe"
+fi
 
+# A payload cut off inside the command is no koto call: the whole command
+# isn't known. It counts as any other call, so it ends the wait and leaves no
+# stamp.
+CUT='{"session_id":"h1","tool_name":"Bash","tool_input":{"command":"koto status wf'
+expect_wait "wait: a cut-off koto command ends it" "$CUT" ends
+if [ ! -e "$W/kh/waits/h1.hook" ]; then passed=$((passed + 1)); else
+  fail "wait: a cut-off koto command writes no stamp" "a stamp was written"
+fi
+
+# stopped.py COMMAND...: starts COMMAND in a process group of its own, sends it
+# the start of a payload through a socket that stays open, and stops the group
+# with SIGTERM once COMMAND waits in a program it started for the read. Prints
+# `ended` when COMMAND ends within 2 seconds and the group is empty then.
+cat >"$TMP/stopped.py" <<'PY'
+import os, signal, socket, subprocess, sys, time
+
+ours, theirs = socket.socketpair()
+hook = subprocess.Popen(sys.argv[1:], stdin=theirs, start_new_session=True)
+theirs.close()
+ours.sendall(b'{"session_id":"h1","tool_name":"Bash","tool_input":{"command":"koto next wf')
+
+
+def group():
+    ps = subprocess.run(
+        ["ps", "-A", "-o", "pgid=", "-o", "stat="], stdout=subprocess.PIPE, text=True
+    ).stdout
+    rows = [line.split() for line in ps.splitlines()]
+    return sum(1 for pgid, stat in rows if int(pgid) == hook.pid and stat[0] != "Z")
+
+
+until = time.monotonic() + 10
+while group() < 2 and time.monotonic() < until:
+    time.sleep(0.05)
+if group() < 2 or hook.poll() is not None:
+    sys.exit("the hook wasn't waiting for the rest of its payload")
+os.killpg(hook.pid, signal.SIGTERM)
+try:
+    hook.wait(2)
+except subprocess.TimeoutExpired:
+    os.killpg(hook.pid, signal.SIGKILL)
+    sys.exit("the hook went on after the stop signal")
+until = time.monotonic() + 2
+while group() > 0 and time.monotonic() < until:
+    time.sleep(0.05)
+if group() > 0:
+    os.killpg(hook.pid, signal.SIGKILL)
+    sys.exit("a program the hook started is still there")
+print("ended")
+PY
+# Input that never ends holds the hook until the harness stops it. It is gone
+# at once then, with the `cat` it reads with, and it has written and ended
+# nothing.
+wait_home
+stopped="$(env -i PATH="$TMP/wbin:/usr/bin:/bin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+  "$PYTHON" -I "$TMP/stopped.py" "$TMP/wbin/bash" "$WAIT_HOOK" 2>&1)"
+if [ "$stopped" != ended ]; then
+  fail "wait: stopped while it reads" "$stopped"
+elif [ "$(ended_reason)" != null ] || [ ! -e "$W/kh/waits/h1" ]; then
+  fail "wait: stopped while it reads" "the wait ended"
+elif [ -e "$W/kh/waits/h1.hook" ]; then
+  fail "wait: stopped while it reads" "a stamp was written"
+else
+  passed=$((passed + 1))
+fi
+
+# --- A subagent's call leaves the wait ---------------------------------------
+
+# as_subagent PAYLOAD [AGENT_ID_JSON]: PAYLOAD as the harness sends it for a
+# subagent's call.
+as_subagent() {
+  jq -c --argjson id "${2:-\"a51\"}" '. + {agent_id: $id, agent_type: "Explore"}' <<<"$1"
+}
+for VIA in socket pipe; do
+  expect_wait "wait: a subagent's Read through a $VIA leaves it" "$(as_subagent "$(wpayload Read)")" stands
+done
+VIA=pipe
+expect_wait "wait: a subagent's make leaves it" "$(as_subagent "$(wpayload Bash 'make')")" stands
+expect_wait "wait: a subagent's koto next leaves it" "$(as_subagent "$(wpayload Bash 'koto next other')")" stands
+expect_wait "wait: a subagent's 1 MB Write leaves it" "$(as_subagent "$BIG")" stands
+expect_wait "wait: a null agent_id is a subagent's" "$(as_subagent "$(wpayload Read)" null)" stands
+# The name anywhere but at the top level is the call's own text.
+expect_wait "wait: agent_id in a tool's text ends it" "$(jq -cn '
+  {session_id: "h1", tool_name: "Write", tool_input: {content: "{\"agent_id\":\"a51\"}"}}')" ends
+expect_wait "wait: agent_id as a tool's own field ends it" "$(jq -cn '
+  {session_id: "h1", tool_name: "Task", tool_input: {agent_id: "a51"}}')" ends
+expect_wait "wait: agent_type alone ends it" "$(wpayload Read | jq -c '. + {agent_type: "Explore"}')" ends
+# With no way to look, the call counts as the session's own.
+expect_wait "wait: a subagent's Read ends it without jq" "$(as_subagent "$(wpayload Read)")" ends "$TMP/wnojq"
+expect_wait "wait: agent_id in a cut-off payload ends it" '{"session_id":"h1","agent_id":"a51"' ends
+
+# --- No flag: one file-system test, no koto and no jq ------------------------
+
+# The hook closes its stderr, where the trace goes, and bash 3.2 can't send the
+# trace anywhere else. So this copy leaves stderr open.
+grep -vx 'exec 2>&-' "$WAIT_HOOK" >"$TMP/traced-hook.sh"
 for tool in Read Edit; do
   W="$(mktemp -d "$TMP/w.XXXXXX")"
   rm -f "$TMP/stub-ran"
   printf '%s' "$(wpayload "$tool")" | env -i PATH="$TMP/wstub" HOME="$W" KOTO_HOME="$W/kh" \
-    BASH_XTRACEFD=9 "$TMP/wbin/bash" -x "$WAIT_HOOK" >"$TMP/wout" 9>"$TMP/trace"
+    "$TMP/wbin/bash" -x "$TMP/traced-hook.sh" >"$TMP/wout" 2>"$TMP/trace"
   rc=$?
   tests="$(grep -c -- '-e ' "$TMP/trace")"
   if [ "$rc" -ne 0 ] || [ -s "$TMP/wout" ]; then
     fail "wait: no flag, $tool" "exit $rc or output"
   elif [ -e "$TMP/stub-ran" ]; then
-    fail "wait: no flag, $tool" "koto was started"
+    fail "wait: no flag, $tool" "koto or jq was started"
   elif [ "$tests" -ne 1 ]; then
     fail "wait: no flag, $tool" "$tests file tests in the trace, want 1"
   elif grep -qE '(^|[^a-z])(mkdir|koto wait)|: >|>.*\.hook' "$TMP/trace"; then
@@ -580,13 +686,16 @@ for tool in Read Edit; do
     passed=$((passed + 1))
   fi
 done
-# A non-koto shell call with no flag starts no koto either.
-W="$(mktemp -d "$TMP/w.XXXXXX")"
-rm -f "$TMP/stub-ran"
-run_wait_hook "$(wpayload Bash 'make')" "$TMP/wstub"
-if [ "$rc" -eq 0 ] && [ ! -e "$TMP/stub-ran" ]; then passed=$((passed + 1)); else
-  fail "wait: no flag, non-koto Bash" "exit $rc, or koto was started"
-fi
+# A non-koto shell call with no flag starts neither, and nor does a
+# subagent's.
+for p in "$(wpayload Bash 'make')" "$(as_subagent "$(wpayload Bash 'make')")"; do
+  W="$(mktemp -d "$TMP/w.XXXXXX")"
+  rm -f "$TMP/stub-ran"
+  run_wait_hook "$p" "$TMP/wstub"
+  if [ "$rc" -eq 0 ] && [ ! -e "$TMP/stub-ran" ]; then passed=$((passed + 1)); else
+    fail "wait: no flag, non-koto Bash" "exit $rc, or koto or jq was started"
+  fi
+done
 
 # --- A harness id the hook won't use -----------------------------------------
 

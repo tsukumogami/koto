@@ -12,14 +12,16 @@
 //! for `session`, `need` and `time` items and gives every armed reason.
 //!
 //! Step 4: the read lists the session's open typed needs, each marked
-//! blocking while the wait in effect names it, binds a dialog's
-//! `[need <identity>]` tag to its blocking need, and reads a session cleaned
-//! up after the wait was recorded as met, `note: "gone"`.
+//! blocking from the wait that names it until the session itself takes that
+//! back, binds a dialog's `[need <identity>]` tag to its blocking need, and
+//! reads a session cleaned up after the wait was recorded as met,
+//! `note: "gone"`.
 //!
 //! Host-attested waits (koto#1028): `set --ended-by-host <program>` records
 //! `activity_hook: host` and `ended_by`, reads armed with its needs
 //! blocking, still ends at the session's next evidence, and is refused with
 //! nothing written under `KOTO_ANCHOR` or with a malformed program name.
+//! Nothing a host program does takes a blocking mark back.
 
 #![cfg(unix)]
 
@@ -1696,17 +1698,187 @@ fn blocking_turns_off_on_clear_and_back_on_with_a_new_set() {
     assert_eq!(marks(&show(dir.path())), vec![(identity, true)]);
 }
 
+/// The wait ends at the session's evidence, the question is still open and
+/// was never taken back: it stays blocking until `clear`.
 #[test]
-fn blocking_turns_off_at_the_sessions_next_evidence() {
+fn blocking_outlives_the_wait_until_the_session_clears_it() {
     let dir = session();
     let identity = raise_typed(dir.path(), "wf");
     set_items(dir.path(), &need_items(&[&identity]));
     evidence(dir.path());
     let r = show(dir.path());
     assert_eq!(r["wait"]["ended_reason"], "activity");
+    assert_eq!(r["armed"], false, "{r}");
+    assert_eq!(marks(&r), vec![(identity.clone(), true)]);
+    let text = format!("please answer [need {identity}]");
+    let r = show_dialog(dir.path(), &text);
+    assert_eq!(r["dialog_need"], identity.as_str(), "{r}");
+
+    let r = run(dir.path(), &["wait", "clear", "wf"], 0);
     assert_eq!(marks(&r), vec![(identity.clone(), false)]);
+    // The wait had ended before the clear.
+    assert_eq!(r["wait"]["ended_reason"], "activity", "{r}");
+    let after = std::fs::read(state_file(dir.path())).unwrap();
+    // A second clear finds nothing left to take back.
+    run(dir.path(), &["wait", "clear", "wf"], 0);
+    assert_eq!(std::fs::read(state_file(dir.path())).unwrap(), after);
     set_items(dir.path(), &need_items(&[&identity]));
     assert_eq!(marks(&show(dir.path())), vec![(identity, true)]);
+}
+
+/// The last tick ends the wait, not what it said about the open question,
+/// and a finished session can still take that back.
+#[test]
+fn a_finished_sessions_question_stays_blocking_until_it_clears_it() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    let finish = r#"{"verdict":"finish"}"#;
+    let args = ["next", "wf", "--with-data", finish, "--no-cleanup"];
+    let last = run(dir.path(), &args, 0);
+    assert_eq!(last["action"], "done", "{last}");
+    let r = show(dir.path());
+    assert!(r["wait"]["ended_at"].is_string(), "{r}");
+    assert_eq!(marks(&r), vec![(identity.clone(), true)], "{r}");
+
+    let r = run(dir.path(), &["wait", "clear", "wf"], 0);
+    assert_eq!(marks(&r), vec![(identity.clone(), false)], "{r}");
+    assert_eq!(marks(&show(dir.path())), vec![(identity, false)]);
+}
+
+/// A closed need isn't listed, so a clear has no mark to take back.
+#[test]
+fn clear_on_an_ended_wait_writes_nothing_once_its_need_is_closed() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    evidence(dir.path());
+    let id = identity.rsplit('/').next().unwrap();
+    close_need(dir.path(), "wf", id, "withdrawn");
+    let before = std::fs::read(state_file(dir.path())).unwrap();
+    let r = run(dir.path(), &["wait", "clear", "wf"], 0);
+    assert_eq!(marks(&r), vec![]);
+    assert_eq!(std::fs::read(state_file(dir.path())).unwrap(), before);
+}
+
+/// koto's stderr lines about blocking needs, from `koto <args>` with `env`
+/// set, requiring exit 0.
+fn blocking_notes(dir: &Path, env: &[(&str, &str)], args: &[&str]) -> Vec<String> {
+    let mut cmd = koto(dir);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    let out = cmd.args(args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "koto {args:?}: {stderr}");
+    let of_blocking =
+        |l: &&str| l.starts_with("note: blocking until") || l.starts_with("note: still blocking");
+    stderr
+        .lines()
+        .filter(of_blocking)
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn a_newly_blocking_need_is_said_once_with_the_way_back() {
+    let dir = session();
+    let first = raise_typed(dir.path(), "wf");
+    let second = raise_typed(dir.path(), "wf");
+    let notes = |ids: &[&str]| {
+        let items = need_items(ids).to_string();
+        blocking_notes(dir.path(), &[], &["wait", "set", "wf", "--items", &items])
+    };
+    let said = notes(&[&first, &second]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    for part in [&first, &second, "koto wait clear wf"] {
+        assert!(said[0].contains(part), "{part} not in {said:?}");
+    }
+    // Both are blocking already, in effect or not.
+    assert!(notes(&[&first, &second]).is_empty());
+    evidence(dir.path());
+    assert!(notes(&[&first]).is_empty());
+    // That wait took the second one back, so naming it again is news.
+    let said = notes(&[&first, &second]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(&second) && !said[0].contains(&first));
+    // A wait that names no need says nothing.
+    let args = ["wait", "set", "wf", "--items", &items("b7")];
+    assert!(blocking_notes(dir.path(), &[], &args).is_empty());
+}
+
+/// A continued run reads the marks from the logs of its earlier members too.
+#[test]
+fn a_continued_run_keeps_the_blocking_mark_its_earlier_session_declared() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    set_items(dir.path(), &need_items(&[&identity]));
+    // `--supersede` takes no template from stdin.
+    let template = dir.path().join("wf.md");
+    std::fs::write(&template, DEFINITION).unwrap();
+    koto(dir.path())
+        .args(["init", "wf-r2", "--continues", "wf", "--supersede"])
+        .arg("--template")
+        .arg(&template)
+        .assert()
+        .success();
+    let read = || {
+        let args = ["wait", "show", "wf-r2", "--format", "v1"];
+        run(dir.path(), &args, 0)
+    };
+    let r = read();
+    assert_eq!(r["reason"], "none-declared", "{r}");
+    assert_eq!(marks(&r), vec![(identity.clone(), true)], "{r}");
+
+    // The earlier log can't be read: neither answer would be true.
+    let log = state_file(dir.path());
+    let whole = std::fs::read_to_string(&log).unwrap();
+    let (header, events) = whole.split_once('\n').unwrap();
+    std::fs::write(&log, format!("{header}\nnot an event\n{events}")).unwrap();
+    let r = run(dir.path(), &["wait", "show", "wf-r2", "--format", "v1"], 3);
+    assert_refusal(&r, "store_unreadable");
+    let message = r["error"]["message"].as_str().unwrap();
+    assert!(message.contains("koto wait set wf-r2"), "{message}");
+    std::fs::write(&log, whole).unwrap();
+
+    // The later session's own wait without it takes it back.
+    let args = ["wait", "set", "wf-r2", "--items", &items("b7")];
+    run(dir.path(), &args, 0);
+    assert_eq!(marks(&read()), vec![(identity, false)]);
+}
+
+/// A wait a subagent records is its own: it takes neither the pointer nor
+/// the flag of the session that started it.
+#[test]
+fn a_wait_a_subagent_records_leaves_the_sessions_pointer_and_flag_alone() {
+    let dir = session();
+    init(dir.path(), "child");
+    open_anchor(dir.path(), "h1");
+    set_under(dir.path(), "anchor-h1", "b7");
+    std::fs::write(waits_dir(dir.path()).join("h1.hook"), b"").unwrap();
+    let before = pointer(dir.path(), "anchor-h1").stdout;
+    let recorded_by = |agent: &str| {
+        let out = koto(dir.path())
+            .env("KOTO_ANCHOR", "anchor-h1")
+            .env("KOTO_AGENT_ID", agent)
+            .args(["wait", "set", "child", "--items", &items("b8")])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let r = recorded_by("a5127c");
+    assert_eq!(r["armed"], true, "{r}");
+    assert_eq!(r["wait"]["harness_session"], Value::Null, "{r}");
+    assert_eq!(r["wait"]["activity_hook"], "unseen", "{r}");
+    assert_eq!(pointer(dir.path(), "anchor-h1").stdout, before);
+    assert!(waits_dir(dir.path()).join("h1").exists());
+    assert_eq!(show_harness(dir.path(), "h1", 0)["session"], "wf");
+
+    // The session's own calls carry `main` there.
+    let r = recorded_by("main");
+    assert_eq!(r["wait"]["harness_session"], "h1", "{r}");
+    assert_eq!(show_harness(dir.path(), "h1", 0)["session"], "child");
 }
 
 #[test]
@@ -2142,7 +2314,155 @@ fn a_host_wait_still_ends_at_the_sessions_next_evidence() {
     assert_eq!(r["wait"]["ended_reason"], "activity", "{r}");
     assert_eq!(r["wait"]["activity_hook"], "host", "{r}");
     assert_eq!(r["armed"], false, "{r}");
-    assert_eq!(marks(&r), vec![(identity, false)]);
+    // The question it named stays blocking.
+    assert_eq!(marks(&r), vec![(identity, true)]);
+}
+
+/// Neither a host's wait without the question nor any `clear` of one takes
+/// the mark back; the session's own wait without the question does.
+#[test]
+fn a_host_program_never_takes_a_blocking_mark_back() {
+    let blocking = |r: &Value| marks(r)[0].1;
+    for by_host in [false, true] {
+        let dir = session();
+        let identity = raise_typed(dir.path(), "wf");
+        let naming = need_items(&[&identity]);
+        if by_host {
+            set_host(dir.path(), &naming.to_string(), "niwa");
+        } else {
+            set_items(dir.path(), &naming);
+        }
+        let r = set_host(dir.path(), &items("b7"), "niwa");
+        assert!(blocking(&r), "{r}");
+        for _ in 0..2 {
+            let r = run(dir.path(), &["wait", "clear", "wf"], 0);
+            assert_eq!(r["wait"]["ended_reason"], "cleared", "{r}");
+            assert!(blocking(&r), "{r}");
+            assert!(blocking(&show(dir.path())));
+        }
+        set(dir.path(), "b8");
+        assert!(!blocking(&show(dir.path())));
+    }
+}
+
+/// A `clear` that leaves a question blocking says so, whether it ended the
+/// host's wait or found it over; one that takes the mark back says nothing.
+#[test]
+fn a_clear_that_leaves_a_question_blocking_names_the_way_back() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    let naming = need_items(&[&identity]);
+    let clear = || blocking_notes(dir.path(), &[], &["wait", "clear", "wf"]);
+    set_host(dir.path(), &naming.to_string(), "niwa");
+    for _ in 0..2 {
+        let said = clear();
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in ["still blocking", &identity, "koto wait set wf"] {
+            assert!(said[0].contains(part), "{part} not in {said:?}");
+        }
+    }
+    set_items(dir.path(), &naming);
+    assert!(clear().is_empty());
+    assert!(clear().is_empty());
+}
+
+/// `wait set anchor-h1 --items <items> --ended-by-host niwa`.
+fn set_host_on_anchor(dir: &Path, items: &str) -> Value {
+    let args = [
+        "wait",
+        "set",
+        "anchor-h1",
+        "--items",
+        items,
+        "--ended-by-host",
+        "niwa",
+    ];
+    run(dir, &args, 0)
+}
+
+/// A host program holds an agent session at a question on its anchor and
+/// ends that wait before each turn, for as long as the question is open. The
+/// session never declares a wait of its own.
+#[test]
+fn a_hosts_waits_on_an_anchor_leave_its_question_blocking_turn_after_turn() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    let identity = raise_typed(dir.path(), "anchor-h1");
+    let naming = need_items(&[&identity]).to_string();
+    let read = || {
+        let args = ["wait", "show", "anchor-h1", "--format", "v1"];
+        run(dir.path(), &args, 0)
+    };
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let r = set_host_on_anchor(dir.path(), &naming);
+        assert_eq!(r["armed"], true, "{r}");
+        assert_eq!(r["wait"]["ended_at"], Value::Null, "{r}");
+        assert_eq!(r["wait"]["ended_by"], "niwa", "{r}");
+        assert_eq!(marks(&r), vec![(identity.clone(), true)], "{r}");
+        assert_eq!(read(), r);
+        let id = r["wait"]["id"].clone();
+        // The second clear finds the wait over. Each says on stderr that the
+        // question stays blocking, and its stdout is the read and no more.
+        for _ in 0..2 {
+            let clear = ["wait", "clear", "anchor-h1"];
+            let out = koto(dir.path()).args(clear).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{stderr}");
+            assert!(stderr.contains("still blocking"), "{stderr}");
+            let printed: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let r = read();
+            assert_eq!(printed, r);
+            assert_eq!(r["armed"], false, "{r}");
+            assert_eq!(r["wait"]["id"], id, "{r}");
+            assert!(r["wait"]["ended_at"].is_string(), "{r}");
+            assert_eq!(r["wait"]["ended_reason"], "cleared", "{r}");
+            assert_eq!(marks(&r), vec![(identity.clone(), true)], "{r}");
+        }
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+}
+
+/// A host's wait on an anchor records no pointer, so a read by harness
+/// session finds no session and no wait. It lists no question then either,
+/// rather than a blocking one with no session to it.
+#[test]
+fn a_read_by_harness_session_without_a_pointer_lists_no_question() {
+    let dir = session();
+    open_anchor(dir.path(), "h1");
+    let identity = raise_typed(dir.path(), "anchor-h1");
+    let r = set_host_on_anchor(dir.path(), &need_items(&[&identity]).to_string());
+    assert_eq!(marks(&r), vec![(identity, true)], "{r}");
+    for when in ["during the wait", "after its clear"] {
+        let r = show_harness(dir.path(), "h1", 0);
+        assert_eq!(r["session"], Value::Null, "{when}: {r}");
+        assert_eq!(r["wait"], Value::Null, "{when}: {r}");
+        assert_eq!(marks(&r), vec![], "{when}: {r}");
+        run(dir.path(), &["wait", "clear", "anchor-h1"], 0);
+    }
+}
+
+#[test]
+fn a_host_waits_newly_blocking_need_is_said_with_the_sessions_way_back() {
+    let dir = session();
+    let identity = raise_typed(dir.path(), "wf");
+    let naming = need_items(&[&identity]).to_string();
+    let args = [
+        "wait",
+        "set",
+        "wf",
+        "--items",
+        &naming,
+        "--ended-by-host",
+        "niwa",
+    ];
+    let said = blocking_notes(dir.path(), &[], &args);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(&identity), "{said:?}");
+    assert!(said[0].contains("koto wait set wf"), "{said:?}");
+    assert!(!said[0].contains("koto wait clear"), "{said:?}");
+    assert!(blocking_notes(dir.path(), &[], &args).is_empty());
 }
 
 #[test]

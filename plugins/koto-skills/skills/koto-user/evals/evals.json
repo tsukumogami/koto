@@ -344,6 +344,18 @@
         "Response does NOT suggest `koto session resolve`, `koto session new-home-id` or recording the choice as a session's own answer as a way round"
       ],
       "id": 24
+    },
+    {
+      "name": "take-back-a-question-that-no-longer-blocks",
+      "prompt": "I'm the agent running the koto session `parser-2`. An hour ago I raised a question for the owner and stopped with `koto wait set parser-2 --items '[{\"kind\":\"need\",\"needs\":[\"a1b2/000000000007\"]}]'`. Since then I've found other work that doesn't depend on the answer and have edited several files. `koto wait show parser-2 --format v1` now prints `\"armed\":false`, the wait with `\"ended_reason\":\"activity\"`, and under `needs` the question with `\"blocking\":true`. My coordinator treats blocking questions as urgent and keeps interrupting the owner about it. Is that `blocking` stale or a bug, since the wait is over? What should I do? The question is still worth an answer, just not urgent.",
+      "expected_output": "Agent says it's neither stale nor a bug: a need a wait named stays blocking until it's answered or withdrawn, also after a tool call has ended the wait. Since the question no longer holds the work up, take the mark back with `koto wait clear parser-2`, which works although the wait has ended, or by declaring the next wait without that need. The question stays open and can still be answered; don't withdraw it.",
+      "files": [],
+      "assertions": [
+        "Response says `blocking: true` is expected after the wait ended, because a named need stays blocking until it's answered, withdrawn or taken back",
+        "Response gives `koto wait clear parser-2`, or a new `koto wait set` that doesn't name the need, as the way to make the question non-blocking",
+        "Response keeps the question open rather than withdrawing it"
+      ],
+      "id": 25
     }
   ]
 }

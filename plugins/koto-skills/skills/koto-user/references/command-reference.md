@@ -470,7 +470,9 @@ What a stopped session is waiting for, and whether something is armed to wake it
 
 `--ended-by-host <program>` is for a host program that starts and resumes a session running no koto hook and promises to end its wait (`clear` or a new `set`) before it sends the session back to work. The record carries `activity_hook: host` and `ended_by: <program>`, and readers trust it as they do `seen`. `<program>` is 1 to 64 ASCII letters, digits, `.`, `_` or `-` (else `invalid_ended_by`). It is refused whenever `KOTO_ANCHOR` is set (`ended_by_host_under_anchor`). Both refusals exit 2 and write nothing.
 
-**`clear`** ends the wait in effect with `cleared`. With none in effect it writes nothing and exits 0.
+A need the wait names in a `need` item reads `blocking: true` from then on, also after the wait has ended, until it's answered or withdrawn or the session takes that back: with a `set` that doesn't name it, or with `clear`. A need that newly becomes blocking is named in one line on stderr. A host program's `set` and `clear` never take the mark back, and a need its wait named is taken back only by the session's own `set`; a program that leaves out `--ended-by-host` counts as the session. A `set` a subagent runs under its parent's `KOTO_ANCHOR` reads `activity_hook: unseen` and leaves the parent's `--harness-session` read as it was.
+
+**`clear`** ends the wait in effect with `cleared`, and the open needs the session's own wait named stop reading as blocking. When the wait is over already and such a need is still marked, it writes the event for the mark alone; the read keeps the wait's first end. Otherwise it writes nothing. A need that stays blocking because of a host program's wait is named in one line on stderr, with the `set` that takes it back. It exits 0 either way.
 
 **`show`** prints the read. `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on its root anchor; a root anchor with no pointer reads `none-declared` with `session: null`. `--dialog-text` adds `dialog_need`, the blocking need whose `[need <identity>]` tag the text carries, or `null`; over 64 KiB it exits 2 with `invalid_dialog_text`, and the text is never echoed.
 
@@ -482,7 +484,7 @@ What a stopped session is waiting for, and whether something is armed to wake it
 | 0 | `{"v":1,"written":"recorded"\|"ended","error":{"code":"store_unreadable",...}}` | `set` or `clear` wrote, and only the read after the write failed. Don't run it again; `koto wait show` once the store answers. |
 | 1 | `unknown_session`, `no_anchor` | No session by that name, or no anchor for that harness id. |
 | 2 | `invalid_items`, `invalid_dialog_text`, `invalid_ended_by`, `ended_by_host_under_anchor` | Caller error; nothing written. |
-| 3 | `store_unreadable` | The log or the store couldn't be read. |
+| 3 | `store_unreadable` | The log or the store couldn't be read, or koto can't tell whether an open need is blocking, which the session settles with a new `koto wait set`. |
 | 3 | `write_failed` | `set` or `clear` couldn't append; nothing landed. |
 
 A reader treats any error object, any non-zero exit and any `v` it doesn't know as "can't tell", never as "unarmed" or "no blocking need".

@@ -25,9 +25,10 @@ rationale: |
   backward compatibility with no new store. Deriving activity ends from the
   log avoids touching every write path. A flag file keeps the hook's common
   path to one file test, and the pointer keeps lookup off a scan. Only inert
-  koto calls and the question tool are exempt from ending a wait, which keeps
-  question dialogs from flipping a need to non-blocking without letting a
-  working session read as blocked.
+  koto calls, the question tool and a subagent's calls are exempt from ending a
+  wait, so a session that works doesn't read as stopped. A need a wait named
+  stays blocking after the wait's end, until the session takes that back: the
+  end says that somebody made a call, not that the question was answered.
 upstream: docs/prds/PRD-declared-waits.md
 decision_provenance: inline-resolved
 ---
@@ -230,7 +231,8 @@ records the wait and writes neither the pointer nor the flag.
 
 Recording also creates the flag file `<koto home>/waits/<harness id>`, which
 means "a wait this harness session recorded may be in effect". The plugin's
-PreToolUse hook runs on every tool call and does one `[ -e ]` test on it.
+PreToolUse hook runs on every tool call, reads its input with `cat`, and does
+one `[ -e ]` test on the flag.
 When the file is absent, the hook does nothing more. When it is present and
 the call is not exempt (Decision 6), the hook runs
 `koto wait touch --harness-session <id>`. That command follows the pointer,
@@ -499,12 +501,14 @@ Resolved inline.
 R19 ends a wait at the session's first action after recording it. A session
 that declared a wait and then keeps reading, editing or writing files is
 plainly working, so any tool call has to count, or the session reads armed
-while it works: a false armed stop. Two exceptions matter to a watcher that
-decides whether a question dialog standing in a session may stand, which it
-does by reading the blocking mark. If opening the dialog ended the wait, the
-need would turn non-blocking at the moment the watcher reads it. And the
-watcher has to tell "this dialog asks the blocking need" from "an unrelated
-question while a blocking need exists".
+while it works: a false armed stop. Three exceptions matter. A subagent's
+call is not the session's: the session may have stopped to wait for that very
+work, or for an answer beside it. And two concern a watcher that decides
+whether a question dialog standing in a session may stand, which it does by
+reading the blocking mark. If opening the dialog ended the wait, the session
+would read as unarmed at the moment the watcher reads it. And the watcher has
+to tell "this dialog asks the blocking need" from "an unrelated question while
+a blocking need exists".
 
 Key assumptions:
 
@@ -514,7 +518,7 @@ Key assumptions:
 - Readers that act on dialogs can read a dialog's text.
 - An untagged dialog reads as unrelated, which fails closed.
 
-#### Chosen: every tool call ends the wait except two; a tag binds a dialog to its need
+#### Chosen: every tool call ends the wait except three; a tag binds a dialog to its need
 
 The plugin's PreToolUse hook matches every tool. When the flag file says a
 wait may be in effect, a call ends it (`koto wait touch`) unless it is one of
@@ -534,10 +538,15 @@ these:
    actions. Not exempting it costs nothing: a staying tick in a marked
    state records the wait again (Decision 3). `koto status x && make` and
    `PATH=/tmp koto status x` are not exempt;
-2. the harness's question tool.
+2. the harness's question tool;
+3. any call a subagent makes. The harness puts `agent_id` at the top level of
+   such a call's payload and leaves it out of the session's own. The hook asks
+   `jq`, and only when the flag is there and the payload holds that text at
+   all. Without `jq`, or with a payload `jq` can't read, the call counts as the
+   session's.
 
 A call that waits on the person for a need named in the wait is covered by
-these two, so it needs no exemption of its own. While a dialog is open, the
+the first two, so it needs no exemption of its own. While a dialog is open, the
 dialog is the call. A wait on the person through koto (reading or waiting
 on the answer) is a koto call. Shirabe's question paths run their own shell
 steps (`shirabe question render`, `raise`, `answer`) either before the wait
@@ -571,9 +580,43 @@ read that read `blocking: true` are matched. A tag copied from another
 session's need, or from one of this session's non-blocking needs, gives
 `null`: the dialog is an unrelated question.
 
+**What takes a blocking mark back
+([koto#1451](https://github.com/tsukumogami/koto/issues/1451)).** The read
+derives the marks from every wait in the run's logs, not from the last one
+alone (`Marks` in the reader crate). A need is blocking from the wait that
+names it on. Three things take that back:
+
+- a wait the session itself declares without the need. It replaces what all
+  earlier waits named;
+- a clear that ends a wait of the session's own. It leaves alone what a host
+  program's wait named;
+- leaving the state whose marker named it, for that naming only.
+
+Every other end leaves the marks alone. A wait is the session's own when its
+`activity_hook` is `seen` or `unseen`. One recorded with `host`, or with no
+value or one the reader doesn't know, only ever adds marks. `wait_ended` names
+nobody, so a clear counts as the act of whoever recorded the wait it ends. That
+has two limits: a host program that clears a wait the session recorded itself
+takes its marks back, and a session's clear after a host's wait takes nothing
+back, where its own `set` does.
+
+A clear for a wait that is over appends `wait_ended{cleared}` once more, and
+only when an open need is still marked. The read takes the first end of a wait,
+so older readers see no difference. Where a wait event or an earlier log of the
+run can't be read, and that decides a mark, the read refuses with
+`store_unreadable`. The session's next own `set` settles it. A log from an
+earlier member of the run that isn't on this machine isn't noticed, because the
+run ends there for koto, and that member's needs aren't listed either.
+
+A wait a subagent records under its parent's `KOTO_ANCHOR` carries no harness
+session and reads `unseen`, so it takes neither the pointer nor the flag of the
+parent's wait. koto knows it by `KOTO_AGENT_ID`, which the plugin's hook sets.
+
 Tests pin these cases:
 
 - an Edit or a Read call after a declared wait ends it;
+- a subagent's call leaves it standing, and a named need stays blocking after
+  that call and after the session's next own one;
 - a question-tool call leaves it standing;
 - an inert koto call leaves it standing; `koto status x && make`, `PATH=/tmp koto status x` and `koto next x` end it;
 - `KOTO_WAIT_KEEP=1 make` ends it;
@@ -624,10 +667,11 @@ The pieces fit together in three places. The activity allowlist excludes
 `koto/` context keys: the pointer and the `waited-by` links are context writes
 that would otherwise end the waits they belong to. Cross-validation found
 that conflict between Decisions 1, 2 and 5, and it is resolved here. The
-hook runs on every tool call, but on the common path it only tests the flag
-(Decision 2), which keeps R30's cost bound. Its two exemptions (Decision 6),
-inert koto calls and the question tool, keep a question dialog and a wait on
-the person from ending the wait that makes a need blocking. And re-recording on staying ticks
+hook runs on every tool call, but on the common path it only reads its input
+and tests the flag (Decision 2), which keeps R30's cost bound. Its exemptions
+(Decision 6), inert koto calls, the question tool and a subagent's calls, keep
+a wait in effect while a question dialog is open, while the session waits on
+the person, and while its subagents work. And re-recording on staying ticks
 (Decision 3) is the counterpart of deriving activity (Decision 1): the tick
 that ends a wait as activity is the same tick that puts it back.
 
@@ -682,8 +726,9 @@ needs, into the JSON a person or a program reads.
 - **Plugin hook**: a new `plugins/koto-skills/hooks/pre-tool-use-wait.sh`,
   registered in the plugin's hooks file for every tool (no matcher). The
   existing Bash-matched `pre-tool-use-agent.sh` stays as it is. The new
-  script reads `session_id` from the stdin payload with shell builtins (a
-  pattern match on the JSON text, no `jq` and no other process), checks it
+  script reads the payload from standard input with `cat`, since bash can't
+  open a socket as `/dev/stdin` on Linux. It takes `session_id` from it with
+  shell builtins (a pattern match on the JSON text), and checks it
   matches `^[A-Za-z0-9_-]{1,128}$` (exiting otherwise). On a shell call
   whose command's first word is `koto`, it writes the stamp
   `$KOTO_HOME/waits/$session_id.hook` (never through a symlink planted at
@@ -691,7 +736,9 @@ needs, into the JSON a person or a program reads.
   (Decision 2, hook presence). On any other call it
   does `[ -e "$KOTO_HOME/waits/$session_id" ]`
   and exits when the flag is absent. When it is present, it exits without
-  touching for the two exemptions:
+  touching for the three exemptions:
+  - a subagent's call, which has `agent_id` in its payload; `jq` looks for it,
+    only when the flag is there and the payload holds that text;
   - the question tool, named by its harness tool name in this script only;
   - a shell call that is a single inert koto command (Decision 6's rule, which is
     stricter than the existing first-command classifier and lives in its own
@@ -708,7 +755,7 @@ needs, into the JSON a person or a program reads.
 
 ```text
 koto wait set <session> --items '<json>'     exit 0 | 2 (refused: kind, target, other session)
-koto wait clear <session>                    exit 0 (idempotent)
+koto wait clear <session>                    exit 0 (idempotent) | 3 (write_failed)
 koto wait show <session> [--format v1] [--dialog-text <text|@file>]
                                              exit 0 | 1 (unknown_session) | 3 (store_unreadable)
 koto wait show --harness-session <id> [--format v1] [--dialog-text <text|@file>]
@@ -774,8 +821,12 @@ The blocking need path:
    `[need <N>]`. The question tool is exempt, so the wait stands. A watcher
    that sees the dialog runs `koto wait show worker --dialog-text <text>` and
    gets `dialog_need: "<N>"`, so it knows this dialog is the blocking need.
-4. The owner answers. `ring_asker` rings the worker. The worker's next tool
-   call that isn't exempt ends the wait.
+4. The owner answers, which closes N, so the read no longer lists it.
+   `ring_asker` rings the worker. The worker's next tool call that isn't exempt
+   ends the wait.
+
+Had the worker made such a call before the answer, the wait would be over, with
+`armed: false`, and N would still read `blocking: true`.
 
 ## Implementation Approach
 
@@ -948,15 +999,19 @@ a broken store can't make every later call start koto. Appends go through
 the backend's existing per-session append path, so a racing `touch` can't
 corrupt the log.
 
-Subagent calls share their parent's harness session id. They end the
-parent's wait, which is right: a session running subagents is working.
+Subagent calls share their parent's harness session id. The hook tells them
+apart by the `agent_id` in the payload and leaves the parent's wait alone
+(Decision 6). The field is the harness's own: if a later harness drops or
+renames it, a subagent's call ends the wait again, and the blocking marks
+still hold.
 
 **A record sessions write about themselves.** A wait is the session's own
 claim, so a session could misstate it. The design closes the cheap way to
 keep a wait standing while working:
 
-- Only two kinds of call are exempt from ending a wait: a single inert koto
-  command, and the harness's question tool.
+- Only two kinds of the session's own calls are exempt from ending a wait: a
+  single inert koto command, and the harness's question tool. A session whose
+  subagents work reads as waiting, which it may well be.
 - A command counts as inert only if all of these hold:
   - its verb is on an allowlist of koto verbs that run nothing (the
     `koto wait` verbs, `koto status`, context reads, and read-only
@@ -1008,20 +1063,25 @@ koto-user skill tells agents to keep secrets out of event descriptions.
   gain steps, and both are inside the engine.
 - Templates without the marker don't change, and older koto reads the new
   logs.
-- The hook's cost when no wait is in effect is one `[ -e ]` test.
+- The hook's cost when no wait is in effect is one `cat` process, which reads
+  the payload, and one `[ -e ]` test.
 
 ### Negative
 
 - The activity allowlist is a list someone has to maintain. A new verb that
   writes an event outside it won't end waits until the event is added.
 - The plugin now starts a small shell script on every tool call, not only on
-  Bash calls. With no wait in effect the script does one file test and exits.
+  Bash calls. With no wait in effect the script reads its input, does one file
+  test and exits. It has no time limit of its own: input that never ends
+  holds the call until the `timeout` in the plugin's `hooks.json`.
 - A harness whose hooks see only shell calls ends waits at the next turn,
   not the next tool call, once a plugin for it exists.
 - Anything that asks the person has to declare the wait after its own shell
   steps and right before the dialog. A shell step run between the
-  declaration and the dialog ends the wait early, and the need reads
-  non-blocking while its dialog is open.
+  declaration and the dialog ends the wait early: the need still reads
+  blocking while its dialog is open, but the session reads unarmed.
+- A need stays blocking until the session takes that back, so one the session
+  moved past without a word reads blocking for too long.
 - The flag file is local. On a cloud store with sessions on several
   machines, the hook path fires only on the machine that recorded the wait.
 - `dialog_tag` works only if agents put the tag in the dialog. A dialog

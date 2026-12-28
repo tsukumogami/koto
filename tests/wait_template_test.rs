@@ -12,6 +12,8 @@
 
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[path = "support/wait_store.rs"]
+mod wait_store;
 
 use assert_cmd::Command;
 use assert_fs::TempDir;
@@ -435,6 +437,60 @@ fn an_unset_context_key_records_nothing_and_says_why() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("task.id"), "{stderr}");
     assert!(of_type(&lines(dir.path()), "wait_recorded").is_empty());
+}
+
+/// A question the marker names reads blocking while the session is in the
+/// state, through a tick that ends and records the wait again, and no longer
+/// once it leaves. Only the tick that enters the state says so on stderr.
+#[test]
+fn a_question_the_marker_names_blocks_until_the_state_is_left() {
+    let store = wait_store::Store::new();
+    let definition = DEFINITION.replace(
+        "      - kind: task\n        task: \"context:task.id\"\n",
+        "      - kind: need\n        needs: [\"context:need.id\"]\n",
+    );
+    assert!(definition.contains("kind: need"));
+    let koto = |args: &[&str], input: &str| {
+        Command::from_std(store.koto())
+            .args(args)
+            .write_stdin(input)
+            .assert()
+            .success();
+    };
+    let pr = format!("PR_URL={PR}");
+    koto(&["init", "wf", "--from-stdin", "--var", &pr], &definition);
+    let identity = store.raise_typed("wf");
+    koto(&["context", "add", "wf", "need.id"], &identity);
+
+    let tick = |args: &[&str]| {
+        let out = store
+            .koto()
+            .args(["next", "wf"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        let notes = stderr
+            .lines()
+            .filter(|l| l.starts_with("note: blocking until") && l.contains(&identity));
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (r["state"].clone(), notes.count())
+    };
+    let blocking = || store.show("wf")["needs"][0]["blocking"].clone();
+
+    assert_eq!(blocking(), false);
+    let entered = tick(&["--with-data", r#"{"go":"wait"}"#]);
+    assert_eq!(entered, (json!("await_ci"), 1));
+    assert_eq!(blocking(), true);
+    let stayed = tick(&["--with-data", r#"{"verdict":"again"}"#]);
+    assert_eq!(stayed, (json!("await_ci"), 0));
+    assert_eq!(blocking(), true);
+    assert_eq!(tick(&[]), (json!("await_ci"), 0));
+
+    std::fs::write(store.root.join("ready.flag"), "").unwrap();
+    assert_eq!(tick(&[]), (json!("other"), 0));
+    assert_eq!(blocking(), false);
 }
 
 // ===== Harness session: pointer and flag =====

@@ -212,12 +212,18 @@ wait by that id, so that I don't have to know which koto session it drives.
 
 **Typed needs: blocking and non-blocking**
 
-- **R10. Blocking is read from the wait.** An open need is blocking when the
-  wait in effect on the session that raised it names it in a `need` item, and
-  non-blocking otherwise. No separate mark is stored.
+- **R10. Blocking is read from the waits.** An open need is blocking once a
+  wait on the session that raised it named it in a `need` item, until the
+  session takes that back (R11). No separate mark is stored: the read derives
+  it from the recorded waits and their ends.
 - **R11. Moving between the two.** Declaring a wait that names a need the
-  session raised earlier makes that need blocking from that point. A wait that
-  stops naming it, or the wait's end, makes it non-blocking again.
+  session raised earlier makes that need blocking from that point. These make
+  it non-blocking again: a later wait the session itself declares without the
+  need; the session clearing a wait of its own; and, for a need a template
+  state's marker named, leaving that state. The wait's end alone does not,
+  whatever its reason. Nothing a host program records or clears does either.
+  When koto can't tell whether an open need is blocking, the read says so
+  instead of guessing.
 - **R12. Needs in the read.** The read of a session lists every open typed need
   it raised, each with its identity, its need kind, and its blocking mark.
 
@@ -256,7 +262,9 @@ wait by that id, so that I don't have to know which koto session it drives.
     (so a declaration, a clear, and a tick that records under R15 aren't
     actions), or
   - a tool call by the harness session, observed by the koto plugin's hooks,
-    that doesn't run koto. koto commands are judged by the first rule only.
+    that doesn't run koto. koto commands are judged by the first rule only. A
+    tool call a subagent of that session makes is not an action of the session:
+    it may be waiting for just that work.
 
   Read-only koto commands, including the read in R22, are not actions.
 - **R20. Turns that act on nothing.** A turn in which the session makes no tool
@@ -306,7 +314,8 @@ wait by that id, so that I don't have to know which koto session it drives.
   in effect. The event log's schema version stays at its current value, and the
   previous koto release reads a log holding wait records without error.
 - **R30. Cheap on every tool call.** When the session has no wait in effect, the
-  plugin hook adds at most one file-system call to each tool call.
+  plugin hook adds at most one file-system call to each tool call, and starts
+  one short process to read its input.
 - **R31. Skills.** The koto-user, koto-author and koto-adhoc skills document
   declaring, clearing and reading a wait, the template marker, and that a
   declaration must be the session's last act before it stops.
@@ -357,6 +366,13 @@ Blocking needs and next instruction
       read lists A and B with identity and need kind, B blocking and A
       non-blocking. Declaring a wait on A and B makes A blocking too. Clearing
       the wait makes both non-blocking. (R10, R11, R12)
+- [ ] A session declares a wait on an open need. After a subagent's tool call
+      the read shows the wait in effect; after a tool call of the session's own
+      it shows the wait over with reason `activity`. The need reads blocking
+      after both. (R10, R11, R19)
+- [ ] A host program ends its wait on a need, or records one that doesn't name
+      it: the need stays blocking. The session's own wait without it makes it
+      non-blocking. (R11)
 - [ ] A `next-instruction` wait reads as that value with `met: unknown`, armed
       with reason `owner`. After it, the owner's `decisions open --person` list,
       the run's person count, and the session's decisions are unchanged, and a
@@ -450,14 +466,22 @@ The read
   reader that can (niwa sees the harness's in-flight tasks) can cross-check.
 - R19's tool-call path needs the koto plugin's hooks in the harness session. A
   session without them ends its wait only by a koto write, so one that goes
-  back to work without touching koto keeps reading as waiting, and its named
-  needs as blocking. R32 makes that case visible as `activity_hook: unseen`.
-  What stays hidden is a hook that is installed and fired when the wait was
-  recorded, then starts failing mid-session: the wait reads `seen` and keeps
-  reading as waiting. koto can't detect that cheaply, and nothing expires it.
+  back to work without touching koto keeps reading as waiting. R32 makes that
+  case visible as `activity_hook: unseen`. What stays hidden is a hook that is
+  installed and fired when the wait was recorded, then starts failing
+  mid-session: the wait reads `seen` and keeps reading as waiting. koto can't
+  detect that cheaply, and nothing expires it.
 - A session that declares its wait and then makes another non-koto tool call
   before its turn ends has ended that wait by R19, and reads as unarmed.
   Declaring must be the last act of the turn (R31).
+- A session that found other work while its question is open has to say so, by
+  clearing its wait or declaring one without the need. Until then the need
+  reads blocking although the session works.
+- Leaving a marked state takes back what its marker named, although the need may
+  still be open. A session that goes on being held up by it declares a wait.
+- A subagent can still end or replace the wait of the session that started it by
+  running `koto wait set` or `koto wait clear` on that session's name, or by
+  writing to its log.
 - Armed means at least one unmet item has a signal. A session woken by one item
   while another is still unmet has to declare again before it stops.
 - `next-instruction` ends by R19 like any other wait: koto doesn't tell the
@@ -466,13 +490,22 @@ The read
 
 ## Decisions and Trade-offs
 
-**Blocking is read from the wait, not stored on the need.** A stored mark on
+**Blocking is read from the waits, not stored on the need.** A stored mark on
 each need would be a second record of the same fact, written by a different
 command, and the two could disagree after a crash between the writes. Reading
-it from the wait in effect keeps one source and makes the move between blocking
+it from the recorded waits keeps one source and makes the move between blocking
 and non-blocking a side effect of declaring a wait, which the session does
 anyway when it stops. The cost is that a reader of a need has to read the
-raiser's wait too; R12 puts both in one read.
+raiser's waits too; R12 puts both in one read.
+
+**A wait's end leaves its needs blocking.** At first a need was blocking only
+while the wait in effect named it
+([koto#1451](https://github.com/tsukumogami/koto/issues/1451)). But a wait ends
+at the next tool call, whoever makes it, and the question is as open after that
+call as before. A reader then took a session held up by its question for one
+that isn't. So only the session itself takes the mark back. The cost is a need
+that reads blocking for too long when a session moves on without saying so.
+That errs to the side of a question the owner looks at too early.
 
 **koto doesn't check pull request or CI waits as met.** The alternatives were
 koto polling the CI provider on reads, or a koto-side watcher. Either puts a

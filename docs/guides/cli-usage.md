@@ -735,15 +735,19 @@ A `signal` says what will wake the session: `{"kind":"task","id":...}`, `{"kind"
 
 A wait in effect is ended first with `wait_ended{replaced}`. Under `KOTO_ANCHOR`, the record carries the harness session's id, and koto writes `koto/wait/pointer` on the root anchor and the flag file `<koto home>/waits/<id>` that the koto plugin's tool-call hook tests. A `session` item writes `koto/links/waited-by/<name>` on each named session; that session's terminal tick rings the waiter's wake file while the waiter's wait in effect still names it. Retention ignores those links: waiting on a session doesn't keep it.
 
-**Declare last.** The plugin's tool-call hook ends the wait (`activity`) on the session's next tool call, unless that call is a single inert koto command (`koto wait`, `koto status`, `koto context get`/`exists`/`list`, the `koto decisions` and `koto session` reads) or the harness's question tool. So an agent runs `koto wait set` as the last command before it stops. A session's own koto writes (evidence, a transition, a context write outside `koto/`) end the wait too, with nothing extra written: the read derives the end from the log.
+**Declare last.** The plugin's tool-call hook ends the wait (`activity`) on the session's next tool call, unless that call is a single inert koto command (`koto wait`, `koto status`, `koto context get`/`exists`/`list`, the `koto decisions` and `koto session` reads) or the harness's question tool. A tool call made by a subagent doesn't end the wait either: the session that started it may be waiting for just that work. The hook knows such a call by the `agent_id` in the harness's payload and needs `jq` to look; without `jq` the call ends the wait. So an agent runs `koto wait set` as the last command before it stops, and as a command of its own: in `cd <dir> && koto wait set …` the hook doesn't see a koto command, and the wait can read `activity_hook: unseen`. A session's own koto writes (evidence, a transition, a context write outside `koto/`) end the wait too, with nothing extra written: the read derives the end from the log.
 
 **A host program ending the wait itself.** A session that runs no koto hook, such as one a host program starts and resumes in a container, records `activity_hook: unseen`, which readers treat as "can't tell". When the program that starts and resumes the session takes over ending its wait, it records the wait from the host with `--ended-by-host <program>`. The record carries `activity_hook: host` and `ended_by: <program>`, and readers trust its `armed` and `blocking` as they do a `seen` wait's. In return the program must end the wait (`koto wait clear`, or a new `koto wait set`) before or as it sends the session back to work. The session's own koto writes still end it as `activity`. `<program>` is 1 to 64 ASCII letters, digits, `.`, `_` or `-` (else exit 2, `invalid_ended_by`). The flag is refused whenever `KOTO_ANCHOR` is set, exit 2 with `ended_by_host_under_anchor` and nothing written, because a session with its own hook records `seen` the normal way.
 
 The program can only end the wait before turns it sends itself. If a person types into the session directly, the wait stays in effect until the program's next pass sees the session working and clears it, so a host wait can read armed while the session works, for up to that program's pass interval. The record doesn't carry the interval: koto can't check it, a reader trusts the wait the same way whatever it is, and the program's documentation is where its bound belongs. `ended_by` names the program, so a reader can say whose promise it trusted.
 
+What a host program does never makes an open question non-blocking, neither its `clear` nor a new wait of its own that doesn't name the question: it ends its wait to send the session back to work, and that answers nothing. To take such a question back, the session itself runs `koto wait set` with a wait that doesn't name it. koto tells the two apart by the record, so a program that leaves out `--ended-by-host` counts as the session. And a `clear` counts as the act of whoever recorded the wait it ends.
+
+**A wait recorded by a subagent.** When a subagent runs `koto wait set`, or a `koto next` that enters a state with a `wait:` marker, under its parent's `KOTO_ANCHOR`, the wait is recorded on the session it names with `activity_hook: unseen` and no harness session. The parent's own wait keeps its place under `--harness-session`. koto goes by the variable `KOTO_AGENT_ID`, which the plugin's hook sets.
+
 #### wait clear
 
-Ends the wait in effect with `wait_ended{cleared}` and removes its flag file. With no wait in effect it writes nothing and exits 0.
+Ends the wait in effect with `wait_ended{cleared}` and removes its flag file. Open questions that the session's own wait named stop reading as `blocking`. That also works when the wait is over already, by a tool call for example: `clear` then writes the same event once more, only for the questions, and the read keeps the wait's first end. In every other case with no wait in effect it writes nothing. When a question reads blocking all the same, because of a host program's wait, one line on stderr names it and the `koto wait set` that takes it back. It exits 0 either way, on a finished session too.
 
 #### wait show
 
@@ -761,7 +765,15 @@ Prints the read. `set` and `clear` print it too, after their write.
 
 `activity_hook` is `seen` when the hook stamped this harness session within the last 60 seconds of the record, `host` when a host program recorded the wait with `--ended-by-host`, else `unseen`. A `host` wait also carries `ended_by`, the program's name; no other wait has the field. A reader trusts `armed` and every `blocking` on a `seen` or `host` wait, and treats an `unseen` wait, or any value it doesn't know, as "can't tell".
 
-`needs` lists the open typed needs the session's run raised, each `blocking` while the wait in effect names it in a `need` item, with its `dialog_tag`.
+`needs` lists the open typed needs the session's run raised, each with its `dialog_tag` and with `blocking`. A need is blocking from the wait that names it in a `need` item until it's answered or withdrawn, or until the session takes that back. The wait's end doesn't take it back: after the next tool call a need can read `blocking: true` beside a wait that ended as `activity`. So `armed` says whether the session is stopped now, and `blocking` whether a question still holds its work up. These take it back:
+
+- a new wait the session itself declares without the need;
+- `koto wait clear` on a wait of the session's own, unless a host program's wait named the need too;
+- leaving the state whose `wait:` marker named it, for that marker's naming only.
+
+When a wait newly makes needs blocking, `koto wait set` and `koto next` say so in one line on stderr, with the way to take it back.
+
+If koto can't tell whether an open need is blocking, because it can't read a wait event or an earlier log of the run, the read refuses with `store_unreadable` until the session declares its wait again. An earlier member of the run that isn't on this machine at all is no part of the run here, so its needs aren't listed.
 
 - `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on `anchor-<id>`. A root anchor with no pointer reads `none-declared` with `session: null`.
 - `--dialog-text <text | @file>` adds `dialog_need`: the identity of the first blocking need whose `dialog_tag` the text carries, else `null`. The text is capped at 64 KiB (over it: exit 2, `invalid_dialog_text`), searched only for the tags, and neither stored nor printed.

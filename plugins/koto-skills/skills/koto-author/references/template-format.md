@@ -1558,7 +1558,20 @@ tool call that isn't exempt ends it as `activity` (the koto plugin's tool-call
 hook does this; see koto-user's "Declaring what you're waiting on"), and the
 next `koto next` that ends in the state records it again. So write the
 state's directive for an agent that stops right after the tick that lands it
-there: work the directive asks for after that tick ends the wait. A `session`
+there: work the directive asks for after that tick ends the wait. A subagent's
+tool calls don't end it.
+
+A `need` item does more than the wait. The question it names reads
+`blocking: true` from the first tick that records the wait until it is answered
+or withdrawn or the workflow leaves the state, also after a tool call has ended
+the wait. A transition from the state to itself doesn't count as leaving, and a
+`koto wait set` or `koto wait clear` by the agent takes the marker's naming back
+until a tick records the state's wait again. A question the agent named with its
+own `koto wait set` before it entered the state stays blocking through the
+state's wait. koto names a question on stderr when it newly becomes blocking,
+not on every tick.
+
+A `session`
 item, `children: true` included, also writes the links that make each named
 session's terminal tick ring the waiting session's wake file.
 
