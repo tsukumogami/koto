@@ -49,7 +49,8 @@ their own version, `effective_check_mode`. Nothing in either says whether the us
 as a whole has been proven. The PRD asks for that: each use is `stable` or
 `experimental`, a use that says nothing is experimental, and a user accepts stable
 uses only (the default), both, or none. An experimental use must leave the run
-exactly as it would have been, apart from up to two seconds of time.
+exactly as it would have been, apart from up to two seconds of time and the
+moment it takes to end a command.
 
 Four things in today's code stand in the way.
 
@@ -264,8 +265,8 @@ When a state's gates have been evaluated, and before the engine decides whether
 they block, it calls a new method on the decider port, `trial_checks`. Calling it
 there means a trial beside a failing gate is recorded too; otherwise the figures
 would lean towards runs whose gates pass. The port grades the state's experimental
-criteria and holds their `decider_checked` records until the next ordinary append
-(Decision 4). The method returns nothing, so there is no gate result, no finding,
+criteria and holds their `decider_checked` records until the next event that the
+engine's loop or `koto next` itself appends (Decision 4). The method returns nothing, so there is no gate result, no finding,
 no `gate_evaluated` event, no attempt and no handover to the agent. Under the
 log's lock, just before the held records are written, koto checks that the visit
 they belong to is still the current one, and drops them if another process has
@@ -346,11 +347,12 @@ Inside a span, every wait is given the time left:
 | Retry | checks retry once, with a full timeout | once, only if time is left |
 | Reading context keys | may fetch from cloud storage | this machine's copy only |
 | Sending queued run records | before a command, a call or a wait | not done during trial work |
-| Appending a record | no bound on the log's lock or on a cloud-backed session's batch lock; the first write of a tick also asks the bucket | no wait and no request of its own: the record goes in with the tick's next ordinary event |
+| Appending a record | no bound on the log's lock or on a cloud-backed session's batch lock; the first write of a tick also asks the bucket | no wait and no request of its own: the record goes in with the next event the engine's loop or `koto next` itself appends |
 
-A step isn't started with less than 50 ms left. The worst case for one `koto next`
-is then 2,200 ms: the limit and 200 ms for ending a command. Local file work comes
-on top, reading the log and writing one short line for each record. It is the same
+A step isn't started with less than 50 ms left. One `koto next` then waits for its
+trials for 2,000 ms at most, and ending a command usually takes under 200 ms more.
+Those 200 ms are an aim, not a bound: a loaded machine can take longer. Local file
+work comes on top, reading the log and writing one short line for each record. It is the same
 for one trial or twenty, in one state or several.
 
 An append can wait for the log's lock, a cloud-backed session's batch lock and
@@ -358,8 +360,8 @@ version lock, and the run journal's lock, and the first append of a tick sends
 requests to the bucket. None of these has a bound that fits a trial. So a trial
 appends nothing itself. Its events (the check records, a trial question's
 `decider_consulted`, and the `context_read` events for the inputs it read) are
-held in memory and go into the log together with the next event that the tick
-appends anyway: under the same hold of the log's lock, just before that event, in
+held in memory and go into the log together with the next event that the engine's
+loop or `koto next` itself appends anyway, not with one a helper writes: under the same hold of the log's lock, just before that event, in
 the same batch. Their lines in the run journal go in the same write as that
 event's. The tick waits, asks the bucket and pushes exactly as it would have for
 its own event. The log is never marked as owed to the bucket for a trial alone,
@@ -377,6 +379,11 @@ command that is killed loses such a record. This is an exception to R21, which
 wants every trial that wasn't asked recorded: R20 and the rule that a trial can't
 change the run come first. The same goes for a delivery record that can't be
 appended, which is only a warning today.
+
+A reader can't tell such a loss from a use that wasn't asked. The agent's decision
+then stands without a classifier's answer, as it does when the setting or a
+missing key left the use out. `koto decider report` counts it in no group: neither
+as agreement or disagreement nor as not asked.
 
 The held records belong to `handle_next`, not to the port, because the port is
 gone before the delivery record is written. An exit hook prints one warning when a
@@ -419,7 +426,7 @@ there and falls short of the PRD.
 | `none`, or no key | none |
 | `stable`, and the template marks no use stable | none: no call, no extraction command, no wait for a lock |
 | `stable`, with a stable use | that use's own waits, the ones an `auto` answer or a `veto` criterion has today; the 2,000 ms limit isn't for them |
-| `experimental` | the same as `stable`, plus at most 2,200 ms for all trials together |
+| `experimental` | the same as `stable`, plus at most 2,000 ms for all trials together, and usually under 200 ms for ending a command |
 
 The second row follows from two places. `for_setting` drops every criterion that
 can't act, unnamed ones included, and then every check with none left, before a
@@ -558,8 +565,9 @@ trials have their own lock and budget, a proven use behaves the same whether or
 not the user helps with trials.
 
 What this costs: a trial check's verdict isn't compared with an agent's, some
-trials go unasked on slow days, and `experimental` adds up to 2,200 ms to a
-command that reaches a trial. On the day it ships no use is stable, so the default
+trials go unasked on slow days, and `experimental` adds up to 2,000 ms to a
+command that reaches a trial, and usually under 200 ms more when it has to end an
+extraction command. On the day it ships no use is stable, so the default
 setting asks nothing.
 
 ## Solution Architecture
@@ -633,7 +641,8 @@ setting asks nothing.
 - `src/cli/trial.rs` (new): `TrialAccount` and its spans, the trial lock, and the
   held records.
 - `src/cli/mod.rs`: `handle_next` owns the account and the held records and shares
-  them with the port, the evaluator and every append of the tick, and registers
+  them with the port, the evaluator and the appends that take them along (see
+  `append_event_with` below), and registers
   the exit hook for the warning. A hook has to be `Send + 'static`, so the records
   sit behind an `Arc<Mutex<_>>`.
 - `src/cli/decider_port.rs`: a trial consultation waits for the trial lock, reads
@@ -653,9 +662,10 @@ setting asks nothing.
 - `src/session/mod.rs`, `src/session/local.rs` and `src/session/cloud.rs`:
   `append_event_with(held, event)`, today's append of `event` with the held trial
   events written before it under the same locks. If they can't be written, no part
-  of a line is left behind and `event` still is written. The tick's ordinary
-  appends go through it while records are held, both in the engine's loop and
-  after it.
+  of a line is left behind and `event` still is written. While records are
+  held, the appends of the engine's loop go through it, and so do those `koto next`
+  makes itself after the loop. Helpers that append on their own (a pool wait that
+  is released or settled, a finished batch) don't, and neither does `koto next --to`.
 
 **Records**
 
@@ -728,7 +738,8 @@ transition's other conditions don't hold. The answer then doesn't act and the ag
 ```rust
 /// Run `command` for at most `limit`. When the limit passes, end its process
 /// group and, on Linux, every process started for it since, with SIGTERM and, 50 ms
-/// later, SIGKILL, and return within 200 ms.
+/// later, SIGKILL. It aims to return within 200 ms of the limit; a loaded machine
+/// can take longer.
 pub fn run_shell_command_within(
     command: &str, working_dir: &Path, limit: Duration, env: &CommandEnv,
 ) -> CommandOutput
@@ -744,7 +755,7 @@ holding its output open is treated as one that ran out of time.
 /// default does nothing.
 fn trial_checks(&mut self, state: &str) {}
 
-/// Hold an event of a trial question for the tick's next ordinary append.
+/// Hold an event of a trial question for the next event `koto next` itself appends.
 fn hold_trial(&mut self, event: EventPayload) {}
 
 /// A question's reply when time or calls ran out: recorded, never routed.
@@ -805,7 +816,11 @@ One `koto next` on the `experimental` setting:
    `consult_at_stop` asks. For a stable question that is today's path. For an
    experimental one the port opens a span, waits for the trial lock unless this
    command holds it, the result is held by the port, and the engine stops as it
-   would have. Held records go into the log with the tick's next event.
+   would have. Held records go into the log with the next event that the engine's
+   loop or `koto next` itself appends. After a question that is always one after
+   the loop; a check's records can go with the transition. An event that a helper writes
+   earlier in the same tick, a finished batch for example, doesn't take them
+   along: the record then stands after that event, with its own, earlier time.
 5. A trial that finds the account empty reads the log and, if the visit has no
    real result for it, is recorded as not asked, without taking the lock.
 6. When the agent answers, `decider_answered` is written from the visit's
@@ -854,8 +869,8 @@ Depends on phase 2. Deliverables:
   consultation beside it
 - tests that compare the visited states and responses on both settings, for a slow
   provider, a held trial lock, a slow command and all three together
-- a test that a trial's records are in the log directly before the tick's next
-  event; one that a tick in a cloud-backed session sends the bucket the same
+- a test that a trial's records are in the log directly before the event they go
+  with; one that a tick in a cloud-backed session sends the bucket the same
   number of requests on both settings; and one that a tick that ends in an error
   loses them with a warning and gives the same error as on `stable`
 - a test with an experimental check and an experimental question in one state,
@@ -994,7 +1009,8 @@ working directory can leave half its work there. SIGTERM first lets a tool such 
 git remove its lock file. The guide says that these commands must only read.
 
 **A hanging trial can't hold a run.** A slow provider, a held lock or a command
-that never ends costs at most the shared limit and 200 ms for ending the command.
+that never ends costs at most the shared limit and the time to end the command,
+usually under 200 ms.
 A trial makes no bucket request and waits for no other writer's lock but another
 trial's, because its records go in with an event the tick writes anyway. If the
 command ends in an error first, they are lost, and the text may be sent again on
@@ -1017,7 +1033,8 @@ evidence, is outside this change.
 ### Positive
 
 - A user with a key and no setup gets proven answers only, and can tell what
-  opting in to trials costs: 2,200 ms at most for a command, and nothing on the
+  opting in to trials costs: 2,000 ms at most for a command, usually under 200 ms
+  more when an extraction command has to be ended, and nothing on the
   default setting while no use is stable.
 - That koto does nothing with a trial's answer follows from the structure. The
   engine gets the same gates on both settings, and the trial path has nothing to
