@@ -2248,10 +2248,13 @@ impl CloudBackend {
         // Not cut short at `until`: a lookup that ran out of time is
         // remembered, and the activity event a tick writes next would then
         // go under this directory's prefix. One that failed leaves the
-        // pointer owed, since no read would find it under a prefix that is
-        // only a guess.
+        // pointer owed: this directory's prefix would be a guess, a read may
+        // not find the pointer there, and a later lookup can still answer.
+        // One that answered, but with no copy or with two, has nothing more
+        // to say later, so this directory's prefix stands in.
         let anchor_prefix =
             match self.home_within(anchor, std::time::Duration::MAX, std::time::Duration::MAX) {
+                // This directory's prefix too when no copy was found.
                 Ok(Some((prefix, _))) => prefix,
                 // Two copies, neither known to be the anchor's.
                 Ok(None) => self.prefix.clone(),

@@ -2407,9 +2407,9 @@ impl std::fmt::Display for PointerRefused {
 
 impl std::error::Error for PointerRefused {}
 
-/// Whether a holds pointer failed on the bucket or was held back by
-/// `--offline` ([`PointerRefused`]), so that writing it again later can
-/// succeed.
+/// Whether a holds pointer failed on the bucket, a lookup of its place there
+/// included, or was held back by `--offline` ([`PointerRefused`]), so that
+/// writing it again later can succeed.
 pub(crate) fn bucket_refused(e: &anyhow::Error) -> bool {
     e.is::<PointerRefused>()
 }

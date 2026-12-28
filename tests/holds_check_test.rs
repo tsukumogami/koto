@@ -964,6 +964,10 @@ fn anchor_to_look_up(p: &Pair) -> String {
 fn a_slow_lookup_of_the_anchor_leaves_the_pointer_its_own_time() {
     let p = pair();
     let template = template(&p.b);
+    // The first command in a workspace looks its anchors up for the fleet
+    // migration, and koto keeps the answer until the command ends. So one
+    // runs before the lookup is slow.
+    assert_ok(&init(&p.b, "first", &p.child, &[]));
     let lookup = anchor_to_look_up(&p);
     let slow = Duration::from_secs(6);
 
