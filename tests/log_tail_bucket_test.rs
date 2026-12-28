@@ -918,6 +918,7 @@ fn assert_in_use(out: &Output) -> Value {
     assert!(error.contains("another koto process"), "{error}");
     assert!(!error.contains("reachable"), "{error}");
     assert!(!error.contains("changed nothing"), "{error}");
+    assert!(!error.contains(".."), "{error}");
     answer
 }
 

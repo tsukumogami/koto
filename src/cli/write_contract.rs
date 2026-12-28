@@ -765,7 +765,7 @@ pub(super) fn exit_owed(
         Tail::Cut(cut) => object["tail_cut"] = serde_json::json!(cut),
         Tail::Stays(why, _) => {
             let error = object["error"].as_str().unwrap_or_default();
-            object["error"] = format!("{error}. Also, {why}").into();
+            object["error"] = format!("{}. Also, {why}", error.trim_end_matches('.')).into();
         }
     }
     finish_with(object);

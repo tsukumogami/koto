@@ -54,17 +54,52 @@ pub(crate) fn unseen_in_any(events: &[Event]) -> Vec<LostPiece> {
         .collect();
     events
         .iter()
-        .filter_map(|e| match e.payload {
-            EventPayload::LogTailCut { bytes, after_seq } if !seen.contains(&e.seq) => {
-                Some(LostPiece {
-                    seq: e.seq,
-                    bytes,
-                    after_seq,
-                })
-            }
-            _ => None,
-        })
+        .filter_map(mark)
+        .filter(|piece| !seen.contains(&piece.seq))
         .collect()
+}
+
+/// [`unseen_in_any`] of the bucket's copy of a log, with the marks only this
+/// host's copy at `here` holds after them. The seal of a supersede goes into
+/// the bucket's whole copy, and an unfinished line is cut off this host's log
+/// alone, so its mark is in no other place. A mark the bucket holds too counts
+/// as the bucket has it, shown or not. This host's copy adds nothing when it
+/// can't be read, or belongs to another session of the name than `session_id`.
+pub(crate) fn unseen_beside(
+    bucket: &[Event],
+    here: &Path,
+    session_id: Option<&str>,
+) -> Vec<LostPiece> {
+    let mut lost = unseen_in_any(bucket);
+    let read = std::fs::read(here)
+        .ok()
+        .and_then(|log| persistence::parse_state_log(&log).ok());
+    let Some((header, events)) = read else {
+        return lost;
+    };
+    if session_id.is_some_and(|id| !header.session_id.is_empty() && header.session_id != id) {
+        return lost;
+    }
+    let known: Vec<LostPiece> = bucket.iter().filter_map(mark).collect();
+    lost.extend(
+        unseen_in_any(&events)
+            .into_iter()
+            .filter(|piece| !known.contains(piece)),
+    );
+    lost.sort_by_key(|piece| piece.seq);
+    lost
+}
+
+/// The piece `event` marks, when it is a `log_tail_cut`.
+fn mark(event: &Event) -> Option<LostPiece> {
+    match event.payload {
+        EventPayload::LogTailCut { bytes, after_seq } => Some(LostPiece {
+            seq: event.seq,
+            bytes,
+            after_seq,
+        }),
+        _ => None,
+    }
 }
 
 /// Whether the log at `path`, whose events and stop a read gave, is missing a
@@ -267,6 +302,28 @@ mod tests {
         assert_eq!(seqs(&[cut(2), seen(3, 2)]), [0u64; 0]);
         assert_eq!(seqs(&[cut(2), cut(3), seen(4, 2)]), [3]);
         assert_eq!(seqs(&[cut(2), seen(3, 1)]), [2]);
+    }
+
+    /// Marks are compared whole, and another session's log adds none.
+    #[test]
+    fn a_mark_only_here_comes_after_the_buckets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let here = tmp.path().join("log");
+        let header = serde_json::json!({
+            "schema_version": 1,
+            "workflow": "s",
+            "template_hash": "abc",
+            "created_at": "2026-12-27T00:00:00.000Z",
+            "session_id": "a",
+        });
+        let other = r#"{"seq":1,"timestamp":"2026-12-27T00:00:00Z","type":"log_tail_cut","payload":{"bytes":9,"after_seq":0}}"#;
+        std::fs::write(&here, format!("{header}\n{other}\n")).unwrap();
+        let bytes = |id| -> Vec<u64> {
+            let lost = unseen_beside(&[cut(1)], &here, Some(id));
+            lost.iter().map(|p| p.bytes).collect()
+        };
+        assert_eq!(bytes("a"), [7, 9]);
+        assert_eq!(bytes("b"), [7]);
     }
 
     /// An unfinished line keeps a workflow's session, but no anchor and no

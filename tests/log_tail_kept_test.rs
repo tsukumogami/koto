@@ -721,6 +721,85 @@ fn a_supersede_is_told_of_the_line_its_own_seal_cuts() {
     assert!(!stderr(&out).contains("missing"), "{}", stderr(&out));
 }
 
+const SUPERSEDE: &[&str] = &[
+    "init",
+    "t",
+    "--template",
+    "demo.md",
+    "--continues",
+    "s",
+    "--supersede",
+];
+
+/// Under the cloud backend the seal goes into the bucket's whole copy, and the
+/// line is cut off this host's log alone. The answer names it on both
+/// backends, and so does that of a second run, whose first may have been
+/// killed before it answered. Each names it on stderr once.
+#[test]
+fn a_second_supersede_is_told_of_the_line_the_first_cut() {
+    for cloud in BOTH {
+        let s = Session::new(cloud);
+        let last = seq_of_last(&s.log());
+        s.end_in(HALF);
+        for outcome in ["superseded", "unchanged"] {
+            let out = s.ok(SUPERSEDE);
+            let answer = only_object(&out);
+            assert_eq!(answer["outcome"], outcome, "{answer}");
+            assert_eq!(
+                answer["tail_cut"],
+                serde_json::json!({"bytes": HALF.len(), "after_seq": last}),
+                "cloud {cloud}: {answer}"
+            );
+            assert!(answer.get("tail_cuts").is_none(), "{answer}");
+            let said = stderr(&out);
+            assert_eq!(said.matches(&format!("seq {last} ")).count(), 1, "{said}");
+        }
+
+        let s = Session::new(cloud);
+        for _ in 0..2 {
+            let out = s.ok(SUPERSEDE);
+            assert!(only_object(&out).get("tail_cut").is_none());
+            assert!(!stderr(&out).contains("unfinished"), "{}", stderr(&out));
+        }
+    }
+}
+
+/// A mark that both the bucket and this host hold is named once, and one that
+/// only this host holds comes after it, as the newest.
+#[test]
+fn a_supersede_names_each_mark_of_the_two_copies_once() {
+    let s = Session::new(true);
+    let first = seq_of_last(&s.log());
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+    assert_same_log(&s.f.bucket_log("s").unwrap(), &s.log(), "after the flush");
+    let second = seq_of_last(&s.log());
+    s.end_in(HALF_CHARACTER);
+    for _ in 0..2 {
+        let answer = only_object(&s.ok(SUPERSEDE));
+        assert_eq!(answer["tail_cut"]["after_seq"], second, "{answer}");
+        let cuts = answer["tail_cuts"].as_array().expect("both cuts");
+        let after: Vec<_> = cuts.iter().map(|c| c["after_seq"].as_u64()).collect();
+        assert_eq!(after, [Some(first), Some(second)], "{answer}");
+    }
+}
+
+/// A log on this host that can't be read stops nothing: the marks the bucket
+/// holds are named.
+#[test]
+fn a_supersede_beside_an_unreadable_log_names_the_buckets_marks() {
+    let s = Session::new(true);
+    let last = seq_of_last(&s.log());
+    s.end_in(HALF);
+    s.ok(&["session", "flush", "s"]);
+    s.end_in(b"{\"seq\":9,\"timestamp\":\n");
+    for _ in 0..2 {
+        let answer = only_object(&s.ok(SUPERSEDE));
+        assert_eq!(answer["tail_cut"]["after_seq"], last, "{answer}");
+        assert!(answer.get("tail_cuts").is_none(), "{answer}");
+    }
+}
+
 /// The refusal names the command that gets past it.
 #[test]
 fn a_replace_over_an_unfinished_line_names_the_flush() {
