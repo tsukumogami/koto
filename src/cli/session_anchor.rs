@@ -13,7 +13,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Subcommand;
 
-use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source};
+use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, PointerWait, Source};
+use crate::session::cloud::CloudBackend;
 use crate::session::holds_check::{self, Unsettled};
 use crate::session::{fleet, Backend, SessionBackend};
 
@@ -504,9 +505,11 @@ fn fail(verb: &str, e: anyhow::Error) -> ! {
 /// does nothing and prints nothing; a write that fails warns on stderr and
 /// never fails the command.
 ///
-/// `koto init` calls this once it has printed its answer. On the cloud
+/// `koto init` calls this once it has printed its answer about a session it
+/// created ([`hold_after_attach`] is for one it attached to). On the cloud
 /// backend that answer spoke of the holds pointer already
-/// ([`point_from_env`]); on the local one the pointer is written here.
+/// ([`point_from_env`]), and this uploads the links that one left on this
+/// host's disk; on the local one links and pointer are written here.
 pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
     let Some(name) = holding_anchor(backend, session) else {
         return;
@@ -523,31 +526,57 @@ pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
     }
 }
 
-/// [`hold_after_init`] for a tick, with the holds pointer, and then the
-/// comparison of what the live anchor holds here with its pointers in the
-/// bucket, when one is due ([`holds_check`]). A tick whose own pointer the
-/// bucket refused leaves the comparison to the next one. One whose pointer
-/// failed for another reason says nothing, as before, and still compares.
+/// [`hold_after_init`] for a live session `koto init --attach-live` joined:
+/// link and pointer are both written after the answer, which names neither.
+/// Another home may be working on that session, so nothing goes into this
+/// home's copy of it that isn't pushed at once: written ahead of its push,
+/// the link would leave the two copies in conflict. The bucket has the time
+/// of any other request to take the pointer, since the answer is out and no
+/// tick may follow soon. A pointer it refused is a warning, and the anchor's
+/// next comparison writes it.
+pub(crate) fn hold_after_attach(backend: &Backend, session: &str) {
+    hold_and_point(backend, session, "init", PointerWait::Full);
+}
+
+/// [`hold_and_point`] for a tick, and then the comparison of what the live
+/// anchor holds here with its pointers in the bucket, when one is due
+/// ([`holds_check`]). A tick whose own pointer the bucket refused leaves the
+/// comparison to the next one. One whose pointer failed for another reason
+/// says nothing, as before, and still compares. The tick's answer comes after
+/// this, so the bucket has only [`anchor::POINTER_WAIT`] to take the pointer.
 pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
-    let Some(name) = holding_anchor(backend, session) else {
-        return;
-    };
+    if let Some((cloud, live)) = hold_and_point(backend, session, "next", PointerWait::Short) {
+        warn_unsettled(holds_check::run(cloud, &live));
+    }
+}
+
+/// Hold `session` with its links first and its holds pointer after them, and
+/// say on stderr when the bucket refused the pointer or didn't take it within
+/// `wait`. Returns the live anchor
+/// a comparison can follow for, on the cloud backend: none after a refusal,
+/// which leaves one due instead.
+fn hold_and_point<'a>(
+    backend: &'a Backend,
+    session: &str,
+    command: &str,
+    wait: PointerWait,
+) -> Option<(&'a CloudBackend, String)> {
+    let name = holding_anchor(backend, session)?;
     let held = {
         // The command doesn't answer for the pointer this pushes to the
         // bucket. It does for the link written into the session.
         let _older = crate::session::store_context::push_older_writes();
-        anchor::hold(backend, session, &name, "next")
+        anchor::hold_waiting(backend, session, &name, command, wait)
     };
     let held = match held {
         Ok(held) => held,
-        Err(e) => return warn_unheld(session, &name, &e),
+        Err(e) => {
+            warn_unheld(session, &name, &e);
+            return None;
+        }
     };
-    let Some(cloud) = backend.as_cloud() else {
-        return;
-    };
-    let Some((live, _)) = anchor::holder(backend, session, &name) else {
-        return;
-    };
+    let cloud = backend.as_cloud()?;
+    let (live, _) = anchor::holder(backend, session, &name)?;
     match held.pointer_owed {
         Some(reason) => {
             holds_check::make_due(cloud, &live);
@@ -555,8 +584,9 @@ pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
             if !crate::session::store_context::offline() {
                 warn_pointer_owed(session, &live, &reason);
             }
+            None
         }
-        None => warn_unsettled(holds_check::run(cloud, &live)),
+        None => Some((cloud, live)),
     }
 }
 
@@ -569,16 +599,28 @@ pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
 /// [`anchor::POINTER_WAIT`] for the bucket to take the pointer, after the
 /// lookup of an anchor whose header records no prefix (up to 10 seconds),
 /// and never fails the command.
+///
+/// The session's held-by link is put on this host's disk before the pointer
+/// goes up, and [`hold_after_init`] uploads it after the answer. So the
+/// answer's own check, whether the bucket has what the command wrote
+/// ([`super::write_contract`]), is made here, before the link is owed. A
+/// command that fails it ends here, as it would at the answer.
+/// `answered_at_exit` is for one whose check comes at its end, `koto init
+/// --supersede`.
 pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
     store: &S,
     session: &str,
     out: &mut serde_json::Value,
+    answered_at_exit: bool,
 ) {
     let (Some(cloud), Some(name)) = (store.as_cloud(), anchor::anchor_from_env()) else {
         return;
     };
     if anchor::outside_workspace(cloud, session, &name).is_some() {
         return;
+    }
+    if !answered_at_exit {
+        super::write_contract::finish_quiet();
     }
     let _older = crate::session::store_context::push_older_writes();
     let Some((live, Err(e))) = anchor::point(cloud, session, &name) else {

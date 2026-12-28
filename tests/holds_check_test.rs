@@ -512,16 +512,18 @@ fn every_way_through_init_still_prints_its_answer_when_the_pointer_is_refused() 
     refuse("plain");
     check("--template", &init(&p.b, "plain", &p.child, &[]));
 
-    // With an entry flag: created, then attached.
+    // With an entry flag: created, then attached. An attach has printed its
+    // answer by then, so only the warning names the pointer.
     refuse("entry");
     check(
         "--attach-live, created",
         &init(&p.b, "entry", &p.child, &["--attach-live"]),
     );
-    check(
-        "--attach-live, attached",
-        &init(&p.b, "entry", &p.child, &["--attach-live"]),
-    );
+    let out = init(&p.b, "entry", &p.child, &["--attach-live"]);
+    assert_ok(&out);
+    assert_eq!(out.json()["outcome"], "attached", "{}", out.stdout);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
 
     refuse("piped");
     let mut child =
@@ -563,6 +565,254 @@ fn init_answers_soon_when_the_bucket_never_answers_for_the_pointer() {
     assert_ok(&out);
     assert_eq!(out.json()["pointer_owed"]["anchor"], p.child.as_str());
     assert!(took < Duration::from_secs(20), "it took {took:?}");
+}
+
+/// The held-by link of `workflow` of `home` to `anchor`, in the bucket.
+fn link(home: &Home, anchor: &str, workflow: &str) -> String {
+    let p = workspace_prefix(&home.ws);
+    format!("{p}/{workflow}/ctx/koto/links/held-by/{anchor}")
+}
+
+/// `koto init lane` under the child anchor of `p`, started and not waited for.
+fn start_init(p: &Pair) -> std::process::Child {
+    let template = template(&p.b);
+    p.b.command_env(
+        &[("KOTO_ANCHOR", &p.child)],
+        &["init", "lane", "--template", &template],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap()
+}
+
+/// The link is on this home's disk before the pointer is sent. So a `koto
+/// init` that is killed while the bucket holds the pointer up leaves a
+/// session this home lists under the anchor, and the next comparison writes
+/// its pointer, whichever command makes that.
+#[test]
+fn an_init_killed_while_its_pointer_goes_up_leaves_a_session_the_anchor_holds() {
+    for reopen in [false, true] {
+        let p = pair();
+        assert_ok(&init(&p.b, "other", &p.child, &[]));
+        let key = pointer(&p.b, &p.child, "lane");
+        p.s3.hold("PUT", &key, Duration::from_secs(60));
+        let mut child = start_init(&p);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while p.s3.object(&key).is_none() {
+            assert!(Instant::now() < deadline, "no pointer was sent");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // As if it never arrived.
+        p.s3.remove(&key);
+
+        let q = p.b.ask("lane", "lane-q", "person:owner");
+        let read = p.b.fleet_read(&p.child);
+        assert_eq!(identities(&read), [q.as_str()], "reopen {reopen}: {read}");
+        assert!(!listed(&p, &q));
+        assert_ok(&if reopen {
+            open_again(&p.b, "child", &[ALWAYS])
+        } else {
+            tick(&p.b, "other", &p.child, &[ALWAYS])
+        });
+        assert!(listed(&p, &q), "reopen {reopen}");
+    }
+}
+
+/// The link goes up after the answer, so a bucket that is slow to take it
+/// doesn't hold the answer up.
+#[test]
+fn init_answers_before_the_bucket_takes_its_link() {
+    use std::io::BufRead;
+    let p = pair();
+    let key = link(&p.b, &p.child, "lane");
+    p.s3.stall("PUT", &key, Duration::from_secs(40));
+    let started = Instant::now();
+    let mut child = start_init(&p);
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let took = started.elapsed();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let answer: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(answer["name"], "lane", "{answer}");
+    assert!(answer.get("pointer_owed").is_none(), "{answer}");
+    assert!(took < Duration::from_secs(20), "it took {took:?}");
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+}
+
+/// An init that ends with exit 3 sends no pointer, and the next tick under the
+/// anchor writes it.
+#[test]
+fn an_init_the_bucket_refuses_sends_no_pointer() {
+    let p = pair();
+    let key = pointer(&p.b, &p.child, "lane");
+    let log = format!("{}/lane/koto-lane.state.jsonl", workspace_prefix(&p.b.ws));
+    p.s3.fail("PUT", &log, 403);
+    p.s3.clear_requests();
+    let out = init(&p.b, "lane", &p.child, &[]);
+    assert_eq!(out.code, Some(3), "{}{}", out.stdout, out.stderr);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.requests().iter().all(|r| r.key != key));
+
+    p.s3.clear_faults();
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(p.s3.object(&key).is_some());
+}
+
+/// Asserts that the bucket has all of `lane` that home B has, and that home B
+/// counts nothing of it as owed.
+#[track_caller]
+fn assert_nothing_owed(p: &Pair) {
+    let dir = p.b.home.join(".koto/sessions/lane");
+    if let Ok(text) = std::fs::read_to_string(dir.join("cloud-ctx-owed.json")) {
+        let owed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(owed["keys"], json!({}), "{owed}");
+    }
+    let log = "koto-lane.state.jsonl";
+    let there =
+        p.s3.object(&format!("{}/lane/{log}", workspace_prefix(&p.b.ws)));
+    let here = std::fs::read(dir.join(log)).unwrap();
+    assert!(there == Some(here), "the logs differ");
+}
+
+/// Without a fault everything is in the bucket once init has ended: the
+/// link, or both of them when `KOTO_ANCHOR` names a closed anchor with a
+/// successor, and the one pointer, under the live anchor.
+#[test]
+fn an_init_without_a_fault_leaves_its_links_in_the_bucket_and_owes_nothing() {
+    let p = pair();
+    assert_ok(&init(&p.b, "lane", &p.child, &[]));
+    assert!(p.s3.object(&link(&p.b, &p.child, "lane")).is_some());
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+    assert_nothing_owed(&p);
+
+    let p = pair();
+    let first = p.b.anchor_with("seat", &[], &["--observed-key=k1"]);
+    p.b.close("seat", "k1");
+    assert_ok(&open_again(&p.b, "seat", &[]));
+    let successor = format!("{first}-s2");
+    assert_ok(&init(&p.b, "lane", &first, &[]));
+    for anchor in [&first, &successor] {
+        assert!(
+            p.s3.object(&link(&p.b, anchor, "lane")).is_some(),
+            "{anchor}"
+        );
+    }
+    assert!(p.s3.object(&pointer(&p.b, &first, "lane")).is_none());
+    assert!(p.s3.object(&pointer(&p.b, &successor, "lane")).is_some());
+    assert_nothing_owed(&p);
+}
+
+/// A link that can't be written on this host costs a warning, and neither
+/// the answer nor the pointer. A file lies where the new session's links
+/// folder goes.
+#[test]
+fn a_link_that_cannot_be_written_here_does_not_stop_the_pointer() {
+    let p = pair();
+    let links = p.b.home.join(".koto/sessions/lane/ctx/koto/links");
+    std::fs::create_dir_all(links.parent().unwrap()).unwrap();
+    std::fs::write(&links, "in the way").unwrap();
+    let out = init(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    assert_eq!(out.stderr.matches("warning").count(), 1, "{}", out.stderr);
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+}
+
+/// Attaching to a session another home works on leaves that home's copy in
+/// step with the bucket, also while the bucket is slow to take the link: the
+/// attach writes nothing of it here before it is sent.
+#[test]
+fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
+    let p = pair();
+    let template = template(&p.b);
+    assert_ok(&p.b.run(&["init", "lane", "--template", &template]));
+    assert_ok(&p.b.run(&["next", "lane", "--no-cleanup"]));
+    // A second home of the same workspace, on a host of its own.
+    let mut c = Home::new(&p.s3, "machine-c");
+    c.ws = p.b.ws.clone();
+    c.cache = p.b.cache.clone();
+    std::fs::create_dir_all(c.home.join(".koto")).unwrap();
+    std::fs::write(
+        c.home.join(".koto/config.toml"),
+        "[machine]\nid = \"id-of-c\"\n",
+    )
+    .unwrap();
+
+    let key = link(&p.b, &p.child, "lane");
+    p.s3.hold("PUT", &key, Duration::from_secs(8));
+    let mut attach =
+        p.b.command_env(
+            &[("KOTO_ANCHOR", &p.child)],
+            &["init", "lane", "--template", &template, "--attach-live"],
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while p.s3.object(&key).is_none() {
+        assert!(Instant::now() < deadline, "no link was sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ok(&c.run(&["next", "lane", "--no-cleanup"]));
+    assert!(attach.try_wait().unwrap().is_none(), "the attach was over");
+    assert!(attach.wait().unwrap().success());
+
+    let go = r#"{"go":"yes"}"#;
+    let out = c.run(&["next", "lane", "--no-cleanup", "--with-data", go]);
+    assert_ok(&out);
+    assert_eq!(out.json()["state"], "done", "{}", out.stdout);
+}
+
+/// An attach has printed its answer by the time it sends the pointer, and no
+/// tick may follow soon. So it waits for a bucket that takes its time, longer
+/// than a tick would.
+#[test]
+fn an_attach_waits_for_a_bucket_that_is_slow_to_take_its_pointer() {
+    let p = pair();
+    let template = template(&p.b);
+    assert_ok(&p.b.run(&["init", "lane", "--template", &template]));
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.hold("PUT", &key, Duration::from_secs(8));
+    let out = init(&p.b, "lane", &p.child, &["--attach-live"]);
+    assert_ok(&out);
+    assert_eq!(out.json()["outcome"], "attached", "{}", out.stdout);
+    assert_eq!(out.stderr, "");
+    assert!(p.s3.object(&key).is_some());
+    // This home has a copy only of a pointer the bucket confirmed.
+    let copy = format!(".koto/sessions/{}/ctx/koto/holds/lane", p.child);
+    assert!(p.b.home.join(copy).is_file());
+}
+
+/// A link the bucket refuses costs a warning, and neither the answer, the
+/// exit code nor the pointer. The next tick sends it.
+#[test]
+fn a_refused_link_is_a_warning_and_goes_up_with_the_next_tick() {
+    let p = pair();
+    let key = link(&p.b, &p.child, "lane");
+    p.s3.fail("PUT", &key, 403);
+    let out = init(&p.b, "lane", &p.child, &[]);
+    assert_ok(&out);
+    assert_eq!(out.json()["name"], "lane", "{}", out.stdout);
+    assert!(out.json().get("pointer_owed").is_none(), "{}", out.stdout);
+    let warning = format!(
+        "context upload 'koto/links/held-by/{}': Got HTTP 403",
+        p.child
+    );
+    assert!(out.stderr.contains(&warning), "{}", out.stderr);
+    assert!(p.s3.object(&key).is_none());
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+
+    p.s3.clear_faults();
+    assert_ok(&tick(&p.b, "lane", &p.child, &[]));
+    assert!(p.s3.object(&key).is_some());
 }
 
 #[test]
@@ -1151,8 +1401,7 @@ fn a_failed_lookup_of_the_anchor_leaves_the_pointer_owed() {
 
 /// The pointer of a session created offline is missing, so the answer names
 /// it, and the next ordinary tick writes it. The anchor here would take a
-/// lookup. None is made: the one request is the listing of the new
-/// session's own folder.
+/// lookup. None is made, and no other request either.
 #[test]
 fn an_offline_init_names_its_pointer_as_owed_and_looks_up_no_anchor() {
     let p = pair();
@@ -1168,7 +1417,7 @@ fn an_offline_init_names_its_pointer_as_owed_and_looks_up_no_anchor() {
     assert_eq!(owed["anchor"], p.child.as_str(), "{}", out.stdout);
     let reason = owed["reason"].as_str().unwrap();
     assert!(reason.contains("--offline"), "{reason}");
-    assert_only_own_listing(&p.s3, &p.b, "lane");
+    assert!(p.s3.requests().is_empty(), "{:?}", p.s3.requests());
 
     assert_ok(&tick(&p.b, "lane", &p.child, &[]));
     assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());

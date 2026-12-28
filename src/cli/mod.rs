@@ -3594,14 +3594,17 @@ fn run_command(app: App) -> Result<()> {
                         legacy_environment,
                         dispatched_by.as_deref(),
                     )
+                    .map(|()| false)
                 };
                 // The agent session that ran this init holds the session
                 // it opened: a held-by link to `KOTO_ANCHOR`, when that
                 // names an anchor.
-                if result.is_ok() {
+                if result? {
+                    session_anchor::hold_after_attach(&backend, &name);
+                } else {
                     session_anchor::hold_after_init(&backend, &name);
                 }
-                result
+                Ok(())
             }
         }
         Command::Next {
@@ -5166,7 +5169,7 @@ fn handle_init(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
-    session_anchor::point_from_env(backend, name, &mut out);
+    session_anchor::point_from_env(backend, name, &mut out, false);
     write_contract::emit_value(&out);
     Ok(())
 }
@@ -5545,7 +5548,7 @@ fn handle_init_inline(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
-    session_anchor::point_from_env(backend, name, &mut out);
+    session_anchor::point_from_env(backend, name, &mut out, false);
     write_contract::emit_value(&out);
     Ok(())
 }

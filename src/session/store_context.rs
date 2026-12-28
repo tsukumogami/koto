@@ -473,6 +473,29 @@ pub fn set_offline_session(session: &str) {
     lock_offline_sessions().insert(session.to_string());
 }
 
+/// [`set_offline_session`] until the guard is dropped, for writes whose
+/// push comes later in the same command.
+#[must_use = "requests are sent again when the guard is dropped"]
+pub(crate) fn hold_requests_for(session: &str) -> HeldRequests {
+    HeldRequests(
+        lock_offline_sessions()
+            .insert(session.to_string())
+            .then(|| session.to_string()),
+    )
+}
+
+/// The guard of [`hold_requests_for`]: the session, unless this process sent
+/// no request for it before either.
+pub(crate) struct HeldRequests(Option<String>);
+
+impl Drop for HeldRequests {
+    fn drop(&mut self) {
+        if let Some(session) = &self.0 {
+            lock_offline_sessions().remove(session);
+        }
+    }
+}
+
 /// Whether this process sends no request for `session`.
 pub fn offline_for(session: &str) -> bool {
     offline() || lock_offline_sessions().contains(session)

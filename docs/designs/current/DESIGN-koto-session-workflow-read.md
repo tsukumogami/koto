@@ -209,8 +209,9 @@ a later anchor of its family; then it is that later anchor. So:
   lists a workflow first held there, and its `complete` stays honest.
 
 Once `hold()` has made sure of its held-by links and picked the live anchor
-A (on the cloud backend `koto init` writes the pointer before its links, so
-that its answer can name one the bucket refused), it stats
+A (on the cloud backend a `koto init` that creates the session first puts the
+links on this host's disk alone, then writes the pointer, so that its answer
+can name one the bucket refused, and uploads the links after the answer), it stats
 `<sessions>/<A>/ctx/koto/holds/<W>` and, when it's missing, writes it, body
 `{"v":1,"holder_session_id":"<W's session_id>","at":"<RFC 3339 ms>"}`. On
 the cloud backend the key is `<Ap>/<A>/ctx/koto/holds/<Wp>/<W>`, written by
@@ -725,11 +726,16 @@ reads
 - **Holds writer** (`src/session/anchor.rs`, beside `hold()`). One function,
   `ensure_holds_pointer(store, anchor, workflow)`, called by `hold()` once,
   for the live anchor that also gets the activity event, after the held-by
-  links are made sure of. On the cloud backend `koto init` calls it before
-  that, through `anchor::point`: ahead of the links and before it prints, so
-  that its answer can say when the pointer wasn't written. It shares the
-  forward-read design's pointer writer, so the local and cloud write rules
-  live in one place. It
+  links are made sure of. On the cloud backend `koto init` calls it for a new
+  session before it prints, through `anchor::point`, so that its answer can
+  say when the pointer wasn't written. `point` puts the links on this host's disk first,
+  with no request, so an init stopped while the pointer goes up leaves a
+  session the next comparison finds; `hold_but_point` uploads them after the
+  answer. An init that attaches to a live session goes through `hold()` after
+  its answer, like a tick: another home may be writing to that session, and a
+  link in this host's copy ahead of its push would set the two in conflict.
+  `ensure_holds_pointer` shares the forward-read design's pointer
+  writer, so the local and cloud write rules live in one place. It
   publishes without replacing: when two ticks race on the first write, the
   first pointer and its `at` stay. On the cloud backend it also writes the
   mirror's copy after the PUT succeeds. The held-by link keeps its `?` in

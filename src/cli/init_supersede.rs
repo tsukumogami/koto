@@ -799,7 +799,7 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         "start_copy": start_copy,
     });
     super::add_environment_report(&mut out, environment_report.as_ref());
-    super::session_anchor::point_from_env(backend, name, &mut out);
+    super::session_anchor::point_from_env(backend, name, &mut out, true);
     println!("{}", serde_json::to_string(&out)?);
     Ok(())
 }

@@ -2240,7 +2240,7 @@ impl CloudBackend {
         body: &[u8],
         put: crate::session::anchor::PointerPut,
     ) -> anyhow::Result<bool> {
-        use crate::session::anchor::{PointerPut, PointerRefused, POINTER_WAIT};
+        use crate::session::anchor::{PointerPut, PointerRefused, PointerWait, POINTER_WAIT};
         use crate::session::continues_bucket::is_workspace_prefix;
         use crate::session::validate::validate_session_id;
 
@@ -2271,10 +2271,13 @@ impl CloudBackend {
                     )
                 }
             };
-        let bucket = self.bucket.ending_at(match put {
-            PointerPut::Own => std::time::Instant::now() + POINTER_WAIT,
-            PointerPut::Missing { until } => until,
-        });
+        let bucket = match put {
+            PointerPut::Own(PointerWait::Full) => self.bucket.clone(),
+            PointerPut::Own(PointerWait::Short) => self
+                .bucket
+                .ending_at(std::time::Instant::now() + POINTER_WAIT),
+            PointerPut::Missing { until } => self.bucket.ending_at(until),
+        };
         let workflow_prefix = crate::session::anchor::recorded_prefix(&self.local, workflow)
             .unwrap_or_else(|| self.prefix.clone());
         anyhow::ensure!(
@@ -2291,7 +2294,7 @@ impl CloudBackend {
             workflow_prefix
         );
         let sent = match put {
-            PointerPut::Own => bucket.put_object(&key, body),
+            PointerPut::Own(_) => bucket.put_object(&key, body),
             PointerPut::Missing { .. } => {
                 let mut headers = http::HeaderMap::new();
                 headers.insert(
@@ -8085,6 +8088,20 @@ impl CloudBackend {
             eprintln!("warning: {e:#}");
         }
         Ok(())
+    }
+
+    /// Push the link at `key`, and the log that names it, when
+    /// [`crate::session::links::write_link_here`] left it owed: the requests
+    /// and the warnings are those of a link written and pushed at once.
+    pub(crate) fn push_link(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        let owed = sync_stamp::OwedKeys::load(&self.local.session_dir(session))?;
+        if !owed.keys.contains_key(key) {
+            return Ok(());
+        }
+        if let KeyPush::Failed(e) = self.store_key(session, key, None)? {
+            eprintln!("warning: {e:#}");
+        }
+        discard_owed(self.push_state_after_write(session))
     }
 
     /// [`CloudBackend::add_as`] for `koto context add`: an upload the

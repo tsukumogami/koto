@@ -36,6 +36,7 @@ use crate::engine::types::{
     generate_session_id, iso8601_at, now_iso8601, AnchorActivity, AnchorOrigin, AnchorStarted,
     Event, EventPayload, OriginUnrecorded, SessionKind, StateFileHeader, ANCHOR_STARTED,
 };
+use crate::session::cloud::CloudBackend;
 use crate::session::context::ContextStore;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::links::{self, LinkHints, LinkKind};
@@ -2205,39 +2206,66 @@ pub fn outside_workspace<S: SessionBackend + ?Sized>(
 /// A failed link fails the call, as it always has; a failed pointer write
 /// doesn't: when the bucket didn't take it, the outcome says why
 /// ([`HoldOutcome::pointer_owed`]), and the next call finds the pointer
-/// missing and writes it then.
+/// missing and writes it then. The bucket has [`POINTER_WAIT`] to take it.
 pub fn hold<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,
     command: &str,
 ) -> anyhow::Result<HoldOutcome> {
-    hold_parts(store, session, anchor, command, true)
+    hold_waiting(store, session, anchor, command, PointerWait::Short)
 }
 
-/// [`hold`] without its pointer, for a command that wrote that one before
-/// it printed its answer ([`point`]).
+/// [`hold`], with as long as `wait` says for the bucket to take the pointer.
+pub(crate) fn hold_waiting<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+    command: &str,
+    wait: PointerWait,
+) -> anyhow::Result<HoldOutcome> {
+    hold_parts(store, session, anchor, command, Some(wait))
+}
+
+/// [`hold`] without its pointer, for a command that wrote that one, and the
+/// links on this host, before it printed its answer ([`point`]): it sends
+/// the links to the bucket.
 pub fn hold_but_point<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,
     command: &str,
 ) -> anyhow::Result<HoldOutcome> {
-    hold_parts(store, session, anchor, command, false)
+    hold_parts(store, session, anchor, command, None)
 }
 
-/// Only the holds pointer [`hold`] writes: the live anchor's name and what
-/// became of the write, `None` when `hold` would write nothing. The pointer
-/// counts for a read only once `session` holds its link, so a caller stopped
-/// between the two leaves nothing a read takes for a held session.
-pub fn point<S: ContextStore + SessionBackend>(
-    store: &S,
+/// The holds pointer [`hold`] writes: the live anchor's name and what became
+/// of the write, `None` when `hold` would write nothing.
+///
+/// The held-by links go to this host's disk before it, with no request. A
+/// caller stopped while the bucket takes the pointer then leaves a session
+/// this home lists under the anchor, and the next comparison
+/// ([`crate::session::holds_check`]) writes its pointer. A link that can't
+/// be written doesn't stop the pointer: [`hold_but_point`] tries it again
+/// and reports it.
+pub fn point(
+    store: &CloudBackend,
     session: &str,
     anchor: &str,
 ) -> Option<(String, anyhow::Result<PointerWrite>)> {
     let (live, session_id) = holder(store, session, anchor)?;
+    for peer in held_by(anchor, &live) {
+        let hints = LinkHints::for_peer(store, peer);
+        let _ = links::write_link_here(store, session, LinkKind::HeldBy, peer, &hints);
+    }
     let written = ensure_holds_pointer(store, &live, session, &session_id);
     Some((live, written))
+}
+
+/// The anchors a session gets a held-by link to: the one its command ran
+/// under, and the live one, when that is another.
+fn held_by<'a>(anchor: &'a str, live: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::once(anchor).chain((live != anchor).then_some(live))
 }
 
 /// The live anchor `session` is held through when a command runs under
@@ -2308,31 +2336,29 @@ pub(crate) fn bucket_identity<S: SessionBackend + ?Sized>(
     Some((prefix, header.session_id))
 }
 
+/// `pointer` is the wait for the pointer, `None` to write none.
 fn hold_parts<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,
     command: &str,
-    with_pointer: bool,
+    pointer: Option<PointerWait>,
 ) -> anyhow::Result<HoldOutcome> {
     let mut outcome = HoldOutcome::default();
     let Some((live, session_id)) = holder(store, session, anchor) else {
         return Ok(outcome);
     };
-    let link = |peer: &str, outcome: &mut HoldOutcome| -> anyhow::Result<()> {
+    for peer in held_by(anchor, &live) {
         let hints = LinkHints::for_peer(store, peer);
         if links::write_link(store, session, LinkKind::HeldBy, peer, &hints)?.written() {
             outcome.linked.push(peer.to_string());
+        } else if let Some(cloud) = store.as_cloud().filter(|_| pointer.is_none()) {
+            cloud.push_link(session, &links::link_key(LinkKind::HeldBy, peer))?;
         }
-        Ok(())
-    };
-    link(anchor, &mut outcome)?;
-    if live != anchor {
-        link(&live, &mut outcome)?;
     }
     // The pointer goes where the activity goes, and nowhere else.
-    if with_pointer {
-        match ensure_holds_pointer(store, &live, session, &session_id) {
+    if let Some(wait) = pointer {
+        match ensure_pointer_within(store, &live, session, &session_id, wait) {
             Ok(PointerWrite::Written) => outcome.pointer = Some(live.clone()),
             Ok(PointerWrite::Present | PointerWrite::Lost) => {}
             Err(e) if bucket_refused(&e) => outcome.pointer_owed = Some(format!("{e:#}")),
@@ -2453,8 +2479,9 @@ fn count_holds_io(checks: usize, writes: usize) {
 /// `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`, and only once the bucket
 /// confirms it is the same body written to the mirror, so the next tick's
 /// check finds it without a request; a failed PUT, or one the bucket
-/// doesn't answer within [`POINTER_WAIT`], writes no mirror copy and the
-/// next tick tries again. The mirror keeps the pointer at the flat local
+/// doesn't answer in time, writes no mirror copy and the next tick tries
+/// again. The time is [`POINTER_WAIT`] here; [`hold_waiting`] takes it from
+/// its caller. The mirror keeps the pointer at the flat local
 /// path, the one a read of the mirror lists. It says nothing about a
 /// pointer the bucket lost since: [`crate::session::holds_check`] does.
 ///
@@ -2465,6 +2492,17 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
     anchor: &str,
     workflow: &str,
     session_id: &str,
+) -> anyhow::Result<PointerWrite> {
+    ensure_pointer_within(store, anchor, workflow, session_id, PointerWait::Short)
+}
+
+/// [`ensure_holds_pointer`], with as long as `wait` says for the bucket.
+fn ensure_pointer_within<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    workflow: &str,
+    session_id: &str,
+    wait: PointerWait,
 ) -> anyhow::Result<PointerWrite> {
     anyhow::ensure!(
         crate::discover::validate_workflow_name(anchor).is_ok()
@@ -2486,21 +2524,34 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    write_holds_pointer(store, anchor, workflow, session_id, PointerPut::Own)
+    write_holds_pointer(store, anchor, workflow, session_id, PointerPut::Own(wait))
 }
 
-/// How long koto waits for the bucket to take one holds pointer, once it
-/// knows where the pointer goes. The command that writes it has other work,
-/// and a pointer that didn't go up is written again later.
+/// How long a command that still has to answer waits for the bucket to take
+/// one holds pointer, once it knows where the pointer goes: a tick, and a
+/// `koto init` that creates a session ([`PointerWait::Short`]). A pointer
+/// that didn't go up is written again later.
 pub const POINTER_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the bucket has to take a command's own holds pointer. The
+/// command says which, since it knows whether its answer is still to come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerWait {
+    /// [`POINTER_WAIT`]: the answer comes after the pointer.
+    Short,
+    /// As long as any other request to the bucket: the answer is out, so
+    /// nobody waits for it, and no later command may come to write the
+    /// pointer.
+    Full,
+}
 
 /// How [`write_holds_pointer`] puts a pointer in the bucket.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PointerPut {
-    /// A command's own session: over whatever is there. The bucket has
-    /// [`POINTER_WAIT`] to take it, which starts after the lookup an anchor
-    /// may need that records no prefix.
-    Own,
+    /// A command's own session: over whatever is there. The bucket's time to
+    /// take it starts after the lookup an anchor may need that records no
+    /// prefix.
+    Own(PointerWait),
     /// One a listing didn't show, by `until`, and only where still none is.
     /// Another home may have written it since, for a newer session of that
     /// name, and what this home knows of the name can be older.
