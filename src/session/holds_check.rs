@@ -52,13 +52,16 @@
 //! removed still gets pointers here; a read ignores them, and they stay in
 //! the bucket.
 //!
-//! While this home's own holds folder of an anchor can't be used (it is a
-//! symlink, or can't be written), koto writes no pointer under that anchor
-//! and says nothing. It looks again each time the check window has passed,
-//! with one listing, so the pointers go up once the folder is repaired.
+//! While this home's own holds folder of an anchor can't be used (it or a
+//! folder above it is a symlink, or it can't be opened or created), koto
+//! writes no pointer under that anchor. That is a comparison that failed like
+//! any other: while a pointer is missing, the line on stderr names the folder
+//! and comes back each time the check window has passed, with one listing
+//! each time, until somebody repairs it.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::engine::types::SessionKind;
@@ -237,8 +240,8 @@ fn settle_earlier(cloud: &CloudBackend, anchor: &str, until: Instant, failed: &m
 enum Look {
     /// Every pointer koto can write is in place, or there is none to write.
     Settled,
-    /// The last comparison still stands, the anchor's own log can't be read,
-    /// or its holds folder can't be used: it is looked at again later.
+    /// The last comparison still stands, or the anchor's own log can't be
+    /// read: it is looked at again later.
     Later,
     Unsettled(Unsettled),
 }
@@ -262,15 +265,14 @@ fn look(cloud: &CloudBackend, anchor: &str, until: Instant) -> Look {
         // the anchor opened would put off the first comparison that counts.
         Ok(held) if held.is_empty() => return Look::Settled,
         Ok(held) => compare(cloud, anchor, &held, until),
-        Err(e) => Err(Incomplete::Failed(None, e)),
+        Err(e) => Err((None, e)),
     };
     // The time it ended, so that one that used all of its time isn't due
     // again at once.
     sync_stamp::save_holds_check(&dir, &bucket, settled.is_ok(), SystemTime::now());
     match settled {
         Ok(()) => Look::Settled,
-        Err(Incomplete::Folder) => Look::Later,
-        Err(Incomplete::Failed(missing, reason)) => Look::Unsettled(Unsettled {
+        Err((missing, reason)) => Look::Unsettled(Unsettled {
             anchor: anchor.to_string(),
             missing,
             reason: one_line(&reason),
@@ -295,23 +297,34 @@ fn due(last: Option<(Duration, bool)>, window: Duration) -> bool {
     }
 }
 
-/// Why a comparison isn't complete.
-enum Incomplete {
-    /// This home's own holds folder can't be used, so no pointer was sent.
-    /// The bucket has no part in it, and the caller says nothing.
-    Folder,
-    /// How many pointers are missing, and of how many sessions, when koto
-    /// can tell, and why.
-    Failed(Option<(usize, usize)>, String),
+/// What is wrong with this home's holds folder of the anchor in `dir`, below
+/// which a pointer failed with `e`. koto opens none of the folders through a
+/// symlink, and the system's own word for that is "Not a directory".
+fn folder_fault(dir: &Path, e: &anyhow::Error) -> String {
+    let mut at = dir.to_path_buf();
+    for part in std::iter::once("ctx").chain(anchor::HOLDS_AREA.split('/')) {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink()) {
+            return format!(
+                "{} is a symlink, and koto writes nothing below one",
+                at.display()
+            );
+        }
+    }
+    format!("the folder {} can't be used: {e:#}", at.display())
 }
+
+/// How many pointers are missing, and of how many sessions, when koto can
+/// tell, and why.
+type Failure = (Option<(usize, usize)>, String);
 
 fn compare(
     cloud: &CloudBackend,
     anchor: &str,
     held: &[Held],
     until: Instant,
-) -> Result<(), Incomplete> {
-    let unknown = |reason: String| Incomplete::Failed(None, reason);
+) -> Result<(), Failure> {
+    let unknown = |reason: String| (None, reason);
     // No answer of the command speaks of these pointers.
     let _older = store_context::push_older_writes();
     // An anchor whose header records no prefix costs a lookup, with the
@@ -339,28 +352,31 @@ fn compare(
         .iter()
         .filter(|h| !there.contains(&(h.prefix.clone(), h.name.clone())))
         .collect();
-    let failed: Vec<anyhow::Error> = crate::decisions::fan_out(&missing, WRITERS, |h| {
+    let failed: Vec<String> = crate::decisions::fan_out(&missing, WRITERS, |h| {
         if Instant::now() >= until {
-            let why = format!("it stopped after {} seconds", TIME_LIMIT.as_secs());
-            return Some(anchor::PointerRefused::new(&why).into());
+            return Some(format!("it stopped after {} seconds", TIME_LIMIT.as_secs()));
         }
-        anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until).err()
+        match anchor::write_holds_pointer(cloud, anchor, &h.name, &h.session_id, until) {
+            Ok(_) => None,
+            Err(e) if anchor::bucket_refused(&e) => Some(format!("{e:#}")),
+            // The bucket has it, and that is all a read elsewhere needs.
+            Err(e) if e.is::<anchor::PointerSent>() => None,
+            Err(e) if e.is::<std::io::Error>() => {
+                Some(folder_fault(&cloud.session_dir(anchor), &e))
+            }
+            // One that can't be built is never written, so it doesn't keep
+            // the anchor on a list.
+            Err(_) => None,
+        }
     })
     .into_iter()
     .flatten()
     .collect();
-    let mut refused = failed.iter().filter(|e| anchor::bucket_refused(e));
-    if let Some(first) = refused.next() {
-        let missing = refused.count() + 1;
-        let reason = format!("{first:#}");
-        return Err(Incomplete::Failed(Some((missing, held.len())), reason));
+    let missing = failed.len();
+    match failed.into_iter().next() {
+        Some(first) => Err((Some((missing, held.len())), first)),
+        None => Ok(()),
     }
-    // Any other failure is this home's folder. A pointer that can't be built
-    // at all says nothing about it, and doesn't keep the anchor on a list.
-    if failed.iter().any(|e| e.is::<std::io::Error>()) {
-        return Err(Incomplete::Folder);
-    }
-    Ok(())
 }
 
 /// The sessions of this home that hold a held-by link to `anchor` and whose

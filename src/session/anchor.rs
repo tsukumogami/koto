@@ -2386,7 +2386,7 @@ pub enum PointerWrite {
 /// didn't answer in time, or `--offline` was given and nothing was sent. A
 /// write that fails any other way fails the same way again: for good when the
 /// session has no session id, and until somebody repairs it when this home's
-/// holds directory is a symlink or can't be written.
+/// holds directory can't be used, a symlink for example.
 #[derive(Debug)]
 pub(crate) struct PointerRefused(String);
 
@@ -2410,6 +2410,17 @@ impl std::error::Error for PointerRefused {}
 /// succeed.
 pub(crate) fn bucket_refused(e: &anyhow::Error) -> bool {
     e.is::<PointerRefused>()
+}
+
+/// The context of a [`write_holds_pointer`] that failed only once the bucket
+/// had taken the pointer: what's missing is this home's copy of it.
+#[derive(Debug)]
+pub(crate) struct PointerSent;
+
+impl std::fmt::Display for PointerSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the bucket has the pointer, but this home's copy couldn't be written")
+    }
 }
 
 #[cfg(test)]
@@ -2485,8 +2496,9 @@ pub const POINTER_WAIT: Duration = Duration::from_secs(5);
 /// Write the pointer [`ensure_holds_pointer`] describes without looking for
 /// one first: to the bucket, on the cloud backend, by `until`, and then
 /// here. A copy already here stays as it is ([`PointerWrite::Lost`]). A
-/// pointer written again keeps its time ([`held_since`]). The names and the
-/// session id are the caller's to check.
+/// pointer written again keeps its time ([`held_since`]). A failure after the
+/// bucket took it is a [`PointerSent`]. The names and the session id are the
+/// caller's to check.
 pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     store: &S,
     anchor: &str,
@@ -2505,9 +2517,20 @@ pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
     // The bucket's copy goes up only once the local holds directory is open,
     // so an anchor whose directory is gone or whose holds area is a symlink
     // costs no request on any tick.
-    publish_holds_pointer(&base, anchor, workflow, &body, || match store.as_cloud() {
-        Some(cloud) => cloud.put_holds_pointer(anchor, workflow, &body, until),
-        None => Ok(()),
+    let sent = std::cell::Cell::new(false);
+    publish_holds_pointer(&base, anchor, workflow, &body, || {
+        if let Some(cloud) = store.as_cloud() {
+            cloud.put_holds_pointer(anchor, workflow, &body, until)?;
+            sent.set(true);
+        }
+        Ok(())
+    })
+    .map_err(|e| {
+        if sent.get() {
+            e.context(PointerSent)
+        } else {
+            e
+        }
     })
 }
 

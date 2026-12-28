@@ -331,10 +331,11 @@ fn a_session_gone_from_the_bucket_gets_a_pointer_the_read_ignores() {
     assert!(unread(&read).is_empty(), "{read}");
 }
 
-/// koto refuses to write below a holds directory that is a symlink, each
-/// time. Nothing promises a later write.
+/// koto refuses to write below a holds directory that is a symlink until
+/// somebody repairs it. `koto init` promises no later write, and the
+/// comparison at the next tick names the folder.
 #[test]
-fn a_pointer_that_can_never_be_written_is_not_called_owed() {
+fn a_holds_folder_that_is_a_symlink_is_named_by_the_tick_and_not_called_owed() {
     let p = pair();
     lane(&p);
     let holds =
@@ -351,7 +352,34 @@ fn a_pointer_that_can_never_be_written_is_not_called_owed() {
     assert!(told(&out).is_empty(), "{}", out.stderr);
     let out = tick(&p.b, "other", &p.child, &[ALWAYS]);
     assert_ok(&out);
+    assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+    let line = told(&out)[0];
+    assert!(line.contains("1 of the 2 sessions"), "{line}");
+    let named = format!("{} is a symlink", holds.display());
+    assert!(line.contains(&named), "{line}");
+}
+
+/// A holds folder koto can open and not write to keeps only this home's copy
+/// away. The bucket gets the pointer, and there's nothing to report.
+#[test]
+fn a_holds_folder_that_is_read_only_keeps_no_pointer_from_the_bucket() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = pair();
+    lane(&p);
+    let holds =
+        p.b.home
+            .join(".koto/sessions")
+            .join(&p.child)
+            .join("ctx/koto/holds");
+    let key = pointer(&p.b, &p.child, "lane");
+    p.s3.remove(&key);
+    let mode = |bits| std::fs::set_permissions(&holds, PermissionsExt::from_mode(bits)).unwrap();
+    mode(0o500);
+    let out = open_again(&p.b, "child", &[ALWAYS]);
+    mode(0o700);
+    assert_ok(&out);
     assert!(told(&out).is_empty(), "{}", out.stderr);
+    assert!(p.s3.object(&key).is_some());
 }
 
 #[test]
@@ -1141,8 +1169,8 @@ fn several_failed_comparisons_are_one_line_and_leave_the_others_made() {
 }
 
 /// A closed anchor's holds folder is a symlink, which koto doesn't write
-/// below. Nothing is said and nothing sent, and the anchor stays on the list,
-/// so its pointer goes up once the folder is repaired.
+/// below. Each comparison names the folder and sends nothing, and the anchor
+/// stays on the list, so its pointer goes up once the folder is repaired.
 #[test]
 fn a_closed_anchor_is_compared_again_once_its_holds_folder_is_repaired() {
     let p = pair();
@@ -1166,7 +1194,11 @@ fn a_closed_anchor_is_compared_again_once_its_holds_folder_is_repaired() {
         p.s3.clear_requests();
         let out = tick(&p.b, "later-run", &successor, &[ALWAYS]);
         assert_ok(&out);
-        assert!(told(&out).is_empty(), "{}", out.stderr);
+        assert_eq!(told(&out).len(), 1, "{}", out.stderr);
+        let line = told(&out)[0];
+        assert!(line.contains(&format!("anchor '{first}'")), "{line}");
+        let named = format!("{} is a symlink", holds.display());
+        assert!(line.contains(&named), "{line}");
         assert_eq!(asked(&p.s3, &p.b, &first), (1, 0));
         assert_eq!(left(), [first.clone()]);
     }
@@ -1174,7 +1206,9 @@ fn a_closed_anchor_is_compared_again_once_its_holds_folder_is_repaired() {
 
     std::fs::remove_file(&holds).unwrap();
     std::fs::rename(&aside, &holds).unwrap();
-    assert_ok(&tick(&p.b, "later-run", &successor, &[ALWAYS]));
+    let out = tick(&p.b, "later-run", &successor, &[ALWAYS]);
+    assert_ok(&out);
+    assert!(told(&out).is_empty(), "{}", out.stderr);
     assert!(listed(&p, &q));
     assert!(left().is_empty(), "{:?}", left());
 }
