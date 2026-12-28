@@ -460,6 +460,11 @@ pub(crate) fn actor() -> SupersedeActor {
 /// continues `succ` (directly or through its predecessors), or `succ`'s own
 /// supersede chain leads to `pred`. Only an existing `succ` can be in
 /// either.
+///
+/// A predecessor whose relations can't be read ends the backward walk, so
+/// `false` can also mean that koto couldn't tell. The one caller refuses the
+/// command either way and only picks the refusal's code by it: don't allow
+/// anything on a `false`.
 fn closes_a_loop(backend: &Backend, succ: &str, pred: &str) -> bool {
     // Backward, through the continues relations PRED's chain records.
     let mut visited = HashSet::from([pred.to_string()]);

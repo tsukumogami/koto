@@ -252,7 +252,7 @@ Names read from `<pred>`'s log or the bucket are checked before koto builds a pa
 {"error":{"code":"session_superseded","message":"session 'coord-1' was superseded by 'coord-2' (session_superseded), so nothing was written; continue in 'coord-2'","details":[]},"superseded_by":"coord-2","newest":"coord-2","actor":{"host":"build-1","user":"dev"}}
 ```
 
-Reads keep working: `koto context get`, `koto context exists`, `koto context list`, `koto status`, `koto workflows` and `koto session hierarchy` all answer for `<pred>` as before.
+Reads keep working: `koto context get`, `koto context exists`, `koto context list`, `koto status`, `koto workflows` and `koto session hierarchy` all answer for `<pred>` as before. One exception: when the bucket's list of `<pred>`'s keys is damaged, `koto context get` and `koto context list` exit 3 and go on doing so, since koto refuses the adds and removals that would replace that list. [context list](#context-list) says how to read this host's copy then.
 
 A run an older koto closed as replaced by another run carries the same fence, marked `replaced`, and is refused the same way, with the same code and fields; only the message changes, saying the session `was replaced by` its replacement where it would say `was superseded by`.
 
@@ -1774,6 +1774,54 @@ koto context list <name> --prefix "review/"
 ```
 
 Returns an empty array `[]` when no keys exist (or none match the prefix).
+
+Under the cloud backend the list is this host's keys together with those in the
+bucket's list of the session's keys. When the bucket shows that list and koto
+can't read it, because fetching it fails or its bytes don't parse, the command
+prints no array: it exits 3 with a JSON error on stdout that says keys may be
+missing on this host and to run the command again. If the error stays, the
+list itself may be damaged: running the command again doesn't change it, and
+neither does `koto session flush` when nothing waits to be sent.
+
+The next `koto context add` or `koto context remove` replaces a damaged list
+with one of that host's keys. It has to run on a host that is up to date with
+the bucket, normally the one that wrote to the session last. Any other host is
+refused with `session_conflict`, and the list stays as it is. koto's message
+then offers `koto session resolve <name> --keep <local|remote>`. Don't run it
+with `--keep remote` while the list is damaged: it copies the damaged list over
+that host's own, and `koto context add` then fails there too. If the host that
+wrote last is gone, a person has to decide which values count: either side of
+`koto session resolve` can lose some.
+
+Once the list is replaced the error is gone, but keys the replacing host doesn't
+hold are missing from it, and koto doesn't say so. `koto context list` on each
+host still names the keys in that host's own list, so running it on every host
+that worked on the session shows what the bucket's list lacks. That doesn't hold
+for a host where `--keep remote` has run since: its own list is then the
+bucket's. Don't just add such a key again: that host's copy can be older than
+the value another host wrote
+([koto#1363](https://github.com/tsukumogami/koto/issues/1363)).
+
+While the list can't be read, `koto context get` exits 3 for every key too,
+those stored on this host included. On a superseded session koto refuses the
+adds and removals that would replace a damaged list, so both commands go on
+exiting 3 there. This host's copy can still be read, without a request to the
+bucket:
+
+```bash
+KOTO_SESSION_BACKEND=local koto context list <name>
+KOTO_SESSION_BACKEND=local koto context get <name> <key>
+```
+
+That shows only what this host holds: keys may be missing, and a value may be
+older than the bucket's. If the values matter, do the same on every host that
+worked on the session. On a host where `--keep remote` copied the damaged list,
+this `list` fails as well, while `get` still reads the values stored there. Use
+this setting only to read; never write to the session with it.
+
+When the bucket doesn't answer at all, a session of this workspace is listed
+from this host, with a warning on stderr, and keys only the bucket holds aren't
+in that list.
 
 #### context history
 

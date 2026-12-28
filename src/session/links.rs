@@ -25,7 +25,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::session::context::ContextStore;
+use crate::session::context::{ContextStore, KeysUnread};
 use crate::session::context_log::{
     added_event, append_to_session_best_effort, WRITER_AGENT, WRITER_KOTO,
 };
@@ -734,9 +734,44 @@ pub(crate) fn remove_reserved_record(
 /// suits showing a session's links. It is not the reader a retention
 /// decision needs: that one must refuse symlinks, keep unknown kinds and
 /// versions as edges, and treat anything unreadable as a reason to keep.
+///
+/// A session whose list in the bucket can't be read is an error here
+/// ([`KeysUnread`]); a caller that goes on all the same uses
+/// [`read_links_here`].
 pub fn read_links(store: &dyn ContextStore, session: &str) -> anyhow::Result<Vec<Link>> {
+    let keys = store.list_keys(session, Some(LINKS_PREFIX))?;
+    Ok(links_at(store, session, keys))
+}
+
+/// What [`read_links_here`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinksHere {
+    pub links: Vec<Link>,
+    /// `false` when the bucket showed a list that couldn't be read, so others
+    /// may be missing; the caller says so. `true` doesn't promise that
+    /// these are all of them: with the whole bucket out of reach they are
+    /// this host's ([`ContextStore::list_keys`]).
+    pub complete: bool,
+}
+
+/// [`read_links`] for a caller that does what it can with the links on this
+/// host when the bucket's list can't be read, instead of stopping. Any other
+/// failure is an error, as there.
+pub fn read_links_here(store: &dyn ContextStore, session: &str) -> anyhow::Result<LinksHere> {
+    let (keys, complete) = match store.list_keys(session, Some(LINKS_PREFIX)) {
+        Ok(keys) => (keys, true),
+        Err(e) => (e.downcast::<KeysUnread>()?.held, false),
+    };
+    Ok(LinksHere {
+        links: links_at(store, session, keys),
+        complete,
+    })
+}
+
+/// The links stored under `keys`, in their order.
+fn links_at(store: &dyn ContextStore, session: &str, keys: Vec<String>) -> Vec<Link> {
     let mut links = Vec::new();
-    for key in store.list_keys(session, Some(LINKS_PREFIX))? {
+    for key in keys {
         let Some((kind, peer)) = key
             .strip_prefix(LINKS_PREFIX)
             .and_then(|rest| rest.split_once('/'))
@@ -760,7 +795,7 @@ pub fn read_links(store: &dyn ContextStore, session: &str) -> anyhow::Result<Vec
             body,
         });
     }
-    Ok(links)
+    links
 }
 
 /// The most supersede hops [`newest_member`] follows. A longer chain stops
@@ -963,6 +998,62 @@ mod tests {
             .remove_with_writer("s", "koto/links/dispatched-by/a", WRITER_AGENT)
             .is_err());
         assert!(b.ctx_exists("s", "koto/links/dispatched-by/a"));
+    }
+
+    /// A store whose list can't be read whole: `Some` of the keys it holds
+    /// here, or `None` when it can't say even that.
+    struct Unread<'a>(&'a LocalBackend, Option<Vec<String>>);
+
+    impl ContextStore for Unread<'_> {
+        fn add(&self, session: &str, key: &str, content: &[u8]) -> anyhow::Result<()> {
+            self.0.add(session, key, content)
+        }
+        fn get(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+            self.0.get(session, key)
+        }
+        fn ctx_exists(&self, session: &str, key: &str) -> bool {
+            self.0.ctx_exists(session, key)
+        }
+        fn remove(&self, session: &str, key: &str) -> anyhow::Result<()> {
+            self.0.remove(session, key)
+        }
+        fn list_keys(&self, session: &str, _: Option<&str>) -> anyhow::Result<Vec<String>> {
+            let Some(held) = self.1.clone() else {
+                anyhow::bail!("no answer");
+            };
+            Err(KeysUnread {
+                session: session.to_string(),
+                home: "0123456789abcdef".to_string(),
+                held,
+            }
+            .into())
+        }
+    }
+
+    /// koto#1428: a list the bucket shows and koto can't read stops
+    /// `read_links`; `read_links_here` gives the links on this host and says
+    /// that they may not be all.
+    #[test]
+    fn links_of_a_list_that_cannot_be_read_are_the_ones_here_and_marked() {
+        let (_tmp, b) = backend();
+        make_session(&b, "child", "child-id", None);
+        let hints = LinkHints::default();
+        write_link(&b, "child", LinkKind::HeldBy, "holder", &hints).unwrap();
+        let whole = read_links_here(&b, "child").unwrap();
+        assert!(whole.complete);
+        assert_eq!(whole.links, read_links(&b, "child").unwrap());
+        assert_eq!(whole.links.len(), 1);
+
+        let held = b.list_keys("child", Some(LINKS_PREFIX)).unwrap();
+        let unread = Unread(&b, Some(held));
+        let error = read_links(&unread, "child").unwrap_err().to_string();
+        assert!(error.contains("keys may be missing"), "{error}");
+        let here = read_links_here(&unread, "child").unwrap();
+        assert!(!here.complete);
+        assert_eq!(here.links, whole.links);
+
+        let error = read_links_here(&Unread(&b, None), "child").unwrap_err();
+        assert_eq!(error.to_string(), "no answer");
     }
 
     #[test]

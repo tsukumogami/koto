@@ -1058,6 +1058,18 @@ to `0.9.x`).
   that isn't there, unless it repaired the end of the log before it failed. An
   add whose event is written and whose push failed still prints `push_owed` with
   `applied: true`.
+- **`koto context list` no longer prints a short list as if it were whole
+  ([koto#1428](https://github.com/tsukumogami/koto/issues/1428)).** Under the
+  cloud backend, when the bucket showed a session's list of context keys and
+  that list couldn't be fetched or parsed, the command printed this host's keys
+  alone and exited 0. It now exits 3 with an error that says keys may be missing
+  and to run the command again, as it already did for a session of another
+  workspace. `koto init --continues --supersede` run again on a session that is
+  already open stops the same way and writes nothing. So does
+  `koto session import`, with exit 1, when it is run again on a host that has
+  the copy but not its relation to the source. A run that ends still wakes the
+  waiting sessions this host knows of, and warns that others may be missing.
+  With the whole bucket out of reach this host still answers.
 - **A parent no longer removes a running batch child that holds an open
   question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
   When a task that a running child waits on failed or was skipped, the

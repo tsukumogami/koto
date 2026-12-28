@@ -33,7 +33,7 @@ use crate::engine::atomic_fs::StagedFile;
 use crate::engine::persistence::LogLeft;
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
-use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
+use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore, KeysUnread};
 use crate::session::context_event::ContextEventFailed;
 use crate::session::local::{repo_id, LocalBackend};
 use crate::session::name_index;
@@ -8831,17 +8831,26 @@ impl ContextStore for CloudBackend {
             prefix,
             &self.manifest_cache,
         );
-        // A home that isn't this directory's own is read strictly: a
-        // listing that fails, or a manifest it shows that can't be fetched,
-        // is an error rather than the local keys alone.
-        if remote.is_none() && !home.own_workspace && self.probe(session)?.manifest_etag.is_some() {
-            anyhow::bail!(
-                "cloud sync: the bucket lists a context manifest for session '{}' under prefix \
-                 {} but fetching it failed, so the local list may be stale; run the command \
-                 again",
-                session,
-                home.prefix
-            );
+        // A manifest the listing shows and koto can't read is an error, never
+        // the local keys alone (koto#1428). When the listing itself failed,
+        // this host answers for a session of its own workspace, while a home
+        // that isn't this directory's own is read strictly. The probe keeps
+        // its answer, so asking it here sends nothing.
+        if remote.is_none() {
+            let listed = match self.probe(session) {
+                Ok(probe) => probe.manifest_etag.is_some(),
+                Err(_) if home.own_workspace => false,
+                Err(e) => return Err(e),
+            };
+            if listed {
+                keys.sort();
+                return Err(KeysUnread {
+                    session: session.to_string(),
+                    home: home.prefix.clone(),
+                    held: keys,
+                }
+                .into());
+            }
         }
         for k in remote.into_iter().flatten() {
             if !keys.contains(&k) && !pending.removed.contains(&k) {
@@ -9717,6 +9726,12 @@ impl CloudBackend {
                 ),
             ));
         }
+        // `held` is what this host has. The write below reads the bucket's
+        // list too, and when that fails the back-reference is taken back,
+        // also one that another host wrote for this relation. So a list that
+        // can't be read stops here, before anything is written. Which
+        // relations the bucket has isn't used: the write looks itself.
+        links::continues_of(self, target).map_err(|e| failed(&format!("{e:#}")))?;
 
         let holder_id = self
             .local

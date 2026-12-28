@@ -170,9 +170,39 @@ pub trait ContextStore: Send + Sync {
         self.remove(session, key)
     }
 
-    /// List all keys, optionally filtered by prefix.
+    /// List all keys, optionally filtered by prefix. A store that knows of a
+    /// list it can't read fails with [`KeysUnread`] rather than answer with
+    /// the keys it can see. The answer can be short all the same: when the
+    /// whole bucket is out of reach, a session of this workspace is answered
+    /// with this host's keys and a warning.
     fn list_keys(&self, session: &str, prefix: Option<&str>) -> anyhow::Result<Vec<String>>;
 }
+
+/// The bucket shows a list of context keys for a session and koto couldn't
+/// read it, so only the keys on this host are known (koto#1428).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeysUnread {
+    pub session: String,
+    /// The workspace prefix the session lives under in the bucket.
+    pub home: String,
+    /// The keys on this host that [`ContextStore::list_keys`] was asked for,
+    /// sorted: some of the session's keys, and maybe not all.
+    pub held: Vec<String>,
+}
+
+impl std::fmt::Display for KeysUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "cloud sync: the bucket lists a context manifest for session '{}' under prefix {} \
+             but reading it failed, so keys may be missing from the list on this host; run the \
+             command again, and if the error stays, the list itself may be damaged",
+            self.session, self.home
+        )
+    }
+}
+
+impl std::error::Error for KeysUnread {}
 
 #[cfg(test)]
 mod tests {

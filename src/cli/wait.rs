@@ -938,7 +938,9 @@ fn write_waited_by(backend: &crate::session::Backend, waiter: &str, named: &[Str
 /// "look again". A waiter whose wait ended, was replaced by one that no
 /// longer names `name`, or that the store no longer holds, is not, and
 /// neither is a link naming no valid session. Never fails the caller: a
-/// links read, root or ring that fails is one warning on stderr.
+/// links read, root or ring that fails is one warning on stderr. When the
+/// bucket's list of `name`'s keys can't be read, the waiters whose links are
+/// on this host are rung and one warning says that others may be missing.
 ///
 /// A process that sends no request for `name` (`--offline`, or
 /// `--allow-store-mismatch` on a session of another store) rings nothing:
@@ -948,12 +950,22 @@ pub(crate) fn ring_waiters(backend: &dyn SessionBackend, store: &dyn ContextStor
     if crate::session::store_context::offline_for(name) {
         return;
     }
-    let waiters: Vec<String> = match links::read_links(store, name) {
-        Ok(found) => found
-            .into_iter()
-            .filter(|l| l.kind == LinkKind::WaitedBy)
-            .map(|l| l.peer)
-            .collect(),
+    let waiters: Vec<String> = match links::read_links_here(store, name) {
+        Ok(found) => {
+            if !found.complete {
+                eprintln!(
+                    "warning: the bucket's list of the context keys of '{name}' could not be \
+                     read, so sessions waiting on it may be missing from those rung now; such a \
+                     session still finds '{name}' ended when it next checks its wait"
+                );
+            }
+            found
+                .links
+                .into_iter()
+                .filter(|l| l.kind == LinkKind::WaitedBy)
+                .map(|l| l.peer)
+                .collect()
+        }
         Err(e) => {
             eprintln!("warning: no waiter of '{name}' was rung: its links could not be read: {e}");
             return;
