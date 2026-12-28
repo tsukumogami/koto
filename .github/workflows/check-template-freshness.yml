@@ -15,7 +15,7 @@ on:
           or pin a specific version like 'v0.5.0'. Passed to install.sh --version.
         required: false
         type: string
-        default: 'v0.62.1'
+        default: 'v0.63.0'
       check-html:
         description: >
           Also check HTML freshness. When true, the workflow verifies
@@ -62,8 +62,9 @@ jobs:
       # retry is an inline copy of retry_download from
       # .github/actions/ci-download/retry-download.sh in the koto repository:
       # the same attempts, pauses, messages, escaping and injection switch.
-      # Change both together. The installer reads GITHUB_TOKEN when it asks
-      # the GitHub API for the latest release.
+      # Change both together; scripts/ci/retry-download_test.sh fails when they
+      # behave differently. The installer reads GITHUB_TOKEN when it asks the
+      # GitHub API for the latest release.
       - name: Install koto
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -82,7 +83,7 @@ jobs:
           }
           retry_download() {
             local tool version max_attempts=3 attempt=1 status=0 pause
-            local -a pauses=(5 10)
+            local -a pauses=(10 60)
             tool=$(_retry_download_escape "$1")
             version=$(_retry_download_escape "$2")
             shift 2

@@ -1,3 +1,4 @@
+mod answer_place;
 pub mod batch;
 pub mod batch_error;
 pub mod batch_view;
@@ -759,10 +760,33 @@ pub enum SessionCommand {
         name: Option<String>,
 
         /// With no name: print `root`, `backend`, `backend_source`, `bucket`
-        /// (cloud only) and `backend_ignored` (when `KOTO_HOME` kept the run
-        /// off a cloud backend another layer asked for) as JSON
+        /// (cloud only), `backend_ignored` (when `KOTO_HOME` kept the run
+        /// off a cloud backend another layer asked for), `home_id` (when the
+        /// koto home has one koto can use) and `home_id_state` as JSON
         #[arg(long, conflicts_with = "name")]
         json: bool,
+    },
+    /// Give a copied koto home an id of its own
+    ///
+    /// For a person to run, on the copy, after a koto root was copied to
+    /// another machine or its id file was damaged: koto says so when it
+    /// happens and never runs this itself. Don't run it on a koto home that
+    /// two machines share: each would take the other's id for a copy.
+    ///
+    /// Prints `old_home_id` (null when it couldn't be read) and `home_id` as
+    /// JSON. Refused when the id file is in order or koto can't open it,
+    /// unless `--replace` is given, and always when the home has no id yet:
+    /// the next `koto init`, `koto next`, `koto rewind`, `koto session
+    /// import` or question raised in it makes one. Questions already raised
+    /// keep the id they were raised with, and so do the steps already in a
+    /// session's log.
+    NewHomeId {
+        /// Also replace an id whose file is in order or can't be opened:
+        /// for a copy koto can't notice, such as one made on the same
+        /// machine. Use it only on the copy, never on the original: the
+        /// original's questions would then read as raised in another home
+        #[arg(long)]
+        replace: bool,
     },
     /// List all sessions as JSON
     ///
@@ -1925,7 +1949,8 @@ pub enum DecisionsSubcommand {
     /// every entry koto finds about it in causal order. Under the local
     /// backend it reads the local store only; under the cloud backend it
     /// may also ask the bucket. `unread` names what koto tried to read and
-    /// couldn't. Records nothing
+    /// couldn't, an index of aimed records that isn't marked complete and,
+    /// under the local backend, a bucket it didn't ask. Records nothing
     History {
         /// The question's identity
         identity: String,
@@ -2078,12 +2103,14 @@ pub(crate) fn exit_with_error_code(error: serde_json::Value, code: i32) -> ! {
     // passed; past it the read-deadline error is the only output.
     crate::read_deadline::settle();
     // A write this command applied before it failed is still owed: the
-    // push object says so in place of the error, exit 3.
+    // push object says so in place of the error, exit 3. What only other
+    // commands owe leaves the error as it is, with a line on stderr.
     write_contract::before_print(&error);
     // A replaced name this command couldn't follow to its live session is
     // the caller's to settle, exit 2, whatever text the command made of it.
     let (error, code) = with_follow_refusal(error, code);
     println!("{}", serde_json::to_string(&error).unwrap_or_default());
+    write_contract::print_owed_line();
     crate::exit::exit(code);
 }
 
@@ -2386,12 +2413,21 @@ pub(super) fn tick_lock_wait() -> std::time::Duration {
     TICK_LOCK_WAIT
 }
 
-/// Whether a tick has to read its log again after the wake pass, which runs
-/// after the tick's first read: when the pass reports emissions, and when it
-/// fails, since a batch appends its event before the steps that can fail it
-/// and an error carries no count of what already landed.
+/// Whether the wake pass wrote to the tick's log, or may have. The tick then
+/// has to read its log again, since the pass runs after its first read, and
+/// has to answer for the write if it fails later.
+///
+/// The events it reports count. Its recoveries don't: one only rings the
+/// requester again and writes to no log. A pass that failed counts, since a
+/// batch appends its event before the steps that can fail it and an error
+/// carries no count of what landed. It may have written nothing, and a tick
+/// that fails after it then says `applied: true` for nothing. That is the
+/// lesser harm: the caller is told to look before it repeats the command,
+/// where the other answer would hide a write.
 #[cfg(any(unix, test))]
-fn wake_pass_needs_reread(pass: &anyhow::Result<crate::engine::wake::WakeEmissionOutcome>) -> bool {
+fn wake_pass_may_have_written(
+    pass: &anyhow::Result<crate::engine::wake::WakeEmissionOutcome>,
+) -> bool {
     match pass {
         Ok(outcome) => outcome.events_emitted > 0,
         Err(_) => true,
@@ -2510,6 +2546,13 @@ pub fn report_failure(e: &anyhow::Error) -> i32 {
     if let Some(code) = write_contract::on_failure(e) {
         return code;
     }
+    let code = report_own_error(e);
+    write_contract::print_owed_line();
+    code
+}
+
+/// [`report_failure`] for an error that stands as the command's answer.
+fn report_own_error(e: &anyhow::Error) -> i32 {
     if let Some(refused) = crate::session::cloud::follow_refused(e) {
         eprintln!("{refused}");
         return EXIT_CALLER_ERROR;
@@ -2637,9 +2680,10 @@ fn build_backend() -> Result<Backend> {
 
 /// What `koto session dir --json` prints: the koto root, the backend the
 /// config resolved and where that came from, the sessions directory that
-/// backend keeps on this host, the bucket for the cloud backend, and the
-/// setting `KOTO_HOME` ignored, if any. Built from the loaded config and the
-/// environment alone: no backend, no request, nothing opened or written.
+/// backend keeps on this host, the home wake file with its format and kinds,
+/// the bucket for the cloud backend, the setting `KOTO_HOME` ignored, if
+/// any, and the home's id. Built from the loaded config, the environment and
+/// the id's file alone: no backend, no request, nothing written.
 fn session_dir_report(
     root: &std::path::Path,
     config: &crate::config::KotoConfig,
@@ -2665,12 +2709,20 @@ fn session_dir_report(
     if let Ok(sessions) = koto_session_reader::source::sessions_dir(Some(kind)) {
         out["sessions"] = serde_json::json!(sessions.display().to_string());
     }
+    if let Ok(located) = koto_session_reader::source::locate_sessions_dir(Some(kind)) {
+        out["changes"] = crate::engine::home_wake::describe(&located);
+    }
     if config.session.backend == "cloud" {
         out["bucket"] = serde_json::json!(config.session.cloud.bucket);
     }
     if let Some(ignored) = &config.session_env.backend_ignored {
         out["backend_ignored"] = serde_json::json!(ignored);
     }
+    let home_id = crate::home_id::read(root);
+    if let Some(id) = home_id.usable() {
+        out["home_id"] = serde_json::json!(id);
+    }
+    out["home_id_state"] = serde_json::json!(home_id.state());
     out["project_config"] = config.project_config.to_json();
     out
 }
@@ -2722,8 +2774,12 @@ fn handle_workflows_action(action: WorkflowsAction) -> Result<()> {
 /// writes the real home's journal (see `crate::telemetry`).
 pub(crate) fn build_local_backend() -> Result<LocalBackend> {
     use koto_session_reader::source::{locate_sessions_dir, BackendKind, SessionsDir};
-    match locate_sessions_dir(Some(BackendKind::Local))? {
-        SessionsDir::SessionsBase(base) => Ok(LocalBackend::with_base_dir(base)),
+    let located = locate_sessions_dir(Some(BackendKind::Local))?;
+    let home_wake = crate::engine::home_wake::HomeWake::of_store(&located);
+    match located {
+        SessionsDir::SessionsBase(base) => {
+            Ok(LocalBackend::with_base_dir(base).with_home_wake(home_wake))
+        }
         SessionsDir::UnderRoot { .. } => LocalBackend::new(),
     }
 }
@@ -3157,6 +3213,7 @@ fn mark_write_target(command: &Command) {
 }
 
 fn run_command(app: App) -> Result<()> {
+    let started = std::time::Instant::now();
     // A run of an old form is recorded before anything can refuse it: a
     // refused run still says something runs the form.
     old_forms::note(&app.command);
@@ -3208,6 +3265,9 @@ fn run_command(app: App) -> Result<()> {
     if !excepted {
         store_guard::refuse_if_store_mismatch(&app.command);
     }
+    // A person's answer for a session that runs in another koto home is
+    // refused before anything looks at the question or writes anything.
+    answer_place::refuse_if_elsewhere(&app.command, started);
     // A build below the bucket's version floor is refused before it writes
     // anything, here or in the bucket.
     session_floor::refuse_if_below_floor(&app.command);
@@ -3269,6 +3329,18 @@ fn run_command(app: App) -> Result<()> {
     };
     if skip {
         crate::session::fleet::skip_ensure();
+    }
+    // A step written to a session's log names this koto home. The commands
+    // that start a session or carry one on make the home's id for it; the
+    // others write the one there is.
+    match &app.command {
+        Command::Init { .. }
+        | Command::Next { .. }
+        | Command::Rewind { .. }
+        | Command::Session {
+            subcommand: SessionCommand::Import { .. },
+        } => crate::engine::step_home::make_ids(),
+        _ => crate::engine::step_home::write_ids(),
     }
     match app.command {
         Command::RunAction { session, run_id } => {
@@ -3737,6 +3809,9 @@ fn run_command(app: App) -> Result<()> {
             Ok(())
         }
         Command::Session {
+            subcommand: SessionCommand::NewHomeId { replace },
+        } => session::handle_new_home_id(replace),
+        Command::Session {
             subcommand: SessionCommand::Needed { path, owner_ended },
         } => session::handle_needed(&path, owner_ended),
         Command::Session {
@@ -3881,6 +3956,7 @@ fn run_command(app: App) -> Result<()> {
                 SessionCommand::Dir { name: None, .. } => {
                     unreachable!("handled before the backend")
                 }
+                SessionCommand::NewHomeId { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Needed { .. } => unreachable!("handled before the backend"),
                 SessionCommand::Ensure { path, owner_ended } => {
                     session::handle_ensure(&backend, &path, owner_ended)
@@ -5133,6 +5209,9 @@ pub(crate) fn create_session(
         }
     }
 
+    // The session `--supersede` fenced before it came here.
+    let fenced = session_id.and(continues).map(|target| target.pred.as_str());
+
     // Best-effort pre-check for "already exists". The atomic
     // `init_state_file` inside the helper is the authoritative
     // collision detector (handles the racers case), but emitting the
@@ -5140,6 +5219,9 @@ pub(crate) fn create_session(
     // common path and avoids paying compile cost when we already know
     // the session exists.
     if exists_or_refuse(backend, name, "init") {
+        if let Some(pred) = fenced {
+            init_supersede::refuse_name_taken(name, pred);
+        }
         let base = format!(
             "workflow '{}' already exists; run `koto session cleanup {}` to reuse the name, \
              or `koto cancel --cleanup {}` to stop a running workflow first",
@@ -5166,6 +5248,7 @@ pub(crate) fn create_session(
     // R8 spawn-time immutability snapshot is populated only by the
     // future batch scheduler, which calls this helper directly with
     // `Some(..)`.
+    let registered = std::cell::Cell::new(false);
     let created = match (parent, session_id) {
         // A child registers in its parent's log, under the parent's lock,
         // before it exists, and isn't created when that write fails
@@ -5179,7 +5262,11 @@ pub(crate) fn create_session(
             &mut cache,
             execution_dir,
             legacy_environment,
-            &|| crate::cli::child_list::register_unbatched(backend, parent_name, name),
+            &|| {
+                let id = crate::cli::child_list::register_unbatched(backend, parent_name, name)?;
+                registered.set(true);
+                Ok(id)
+            },
         ),
         (None, Some(id)) => init_child::init_session_with_id(
             backend,
@@ -5214,7 +5301,21 @@ pub(crate) fn create_session(
                     // is appended via the same shared helper the pre-check
                     // uses, so the clause itself is identical between the
                     // two paths even though their base messages differ.
-                    let base = format!("workflow '{}' already exists", name);
+                    if let Some(pred) = fenced {
+                        init_supersede::refuse_name_taken(name, pred);
+                    }
+                    let mut base = format!("workflow '{}' already exists", name);
+                    if let Some(parent_name) = parent.filter(|_| registered.get()) {
+                        // This command wrote to the parent's log only, and
+                        // nothing to `name`: the child's registration, after
+                        // those of older children the parent didn't list yet.
+                        crate::session::store_context::error_names_own_writes();
+                        base.push_str(&format!(
+                            "; another command created it while this one ran, and the log of \
+                             parent '{}' keeps the child registration this command wrote for it",
+                            parent_name
+                        ));
+                    }
                     let error = match stale_template_source_dir_clause(backend, name) {
                         Some(clause) => format!("{}{}", base, clause),
                         None => base,
@@ -8104,7 +8205,7 @@ fn handle_next(
     // Wake runs BEFORE the discovery scan (which happens later in the
     // function) so a terminal child's wake emission and its parent's
     // directive build observe consistent state; the log is read again when
-    // the pass may have appended to it (see `wake_pass_needs_reread`).
+    // the pass may have appended to it (see `wake_pass_may_have_written`).
     if let Some(koto_root) = crate::koto_home::koto_home() {
         let coord_state_path = koto_root
             .join("sessions")
@@ -8141,7 +8242,10 @@ fn handle_next(
                     eprintln!("warning: wake-candidates pass failed: {}", e);
                 }
             }
-            if wake_pass_needs_reread(&pass) {
+            if wake_pass_may_have_written(&pass) {
+                // The pass writes to the log itself, past the backend, so
+                // nothing has noted its write yet.
+                crate::session::store_context::note_own_write(&backend.session_dir(&name));
                 match backend.read_events(&name) {
                     Ok((_, reread)) => events = reread,
                     Err(err) => {
@@ -12624,9 +12728,9 @@ mod tests {
             sidecars_released: 0,
             recoveries_fired: 0,
         };
-        assert!(!wake_pass_needs_reread(&Ok(outcome(0))));
-        assert!(wake_pass_needs_reread(&Ok(outcome(2))));
-        assert!(wake_pass_needs_reread(&Err(anyhow::anyhow!(
+        assert!(!wake_pass_may_have_written(&Ok(outcome(0))));
+        assert!(wake_pass_may_have_written(&Ok(outcome(2))));
+        assert!(wake_pass_may_have_written(&Err(anyhow::anyhow!(
             "append RequesterWoken, then fail"
         ))));
     }

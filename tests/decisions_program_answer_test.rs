@@ -1537,8 +1537,12 @@ impl koto_session_reader::decisions::index::QuestionIndex for Maps {
     fn maps(&self) -> &koto_session_reader::decisions::index::Maps {
         &self.0
     }
-    fn need_session(&self, _: &str) {}
-    fn need_target(&self, _: &str) {}
+    fn need_session(&self, _: &str) -> bool {
+        true
+    }
+    fn need_target(&self, _: &str) -> bool {
+        true
+    }
     fn need_all(&self) {}
 }
 

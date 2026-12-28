@@ -445,6 +445,18 @@ pub fn machine_name() -> String {
     .clone()
 }
 
+/// [`machine_name`] without its warnings, for a caller whose command isn't
+/// about the name.
+pub fn machine_name_quietly() -> String {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let env = std::env::var("KOTO_MACHINE_NAME").ok();
+        let config = user_config_machine_name();
+        resolve_machine_name(env.as_deref(), config.as_ref(), &get_hostname()).0
+    })
+    .clone()
+}
+
 /// A hostname as a machine name: the part before the first `.`, with every
 /// character outside `[A-Za-z0-9._-]` replaced by `-`, cut to
 /// [`MACHINE_NAME_MAX`] characters. `unknown` is reserved for sessions that
@@ -470,30 +482,38 @@ pub fn coerce_machine_name(hostname: &str) -> String {
     }
 }
 
+/// The `machine.id` of the user config file, when it has one. Reads only.
+fn configured_machine_id() -> Result<Option<String>> {
+    let Some(path) = crate::config::resolve::user_config_path().filter(|path| path.exists()) else {
+        return Ok(None);
+    };
+    let doc = crate::config::resolve::load_toml_value(&path)?;
+    let id = doc.get("machine").and_then(|machine| machine.get("id"));
+    Ok(id
+        .and_then(|id| id.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_string))
+}
+
+/// The id [`get_or_create_machine_id`] would return, without writing it to
+/// the config: for a command that may still refuse to write anything.
+pub fn machine_id_quietly() -> String {
+    configured_machine_id()
+        .ok()
+        .flatten()
+        .unwrap_or_else(generate_machine_id)
+}
+
 /// Get or generate the machine ID.
 ///
 /// Reads from the user config file at `~/.koto/config.toml`. If the
 /// `machine.id` key is not set, generates a new ID from the hostname hash
 /// and writes it to the config.
 pub fn get_or_create_machine_id() -> Result<String> {
-    use crate::config::resolve::{
-        ensure_koto_dir, load_toml_value, user_config_path, write_toml_value,
-    };
+    use crate::config::resolve::{ensure_koto_dir, load_toml_value, write_toml_value};
 
-    // Try to read from user config.
-    if let Some(config_path) = user_config_path() {
-        if config_path.exists() {
-            let doc = load_toml_value(&config_path)?;
-            if let Some(machine) = doc.get("machine") {
-                if let Some(id) = machine.get("id") {
-                    if let Some(s) = id.as_str() {
-                        if !s.is_empty() {
-                            return Ok(s.to_string());
-                        }
-                    }
-                }
-            }
-        }
+    if let Some(id) = configured_machine_id()? {
+        return Ok(id);
     }
 
     // Generate and persist.

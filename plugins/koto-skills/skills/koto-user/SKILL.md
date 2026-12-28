@@ -35,7 +35,7 @@ This skill is for koto-backed workflows only -- a session koto is already runnin
 
 ## Prerequisites
 
-- koto >= 0.62.2 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.63.1 must be installed and on PATH (`koto version` to verify)
 - You need a compiled koto template (`.md` file with YAML frontmatter)
 
 If koto is not installed or the version is too old, install the latest release:
@@ -682,6 +682,15 @@ rm -rf "$D"
 ### The owner's answers on other machines
 
 A person's answer counts as the owner's on another machine only when it carries an attestation signed by a machine that reader trusts. `koto owner trust` creates this machine's signing key and adds or removes trusted machines; each change needs a turn the owner typed, so run it without `--prompt` first, ask the `ask` question it returns with the question tool, and run it again with `--prompt <harness session id>/<call id>/<position>`. Never try to change the trust list from a background session or your own tool call; it exits 2 and changes nothing. When `koto decisions show`, the fleet read (its items' `unverified_answers`) or the owner gate reports an answer as `unverified`, its `attestation.reason` says which check failed; `untrusted_key` or `removed_signer` means the owner should enrol the machine or re-answer. Details and the full reason list are in [command-reference.md](references/command-reference.md#koto-owner-trust).
+
+### The owner's answer belongs where the session runs
+
+Under the cloud backend `koto decisions answer --by person:<handle>` records the owner's answer only in the koto home where the asking session runs, whichever way it was given and signed or not. It needs the settings of the store the session belongs to. Two refusals say that nothing was recorded, so never report the question as answered after one:
+
+- `session_elsewhere` (exit 2): the session runs on another machine, named in `machine` (`null` when it isn't known). Tell the owner to answer there. Don't run `koto next` here just to get the answer in: that carries the session on here.
+- `session_place_unread` (exit 3): koto can't tell. `reason` says why; try again later at `unreachable`, `timeout` or `throttled`, and otherwise tell the owner what the message says. Never run `koto session resolve` or `koto session new-home-id` from such a message yourself: only the owner knows which machine the session runs on.
+
+Adding `--offline` or `--allow-store-mismatch` changes neither. Every reason is in [error-handling.md](references/error-handling.md#an-answer-given-in-another-koto-home-session_elsewhere-session_place_unread).
 
 ### Answers a program entered for the owner
 

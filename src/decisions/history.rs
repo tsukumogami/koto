@@ -583,6 +583,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
         "time": q.time,
     });
     questions::add_need_fields(&mut question, q);
+    questions::add_raised_in(&mut question, q);
     if let Some(from) = questions::subject_str(q, "adopted_from") {
         question["adopted_from"] = json!(from);
         question["adopted_history"] = json!(questions::subject_str(q, "adopted_history"));
@@ -599,7 +600,7 @@ pub fn history(backend: &Backend, sid: &str, id: &str) -> Result<Value, Refusal>
     });
     let through_original = resolution
         .through_original
-        .map(|a| json!({"session": a.session.name, "id": a.id, "original": questions::subject_str(q, "adopted_from")}));
+        .map(|a| json!({"session": a.session.name, "id": a.id, "original": a.target.as_ref().map(|t| format!("{}/{}", t.id, t.decision))}));
     Ok(json!({
         "overtaken": overtaken,
         "through_original": through_original,

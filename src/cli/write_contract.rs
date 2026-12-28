@@ -11,11 +11,17 @@
 //!   command left owed of the session is pushed ([`begin_write`]). If that
 //!   still fails, nothing is applied and the command exits 3 with
 //!   `applied: false`.
-//! - **Push before print.** Where the command prints its answer ([`emit`],
-//!   and the hook [`before_print`] in the error path), the writes a tick
-//!   deferred are pushed, the owed record is read again, and if a required
-//!   class is still owed the answer is replaced by one `push_owed` or
-//!   `session_conflict` object, exit 3, `applied: true`.
+//! - **Push before print.** Where the command prints its answer ([`emit`]),
+//!   the writes a tick deferred are pushed, the owed record is read again,
+//!   and if a required class is still owed the answer is replaced by one
+//!   `push_owed` or `session_conflict` object, exit 3, `applied: true`.
+//! - **A failed command answers for its own write.** The same check runs in
+//!   the error path ([`before_print`], [`on_failure`]), but the owed record
+//!   is the session's: another command may have marked what it lists. So
+//!   the object replaces the error only when this process may have written
+//!   something ([`crate::session::store_context::wrote`]). Otherwise the
+//!   command reports its own error, and one stderr line says that the
+//!   session still owes a push ([`print_owed_line`]).
 //!
 //! The push failures themselves don't travel back as errors: the writes that
 //! push sit deep in the storage layer, whose callers read an error as "the
@@ -322,6 +328,59 @@ pub(super) fn set_flusher(backend: &'static Backend) {
     }
 }
 
+/// How the command [`check`] runs for ended.
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// It has an answer to print.
+    Succeeded,
+    /// It has an error to report.
+    Failed,
+}
+
+/// The line [`print_owed_line`] prints, left by [`check_push`] for a failed
+/// command that reports its own error although its session owes a push.
+static OWED_LINE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Say on stderr, after a failed command's own error, that its session still
+/// owes the bucket a push, if [`check_push`] found so. The command that owed
+/// it may be gone, and nobody else would hear of it.
+pub(super) fn print_owed_line() {
+    if let Some(line) = lock(&OWED_LINE).take() {
+        eprintln!("{line}");
+    }
+}
+
+/// The text of [`print_owed_line`]. A push koto refused to send
+/// ([`PushReason::Refused`]) is refused on a flush too, so the line then
+/// names no command to run, as `push_command` is null.
+fn owed_line(session: &str, refused: bool) -> String {
+    if refused {
+        return format!(
+            "koto: session '{session}' still owes its bucket a push that a flush can't send"
+        );
+    }
+    format!(
+        "koto: session '{session}' still owes its bucket a push; run koto session flush {session}"
+    )
+}
+
+/// What the push object says in `applied` when it replaces a command's
+/// answer or error, or `None` when that answer or error stands. `owed` is
+/// whether the session owes a required class, `wrote` whether this process
+/// may have written, and `conflict` whether a push met a session conflict.
+fn applied_in_object(owed: bool, outcome: Outcome, wrote: bool, conflict: bool) -> Option<bool> {
+    let answers = match outcome {
+        Outcome::Succeeded => true,
+        Outcome::Failed => wrote,
+    };
+    if owed && answers {
+        return Some(true);
+    }
+    // A conflict met with nothing written, or before the write landed (the
+    // version check runs first): nothing was applied.
+    conflict.then_some(false)
+}
+
 /// Whether the push-before-print check already ran, so the tick's exit
 /// hook has nothing left to push.
 pub(super) fn finished() -> bool {
@@ -334,7 +393,7 @@ pub(super) fn finished() -> bool {
 /// contract (the local backend, a read, a deferred process) it prints
 /// `json` as it is.
 pub(super) fn emit(json: &str) {
-    if let Some(object) = check() {
+    if let Some(object) = check(Outcome::Succeeded) {
         finish_with(object);
     }
     if let Some(code) = report_refusal() {
@@ -383,7 +442,7 @@ pub(super) fn emit_value(value: &serde_json::Value) {
 /// with the push object if a required class is still owed, return
 /// otherwise.
 pub(super) fn finish_quiet() {
-    if let Some(object) = check() {
+    if let Some(object) = check(Outcome::Succeeded) {
         finish_with(object);
     }
     if let Some(code) = report_refusal() {
@@ -428,9 +487,10 @@ pub(super) fn abandon() {
 /// The check on the error path, before `exit_with_error_code` prints: a
 /// command that applied a write and then failed for another reason still
 /// owes what it wrote, and the push object, exit 3, says so in place of
-/// the error.
+/// the error. One that wrote nothing returns to print its own error,
+/// whatever the session owes for others.
 pub(super) fn before_print(error: &serde_json::Value) {
-    if let Some(object) = check() {
+    if let Some(object) = check(Outcome::Failed) {
         // The command's own error goes to stderr, so the reason it gave
         // isn't lost behind the push object.
         match error.get("error").and_then(|m| m.as_str()) {
@@ -446,7 +506,7 @@ pub(super) fn before_print(error: &serde_json::Value) {
 /// to stderr, and the exit is 3. `Some(code)` when the command must exit
 /// with it.
 pub(super) fn after_run() -> Option<i32> {
-    let Some(object) = check() else {
+    let Some(object) = check(Outcome::Succeeded) else {
         return report_refusal();
     };
     eprintln!("{}", serde_json::to_string(&object).unwrap_or_default());
@@ -454,8 +514,9 @@ pub(super) fn after_run() -> Option<i32> {
 }
 
 /// The check for a command that returned an error: the push object on
-/// stdout, in place of the error, when a required class is still owed.
-/// `Some(code)` when it printed.
+/// stdout, in place of the error, when a required class is still owed and
+/// this process may have written, or when a push met a conflict.
+/// `Some(code)` when it printed; `None` leaves the error to the caller.
 pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
     if is_refusal(e) {
         // The push was refused, not lost: the session was imported
@@ -466,7 +527,7 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
         abandon();
         return None;
     }
-    let mut object = check()?;
+    let mut object = check(Outcome::Failed)?;
     // The cause goes to stderr; stdout carries the push object alone.
     eprintln!("koto: {e:#}");
     // A conflict the command met carries more than the cell may have.
@@ -480,26 +541,28 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
 }
 
 /// Run the push-before-print check once: push what the tick deferred, read
-/// the owed record, and give the object to print in place of the answer if
-/// a required class is still owed.
-fn check() -> Option<serde_json::Value> {
-    let object = check_push();
+/// the owed record, and give the object to print in place of the answer, or
+/// of the error, if a required class is still owed ([`applied_in_object`]).
+fn check(outcome: Outcome) -> Option<serde_json::Value> {
+    let object = check_push(outcome);
     // A write the bucket's version floor refused is the command's answer,
     // not an owed push: the same build retrying would only be refused
-    // again. `applied` says whether this host kept writes the bucket never
-    // got.
+    // again. `applied` says whether this host kept writes of this command
+    // that the bucket never got.
     if let Some(refusal) = crate::session::floor::take_refusal_for_command() {
         if let Some(contract) = lock(&CONTRACT).as_mut() {
             contract.finished = true;
         }
-        return Some(refusal.to_json(object.is_some()));
+        let applied = object.is_some_and(|o| o["applied"] == true);
+        return Some(refusal.to_json(applied));
     }
     object
 }
 
 /// [`check`]'s push: flush what the command owes and answer with the push
-/// object when a required class is still owed.
-fn check_push() -> Option<serde_json::Value> {
+/// object when a required class is still owed. A failed command that wrote
+/// nothing gets none, and leaves the line [`print_owed_line`] prints.
+fn check_push(outcome: Outcome) -> Option<serde_json::Value> {
     if let Some(exception) = lock(&EXCEPTION).clone() {
         check_excepted(&exception);
         return None;
@@ -546,16 +609,19 @@ fn check_push() -> Option<serde_json::Value> {
         }
     }
     let owed = owed::owed(&dir);
-    let base = dir.parent().map(PathBuf::from).unwrap_or_default();
-    if !owed::any_required(&owed) {
-        // A conflict noted with nothing owed was met before the write
-        // landed (the version check runs first), so nothing was applied.
-        if noted_push_failure(&session) == Some(NotedPush::Conflict) {
-            return Some(push_object(&session, &base, false, None, &owed));
+    let required = owed::any_required(&owed);
+    let noted = noted_push_failure(&session);
+    let conflict = noted == Some(NotedPush::Conflict);
+    let wrote = store_context::wrote(&dir);
+    let Some(applied) = applied_in_object(required, outcome, wrote, conflict) else {
+        if required {
+            let refused = noted == Some(NotedPush::Owed(PushReason::Refused));
+            *lock(&OWED_LINE) = Some(owed_line(&session, refused));
         }
         return None;
-    }
-    Some(push_object(&session, &base, true, None, &owed))
+    };
+    let base = dir.parent().map(PathBuf::from).unwrap_or_default();
+    Some(push_object(&session, &base, applied, None, &owed))
 }
 
 /// The check under an exception flag, which never fails the command: a
@@ -694,12 +760,14 @@ fn failure_in(e: &anyhow::Error) -> Option<&PushFailure> {
 }
 
 /// The object a writing command prints, exit 3, in place of its answer when
-/// the bucket didn't confirm what it wrote: `push_owed` (the bucket couldn't
-/// be reached or refused the credentials; `koto session flush` pushes it
-/// later) or `session_conflict` (another host wrote the bucket's copy;
-/// `koto session resolve` settles it). `applied` says whether the write
-/// landed on this host. The message is a fixed sentence: nothing the bucket
-/// or the endpoint said, which could carry credentials, is in it.
+/// the bucket didn't confirm what it wrote: `push_owed` (for one of the
+/// [`PushReason`]s; unless that is `Refused`, `koto session flush` pushes it
+/// later) or `session_conflict` (this host's copy can't be pushed over the
+/// bucket's: the two logs diverged, or the bucket's version record has
+/// moved past the one this host last synced; `koto session resolve` settles
+/// it). `applied` says whether the write landed on this host. The message
+/// is a fixed sentence: nothing the bucket or the endpoint said, which
+/// could carry credentials, is in it.
 fn push_object(
     session: &str,
     base: &std::path::Path,
@@ -970,6 +1038,74 @@ mod tests {
         assert_eq!(
             object["resolve_command"],
             "koto session resolve wf --keep <local|remote>"
+        );
+    }
+
+    #[test]
+    fn a_failed_command_answers_for_a_push_only_when_it_may_have_written() {
+        let failed = Outcome::Failed;
+        for (what, owed, outcome, wrote, conflict, want) in [
+            ("nothing owed", false, failed, true, false, None),
+            ("own write owed", true, failed, true, false, Some(true)),
+            ("another's write owed", true, failed, false, false, None),
+            (
+                "own write in conflict",
+                true,
+                failed,
+                true,
+                true,
+                Some(true),
+            ),
+            (
+                "another's in conflict",
+                true,
+                failed,
+                false,
+                true,
+                Some(false),
+            ),
+            (
+                "conflict, nothing owed",
+                false,
+                failed,
+                true,
+                true,
+                Some(false),
+            ),
+            (
+                "success, owed",
+                true,
+                Outcome::Succeeded,
+                false,
+                false,
+                Some(true),
+            ),
+            (
+                "success, nothing owed",
+                false,
+                Outcome::Succeeded,
+                true,
+                false,
+                None,
+            ),
+        ] {
+            assert_eq!(
+                applied_in_object(owed, outcome, wrote, conflict),
+                want,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_owed_line_names_the_flush_unless_a_flush_cannot_help() {
+        assert_eq!(
+            owed_line("wf", false),
+            "koto: session 'wf' still owes its bucket a push; run koto session flush wf"
+        );
+        assert_eq!(
+            owed_line("wf", true),
+            "koto: session 'wf' still owes its bucket a push that a flush can't send"
         );
     }
 }

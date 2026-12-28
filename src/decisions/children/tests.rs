@@ -233,6 +233,7 @@ pub(crate) fn body(session: &str, id: &str, kind: &str, text: &str) -> DecisionB
         prompt: None,
         attestation: None,
         unsigned: None,
+        raised_in: None,
         written_by: None,
     }
 }

@@ -27,7 +27,13 @@
 //!   session's areas with their integrity checks.
 //! - [`gate_pass`]: the decisions koto's own commands record with the
 //!   events they append, and the gate-pass decider rules.
+//! - [`place`]: where a session runs, seen from this koto home, which decides
+//!   whether a person's answer is recorded here.
+//! - [`place_read`]: what is read of a session, here and in the store, to
+//!   tell its place.
 //! - [`read`]: the pure read path behind `list` and `show`.
+//! - [`replaced`]: the questions that replaced one handed on, and whether a
+//!   person's answer to it still counts.
 //! - [`standing`]: who may reverse what, where a reversal is recorded,
 //!   racing reversals and each decision's status.
 
@@ -44,10 +50,13 @@ pub mod history;
 pub mod marker;
 pub mod owner_chain;
 pub mod packets;
+pub mod place;
+pub mod place_read;
 pub mod precedent;
 pub mod prompt;
 pub mod questions;
 pub mod read;
+pub mod replaced;
 pub mod route;
 pub mod standing;
 pub mod store;
@@ -178,6 +187,16 @@ pub mod codes {
     /// that is empty or more than one paragraph ([`super::ask::check_shape`]).
     /// The field names the part. Nothing was written.
     pub const ASK_INCOMPLETE: &str = "ask_incomplete";
+    /// A person's answer to a question that was handed on: a question that
+    /// replaced it can't be read here, so nothing says whether the answer
+    /// still counts ([`super::replaced`]). Nothing was written.
+    pub const REPLACEMENT_UNREADABLE: &str = "replacement_unreadable";
+    /// A person's answer given in another koto home than the one the asking
+    /// session runs in ([`super::place_read`]). Nothing was written.
+    pub const SESSION_ELSEWHERE: &str = "session_elsewhere";
+    /// A person's answer when koto can't tell which koto home the asking
+    /// session runs in; the output names the reason. Nothing was written.
+    pub const SESSION_PLACE_UNREAD: &str = "session_place_unread";
 }
 
 /// A decision command's refusal: a code from [`codes`], the field it names
@@ -191,6 +210,9 @@ pub struct DecisionError {
     /// without the message's advice, so a command that appended its own
     /// event before the decision can say what was and wasn't written.
     pub lock_held: Option<String>,
+    /// What the printed refusal carries beside its code, field and message,
+    /// by key.
+    pub details: Vec<(&'static str, serde_json::Value)>,
 }
 
 impl DecisionError {
@@ -200,6 +222,7 @@ impl DecisionError {
             field: Some(field.to_string()),
             message: message.into(),
             lock_held: None,
+            details: Vec::new(),
         }
     }
 
@@ -209,6 +232,7 @@ impl DecisionError {
             field: None,
             message: message.into(),
             lock_held: None,
+            details: Vec::new(),
         }
     }
 

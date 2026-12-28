@@ -44,7 +44,7 @@ Don't reach for it when:
 
 ## Prerequisites
 
-- koto >= 0.62.2 must be installed and on PATH (`koto version` to verify).
+- koto >= 0.63.1 must be installed and on PATH (`koto version` to verify).
 
 If koto is not installed or the version is too old, install the latest release:
 
@@ -121,6 +121,7 @@ If your ad-hoc run raises a need to the owner, its answer comes back the same wa
 
 - **Never call `koto decisions answer ... --program`.** That route (`--by person:<handle> --program <name> --option <label>`) is how a program acting for the owner answers a need by one of its options, or, when its record has none, by one its stored content offers. koto refuses it from an agent session, on field `harness` (your call carries a harness session id) or `anchor` (it runs under an anchor), and writes nothing. Don't retry it or unset variables to get past it. Record the owner's answer through a prompt (`--prompt`) or shirabe's `shirabe question answer --typed`, or, as the need's raiser, settle it yourself by option with an accepted basis: `koto decisions answer <raiser> <id> --in <raiser> --outcome settled --option <label> --basis <session>:<id> --by session` (a need with options takes no `--text` settle).
 - **Read `settled_by` to see who settled it.** `person` is the owner at a prompt or in a typed turn, `person-program` the owner through a program (with `reading: "program"` and the program's name in `program`), and `session` a session's answer or the raiser's own settle. A `person-program` answer counts only on the host that recorded it, and once it counts a later prompt or typed answer to a need with recorded options is refused as closed; on a question whose options are only in its content, a typed answer is refused too, but a later prompt answer replaces it. koto-user's command reference has the details.
+- **The owner answers where your run runs.** Under the cloud backend an answer given on another machine is refused with `session_elsewhere` (exit 2), or `session_place_unread` (exit 3) when koto can't tell, and nothing is recorded. koto-user's error handling says what to do.
 
 ## Decomposition quality bar
 

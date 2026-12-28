@@ -145,6 +145,7 @@ impl Prepared {
             prompt: None,
             attestation: None,
             unsigned: None,
+            raised_in: None,
             written_by: Some(self.written_by.clone()),
         }
     }

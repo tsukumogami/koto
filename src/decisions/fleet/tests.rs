@@ -1071,3 +1071,134 @@ fn what_a_session_holds_unread_is_named_beside_the_records_that_read() {
     let read = read_remote("top", left, owned(), "there", "p/top");
     assert!(read.unread.is_empty() && read.odd.is_empty());
 }
+
+#[test]
+fn a_session_of_a_members_name_at_another_place_is_named_unread() {
+    let at = |prefix: &str, id: Option<&str>| Node {
+        session_id: id.map(str::to_string),
+        ..root(prefix, "twin")
+    };
+    let cases = [
+        (Some("one"), Some("two"), reasons::OTHER_SESSION),
+        (Some("one"), Some("one"), reasons::ANOTHER_COPY),
+        (Some("one"), None, reasons::ANOTHER_COPY),
+        (None, None, reasons::ANOTHER_COPY),
+        (Some(""), Some(""), reasons::ANOTHER_COPY),
+    ];
+    for (member, reached, reason) in cases {
+        // The name is a member already, or the same walk reached it twice.
+        for member_before in [true, false] {
+            let mut members = Members::default();
+            let mut tree = Tree {
+                nodes: vec![root(PA, "top")],
+                ..Tree::default()
+            };
+            if member_before {
+                members.names.insert("twin".to_string());
+                members.nodes.push(at(PA, member));
+            } else {
+                tree.nodes.push(at(PA, member));
+            }
+            tree.nodes.push(at(PB, reached));
+            members.take_below(tree, 1, |_| Moved::No);
+
+            let twins = members.nodes.iter().filter(|n| n.name == "twin");
+            let places: Vec<&str> = twins.map(|n| n.prefix.as_str()).collect();
+            assert_eq!(places, [PA], "{member:?} {reached:?}");
+            let named = Unread::new("here", format!("{PB}/twin"), reason);
+            assert_eq!(members.unread, [named], "{member:?} {reached:?}");
+        }
+    }
+}
+
+#[test]
+fn a_source_an_import_left_behind_isnt_named_beside_the_copy_that_is_read() {
+    const PC: &str = "cccccccccccccccc";
+    let at = |prefix: &str| Node {
+        session_id: Some(format!("id-{prefix}")),
+        ..root(prefix, "twin")
+    };
+    let marked = |m: &Mem, from: &str, to: &str| {
+        let target = serde_json::json!({
+            "session": "twin", "session_id": format!("id-{to}"), "prefix": to,
+        });
+        let marker = serde_json::json!({"schema": 1, "target": target});
+        m.put(
+            &format!("{from}/twin/migrated.json"),
+            marker.to_string().as_bytes(),
+        );
+    };
+    // Where the copies are, in the order they were reached, the markers, the
+    // place that is read and those named unread. The first copy is a member
+    // from before in half the runs.
+    type Case<'a> = (
+        &'a [&'a str],
+        &'a [(&'a str, &'a str)],
+        &'a str,
+        &'a [&'a str],
+    );
+    let cases: [Case<'_>; 5] = [
+        (&[PA, PB], &[(PB, PA)], PA, &[]),
+        // Imported twice, and both sources are still there.
+        (&[PA, PB, PC], &[(PC, PB), (PB, PA)], PA, &[]),
+        // The import went somewhere else, or a third copy is no source.
+        (&[PA, PB], &[(PB, PC)], PA, &[PB]),
+        (&[PA, PB, PC], &[(PB, PA)], PA, &[PC]),
+        // The source was reached first.
+        (&[PA, PB], &[(PA, PB)], PB, &[]),
+    ];
+    let run_on = |m: Mem, places: &[&str], markers: &[(&str, &str)], member_before: bool| {
+        for (from, to) in markers {
+            marked(&m, from, to);
+        }
+        let mut members = Members::default();
+        let mut tree = Tree {
+            nodes: vec![root(PA, "top")],
+            ..Tree::default()
+        };
+        tree.nodes.extend(places.iter().map(|p| at(p)));
+        if member_before {
+            members.names.insert("twin".to_string());
+            members.nodes.push(tree.nodes.remove(1));
+        }
+        let clock = Clock::start(QUICK);
+        members.take_below(tree, 1, |node| moved_to(&m, &clock, node));
+        let twins = members.nodes.iter().filter(|n| n.name == "twin");
+        let read: Vec<String> = twins.map(|n| n.prefix.clone()).collect();
+        let unread: Vec<String> = members.unread.iter().map(|u| u.part.clone()).collect();
+        (read, unread)
+    };
+    let run = |places: &[&str], markers: &[(&str, &str)], member_before: bool| {
+        run_on(Mem::default(), places, markers, member_before)
+    };
+    let parts =
+        |places: &[&str]| -> Vec<String> { places.iter().map(|p| format!("{p}/twin")).collect() };
+    for (places, markers, read, unread) in cases {
+        let found = run(places, markers, false);
+        assert_eq!(
+            found,
+            (vec![read.to_string()], parts(unread)),
+            "{markers:?}"
+        );
+        if read == places[0] {
+            assert_eq!(run(places, markers, true), found, "{markers:?}");
+        }
+    }
+    // Markers that lead to each other settle nothing.
+    let circle = [(PA, PB), (PB, PA)];
+    let other_named = (vec![PA.to_string()], parts(&[PB]));
+    for member_before in [true, false] {
+        assert_eq!(run(&[PA, PB], &circle, member_before), other_named);
+    }
+    // A member that is itself the source doesn't hide the copy.
+    assert_eq!(run(&[PA, PB], &[(PA, PB)], true), other_named);
+    // Whether the copy that is read was imported on can't be told.
+    for member_before in [true, false] {
+        let m = Mem {
+            failing: vec![format!("{PA}/twin/migrated.json")],
+            ..Mem::default()
+        };
+        let found = run_on(m, &[PA, PB], &[(PB, PA)], member_before);
+        assert_eq!(found, other_named, "{member_before}");
+    }
+}

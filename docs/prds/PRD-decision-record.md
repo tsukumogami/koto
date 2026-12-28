@@ -592,8 +592,9 @@ to an id-shaped value, and both say so.
   that reuses the name is not answered by it. koto refuses an answer whose question doesn't exist,
   isn't an `escalate`, has an untyped recipient or doesn't read `in-effect` (a reversed question
   takes no answer), an `answered` answer given in the asking session itself, a person's answer that
-  fails R62 to R67, and an entry R76 refuses; each refusal exits 2 and writes nothing. An
-  answer is never reversed: a `reverse` aimed at one is refused and recorded as `refused` (R18).
+  fails R62 to R67, and an entry R76 refuses; each refusal writes nothing and exits 2, except
+  R76's `replacement_unreadable`, which exits 3. An answer is never reversed: a `reverse` aimed
+  at one is refused and recorded as `refused` (R18).
   `koto decisions record` doesn't take the `answer` kind; `koto decisions answer` records it.
 - **R51.** An answer is recorded in the session it is given in, beside the reversals that session
   aims at other sessions, and never in the asker's session: answering writes no file in the asking
@@ -789,7 +790,22 @@ to an id-shaped value, and both say so.
   a session that isn't the question's addressee and doesn't continue it; and a session's
   `answered`, `settled` or `withdrawn` entry aimed at a closed question, with a message naming the
   entry in effect. A person's `answered` answer is taken while the question is in effect, closed
-  or not, since it outranks what closed it. Each refusal exits 2.
+  or not, since it outranks what closed it. A withdrawal is the exception. An answer to a
+  withdrawn question is refused, whether or not the question has options on its record. A person's
+  prompt or typed answer to a question that was replaced (`koto decisions inherit`, or a `moot` with
+  `--superseded-by`) is refused once a replacement has a person's answer, also when it was
+  reversed later, and when a replacement was withdrawn or reversed, was closed by a session's
+  answer with outcome `answered` or `settled` and would refuse the person's answer itself, asks
+  something else or doesn't name the question it replaced. Of the replacements, oldest first,
+  the first that has a person's answer or can't be read decides. Each refusal exits 2,
+  except that one for a replacement koto can't read exits 3 with `replacement_unreadable`:
+  a session on this machine names it, but it isn't here or its answer can't be verified
+  here. koto learns of a replacement from the session that made it. When that session isn't
+  on this machine, koto can't tell that the question was replaced. Before all of this, a
+  person's answer given in a koto home where the asking session doesn't run is refused with
+  `session_elsewhere` (exit 2), and with `session_place_unread` (exit 3) when koto can't tell
+  where it runs, signed or not. The CLI guide's `decisions answer` section says how koto
+  finds out.
 - **R77.** A question's raiser closes it itself with `koto decisions answer --outcome withdrawn`
   or `--outcome settled`, recorded `--in` the raising session, matched by session id, or a session
   continuing it, with a session decider. A withdrawal needs a reason and takes no evidence. A
@@ -1059,8 +1075,9 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   never the answer in effect. Entries aimed at another question that reuses the decision id under
   a new session of the same name are never listed. `unread` is always printed, as
   `[{"machine", "part", "reason"}]` in the form of `koto decisions open`: the parts koto looked
-  for among the records aimed at the question and couldn't read, and `[]` when there is none. It
-  names the bucket's index or its completion mark when it can't be read or time runs out; once,
+  for among the records aimed at the question and couldn't read, an index of those records that
+  isn't marked complete and, under the local store, a bucket it didn't ask; `[]` when there is
+  none. It names the bucket's index or its completion mark when it can't be read or time runs out; once,
   with the fixed part `completion mark of the index of aimed records`, an index that isn't marked
   complete, so an older record may exist that it doesn't name (see
   `koto decisions backfill-aimed-index`); a session the index names that can't be read; a name in
@@ -1092,12 +1109,15 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   a session's name in place of its id names no question.
 - **R99.** Both reads take no lock, pull nothing and write nothing, so every session directory is
   byte-identical before and after either. `precedent` uses only this machine's store and makes no
-  bucket request; `history` makes none under the local backend. On a store of 1,000
-  sessions in dispatcher chains at least three deep, holding 200 open questions, at least 50
-  questions closed by a person's verified answer over several labels and questions closed by a
-  session's answer, each completes in under five seconds on a release build, under the local
-  backend and as the cloud backend's local copy, and the history of one question with 500 entries
-  aimed at it completes in under five seconds on a release build.
+  bucket request. `history` makes none under the local backend. Under the cloud backend it makes
+  none when this machine holds the question's raiser, the raiser took over no other session's id,
+  and its copy here holds neither a sync stamp nor a version record. For an inherited question,
+  this machine must also hold the original question, and the same has to hold for the original's
+  raiser. On a store of 1,000 sessions in dispatcher chains at least three deep, holding 200 open
+  questions, at least 50 questions closed by a person's verified answer over several labels and
+  questions closed by a session's answer, each completes in under five seconds on a release build,
+  under the local backend and as the cloud backend's local copy, and the history of one question
+  with 500 entries aimed at it completes in under five seconds on a release build.
 
 
 ### Non-functional
@@ -1760,7 +1780,9 @@ an `escalate` A records with `recipient=session:B`, so B's answer counts (R72).
 - [ ] Neither read changes any file under the sessions directory, lock files aside; on the
   generated store of R99 each read returns the count it was built to return in under five seconds
   on a release build, and read as the cloud backend's local copy it makes no request of the
-  in-process endpoint; the history of a question with 500 answers aimed at it reads in under five
+  in-process endpoint: `precedent` never makes one, and `history` makes none because the store
+  holds every raiser, with no sync stamp, no version record and no id taken over from another
+  session; the history of a question with 500 answers aimed at it reads in under five
   seconds on a release build (R99).
 
 

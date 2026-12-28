@@ -228,6 +228,34 @@ to `0.9.x`).
 
 ### Added
 
+- **A file that tells a program what changed in the store
+  ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
+  session is made, linked, unlinked or moved in the tree, takes a step or is
+  cancelled, and after an anchor closes, koto adds one line to
+  `_changes.jsonl` in the koto root, or in the directory `KOTO_SESSIONS_BASE`
+  names. A line names the session and never says what changed, so a program
+  following many sessions can watch one file and ask koto when it grows.
+  `koto session dir --json` has a new `changes` field with the file's path, the
+  format's version and the kinds of line. A line that can't be written is one
+  warning and never changes a command's result. `docs/STABILITY.md` says what a
+  reader may rely on.
+- **A question says which koto home it was raised in
+  ([koto#1314](https://github.com/tsukumogami/koto/issues/1314)).** Each koto
+  root now gets a random id in `home-id.json`, made by the first `koto init`,
+  `koto next`, `koto rewind`, `koto session import` or question raised in it.
+  A question records it with the machine's name in `raised_in`,
+  and `koto decisions open`, `show`, `history` and the `questions` on
+  `koto next` add `raised_in_this_home`: `true`, `false`, or `null` with a
+  reason. `koto session dir --json` prints `home_id` and `home_id_state`. A
+  root copied to another machine is noticed and writes no id until a person
+  runs the new `koto session new-home-id` there. A copy on the same machine
+  isn't noticed; `koto session new-home-id --replace`, run on the copy, gives
+  it an id of its own. The id proves nothing about who wrote it. Questions
+  raised by an older koto have no `raised_in`.
+- **A session's steps say which koto home took them
+  ([koto#1319](https://github.com/tsukumogami/koto/issues/1319)).** The log
+  lines that start, import or carry on a session have the optional fields
+  `home_id` and `home_machine` beside `payload`. An older koto ignores them.
 - **`koto session origin` lists a session's ties
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** A new
   `ties` field says for each session above, now or earlier, whether it is the
@@ -807,6 +835,17 @@ to `0.9.x`).
 
 ### Changed
 
+- **A person's answer is recorded only where the asking session runs
+  ([koto#1319](https://github.com/tsukumogami/koto/issues/1319)).**
+  `koto decisions answer` no longer records a person's answer for a session
+  that runs in another koto home, signed or not; give the answer on the
+  machine where the session runs. It exits 2 with `session_elsewhere`, naming
+  the machine when it's known, or 3 with `session_place_unread` when koto
+  can't tell where the session runs, and writes nothing. This holds for a
+  prompt, a typed reply and a program. A session in a local store isn't
+  looked up. A person's answer for a session of another store is refused with
+  `store_mismatch` even under `--allow-store-mismatch`. A session's own
+  answer, a settle and a withdrawal are as before.
 - **On a bucket that carries a valid `koto-names/_complete`, a cloud lookup
   trusts the name index
   ([koto#609](https://github.com/tsukumogami/koto/issues/609)).** A name
@@ -1006,6 +1045,72 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A `koto context add` that couldn't write its event says so
+  ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
+  cloud backend, an add that stored its content and couldn't write the
+  `context_added` event to this host's log printed `push_owed` with
+  `applied: true` and advised a flush, which sent the content and left the
+  event missing. On either backend the add now exits 3 with an error that says
+  the content is stored and what became of the event: not written, and the same
+  command adds it; not in the log, which takes no more events as it stands,
+  because its last line is unfinished or a line can't be read; or in the log and
+  not confirmed on disk. The add leaves no push of the log owed for an event
+  that isn't there, unless it repaired the end of the log before it failed. An
+  add whose event is written and whose push failed still prints `push_owed` with
+  `applied: true`.
+- **A parent no longer removes a running batch child that holds an open
+  question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
+  When a task that a running child waits on failed or was skipped, the
+  parent's next `koto next` replaced the child with a skip marker without
+  looking at what it held. An open question raised in it was gone, and nobody
+  was told. The parent now makes the check `koto session cleanup` makes. A
+  child that holds a question, an answer or a pass-up, or whose decisions
+  can't be read, keeps running, the tasks behind it stay blocked, and its
+  entry in `scheduler.materialized_children` has a new `kept` object that
+  names the question and says what frees the child. Every later `koto next`
+  of the parent checks again. Replacing a skip marker, by `retry_failed` or
+  once its task can run after all, still doesn't check.
+- **A command that wrote nothing reports its own error, not another's push
+  ([koto#1199](https://github.com/tsukumogami/koto/issues/1199)).** Under the
+  cloud backend, a command that failed before it wrote anything, such as a
+  `koto context add` refused because the state log was busy or a
+  `koto context remove` given a key koto can't store, printed
+  `push_owed` with `applied: true` when another command's push of the same
+  session was still pending. It now prints its own error with its own exit
+  code. If the session still owes a push, one line on stderr says so and
+  names the `koto session flush` that sends it. A write the bucket refused
+  isn't counted as made, and neither is the push of something an earlier
+  command left owed. A `koto init` refused because another one took its name
+  while it ran says that the session already exists; with `--parent` or
+  `--supersede` it names the session whose log keeps an entry it wrote before
+  that. A command that
+  failed after it may have written still prints `push_owed`, and so does one
+  that succeeded while another command's push is owed.
+- **A `koto context add` that is killed or runs out of disk keeps the old value
+  ([koto#375](https://github.com/tsukumogami/koto/issues/375)).** The add wrote
+  over the key's file in place, so one that stopped half way left the key empty
+  or cut short, and under the cloud backend the next push could put that in the
+  bucket, or delete a value another host had written. An ordinary `koto next`
+  whose action ran the add was affected too, not only a write window. The new
+  content now goes to a temporary file that replaces the old one whole, and an
+  add that fails takes back what it had recorded as owed. It exits 3 with its
+  own error and no longer advises a flush. `koto session resolve --keep remote`
+  and `koto config set` and `unset` replace their files the same way, and the
+  resolve refuses, writing nothing, when a context key changed on this host
+  while it read the bucket. A flush gets past half a line that a stopped write
+  left in a write window's record. An add takes up to about twice as long as
+  before on a local store, since it now flushes the content to disk once. After
+  a power loss the old value can come back.
+- **A push that keeps losing races is owed, not a conflict
+  ([koto#1325](https://github.com/tsukumogami/koto/issues/1325)).** When the
+  bucket's copy of the state log moved twice under one push, koto reported a
+  `session conflict` without comparing the two logs, and advised
+  `koto session resolve --keep` although the logs hadn't diverged. It now
+  compares every copy it meets, up to four tries in all. A copy that holds
+  the whole push ends it as done, and one the push extends is replaced. When
+  the copy keeps changing under every try, the log stays owed as `push_owed`
+  with `reason: unreachable`, and the next push carries it. Logs that
+  diverged are still refused as a conflict, at any try.
 - **A background action keeps its output when a leftover process holds the
   pipe open ([koto#1201](https://github.com/tsukumogami/koto/issues/1201)).**
   When the command left behind a process koto couldn't stop, such as one that
@@ -1054,8 +1159,44 @@ to `0.9.x`).
   the listing shows that the copy here is current, koto reads the session from
   disk instead of fetching it. A session whose copy can't be checked, say
   because the listing doesn't answer or isn't complete, is named in `unread`
-  under this machine's name, and `--gate` doesn't pass. `unread` has one new
-  reason, `this machine's copy couldn't be checked against the bucket`.
+  under this machine's name, and `--gate` doesn't pass. Its reason is `this
+  machine's copy couldn't be checked against the bucket`, or says which
+  deadline passed.
+- **`koto decisions open` reads below sessions only this machine's links lead
+  to ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** Under
+  the cloud backend, children and held workflows of such a session that only
+  the bucket knew were left out without a word, so `--gate` could pass while
+  one of them had an open question. They're now read, or named in `unread`.
+  The same goes for a session that records no store prefix, when looking up
+  its place in the bucket fails or finds a copy in two places. Those lookups
+  now run side by side within the read's 20 s. A session below that has the
+  name of one koto already took from another place is named in `unread` too,
+  unless it's the source `koto session import` left behind for that copy.
+  The new reasons in `unread` for these cases are `the session's place in the
+  bucket couldn't be looked up`, with what went wrong after it, `two places in
+  the bucket hold a copy of it, and koto can't tell which one is the
+  session's` and `a session of that name was already taken from another place,
+  and this copy may hold records that one lacks`.
+  The machine rule under the cloud backend is now: the position is listed
+  under this machine; a session a pointer led to under the one the pointer
+  names or, when read from disk, the one its log names, and the pointer's again
+  when the log names none or the bucket's version record differs from the one
+  here; a workflow a pointer led to under the machine of the session that holds
+  it. A linked session's questions are listed under the machine its log names,
+  or `machine not known`. The local backend still lists everything under this
+  machine.
+- **`koto decisions open --gate` doesn't pass when looking up the position's
+  place in the bucket fails or finds two copies
+  ([koto#1250](https://github.com/tsukumogami/koto/issues/1250)).** `koto
+  decisions open --person <person> --at <position>` looks up where the bucket
+  keeps the position itself when its log doesn't say. When that lookup failed
+  or found two copies, koto read under the current folder's place instead, and
+  what only the bucket holds could be missing without a word. The position is
+  now named in `unread`, and `--gate` doesn't pass. When the lookup failed,
+  run the command again once the bucket answers. When there are two copies,
+  run it from the folder the session is bound to (its `execution_dir`, or the
+  folder it was opened in when it has none): koto then reads that folder's
+  copy.
 - **`koto session needed` keeps the directory of a session an open question
   waits on ([koto#1215](https://github.com/tsukumogami/koto/issues/1215)).**
   It answered `not needed` for a session that a question had been passed up
@@ -1077,6 +1218,24 @@ to `0.9.x`).
   program's ([koto#1305](https://github.com/tsukumogami/koto/issues/1305)).**
   On a question with no options on its record, a person's own answer at a
   prompt replaces one given through a program.
+- **A pick on a question that was handed on is refused once the replacement is
+  answered ([koto#1311](https://github.com/tsukumogami/koto/issues/1311)).**
+  The refusal is `invalid_decision` with the reason `replacement_answered`, and
+  it names the replacement and its answer. Until the replacement is answered,
+  a pick on a question taken over with `koto decisions inherit` counts for the
+  replacement too, as long as both ask the same thing with the same options.
+  Otherwise it is refused with the reason `question_replaced`, which names the
+  question to answer. A withdrawn or reversed replacement with no owner's
+  answer takes none through the older question. When the older question was
+  answered first, an answer the replacement gets later cites it in its
+  `basis`. When a session on this machine names a replacement that isn't here,
+  or a replacement's answer can't be verified here, the pick is refused with
+  the new code `replacement_unreadable` (exit 3). koto learns of a
+  replacement from the session that made it. When that session isn't on this
+  machine, koto can't tell that the question was replaced. A question closed with
+  `koto decisions moot --superseded-by` is checked the same way. An answer to a
+  withdrawn question is refused, whether or not the question has options on its
+  record.
 - **A `/clear` follows the anchor opened last
   ([koto#1208](https://github.com/tsukumogami/koto/issues/1208)).** It was
   linked to the one written to last, so resuming or correcting an older

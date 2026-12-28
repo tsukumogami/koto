@@ -158,6 +158,7 @@ pub(in crate::decisions::children) fn record(
         prompt: None,
         attestation: None,
         unsigned: None,
+        raised_in: None,
         written_by: None,
     }
 }

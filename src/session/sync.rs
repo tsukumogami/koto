@@ -614,7 +614,7 @@ pub fn push_context_key(
 /// invalidates the manifest cache.
 ///
 /// The object goes up through [`put_confirmed`]. One the bucket doesn't
-/// confirm is recorded owed ([`crate::session::sync_stamp::mark_owed`]) and
+/// confirm is recorded owed ([`crate::session::sync_stamp::mark_owed_for_push`]) and
 /// fails the push before any manifest goes up, so no manifest names it
 /// (koto#646); one it confirms is cleared. The other owed keys go up next
 /// ([`push_owed`]), then the manifest, which leaves out any still owed.
@@ -626,7 +626,7 @@ pub fn try_push_context_key(
     key: &str,
     withheld: &[String],
 ) -> anyhow::Result<()> {
-    use crate::session::sync_stamp::{clear_owed, mark_owed, sha256_hex};
+    use crate::session::sync_stamp::{clear_owed, mark_owed_for_push, sha256_hex};
     if crate::session::context::is_host_local_key(key)
         || crate::session::context::is_pin_record_key(key)
         || withheld.iter().any(|w| w == key)
@@ -651,7 +651,7 @@ pub fn try_push_context_key(
             key,
             crate::session::cloud::without_url_userinfo(&e.to_string())
         );
-        if let Err(m) = mark_owed(&dir, key, &hash) {
+        if let Err(m) = mark_owed_for_push(&dir, key, &hash) {
             anyhow::bail!("{failed}; recording the key as owed failed too: {m:#}");
         }
         anyhow::bail!("{failed}");

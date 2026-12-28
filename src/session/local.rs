@@ -6,6 +6,8 @@ use anyhow::Context;
 use koto_session_reader::source::{CTX_DIR, MANIFEST_FILE, MANIFEST_LOCK_FILE};
 
 use crate::cache::sha256_hex;
+use crate::engine::atomic_fs::{self, FileMode, Flush, StagedFile};
+use crate::engine::home_wake::HomeWake;
 use crate::engine::persistence;
 use crate::engine::types::{now_iso8601, Event, EventPayload, StateFileHeader};
 use crate::session::context::{ContextStore, KeyMeta, Manifest};
@@ -27,6 +29,38 @@ pub(crate) const INIT_TMP_PREFIX: &str = ".koto-init-";
 /// [`INIT_TMP_PREFIX`].
 pub(crate) const INIT_TMP_SUFFIX: &str = ".tmp";
 
+/// Where a context write puts a key's new content before it replaces the
+/// old, in the session's directory. One name is enough: every write of it
+/// holds the manifest lock. One a stopped write left is replaced by the next.
+const CONTENT_TMP_FILE: &str = ".koto-context.tmp";
+
+/// The same for the context manifest.
+const MANIFEST_TMP_FILE: &str = ".koto-manifest.tmp";
+
+/// A context write that failed before its content was in place: the key
+/// holds what it held before, or is still absent, and the manifest is as it
+/// was. A caller that recorded the write ahead of it takes that back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentNotStored {
+    /// The key's content file.
+    pub path: PathBuf,
+    /// What stopped the write.
+    pub cause: String,
+}
+
+impl std::fmt::Display for ContentNotStored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to write content file: {}: {}",
+            self.path.display(),
+            self.cause
+        )
+    }
+}
+
+impl std::error::Error for ContentNotStored {}
+
 /// Filesystem-backed session storage.
 ///
 /// Stores sessions at `<base_dir>/<id>/` where `base_dir` is typically
@@ -43,6 +77,10 @@ pub struct LocalBackend {
     /// listing skips plain files at the base level, so the journal file
     /// there is never read as a session.
     journal_root: Option<PathBuf>,
+    /// Where this store tells a program following it of its changes (see
+    /// `crate::engine::home_wake`). Silent unless the store is the one the
+    /// user works in, so a staging folder on an explicit base writes no line.
+    home_wake: HomeWake,
 }
 
 /// A name `session`'s log or record holds that can't be a file or folder
@@ -158,10 +196,12 @@ impl LocalBackend {
         use koto_session_reader::source::{locate_sessions_dir, BackendKind, SessionsDir};
         // The root's own sessions directory, which the cloud backend's local
         // mirror also uses, so `KOTO_SESSIONS_BASE` doesn't move it.
+        let located = locate_sessions_dir(Some(BackendKind::Cloud))?;
+        let home_wake = HomeWake::of_store(&located);
         let SessionsDir::UnderRoot {
             root: koto_home,
             dir: base_dir,
-        } = locate_sessions_dir(Some(BackendKind::Cloud))?
+        } = located
         else {
             anyhow::bail!("the cloud backend's sessions directory is always under the koto root");
         };
@@ -169,6 +209,7 @@ impl LocalBackend {
         Ok(Self {
             base_dir,
             journal_root: Some(koto_home),
+            home_wake,
         })
     }
 
@@ -183,6 +224,7 @@ impl LocalBackend {
         Self {
             journal_root: Some(base_dir.clone()),
             base_dir,
+            home_wake: HomeWake::silent(),
         }
     }
 
@@ -193,7 +235,14 @@ impl LocalBackend {
         Self {
             base_dir,
             journal_root: Some(journal_root),
+            home_wake: HomeWake::silent(),
         }
+    }
+
+    /// This store, telling of its changes through `home_wake`.
+    pub fn with_home_wake(mut self, home_wake: HomeWake) -> Self {
+        self.home_wake = home_wake;
+        self
     }
 
     /// The directory this store's run journal is written in.
@@ -217,6 +266,7 @@ impl LocalBackend {
         payload: &EventPayload,
         commit: &persistence::CommitInfo,
     ) {
+        self.home_wake.committed(id, payload);
         // Journal the committed payload (best-effort, after the commit, so a
         // failed append never writes a record), with the seq it took and the
         // log it was appended to. See `crate::telemetry`.
@@ -283,7 +333,7 @@ impl LocalBackend {
             let started = std::time::Instant::now();
             let locked = self.with_manifest_lock_within(id, wait, || {
                 let remaining = wait.saturating_sub(started.elapsed());
-                commit_context_add(&path, store_write, event, timestamp, remaining)
+                commit_context_add(id, &path, store_write, event, timestamp, remaining)
             })?;
             let Some(commit) = locked else {
                 let waited = started.elapsed();
@@ -291,7 +341,7 @@ impl LocalBackend {
             };
             commit
         } else {
-            commit_context_add(&path, store_write, event, timestamp, wait)?
+            commit_context_add(id, &path, store_write, event, timestamp, wait)?
         };
         // The event is in and every lock is released: the after-commit
         // steps append a nested `context_added`, which takes them again.
@@ -324,6 +374,10 @@ impl SessionBackend for LocalBackend {
 
     fn session_dir(&self, id: &str) -> PathBuf {
         session_folder(&self.base_dir, id)
+    }
+
+    fn home_wake(&self) -> HomeWake {
+        self.home_wake.clone()
     }
 
     fn exists(&self, id: &str) -> bool {
@@ -488,7 +542,8 @@ impl SessionBackend for LocalBackend {
         buf.push_str(&header_line);
         buf.push('\n');
         for event in &initial_events {
-            let line = serde_json::to_string(event).expect("Event serialize is infallible");
+            let line =
+                crate::engine::step_home::event_line(event).expect("Event serialize is infallible");
             buf.push_str(&line);
             buf.push('\n');
         }
@@ -530,6 +585,7 @@ impl SessionBackend for LocalBackend {
                 // under this name is the new one, whatever an earlier
                 // session of the name it read and removed carried.
                 crate::session::id_check::created_id(&target, &header.session_id);
+                self.home_wake.session_changed(id);
                 // The lock every tick of the session holds shared, created
                 // empty now so a tick never has to add it to the session's
                 // directory. Only after the state file landed: an init that
@@ -873,27 +929,88 @@ impl LocalBackend {
         Ok(Some(crate::session::PrefixRead { bytes, complete }))
     }
 
-    /// Write the manifest atomically using temp-file-then-rename.
+    /// Write the manifest whole or not at all. The caller holds the manifest
+    /// lock.
     fn write_manifest(&self, session: &str, manifest: &Manifest) -> anyhow::Result<()> {
-        let path = self.manifest_path(session);
+        let staged = self.stage_manifest(session, manifest)?;
+        self.publish_manifest(session, staged)
+    }
+
+    /// Put `manifest` on disk beside `session`'s, for
+    /// [`publish_manifest`](Self::publish_manifest) to put in its place. The
+    /// caller holds the manifest lock, so the temporary file's name is its
+    /// own. It is in the session's directory, not under `ctx/`, where every
+    /// name could be a key's.
+    fn stage_manifest(&self, session: &str, manifest: &Manifest) -> anyhow::Result<StagedFile> {
         let json =
             serde_json::to_string_pretty(manifest).context("failed to serialize manifest")?;
+        self.stage_manifest_bytes(session, json.as_bytes())
+    }
 
-        let ctx_dir = self.ctx_dir(session);
-        let mut tmp = tempfile::Builder::new()
-            .suffix(".tmp")
-            .tempfile_in(&ctx_dir)
-            .with_context(|| format!("failed to create temp file in: {}", ctx_dir.display()))?;
-        tmp.write_all(json.as_bytes())
-            .context("failed to write manifest temp file")?;
-        tmp.persist(&path).map_err(|e| {
+    /// The bytes of `session`'s manifest, `None` when it has none.
+    pub(crate) fn manifest_bytes(&self, session: &str) -> anyhow::Result<Option<Vec<u8>>> {
+        let path = self.manifest_path(session);
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
+        }
+    }
+
+    /// Replace `session`'s manifest with `bytes`, the bucket's copy of it.
+    /// The caller holds the manifest lock.
+    pub(crate) fn replace_manifest_bytes(&self, session: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let staged = self.stage_manifest_bytes(session, bytes)?;
+        self.publish_manifest(session, staged)
+    }
+
+    fn stage_manifest_bytes(&self, session: &str, bytes: &[u8]) -> anyhow::Result<StagedFile> {
+        let path = self.manifest_path(session);
+        let tmp = self.session_dir(session).join(MANIFEST_TMP_FILE);
+        atomic_fs::stage(&path, &tmp, bytes, FileMode::Private, Flush::Nothing).with_context(|| {
+            format!(
+                "failed to write the context manifest beside {}",
+                path.display()
+            )
+        })
+    }
+
+    /// Rename a staged manifest into place.
+    fn publish_manifest(&self, session: &str, staged: StagedFile) -> anyhow::Result<()> {
+        staged.publish().map_err(|e| {
             anyhow::anyhow!(
                 "failed to rename manifest temp file to {}: {}",
-                path.display(),
-                e.error
+                self.manifest_path(session).display(),
+                e
             )
-        })?;
-        Ok(())
+        })
+    }
+
+    /// Put `content` on disk beside the copy of `key` this host holds, for
+    /// `publish` to put in its place. Under the manifest lock, like
+    /// [`stage_manifest`](Self::stage_manifest).
+    ///
+    /// The one flush among the content, the manifest and their renames is
+    /// here, and it is meant to stay the only one (the session's log and a
+    /// batch's journal flush their own lines). Without it a power loss could leave the key empty under its
+    /// name. The manifest and the two renames aren't flushed: the worst a
+    /// power loss does there is bring the old value back whole, or cost the
+    /// manifest, as it always could. Flushing those too made a small add
+    /// take four times as long, and buys nothing for a killed process or a
+    /// full disk, which the renames cover.
+    pub(crate) fn stage_content(
+        &self,
+        session: &str,
+        key: &str,
+        content: &[u8],
+    ) -> std::io::Result<StagedFile> {
+        atomic_fs::stage(
+            &self.content_path(session, key),
+            &self.session_dir(session).join(CONTENT_TMP_FILE),
+            content,
+            FileMode::Keep,
+            Flush::Content,
+        )
     }
 
     /// Change session `session`'s local manifest with `change`, under the
@@ -1166,6 +1283,15 @@ impl LocalBackend {
 }
 
 impl LocalBackend {
+    /// `e` as the failure of a write of `key` that stored nothing.
+    pub(crate) fn not_stored(&self, session: &str, key: &str, e: anyhow::Error) -> anyhow::Error {
+        ContentNotStored {
+            path: self.content_path(session, key),
+            cause: format!("{e:#}"),
+        }
+        .into()
+    }
+
     /// Write `content` under `key`, recording `writer` in the manifest. The
     /// agent writer is refused the reserved `koto/` area before anything is
     /// written.
@@ -1193,9 +1319,15 @@ impl LocalBackend {
                 .unwrap_or_else(|| "lock".to_string()),
         );
 
+        // Whether the new content is in place. Until it is, the key holds
+        // what it held before, and any failure is a `ContentNotStored`.
+        let stored = std::cell::Cell::new(false);
         // The manifest lock first, as every context write takes it (it
-        // creates the ctx directory it lives in), then the key's lock, the
-        // content file and the manifest entry.
+        // creates the ctx directory it lives in), then the key's lock. The
+        // content and the manifest that lists it are both on disk before
+        // either replaces what was there, so running out of room changes
+        // neither; the content goes first, so no manifest lists a key whose
+        // file isn't there.
         self.with_manifest_lock(session, || {
             // A replace in between leaves another session's log here.
             crate::session::id_check::check_id_log(session, &self.state_path(session))?;
@@ -1207,10 +1339,6 @@ impl LocalBackend {
             #[cfg(unix)]
             let _key_lock = Self::acquire_flock(&key_lock_path)?;
 
-            fs::write(&content_path, content).with_context(|| {
-                format!("failed to write content file: {}", content_path.display())
-            })?;
-
             let mut manifest = self.read_manifest(session)?;
             manifest.keys.insert(
                 key.to_string(),
@@ -1221,8 +1349,21 @@ impl LocalBackend {
                     writer: writer.map(str::to_string),
                 },
             );
-            self.write_manifest(session, &manifest)
+            let staged_content = self.stage_content(session, key, content)?;
+            let staged_manifest = self.stage_manifest(session, &manifest)?;
+            staged_content.publish()?;
+            stored.set(true);
+            self.publish_manifest(session, staged_manifest)
         })
+        .map_err(|e| {
+            // Another session under the name is its own answer.
+            if stored.get() || e.is::<crate::session::id_check::SessionIdChanged>() {
+                return e;
+            }
+            self.not_stored(session, key, e)
+        })?;
+        self.home_wake.stored(session, key, content, writer);
+        Ok(())
     }
 }
 
@@ -1302,9 +1443,13 @@ impl ContextStore for LocalBackend {
 
         // The manifest lock first, as every context write takes it, then
         // the content file, the per-key lock file and the manifest entry.
+        let mut held = None;
         self.with_manifest_lock(session, || {
             crate::session::id_check::check_id_log(session, &self.state_path(session))?;
             if content_path.exists() {
+                if self.home_wake.tells_of_removing(key) {
+                    held = fs::read(&content_path).ok();
+                }
                 fs::remove_file(&content_path).with_context(|| {
                     format!("failed to remove content file: {}", content_path.display())
                 })?;
@@ -1320,7 +1465,11 @@ impl ContextStore for LocalBackend {
                 return Ok(());
             }
             self.write_manifest(session, &manifest)
-        })
+        })?;
+        if let Some(content) = held {
+            self.home_wake.removed(session, key, &content);
+        }
+        Ok(())
     }
 
     fn list_keys(&self, session: &str, prefix: Option<&str>) -> anyhow::Result<Vec<String>> {
@@ -1340,9 +1489,13 @@ impl ContextStore for LocalBackend {
 }
 
 /// The steps of `koto context add` under the append lock of the log at
-/// `path`, waited for at most `wait`: the header check, the store write and
-/// the append. The lock is released once the event is in.
+/// `path`, session `id`'s, waited for at most `wait`: the header check, the
+/// store write and the append. The lock is released once the event is in. An
+/// append that fails is a
+/// [`ContextEventFailed`](super::context_event::ContextEventFailed), since
+/// the content is stored by then.
 fn commit_context_add(
+    id: &str,
     path: &Path,
     store_write: &mut dyn FnMut() -> anyhow::Result<()>,
     event: &EventPayload,
@@ -1352,7 +1505,12 @@ fn commit_context_add(
     let held = persistence::hold_log_lock(path, wait)?;
     persistence::read_header(path)?;
     store_write()?;
-    persistence::append_event_tracked_held(&held, path, event, timestamp)
+    persistence::append_event_tracked_held(&held, path, event, timestamp).map_err(|e| {
+        if super::cloud::refused_before_append(&e) {
+            return e;
+        }
+        super::context_event::ContextEventFailed::wrap(id, event, e)
+    })
 }
 
 /// The manifest locks each thread of this process holds, by the lock file's

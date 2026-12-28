@@ -1233,6 +1233,8 @@ pub(crate) fn finish_with(
 /// can't: the tick goes on, and the mark stays for the next one. With no
 /// mark this is one `stat` and reads nothing of the predecessor's.
 pub(crate) fn resume(backend: &Backend, succ: &str, command: &str) {
+    // Owed since `koto init --supersede`: no write of the tick.
+    let _older = crate::session::store_context::push_older_writes();
     if let Err(e) = finish_with(backend, succ, &mut Direct(backend), &|| false) {
         warn_owed(command, succ, &e);
     }

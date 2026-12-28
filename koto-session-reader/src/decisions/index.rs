@@ -177,12 +177,13 @@ impl Maps {
 pub trait QuestionIndex {
     fn maps(&self) -> &Maps;
 
-    /// Note that a lookup needed `session` read in full.
-    fn need_session(&self, session: &str);
+    /// Note that a lookup needed `session` read in full; whether it is
+    /// already, so that what the lookup didn't find there isn't there.
+    fn need_session(&self, session: &str) -> bool;
 
     /// Note that a lookup needed every record aimed at `target` (a session
-    /// id), wherever it is held.
-    fn need_target(&self, target: &str);
+    /// id), wherever it is held; whether they are all read already.
+    fn need_target(&self, target: &str) -> bool;
 
     /// Note that a lookup needed every session read in full.
     fn need_all(&self);
@@ -248,7 +249,7 @@ pub trait QuestionIndex {
                     "reverse" | "answer" | "readdress" | "carried" | "moot" | "settled-on-intent"
                 ) =>
             {
-                self.need_target(&t.id)
+                self.need_target(&t.id);
             }
             _ => self.need_all(),
         }

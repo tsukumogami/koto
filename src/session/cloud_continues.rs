@@ -581,6 +581,8 @@ impl CloudBackend {
             }
             return;
         }
+        // Owed since the relation was written: no write of this command.
+        let _older = crate::session::store_context::push_older_writes();
         // A pointer confirmed before under another prefix (the session was
         // rebound to another checkout since) is replaced, not doubled: the
         // relation goes up under this prefix first, so the new pointer

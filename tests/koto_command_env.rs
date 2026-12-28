@@ -5,15 +5,16 @@
 //! that shell's bucket instead of the store each test set up.
 //!
 //! The first test reads every file under `tests/` and fails on one that
-//! builds a koto command any other way. The second runs this test binary
-//! again with a cloud backend in its environment, aimed at an in-process
-//! endpoint, and checks that the koto runs the helper built sent it nothing.
-//! Another checks that the helpers also remove every `HOST_SESSION_ENV`
-//! name, so a crate that only runs the binary can't hand the calling Claude
-//! Code session's identity to koto. The last runs this binary again in a
-//! temporary directory of its own and checks that the stand-in account home
-//! lasts until the process ends and is gone after it, also when a test
-//! panics.
+//! builds a koto command any other way. `scripts/check-test-crate-rules.sh`
+//! says the same before any build, and the second test holds the two to one
+//! set of cases. Another runs this test binary again with a cloud backend in
+//! its environment, aimed at an in-process endpoint, and checks that the koto
+//! runs the helper built sent it nothing. Another checks that the helpers
+//! also remove every `HOST_SESSION_ENV` name, so a crate that only runs the
+//! binary can't hand the calling Claude Code session's identity to koto. The
+//! last runs this binary again in a temporary directory of its own and checks
+//! that the stand-in account home lasts until the process ends and is gone
+//! after it, also when a test panics.
 
 #[path = "support/fake_s3.rs"]
 mod fake_s3;
@@ -23,6 +24,14 @@ mod fake_s3;
 mod host_session;
 #[path = "support/koto_command.rs"]
 mod koto_command;
+#[cfg(unix)]
+#[path = "support/rule_cases.rs"]
+mod rule_cases;
+// Also included by `host_session.rs` and `koto_command.rs`; the first copy to
+// load redirects the home, and the others find that done and do nothing.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/test_home.rs"]
+mod test_home;
 
 use fake_s3::FakeS3;
 use std::path::{Path, PathBuf};
@@ -76,6 +85,10 @@ fn rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// the helper's path straight to a `Command`. Matched on the file with its
 /// whitespace removed, so a call rustfmt split across lines still counts.
 /// The literals are split so this file doesn't match itself.
+///
+/// `scripts/check-test-crate-rules.sh` has the same patterns. Change both,
+/// with a case in `tests/fixtures/test-crate-rules.txt` that shows the
+/// difference.
 fn bypasses() -> Vec<(regex::Regex, &'static str)> {
     vec![
         (
@@ -97,9 +110,10 @@ fn bypasses() -> Vec<(regex::Regex, &'static str)> {
     ]
 }
 
-#[test]
-fn every_test_builds_its_koto_command_through_the_helper() {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+/// The files under `root`'s `tests/` that build a koto command without the
+/// helper, each with the way it does.
+fn bypassing(root: &Path) -> Vec<(String, &'static str)> {
+    let tests = root.join("tests");
     let helper = tests.join("support").join("koto_command.rs");
     let mut files = Vec::new();
     rs_files(&tests, &mut files);
@@ -116,15 +130,20 @@ fn every_test_builds_its_koto_command_through_the_helper() {
         let squashed: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         for (pattern, what) in bypasses() {
             if pattern.is_match(&squashed) {
-                found.push(format!(
-                    "{} {what}",
-                    file.strip_prefix(env!("CARGO_MANIFEST_DIR"))
-                        .unwrap_or(file)
-                        .display()
-                ));
+                let file = file.strip_prefix(root).unwrap_or(file);
+                found.push((file.display().to_string(), what));
             }
         }
     }
+    found
+}
+
+#[test]
+fn every_test_builds_its_koto_command_through_the_helper() {
+    let found: Vec<String> = bypassing(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .iter()
+        .map(|(file, what)| format!("{file} {what}"))
+        .collect();
     assert!(
         found.is_empty(),
         "these test files build a koto command that inherits KOTO_SESSION_* from \
@@ -134,6 +153,28 @@ fn every_test_builds_its_koto_command_through_the_helper() {
          itself through koto_command::scrub():\n  {}",
         found.join("\n  ")
     );
+}
+
+/// The rule above and `scripts/check-test-crate-rules.sh` refuse the same
+/// files, so neither passes a file the other rejects.
+#[cfg(unix)]
+#[test]
+fn the_fast_check_agrees_on_what_bypasses_the_helper() {
+    let seen = std::cell::RefCell::new(std::collections::BTreeSet::new());
+    rule_cases::agree("koto-command", |root| {
+        let found = bypassing(root);
+        seen.borrow_mut()
+            .extend(found.iter().map(|(_, what)| *what));
+        found.into_iter().map(|(file, _)| file).collect()
+    });
+    for (pattern, what) in bypasses() {
+        assert!(
+            seen.borrow().contains(what),
+            "no case of tests/fixtures/test-crate-rules.txt matches {pattern}, so \
+             nothing shows that scripts/check-test-crate-rules.sh refuses it too; \
+             add one"
+        );
+    }
 }
 
 /// The probe that [`a_cloud_backend_in_the_environment_never_reaches_the_helpers_commands`]
@@ -280,7 +321,7 @@ fn a_cloud_backend_in_the_environment_never_reaches_the_helpers_commands() {
     );
     s3.clear_requests();
 
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let out = test_home::rerun_this_binary()
         .envs(cloud_env(&s3))
         .env(PROBE, "1")
         .args([

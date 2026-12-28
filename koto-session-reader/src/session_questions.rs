@@ -51,11 +51,16 @@
 //! stat'ed makes the whole read [`QuestionsRead::Missing`], never a partial
 //! answer. So does a lookup no key bounds, such as a pass-up whose question
 //! isn't in the session it names: koto finds that by searching every
-//! session, and this read never does ([`Reason::Unbounded`]). An aimed record it can't read counts for nothing, as it does
-//! for `koto decisions open`, so the status stays koto's; the read names it
-//! in [`Question::unreadable`] so a caller knows the status rests on what
-//! was left. Every reason is a fixed word ([`Reason`]) with no path and no
-//! file content.
+//! session, and this read never does ([`Reason::Unbounded`]). The same goes
+//! for a question that was replaced, when nothing names the session it was
+//! raised in, or that session doesn't hold it. A session no longer in the
+//! store under its recorded name isn't searched for under another one, so
+//! this read can say a question is open where koto's read of every session
+//! finds an answer given to an older one. An aimed record it can't read
+//! counts for nothing, as it does for `koto decisions open`, so the status
+//! stays koto's; the read names it in [`Question::unreadable`] so a caller
+//! knows the status rests on what was left. Every reason is a fixed word
+//! ([`Reason`]) with no path and no file content.
 //!
 //! The read writes nothing, takes no lock, runs no subprocess and makes no
 //! network call.

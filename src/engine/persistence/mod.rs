@@ -29,7 +29,8 @@ pub use append::{
     APPEND_LOCK_FILE, FENCE_LOCK_WAIT, LOG_REPLACE_LOCK_WAIT,
 };
 pub(crate) use append::{
-    append_event_tracked, append_event_tracked_held, hold_log_lock_blocking, CommitInfo,
+    append_event_tracked, append_event_tracked_held, hold_log_lock_blocking, AppendFailed,
+    CommitInfo, LogLeft,
 };
 #[cfg(all(test, unix))]
 pub(crate) use append::{hold_append_lock, hold_append_lock_for};

@@ -44,7 +44,7 @@ If your skill is a single linear task with no decision points, koto adds unneces
 
 ## Prerequisites
 
-- koto >= 0.62.2 must be installed and on PATH (`koto version` to verify)
+- koto >= 0.63.1 must be installed and on PATH (`koto version` to verify)
 - This skill is installed via the koto-skills plugin
 
 If koto is not installed or the version is too old, install the latest release:
@@ -225,7 +225,7 @@ Both files follow the coupling convention: the SKILL.md references the template 
 
 A skill you generate should tell its agent the same in its execution loop: the `koto session flush` then `koto next` sequence for `push_owed`, and escalation for the rest. It shouldn't suggest `--offline` or `--allow-store-mismatch`: those are a person's decision to write without the bucket, never an agent's way out of an exit 3.
 
-The same goes for a person's answers. When a skill you generate has its agent record the owner's answer to a need, point it at a prompt (`koto decisions answer ... --by person:<handle> --prompt ...`), shirabe's `shirabe question answer --typed`, or the raiser's own settle by option (`--outcome settled --option <label> --basis <session>:<id>`). Never write `--program` into a directive: `koto decisions answer --by person:<handle> --program <name> --option <label>` is the route a program acting for the owner uses, and koto refuses it from an agent session on field `harness` or `anchor`. Its answers read back with `settled_by: "person-program"` (beside `person` and `session`), so a directive that checks who settled a need should accept `person-program` as the owner's choice made through a program, which counts only on the host that recorded it.
+The same goes for a person's answers. When a skill you generate has its agent record the owner's answer to a need, point it at a prompt (`koto decisions answer ... --by person:<handle> --prompt ...`), shirabe's `shirabe question answer --typed`, or the raiser's own settle by option (`--outcome settled --option <label> --basis <session>:<id>`). Never write `--program` into a directive: `koto decisions answer --by person:<handle> --program <name> --option <label>` is the route a program acting for the owner uses, and koto refuses it from an agent session on field `harness` or `anchor`. Its answers read back with `settled_by: "person-program"` (beside `person` and `session`), so a directive that checks who settled a need should accept `person-program` as the owner's choice made through a program, which counts only on the host that recorded it. Under the cloud backend koto records a person's answer only where the asking session runs, so have the directive treat `session_elsewhere` (exit 2) and `session_place_unread` (exit 3) as "nothing was recorded": tell the person where to answer, and don't go on.
 
 **"session already exists"** -- a previous run didn't finish. Call `koto next <session-name>` to resume where you left off. If you don't know the session name, `koto workflows` lists active sessions.
 
