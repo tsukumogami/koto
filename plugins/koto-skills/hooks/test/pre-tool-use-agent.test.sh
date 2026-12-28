@@ -25,6 +25,7 @@
 #
 # A second part, at the end, tests hooks/pre-tool-use-wait.sh against a real
 # koto binary; its header says where the binary comes from.
+# It needs python3 for the cases that give a hook a socket as standard input.
 #
 # The suite exits 1 if any case fails.
 #
@@ -372,8 +373,40 @@ wpayload() {
      tool_use_id: "toolu_1"}'
 }
 
+# socket.py PAYLOAD_FILE COMMAND...: runs COMMAND with a socket as its
+# standard input, sends it the payload, closes the sending side, and exits as
+# the command did. Claude Code gives a hook a socket, and no shell syntax
+# makes one.
+PYTHON="$(command -v python3)" || {
+  echo "$NAME: python3 is not on the PATH; the socket cases need it" >&2
+  exit 2
+}
+cat >"$TMP/socket.py" <<'PY'
+import socket, subprocess, sys
+
+payload = open(sys.argv[1], "rb").read()
+ours, theirs = socket.socketpair()
+hook = subprocess.Popen(sys.argv[2:], stdin=theirs)
+theirs.close()
+try:
+    ours.sendall(payload)
+    ours.shutdown(socket.SHUT_WR)
+except OSError:
+    pass  # the command ended before it read everything
+sys.exit(hook.wait())
+PY
+
 # run_wait_hook PAYLOAD [PATHDIR]: runs the hook in $W; sets $rc and $out.
+# The payload comes through a pipe, or through a socket when VIA is `socket`.
 run_wait_hook() {
+  if [ "${VIA:-pipe}" = socket ]; then
+    printf '%s' "$1" >"$TMP/payload"
+    env -i PATH="${2:-$TMP/wbin}" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+      "$PYTHON" -I "$TMP/socket.py" "$TMP/payload" "$TMP/wbin/bash" "$WAIT_HOOK" >"$TMP/wout"
+    rc=$?
+    out="$(cat "$TMP/wout")"
+    return
+  fi
   printf '%s' "$1" | env -i PATH="${2:-$TMP/wbin}" HOME="$W" KOTO_HOME="$W/kh" \
     KOTO_SESSIONS_BASE="$W/sessions" "$TMP/wbin/bash" "$WAIT_HOOK" >"$TMP/wout"
   rc=$?
@@ -498,6 +531,31 @@ unseen="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE
 if [ "$unseen" = unseen ]; then passed=$((passed + 1)); else
   fail "wait: set with no hook run" "activity_hook $unseen, want unseen"
 fi
+
+# --- How the payload arrives -------------------------------------------------
+
+# The hook sees the same payload through a socket, as Claude Code sends it, and
+# through a pipe: a small one, and one larger than either one's buffer.
+BIG="$(head -c 1000000 /dev/zero | tr '\0' 'x' | jq -Rsc '
+  {session_id: "h1", cwd: "/tmp", hook_event_name: "PreToolUse", tool_name: "Write",
+   tool_input: {file_path: "/tmp/x", content: .}, tool_use_id: "toolu_1"}')"
+for VIA in socket pipe; do
+  wait_home noset
+  run_wait_hook "$(wpayload Bash "koto wait set wf --items @$W/items.json")"
+  hook="$(env -i PATH="$TMP/wbin" HOME="$W" KOTO_HOME="$W/kh" KOTO_SESSIONS_BASE="$W/sessions" \
+    KOTO_ANCHOR=anchor-h1 "$TMP/wbin/koto" wait set wf --items @"$W/items.json" | jq -r '.wait.activity_hook')"
+  if [ "$rc" -ne 0 ] || [ -n "$out" ]; then
+    fail "wait: a koto call through a $VIA" "exit $rc, output '$out'; want exit 0 and no output"
+  elif [ ! -f "$W/kh/waits/h1.hook" ] || [ "$hook" != seen ]; then
+    fail "wait: a koto call through a $VIA" "no stamp, and the wait set after it reads \`activity_hook: $hook\`"
+  else
+    passed=$((passed + 1))
+  fi
+  expect_wait "wait: a Read through a $VIA ends it" "$(wpayload Read)" ends
+  expect_wait "wait: koto status through a $VIA leaves it" "$(wpayload Bash 'koto status wf')" stands
+  expect_wait "wait: a 1 MB Write through a $VIA ends it" "$BIG" ends
+done
+VIA=pipe
 
 # --- No flag: one file-system test, no koto ----------------------------------
 
