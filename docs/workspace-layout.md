@@ -395,11 +395,11 @@ over it is skipped with a warning.
 
 ## Home wake file: `~/.koto/_changes.jsonl`
 
-One line after each change to a step or a session on this host, for a program
-that follows many sessions. With `KOTO_SESSIONS_BASE` set on the local backend
-the file is in that directory instead; `koto session dir --json` prints its
-path. koto never reads it back and cuts it in place at 256 KiB, so deleting it
-loses nothing but the hints in it. The file is 0600. "Home wake file" in
+One line after each change to a step, a session or a question on this host, for
+a program that follows many sessions. With `KOTO_SESSIONS_BASE` set on the
+local backend the file is in that directory instead; `koto session dir --json`
+prints its path. koto never reads it back and cuts it in place at 256 KiB, so
+deleting it loses nothing but the hints in it. The file is 0600. "Home wake file" in
 [`docs/STABILITY.md`](STABILITY.md#home-wake-file) says what a reader may
 rely on.
 

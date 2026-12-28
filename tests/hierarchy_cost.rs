@@ -487,7 +487,8 @@ fn calibrate(base: &Path) -> (Duration, usize) {
     for entry in std::fs::read_dir(base).unwrap() {
         let dir = entry.unwrap().path();
         let name = dir.file_name().unwrap().to_str().unwrap();
-        if name.starts_with('.') {
+        // The store's change file lies beside the sessions.
+        if name.starts_with('.') || !dir.is_dir() {
             continue;
         }
         let path = dir.join(format!("koto-{name}.state.jsonl"));

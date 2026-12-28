@@ -1558,10 +1558,11 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
     let stamp = standing::stamp(backend, &recorded_in).unwrap_or_else(|e| refuse(COMMAND, &e));
     let authority = authority_in(&recorded_in);
     let chain = chain::snapshot(backend, &recorded_in);
-    let written = store::write_in(
+    let written = store::write_reversal(
         backend,
         &recorded_in,
         &Area::Aimed(target.id.clone()),
+        &original,
         |rid| {
             Ok(DecisionBody {
                 v: FORMAT_VERSION,
@@ -4014,7 +4015,8 @@ pub fn handle_readdress(
     );
     let chain = chain::snapshot(backend, &recorder);
     let written_by = crate::decisions::route::writer_anchor(backend, &recorder);
-    let written = store::write_in(backend, &recorder, &Area::Aimed(target.id.clone()), |aid| {
+    let area = Area::Aimed(target.id.clone());
+    let written = store::write_pass(backend, &recorder, &area, &current, |aid| {
         Ok(DecisionBody {
             v: FORMAT_VERSION,
             id: aid.to_string(),
