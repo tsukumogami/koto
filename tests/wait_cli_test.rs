@@ -30,6 +30,8 @@ mod koto_command;
 
 use assert_cmd::Command;
 use assert_fs::TempDir;
+use koto::decisions::questions::members_since_raised;
+use koto::session::{local::LocalBackend, Backend};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -1847,6 +1849,75 @@ fn a_continued_run_keeps_the_blocking_mark_its_earlier_session_declared() {
     assert_eq!(marks(&read()), vec![(identity, false)]);
 }
 
+/// The marks of a run come from the logs since the oldest session that raised
+/// an open question, and a clear in the newest one takes them all back.
+#[test]
+fn a_clear_in_a_continued_run_takes_back_what_its_earlier_sessions_named() {
+    let dir = session();
+    let template = dir.path().join("wf.md");
+    std::fs::write(&template, DEFINITION).unwrap();
+    let go_on = |from: &str, to: &str| {
+        koto(dir.path())
+            .args(["init", to, "--continues", from, "--supersede"])
+            .arg("--template")
+            .arg(&template)
+            .assert()
+            .success();
+    };
+    let wait_on = |name: &str, identity: &str| {
+        let naming = need_items(&[identity]).to_string();
+        run(dir.path(), &["wait", "set", name, "--items", &naming], 0);
+    };
+    let read = |name: &str, code: i32| {
+        let args = ["wait", "show", name, "--format", "v1"];
+        run(dir.path(), &args, code)
+    };
+    let garble = |log: &Path| {
+        let whole = std::fs::read_to_string(log).unwrap();
+        let (header, events) = whole.split_once('\n').unwrap();
+        std::fs::write(log, format!("{header}\nnot an event\n{events}")).unwrap();
+        whole
+    };
+
+    // The first session raised nothing, so its log decides no mark, also
+    // when it can't be read.
+    go_on("wf", "wf-r2");
+    let second = raise_typed(dir.path(), "wf-r2");
+    let first_log = state_file(dir.path());
+    let whole = garble(&first_log);
+    assert_eq!(marks(&read("wf-r2", 0)), vec![(second.clone(), false)]);
+    wait_on("wf-r2", &second);
+    go_on("wf-r2", "wf-r3");
+    assert_eq!(marks(&read("wf-r3", 0)), vec![(second.clone(), true)]);
+    std::fs::write(&first_log, whole).unwrap();
+    // The second one's does.
+    let second_log = dir.path().join("sessions/wf-r2/koto-wf-r2.state.jsonl");
+    let whole = garble(&second_log);
+    assert_refusal(&read("wf-r3", 3), "store_unreadable");
+    std::fs::write(&second_log, whole).unwrap();
+
+    // The logs asked for, oldest first. A question whose raiser isn't in
+    // the run under its session id asks for all of them.
+    let backend = Backend::Local(LocalBackend::with_base_dir(dir.path().join("sessions")));
+    let since = |identities: &[&str]| {
+        let open: Vec<_> = identities
+            .iter()
+            .map(|id| (id.to_string(), "ask".to_string()))
+            .collect();
+        members_since_raised(&backend, "wf-r3", &open)
+    };
+    assert_eq!(since(&[&second]), ["wf-r2"]);
+    let elsewhere = "11112222333344445555666677778888/000000000001";
+    assert_eq!(since(&[&second, elsewhere]), ["wf", "wf-r2"]);
+    assert!(since(&[]).is_empty());
+
+    // The newest session never declared a wait. The mark is an earlier
+    // one's, and its last wait can be cleared from here.
+    let r = run(dir.path(), &["wait", "clear", "wf-r3"], 0);
+    assert_eq!(marks(&r), vec![(second.clone(), false)], "{r}");
+    assert_eq!(marks(&read("wf-r3", 0)), vec![(second, false)]);
+}
+
 /// A wait a subagent records is its own: it takes neither the pointer nor
 /// the flag of the session that started it.
 #[test]
@@ -2364,6 +2435,20 @@ fn a_clear_that_leaves_a_question_blocking_names_the_way_back() {
     set_items(dir.path(), &naming);
     assert!(clear().is_empty());
     assert!(clear().is_empty());
+
+    // The session's own wait named it, then a host program's wait that
+    // doesn't came last: the clear is one of the host's wait.
+    set_items(dir.path(), &naming);
+    set_host(dir.path(), &items("b7"), "niwa");
+    for _ in 0..2 {
+        let said = clear();
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in ["still blocking", &identity, "koto wait set wf"] {
+            assert!(said[0].contains(part), "{part} not in {said:?}");
+        }
+    }
+    set(dir.path(), "b8");
+    assert_eq!(marks(&show(dir.path())), vec![(identity, false)]);
 }
 
 /// `wait set anchor-h1 --items <items> --ended-by-host niwa`.

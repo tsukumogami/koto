@@ -112,7 +112,8 @@ sessions by name, with no declaring step in the agent's transcript.
 **A need the session moved past becomes the one it stops on.** As the owner, I
 want a need a worker raised and kept working past to read as non-blocking, and
 the same need to read as blocking once the worker runs out of other work and
-stops on it, so that I answer the needs that hold work up first.
+stops on it, until it's answered or the worker says that it no longer holds the
+work up, so that I answer the needs that hold work up first.
 
 **The topmost session waits for its next instruction.** As the owner, I want
 the session at the top of a tree that finished its work to read as waiting for
@@ -220,7 +221,9 @@ wait by that id, so that I don't have to know which koto session it drives.
   session raised earlier makes that need blocking from that point. These make
   it non-blocking again: a later wait the session itself declares without the
   need; the session clearing a wait of its own; and, for a need a template
-  state's marker named, leaving that state. The wait's end alone does not,
+  state's marker named, leaving that state. A marker that comes to name another
+  need while the session stays in the state adds that one and keeps the first
+  blocking. The wait's end alone does not make a need non-blocking,
   whatever its reason. Nothing a host program records or clears does either.
   When koto can't tell whether an open need is blocking, the read says so
   instead of guessing.

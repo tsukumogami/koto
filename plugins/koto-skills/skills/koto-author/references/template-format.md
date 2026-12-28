@@ -1566,7 +1566,10 @@ A `need` item does more than the wait. The question it names reads
 or withdrawn or the workflow leaves the state, also after a tool call has ended
 the wait. A transition from the state to itself doesn't count as leaving, and a
 `koto wait set` or `koto wait clear` by the agent takes the marker's naming back
-until a tick records the state's wait again. A question the agent named with its
+until a tick records the state's wait again. When the marker reads the identity
+from a context key and the key comes to hold another question while the workflow
+stays in the state, both read blocking: a tick that stays only adds to what the
+marker named there. A question the agent named with its
 own `koto wait set` before it entered the state stays blocking through the
 state's wait. koto names a question on stderr when it newly becomes blocking,
 not on every tick.

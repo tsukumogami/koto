@@ -588,9 +588,14 @@ names it on. Three things take that back:
 
 - a wait the session itself declares without the need. It replaces what all
   earlier waits named;
-- a clear that ends a wait of the session's own. It leaves alone what a host
-  program's wait named;
+- a clear of the wait recorded last, when that is the session's own. It leaves
+  alone what a host program's wait named;
 - leaving the state whose marker named it, for that naming only.
+
+While the session stays in a state, a tick that records the state's wait again
+only adds to what the marker named there. The marker may read another need from
+its context key by then, and the first one is still open. After a clear or an
+own declared wait, the next such tick names only what the marker names then.
 
 Every other end leaves the marks alone. A wait is the session's own when its
 `activity_hook` is `seen` or `unseen`. One recorded with `host`, or with no
@@ -604,13 +609,17 @@ A clear for a wait that is over appends `wait_ended{cleared}` once more, and
 only when an open need is still marked. The read takes the first end of a wait,
 so older readers see no difference. Where a wait event or an earlier log of the
 run can't be read, and that decides a mark, the read refuses with
-`store_unreadable`. The session's next own `set` settles it. A log from an
-earlier member of the run that isn't on this machine isn't noticed, because the
-run ends there for koto, and that member's needs aren't listed either.
+`store_unreadable`. A clear after a wait of the session's own whose id can't be
+read is such a case: it may or may not be a clear of that wait. The session's
+next own `set` settles it. A log from an earlier member of the run that isn't on
+this machine isn't noticed, because the run ends there for koto, and that
+member's needs aren't listed either.
 
 A wait a subagent records under its parent's `KOTO_ANCHOR` carries no harness
 session and reads `unseen`, so it takes neither the pointer nor the flag of the
-parent's wait. koto knows it by `KOTO_AGENT_ID`, which the plugin's hook sets.
+parent's wait, and no tool call ends it. koto knows it by `KOTO_AGENT_ID`, which
+the plugin's hook sets on a call whose first word is `koto`, with `jq`. Where
+the variable is missing, the wait counts as the parent's.
 
 Tests pin these cases:
 
@@ -726,8 +735,9 @@ needs, into the JSON a person or a program reads.
 - **Plugin hook**: a new `plugins/koto-skills/hooks/pre-tool-use-wait.sh`,
   registered in the plugin's hooks file for every tool (no matcher). The
   existing Bash-matched `pre-tool-use-agent.sh` stays as it is. The new
-  script reads the payload from standard input with `cat`, since bash can't
-  open a socket as `/dev/stdin` on Linux. It takes `session_id` from it with
+  script reads the payload from standard input with `cat`, as the plugin's
+  other hooks do: the payload can come through a socket, which can't be opened
+  as `/dev/stdin` on Linux. It takes `session_id` from it with
   shell builtins (a pattern match on the JSON text), and checks it
   matches `^[A-Za-z0-9_-]{1,128}$` (exiting otherwise). On a shell call
   whose command's first word is `koto`, it writes the stamp
@@ -889,11 +899,12 @@ Deliverables:
 
 ### Phase 5: Hook
 
-Add the every-tool hook with its flag check, its two exemptions and the
+Add the every-tool hook with its flag check, its three exemptions and the
 `touch` call. Depends on Phase 2, for `touch`, the pointer and the flag.
 Its tests cover these cases:
 
 - an Edit or a Read call after a declared wait ends it;
+- a subagent's call leaves it standing;
 - a non-koto shell call ends it;
 - an inert koto call and a question-tool call leave it standing;
 - `koto status x && make`, `PATH=/tmp koto status x`, `koto next x` and

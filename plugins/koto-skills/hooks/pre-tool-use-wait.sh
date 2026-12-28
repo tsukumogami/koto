@@ -11,10 +11,10 @@
 #
 # The hook runs on every tool call, so on the common path it starts one
 # short process, the `cat` that reads the payload, and makes one file-system
-# test. The payload comes through a socket, which bash can't open again as
-# /dev/stdin on Linux; reading it with bash alone costs far more on a large
-# payload, or needs a bash newer than macOS has. Nothing slow may come before
-# that read, and the script sets no time limit of its own: a payload that
+# test. The payload can come through a socket, which can't be opened as
+# /dev/stdin on Linux; `cat` reads the open standard input, and the plugin's
+# other hooks read theirs the same way. Nothing slow may come before that
+# read, and the script sets no time limit of its own: a payload that
 # never ends holds the call until the `timeout` in hooks.json stops the hook.
 # Up to there it has written and ended nothing. It uses no other program than
 # jq, for one question that is rarely asked (below), and koto. It:

@@ -743,7 +743,7 @@ The program can only end the wait before turns it sends itself. If a person type
 
 What a host program does never makes an open question non-blocking, neither its `clear` nor a new wait of its own that doesn't name the question: it ends its wait to send the session back to work, and that answers nothing. To take such a question back, the session itself runs `koto wait set` with a wait that doesn't name it. koto tells the two apart by the record, so a program that leaves out `--ended-by-host` counts as the session. And a `clear` counts as the act of whoever recorded the wait it ends.
 
-**A wait recorded by a subagent.** When a subagent runs `koto wait set`, or a `koto next` that enters a state with a `wait:` marker, under its parent's `KOTO_ANCHOR`, the wait is recorded on the session it names with `activity_hook: unseen` and no harness session. The parent's own wait keeps its place under `--harness-session`. koto goes by the variable `KOTO_AGENT_ID`, which the plugin's hook sets.
+**A wait recorded by a subagent.** When a subagent runs `koto wait set`, or a `koto next` that enters a state with a `wait:` marker, under its parent's `KOTO_ANCHOR`, the wait is recorded on the session it names with `activity_hook: unseen` and no harness session. The parent's own wait keeps its place under `--harness-session`. No tool call ends the subagent's wait, neither its own nor its parent's: a koto write to that session, a `clear` or a new `set` does. koto goes by the variable `KOTO_AGENT_ID`, which the plugin's hook sets on a call that starts with `koto`, and only where `jq` is installed. In `cd <dir> && koto wait set …`, or without `jq`, the variable is missing, and the wait takes the parent's place as one of the parent's own would.
 
 #### wait clear
 
@@ -771,9 +771,13 @@ Prints the read. `set` and `clear` print it too, after their write.
 - `koto wait clear` on a wait of the session's own, unless a host program's wait named the need too;
 - leaving the state whose `wait:` marker named it, for that marker's naming only.
 
+While the workflow stays in a state with a `wait:` marker, each `koto next` that records the state's wait again adds what the marker names then, and drops nothing it named before. So a `clear` in such a state, or a `set` without the need, holds only until the next `koto next` that stays there and records the state's wait: if the marker still names the need, it reads blocking again.
+
+A run that continues an earlier session can read `"wait": null` beside `"blocking": true`. This session hasn't recorded a wait yet, and the mark comes from one an earlier session of the run recorded. Take the need as blocking: it was named and nobody has taken that back. `koto wait clear` on the newest session does that.
+
 When a wait newly makes needs blocking, `koto wait set` and `koto next` say so in one line on stderr, with the way to take it back.
 
-If koto can't tell whether an open need is blocking, because it can't read a wait event or an earlier log of the run, the read refuses with `store_unreadable` until the session declares its wait again. An earlier member of the run that isn't on this machine at all is no part of the run here, so its needs aren't listed.
+If koto can't tell whether an open need is blocking, because it can't read a wait event or an earlier log of the run, the read refuses with `store_unreadable` until the session declares its wait again. A wait event it can't read may have named any need, so that covers a need raised after it too. An earlier member of the run that isn't on this machine at all is no part of the run here, so its needs aren't listed.
 
 - `--harness-session <id>` reads the wait the harness session with that id recorded last, through the pointer on `anchor-<id>`. A root anchor with no pointer reads `none-declared` with `session: null`.
 - `--dialog-text <text | @file>` adds `dialog_need`: the identity of the first blocking need whose `dialog_tag` the text carries, else `null`. The text is capped at 64 KiB (over it: exit 2, `invalid_dialog_text`), searched only for the tags, and neither stored nor printed.

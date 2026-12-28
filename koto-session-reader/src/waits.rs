@@ -21,7 +21,7 @@
 //! parse) must say so rather than print an answer-shaped document; a
 //! [`WaitRead`] is only ever built from a log that was read whole.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -704,12 +704,19 @@ impl Naming {
 /// session, and the question is still open then. What takes a mark back:
 ///
 /// - the session's own declared wait that doesn't name the need;
-/// - `koto wait clear` on a wait of the session's own, except for a need a
-///   host program's wait named;
+/// - `koto wait clear` on the wait recorded last, when that is the session's
+///   own, except for a need a host program's wait named. A clear naming an
+///   older wait was written while another command recorded a newer one, and
+///   says nothing about what that one named;
 /// - leaving the state whose marker named it, for that naming only. This is
 ///   read from the state change, not from `wait_ended{transition}`: evidence
 ///   ends the state's wait before the change does, and then no such end is
 ///   written. A state's transition to itself is no leaving.
+///
+/// While the session stays in a state, the state's wait recorded again only
+/// adds to what its marker named there: the marker may come to name another
+/// need, and the first is still open. After a clear or an own declared wait
+/// the next such wait starts anew.
 ///
 /// Every other end (`activity`, `replaced`, `transition`, `session-ended`)
 /// leaves the marks alone, and so does everything a host program does: it
@@ -731,10 +738,11 @@ pub struct Marks {
     /// The marked state whose wait was recorded last, and what it named,
     /// while the session is still in that state.
     state: Option<(String, Naming)>,
-    /// The ids of the session's own waits, declared or from a state.
-    own: BTreeSet<String>,
     /// The id of the last wait recorded, when its record gives one.
     last: Option<String>,
+    /// Whether that wait is known to be the session's own, declared or from
+    /// a state.
+    last_own: bool,
 }
 
 /// Whether a wait carrying `hook` is the session's own rather than a host
@@ -761,6 +769,7 @@ impl Marks {
                     marks.host.doubt();
                     marks.host.add(None);
                     marks.last = None;
+                    marks.last_own = false;
                 }
             }
         }
@@ -776,9 +785,13 @@ impl Marks {
                 Some(&r.items),
             ),
             EventPayload::WaitEnded(end) if end.reason == WaitEndReason::Cleared => {
-                if self.own.contains(&end.wait_id) {
-                    self.declared = Naming::default();
-                    self.state = None;
+                match self.ends_own_last(Some(&end.wait_id)) {
+                    Some(true) => {
+                        self.declared = Naming::default();
+                        self.state = None;
+                    }
+                    Some(false) => {}
+                    None => self.doubt_own(),
                 }
             }
             EventPayload::Unknown {
@@ -798,14 +811,10 @@ impl Marks {
                 type_name,
                 raw_payload,
             } if type_name == WAIT_ENDED => {
-                // It may be a clear. One that ends a wait known not to be
-                // the session's own takes nothing back.
+                // It may be a clear, so it may take back what one would.
                 let id = raw_payload.get("wait_id").and_then(|v| v.as_str());
-                if id.is_none_or(|id| self.own.contains(id)) {
-                    self.declared.doubt();
-                    if let Some((_, naming)) = &mut self.state {
-                        naming.doubt();
-                    }
+                if self.ends_own_last(id) != Some(false) {
+                    self.doubt_own();
                 }
             }
             payload => {
@@ -815,6 +824,24 @@ impl Marks {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether an end naming wait `id` ends the wait recorded last, and that
+    /// one is the session's own. `None` when it is, but its id or `id` can't
+    /// be read.
+    fn ends_own_last(&self, id: Option<&str>) -> Option<bool> {
+        if !self.last_own {
+            return Some(false);
+        }
+        Some(self.last.as_deref()? == id?)
+    }
+
+    /// What the session's own waits named may have been taken back.
+    fn doubt_own(&mut self) {
+        self.declared.doubt();
+        if let Some((_, naming)) = &mut self.state {
+            naming.doubt();
         }
     }
 
@@ -828,13 +855,14 @@ impl Marks {
     ) {
         let own = own_wait(hook);
         self.last = id.map(str::to_string);
-        if own {
-            self.own.extend(self.last.clone());
-        }
+        self.last_own = own;
         match source {
-            Some(WaitSource::State(state)) => {
-                self.state = Some((state.clone(), Naming::of(items)));
-            }
+            Some(WaitSource::State(state)) => match &mut self.state {
+                // A tick that stays records the wait again, and by then the
+                // marker may name something else.
+                Some((marked, naming)) if marked == state => naming.add(items),
+                _ => self.state = Some((state.clone(), Naming::of(items))),
+            },
             Some(WaitSource::Declared) if own => {
                 self.declared = Naming::of(items);
                 self.host = Naming::default();
@@ -844,11 +872,8 @@ impl Marks {
                 if own {
                     // From a source this build doesn't know: it may take
                     // back what was named before, as a declared wait does.
-                    self.declared.doubt();
+                    self.doubt_own();
                     self.host.doubt();
-                    if let Some((_, naming)) = &mut self.state {
-                        naming.doubt();
-                    }
                 }
                 self.host.add(items);
             }
@@ -876,9 +901,7 @@ impl Marks {
     pub fn clearable(&self) -> Option<&str> {
         let named =
             !self.declared.is_empty() || self.state.as_ref().is_some_and(|(_, n)| !n.is_empty());
-        self.last
-            .as_deref()
-            .filter(|id| named && self.own.contains(*id))
+        self.last.as_deref().filter(|_| named && self.last_own)
     }
 }
 
@@ -1594,6 +1617,87 @@ mod tests {
             moved("ask", "work"),
         ];
         assert_eq!(mark_after(&both), Some(true));
+    }
+
+    #[test]
+    fn waits_a_marker_only_adds_to_what_it_named_while_the_state_stays() {
+        let named = || marker("w-1", "ask", vec![need_item(&[OPEN])]);
+        let elsewhere = || marker("w-2", "ask", vec![checks_item()]);
+        // The marker's wait recorded again without the question, also
+        // through a self-loop.
+        let log = [named(), elsewhere()];
+        assert_eq!(mark_after(&log), Some(true));
+        let log = [named(), moved("ask", "ask"), elsewhere()];
+        assert_eq!(mark_after(&log), Some(true));
+        // As a later koto may record it.
+        let unread = parsed(
+            WAIT_RECORDED,
+            serde_json::json!({
+                "wait_id": "w-2", "source": {"state": "ask"},
+                "activity_hook": "from-the-future", "items": [],
+            }),
+        );
+        assert!(matches!(unread, EventPayload::Unknown { .. }));
+        assert_eq!(mark_after(&[named(), unread]), Some(true));
+        // What takes the naming back: another state, also when the session
+        // comes back to this one; a clear; the session's own wait.
+        for back in [
+            vec![moved("ask", "work"), moved("work", "ask")],
+            vec![ended("w-1", WaitEndReason::Cleared)],
+            vec![recorded("w-3", vec![checks_item()])],
+        ] {
+            let mut log = vec![named()];
+            log.extend(back);
+            log.push(elsewhere());
+            assert_eq!(mark_after(&log), Some(false), "{log:?}");
+        }
+    }
+
+    #[test]
+    fn waits_a_clear_counts_only_for_the_wait_recorded_last() {
+        let named = |id: &str| recorded(id, vec![need_item(&[OPEN])]);
+        let clear = |id: &str| ended(id, WaitEndReason::Cleared);
+        // Another command recorded w-2 between the clear's look at the log
+        // and its write.
+        let first = recorded("w-1", vec![checks_item()]);
+        let mut log = vec![first, named("w-2"), clear("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+        log.push(clear("w-2"));
+        assert_eq!(mark_after(&log), Some(false));
+        // The same for a state's wait, and for an end that may be a clear.
+        let marked = marker("w-2", "ask", vec![need_item(&[OPEN])]);
+        let log = [recorded("w-1", vec![checks_item()]), marked, clear("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+        let new_end = |id: &str| {
+            parsed(
+                WAIT_ENDED,
+                serde_json::json!({"wait_id": id, "reason": "from-the-future"}),
+            )
+        };
+        let first = recorded("w-1", vec![checks_item()]);
+        let log = [first.clone(), named("w-2"), new_end("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
+        let log = [first.clone(), named("w-2"), new_end("w-2")];
+        assert_eq!(mark_after(&log), None);
+
+        // The last record gives no id koto can read, so whether a clear is
+        // one of that wait can't be told.
+        let no_id = |hook: &str| {
+            parsed(
+                WAIT_RECORDED,
+                serde_json::json!({
+                    "source": "declared", "activity_hook": hook,
+                    "items": [{"kind": "need", "needs": [OPEN]}],
+                }),
+            )
+        };
+        let mut log = vec![first.clone(), no_id("seen"), clear("w-1")];
+        assert_eq!(mark_after(&log), None);
+        log.push(recorded("w-3", vec![checks_item()]));
+        assert_eq!(mark_after(&log), Some(false));
+        // A host program's wait isn't cleared for its marks at all.
+        let log = [first, no_id("host"), clear("w-1")];
+        assert_eq!(mark_after(&log), Some(true));
     }
 
     #[test]

@@ -1156,12 +1156,15 @@ to `0.9.x`).
   `koto wait clear` or with a new `koto wait set` that doesn't name it. Before,
   the wait's end made it non-blocking, whoever made the call that ended it. A
   question a state's `wait:` marker named stops when the workflow leaves the
-  state. Nothing a host program does with `--ended-by-host` takes the mark back.
+  state; while it stays there, every question the marker comes to name is added,
+  and a `clear` holds until the next `koto next` that records the state's wait
+  again. Nothing a host program does with `--ended-by-host` takes the mark back.
   `koto wait set` and `koto next` say on stderr when a question newly becomes
   blocking, and `koto wait show` exits 3 with `store_unreadable` when koto
   can't tell. `koto wait clear` works for this after the wait has ended too. A
-  wait a subagent records under its parent's `KOTO_ANCHOR` no longer takes the
-  place of the parent's wait.
+  wait a subagent records with `koto wait set` as a command of its own, under
+  its parent's `KOTO_ANCHOR`, no longer takes the place of the parent's wait. It
+  reads `activity_hook: unseen`, and no tool call ends it.
 
   After the update, open questions whose wait a tool call ended earlier read as
   blocking again, all at once. Programs that link `koto-session-reader` need
