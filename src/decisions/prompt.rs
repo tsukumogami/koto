@@ -23,8 +23,9 @@
 //! The record's format is observed, not a documented contract: the fields
 //! read here are listed in [`FIELDS_READ`], each with its path in a captured
 //! record, and a record in any other shape is refused rather than guessed
-//! at. No refusal message carries text from the record: each names the one
-//! check that failed and the pointer the caller handed in.
+//! at. No refusal message carries text from the record: each names the
+//! pointer the caller handed in and the one check that failed, or says that
+//! the prompt ended without an answer.
 
 use std::path::{Path, PathBuf};
 
@@ -57,7 +58,7 @@ pub const TAG_HEX: usize = 11;
 
 /// The record fields koto reads, as paths into a captured record: the call
 /// line first, then the result line. `[]` steps into an array; `{q}` is the
-/// answers map's key, the question text. A path marked optional may be
+/// question text, the key of the answers and annotations maps. A path marked optional may be
 /// absent from an accepted record.
 pub const FIELDS_READ: &[(&str, bool)] = &[
     ("call: type", false),
@@ -80,6 +81,8 @@ pub const FIELDS_READ: &[(&str, bool)] = &[
     ("result: message.content[].tool_use_id", false),
     ("result: message.content[].is_error", true),
     ("result: toolUseResult.answers.{q}", false),
+    ("result: toolUseResult.annotations.{q}.unanswered", true),
+    ("result: toolUseResult.afkTimeoutMs", true),
     ("result: permissionDecision.decision", false),
     ("result: permissionDecision.source", false),
 ];
@@ -162,6 +165,9 @@ pub enum Check {
     Options,
     /// The result didn't come from the user's reply.
     Result,
+    /// The prompt ended without an answer to the question: it was skipped,
+    /// dismissed or closed after a wait. Refused with a code of its own.
+    Unanswered,
     /// The record isn't in a shape koto recognizes.
     Shape,
     /// An earlier answer already cites this call and position.
@@ -187,6 +193,7 @@ impl Check {
             Check::QuestionText => "question-text",
             Check::Options => "options",
             Check::Result => "result",
+            Check::Unanswered => "unanswered",
             Check::Shape => "shape",
             Check::CallPositionReused => "call-position-reused",
             Check::Content => "content",
@@ -212,6 +219,8 @@ impl Check {
             Check::QuestionText => "the question text shown differs from the stored question",
             Check::Options => "the option labels shown differ from the stored question's",
             Check::Result => "the call's result did not come from the user's reply",
+            // `message` tells this one in its own words, so this isn't printed.
+            Check::Unanswered => "the question prompt ended without an answer to this question",
             Check::Shape => "the record's shape is not recognized",
             Check::CallPositionReused => "an earlier answer already cites this call position",
             Check::Content => {
@@ -224,19 +233,40 @@ impl Check {
         }
     }
 
-    /// The refusal for `pointer`: code `prompt_unverified`, field `prompt`.
+    /// The refusal for `pointer`: field `prompt`, and code
+    /// `prompt_unverified`, or `prompt_unanswered` for a prompt that ended
+    /// without an answer. That one has its own code because a caller may
+    /// keep a pick koto couldn't verify and record it later, and here there
+    /// is no pick to keep.
     pub fn error(self, pointer: &str) -> super::DecisionError {
+        let (code, message) = match self {
+            Check::Unanswered => (
+                super::codes::PROMPT_UNANSWERED,
+                format!(
+                    "{}, so nothing was recorded and the question is still open: ask it again",
+                    self.message(pointer)
+                ),
+            ),
+            _ => (super::codes::PROMPT_UNVERIFIED, self.message(pointer)),
+        };
         super::DecisionError {
-            code: super::codes::PROMPT_UNVERIFIED,
+            code,
             field: Some("prompt".to_string()),
-            message: self.message(pointer),
+            message,
             lock_held: None,
             details: Vec::new(),
         }
     }
 
-    /// The refusal message for `pointer`.
+    /// The refusal message for `pointer`. Callers read a failed check's name
+    /// after `fails the '`, so an unanswered prompt, which failed no check of
+    /// its evidence, is told in other words.
     pub fn message(self, pointer: &str) -> String {
+        if self == Check::Unanswered {
+            return format!(
+                "the question prompt {pointer} ended without an answer to this question"
+            );
+        }
         format!(
             "the question-prompt evidence {pointer} fails the '{}' check: {}",
             self.name(),
@@ -755,14 +785,70 @@ pub fn verify(
     {
         return Err(Check::Result);
     }
-    let answer = tool_result
+    let answers = tool_result
         .get("answers")
         .and_then(Value::as_object)
-        .ok_or(Check::Shape)?
-        .get(*text)
-        .and_then(Value::as_str)
         .ok_or(Check::Shape)?;
-    Ok(answer.to_string())
+    let on_card = |key: &str| shown.iter().any(|(t, _, _)| *t == key);
+    let marked = marked_unanswered(tool_result, text, on_card);
+    if marked == Ok(true) {
+        return Err(Check::Unanswered);
+    }
+    // Notes that can't be read refuse an answer, but where there is none,
+    // that is what the refusal says: a caller may keep a pick koto couldn't
+    // verify, and here there is none to keep.
+    match answers.get(*text) {
+        None | Some(Value::Null) => Err(Check::Unanswered),
+        Some(Value::String(a)) if a.is_empty() => Err(Check::Unanswered),
+        Some(Value::String(a)) if a == NO_PREFERENCE && !labels.contains(&NO_PREFERENCE) => {
+            Err(Check::Unanswered)
+        }
+        Some(Value::String(a)) => marked.map(|_| a.clone()),
+        Some(_) => Err(Check::Shape),
+    }
+}
+
+/// The answer text the harness writes for a question skipped without a pick.
+/// A question may also offer it as an option, and then it is a pick.
+const NO_PREFERENCE: &str = "[No preference]";
+
+/// Whether an accepted result says the question `text` got no answer: the
+/// prompt was closed after a wait (`afkTimeoutMs`), or a note in
+/// `annotations`, keyed by question text, has a non-null `unanswered`. A
+/// neighbour's note says nothing about this question, but one under a key
+/// that `on_card` doesn't know could be this question's, so it counts.
+/// `Err(Shape)` when no mark was found and a note, or the notes as a whole,
+/// can't be read.
+fn marked_unanswered(
+    result: &serde_json::Map<String, Value>,
+    text: &str,
+    on_card: impl Fn(&str) -> bool,
+) -> Result<bool, Check> {
+    let set = |v: Option<&Value>| v.is_some_and(|v| !v.is_null());
+    if set(result.get("afkTimeoutMs")) {
+        return Ok(true);
+    }
+    let notes = match result.get("annotations") {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::Object(notes)) => notes,
+        Some(_) => return Err(Check::Shape),
+    };
+    let mut unknown = false;
+    for (key, note) in notes {
+        if key != text && on_card(key) {
+            continue;
+        }
+        match note {
+            Value::Null => {}
+            Value::Object(note) if !set(note.get("unanswered")) => {}
+            Value::Object(_) => return Ok(true),
+            _ => unknown = true,
+        }
+    }
+    if unknown {
+        return Err(Check::Shape);
+    }
+    Ok(false)
 }
 
 /// The permission sources a captured record shows on a reply the user
