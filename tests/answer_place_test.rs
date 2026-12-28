@@ -85,6 +85,8 @@ const OWES: &str = "still owes its bucket a push";
 enum Way {
     Prompt,
     Typed,
+    /// A reply the program hosting an unattended session states they sent.
+    Stated,
     Program,
 }
 
@@ -260,7 +262,7 @@ impl Host {
         let need = self.write("need.json", &need.to_string());
         match way {
             Way::Program => args.extend(["--need-file", &need]),
-            Way::Prompt | Way::Typed => args.extend(["--subject", &packet]),
+            Way::Prompt | Way::Typed | Way::Stated => args.extend(["--subject", &packet]),
         }
         let raised = self.ok(&args).json();
         let id = raised["id"].as_str().unwrap().to_string();
@@ -320,16 +322,19 @@ impl Host {
                 fx::install(&harness, &fx::render(&lines, &harness, &[&ask.header]));
                 args.extend(["--in", &answerer, "--prompt", &prompt]);
             }
-            Way::Typed => {
+            Way::Typed | Way::Stated => {
                 let asking = format!(
                     "Waiting on you: {}. {} or {}?",
                     ask.header, labels[0], labels[1]
                 );
-                let record = [
+                let mut record = [
                     turn(&harness, 1, "the brief"),
                     said(&harness, &asking),
                     turn(&harness, 2, &reply),
                 ];
+                if matches!(way, Way::Stated) {
+                    record[2]["promptSource"] = json!("sdk");
+                }
                 let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
                 fx::install(&harness, &record.concat());
                 args.extend(["--in", &answerer, "--typed", &typed, "--digest", &digest]);
@@ -340,6 +345,10 @@ impl Host {
             Way::Program => self.run_env(&[], &args),
             Way::Prompt | Way::Typed => {
                 self.run_env(&[("CLAUDE_CODE_SESSION_ID", &harness)], &args)
+            }
+            Way::Stated => {
+                let session = ("CLAUDE_CODE_SESSION_ID", harness.as_str());
+                self.run_env(&[session, ("CLAUDE_CODE_SESSION_ATTENDED", "0")], &args)
             }
         }
     }
@@ -521,6 +530,19 @@ fn an_answer_is_recorded_only_where_the_session_runs() {
     s.a.runs_elsewhere(&s.s3, &s.asks, RAISER, json!("b"));
     s.b.records(&s.asks[1], Way::Typed);
     s.b.records(&s.asks[2], Way::Program);
+}
+
+/// The place is asked before the reply is looked at, so a host's statement
+/// moves nothing.
+#[test]
+fn a_reply_a_host_states_is_refused_away_from_the_session_too() {
+    let s = scene();
+    let ask = &s.asks[1];
+    let (code, refusal) = s.b.refuses(&s.s3, ask, Way::Stated, &[]);
+    assert_eq!(refusal["code"], "session_elsewhere", "{refusal}");
+    assert_eq!(code, Some(2), "{refusal}");
+    assert_eq!(refusal["machine"], json!("a"), "{refusal}");
+    s.a.records(ask, Way::Stated);
 }
 
 /// A rewind carries a session on as a tick does; an import does too, in its

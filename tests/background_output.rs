@@ -142,6 +142,27 @@ fn half_a_secret_is_masked_only_where_the_stream_was_cut_off() {
     assert!(out.truncated);
 }
 
+#[test]
+fn the_head_of_a_value_before_the_closing_line_break_is_masked_where_the_stream_was_cut_off() {
+    let _one = one_at_a_time();
+    let tmp = tempfile::tempdir().unwrap();
+    let pid_file = tmp.path().join("escaped");
+    let _stop = StopEscaped(pid_file.clone());
+    // stderr isn't held, so it ends by itself and its text is left alone.
+    let command = format!(
+        "{}echo 'half made-up-value'; echo 'half made-up-value' >&2; exit 0",
+        leave_escaped(&pid_file, "2>/dev/null")
+    );
+
+    let (out, _) = run(&command, tmp.path(), &[("API_KEY", "made-up-value-0123")]);
+
+    assert_eq!(out.exit_code, 0, "got {out:?}");
+    assert_eq!(out.stdout.as_str(), "half [REDACTED:API_KEY]\n");
+    assert!(out.stdout_truncated);
+    assert_eq!(out.stderr.as_str(), "half made-up-value\n");
+    assert!(!out.stderr_truncated, "stderr ended by itself: {out:?}");
+}
+
 /// 64 KiB is the most a stream can hold without being cut. It fills a Linux
 /// pipe and is four times the macOS default, so the command can only finish
 /// because the reader drains it.

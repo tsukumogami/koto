@@ -1,19 +1,65 @@
 #!/bin/sh
-# A hook script to format Rust code before committing.
+# A hook script to format Rust code before committing, and to stop a commit
+# whose test files break one of the two test-crate rules.
 # If any Rust files are staged, runs cargo fmt on them and re-stages the changes.
+# If a test file or src/lib.rs is staged, runs scripts/check-test-crate-rules.sh
+# on what the commit would hold.
 
 # Get the list of staged Rust files
 RS_FILES=$(git diff --cached --name-only --diff-filter=ACM | grep '\.rs$')
 
-# Exit if no Rust files are staged
-if [ -z "$RS_FILES" ]; then
+if [ -n "$RS_FILES" ]; then
+    # Format all Rust code (cargo fmt doesn't accept individual files easily)
+    cargo fmt
+
+    # Re-add the formatted files to the staging area
+    echo "$RS_FILES" | xargs git add
+fi
+
+CHECK=scripts/check-test-crate-rules.sh
+
+stop() {
+    echo "pre-commit: commit stopped: $1" >&2
+    exit 1
+}
+
+# A commit that removes the check would leave the later ones unchecked.
+REMOVED=$(git diff --cached --name-only --no-renames --diff-filter=D -- "$CHECK") ||
+    stop "git diff could not read what is staged; look at its message above, and try 'git status'"
+if [ -n "$REMOVED" ]; then
+    stop "it removes $CHECK, which this hook runs; bring it back with 'git restore --staged --worktree $CHECK', or, to remove it on purpose, first take everything about it, this stop included, out of the hook that runs here, $0"
+fi
+
+# The hook is a link to one checkout and serves its other worktrees too, where
+# a branch from before the check has nothing to run.
+if [ ! -f "$CHECK" ]; then
+    git cat-file -e "HEAD:$CHECK" 2>/dev/null || exit 0
+fi
+
+# The files the rules read, renames and deletions included.
+if git diff --cached --quiet -- 'tests/*.rs' src/lib.rs; then
     exit 0
 fi
 
-# Format all Rust code (cargo fmt doesn't accept individual files easily)
-cargo fmt
+[ -f "$CHECK" ] || stop "$CHECK is missing from the work tree; bring it back with 'git restore $CHECK'"
 
-# Re-add the formatted files to the staging area
-echo "$RS_FILES" | xargs git add
+# The staged files, not the ones in the work tree: an unfinished test file
+# that isn't part of this commit doesn't stop it. They are listed as what the
+# index adds to an empty tree, which leaves out a file only marked with
+# git add -N.
+STAGED=$(mktemp -d "${TMPDIR:-/tmp}/pre-commit.XXXXXX") ||
+    stop "mktemp could not make a folder for the staged test files; look at its message above, and at the space and permissions of ${TMPDIR:-/tmp}"
+trap 'rm -rf "$STAGED"' EXIT
+EMPTY=$(git hash-object -t tree /dev/null) ||
+    stop "git hash-object could not name the empty tree; look at its message above, and try 'git status'"
+git diff --cached -z --name-only "$EMPTY" -- 'tests/*.rs' src/lib.rs >"$STAGED/list" ||
+    stop "git diff could not list the staged test files; look at its message above, and try 'git status'"
+git checkout-index -z --stdin --prefix="$STAGED/" <"$STAGED/list" ||
+    stop "git checkout-index could not write the staged test files to $STAGED; look at its message above, and at the space and permissions of ${TMPDIR:-/tmp}"
 
-exit 0
+bash "$CHECK" "$STAGED"
+case $? in
+    0) exit 0 ;;
+    1) stop "fix the files named above and stage them again" ;;
+    *) stop "$CHECK could not check the staged test files; look at its message above, and run 'bash $CHECK' to see whether it fails on the work tree too" ;;
+esac

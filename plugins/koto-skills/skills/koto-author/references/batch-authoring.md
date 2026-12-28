@@ -82,7 +82,7 @@ W4 and F5 are the two rules most likely to bite first-time batch authors. W4 pre
 
 ## The `failure_reason` convention (W5)
 
-When a worker ends in a terminal state with `failure: true`, the parent's batch view gives it a `reason`. The reason is the worker's `failure_reason` context key, when the worker wrote one during its current run, with `reason_source: "failure_reason"`. Otherwise it is the failure state's name, with `reason_source: "state_name"`. `failure_mode` is always the state name. The parent sees the same `reason` in the `children-complete` gate output, in `batch_final_view` and in `koto status`.
+When a worker ends in a terminal state with `failure: true`, the parent's batch view gives it a `reason`. The reason is the worker's `failure_reason` context key, when the worker wrote one during its current run, with `reason_source: "failure_reason"`. Otherwise it is the failure state's name, with `reason_source: "state_name"`. `failure_mode` is always the state name. A worker ended with `koto cancel` counts as failed too: its `reason` and `reason_source` are `cancelled`, it has no `failure_mode`, and `retry_failed` refuses it. The parent sees the same `reason` in the `children-complete` gate output, in `batch_final_view` and in `koto status`.
 
 Evidence alone writes nothing to context. A worker that submits `{"status": "blocked", "failure_reason": "API quota exhausted"}` has told koto the reason only if something stores it. Two things do:
 

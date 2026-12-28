@@ -26,6 +26,13 @@
 //! scheduled wake-up, another session's message, a hook's row, a harness
 //! notice) is refused.
 //!
+//! In a session another program hosts, the harness labels every message
+//! that program hands it `sdk`, whoever wrote it. Such a turn counts only
+//! when the program states that a person sent it: `turnOrigin` is `human`
+//! and `origin.kind` is `human`, both present. koto believes the statement.
+//! It prevents mistakes and doesn't prove who typed. In a session that reads
+//! as unattended no other turn counts ([`stated`]).
+//!
 //! What the record alone can't show is a prompt another program delivered
 //! with the typed label after the opening turn. Telling those apart needs
 //! the delivering program's own ledger, which the calling skill reads
@@ -51,6 +58,9 @@ pub const CLOCK_SKEW: Duration = Duration::from_secs(60);
 /// The prompt sources a captured record shows on text a person entered:
 /// typed, typed while a turn ran, and an accepted suggestion.
 const TYPED_PROMPT_SOURCES: [&str; 3] = ["typed", "queued", "suggestion_accepted"];
+
+/// The prompt source of a message the program hosting the session handed in.
+const HOSTED_PROMPT_SOURCE: &str = "sdk";
 
 /// The turn labels a captured record shows on turns no person typed.
 const NOT_TYPED_TURN_ORIGINS: [&str; 4] = ["task_notification", "scheduled", "peer", "system"];
@@ -121,8 +131,9 @@ pub enum Check {
     Sidechain,
     /// A later turn has started since.
     Latest,
-    /// The turn isn't labelled as typed by a person, or carries a label
-    /// the harness gives to text no person typed.
+    /// The turn isn't labelled as typed by a person nor stated by the
+    /// session's host to be a person's, or carries a label the harness gives
+    /// to text no person typed.
     NotTyped,
     /// The turn is the session's opening turn, or opened a copy of another
     /// session.
@@ -190,7 +201,8 @@ impl Check {
             Check::Latest => "a later turn has started since; only the turn in progress is cited",
             Check::NotTyped => {
                 "the turn was not started by text a person typed (a notice, a wake-up, another \
-                 session's message or a harness row)"
+                 session's message, a harness row, or a hosting program's message it doesn't \
+                 state a person sent)"
             }
             Check::Opening => {
                 "the turn is the session's opening turn, which a dispatch brief shares the typed \
@@ -341,6 +353,9 @@ enum Label {
     None,
     /// Labelled as typed by a person.
     Typed,
+    /// Handed in by the program hosting the session, which states that a
+    /// person sent it.
+    Stated,
     /// Labelled as something no person typed, or in a way the captures
     /// never showed for a person.
     Other,
@@ -368,6 +383,14 @@ fn label(e: &Value) -> Label {
         return Label::Other;
     }
     let kind_human = origin.is_none_or(|o| str_field(o, "kind") == Some("human"));
+    if str_field(e, "promptSource") == Some(HOSTED_PROMPT_SOURCE) {
+        // A host that leaves `origin` out has stated nothing.
+        return if turn == Some("human") && origin.is_some() && kind_human {
+            Label::Stated
+        } else {
+            Label::Other
+        };
+    }
     let source_typed = match e.get("promptSource").filter(|v| !v.is_null()) {
         None => true,
         Some(s) => s
@@ -434,8 +457,8 @@ pub fn verify(
         match label(e) {
             Label::None => {}
             Label::Other => return Err(Check::NotTyped),
-            Label::Typed if restated => return Err(Check::Opening),
-            Label::Typed => typed.push((e, replied)),
+            Label::Typed | Label::Stated if restated => return Err(Check::Opening),
+            Label::Typed | Label::Stated => typed.push((e, replied)),
         }
     }
     let (start, replied) = match typed.as_slice() {
@@ -480,6 +503,28 @@ pub fn verify(
         text,
         replied: replied.clone(),
     })
+}
+
+/// Whether the program hosting harness session `observed` states that a
+/// person sent the turn `pointer` names. That takes a record under `root`
+/// that can be read and holds the turn in the session's own conversation,
+/// with an entry labelled so and none labelled otherwise. Only this lets an
+/// unattended session record a reply; [`verify`] still checks the turn.
+pub fn stated(root: Option<&Path>, observed: Option<&str>, pointer: &Pointer) -> bool {
+    if observed != Some(pointer.harness.as_str()) {
+        return false;
+    }
+    let Some(record) = root.and_then(|r| find_record(r, &pointer.harness)) else {
+        return false;
+    };
+    let Ok(scan) = scan(&record, &pointer.turn) else {
+        return false;
+    };
+    let labels: Vec<Label> = scan.entries.iter().map(|(e, _)| label(e)).collect();
+    labels.contains(&Label::Stated)
+        && labels
+            .iter()
+            .all(|l| matches!(l, Label::Stated | Label::None))
 }
 
 /// What one pass over the record finds.
