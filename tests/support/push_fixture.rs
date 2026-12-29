@@ -162,7 +162,17 @@ impl Fixture {
         args: &[&str],
         extra: &[(&str, &str)],
     ) -> std::process::Output {
-        let mut cmd = koto_command::koto();
+        self.command_on(host, args, extra).output().unwrap()
+    }
+
+    /// The command [`Fixture::koto_on`] runs, not started yet.
+    pub fn command_on(
+        &self,
+        host: &Host,
+        args: &[&str],
+        extra: &[(&str, &str)],
+    ) -> std::process::Command {
+        let mut cmd = koto_command::koto_std();
         for k in CLEARED {
             cmd.env_remove(k);
         }
@@ -180,7 +190,8 @@ impl Fixture {
         for (k, v) in extra {
             cmd.env(k, v);
         }
-        cmd.args(args).output().unwrap()
+        cmd.args(args);
+        cmd
     }
 
     pub fn koto(&self, args: &[&str]) -> std::process::Output {

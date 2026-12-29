@@ -430,6 +430,7 @@ pub(crate) struct Inspection {
     pub state: Option<String>,
     pub failure: bool,
     pub finished_at: Option<String>, // timestamp of the last event in the log
+    pub missing_piece: bool, // the log ends in an unfinished line, or lost one no `koto next` has shown
 }
 
 pub(crate) struct TemplateCache { /* path -> Option<CompiledTemplate> */ }
@@ -502,7 +503,8 @@ Session mode:
    the rules in order, so a running or unreadable session shows on `kept`
    under rule a. As first shipped the rules were a to g; the
    session-retention design later replaced b and c with rule `h`, which it
-   specifies, and koto#532 retired f. The first rule that applies puts the
+   specifies, koto#532 retired f, and koto#1368 added `l`, which keeps a
+   session whose log is missing a piece no `koto next` has shown. The first rule that applies puts the
    session on `kept` with that rule's letter and a detail (the request id
    for rule e; for rule `h`, the engine's rendered verdict); a candidate no
    rule keeps goes on the would-remove list. Records have

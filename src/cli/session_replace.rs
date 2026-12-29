@@ -199,10 +199,21 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
         execution_dir,
         wait: std::time::Duration::from_secs(args.wait),
     };
+    // A restart's log carries none of the old events, so this answer is the
+    // one place that names a piece the old log was missing. The local log is
+    // read for a run that finishes an earlier one, which checks no cut.
+    let log = local.state_path(&req.name);
+    let lost = std::cell::RefCell::new(match crate::engine::persistence::read_events(&log) {
+        Ok((_, events)) if req.restart => crate::session::lost_piece::unseen_in_any(&events),
+        _ => Vec::new(),
+    });
     let mut child_gone = args.child_gone;
     child_gone.sort();
     child_gone.dedup();
     let check = |cut: &Cut, prefix: Option<&str>| -> Result<Gone, ReplaceError> {
+        if req.restart {
+            *lost.borrow_mut() = crate::session::lost_piece::unseen_in_any(&cut.events);
+        }
         // Under the cloud backend the engine reads the migration marker
         // and the import back-references from the listing it makes anyway.
         if cloud.is_none() {
@@ -252,7 +263,13 @@ fn run(backend: &Backend, args: Args) -> Result<Value, ReplaceError> {
             crate::session::replace::cloud::replace(cloud, &req, &opts, &ctx)?
         }
     };
-    Ok(outcome.to_json())
+    let mut out = outcome.to_json();
+    let lost = lost.into_inner();
+    crate::session::lost_piece::warn(&req.name, &lost, None);
+    if let Some(answer) = out.as_object_mut() {
+        crate::session::lost_piece::attach(answer, &lost);
+    }
+    Ok(out)
 }
 
 /// A source an import moved away, or one an import's takeover has half

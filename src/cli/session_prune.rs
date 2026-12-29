@@ -36,6 +36,8 @@
 //!   (<standing>) via <path>`), and the entry carries `kept_by_relation`,
 //!   `relation_keepers` and `relation_unreadable`. An entry kept by p, a or
 //!   h that the relation keeps too carries the same fields.
+//! - l: its log is missing a piece: it ends in an unfinished line, or one
+//!   was cut off it, and no `koto next` has shown that yet.
 //! - d: its `chain/parent` context key is malformed.
 //! - e: it is bound to a request leg that is still waiting, or whose
 //!   pointer or request can't be read.
@@ -438,7 +440,7 @@ fn first_rule(
     })
 }
 
-/// Rules d, e and g: what keeps a session whose hierarchy is released, with
+/// Rules l, d, e and g: what keeps a session whose hierarchy is released, with
 /// the fields its entry carries besides: `bucket_unchecked` when rule g's
 /// listing of the bucket failed, since that listing would have found a pin
 /// too (R23). Empty otherwise.
@@ -449,6 +451,9 @@ fn later_rule(
     backend: &Backend,
 ) -> Option<(char, String, serde_json::Map<String, serde_json::Value>)> {
     let plain = |rule: char, detail: String| Some((rule, detail, serde_json::Map::new()));
+    if crate::session::lost_piece::keeps(backend, name) {
+        return plain('l', crate::session::lost_piece::kept_text(name));
+    }
     if let ChainParent::Malformed(why) = chain_parent {
         return plain(
             'd',
@@ -1749,6 +1754,10 @@ fn remove_member(
             ),
             hierarchy::relation_json(&related),
         )),
+        crate::session::pin::Removal::KeptByLostPiece => Err(Refusal::Skipped(format!(
+            "now kept by rule l: {}",
+            crate::session::lost_piece::kept_text(name)
+        ))),
     }
 }
 

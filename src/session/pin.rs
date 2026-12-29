@@ -1282,6 +1282,10 @@ pub enum Removal {
     /// backend; nothing was deleted. Only a removal by rule
     /// ([`remove_by_rule`], [`remove_by_rule_with`]) makes that check.
     KeptByRelation(crate::session::hierarchy::RelationVerdict),
+    /// The pin guard was clear, but the session's log is missing a piece no
+    /// `koto next` has shown ([`crate::session::lost_piece`]); nothing was
+    /// deleted. Only a removal by rule makes this check too.
+    KeptByLostPiece,
 }
 
 /// How long [`remove_guarded`] waits for a session's lock.
@@ -1304,8 +1308,9 @@ pub fn remove_guarded(backend: &dyn SessionBackend, name: &str) -> anyhow::Resul
 }
 
 /// [`remove_guarded`] for a removal by rule (the terminal tick, the parent
-/// sweep, the same-name replace): once the pin guard is clear, the
-/// continues relation's last check
+/// sweep, the same-name replace): once the pin guard is clear, a session
+/// whose log is missing a piece stays ([`Removal::KeptByLostPiece`]), and
+/// then the continues relation's last check
 /// ([`crate::session::continues_bucket::final_guard`]) walks any
 /// back-reference beside the session the judgment didn't see, and a later
 /// session with standing keeps it ([`Removal::KeptByRelation`]). An
@@ -1337,6 +1342,9 @@ fn remove_guarded_as(
         return Ok(Removal::Kept(guard));
     }
     if by_rule {
+        if crate::session::lost_piece::keeps(backend, name) {
+            return Ok(Removal::KeptByLostPiece);
+        }
         let related = crate::session::continues_bucket::final_guard(backend, name);
         if related.keeps() {
             return Ok(Removal::KeptByRelation(related));
@@ -1365,7 +1373,8 @@ pub fn remove_guarded_with<E>(
 }
 
 /// [`remove_guarded_with`] for a removal by rule: after the pin guard, the
-/// continues relation's last check, as [`remove_by_rule`] makes it.
+/// log's missing piece and the continues relation's last check, as
+/// [`remove_by_rule`] makes them.
 pub fn remove_by_rule_with<E>(
     backend: &dyn SessionBackend,
     name: &str,
@@ -1375,6 +1384,9 @@ pub fn remove_by_rule_with<E>(
     let guard = guard_removal(backend, name);
     if guard.keeps() {
         return Ok(Removal::Kept(guard));
+    }
+    if crate::session::lost_piece::keeps(backend, name) {
+        return Ok(Removal::KeptByLostPiece);
     }
     let related = crate::session::continues_bucket::final_guard(backend, name);
     if related.keeps() {

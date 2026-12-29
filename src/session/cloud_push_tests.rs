@@ -929,6 +929,97 @@ fn a_log_is_unchanged_only_when_it_is_the_same_file_as_it_was() {
     assert!(!unchanged_since(&log, before), "another file is there");
 }
 
+/// A write cut back off the log leaves its bytes as they were, at another
+/// time. A repair that stays, or another file in the log's place, doesn't.
+#[test]
+fn a_log_is_taken_back_only_when_it_holds_what_it_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    assert!(!taken_back_since(&log, file_stamp(&log)), "no file");
+    std::fs::write(&log, b"one").unwrap();
+    let before = file_stamp(&log);
+    let append = || std::fs::File::options().append(true).open(&log).unwrap();
+    std::io::Write::write_all(&mut append(), b"\npart").unwrap();
+    append().set_len(3).unwrap();
+    append()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(!unchanged_since(&log, before));
+    assert!(taken_back_since(&log, before));
+
+    append().set_len(4).unwrap();
+    assert!(!taken_back_since(&log, before), "a repair stays");
+
+    let other = dir.path().join("other");
+    std::fs::write(&other, b"two").unwrap();
+    std::fs::rename(&other, &log).unwrap();
+    assert!(!taken_back_since(&log, before), "another file is there");
+}
+
+/// An append the disk had no room for puts nothing in the log, whose
+/// modification time moves all the same. It is no write, so the command
+/// answers with the append's own error and not that a push is owed.
+#[test]
+fn an_append_refused_by_a_full_disk_is_not_a_write() {
+    use crate::engine::persistence::full_disk;
+    for deferred in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, _s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        let log = session.join(state_file_name("s"));
+        let (bytes, before) = (std::fs::read(&log).unwrap(), file_stamp(&log));
+        let _guard = deferred.then(|| cloud.defer_writes_to("s"));
+        let e = full_disk::during(|| cloud.append_event("s", &rewound(), AT)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("failed to write event to"),
+            "{e:#}"
+        );
+        assert!(PushFailure::of(&e).is_none(), "{e:#}");
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        assert!(!unchanged_since(&log, before), "the time moved");
+        assert_eq!(
+            own_writes_for_test(&session),
+            (0, false),
+            "deferred: {deferred}"
+        );
+    }
+}
+
+/// The same for the event of a `koto context add`: the add leaves no mark of
+/// its own on the log, and one that was there before stays.
+#[test]
+fn an_add_refused_by_a_full_disk_leaves_no_mark_on_the_log() {
+    use crate::engine::persistence::full_disk;
+    let added = crate::engine::types::EventPayload::ContextAdded {
+        key: "a.md".into(),
+        hash: "0".repeat(64),
+        size: 1,
+        writer: None,
+    };
+    for owed_before in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (cloud, _s3) = noting(dir.path());
+        let session = dir.path().join("s");
+        let log = session.join(state_file_name("s"));
+        if owed_before {
+            owed::mark(&session, OwedClass::StateLog).unwrap();
+        }
+        let mark = owed::pending(&session, OwedClass::StateLog);
+        assert_eq!(mark.is_some(), owed_before);
+        let (bytes, before) = (std::fs::read(&log).unwrap(), file_stamp(&log));
+        let e = full_disk::during(|| cloud.add_context_locked("s", &mut || Ok(()), &added, AT))
+            .unwrap_err();
+        assert!(e.is::<ContextEventFailed>(), "{e:#}");
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        assert!(!unchanged_since(&log, before), "the time moved");
+        assert_eq!(
+            owed::pending(&session, OwedClass::StateLog).is_some(),
+            owed_before,
+            "{e:#}"
+        );
+    }
+}
+
 /// A folder of keys is no key: neither a removal of it nor an add under its
 /// name changes anything, and no more does an add below a key.
 #[test]
@@ -1219,4 +1310,93 @@ fn clearing_a_batch_that_never_opened_is_not_a_write() {
     cloud.try_clear_unopened_batch("s");
     assert_eq!(s3.object(&marker), None, "the marker is gone");
     assert_eq!(own_writes_for_test(&session), (0, false));
+}
+
+// -- a child's log that ends in an unfinished line, here or in the bucket --
+
+/// `koto session resolve --children auto` judges a child by the whole lines of
+/// both logs.
+#[test]
+fn a_child_is_reconciled_by_whole_lines() {
+    const PART: &[u8] = b"{\"seq\":9,\"type\":\"caf\xc3";
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let short = seed_session(base, "c", None);
+    let long = diverged_remote(&short);
+    let torn = |log: &[u8]| [log, PART].concat();
+    let path = base.join("c").join(state_file_name("c"));
+    let key = format!("{PREFIX}/c/{}", state_file_name("c"));
+
+    for (here, there, expected, here_after, there_after) in [
+        // The bucket's copy is put right.
+        (
+            short.clone(),
+            torn(&short),
+            ChildResolution::AcceptedLocal,
+            short.clone(),
+            short.clone(),
+        ),
+        (
+            long.clone(),
+            torn(&short),
+            ChildResolution::AcceptedLocal,
+            long.clone(),
+            long.clone(),
+        ),
+        // Only whole lines come from it.
+        (
+            short.clone(),
+            torn(&long),
+            ChildResolution::AcceptedRemote,
+            long.clone(),
+            torn(&long),
+        ),
+        (
+            torn(&short),
+            long.clone(),
+            ChildResolution::AcceptedRemote,
+            long.clone(),
+            long.clone(),
+        ),
+        // The line here stays for the next write to cut, and isn't sent.
+        (
+            torn(&short),
+            short.clone(),
+            ChildResolution::Identical,
+            torn(&short),
+            short.clone(),
+        ),
+        (
+            torn(&long),
+            short.clone(),
+            ChildResolution::AcceptedLocal,
+            torn(&long),
+            long.clone(),
+        ),
+        (
+            torn(&short),
+            torn(&short),
+            ChildResolution::AcceptedLocal,
+            torn(&short),
+            short.clone(),
+        ),
+    ] {
+        let s3 = FakeS3::start(BUCKET);
+        s3.put(&key, &there);
+        std::fs::write(&path, &here).unwrap();
+        let cloud = backend(base, &s3.endpoint());
+        let shown = |log: &[u8]| String::from_utf8_lossy(log).to_string();
+        let case = format!("here: {}\nthere: {}", shown(&here), shown(&there));
+        assert_eq!(cloud.reconcile_child("c", "auto"), expected, "{case}");
+        assert_eq!(
+            shown(&std::fs::read(&path).unwrap()),
+            shown(&here_after),
+            "{case}"
+        );
+        assert_eq!(
+            shown(&s3.object(&key).unwrap()),
+            shown(&there_after),
+            "{case}"
+        );
+    }
 }

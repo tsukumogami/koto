@@ -402,7 +402,8 @@ fn scope_for(root: &str, member: &str) -> Scope {
 /// outside its lineage, as kept by its pin (as the scan read it), never for
 /// removal. A member the continues relation keeps (a later session
 /// continuing it has standing) is kept too, with the keepers named, and
-/// keeps only itself, as a pin does.
+/// keeps only itself, as a pin does. So does one whose log is missing a
+/// piece ([`crate::session::lost_piece`]).
 fn judge_subtree(
     backend: &crate::session::Backend,
     graph: &Graph,
@@ -460,6 +461,14 @@ fn judge_subtree(
                     plan.kept.push(KeptMember {
                         name: member.to_string(),
                         reason: hierarchy::relation_text(&related).join("; "),
+                        hierarchy: Some(hierarchy::to_json(&j, settings)),
+                        pin: Default::default(),
+                        relation,
+                    });
+                } else if crate::session::lost_piece::keeps(backend, member) {
+                    plan.kept.push(KeptMember {
+                        name: member.to_string(),
+                        reason: crate::session::lost_piece::kept_text(member),
                         hierarchy: Some(hierarchy::to_json(&j, settings)),
                         pin: Default::default(),
                         relation,
@@ -851,6 +860,10 @@ fn reclaim(
                 }
                 out.skipped.push(entry);
             }
+            Ok(crate::session::pin::Removal::KeptByLostPiece) => out.skipped.push(json!({
+                "name": name,
+                "reason": format!("now {}", crate::session::lost_piece::kept_text(name)),
+            })),
             Ok(crate::session::pin::Removal::Kept(guard)) => {
                 // A local pin the guard read was set since the scan; a pin
                 // in the bucket, or a bucket that couldn't be checked, the
@@ -1233,6 +1246,11 @@ impl DescendantVisitor for Sweep<'_> {
             self.pinned.push(kept);
             return true;
         }
+        // And so does a log that is missing a piece.
+        if crate::session::lost_piece::keeps(backend, child) {
+            self.pinned.push(lost_piece_child(child));
+            return true;
+        }
         // Its finished record first, so `koto status` can answer for it once
         // it is gone.
         #[cfg(unix)]
@@ -1245,6 +1263,12 @@ impl DescendantVisitor for Sweep<'_> {
                 #[cfg(unix)]
                 super::forget_finished_record(backend, child);
                 self.pinned.push(kept_by_verdict(child, &related));
+                true
+            }
+            Ok(crate::session::pin::Removal::KeptByLostPiece) => {
+                #[cfg(unix)]
+                super::forget_finished_record(backend, child);
+                self.pinned.push(lost_piece_child(child));
                 true
             }
             Ok(crate::session::pin::Removal::Kept(guard)) => {
@@ -1262,6 +1286,17 @@ impl DescendantVisitor for Sweep<'_> {
                 false
             }
         }
+    }
+}
+
+/// The `kept_children` entry for a child whose log is missing a piece:
+/// reason `tail_cut`, as its own last tick reports it.
+fn lost_piece_child(child: &str) -> KeptChild {
+    KeptChild {
+        name: child.to_string(),
+        reason: super::next_types::RetentionReason::TailCut.as_str(),
+        detail: crate::session::lost_piece::kept_text(child),
+        pin: Default::default(),
     }
 }
 

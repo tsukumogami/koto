@@ -59,7 +59,8 @@ impl Cut {
 
 /// Read N's log at `path` as a cut. A log that can't be read or parsed, or
 /// whose last line isn't terminated (a write torn by a crash), is refused
-/// `replace_unreadable`.
+/// `replace_unreadable`; where a flush would cut that line off, the refusal
+/// names it.
 pub fn read_cut(path: &Path) -> Result<Cut, ReplaceError> {
     let unreadable = |why: String| {
         ReplaceError::new(
@@ -76,9 +77,19 @@ pub fn read_cut(path: &Path) -> Result<Cut, ReplaceError> {
         .map_err(|e| unreadable(format!("its header isn't JSON: {e}")))?;
     let event_bytes = log_bytes[newline + 1..].to_vec();
     if !event_bytes.is_empty() && event_bytes.last() != Some(&b'\n') {
-        return Err(unreadable(
-            "its last event line is unterminated, as a crash mid-write leaves it".to_string(),
-        ));
+        let mut why =
+            "its last event line is unterminated, as a crash mid-write leaves it".to_string();
+        if crate::engine::persistence::has_unfinished_line(path).unwrap_or(false) {
+            let name = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .and_then(|f| f.strip_prefix("koto-")?.strip_suffix(".state.jsonl"))
+                .unwrap_or("<name>");
+            why.push_str(&format!(
+                "; `koto session flush {name}` cuts it off, and then this command can run again"
+            ));
+        }
+        return Err(unreadable(why));
     }
     let (typed, events) = crate::engine::persistence::parse_state_log(&log_bytes)
         .map_err(|e| unreadable(format!("{e:#}")))?;

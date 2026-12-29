@@ -312,7 +312,8 @@ fn settle_on_begin(
             // The push's own error on stderr, as a failed push has always
             // said it there; the object on stdout is fixed text.
             eprintln!("koto: {e:#}");
-            let object = push_object(session, &base, false, Some(failure), &owed::owed(dir));
+            let owed = owed::owed(dir);
+            let object = push_object(session, &base, Done::Nothing, Some(failure), &owed);
             finish_with(object);
         }
         return Err(e);
@@ -468,6 +469,7 @@ fn report_refusal() -> Option<i32> {
         if let (Some(out), Some(fields)) = (body.as_object_mut(), refusal.fields.as_object()) {
             out.extend(fields.clone());
         }
+        crate::session::lost_piece::attach_recorded(&mut body);
         println!("{}", serde_json::to_string(&body).unwrap_or_default());
         return Some(2);
     }
@@ -533,7 +535,8 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
     // A conflict the command met carries more than the cell may have.
     if let Some(PushFailure::Conflict { .. }) = failure_in(e) {
         if object["code"] != "session_conflict" {
-            object = conflict_from(object);
+            let done = Done::of(object["applied"] == true);
+            object = conflict_from(object, done);
         }
     }
     println!("{}", serde_json::to_string(&object).unwrap_or_default());
@@ -543,7 +546,18 @@ pub(super) fn on_failure(e: &anyhow::Error) -> Option<i32> {
 /// Run the push-before-print check once: push what the tick deferred, read
 /// the owed record, and give the object to print in place of the answer, or
 /// of the error, if a required class is still owed ([`applied_in_object`]).
+///
+/// Every object that takes an answer's place comes from here, or from
+/// [`report_refusal`]. Both name the missing pieces of the log that the
+/// answer would have shown, since a tick has recorded them as seen by now.
 fn check(outcome: Outcome) -> Option<serde_json::Value> {
+    let mut object = object_in_place(outcome)?;
+    crate::session::lost_piece::attach_recorded(&mut object);
+    Some(object)
+}
+
+/// [`check`]'s object, without what the answer would have shown.
+fn object_in_place(outcome: Outcome) -> Option<serde_json::Value> {
     let object = check_push(outcome);
     // A write the bucket's version floor refused is the command's answer,
     // not an owed push: the same build retrying would only be refused
@@ -608,7 +622,7 @@ fn check_push(outcome: Outcome) -> Option<serde_json::Value> {
             }
         }
     }
-    let owed = owed::owed(&dir);
+    let owed = owed::owed_here(&dir);
     let required = owed::any_required(&owed);
     let noted = noted_push_failure(&session);
     let conflict = noted == Some(NotedPush::Conflict);
@@ -621,7 +635,8 @@ fn check_push(outcome: Outcome) -> Option<serde_json::Value> {
         return None;
     };
     let base = dir.parent().map(PathBuf::from).unwrap_or_default();
-    Some(push_object(&session, &base, applied, None, &owed))
+    let done = Done::of(applied);
+    Some(push_object(&session, &base, done, None, &owed))
 }
 
 /// The check under an exception flag, which never fails the command: a
@@ -670,20 +685,89 @@ fn check_excepted(exception: &Exception) {
     }));
 }
 
+/// What a flush did about an unfinished last line of the log.
+pub(super) enum Tail {
+    /// The log ends in none, or the cut failed for a reason of its own.
+    Whole,
+    /// It was cut, which stands whatever came of the push.
+    Cut(crate::engine::persistence::TailCut),
+    /// It is still there, or the log can't be read to tell, for the reason
+    /// given. The second value is that reason as [`local_reason`] types it.
+    Stays(String, Option<PushReason>),
+}
+
+/// The reason in `e` when it lies on this host and not in the bucket: another
+/// koto process held the log or the version record past the wait, or the cut
+/// of the log's unfinished line failed here.
+pub(super) fn local_reason(e: &anyhow::Error) -> Option<PushReason> {
+    use crate::engine::persistence::{state_log_busy, TailCutFailed};
+    use crate::session::version::VersionLocked;
+    let locked = e.chain().any(|cause| cause.is::<VersionLocked>());
+    if locked || state_log_busy(e).is_some() {
+        return Some(PushReason::ConcurrentAccess);
+    }
+    let cut = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TailCutFailed>())?;
+    Some(if cut.in_use {
+        PushReason::ConcurrentAccess
+    } else {
+        PushReason::LocalFailure
+    })
+}
+
 /// Exit 3 with the push object for `session`, `applied: false`: what
 /// `koto session flush` prints while `owed` lists anything, required or
-/// optional. `error` is the push's own failure, when it returned one.
+/// optional. `error` is the flush's own failure, when it returned one, and
+/// `tail` what became of the log's unfinished line.
 pub(super) fn exit_owed(
     backend: &Backend,
     session: &str,
     error: Option<&anyhow::Error>,
+    tail: Tail,
     owed: &[OwedObject],
 ) -> ! {
-    if let Some(e) = error {
+    let of_push = error.and_then(failed_push);
+    let kept_by = match &tail {
+        Tail::Stays(why, kept_by) => {
+            if kept_by.is_some() {
+                eprintln!("koto: {why}");
+            }
+            *kept_by
+        }
+        _ => None,
+    };
+    // Beside that cause, a settle that only finds the log still owed for the
+    // uncut line says nothing new.
+    let settle_repeats = kept_by.is_some() && of_push.is_some_and(FailedPush::only_still_owed);
+    if let Some(e) = error.filter(|_| !settle_repeats) {
         eprintln!("koto: {e:#}");
     }
-    let failure = error.and_then(failure_in);
-    let object = push_object(session, backend.local_base_dir(), false, failure, owed);
+    // What the bucket answered comes first. A settle whose pushes were all
+    // confirmed got no failure from it, so then the reason is the one here.
+    let here = match of_push {
+        Some(push) if !push.only_still_owed() => None,
+        _ if noted_push_failure(session) == Some(NotedPush::Conflict) => None,
+        _ => error.and_then(local_reason).or(kept_by),
+    };
+    let here = here.map(|reason| PushFailure::Owed {
+        reason,
+        owed: owed.to_vec(),
+    });
+    let failure = here.as_ref().or(of_push.map(|push| &push.failure));
+    let done = match tail {
+        Tail::Cut(_) => Done::Cut,
+        _ => Done::Nothing,
+    };
+    let mut object = push_object(session, backend.local_base_dir(), done, failure, owed);
+    match tail {
+        Tail::Whole => {}
+        Tail::Cut(cut) => object["tail_cut"] = serde_json::json!(cut),
+        Tail::Stays(why, _) => {
+            let error = object["error"].as_str().unwrap_or_default();
+            object["error"] = format!("{}. Also, {why}", error.trim_end_matches('.')).into();
+        }
+    }
     finish_with(object);
 }
 
@@ -754,9 +838,56 @@ fn finish_with(object: serde_json::Value) -> ! {
 
 /// The typed push failure in `e`'s chain of causes, if a push made one.
 fn failure_in(e: &anyhow::Error) -> Option<&PushFailure> {
+    failed_push(e).map(|f| &f.failure)
+}
+
+fn failed_push(e: &anyhow::Error) -> Option<&FailedPush> {
     e.chain()
         .find_map(|cause| cause.downcast_ref::<FailedPush>())
-        .map(|f| &f.failure)
+}
+
+/// What a command did on this host before the object that takes its answer's
+/// place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// It wrote what it was run for. The only one with `applied: true`.
+    Applied,
+    Nothing,
+    /// `koto session flush` cut the log's unfinished line.
+    Cut,
+    /// `koto next` cut it before it looked at the log, and stopped before it
+    /// wrote anything else.
+    CutByNext,
+}
+
+impl Done {
+    /// For any command but a flush, which knows its cut itself.
+    fn of(applied: bool) -> Self {
+        match (applied, crate::session::lost_piece::own_cut()) {
+            (true, _) => Done::Applied,
+            (false, Some(_)) => Done::CutByNext,
+            (false, None) => Done::Nothing,
+        }
+    }
+
+    /// The part of an error's text that says so when nothing was applied.
+    fn said(self) -> &'static str {
+        match self {
+            Done::Cut | Done::CutByNext => "this command only cut an unfinished line off the log",
+            Done::Applied | Done::Nothing => "this command changed nothing",
+        }
+    }
+
+    /// What that text ends with.
+    fn advice(self) -> &'static str {
+        match self {
+            Done::CutByNext => {
+                ". If it was given evidence, that wasn't written: submit it again after that, if \
+                 `koto next` still asks for it"
+            }
+            _ => "",
+        }
+    }
 }
 
 /// The object a writing command prints, exit 3, in place of its answer when
@@ -765,13 +896,13 @@ fn failure_in(e: &anyhow::Error) -> Option<&PushFailure> {
 /// later) or `session_conflict` (this host's copy can't be pushed over the
 /// bucket's: the two logs diverged, or the bucket's version record has
 /// moved past the one this host last synced; `koto session resolve` settles
-/// it). `applied` says whether the write landed on this host. The message
+/// it). `applied` says whether the write landed on this host ([`Done`]). The message
 /// is a fixed sentence: nothing the bucket or the endpoint said, which
 /// could carry credentials, is in it.
 fn push_object(
     session: &str,
     base: &std::path::Path,
-    applied: bool,
+    done: Done,
     failure: Option<&PushFailure>,
     owed: &[OwedObject],
 ) -> serde_json::Value {
@@ -790,11 +921,17 @@ fn push_object(
     // A refused push won't clear on a retry, so it says so and names no
     // flush command; the rest of the fields are the same owed shape.
     let refused = reason == PushReason::Refused;
+    let error = match reason {
+        PushReason::Refused => refused_message(session, done),
+        PushReason::ConcurrentAccess => in_use_message(session, done),
+        PushReason::LocalFailure => cut_failed_message(session),
+        PushReason::Unreachable | PushReason::CredentialsRejected => owed_message(session, done),
+    };
     let mut object = serde_json::json!({
-        "error": if refused { refused_message(session, applied) } else { owed_message(session, applied) },
+        "error": error,
         "code": "push_owed",
         "reason": reason,
-        "applied": applied,
+        "applied": done == Done::Applied,
         "session": session,
         "state": local_state(base, session),
         "owed": owed,
@@ -805,20 +942,20 @@ fn push_object(
         },
     });
     if conflict {
-        object = conflict_from(object);
+        object = conflict_from(object, done);
     }
     object
 }
 
-/// `object` rewritten as `session_conflict`.
-fn conflict_from(mut object: serde_json::Value) -> serde_json::Value {
+/// `object`, printed for a command that did `done`, rewritten as
+/// `session_conflict`.
+fn conflict_from(mut object: serde_json::Value, done: Done) -> serde_json::Value {
     let session = object["session"].as_str().unwrap_or_default().to_string();
-    let applied = object["applied"].as_bool().unwrap_or(false);
     if let Some(map) = object.as_object_mut() {
         map.remove("reason");
         map.remove("push_command");
         map.insert("code".into(), "session_conflict".into());
-        map.insert("error".into(), conflict_message(&session, applied).into());
+        map.insert("error".into(), conflict_message(&session, done).into());
         map.insert(
             "resolve_command".into(),
             format!("koto session resolve {session} --keep <local|remote>").into(),
@@ -827,8 +964,32 @@ fn conflict_from(mut object: serde_json::Value) -> serde_json::Value {
     object
 }
 
-fn refused_message(session: &str, applied: bool) -> String {
-    if applied {
+/// For a flush that met another koto process at the log or the version
+/// record. What it could send before that is sent.
+fn in_use_message(session: &str, done: Done) -> String {
+    let cut = match done {
+        Done::Cut => " It did cut an unfinished line off the log.",
+        _ => "",
+    };
+    format!(
+        "another koto process is writing session '{session}' on this host, so the flush couldn't \
+         finish; `owed` lists what the bucket still lacks, and push_command sends \
+         it once that process has ended.{cut}"
+    )
+}
+
+/// For a flush whose cut of the log's unfinished line failed on this host.
+fn cut_failed_message(session: &str) -> String {
+    format!(
+        "the unfinished line at the end of session '{session}'s log couldn't be cut off on this \
+         host, so the log is as it was and still owed to the bucket; put right what stopped the \
+         cut, then run push_command"
+    )
+}
+
+fn refused_message(session: &str, done: Done) -> String {
+    let (said, advice) = (done.said(), done.advice());
+    if done == Done::Applied {
         format!(
             "the write to session '{session}' is kept on this host, but its owed template \
              upload wasn't sent: the compiled template doesn't match the session's record. \
@@ -838,15 +999,16 @@ fn refused_message(session: &str, applied: bool) -> String {
     } else {
         format!(
             "session '{session}' has an owed template upload whose compiled template doesn't \
-             match the session's record, so nothing was sent and this command changed nothing; \
+             match the session's record, so nothing was sent and {said}; \
              leave the session as it is and start a new one for the work, and check who can \
-             write to the store"
+             write to the store{advice}"
         )
     }
 }
 
-fn owed_message(session: &str, applied: bool) -> String {
-    if applied {
+fn owed_message(session: &str, done: Done) -> String {
+    let (said, advice) = (done.said(), done.advice());
+    if done == Done::Applied {
         format!(
             "the write to session '{session}' is kept on this host, but the bucket didn't \
              confirm it; run push_command to push what is owed"
@@ -854,14 +1016,15 @@ fn owed_message(session: &str, applied: bool) -> String {
     } else {
         format!(
             "session '{session}' owes the bucket writes an earlier command made, and they \
-             still couldn't be pushed, so this command changed nothing; run push_command \
-             once the bucket is reachable"
+             still couldn't be pushed, so {said}; run push_command \
+             once the bucket is reachable{advice}"
         )
     }
 }
 
-fn conflict_message(session: &str, applied: bool) -> String {
-    if applied {
+fn conflict_message(session: &str, done: Done) -> String {
+    let (said, advice) = (done.said(), done.advice());
+    if done == Done::Applied {
         format!(
             "the write to session '{session}' is kept on this host, but another host wrote \
              the bucket's copy since this one last read it; run resolve_command to choose \
@@ -870,8 +1033,8 @@ fn conflict_message(session: &str, applied: bool) -> String {
     } else {
         format!(
             "another host wrote the bucket's copy of session '{session}' since this one last \
-             read it, so this command changed nothing; run resolve_command to choose which \
-             copy stands"
+             read it, so {said}; run resolve_command to choose which \
+             copy stands{advice}"
         )
     }
 }
@@ -961,7 +1124,7 @@ mod tests {
             reason: PushReason::CredentialsRejected,
             owed: owed.clone(),
         };
-        let object = push_object("wf", tmp.path(), true, Some(&failure), &owed);
+        let object = push_object("wf", tmp.path(), Done::Applied, Some(&failure), &owed);
         assert_eq!(object["code"], "push_owed");
         assert_eq!(object["reason"], "credentials_rejected");
         assert_eq!(object["applied"], true);
@@ -980,7 +1143,7 @@ mod tests {
             owed: owed.clone(),
         };
         // applied: false -- nothing changed on this host either.
-        let object = push_object("wf", tmp.path(), false, Some(&failure), &owed);
+        let object = push_object("wf", tmp.path(), Done::Nothing, Some(&failure), &owed);
         assert_eq!(object["code"], "push_owed");
         assert_eq!(object["reason"], "refused");
         // No flush command, and the message doesn't say to retry.
@@ -996,7 +1159,7 @@ mod tests {
 
         // applied: true -- this host kept its write but the template wasn't
         // sent. Still no flush, and don't resend the evidence.
-        let object = push_object("wf", tmp.path(), true, Some(&failure), &owed);
+        let object = push_object("wf", tmp.path(), Done::Applied, Some(&failure), &owed);
         assert_eq!(object["reason"], "refused");
         assert_eq!(object["applied"], true);
         assert_eq!(object["push_command"], serde_json::Value::Null);
@@ -1030,7 +1193,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let owed = vec![OwedObject::class(OwedClass::StateLog)];
         let failure = PushFailure::Conflict { owed: owed.clone() };
-        let object = push_object("wf", tmp.path(), false, Some(&failure), &owed);
+        let object = push_object("wf", tmp.path(), Done::Nothing, Some(&failure), &owed);
         assert_eq!(object["code"], "session_conflict");
         assert_eq!(object["applied"], false);
         assert!(object.get("reason").is_none());

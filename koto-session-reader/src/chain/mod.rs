@@ -176,6 +176,10 @@ pub enum Stop {
     /// An anchor of the family was created before koto recorded holds, so
     /// a workflow it held may have no pointer.
     PointersPredateRecord,
+    /// The log of an anchor of the family, or of a workflow it lists, ends
+    /// in a line that isn't a whole event: what the line recorded is in no
+    /// entry. Only [`session_workflows`] says so.
+    TruncatedTail,
 }
 
 impl Stop {
@@ -186,6 +190,7 @@ impl Stop {
             Stop::RequestBudget => "request_budget",
             Stop::BrokenHop => "broken_hop",
             Stop::PointersPredateRecord => "pointers_predate_record",
+            Stop::TruncatedTail => "truncated_tail",
         }
     }
 }
@@ -572,6 +577,18 @@ pub trait ChainSource {
     /// that name. A log that is there but can't be read or parsed is an
     /// error.
     fn log(&self, name: &str, budget: &Budget) -> Result<Option<SessionLog>, ReadError>;
+    /// [`log`](Self::log), and whether the log ends in a line that isn't a
+    /// whole event, which the read left out.
+    ///
+    /// The default can't tell and says no; a source that parses the log
+    /// itself should say.
+    fn log_and_tail(
+        &self,
+        name: &str,
+        budget: &Budget,
+    ) -> Result<Option<(SessionLog, bool)>, ReadError> {
+        Ok(self.log(name, budget)?.map(|log| (log, false)))
+    }
     /// Session `name`'s `kind` link to `peer`, or `None` when it has none.
     /// A body that can't be read or parsed is an error.
     fn link(
@@ -912,7 +929,7 @@ fn read_workflows(
     }
     let budget = Budget::new(limits);
     let first = format!("{ANCHOR_PREFIX}{harness}");
-    let first_log = src.log(&first, &budget);
+    let first_log = src.log_and_tail(&first, &budget);
     if budget.spent() {
         // Not even the first anchor fit: nothing is known about the family.
         return Ok(WorkflowsRead {
@@ -927,8 +944,8 @@ fn read_workflows(
             workflows: Vec::new(),
         });
     }
-    let first_holds = match first_log? {
-        Some(log) if is_anchor(&log.header) => holds_of(&log.header),
+    let (first_holds, mut truncated) = match first_log? {
+        Some((log, truncated)) if is_anchor(&log.header) => (holds_of(&log.header), truncated),
         _ => return Err(ReadError::UnknownName(vec![harness.to_string()])),
     };
 
@@ -939,12 +956,12 @@ fn read_workflows(
     let mut stop = None;
     for n in 2u64.. {
         let name = format!("{first}-s{n}");
-        let log = src.log(&name, &budget);
+        let log = src.log_and_tail(&name, &budget);
         if budget.spent() {
             stop = Some(Stop::RequestBudget);
             break;
         }
-        let Some(log) = log? else {
+        let Some((log, log_truncated)) = log? else {
             break;
         };
         if !is_anchor(&log.header) {
@@ -957,6 +974,7 @@ fn read_workflows(
         }
         family.push(name);
         holds.push(holds_of(&log.header));
+        truncated |= log_truncated;
     }
 
     let anchors: Vec<AnchorEntry> = family
@@ -1030,8 +1048,14 @@ fn read_workflows(
             first_unread = Some(walk_key);
             break;
         }
-        if let Some((entry, record_refused)) = entry {
+        if let Some(EntryRead {
+            entry,
+            record_refused,
+            log_truncated,
+        }) = entry
+        {
             refused = refused.saturating_add(u32::from(record_refused));
+            truncated |= log_truncated;
             // An entry sorts by its first hold, never before the place
             // the walk read it: a workflow created again sorts at its
             // creation, which is after its old pointer unless a clock
@@ -1050,6 +1074,14 @@ fn read_workflows(
     }
     workflows.sort_by(|(a, x), (b, y)| (a, &x.name).cmp(&(b, &y.name)));
     let workflows: Vec<WorkflowEntry> = workflows.into_iter().map(|(_, w)| w).collect();
+
+    // Named before an old anchor, since it says that something recorded is
+    // missing from the entries, and an old anchor only that something may be.
+    // An unfinished line is cut by the next write; a finished one that can't
+    // be read gives the same stop, and no command puts that right.
+    if truncated && matches!(stop, None | Some(Stop::PointersPredateRecord)) {
+        stop = Some(Stop::TruncatedTail);
+    }
 
     let current = match stop {
         Some(Stop::HopCap | Stop::RequestBudget) => None,
@@ -1093,8 +1125,16 @@ fn not_after(at: &str, now: SystemTime) -> Option<SystemTime> {
     parse_timestamp_to_systemtime(at).filter(|t| *t <= now)
 }
 
-/// The entry for workflow `name`, held through `pointers` (in family
-/// order), and whether a finished record was there but couldn't be used;
+/// What [`workflow_entry`] read of one workflow.
+struct EntryRead {
+    entry: WorkflowEntry,
+    /// A finished record was there but couldn't be used.
+    record_refused: bool,
+    /// The log ends in a line that isn't a whole event.
+    log_truncated: bool,
+}
+
+/// The entry for workflow `name`, held through `pointers` (in family order);
 /// `None` when no pointer is borne out by the workflow's own held-by link.
 /// The caller drops the result when `budget` is spent.
 fn workflow_entry(
@@ -1103,9 +1143,13 @@ fn workflow_entry(
     name: &str,
     pointers: &[(usize, Pointer)],
     budget: &Budget,
-) -> Option<(WorkflowEntry, bool)> {
-    let log = match src.log(name, budget) {
-        Ok(Some(log)) => Ok(log),
+) -> Option<EntryRead> {
+    let mut log_truncated = false;
+    let log = match src.log_and_tail(name, budget) {
+        Ok(Some((log, truncated))) => {
+            log_truncated = truncated;
+            Ok(log)
+        }
         Ok(None) => {
             let (i, p) = pointers.first()?;
             // A record that is there but can't be used leaves the entry
@@ -1115,10 +1159,11 @@ fn workflow_entry(
                 Ok(record) => (record, false),
                 Err(_) => (None, true),
             };
-            return Some((
-                removed(name, &family[*i], p, record.as_ref()),
+            return Some(EntryRead {
+                entry: removed(name, &family[*i], p, record.as_ref()),
                 record_refused,
-            ));
+                log_truncated,
+            });
         }
         Err(e) => Err(e),
     };
@@ -1193,7 +1238,11 @@ fn workflow_entry(
         entry.read = ReadState::Partial;
     }
     entry.unreadable = unreadable;
-    Some((entry, false))
+    Some(EntryRead {
+        entry,
+        record_refused: false,
+        log_truncated,
+    })
 }
 
 /// The entry for a workflow whose state file is gone: listed by its
@@ -1286,6 +1335,8 @@ mod tests {
         finished: HashMap<String, Result<FinishedRecord, ReadError>>,
         /// Anchors whose holds listing fails.
         failing_holds: HashMap<String, ReadError>,
+        /// Sessions whose log ends in a line that isn't a whole event.
+        torn: BTreeSet<String>,
         asked: RefCell<Vec<String>>,
     }
 
@@ -1313,6 +1364,15 @@ mod tests {
                 Some(Ok(log)) => Ok(Some(log.clone())),
                 Some(Err(e)) => Err(e.clone()),
             }
+        }
+        fn log_and_tail(
+            &self,
+            name: &str,
+            budget: &Budget,
+        ) -> Result<Option<(SessionLog, bool)>, ReadError> {
+            Ok(self
+                .log(name, budget)?
+                .map(|log| (log, self.torn.contains(name))))
         }
         fn link(
             &self,
@@ -2052,6 +2112,45 @@ mod tests {
             },
         );
         mem
+    }
+
+    /// Whichever log of the family ends in an unfinished line, the read isn't
+    /// complete and says why, and still names the current workflow. A limit
+    /// that cut the read is named before it.
+    #[test]
+    fn a_log_that_ends_in_an_unfinished_line_stops_the_read() {
+        let marked = || {
+            let mut mem = family_store();
+            for a in ["anchor-h", "anchor-h-s2"] {
+                mem.logs.insert(a.into(), Ok(marked_anchor_log()));
+            }
+            mem
+        };
+        let whole = read(&marked()).unwrap();
+        assert_eq!((whole.stop, whole.complete), (None, true));
+        for torn in ["anchor-h", "anchor-h-s2", "w4"] {
+            let mut mem = marked();
+            mem.torn.insert(torn.into());
+            let got = read(&mem).unwrap();
+            assert_eq!(got.stop, Some(Stop::TruncatedTail), "{torn}");
+            assert!(!got.complete, "{torn}");
+            assert_eq!(got.current, whole.current, "{torn}");
+            assert_eq!(got.workflows, whole.workflows, "{torn}");
+        }
+
+        let mut old = family_store();
+        assert_eq!(read(&old).unwrap().stop, Some(Stop::PointersPredateRecord));
+        old.torn.insert("w1".into());
+        assert_eq!(read(&old).unwrap().stop, Some(Stop::TruncatedTail));
+
+        let mut mem = marked();
+        mem.torn.insert("anchor-h".into());
+        let limits = Limits {
+            hops: 1,
+            ..Limits::default()
+        };
+        let got = read_workflows(&mem, "h", &limits, now()).unwrap();
+        assert_eq!(got.stop, Some(Stop::HopCap));
     }
 
     /// Asserts each entry `limited` lists is, field for field, the entry

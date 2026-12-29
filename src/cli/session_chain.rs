@@ -225,6 +225,7 @@ mod tests {
             Stop::RequestBudget,
             Stop::BrokenHop,
             Stop::PointersPredateRecord,
+            Stop::TruncatedTail,
         ] {
             assert_eq!(
                 serde_json::to_value(stop).unwrap(),

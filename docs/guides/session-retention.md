@@ -362,6 +362,25 @@ check a marked session's copies: only `koto session ensure` does. The prunes,
 `koto session cleanup`, `koto cancel --cleanup` and `--replace-terminal` retry
 nothing.
 
+**A log that is missing a piece keeps its session.** A log can
+[end in an unfinished line](cli-usage.md#a-log-that-ends-in-an-unfinished-line),
+or have had one cut off that no `koto next` has shown yet. Such a session
+stays until a `koto next` on it has shown what is missing. The check comes
+after the ones above and after `--no-cleanup`. A terminal tick whose answer is
+the first to show the piece still keeps the session, so it can be looked at:
+
+```json
+"retention": {"retained": true, "reason": "tail_cut"}
+```
+
+A parent's sweep lists such a child in `kept_children` with `"reason":
+"tail_cut"`, `koto session prune` keeps it under rule `l`, `koto workspace
+prune` lists it under `kept`, and `koto init --replace-terminal` moves it
+aside. The removals that name a session, `koto session cleanup` and
+`koto cancel --cleanup`, remove it all the same and say on stderr what its log
+was missing. An anchor, its close session and a session imported elsewhere
+aren't kept for this, since no `koto next` runs on them.
+
 **Which children a session accepts copies from.** A session accepts a copy from
 a child session it has a record of. An anchor leaves that record, the children
 pointer `koto/dispatched/<prefix>/<child>`, under its dispatcher when it opens.

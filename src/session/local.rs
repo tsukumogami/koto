@@ -255,6 +255,21 @@ impl LocalBackend {
         session_folder(&self.base_dir, id).join(state_file_name(id))
     }
 
+    /// Cut the unfinished last line off `id`'s log
+    /// ([`persistence::cut_unfinished_line`]). `None` when it has none.
+    pub(crate) fn cut_unfinished_line(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<persistence::TailCut>> {
+        check_session_name(id)?;
+        let path = self.state_path(id);
+        if !persistence::has_unfinished_line(&path)? {
+            return Ok(None);
+        }
+        let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;
+        persistence::cut_unfinished_line(&held, &path)
+    }
+
     /// What runs after every committed append to `id`'s log, once the line
     /// is synced. Best-effort: neither step fails the commit.
     ///
@@ -685,45 +700,18 @@ impl SessionBackend for LocalBackend {
 
     #[cfg(unix)]
     fn lock_state_file(&self, id: &str) -> Result<SessionLock, SessionError> {
-        use std::os::unix::io::AsRawFd;
-
         validate_session_id(id).map_err(SessionError::Other)?;
 
-        let path = self.state_path(id);
-
-        // Open read-only so the lock can be acquired without mutating
-        // the state file. The file must already exist; callers are
-        // expected to invoke this only on initialised workflows.
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .map_err(SessionError::Io)?;
-
-        // SAFETY: `fd` is a borrow tied to `file`, which outlives the
-        // call. `libc::flock` with `LOCK_EX | LOCK_NB` either returns
-        // 0 (acquired) or -1 with `errno == EWOULDBLOCK` when another
-        // holder already owns the lock. No other failure mode maps to
-        // a "contention" condition.
-        let fd = file.as_raw_fd();
-        let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-        if ret != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-                // `flock` does not report the holder's PID. We leave
-                // `holder_pid: None` so upstream callers can still
-                // render a consistent typed error; a future probe via
-                // `fcntl(F_OFD_GETLK)` can populate it without an API
-                // change.
-                return Err(SessionError::Locked { holder_pid: None });
-            }
-            return Err(SessionError::Io(err));
+        // The file must already exist; callers are expected to invoke this
+        // only on initialised workflows.
+        match persistence::try_lock_state(&self.state_path(id)).map_err(SessionError::Io)? {
+            Some(lock) => Ok(SessionLock { _lock: lock }),
+            // `flock` does not report the holder's PID. We leave
+            // `holder_pid: None` so upstream callers can still render a
+            // consistent typed error; a future probe via `fcntl(F_OFD_GETLK)`
+            // can populate it without an API change.
+            None => Err(SessionError::Locked { holder_pid: None }),
         }
-
-        Ok(SessionLock {
-            _file: file,
-            #[cfg(debug_assertions)]
-            _held: persistence::held_state_locks::hold(&path),
-        })
     }
 
     #[cfg(not(unix))]
@@ -1505,21 +1493,16 @@ fn commit_context_add(
     let held = persistence::hold_log_lock(path, wait)?;
     persistence::read_header(path)?;
     store_write()?;
-    persistence::append_event_tracked_held(&held, path, event, timestamp).map_err(|e| {
-        if super::cloud::refused_before_append(&e) {
-            return e;
-        }
-        super::context_event::ContextEventFailed::wrap(id, event, e)
-    })
+    persistence::append_event_tracked_held(&held, path, event, timestamp)
+        .map_err(|e| super::context_event::ContextEventFailed::wrap(id, event, e))
 }
 
 /// The manifest locks each thread of this process holds, by the lock file's
 /// path. A context write nested inside a held manifest lock (the store write
 /// of `koto context add`, a write under a decision writer's lock) runs under
 /// that hold: a second `flock` of the file on a descriptor of its own would
-/// wait on the first forever. Unlike `held_state_locks` this changes what
-/// runs, so release builds keep it too. It is kept per thread, so another
-/// thread of this process still takes the `flock` and waits its turn.
+/// wait on the first forever. It is kept per thread, so another thread of
+/// this process still takes the `flock` and waits its turn.
 mod held_manifest_locks {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
@@ -1694,30 +1677,16 @@ pub(crate) fn rewrite_header_identity_within(
 ) -> anyhow::Result<()> {
     let state = dir.join(state_file_name(to));
 
-    persistence::with_log_replace_lock(&state, wait, || {
-        let mut header = persistence::read_header(&state)
-            .with_context(|| format!("failed to read header from {}", state.display()))?;
-
+    let held = persistence::hold_log_lock(&state, wait)?;
+    // Refuses a log of a newer koto, which the rewrite wouldn't.
+    persistence::read_header(&state)
+        .with_context(|| format!("failed to read header from {}", state.display()))?;
+    persistence::rewrite_log_header(&held, &state, |mut header| {
         header.workflow = to.to_string();
         header.parent_workflow = to.rsplit_once('.').map(|(parent, _)| parent.to_string());
-
-        // Read the entire file, replace the first line, write it back.
-        let content = fs::read_to_string(&state)
-            .with_context(|| format!("failed to read state file {}", state.display()))?;
-        let mut lines: Vec<&str> = content.lines().collect();
-
-        let new_header_line =
-            serde_json::to_string(&header).expect("StateFileHeader serialize is infallible");
-
-        if lines.is_empty() {
-            anyhow::bail!("state file {} is empty", state.display());
-        }
-        lines[0] = &new_header_line;
-
-        let new_content = lines.join("\n") + "\n";
-        persistence::replace_log_bytes(&state, new_content.as_bytes())
-            .with_context(|| format!("failed to write updated state file {}", state.display()))
+        header
     })
+    .with_context(|| format!("failed to write updated state file {}", state.display()))
 }
 
 /// Directory that holds old-layout sessions whose name was already taken
@@ -3720,6 +3689,35 @@ mod tests {
         // Other fields preserved.
         assert_eq!(header.template_hash, "testhash");
         assert_eq!(header.created_at, "2026-01-01T00:00:00Z");
+    }
+
+    /// A rename writes the header anew, and an unfinished last line doesn't
+    /// come along as if it were whole: its mark does.
+    #[test]
+    fn relocate_cuts_an_unfinished_last_line() {
+        let tmp = TempDir::new().unwrap();
+        let backend = test_backend(tmp.path());
+        write_state_file_with_parent(tmp.path(), "old-name", None);
+        let old = tmp
+            .path()
+            .join("old-name")
+            .join(state_file_name("old-name"));
+        let mut torn = fs::read(&old).unwrap();
+        torn.extend_from_slice(br#"{"seq":1,"times"#);
+        fs::write(&old, torn).unwrap();
+
+        backend.relocate("old-name", "new-name").unwrap();
+
+        let (header, events) = backend.read_events("new-name").unwrap();
+        assert_eq!(header.workflow, "new-name");
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].payload,
+            EventPayload::LogTailCut {
+                bytes: 15,
+                after_seq: 0
+            }
+        ));
     }
 
     #[test]

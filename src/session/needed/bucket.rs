@@ -8,7 +8,8 @@
 //! import leaves a migration marker naming its copy, `<p>/<name>/migrated.json`
 //! (see [`crate::session::continues_bucket`]).
 //!
-//! [`walk`] starts from one running session and lists its prefix once. Each
+//! [`walk`] starts from one running session, or from one whose log is missing
+//! a piece, whose path only an import frees, and lists its prefix once. Each
 //! back-reference is a hint: the holder counts only when its own continues
 //! relation names the session by its session id. A marker counts only when
 //! [`BucketReads::marker_target`] verifies its target. For each later member
@@ -73,15 +74,26 @@ struct Member {
 /// Walk the bucket from session `name` under workspace prefix `prefix`,
 /// whose header id is `id`, and say whether a later member is anchored
 /// outside `target`, and whether the session's own listing shows no copy.
+/// With `imports_only` the walk follows migration markers and no
+/// back-reference, so only a copy an import left releases the path.
 pub(super) fn walk(
     reads: &dyn BucketReads,
     prefix: &str,
     name: &str,
     id: Option<&str>,
     target: &Path,
+    imports_only: bool,
 ) -> Walked {
     let mut no_copies = false;
-    let found = follow(reads, prefix, name, id, target, &mut no_copies);
+    let found = follow(
+        reads,
+        prefix,
+        name,
+        id,
+        target,
+        imports_only,
+        &mut no_copies,
+    );
     Walked { found, no_copies }
 }
 
@@ -93,6 +105,7 @@ fn follow(
     name: &str,
     id: Option<&str>,
     target: &Path,
+    imports_only: bool,
     no_copies: &mut bool,
 ) -> Found {
     let mut requests = 0usize;
@@ -130,11 +143,13 @@ fn follow(
         if pred == start {
             *no_copies = !ctx.holds_child_copies;
         }
-        if ctx.pointer_count() > MAX_POINTERS || !ctx.invalid_pointers.is_empty() {
-            unchecked = true;
-        }
-        if ctx.pointer_count() <= MAX_POINTERS {
-            next.extend(ctx.pointers.into_iter().map(|p| (p, false)));
+        if !imports_only {
+            if ctx.pointer_count() > MAX_POINTERS || !ctx.invalid_pointers.is_empty() {
+                unchecked = true;
+            }
+            if ctx.pointer_count() <= MAX_POINTERS {
+                next.extend(ctx.pointers.into_iter().map(|p| (p, false)));
+            }
         }
         let marker = format!("{session}{MIGRATED_MARKER}");
         if listed.objects.iter().any(|o| o.key == marker) {

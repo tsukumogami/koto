@@ -562,6 +562,17 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         }
     };
     let succ_exists = backend.exists(name);
+    // The successor's log carries none of the predecessor's events, so this
+    // command is the one that names a piece the old log was missing.
+    let unseen = |here: &[Event]| match &pulled {
+        Some(pulled) => crate::session::lost_piece::unseen_beside(
+            &pulled.events,
+            &pred_log,
+            pulled.session_id().as_deref(),
+        ),
+        None => crate::session::lost_piece::unseen_in_any(here),
+    };
+    let lost_before = unseen(&pred_events);
     let succ_session_id = || {
         backend
             .read_header(name)
@@ -799,6 +810,16 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         "start_copy": start_copy,
     });
     super::add_environment_report(&mut out, environment_report.as_ref());
+    // A line the fence itself cut off has been said by the cut, and is in
+    // this host's log only now.
+    crate::session::lost_piece::warn(pred, &lost_before, None);
+    let lost = match backend.read_events_local(pred) {
+        Ok((_, events)) => unseen(&events),
+        Err(_) => lost_before,
+    };
+    if let Some(answer) = out.as_object_mut() {
+        crate::session::lost_piece::attach(answer, &lost);
+    }
     println!("{}", serde_json::to_string(&out)?);
     Ok(())
 }
