@@ -524,7 +524,9 @@ pair in `absorbed`. These readers change:
 
 - `entry.rs`, `read.rs` and `validate_stored`, which repair calls, accept any
   own pair. A header id always beats an absorbed claim, under the rule in
-  Security Considerations.
+  Security Considerations. `entry.rs` and `read.rs` match a record by the
+  pair's id alone, since a session that was moved to another name keeps
+  records made under the earlier one.
 - The question index maps each absorbed id to its holder, so looking up an
   old id needs no full scan.
 - `Runs::stands_for` counts absorbed names.

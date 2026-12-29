@@ -1995,6 +1995,23 @@ pub enum EventPayload {
         /// Sequence number of the entry event this clearing belongs to.
         entry_seq: u64,
     },
+    /// An unfinished last line was cut off the log here: part of an event
+    /// whose writer was stopped (koto#1368). This event is in the line's
+    /// place, so the log says that something is missing. It says how much and
+    /// where, and nothing of what the line held.
+    LogTailCut {
+        /// How many bytes were cut off.
+        bytes: u64,
+        /// The `seq` of the last whole event before them; 0 when there is
+        /// none.
+        after_seq: u64,
+    },
+    /// A `koto next` on this session showed the cut that a `log_tail_cut`
+    /// event says, so nothing has to keep the session for that any more.
+    LogTailSeen {
+        /// The `seq` of that `log_tail_cut` event.
+        cut_seq: u64,
+    },
     /// One logged read of a context key. Never carries content or size: a
     /// present key's `hash` is what joins the read to the write that
     /// produced it (the latest write of the key below this event's `seq`
@@ -3067,6 +3084,8 @@ impl EventPayload {
             EventPayload::ContextAdded { .. } => "context_added",
             EventPayload::ContextRemoved { .. } => "context_removed",
             EventPayload::ContextCleared { .. } => "context_cleared",
+            EventPayload::LogTailCut { .. } => "log_tail_cut",
+            EventPayload::LogTailSeen { .. } => "log_tail_seen",
             EventPayload::ContextRead { .. } => "context_read",
             EventPayload::WorkflowCancelled { .. } => "workflow_cancelled",
             EventPayload::DefaultActionExecuted { .. } => "default_action_executed",
@@ -3354,6 +3373,19 @@ impl<'de> Deserialize<'de> for Event {
                     key: p.key,
                     writer: lenient_string(p.writer),
                 }
+            }
+            "log_tail_cut" => {
+                let p: LogTailCutPayload = serde_json::from_value(payload_val.clone())
+                    .map_err(serde::de::Error::custom)?;
+                EventPayload::LogTailCut {
+                    bytes: p.bytes,
+                    after_seq: p.after_seq,
+                }
+            }
+            "log_tail_seen" => {
+                let p: LogTailSeenPayload = serde_json::from_value(payload_val.clone())
+                    .map_err(serde::de::Error::custom)?;
+                EventPayload::LogTailSeen { cut_seq: p.cut_seq }
             }
             "context_cleared" => {
                 let p: ContextClearedPayload = serde_json::from_value(payload_val.clone())
@@ -4065,6 +4097,17 @@ struct ContextRemovedPayload {
     key: String,
     #[serde(default)]
     writer: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct LogTailCutPayload {
+    bytes: u64,
+    after_seq: u64,
+}
+
+#[derive(Deserialize)]
+struct LogTailSeenPayload {
+    cut_seq: u64,
 }
 
 #[derive(Deserialize)]

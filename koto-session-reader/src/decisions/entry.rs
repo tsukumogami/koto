@@ -174,14 +174,6 @@ pub struct OwnIds {
 }
 
 impl OwnIds {
-    /// Whether `(name, id)` is an absorbed pair. The header id always beats
-    /// an absorbed claim to the same id, so a pair naming the header's own
-    /// id isn't one.
-    fn absorbs(&self, name: &str, id: &str) -> bool {
-        self.header.as_deref() != Some(id)
-            && self.absorbed.iter().any(|(n, i)| n == name && i == id)
-    }
-
     /// Whether `id` is the header's id or an absorbed one.
     fn holds(&self, id: &str) -> bool {
         self.header.as_deref() == Some(id) || self.absorbed.iter().any(|(_, i)| i == id)
@@ -191,9 +183,9 @@ impl OwnIds {
 /// Read the entries a listing found, as the session `own` names. `own` is
 /// asked only when the listing holds an entry, so an empty listing never
 /// reaches the bucket for the session's ids (koto#841). A body is the session's
-/// own when it carries the session's header id, whatever name it was recorded
-/// under, an absorbed pair, or the id its copy was imported from. With no
-/// header id to compare, it must name the session. An entry in
+/// own when it carries the session's header id, an absorbed one or the id its
+/// copy was imported from, whatever name it was recorded under. Without any of
+/// them and with no header id to compare, it must name the session. An entry in
 /// `koto/copies/<r>/` must be an aimed kind recorded by session id `r` and
 /// aimed at one of the session's own ids.
 pub fn read_listed_owned(
@@ -291,13 +283,13 @@ pub fn read_listed_owned(
                 }
                 // A body an import carried names the source session.
                 let carried = imported_id.as_deref() == Some(body.session.id.as_str());
-                // A body a replace carried names an absorbed pair.
-                let absorbed = own.absorbs(&body.session.name, &body.session.id);
-                // Otherwise the session id decides. A session moved aside
-                // keeps its id under a new name, and its decisions keep the
-                // name they were recorded under, so the name is compared
-                // only when the session's own id can't be read.
-                if !carried && !absorbed {
+                // Otherwise the session id decides, the session's own or one
+                // it took over. A session moved aside keeps its id under a new
+                // name, and its decisions keep the name they were recorded
+                // under, so a replace may take it over by another name than
+                // theirs. The name is compared only when the session's own id
+                // can't be read.
+                if !carried && !own.holds(&body.session.id) {
                     match own_id.as_deref() {
                         Some(id) if id != body.session.id => {
                             return Err("the body's session id isn't the session's".to_string());

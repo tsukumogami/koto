@@ -5,10 +5,12 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 
+use anyhow::Context;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::engine::atomic_fs::{stage, FileMode, Flush, StagedFile};
 
 /// Serialize one header line (no trailing newline).
 ///
@@ -126,7 +128,8 @@ pub(crate) struct CommitInfo {
     /// The log as it stood before this event: the bytes the append read to
     /// find the next `seq`, moved rather than copied. When the append split
     /// a merged last line first, these are the split bytes, so every event
-    /// in them has a line of its own.
+    /// in them has a line of its own; when it cut an unfinished one off,
+    /// these are the bytes with the mark in its place.
     pub prior_log: String,
 }
 
@@ -174,8 +177,8 @@ fn append_event_reading<H: LogHeader>(
 ) -> anyhow::Result<(u64, String)> {
     // Held from reading the last seq until the line is synced, so two
     // processes appending at once can't both take the same seq.
-    let _append_lock = AppendLock::acquire(path);
-    append_under_lock::<H>(path, payload, timestamp)
+    let lock = AppendLock::acquire(path);
+    append_under_lock::<H>(&lock, path, payload, timestamp)
 }
 
 /// [`append_event_tracked`] for a caller that already holds the log's append
@@ -189,8 +192,10 @@ pub(crate) fn append_event_tracked_held(
     payload: &EventPayload,
     timestamp: &str,
 ) -> anyhow::Result<CommitInfo> {
-    held.check(path)?;
-    let (seq, prior_log) = append_under_lock::<StateFileHeader>(path, payload, timestamp)?;
+    held.check(path)
+        .map_err(|e| AppendFailed::nothing_written(e.to_string()))?;
+    let (seq, prior_log) =
+        append_under_lock::<StateFileHeader>(&held.lock, path, payload, timestamp)?;
     Ok(CommitInfo {
         seq,
         timestamp: timestamp.to_string(),
@@ -198,9 +203,10 @@ pub(crate) fn append_event_tracked_held(
     })
 }
 
-/// The body of every append, run with the log's append lock held by the
-/// caller.
+/// The body of every append, run under the caller's `lock`, the log's append
+/// lock.
 fn append_under_lock<H: LogHeader>(
+    lock: &AppendLock,
     path: &Path,
     payload: &EventPayload,
     timestamp: &str,
@@ -215,6 +221,7 @@ fn append_under_lock<H: LogHeader>(
     refuse_if_fenced(path, &tail.content, payload)?;
     refuse_if_session_changed(path, &tail.content, payload)?;
     refuse_if_store_mismatch(path, &tail.content, payload)?;
+    let tail = tail.without_unfinished_line(path, lock)?;
 
     let event = Event {
         seq: tail.next_seq,
@@ -223,7 +230,7 @@ fn append_under_lock<H: LogHeader>(
         payload: payload.clone(),
         idempotency_hash: None,
     };
-    write_event_line(path, &event, tail.unterminated)?;
+    write_event_line::<H>(lock, path, &event, tail.unterminated)?;
 
     Ok((tail.next_seq, tail.content))
 }
@@ -239,26 +246,114 @@ fn append_under_lock<H: LogHeader>(
 /// fix: the buffer then starts with the missing `\n`, so this event still gets
 /// a line of its own.
 ///
+/// A write to a session's log that stops part way is taken back at once, when
+/// `lock` is really held ([`take_back`]), still under that lock. The error says
+/// that the event is missing, so the log gets no mark for it. A newline
+/// supplied to the line before stays.
+///
 /// A failure is an [`AppendFailed`], which says what it left in the log.
-fn write_event_line(path: &Path, event: &Event, unterminated: bool) -> anyhow::Result<()> {
+fn write_event_line<H: LogHeader>(
+    lock: &AppendLock,
+    path: &Path,
+    event: &Event,
+    unterminated: bool,
+) -> anyhow::Result<()> {
     // No `create`: if the log disappeared since it was read, the open fails
     // rather than starting a new, headerless one.
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|e| AppendFailed {
-            left: LogLeft::Appendable,
-            message: format!("failed to open state file {}: {}", path.display(), e),
-        })?;
-    write_event_to(&mut file, event, unterminated).map_err(|e| AppendFailed {
-        left: e.left,
-        message: format!("failed to write event to {}: {}", path.display(), e),
+    let file = OpenOptions::new().append(true).open(path).map_err(|e| {
+        AppendFailed::nothing_written(format!(
+            "failed to open state file {}: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    let start = file
+        .metadata()
+        .map(|m| m.len())
+        .ok()
+        .filter(|_| H::CUTS_UNFINISHED_LINE && lock.is_held());
+    let buf = event_buffer(event, unterminated)?;
+    let mut out = StopsMidLine {
+        file: &file,
+        at: crate::test_hold::file_in(LOG_LINE_HOLD_ENV),
+    };
+    write_event_to(&mut out, &buf, unterminated).map_err(|e| {
+        // One event, so what is left of its line once the piece is off is
+        // nothing.
+        let taken_back = e.left == LogLeft::Unfinished
+            && start.is_some_and(|start| take_back(&file, start, &buf, e.taken).is_ok());
+        AppendFailed {
+            left: if taken_back {
+                LogLeft::Appendable
+            } else {
+                e.left
+            },
+            message: format!("failed to write event to {}: {}", path.display(), e.error),
+        }
     })?;
     sync_event_line(&file).map_err(|e| AppendFailed {
         left: LogLeft::Whole,
         message: format!("failed to sync state file {}: {}", path.display(), e),
     })?;
     Ok(())
+}
+
+/// A debug build's stop point ([`crate::test_hold`]) in the middle of an
+/// event's line, so a test can run another command while it's half written.
+const LOG_LINE_HOLD_ENV: &str = "KOTO_TEST_LOG_LINE_HOLD";
+
+/// The log's file. With `at` set, the first write takes half of its bytes and
+/// waits there.
+struct StopsMidLine<'a> {
+    file: &'a std::fs::File,
+    at: Option<std::path::PathBuf>,
+}
+
+impl Write for StopsMidLine<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        full_disk::refuse(self.file)?;
+        let Some(at) = self.at.take() else {
+            return self.file.write(buf);
+        };
+        let taken = self.file.write(&buf[..buf.len().div_ceil(2)])?;
+        crate::test_hold::wait_at(&at, "");
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// A full disk, for a unit test: a refused write puts nothing in the log and
+/// still moves the log's modification time, as a full tmpfs does.
+#[cfg(test)]
+pub(crate) mod full_disk {
+    thread_local! {
+        static FULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Run `f` with every write of an event's line on this thread refused.
+    pub(crate) fn during<T>(f: impl FnOnce() -> T) -> T {
+        struct Over;
+        impl Drop for Over {
+            fn drop(&mut self) {
+                FULL.with(|full| full.set(false));
+            }
+        }
+        FULL.with(|full| full.set(true));
+        let _over = Over;
+        f()
+    }
+
+    pub(super) fn refuse(log: &std::fs::File) -> std::io::Result<()> {
+        if !FULL.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        log.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+    }
 }
 
 /// The environment variable that makes a debug build's sync of an event's
@@ -280,33 +375,32 @@ fn sync_event_line(file: &std::fs::File) -> std::io::Result<()> {
 pub(crate) enum LogLeft {
     /// Nothing of the event, and a log another append can go on.
     Appendable,
-    /// Nothing of the event: the log ends in a whole line and holds one that
-    /// can't be read, so every append is refused.
+    /// Nothing of the event, and a second append may be refused too: the log
+    /// holds a line that can't be read, or its last line holds two events or
+    /// isn't whole, and the repair of that failed or wasn't possible. So this
+    /// doesn't say that the log ends in a newline.
     Unappendable,
-    /// A last line that isn't whole, which refuses every later append: part
-    /// of this event, or what an earlier writer left.
+    /// Part of this event, as an unfinished last line.
     Unfinished,
     /// The event's whole line. What failed is its newline or its sync.
     Whole,
-}
-
-impl LogLeft {
-    /// What a log of these `bytes` is to an append it refuses because a line
-    /// can't be read.
-    fn unreadable(bytes: &[u8]) -> Self {
-        if bytes.ends_with(b"\n") {
-            LogLeft::Unappendable
-        } else {
-            LogLeft::Unfinished
-        }
-    }
 }
 
 /// An append that failed, with what it left in the log.
 #[derive(Debug)]
 pub(crate) struct AppendFailed {
     pub(crate) left: LogLeft,
-    message: String,
+    pub(super) message: String,
+}
+
+impl AppendFailed {
+    /// A failure that comes before anything is written to the log.
+    fn nothing_written(message: String) -> Self {
+        AppendFailed {
+            left: LogLeft::Appendable,
+            message,
+        }
+    }
 }
 
 impl std::fmt::Display for AppendFailed {
@@ -336,33 +430,71 @@ impl<W: Write> Write for Counted<'_, W> {
     }
 }
 
-/// The body of [`write_event_line`] past the open: `event` serialized and
-/// written to `w` as one line, in one `write_all` of one buffer. Separate
-/// from the open so a test can count the writes.
-fn write_event_to(
-    w: &mut impl Write,
-    event: &Event,
-    unterminated: bool,
-) -> Result<(), AppendFailed> {
-    let line = crate::engine::step_home::event_line(event).map_err(|e| AppendFailed {
-        left: LogLeft::Appendable,
-        message: format!("failed to serialize event: {}", e),
-    })?;
+/// Cut a write that stopped off the end of the log: `buf` went to `file` from
+/// offset `start` on, and `taken` bytes of it are there. The caller holds the
+/// log's append lock.
+///
+/// The log is cut to the end of the last line `buf` finished, not to `start`:
+/// a push reads the log without the lock, so a finished line may be in the
+/// bucket already, and its `seq` must not come back with other content. A
+/// whole line that lacks only its newline stays too. Returns how many bytes of
+/// `buf` are left, so a caller that wrote several lines can tell which are in.
+///
+/// Refused when the log doesn't end where the write did: then the bytes at its
+/// end aren't only this write's.
+fn take_back(file: &std::fs::File, start: u64, buf: &str, taken: usize) -> std::io::Result<usize> {
+    if file.metadata()?.len() != start + taken as u64 {
+        return Err(std::io::Error::other("the log holds other bytes too"));
+    }
+    let bytes = buf.as_bytes();
+    let finished = bytes[..taken]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    if finished == taken || bytes.get(taken) == Some(&b'\n') {
+        return Ok(taken);
+    }
+    file.set_len(start + finished as u64)?;
+    file.sync_data()?;
+    Ok(finished)
+}
+
+/// A write that stopped, with how much of its buffer the log took.
+#[derive(Debug)]
+struct Stopped {
+    left: LogLeft,
+    taken: usize,
+    error: std::io::Error,
+}
+
+/// The bytes that append `event`: its line and newline, and before them the
+/// newline an `unterminated` last line lacks.
+fn event_buffer(event: &Event, unterminated: bool) -> Result<String, AppendFailed> {
+    let line = crate::engine::step_home::event_line(event)
+        .map_err(|e| AppendFailed::nothing_written(format!("failed to serialize event: {}", e)))?;
     let mut buf = String::with_capacity(line.len() + 2);
     if unterminated {
         buf.push('\n');
     }
     buf.push_str(&line);
     buf.push('\n');
+    Ok(buf)
+}
+
+/// Write one event's [`event_buffer`] to `w`, in one `write_all`. Separate
+/// from the open so a test can count the writes.
+fn write_event_to(w: &mut impl Write, buf: &str, unterminated: bool) -> Result<(), Stopped> {
+    let lead = usize::from(unterminated);
     let mut counted = Counted { inner: w, taken: 0 };
-    counted.write_all(buf.as_bytes()).map_err(|e| AppendFailed {
+    counted.write_all(buf.as_bytes()).map_err(|error| Stopped {
         // The newline before the event ends the line before it.
-        left: match counted.taken.saturating_sub(usize::from(unterminated)) {
+        left: match counted.taken.saturating_sub(lead) {
             0 => LogLeft::Appendable,
-            n if n < line.len() => LogLeft::Unfinished,
+            n if n < buf.len() - lead - 1 => LogLeft::Unfinished,
             _ => LogLeft::Whole,
         },
-        message: e.to_string(),
+        taken: counted.taken,
+        error,
     })
 }
 
@@ -410,7 +542,8 @@ mod single_write_tests {
         let line = serde_json::to_string(&event).unwrap();
         for (unterminated, want) in [(false, format!("{line}\n")), (true, format!("\n{line}\n"))] {
             let mut w = Writes::default();
-            write_event_to(&mut w, &event, unterminated).unwrap();
+            let buf = event_buffer(&event, unterminated).unwrap();
+            write_event_to(&mut w, &buf, unterminated).unwrap();
             assert_eq!(
                 w.0.len(),
                 1,
@@ -492,10 +625,50 @@ mod single_write_tests {
         assert_stops_say_what_they_left(&step);
     }
 
+    /// A buffer of two lines that stopped anywhere is cut to the end of the
+    /// last line it finished, and never into what the log held before.
+    #[test]
+    fn a_write_of_two_lines_is_taken_back_to_the_last_finished_one() {
+        let before = "{\"header\":1}\n";
+        let (one, two) = ("{\"seq\":1}\n", "{\"seq\":2}\n");
+        let buf = format!("{one}{two}");
+        for taken in 0..=buf.len() {
+            let kept = match taken {
+                n if n < one.len() - 1 => 0,
+                n if n == one.len() - 1 || n >= buf.len() - 1 => n,
+                _ => one.len(),
+            };
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), format!("{before}{}", &buf[..taken])).unwrap();
+            let log = OpenOptions::new().append(true).open(file.path()).unwrap();
+            let start = before.len() as u64;
+            assert_eq!(take_back(&log, start, &buf, taken).unwrap(), kept);
+            assert_eq!(
+                std::fs::read_to_string(file.path()).unwrap(),
+                format!("{before}{}", &buf[..kept]),
+                "{taken} bytes went in"
+            );
+        }
+    }
+
+    /// Bytes after the write's own aren't its to cut.
+    #[test]
+    fn a_log_that_ends_in_other_bytes_is_not_cut() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "{\"se{\"seq\":7}\n").unwrap();
+        let log = OpenOptions::new().append(true).open(file.path()).unwrap();
+        take_back(&log, 0, "{\"seq\":1}\n", 4).unwrap_err();
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            "{\"se{\"seq\":7}\n"
+        );
+    }
+
     fn assert_stops_say_what_they_left(event: &Event) {
         let len = crate::engine::step_home::event_line(event).unwrap().len();
         for unterminated in [false, true] {
             let lead = usize::from(unterminated);
+            let buf = event_buffer(event, unterminated).unwrap();
             for (room, left) in [
                 (0, LogLeft::Appendable),
                 (lead, LogLeft::Appendable),
@@ -503,11 +676,12 @@ mod single_write_tests {
                 (lead + len - 1, LogLeft::Unfinished),
                 (lead + len, LogLeft::Whole),
             ] {
-                let e = write_event_to(&mut Room(room), event, unterminated).unwrap_err();
+                let e = write_event_to(&mut Room(room), &buf, unterminated).unwrap_err();
                 assert_eq!(e.left, left, "unterminated={unterminated}, room={room}");
-                assert_eq!(e.to_string(), "no room");
+                assert_eq!(e.taken, room);
+                assert_eq!(e.error.to_string(), "no room");
             }
-            write_event_to(&mut Room(lead + len + 1), event, unterminated).unwrap();
+            write_event_to(&mut Room(lead + len + 1), &buf, unterminated).unwrap();
         }
     }
 }
@@ -516,28 +690,19 @@ mod single_write_tests {
 mod unreadable_log_tests {
     use super::*;
 
-    /// Bytes that aren't UTF-8 in any line refuse the append. What the error
-    /// says of the log's end depends on its last newline alone.
+    /// Bytes that aren't UTF-8 in any line refuse the append, and nothing of
+    /// the event is in the log.
     #[test]
-    fn a_log_that_is_not_utf8_says_how_it_ends() {
+    fn a_log_that_is_not_utf8_refuses_the_append() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log.jsonl");
-        for (log, left) in [
-            (
-                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3"[..],
-                LogLeft::Unfinished,
-            ),
-            (
-                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\n"[..],
-                LogLeft::Unappendable,
-            ),
-            (
-                &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\"}\n{\"seq\":2}\n"[..],
-                LogLeft::Unappendable,
-            ),
+        for log in [
+            &b"{}\n{\"seq\":1,\"note\":\"caf\xc3"[..],
+            &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\n"[..],
+            &b"{}\n{\"seq\":1,\"note\":\"caf\xc3\"}\n{\"seq\":2}\n"[..],
         ] {
             std::fs::write(&path, log).unwrap();
-            let e = read_for_append(&path).unwrap_err();
+            let e = text_for_append(&path, log.to_vec()).unwrap_err();
             let text = String::from_utf8_lossy(log);
             assert_eq!(
                 e.to_string(),
@@ -548,7 +713,11 @@ mod unreadable_log_tests {
                 "{text}"
             );
             let failed = e.downcast_ref::<AppendFailed>();
-            assert_eq!(failed.map(|f| f.left), Some(left), "{text}");
+            assert_eq!(
+                failed.map(|f| f.left),
+                Some(LogLeft::Unappendable),
+                "{text}"
+            );
         }
     }
 }
@@ -699,7 +868,7 @@ pub fn append_event_idempotent_in<H: LogHeader>(
     // The append lock every append path shares, held through the seq read,
     // the scan and the write, so a plain `append_event` from another process
     // can't take the seq this append is about to use.
-    let _append_lock = AppendLock::acquire(path);
+    let lock = AppendLock::acquire(path);
 
     // Check the header first, so a log that is missing, empty or headerless
     // is refused whether or not the scan below finds a prior event. Doing it
@@ -709,15 +878,15 @@ pub fn append_event_idempotent_in<H: LogHeader>(
     let tail = prepare_append::<H>(path)?;
     refuse_if_fenced(path, &tail.content, payload)?;
     refuse_if_session_changed(path, &tail.content, payload)?;
-    let next_seq = tail.next_seq;
 
     // Scan for a prior event with the same hash. A malformed line in the
     // middle of the log is skipped, the way `read_events` skips it. A
     // malformed *final* line has been dealt with by this point: the read
-    // above split it if it held merged events, and failed otherwise, since
-    // it parses that line to work out the next seq. Callers that expect a
-    // torn tail repair it before appending, as the request store does. Line 1 is the
-    // header, checked above, so events start at line 2 (1-indexed).
+    // above split it if it held merged events, left it out if it's the
+    // unfinished line of a session's log, and failed otherwise, since it
+    // parses that line to work out the next seq. The request store repairs a
+    // torn tail itself before it appends. Line 1 is the header, checked
+    // above, so events start at line 2 (1-indexed).
     for line in tail.content.lines().skip(1) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -753,6 +922,8 @@ pub fn append_event_idempotent_in<H: LogHeader>(
     }
 
     // No prior hash hit → append a new event with the hash stored.
+    let tail = tail.without_unfinished_line(path, &lock)?;
+    let next_seq = tail.next_seq;
     let event = Event {
         seq: next_seq,
         timestamp: timestamp.to_string(),
@@ -760,7 +931,7 @@ pub fn append_event_idempotent_in<H: LogHeader>(
         payload: payload.clone(),
         idempotency_hash: Some(h.to_string()),
     };
-    write_event_line(path, &event, tail.unterminated)?;
+    write_event_line::<H>(&lock, path, &event, tail.unterminated)?;
 
     Ok(AppendOutcome::Written { seq: next_seq })
 }
@@ -771,6 +942,17 @@ pub fn append_event_idempotent_in<H: LogHeader>(
 // context manifest lock (`ctx/manifest.lock`), the append lock below, then
 // `cloud-batch.lock`. A lock held for a whole tick, if one is added, goes
 // before all of them.
+//
+// Two places try the state-file lock with the append lock held, the reverse
+// of that order: the cut of an unfinished last line, and `lock_state_file`
+// when it found the lock taken. Neither waits for it there.
+// `run_batch_scheduler_with` also tries the state-file lock, and may do so
+// with `classifier-trial.lock` held. It doesn't wait for it either.
+//
+// One place waits against the order: a flush holds `cloud-batch.lock` when
+// `carry_indexed` waits for the manifest lock. `CARRY_MANIFEST_WAIT` bounds
+// that wait. A pull under the append lock gets there too, but its thread
+// already holds the manifest lock, so it doesn't wait.
 
 /// File name of the per-log append lock, a sidecar in the log's directory.
 /// It holds no data.
@@ -799,12 +981,20 @@ pub const APPEND_LOCK_FILE: &str = "append.lock";
 /// wait the kernel cuts short with `EINTR` is not one of those: a signal
 /// arriving while another process holds the lock retries the wait, so a
 /// signal can't let an append through unlocked.
-struct AppendLock {
+pub(super) struct AppendLock {
     #[cfg(unix)]
     _file: Option<std::fs::File>,
 }
 
 impl AppendLock {
+    /// Whether the lock is really held, rather than one that couldn't be had.
+    pub(super) fn is_held(&self) -> bool {
+        #[cfg(unix)]
+        return self._file.is_some();
+        #[cfg(not(unix))]
+        false
+    }
+
     #[cfg(unix)]
     fn acquire(log: &Path) -> Self {
         use std::os::fd::AsRawFd;
@@ -843,7 +1033,7 @@ impl AppendLock {
     /// Where the lock can't be had at all, the fallback is the one
     /// `acquire` takes: an unlocked guard.
     #[cfg(unix)]
-    fn acquire_within(log: &Path, wait: std::time::Duration) -> Option<Self> {
+    pub(super) fn acquire_within(log: &Path, wait: std::time::Duration) -> Option<Self> {
         use std::os::fd::AsRawFd;
         let Some(dir) = log.parent() else {
             return Some(AppendLock { _file: None });
@@ -870,7 +1060,7 @@ impl AppendLock {
     }
 
     #[cfg(not(unix))]
-    fn acquire_within(_log: &Path, _wait: std::time::Duration) -> Option<Self> {
+    pub(super) fn acquire_within(_log: &Path, _wait: std::time::Duration) -> Option<Self> {
         Some(AppendLock {})
     }
 }
@@ -966,7 +1156,7 @@ pub fn with_held_log_lock<T>(
 /// [`with_held_log_lock`].
 pub struct HeldLogLock {
     path: std::path::PathBuf,
-    _lock: AppendLock,
+    lock: AppendLock,
 }
 
 impl HeldLogLock {
@@ -1005,7 +1195,7 @@ pub fn hold_log_lock(path: &Path, wait: std::time::Duration) -> anyhow::Result<H
     };
     Ok(HeldLogLock {
         path: path.to_path_buf(),
-        _lock: lock,
+        lock,
     })
 }
 
@@ -1015,34 +1205,197 @@ pub fn hold_log_lock(path: &Path, wait: std::time::Duration) -> anyhow::Result<H
 pub(crate) fn hold_log_lock_blocking(path: &Path) -> HeldLogLock {
     HeldLogLock {
         path: path.to_path_buf(),
-        _lock: AppendLock::acquire(path),
+        lock: AppendLock::acquire(path),
     }
 }
 
 /// Replace the log at `path` with `bytes`: written to a temp file beside it,
 /// synced, then renamed over it, so a reader never finds it truncated or
-/// half written, and a write that fails leaves the log as it was. Call it
-/// under [`with_log_replace_lock`].
+/// half written, and a write that fails leaves the log as it was. The folder
+/// isn't synced: after a power loss the log can be the one that was replaced.
+/// Call it under [`with_log_replace_lock`].
 pub fn replace_log_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    use crate::engine::atomic_fs::{stage, FileMode, Flush};
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("state file path has no parent: {}", path.display()))?;
-    let tmp = parent.join(format!(
+    publish_log(stage_log(path, bytes)?, path)
+}
+
+/// Where [`stage_log`] puts the new file.
+pub(super) fn staged_log(path: &Path) -> std::path::PathBuf {
+    path.with_file_name(format!(
         ".{}.tmp.{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
         std::process::id()
-    ));
-    let staged = stage(path, &tmp, bytes, FileMode::Private, Flush::Content)
-        .map_err(|e| anyhow::anyhow!("failed to write {}: {}", tmp.display(), e))?;
+    ))
+}
+
+/// The first half of [`replace_log_bytes`]: the new file, written and synced
+/// beside the log.
+pub(super) fn stage_log(path: &Path, bytes: &[u8]) -> anyhow::Result<StagedFile> {
+    let tmp = staged_log(path);
+    stage(path, &tmp, bytes, FileMode::Private, Flush::Content)
+        .map_err(|e| anyhow::anyhow!("failed to write {}: {}", tmp.display(), e))
+}
+
+/// The second half of [`replace_log_bytes`]: the rename, without a sync of the
+/// folder. [`tail_cut::cut`] makes that itself, since it warns when it fails.
+pub(super) fn publish_log(staged: StagedFile, path: &Path) -> anyhow::Result<()> {
     staged.publish().map_err(|e| {
         anyhow::anyhow!(
             "failed to rename {} -> {}: {}",
-            tmp.display(),
+            staged_log(path).display(),
             path.display(),
             e
         )
     })
+}
+
+/// Replace the header of the session log at `path` with what `mutate` makes
+/// of it, and keep every event. The log's append lock is held through `held`,
+/// so no append lands between the read and the replacement.
+///
+/// An unfinished last line is cut off in the same replacement, as an append
+/// cuts it ([`tail_cut`]): a newline after it would make it a finished line
+/// that nothing can read.
+pub(crate) fn rewrite_log_header(
+    held: &HeldLogLock,
+    path: &Path,
+    mutate: impl FnOnce(StateFileHeader) -> StateFileHeader,
+) -> anyhow::Result<()> {
+    held.check(path)?;
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("failed to read state file {}", path.display()))?;
+    let (content, cut) = match tail_cut::find(&bytes, path) {
+        Some(found) => (found.kept, Some((found.after_seq, found.bytes))),
+        None => {
+            let content = String::from_utf8(bytes)
+                .with_context(|| format!("failed to read state file {}", path.display()))?;
+            (content, None)
+        }
+    };
+    anyhow::ensure!(
+        !content.is_empty(),
+        "state file {} is empty",
+        path.display()
+    );
+    let (header, events) = content.split_once('\n').unwrap_or((&content, ""));
+    let header: StateFileHeader = serde_json::from_str(header)
+        .with_context(|| format!("failed to parse header from {}", path.display()))?;
+    let mut new = serialize_header_line(&mutate(header))?;
+    new.push('\n');
+    new.push_str(events);
+    // A whole event that lacks only its newline gets it.
+    if !new.ends_with('\n') {
+        new.push('\n');
+    }
+    match cut {
+        Some((after_seq, bytes)) => Ok(tail_cut::cut(path, &held.lock, &mut new, after_seq, bytes)
+            .map_err(AppendFailed::from)?),
+        None => replace_log_bytes(path, new.as_bytes()),
+    }
+}
+
+/// What [`cut_unfinished_line`] cut off a log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct TailCut {
+    pub bytes: usize,
+    /// The seq of the last event before the cut.
+    pub after_seq: u64,
+}
+
+/// Whether the session log at `path` ends in an unfinished line that a write
+/// would cut off. Only a look: a writer may be about to finish that line. A
+/// log that isn't there ends in none.
+pub(crate) fn has_unfinished_line(path: &Path) -> Result<bool, LogNotRead> {
+    unfinished_line(path).map(|found| found.is_some())
+}
+
+/// The unfinished line [`has_unfinished_line`] looks for: what cutting it off
+/// now would report.
+pub(crate) fn unfinished_line(path: &Path) -> Result<Option<TailCut>, LogNotRead> {
+    match read_unless_newline_ends(path) {
+        Ok(bytes) => Ok(bytes
+            .and_then(|bytes| tail_cut::find(&bytes, path))
+            .map(|found| TailCut {
+                bytes: found.bytes,
+                after_seq: found.after_seq,
+            })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(LogNotRead {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// The bytes of the log at `path`, or `None` when its last one is a newline:
+/// then its last line is finished, and one byte says so.
+fn read_unless_newline_ends(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > 0 {
+        let mut last = [0u8; 1];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last == *b"\n" {
+            return Ok(None);
+        }
+        file.rewind()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// A session log that is there and can't be read, so how it ends is unknown.
+#[derive(Debug)]
+pub(crate) struct LogNotRead {
+    path: std::path::PathBuf,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for LogNotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "failed to read the log {}: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for LogNotRead {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Cut the unfinished last line off the session log at `path` and leave its
+/// mark, as an append does before it writes, with no event of its own to
+/// write. `None` when the log ends in no such line, which changes nothing.
+/// What refuses an append refuses the cut, and leaves the log as it was. For
+/// `koto session flush` the command's own store guard refuses first; the
+/// check here holds for any other caller.
+pub(crate) fn cut_unfinished_line(
+    held: &HeldLogLock,
+    path: &Path,
+) -> anyhow::Result<Option<TailCut>> {
+    held.check(path)?;
+    let Some(mut found) = tail_cut::find(&read_for_append(path)?, path) else {
+        return Ok(None);
+    };
+    let cut = TailCut {
+        bytes: found.bytes,
+        after_seq: found.after_seq,
+    };
+    let mark = EventPayload::LogTailCut {
+        bytes: cut.bytes as u64,
+        after_seq: cut.after_seq,
+    };
+    refuse_if_fenced(path, &found.kept, &mark)?;
+    refuse_if_session_changed(path, &found.kept, &mark)?;
+    refuse_if_store_mismatch(path, &found.kept, &mark)?;
+    tail_cut::cut(path, &held.lock, &mut found.kept, cut.after_seq, cut.bytes)?;
+    Ok(Some(cut))
 }
 
 /// Test support: take the append lock of the log at `log` on a file of its
@@ -1390,7 +1743,7 @@ pub fn append_supersede_fence(
     timestamp: &str,
     wait: std::time::Duration,
 ) -> anyhow::Result<FenceOutcome> {
-    let Some(_append_lock) = AppendLock::acquire_within(path, wait) else {
+    let Some(lock) = AppendLock::acquire_within(path, wait) else {
         return Ok(FenceOutcome::Unavailable);
     };
     let tail = prepare_append::<StateFileHeader>(path)?;
@@ -1403,6 +1756,7 @@ pub fn append_supersede_fence(
             },
         );
     }
+    let tail = tail.without_unfinished_line(path, &lock)?;
     let payload = fence.to_payload();
     let event = Event {
         seq: tail.next_seq,
@@ -1411,12 +1765,12 @@ pub fn append_supersede_fence(
         payload,
         idempotency_hash: None,
     };
-    write_event_line(path, &event, tail.unterminated)?;
+    write_event_line::<StateFileHeader>(&lock, path, &event, tail.unterminated)?;
     Ok(FenceOutcome::Fenced { seq: tail.next_seq })
 }
 
-/// Acquire an exclusive `flock(LOCK_EX)` on the state file. The lock
-/// is released when the returned `File` is dropped.
+/// Take the exclusive lock of the state file at `path`, waiting for it. It is
+/// released when the returned guard is dropped.
 ///
 /// Used by [`append_event_idempotent`] to serialize the read-then-write
 /// window so concurrent identical retries collapse to a single write
@@ -1434,103 +1788,16 @@ pub fn append_supersede_fence(
 /// request store's log, a different file -- and nothing may start to: an
 /// idempotent append to a session's state file must not run on a thread
 /// holding that session's tick lock. Debug builds check this with
-/// [`held_state_locks`] and panic instead of hanging.
-#[cfg(unix)]
-fn acquire_state_flock(path: &Path) -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    #[cfg(debug_assertions)]
+/// [`state_lock::held_by_this_thread`] and panic instead of hanging.
+fn acquire_state_flock(path: &Path) -> anyhow::Result<state_lock::StateLock> {
     debug_assert!(
-        !held_state_locks::held_by_this_thread(path),
+        state_lock::held_by_this_thread(path).is_none(),
         "acquire_state_flock on {} while this thread holds its lock_state_file lock \
          would deadlock",
         path.display()
     );
-    // Open without `create`: a log is created when its session is created,
-    // and a lock open that created the file would leave an empty log behind
-    // for the header check in `prepare_append` to refuse.
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed to open state file for lock {}: {}",
-                path.display(),
-                e
-            )
-        })?;
-    let fd = file.as_raw_fd();
-    loop {
-        let ret = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if ret == 0 {
-            return Ok(file);
-        }
-        // A signal during the wait is not a failure to lock: wait again.
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(anyhow::anyhow!(
-                "failed to acquire flock on {}: {}",
-                path.display(),
-                err
-            ));
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn acquire_state_flock(_path: &Path) -> anyhow::Result<std::fs::File> {
-    // Non-unix targets: idempotency check is best-effort without a
-    // cross-process lock. Concurrent retries on Windows are extremely
-    // unlikely in koto's single-coordinator model; falling through
-    // produces correct semantics in the no-contention case.
-    Err(anyhow::anyhow!("flock not available on this platform"))
-}
-
-/// Debug-build record of which threads hold a
-/// [`SessionBackend::lock_state_file`](crate::session::SessionBackend::lock_state_file)
-/// lock on which state file, so [`acquire_state_flock`] can refuse the
-/// same-thread re-lock that would deadlock. Release builds carry none of it.
-#[cfg(debug_assertions)]
-pub(crate) mod held_state_locks {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-    use std::thread::ThreadId;
-
-    static HELD: Mutex<Vec<(ThreadId, PathBuf)>> = Mutex::new(Vec::new());
-
-    fn identity(path: &Path) -> PathBuf {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    }
-
-    /// Marks `path` as locked by the current thread until dropped. Dropping
-    /// it on another thread still removes the right entry.
-    #[derive(Debug)]
-    pub(crate) struct Held {
-        entry: (ThreadId, PathBuf),
-    }
-
-    pub(crate) fn hold(path: &Path) -> Held {
-        let entry = (std::thread::current().id(), identity(path));
-        if let Ok(mut held) = HELD.lock() {
-            held.push(entry.clone());
-        }
-        Held { entry }
-    }
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            if let Ok(mut held) = HELD.lock() {
-                if let Some(i) = held.iter().position(|e| *e == self.entry) {
-                    held.swap_remove(i);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn held_by_this_thread(path: &Path) -> bool {
-        let entry = (std::thread::current().id(), identity(path));
-        HELD.lock().map(|h| h.contains(&entry)).unwrap_or(false)
-    }
+    state_lock::lock(path)
+        .map_err(|e| anyhow::anyhow!("failed to lock state file {}: {}", path.display(), e))
 }
 
 /// Extract the session id (workflow name) from a state file path.
@@ -1540,7 +1807,7 @@ pub(crate) mod held_state_locks {
 /// [`append_event_idempotent`] to populate the
 /// [`EngineError::ConcurrentSubmissionConflict`] envelope; falls back to
 /// `"<unknown>"` if the path doesn't follow the convention.
-fn extract_session_id_from_path(path: &Path) -> String {
+pub(super) fn extract_session_id_from_path(path: &Path) -> String {
     path.parent()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
@@ -1614,6 +1881,25 @@ struct AppendTail {
     /// that died between writing a line and its `\n`, before appends became
     /// one write. The append supplies the newline first.
     unterminated: bool,
+    /// How many bytes of an unfinished last line follow `content` in the log.
+    unfinished: Option<usize>,
+}
+
+impl AppendTail {
+    /// The log with its unfinished last line cut off and marked, as it has to
+    /// be before the append writes. Called once nothing else refuses the
+    /// append, so a refused command leaves the log as it was.
+    fn without_unfinished_line(
+        mut self,
+        path: &Path,
+        lock: &AppendLock,
+    ) -> Result<Self, AppendFailed> {
+        if let Some(bytes) = self.unfinished.take() {
+            tail_cut::cut(path, lock, &mut self.content, self.next_seq - 1, bytes)?;
+            self.next_seq += 1;
+        }
+        Ok(self)
+    }
 }
 
 /// Read the log at `path` for an append: the seq the next event gets and the
@@ -1631,43 +1917,64 @@ struct AppendTail {
 /// equals line index. This avoids silently masking corruption where events
 /// appear out of order.
 ///
-/// A last line that doesn't parse fails the append, as a truncated one
-/// always has, with one exception: a line holding two or more well-formed
-/// events written with no newline between them (koto#419), whose seqs follow
-/// the line before (the one case where that line's seq is read too). That
-/// line is split on disk into one line per event, with the log as it was
-/// kept beside it, and the append goes on (see [`split_merged_last_line`]).
-/// Merged events whose seqs don't follow, or whose line before can't be
-/// read, are refused and left as they are.
+/// A last line that doesn't parse fails the append, with two exceptions. An
+/// unfinished one at the end of a session's log is left out of what this
+/// returns, for [`AppendTail::without_unfinished_line`] to cut off. And a line
+/// holding two or more well-formed events written with no newline between
+/// them (koto#419), whose seqs follow the line before (the one case where
+/// that line's seq is read too), is split on disk into one line per event,
+/// with the log as it was kept beside it, and the append goes on (see
+/// [`split_merged_last_line`]). Merged events whose seqs don't follow, or
+/// whose line before can't be read, are refused and left as they are.
 fn prepare_append<H: LogHeader>(path: &Path) -> anyhow::Result<AppendTail> {
-    let content = read_for_append(path)?;
-    tail_for_append::<H>(path, content)
+    let bytes = read_for_append(path)?;
+    if H::CUTS_UNFINISHED_LINE {
+        if let Some(found) = tail_cut::find(&bytes, path) {
+            return Ok(AppendTail {
+                next_seq: found.after_seq + 1,
+                content: found.kept,
+                unterminated: false,
+                unfinished: Some(found.bytes),
+            });
+        }
+    }
+    tail_for_append::<H>(path, text_for_append(path, bytes)?)
 }
 
-/// The read [`prepare_append`] starts with: the log's text, or an error
-/// naming a log that doesn't exist. Bytes that aren't UTF-8 refuse every
-/// append, so their error is an [`AppendFailed`].
-fn read_for_append(path: &Path) -> anyhow::Result<String> {
+/// `bytes`, the log [`prepare_append`] read, as text. Bytes that aren't UTF-8
+/// refuse every append.
+fn text_for_append(path: &Path, bytes: Vec<u8>) -> anyhow::Result<String> {
+    String::from_utf8(bytes).map_err(|_| {
+        AppendFailed {
+            left: LogLeft::Unappendable,
+            message: format!(
+                "failed to read state file {}: stream did not contain valid UTF-8",
+                path.display()
+            ),
+        }
+        .into()
+    })
+}
+
+/// The read [`prepare_append`] starts with: the log's bytes, or an error
+/// naming a log that doesn't exist. Each error is an [`AppendFailed`] that
+/// says nothing about the next append.
+fn read_for_append(path: &Path) -> anyhow::Result<Vec<u8>> {
     match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes).map_err(|e| {
-            AppendFailed {
-                left: LogLeft::unreadable(e.as_bytes()),
-                message: format!(
-                    "failed to read state file {}: stream did not contain valid UTF-8",
-                    path.display()
-                ),
-            }
-            .into()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(anyhow::anyhow!(
-            "state file {} does not exist, so nothing was appended; a session's log is written when the session is created, never by an append",
-            path.display()
-        )),
-        Err(e) => Err(anyhow::anyhow!(
+        Ok(bytes) => Ok(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(AppendFailed::nothing_written(format!(
+                "state file {} does not exist, so nothing was appended; a session's log is written when the session is created, never by an append",
+                path.display()
+            ))
+            .into())
+        }
+        Err(e) => Err(AppendFailed::nothing_written(format!(
             "failed to read state file {}: {}",
             path.display(),
             e
-        )),
+        ))
+        .into()),
     }
 }
 
@@ -1677,13 +1984,13 @@ fn tail_for_append<H: LogHeader>(path: &Path, content: String) -> anyhow::Result
         next_seq,
         unterminated,
         merged,
-    } = plan_append::<H>(&content, path)
-        .map_err(|e| refused_by_log(e, LogLeft::unreadable(content.as_bytes())))?;
+    } = plan_append::<H>(&content, path).map_err(|e| refused_by_log(e, LogLeft::Unappendable))?;
     let Some(merged) = merged else {
         return Ok(AppendTail {
             next_seq,
             content,
             unterminated,
+            unfinished: None,
         });
     };
     let content = split_merged_last_line(
@@ -1701,6 +2008,7 @@ fn tail_for_append<H: LogHeader>(path: &Path, content: String) -> anyhow::Result
         next_seq,
         content,
         unterminated: false,
+        unfinished: None,
     })
 }
 

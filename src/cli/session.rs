@@ -2879,6 +2879,9 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
     } else {
         false
     };
+    // A log that is missing a piece doesn't stop a removal by name, which
+    // says so instead.
+    let missing = crate::session::lost_piece::describe_in(&state_path);
     // Through the pin guard: a pinned session is refused with exit 2 and
     // nothing removed, naming the pin and saying to unpin first.
     let removal = crate::session::pin::remove_guarded(backend, name);
@@ -2893,6 +2896,7 @@ pub fn handle_cleanup(backend: &dyn SessionBackend, name: &str) -> Result<()> {
             .expect("a guard that keeps has a refusal");
         super::exit_with_error_code(refusal.to_json(), refusal.exit);
     }
+    crate::session::lost_piece::warn_removed(name, &missing);
     // A person's removal leaves no finished record: one a crash left beside
     // the session (written just before a removal that never happened) must
     // not answer for it as removed by koto.

@@ -35,7 +35,7 @@ use koto_session_reader::chain::{
     is_session_name, Budget, ChainSource, FinishedRecord, LinkKind, LinkRecord, Pointer,
     PointerArea, PointerListing, ReadError, SessionLog, StoreKind, MAX_OBJECT_BYTES,
 };
-use koto_session_reader::engine::persistence::parse_state_log;
+use koto_session_reader::engine::persistence::parse_state_log_and_tail;
 use koto_session_reader::source::{LocalDirSource, CTX_DIR, STATE_LOG_READ_CAP};
 use koto_session_reader::template::types::PathTemplate;
 
@@ -181,6 +181,14 @@ impl<B: ChainBucket> ChainSource for BucketChainSource<B> {
     }
 
     fn log(&self, name: &str, budget: &Budget) -> Result<Option<SessionLog>, ReadError> {
+        Ok(self.log_and_tail(name, budget)?.map(|(log, _)| log))
+    }
+
+    fn log_and_tail(
+        &self,
+        name: &str,
+        budget: &Budget,
+    ) -> Result<Option<(SessionLog, bool)>, ReadError> {
         if !is_session_name(name) {
             return Err(unreadable("session id is not a session name", name));
         }
@@ -188,9 +196,9 @@ impl<B: ChainBucket> ChainSource for BucketChainSource<B> {
         let Some(bytes) = self.get_counted(&key, STATE_LOG_READ_CAP, budget, name)? else {
             return Ok(None);
         };
-        let (header, events) =
-            parse_state_log(&bytes).map_err(|_| unreadable("state log is malformed", name))?;
-        Ok(Some(SessionLog { header, events }))
+        let (header, events, tail_dropped) = parse_state_log_and_tail(&bytes)
+            .map_err(|_| unreadable("state log is malformed", name))?;
+        Ok(Some((SessionLog { header, events }, tail_dropped)))
     }
 
     fn link(

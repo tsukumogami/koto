@@ -1661,6 +1661,23 @@ fn on_the_cloud_backend_the_read_lists_what_the_bucket_holds() {
             .all(|r| !matches!(r.method.as_str(), "PUT" | "POST" | "DELETE")),
         "{requests:?}"
     );
+
+    // The bucket's copy ends in part of an event.
+    let key = format!("{p}/w1/koto-w1.state.jsonl");
+    let mut log = s3.object(&key).unwrap();
+    log.extend_from_slice(br#"{"seq":9,"timesta"#);
+    s3.put(&key, &log);
+    let out = ok(
+        run(
+            &["session", "workflows", "--harness-session", "h1", "--json"],
+            "",
+        ),
+        "workflows",
+    );
+    let read: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(read["complete"], false, "{read}");
+    assert_eq!(read["stop"], "truncated_tail", "{read}");
+    assert_eq!(read["current"], "w1", "{read}");
 }
 
 // ===== Refusals =====

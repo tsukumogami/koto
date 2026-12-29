@@ -720,6 +720,8 @@ enum Disposition {
         reason: String,
         fields: serde_json::Map<String, serde_json::Value>,
     },
+    /// Its log is missing a piece no `koto next` has shown: it moves aside.
+    LostPiece,
 }
 
 impl Disposition {
@@ -770,6 +772,8 @@ fn predecessor_disposition(backend: &Backend, name: &str) -> Disposition {
                     reason: crate::session::hierarchy::relation_text(&related).join("; "),
                     fields: crate::session::hierarchy::relation_json(&related),
                 }
+            } else if crate::session::lost_piece::keeps(backend, name) {
+                Disposition::LostPiece
             } else {
                 Disposition::Release
             }
@@ -857,6 +861,9 @@ fn create(
                         fields: crate::session::hierarchy::relation_json(&related),
                     };
                 }
+                Ok(crate::session::pin::Removal::KeptByLostPiece) => {
+                    disposition = Disposition::LostPiece;
+                }
                 Err(e) => refuse(
                     entry,
                     Refusal::new(
@@ -874,6 +881,11 @@ fn create(
             Disposition::Related { reason, fields } => {
                 (Some(reason), "by the continues relation", fields)
             }
+            Disposition::LostPiece => (
+                Some("its log is missing a piece".to_string()),
+                "by its log",
+                Default::default(),
+            ),
         };
         if let Some(reason) = reason {
             match super::move_aside::move_aside(backend, name) {
@@ -883,6 +895,16 @@ fn create(
                             "warning: '{old}' moved, but its old remote prefix still holds \
                              objects: {why}"
                         );
+                    }
+                    // Whatever kept it: the name a missing piece was known
+                    // under is another session's now.
+                    for (old, new) in &m.renamed {
+                        if crate::session::lost_piece::keeps(backend, new) {
+                            eprintln!(
+                                "warning: the log of session '{old}', now named '{new}', is \
+                                 missing a piece; `koto next {new}` shows where"
+                            );
+                        }
                     }
                     moved = Some((m, reason, fields));
                 }

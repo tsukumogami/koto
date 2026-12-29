@@ -272,6 +272,12 @@ mod tests {
                 ChildListBegun,
                 NameForwarded,
                 SealRevoked,
+                // A repair of this copy of the log, on whatever machine the
+                // next write happens to run. The run didn't move there.
+                LogTailCut,
+                // Says only that the mark above was shown. The tick that
+                // writes it records its own steps.
+                LogTailSeen,
                 Unknown,
             ]
         );

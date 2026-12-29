@@ -97,6 +97,31 @@ pub fn koto_std() -> std::process::Command {
     cmd
 }
 
+/// Run `cmd` with no file able to grow past `room` bytes; a write past it
+/// fails with an error, as on a full disk. An instrumented koto writes its
+/// coverage profile nowhere, since the limit would cut that file off too.
+#[cfg(unix)]
+pub fn limit_file_size(cmd: &mut std::process::Command, room: u64) {
+    use std::os::unix::process::CommandExt;
+    cmd.env("LLVM_PROFILE_FILE", "/dev/null");
+    let limit = libc::rlimit {
+        rlim_cur: room as libc::rlim_t,
+        rlim_max: room as libc::rlim_t,
+    };
+    // SAFETY: `setrlimit` and `signal` are async-signal-safe, and nothing
+    // else runs between the fork and the exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+                || libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Removes every inherited `KOTO_SESSION_*` variable, the tick settings and
 /// every `HOST_SESSION_ENV` name from `cmd`, for a process that runs koto
 /// itself. Set a variable on `cmd` after this call, not before: this removes

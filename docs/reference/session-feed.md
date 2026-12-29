@@ -247,6 +247,23 @@ events:
         type: integer
         required: true
 
+  log_tail_cut:
+    tier: 2
+    fields:
+      bytes:
+        type: integer
+        required: true
+      after_seq:
+        type: integer
+        required: true
+
+  log_tail_seen:
+    tier: 2
+    fields:
+      cut_seq:
+        type: integer
+        required: true
+
   context_read:
     tier: 2
     fields:
@@ -1288,7 +1305,9 @@ mid-file positions.
 
 **Partial-write recovery**: A truncated final line (incomplete JSON) is recoverable.
 Readers SHOULD discard the truncated line and treat all preceding complete events as
-valid. koto's own `read_events` does this with a stderr warning.
+valid. koto's own `read_events` does this with a stderr warning. The next koto command
+that writes to the session cuts the line off and appends a `log_tail_cut` event in its
+place, so a log that has gone on holds no trace of the line but that event.
 
 **Single-writer**: Only the koto process that owns a session writes to its log. No
 external process should append to a session log while koto holds it.
@@ -1752,6 +1771,65 @@ key's removal is also a supersession for any reader that rebuilds the store
 from the log: a `context_cleared` naming a key supersedes an earlier write of
 it exactly as a `context_removed` does. koto never clears a key a transition
 assigns, so an older koto, which skips this event, has nothing to restore.
+
+---
+
+#### `log_tail_cut`
+
+Records that a piece of the log is missing here. A writer that is stopped in
+the middle of an event, or runs out of room, can leave part of a line at the
+log's end. The next command that writes the log cuts that part off and puts
+this event in its place, in the same step: the log never looks whole without
+saying so.
+
+```json
+{
+  "type": "log_tail_cut",
+  "payload": {
+    "bytes": 60,
+    "after_seq": 41
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `bytes` | integer | Yes | How many bytes were cut off. |
+| `after_seq` | integer | Yes | The `seq` of the last whole event before them, `0` when there is none. This event has the next one. |
+
+What the piece held isn't recorded, and koto keeps no copy of it. Only an
+unfinished last line is cut. A line that ends in a newline stays, readable or
+not, and so does a whole event that lacks only its newline. A command that
+takes back its own failed write leaves no event: its error says that nothing
+was added. The event is about this copy of the log, not about a step of the
+session, so it doesn't change where the session runs. A reader that doesn't
+know the type skips it, like any Tier 2 event.
+
+---
+
+#### `log_tail_seen`
+
+Records that a `koto next` on this session showed the missing piece a
+`log_tail_cut` event stands for: its answer carried `tail_cut`, or what it
+printed in the answer's place when its push failed did. Until this
+event names it, the mark keeps the session's path needed.
+
+```json
+{
+  "type": "log_tail_seen",
+  "payload": {
+    "cut_seq": 42
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `cut_seq` | integer | Yes | The `seq` of the `log_tail_cut` event that was shown. |
+
+No other command writes it: not one that adds to the log, and not a parent's
+`koto next`. A `koto next` that cuts a line in its own middle leaves the mark
+for the next one. Like the mark, the event is no step of the session.
 
 ---
 
