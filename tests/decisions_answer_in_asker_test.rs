@@ -850,10 +850,16 @@ fn sign_answers(env: &Env) {
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-/// The whole refusal of an answer koto couldn't confirm: `so` is what it
-/// says of the store. It names no field, since no argument is wrong.
+/// The whole refusal of an answer koto couldn't confirm, its note being a
+/// folder: `so` is what it says of the store.
 fn assert_unconfirmed(refusal: &Value, so: &str, what: &str) {
     let reason = std::io::Error::from_raw_os_error(libc::EISDIR);
+    assert_unconfirmed_for(refusal, so, &reason.to_string(), what);
+}
+
+/// The same for another `reason`. It names no field, since no argument is
+/// wrong.
+fn assert_unconfirmed_for(refusal: &Value, so: &str, reason: &str, what: &str) {
     let expected = json!({
         "code": "decision_write_failed",
         "command": "decisions answer",
@@ -940,14 +946,74 @@ fn an_answer_a_key_koto_wont_use_left_unsigned_is_refused_too() {
             let (ask, harness) = asked_and_answered_by(&env, elsewhere);
             std::fs::create_dir(note(&env, &ask)).unwrap();
 
-            let refusal = env.refused_with(3, &ask, &what, || env.by(way, &harness, &ask));
+            let mut said = String::new();
+            let refusal = env.refused_with(3, &ask, &what, || {
+                let out = env.by(way, &harness, &ask);
+                said.clone_from(&out.stderr);
+                out
+            });
             let so = "nothing was written and the question is still open";
             assert_unconfirmed(&refusal, so, &what);
+            assert_eq!(said, "", "{what}");
 
             std::fs::remove_dir(note(&env, &ask)).unwrap();
             let out = env.again(way, &harness, &ask);
             assert_recorded(&env, &ask, &out);
             assert_eq!(out.json()["decision"]["unsigned"], "key_unusable", "{what}");
+            let warning = "so the answer is recorded unsigned";
+            assert!(out.stderr.contains(warning), "{what}: {}", out.stderr);
+        }
+    }
+}
+
+/// A note whose last line has no end, as a write cut short leaves it, takes
+/// the next answer's line on a line of its own.
+#[test]
+fn an_answer_counts_after_a_note_that_was_cut_short() {
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let env = Env::new();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            std::fs::write(note(&env, &ask), "5a5a").unwrap();
+            let out = env.by(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+            assert_eq!(out.json()["reading"], "verified");
+            let noted = std::fs::read_to_string(note(&env, &ask)).unwrap();
+            assert_eq!(noted.lines().next(), Some("5a5a"), "{noted}");
+            assert_eq!(noted.lines().count(), 2, "{noted}");
+        }
+    }
+}
+
+/// koto reads the note back. In a note longer than it reads, the write
+/// succeeds and the answer would never count.
+#[test]
+fn an_answer_whose_note_koto_cant_read_back_is_refused() {
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let what = format!("{way:?}, elsewhere: {elsewhere}");
+            let env = Env::new();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            let note = note(&env, &ask);
+            // Just past the 1 MiB koto reads of it.
+            std::fs::write(&note, "x\n".repeat((1 << 19) + 1)).unwrap();
+
+            let before = env.everything();
+            let out = env.by(way, &harness, &ask);
+            assert_eq!(out.code, 3, "{what}: {}", out.all());
+            let so = "nothing was written and the question is still open";
+            let reason = "the confirmation couldn't be read back";
+            assert_unconfirmed_for(&out.json(), so, reason, &what);
+            // Its line in the note names no stored answer.
+            let made = ["koto-verified-here", "host-id", "manifest.lock"];
+            let mut names = env.changed_since(&before);
+            names.retain(|name| !made.iter().any(|m| name.ends_with(m)));
+            assert!(names.is_empty(), "{what} wrote {names:?}");
+            assert_eq!(env.history(&ask)["open"], true, "{what}");
+
+            std::fs::remove_file(&note).unwrap();
+            let out = env.again(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
         }
     }
 }

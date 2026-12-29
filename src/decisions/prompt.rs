@@ -431,24 +431,33 @@ fn host_id(koto_home: &Path) -> std::io::Result<[u8; 32]> {
 /// written in the session `holder` whose directory is `session_dir`. The
 /// note is written before the answer is published, so a process stopped
 /// between the two leaves a line naming no stored answer, which reads as
-/// nothing, rather than a stored answer this host can't read verified.
+/// nothing, rather than a stored answer this host can't read verified. The
+/// caller holds the session's lock, except when koto renames the session.
 pub fn note_verified_here(
     koto_home: &Path,
     session_dir: &Path,
     holder: &str,
     body: &DecisionBody,
 ) -> std::io::Result<()> {
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let host = host_id(koto_home)?;
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options.open(session_dir.join(VERIFIED_HERE_FILE))?;
-    file.write_all(format!("{}\n", note_line(&host, holder, body)).as_bytes())?;
+    // A last line cut short is ended first, or this one would run on from it
+    // and read as nothing.
+    let mut last = *b"\n";
+    if file.seek(SeekFrom::End(0))? > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let end = if last == *b"\n" { "" } else { "\n" };
+    file.write_all(format!("{end}{}\n", note_line(&host, holder, body)).as_bytes())?;
     file.sync_all()
 }
 

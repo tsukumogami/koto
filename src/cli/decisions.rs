@@ -2480,31 +2480,36 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // session reads the mark verified. The note goes in before the answer is
     // published: a line naming no stored answer reads as nothing, while an
     // answer published without its line would read remote here for good. So
-    // an answer whose note fails is refused, unless its signature counts.
+    // an answer whose note fails, or can't be read back as a later read would
+    // read it, is refused, unless its signature counts.
     let session_dir = backend.session_dir(&answerer);
     let written_by = crate::decisions::route::writer_anchor(backend, &answerer);
     let mut note = |body: &DecisionBody| -> Result<(), DecisionError> {
         if body.prompt.is_none() {
             return Ok(());
         }
+        let failed = std::io::Error::other;
         koto_home
             .as_deref()
-            .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
-            .and_then(|home| prompt::note_verified_here(home, &session_dir, &answerer, body))
+            .ok_or_else(|| failed("the koto root can't be resolved"))
+            .and_then(|home| {
+                prompt::note_verified_here(home, &session_dir, &answerer, body)?;
+                prompt::verified_here(Some(home), &session_dir, &answerer, body)
+                    .then_some(())
+                    .ok_or_else(|| failed("the confirmation couldn't be read back"))
+            })
             .or_else(|why| counts_without_note(backend, name, &question, &answerer, body, &why))
     };
     // The machine key that signs a person's answer the prompt check passed.
     // With none, the answer goes unsigned and says why; every other machine
     // then reads it unverified.
+    let mut key_unusable = None;
     let signing = verified
         .as_ref()
         .map(|_| match koto_home.as_deref().map(attest::load_key) {
             Some(attest::KeyState::Ready(k)) => Ok(k),
             Some(attest::KeyState::Unusable(why)) => {
-                eprintln!(
-                    "warning: this machine's signing key can't be used ({why}), so the answer \
-                     is recorded unsigned and reads unverified on other machines"
-                );
+                key_unusable = Some(why);
                 Err(attest::reasons::KEY_UNUSABLE)
             }
             Some(attest::KeyState::Missing) | None => Err(attest::reasons::NO_KEY),
@@ -2641,6 +2646,13 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     }
     drop(typed_marker);
     drop(need_marker);
+    // Said once the answer is stored: a refusal records none.
+    if let Some(why) = key_unusable {
+        eprintln!(
+            "warning: this machine's signing key can't be used ({why}), so the answer is \
+             recorded unsigned and reads unverified on other machines"
+        );
+    }
     // Only an answer rings the raiser's wake: a settle or a withdrawal is
     // recorded by the raiser (or a session continuing it), which has
     // nothing to be woken for. An answer given in the anchor that asked
