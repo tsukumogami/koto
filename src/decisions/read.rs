@@ -82,8 +82,10 @@ pub(crate) fn name_before_moves(name: &str) -> String {
 }
 
 /// The name this host's store holds session `id` under, which was recorded
-/// as `name`: `name` itself, or the one a rename gave it since. `name` when
-/// the session is under neither, so a caller reads what it would have read.
+/// as `name`: `name` itself, or the one a rename gave it since. When a
+/// replace ended session `id` there, its successor under such a name, which
+/// took the id over. `name` when none of them holds it, so a caller reads
+/// what it would have read.
 pub(crate) fn holder_now(backend: &Backend, name: &str, id: &str) -> String {
     let is_it = |n: &str| local_session_id(backend, n).as_deref() == Some(id);
     if is_it(name) {
@@ -94,14 +96,19 @@ pub(crate) fn holder_now(backend: &Backend, name: &str, id: &str) -> String {
         Backend::Cloud(c) => c.local().base_dir(),
     };
     let plain = name_before_moves(name);
-    std::fs::read_dir(base)
+    let renamed: Vec<String> = std::fs::read_dir(base)
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| n != name && name_before_moves(n) == plain)
-        .find(|n| is_it(n))
-        .unwrap_or_else(|| name.to_string())
+        .collect();
+    let took_over = |n: &str| absorbed_pairs(backend, n).iter().any(|(_, i)| i == id);
+    // A header id beats an absorbed one.
+    let holder = renamed.iter().find(|n| is_it(n));
+    holder
+        .or_else(|| renamed.iter().find(|n| !took_over(name) && took_over(n)))
+        .map_or_else(|| name.to_string(), String::clone)
 }
 
 /// The session id `session`'s copy was imported from, as its
@@ -163,10 +170,9 @@ impl Carried {
     }
 
     /// Whether a read leaves out `bytes`, a record a session holds that took
-    /// over the sessions `absorbed` names and whose own id is `id`. Left out
-    /// are the intact records of a session it took over under a later name
-    /// than the one they were made under, and, when the log doesn't say whose
-    /// records an import carried, those of any other session.
+    /// over the sessions `absorbed` names and whose own id is `id`. When the
+    /// log doesn't say whose records an import carried, the intact records of
+    /// any other session are.
     pub(crate) fn leaves_out(
         &self,
         area: &store::Area,
@@ -174,11 +180,7 @@ impl Carried {
         id: &str,
         absorbed: &[(String, String)],
     ) -> bool {
-        foreign_id(area, bytes, id, absorbed).is_some_and(|from| match self {
-            Self::Unsaid => true,
-            Self::From(import) if *import == from => false,
-            _ => absorbed.iter().any(|(_, i)| *i == from),
-        })
+        *self == Self::Unsaid && foreign_id(area, bytes, id, absorbed).is_some()
     }
 }
 
@@ -197,8 +199,9 @@ fn carried_before_replace(backend: &Backend, session: &str) -> Carried {
 }
 
 /// The id of the session `bytes` is an intact record of, unless that is
-/// `id`, the session that holds it, or one it took over by that name and id.
-/// A copied record names its recorder, whose id its place already says.
+/// `id`, the session that holds it, or one it took over, whatever name the
+/// record was made under. A copied record names its recorder, whose id its
+/// place already says.
 pub(crate) fn foreign_id(
     area: &store::Area,
     bytes: &[u8],
@@ -209,10 +212,7 @@ pub(crate) fn foreign_id(
         return None;
     }
     let from = DecisionBody::parse(bytes).ok()?.session;
-    let known = from.id == id
-        || absorbed
-            .iter()
-            .any(|(name, i)| *name == from.name && *i == from.id);
+    let known = from.id == id || absorbed.iter().any(|(_, i)| *i == from.id);
     (!known).then_some(from.id)
 }
 
@@ -554,6 +554,37 @@ mod tests {
         assert_eq!(local_session_id(&backend, "w").as_deref(), Some("id-w"));
         assert_eq!(local_session_id(&backend, ".."), None);
         assert_eq!(holder_now(&backend, "..", "id-w"), "..");
+    }
+
+    /// A session that took an id over holds it, unless one still has the id
+    /// as its own. Only a name a rename gives is looked at.
+    #[test]
+    fn the_holder_of_a_replaced_id_is_the_session_that_took_it_over() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let put = |name: &str, id: &str, absorbed: serde_json::Value| {
+            let log = serde_json::json!({
+                "schema_version": 1, "workflow": name, "template_hash": "h",
+                "created_at": "2026-01-01T00:00:00Z", "session_id": id, "absorbed": absorbed,
+            });
+            std::fs::create_dir_all(tmp.path().join(name)).unwrap();
+            let file = tmp.path().join(format!("{name}/koto-{name}.state.jsonl"));
+            std::fs::write(file, format!("{log}\n")).unwrap();
+        };
+        let took = |name: &str| {
+            serde_json::json!([{
+                "name": name, "session_id": "old", "kind": "replaced",
+            }])
+        };
+        let backend = Backend::Local(crate::session::local::LocalBackend::with_base_dir(
+            tmp.path().into(),
+        ));
+        put("w", "new", serde_json::json!([]));
+        put("other", "o", took("w"));
+        assert_eq!(holder_now(&backend, "w", "old"), "w");
+        put("w_r1", "next", took("w_r1"));
+        assert_eq!(holder_now(&backend, "w", "old"), "w_r1");
+        put("w_r2", "old", serde_json::json!([]));
+        assert_eq!(holder_now(&backend, "w", "old"), "w_r2");
     }
 
     #[test]
