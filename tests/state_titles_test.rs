@@ -333,19 +333,50 @@ fn not_refused(yaml: &str, wants: &str) -> Option<String> {
     (!refused).then(|| format!("title: {yaml} wants {wants:?}, got {}", text.trim()))
 }
 
+/// The first and last character of each range that has Unicode's property
+/// Default_Ignorable_Code_Point, and the blank Braille pattern, which draws
+/// nothing without having it.
 #[test]
-fn a_character_that_draws_nothing_is_refused_alone_and_inside_a_word() {
-    let unseen = [
-        0x00AD, 0x034F, 0x115F, 0x1160, 0x180E, 0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,
-        0x2800, 0x3164, 0xFFA0, 0xFFF9, 0xFFFA, 0xFFFB,
+fn a_title_of_one_character_that_draws_nothing_is_empty() {
+    let ranges = [
+        (0x00AD, 0x00AD),
+        (0x034F, 0x034F),
+        (0x061C, 0x061C),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200F),
+        (0x202A, 0x202E),
+        (0x2060, 0x206F),
+        (0x2800, 0x2800),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0xFFF0, 0xFFF8),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0000, 0xE0FFF),
     ];
-    let wrong: Vec<String> = unseen
+    let wrong: Vec<String> = ranges
+        .iter()
+        .flat_map(|(first, last)| [first, last])
+        .filter_map(|c| not_refused(&format!(r#""\U{c:08X}""#), "title is empty"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Joiners included, which joined emoji and Persian are written with.
+#[test]
+fn a_character_the_phase_list_escapes_is_refused_inside_a_word() {
+    let wrong: Vec<String> = [0x00AD, 0x180E, 0x200B, 0x200C, 0x200D, 0xFFF9, 0xFFFB]
         .iter()
         .flat_map(|c| {
-            let wants = format!("U+{c:04X}, which a reader can't see");
+            let yaml = format!(r#""re\u{c:04X}port""#);
+            let named = format!("U+{c:04X}, which a reader can't see");
             [
-                not_refused(&format!(r#""\u{c:04X}""#), &wants),
-                not_refused(&format!(r#""re\u{c:04X}port""#), &wants),
+                not_refused(&yaml, &named),
+                not_refused(&yaml, "leave the character out"),
             ]
         })
         .flatten()
@@ -365,14 +396,16 @@ fn a_tab_and_a_line_break_inside_a_title_are_refused() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Emoji are written with variation selectors, so a title may hold them, but
-/// one that holds nothing else shows nothing.
+/// One selector from each of the four ranges, with and without spaces.
 #[test]
 fn a_title_of_only_variation_selectors_is_empty() {
-    let wrong: Vec<String> = [r#""\uFE0F""#, r#"" \uFE00 \uFE0F ""#]
-        .iter()
-        .filter_map(|yaml| not_refused(yaml, "title is empty"))
-        .collect();
+    let wrong: Vec<String> = [
+        r#""\uFE0F\U000E0100\u180B\u180F""#,
+        r#"" \uFE0F \U000E0100 \u180B \u180F ""#,
+    ]
+    .iter()
+    .filter_map(|yaml| not_refused(yaml, "title is empty"))
+    .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -382,9 +415,21 @@ fn a_title_of_60_characters_is_kept_as_written() {
     assert_kept(&"\u{e9}".repeat(60));
 }
 
+/// Emoji and several scripts are written with characters that draw nothing on
+/// their own, so a title that shows something else may hold them.
 #[test]
-fn an_emoji_with_its_variation_selector_is_kept_as_written() {
+fn a_visible_title_keeps_the_ignorable_characters_inside_it() {
     assert_kept("Ship it \u{2708}\u{FE0F}");
+    assert_kept("\u{845B}\u{E0100}"); // an ideograph and its variant
+    assert_kept("\u{182D}\u{180B}"); // a Mongolian letter and its variant
+}
+
+#[test]
+fn the_phase_list_prints_a_visible_title_with_ignorable_characters_unchanged() {
+    let title = "re\u{034F}port a\u{3164}b \u{2708}\u{FE0F}";
+    let env = Env::new(&TITLED.replace("Collect the month's numbers", title));
+    env.open();
+    assert_eq!(env.phase_file()["phases"][0]["title"], title);
 }
 
 /// `title` compiles and stands in the compiled template unchanged.

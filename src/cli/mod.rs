@@ -802,9 +802,9 @@ pub enum SessionCommand {
         #[arg(long = "execution-dir", value_name = "DIR")]
         execution_dir: Option<String>,
 
-        /// Add each session's state, status (`running`, `terminal`,
-        /// `cancelled` or `unreadable`), failure flag and the time of its last
-        /// event.
+        /// Add each session's state, the state's title (`state_title`, null
+        /// without one), status (`running`, `terminal`, `cancelled` or
+        /// `unreadable`), failure flag and the time of its last event.
         #[arg(long)]
         state: bool,
 

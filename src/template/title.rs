@@ -2,8 +2,11 @@
 //!
 //! A title is the readable name a template gives a state. Readers show it
 //! beside the state's own name; nothing routes on it. It reaches terminals
-//! and other programs' screens, so the compiler refuses text that would be
-//! invisible, run over one line or reorder what stands around it.
+//! and other programs' screens, so the compiler refuses text that would run
+//! over one line or reorder what stands around it, and text that by
+//! Unicode's own property shows nothing.
+
+use regex::Regex;
 
 use crate::session_view::needs_escape;
 
@@ -11,36 +14,31 @@ use crate::session_view::needs_escape;
 /// short enough to stand on one line of a list beside the state's name.
 pub const MAX_TITLE_CHARS: usize = 60;
 
-/// Whether a title may not hold `c`: a character the phase list would
-/// escape ([`needs_escape`], which lets a newline and a tab through because
-/// other text may hold them), or one that draws nothing or a blank.
-///
-/// Variation selectors aren't here, since emoji are written with them;
-/// [`check_title`] refuses a title that has nothing else.
-fn unseen(c: char) -> bool {
-    match c {
-        '\n' | '\t' => true,
-        '\u{034F}' => true,              // combining grapheme joiner
-        '\u{115F}' | '\u{1160}' => true, // Hangul jamo fillers
-        '\u{206A}'..='\u{206F}' => true, // deprecated format characters
-        '\u{2800}' => true,              // blank Braille pattern
-        '\u{3164}' | '\u{FFA0}' => true, // Hangul fillers
-        _ => needs_escape(c),
-    }
-}
+/// A text that shows nothing: only whitespace, characters with Unicode's
+/// property Default_Ignorable_Code_Point (variation selectors are among
+/// them) and the blank Braille pattern, which doesn't have the property. The
+/// property's characters come with the regex crate, at Unicode 16.0.0 in the
+/// version `Cargo.lock` names.
+const SHOWS_NOTHING: &str = r"^[\s\p{Default_Ignorable_Code_Point}\x{2800}]*$";
 
 /// Check the title of `state_name`, naming the state in the refusal: not
-/// empty (whitespace and variation selectors alone show nothing), no
-/// character [`unseen`] names, and at most [`MAX_TITLE_CHARS`] characters.
+/// empty ([`SHOWS_NOTHING`]), no line break, no tab and no character the
+/// phase list would escape ([`needs_escape`]), and at most
+/// [`MAX_TITLE_CHARS`] characters.
+///
+/// A visible title may hold the other ignorable characters, since emoji and
+/// several scripts are written with them. The joiners U+200C and U+200D are
+/// refused all the same: the phase list would print them as an escape.
 pub(super) fn check_title(state_name: &str, title: &str) -> Result<(), String> {
-    let shows_nothing = |c: char| c.is_whitespace() || ('\u{FE00}'..='\u{FE0F}').contains(&c);
-    if title.chars().all(shows_nothing) {
+    let shows_nothing = Regex::new(SHOWS_NOTHING).expect("SHOWS_NOTHING is a valid regex");
+    if shows_nothing.is_match(title) {
         return Err(empty_title(state_name));
     }
-    if let Some(c) = title.chars().find(|c| unseen(*c)) {
+    let refused = |c: &char| matches!(c, '\n' | '\t') || needs_escape(*c);
+    if let Some(c) = title.chars().find(refused) {
         return Err(format!(
             "state {:?}: title holds the character U+{:04X}, {}\n  \
-             remedy: write the title as one line of visible text",
+             remedy: leave the character out, and write the title as one line",
             state_name,
             c as u32,
             if matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}') {
