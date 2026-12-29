@@ -591,14 +591,23 @@ to an id-shaped value, and both say so.
   session's id with the question's identifier, never the session's name alone, so a later session
   that reuses the name is not answered by it. koto refuses an answer whose question doesn't exist,
   isn't an `escalate`, has an untyped recipient or doesn't read `in-effect` (a reversed question
-  takes no answer), an `answered` answer given in the asking session itself, a person's answer that
+  takes no answer), an `answered` answer given in the asking session itself, unless that session is
+  an anchor and the answer is a person's (R51), a person's answer that
   fails R62 to R67, and an entry R76 refuses; each refusal writes nothing and exits 2, except
   R76's `replacement_unreadable`, which exits 3. An answer is never reversed: a `reverse` aimed
   at one is refused and recorded as `refused` (R18).
   `koto decisions record` doesn't take the `answer` kind; `koto decisions answer` records it.
 - **R51.** An answer is recorded in the session it is given in, beside the reversals that session
-  aims at other sessions, and never in the asker's session: answering writes no file in the asking
-  session.
+  aims at other sessions. Answering from another session writes no file in the asking session. An
+  agent session that drives no workflow has only its anchor, and a person it asks answers in the
+  same conversation, so a person's answer may be given in the asking session when that session is
+  an anchor. R62 to R67 apply to it, with one difference: in R63 the anchor's own log takes the
+  place of the recorded driver, since the log says which conversation the anchor was opened for.
+  The log has to name the evidence's harness session as one the anchor was opened for; when it
+  names none, can't be read, or has a damaged line that may hide the one asked about, the answer
+  is refused (R71). When the anchor is removed, the answer in it goes too: a copy that survives
+  doesn't stand for the question. An asking session that isn't an anchor takes no `answered`
+  answer through `--in`, and no asking session takes a session's.
 - **R52.** `koto decisions open --person <handle>` lists every question in this host's store whose
   recipient is that person and that is open. It takes no session argument and makes no chain test:
   a question is listed whether or not its session has a parent, an anchor or any link. Each entry
@@ -679,7 +688,7 @@ to an id-shaped value, and both say so.
 - **R63.** koto finds the record from the harness session alone: the named harness session must
   be the one running the command, as `CLAUDE_CODE_SESSION_ID` reports it (R47), and, when koto has
   recorded a harness session driving the answering koto session (at its creation or on a later
-  command), the same one. Exactly one regular file named `<harness>.jsonl`, not itself a symbolic
+  command), the same one (in the anchor that asked, R51 says which one). Exactly one regular file named `<harness>.jsonl`, not itself a symbolic
   link, must sit one directory below `.claude/projects/` in the effective user's home as the
   account database gives it, never `$HOME`, and its canonical path must lie under the root's
   canonical path (a symbolic link to `.claude` itself is followed). `CLAUDE_CONFIG_DIR` isn't read.
@@ -741,7 +750,10 @@ to an id-shaped value, and both say so.
   `call`, `tool`, `position`, `identity`, `question-text`, `options`, `result`, `sidechain`,
   `time`, `shape`, `call-position-reused` or `content`). A prompt that ended without an answer to
   the question has code `prompt_unanswered` instead, and its message says the question is still
-  open. No text from the record appears in koto's output.
+  open. In the anchor that asked (R51), evidence from a harness session the anchor wasn't opened
+  for has code `prompt_unverified` and a message saying where to record the answer, and an anchor
+  whose log doesn't say which harness sessions it was opened for has code `agent_session_unknown`,
+  field `in`. No text from the record appears in koto's output.
 
 **Which entries count and which is in effect**
 
@@ -1017,8 +1029,9 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   session's answer, a settle, a withdrawal and a person's answer read as a remote session's are
   never returned, and a raiser's settle is never precedent in its own right. When the store no
   longer holds the question, because its raiser was removed, the element is the verified person
-  answer in effect on it by the same rule as while the raiser is there: a later `answered` person
-  answer to the same question that reads verified here and names it in its `basis` replaces it, and
+  answer in effect on it, leaving out an answer that was recorded in the raiser itself (R51), by
+  the same rule as while the raiser is there: a later `answered` person answer to the same
+  question that reads verified here and names it in its `basis` replaces it, and
   a reversal of the question stored in any session withdraws it. A citing entry of any other kind,
   or a person answer that reads as a remote session's, changes nothing. A reversal recorded in the
   raiser goes with the raiser. Retention keeps the session holding a replacing person answer that
@@ -1447,8 +1460,14 @@ terminal`. Then `koto init S --continues P --supersede` fences P.
   --by session` writes exactly one file under B's `ctx/koto/aimed/<A's session id>/` and leaves
   every file in A byte-identical; afterwards the question is no longer open (R50, R51, R53).
 - [ ] An answer aimed at a missing decision, at a decision that isn't an `escalate`, at an
-  untyped or reversed `escalate`, from the asking session, or with `--by person:<handle>` and no
+  untyped or reversed `escalate`, from the asking session (except a person's answer, when that
+  session is an anchor), or with `--by person:<handle>` and no
   `--prompt` exits 2 and writes nothing in either session (R50, R62).
+- [ ] With a question raised in anchor A to `person:owner`, `koto decisions answer A <id> --in A
+  --by person:owner` with a prompt or a typed reply that passes its check writes the answer in A,
+  where it reads `verified`, and the question is no longer open. With no evidence, or evidence that
+  fails its check, or that is from a harness session A wasn't opened for, it exits 2 and writes
+  nothing (R50, R51, R62, R63).
 - [ ] After the answering session is removed and a new session of the same name answers another
   question with the same answer identifier, the asker's earlier citation doesn't end the report of
   the new answer (R54).

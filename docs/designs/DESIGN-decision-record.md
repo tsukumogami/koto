@@ -169,9 +169,10 @@ Two reserved areas in each session, plus one held empty:
   included.
 - `koto/aimed/<target-session-id>/<id>`: every decision aimed at another session's decision: each
   `reverse`, each replacement whose `basis` names a reversal (R22's clearing path), and each
-  `answer` to another session's question (R50, R51), and each `readdress` that passes a question
-  up (R55, R56), the raiser's own pass-ups included. The target is the original deciding session,
-  addressed by its header `session_id`.
+  `answer` to another session's question, or a person's to the session's own, given in the anchor
+  that asked or entered through a program (R50, R51), the raiser's own settle or withdrawal, and
+  each `readdress` that passes a question up (R55, R56), the raiser's own pass-ups included. The
+  target is the original deciding session, addressed by its header `session_id`.
 - `koto/packs/`: reserved, guarded and empty, so a bulk listing format can be added later without
   moving a key.
 
@@ -798,12 +799,14 @@ which a `withdrawn` entry may leave out. `koto decisions answer` writes `answere
 `--outcome` says otherwise. Its `target` is the
 question's identity: `{"name", "id": <asking session id>, "decision": <question id>}`. It is written
 to `koto/aimed/<asking session id>/<id>` in the answering session, the area that already holds
-reversals, so nothing is written in the asker's session and the answerer needs no standing over
-it. `koto decisions answer` reads the question through the local store by the asking session's
+reversals, so an answer given in another session writes nothing in the asker's and needs no
+standing over it. The asker's own session takes one `answered` answer through `--in`: a person's,
+when that session is an anchor, since the person answers in the conversation that asked them.
+`koto decisions answer` reads the question through the local store by the asking session's
 name, refuses with `decision_not_found` when it isn't there and with `invalid_decision` (field
 `id`) when it isn't an `escalate`, has an untyped recipient or doesn't read `in-effect`, and
-refuses an answer `--in` the asking session and a person's answer that fails the checks below,
-all before any write. Under the cloud backend a person's answer is recorded only in the koto
+refuses any other `answered` answer `--in` the asking session and a person's answer that fails the
+checks below, all before any write. Under the cloud backend a person's answer is recorded only in the koto
 home where the asking session runs: `src/cli/answer_place.rs` finds that out before the
 question is read, since the copy here may be old, and refuses with `session_elsewhere` or
 `session_place_unread`. A file in the asker's decision directory whose name isn't a decision id is passed over. An answer read back in `koto/decisions/` is unreadable,
@@ -1160,8 +1163,8 @@ refuses, a `readdress`
 and `koto decisions record` ring nothing. A person's answer rings exactly as a session's does,
 once the answer and its verified-answer note (`koto-verified-here`) are written. Ringing never fails the answer, which is already written:
 with no koto root, an unwritable wakes directory, or a symbolic link, directory or FIFO at the path,
-the command warns once on stderr, leaves the path as it was and exits 0 (R91, R92). Nothing is
-written in the asker's session, so R51 still holds.
+the command warns once on stderr, leaves the path as it was and exits 0 (R91, R92). Ringing
+writes nothing in the asker's session, so R51 still holds.
 
 **What the reads cost.** `cargo test --release --test questions_cost` builds, under a temporary
 directory, a store of 1,000 sessions in dispatcher chains at least three deep with 200 open
@@ -1205,7 +1208,8 @@ the entry in effect by `resolve` when the store holds the question, and otherwis
 `gone_question_answer`: the verified person answer in effect (`person_in_effect`), since a
 question gone with its raiser took its settles and withdrawals with it, unless a reversal of the
 question is still stored (`index.winner_of` on its identity) or another of its answers still
-readable names that answer in its `basis`. The element is kept when that entry is an `answered` answer by a
+readable names that answer in its `basis`. An answer recorded in the raiser itself is left out: it
+went with the raiser, and a copy of it doesn't count. The element is kept when that entry is an `answered` answer by a
 person decider that this host verifies, of the handle asked for, and either the session it was
 recorded in or the question's raiser (while the store holds it, matched by session id) is in the
 chain. The label is the question's while it is held, otherwise the copy on the answer; `--label`
@@ -1235,7 +1239,8 @@ and nothing then withdraws the answer. The session holding a replacing answer th
 is a keeper under the retention rules above, and a removal of it without `--force` is refused, so
 the replacement outlives the raiser unless that session is forced out. Once it is, nothing readable
 says the first answer was replaced, and it reads as in effect again: neither read can see what the
-store no longer holds.
+store no longer holds. A person's answer recorded in the raiser itself goes with the raiser, and a
+copy of it left elsewhere doesn't stand for the question.
 `show` reads such a question the way it did while the raiser was there, with reason
 `question_gone`, the one reason carried on an entry that counts: the answer precedent returns is
 `counted` and `governs`, and a verified person answer it replaced is `counted` and not `governs`.
@@ -1321,7 +1326,12 @@ collision would still have to pass the text and option checks.
 **Finding the record.** The pointer names a harness session; koto accepts only the one running
 the command (`CLAUDE_CODE_SESSION_ID`, R47). When the answering koto session's run-journal sidecar
 holds the harness session koto last saw driving it (written when the session was created, and on
-any later command run with a different driver), the two must agree. koto then looks one directory
+any later command run with a different driver), the two must agree. For an answer in the anchor
+that asked, the question is which conversation the anchor was opened for, and the anchor's log says
+that. The recorded driver says which harness session koto last saw at work there, and an anchor the
+start hook opened has none until a later command records one. So the log takes its place: it has to
+name the harness session as one the anchor was opened for (`anchor::opened_for`), and the rest of
+the check runs unchanged. koto then looks one directory
 below `.claude/projects/` in the effective user's home, read from the account database
 (`getpwuid_r` on the effective uid) and never from `$HOME`, for exactly one regular
 `<harness>.jsonl` that isn't itself a symbolic link, and requires the record's canonical path to
@@ -1417,7 +1427,12 @@ errs toward less trust.
 
 **The refusal.** Every check failure is `prompt_unverified` on field `prompt`, naming the pointer
 and the check. A prompt that ended without an answer to the question is `prompt_unanswered` on the
-same field: a caller may keep a pick koto couldn't verify, and here there is none. No record text is echoed, since the record holds the person's whole conversation.
+same field: a caller may keep a pick koto couldn't verify, and here there is none. In the anchor
+that asked, evidence from a harness session the anchor wasn't opened for is `prompt_unverified` on
+the evidence's field and names no check, and a log that doesn't say which harness sessions the
+anchor was opened for is `agent_session_unknown` on field `in`, apart from the `invalid_decision`
+on `in` that refuses any other answer in the asking session. No record text is echoed, since the
+record holds the person's whole conversation.
 
 #### Alternatives Considered
 

@@ -1074,6 +1074,23 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A person's answer can be recorded in the anchor that asked
+  ([koto#1282](https://github.com/tsukumogami/koto/issues/1282)).** An agent
+  session that drives no workflow asks a person in its anchor, and the person
+  answers in the same conversation. `koto decisions answer <anchor> <id> --in
+  <anchor> --by person:<handle>` refused that answer, so the question stayed
+  open. It now takes one given with `--prompt` or `--typed`, and only from the
+  conversation the anchor was opened for: evidence from another agent session
+  is refused with `prompt_unverified`. When the anchor's log doesn't say whose
+  it is, the answer is refused with `agent_session_unknown`. Under the cloud
+  backend it goes through the same check of where the asking session runs as a person's
+  other answers. A session's own answer is still refused there, and so is every
+  `answered` answer whose `--in` names a workflow session that asked. When the
+  anchor is removed, its answer goes with it: a copy left elsewhere doesn't
+  stand for the question. The message that keeps a session for a person's answer
+  to its own question no longer says that the answer was entered through a
+  program, not even when it was. `koto decisions answer --help` says when `--in`
+  may name the asking session.
 - **An unfinished last line no longer stops every later write to a session
   ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
   that was killed, or ran out of room, while it wrote an event could leave

@@ -1813,9 +1813,10 @@ pub enum DecisionsSubcommand {
         reversal: decisions::ReverseArgs,
     },
     /// Answer an escalation, by its session name and id, recording the
-    /// answer in the session named by `--in`. Nothing is written in the
-    /// question's session, except by `--program`: a person's choice entered
-    /// through a program, recorded in the raiser or its newest successor
+    /// answer in the session named by `--in`. Of the `answered` answers, only
+    /// a person's is written in the question's own session: given there when
+    /// that is an anchor, or by `--program`, a choice entered through a program
+    /// and recorded in the raiser or its newest successor
     Answer {
         /// The question's session name
         name: String,

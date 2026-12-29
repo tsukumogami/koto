@@ -16,9 +16,11 @@
 //! root. The harness session is the one the answering command runs in
 //! (`CLAUDE_CODE_SESSION_ID` through the run journal's driver rule), and
 //! when koto has recorded a driving harness session for the answering koto
-//! session, the two must agree. Neither is authenticated: both are values
-//! a process running as the user can set, so the check is as strong as the
-//! user's control of their own processes and home.
+//! session, the two must agree. An answer given in the anchor that asked
+//! goes by the anchor's own log instead, which its caller checks. None of
+//! them is authenticated: they are values a process running as the user can
+//! set, so the check is as strong as the user's control of their own
+//! processes and home.
 //!
 //! The record's format is observed, not a documented contract: the fields
 //! read here are listed in [`FIELDS_READ`], each with its path in a captured
@@ -668,7 +670,9 @@ pub fn wait_marker(
 /// harness session `observed`, against the record under `root`, and return
 /// the answer text the call's result holds for the pointer's position.
 /// `recorded` is the harness session koto last recorded driving the
-/// answering koto session, when it holds one; it must be `observed`.
+/// answering koto session, when it holds one; it must be `observed`. For an
+/// answer in the anchor that asked it is `None`, and the caller checks the
+/// anchor's log instead.
 pub fn verify(
     root: Option<&Path>,
     observed: Option<&str>,
