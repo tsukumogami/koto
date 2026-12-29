@@ -47,6 +47,8 @@ struct FinishedFields {
     #[serde(default)]
     session_id: Option<String>,
     state: String,
+    #[serde(default)]
+    state_title: Option<String>,
     finished_at: String,
 }
 
@@ -462,6 +464,7 @@ impl ChainSource for LocalDirSource {
             name: body.name,
             session_id: body.session_id,
             state: body.state,
+            state_title: body.state_title,
             finished_at: body.finished_at,
         }))
     }

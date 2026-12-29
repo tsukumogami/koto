@@ -90,6 +90,7 @@ Each state is a key under `states:`. A state can have:
 
 | Field | Type | Purpose |
 |-------|------|---------|
+| `title` | string | A readable name for the state, shown beside its own name (see "State titles" below) |
 | `transitions` | list | Where the machine can go next |
 | `gates` | map | Conditions checked before transitioning |
 | `accepts` | map | Evidence schema for agent-submitted data |
@@ -97,6 +98,32 @@ Each state is a key under `states:`. A state can have:
 | `result` | map | Terminal only: the structured result the workflow reports (see "Terminal `result:` maps" below) |
 
 Every non-terminal state needs at least one transition. Terminal states need `terminal: true` and no transitions.
+
+#### State titles
+
+A state's `title` is what a person reads where a program lists the workflow's steps. It's optional, and one template can title some states and not others:
+
+```yaml
+states:
+  run_tests:
+    title: Run the tests
+    transitions:
+      - target: open_pull_request
+  open_pull_request:
+    title: Open the pull request
+    transitions:
+      - target: done
+  done:
+    terminal: true
+```
+
+- Write it the way a step list does: "Run the tests", not "Running the tests". The same words stand in a header while the state is current and in a list once it's over, and there is no second wording for a finished state.
+- It's for display only. Transitions, gates, evidence and every `koto` command use the state's name, and a title there is not recognized.
+- koto gives it out as `state_title`, always beside the state's name: in `koto status`, `koto session list --state` and `--steps`, and `koto session workflows --json`. The value is `null` for a state without a title. In Claude Code's `/workflows` screen the title replaces the words koto makes from the state's name.
+- The compiler refuses a title that is empty, longer than 60 characters, or holds a line break, a tab or a control, bidirectional or zero-width character, and names the state. That covers U+200D and U+200C, so a joined emoji and a Persian word with a non-joiner are refused. A title of only whitespace and characters with Unicode's property Default_Ignorable_Code_Point counts as empty. Quote a title that holds a colon followed by a space, as YAML requires, or a space followed by `#`: without quotes YAML reads the rest as a comment, so `title: Fix it #12` compiles as "Fix it" and nothing warns you.
+- `{{VAR}}` in a title is not substituted; it shows as written.
+- A running session keeps the template it was opened with, so titles added to a template show only in sessions opened afterwards.
+- koto 0.65.0 and earlier refuse a template with `title`. Add titles once every machine that compiles the template has a later koto.
 
 ### Transitions
 

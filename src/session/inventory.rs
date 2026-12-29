@@ -47,6 +47,9 @@ pub struct Inspection {
     pub status: SessionStatus,
     /// The current state's name; `None` when it couldn't be derived.
     pub state: Option<String>,
+    /// The title the session's template gives that state; `None` when it
+    /// gives none, has no such state, or the state isn't known.
+    pub state_title: Option<String>,
     /// True when the current state is a terminal declared `failure: true`.
     pub failure: bool,
     /// The timestamp of the last event in the log.
@@ -118,6 +121,9 @@ pub fn inspect_full(
 pub struct StepEntry {
     /// The state's name.
     pub state: String,
+    /// The title the session's template gives the state; null when it gives
+    /// none, has no such state or can't be read.
+    pub state_title: Option<String>,
     /// The timestamp of the event that moved the session into the state,
     /// as the log records it.
     pub entered_at: String,
@@ -164,17 +170,29 @@ pub fn inspect_with_steps(
             reason: Some("unreadable"),
             entries: Vec::new(),
         },
-        Some((events, stop)) => Steps {
-            complete: stop.is_none(),
-            reason: stop.map(LogBreak::code),
-            entries: steps_of(&events),
-        },
+        Some(ReadEvents {
+            events,
+            stop,
+            template_path,
+        }) => {
+            // The template the log names covers every entry: a replace that
+            // keeps the log keeps the template too, and one that starts
+            // afresh starts a new log. On a readable session `read_session`
+            // has put it in the cache already.
+            let template = template_path.and_then(|path| cache.get(&path));
+            Steps {
+                complete: stop.is_none(),
+                reason: stop.map(LogBreak::code),
+                entries: steps_of(&events, template),
+            }
+        }
     };
     (inspection, steps)
 }
 
-/// The states `events` moved a session into, oldest first.
-fn steps_of(events: &[Event]) -> Vec<StepEntry> {
+/// The states `events` moved a session into, oldest first, each with the
+/// title `template` gives it.
+fn steps_of(events: &[Event], template: Option<&CompiledTemplate>) -> Vec<StepEntry> {
     events
         .iter()
         .filter_map(|e| match &e.payload {
@@ -182,6 +200,7 @@ fn steps_of(events: &[Event]) -> Vec<StepEntry> {
             | EventPayload::DirectedTransition { to, .. }
             | EventPayload::Rewound { to, .. } => Some(StepEntry {
                 state: to.clone(),
+                state_title: template.and_then(|t| t.state_title(to)).map(str::to_string),
                 entered_at: e.timestamp.clone(),
             }),
             _ => None,
@@ -189,8 +208,13 @@ fn steps_of(events: &[Event]) -> Vec<StepEntry> {
         .collect()
 }
 
-/// The events a log read gave, with where the read stopped short.
-type ReadEvents = (Vec<Event>, Option<LogBreak>);
+/// The events a log read gave, with where the read stopped short and the
+/// path of the template they name, when they name one.
+struct ReadEvents {
+    events: Vec<Event>,
+    stop: Option<LogBreak>,
+    template_path: Option<String>,
+}
 
 /// The one read behind [`inspect_full`] and [`inspect_with_steps`]: the
 /// inspection, the header fields, and the events read with where the read
@@ -203,6 +227,7 @@ fn read_session(
     let unreadable = || Inspection {
         status: SessionStatus::Unreadable,
         state: None,
+        state_title: None,
         failure: false,
         finished_at: None,
         stopped_at: None,
@@ -225,8 +250,16 @@ fn read_session(
     let refused = matches!(stop, Some(LogBreak::MalformedEvent | LogBreak::SequenceGap));
     let header = prefix.header;
     let events = prefix.events;
+    let machine = persistence::derive_machine_state(&header, &events, &session_dir);
+    let read = |events| {
+        Some(ReadEvents {
+            events,
+            stop,
+            template_path: machine.as_ref().map(|m| m.template_path.clone()),
+        })
+    };
     if refused {
-        return (unreadable(), None, Some((events, stop)));
+        return (unreadable(), None, read(events));
     }
     let fields = HeaderFields {
         session_id: Some(header.session_id.clone()).filter(|id| !id.is_empty()),
@@ -235,13 +268,13 @@ fn read_session(
     };
     let finished_at = events.last().map(|e| e.timestamp.clone());
 
-    let Some(machine) = persistence::derive_machine_state(&header, &events, &session_dir) else {
-        return (unreadable(), Some(fields), Some((events, stop)));
+    let Some(standing) = &machine else {
+        return (unreadable(), Some(fields), read(events));
     };
-    let Some(compiled) = cache.get(&machine.template_path) else {
-        return (unreadable(), Some(fields), Some((events, stop)));
+    let Some(compiled) = cache.get(&standing.template_path) else {
+        return (unreadable(), Some(fields), read(events));
     };
-    let template_state = compiled.states.get(&machine.current_state);
+    let template_state = compiled.states.get(&standing.current_state);
 
     let (status, stopped_at) = status_of(&events, template_state.is_some_and(|s| s.terminal));
     let failure = status == SessionStatus::Terminal && template_state.is_some_and(|s| s.failure);
@@ -250,14 +283,15 @@ fn read_session(
     (
         Inspection {
             status,
-            state: Some(machine.current_state),
+            state: Some(standing.current_state.clone()),
+            state_title: template_state.and_then(|s| s.title.clone()),
             failure,
             finished_at,
             stopped_at,
             missing_piece,
         },
         Some(fields),
-        Some((events, stop)),
+        read(events),
     )
 }
 

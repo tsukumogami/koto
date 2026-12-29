@@ -228,6 +228,19 @@ to `0.9.x`).
 
 ### Added
 
+- **A template can give a state a readable title
+  ([koto#1485](https://github.com/tsukumogami/koto/issues/1485)).** A state's
+  optional `title`, at most 60 characters, is shown beside the state's name
+  and never in its place. `koto status`, `koto session list --state` and
+  `--steps`, and `koto session workflows --json` carry it as `state_title`,
+  `null` for a state without one, and a removed session's finished record
+  keeps it. In Claude Code's `/workflows` screen the title replaces the words
+  koto makes from the state's name; such an entry is at contract version 7 and
+  names each phase's state and title in `koto.phaseStates`. Titles are for
+  display only: transitions, gates, evidence and commands use the state's
+  name. A session already open keeps the template it was opened with and shows
+  none. koto 0.65.0 and earlier refuse a template with `title`. koto's own
+  templates don't use it yet.
 - **The change file says when a question changed
   ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
   question is raised, answered, withdrawn, settled, passed on or copied to

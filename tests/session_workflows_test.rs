@@ -352,6 +352,7 @@ fn a_workflow_reads_with_its_state_transitions_and_position() {
             "read",
             "unreadable",
             "current_state",
+            "state_title",
             "terminal",
             "finished_at",
             "transitions",
@@ -386,6 +387,7 @@ fn a_workflow_reads_with_its_state_transitions_and_position() {
             json!({
                 "from": e["payload"]["from"],
                 "to": e["payload"]["to"],
+                "state_title": null,
                 "at": e["timestamp"],
                 "kind": "ordinary",
             })
