@@ -1099,7 +1099,7 @@ to `0.9.x`).
   same answer can be given again; a typed reply has to be typed again if a later
   turn has started or 15 minutes have passed. The output of a person's recorded
   answer now has `settled_by` and `reading`, as an answer through a program already
-  had. The `--program` form is unchanged.
+  had.
 - **An unfinished last line no longer stops every later write to a session
   ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
   that was killed, or ran out of room, while it wrote an event could leave

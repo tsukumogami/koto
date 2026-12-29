@@ -2692,11 +2692,12 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
 
 /// Whether `answer`, a person's answer to `question` about to be written in
 /// `holder`, counts here though this host couldn't note that it checked it
-/// (`why`). It does when its signature reads verified here, the one other
-/// thing a read goes by ([`attest::person_verified`]); the refusal
-/// otherwise, since an answer that never counts would leave the question
-/// open while the same evidence can't be given again. It names no field:
-/// nothing is wrong with the command.
+/// (`why`). It does when its signature reads verified here: a read goes by
+/// the signature alone for a signed answer, and by the note only for an
+/// unsigned one ([`attest::person_verified`]). The refusal otherwise, since
+/// an answer that never counts would leave the question open while the same
+/// evidence can't be given again. It names no field: nothing is wrong with
+/// the command.
 fn counts_without_note(
     backend: &Backend,
     name: &str,
@@ -3162,7 +3163,8 @@ pub fn handle_program_answer(
     // 8. The marker, then the holder's lock; the need re-checked under
     // both. The note goes in before the answer is published, and a note
     // that fails publishes nothing: an unnoted program answer would never
-    // count here, and would stand in the way of the retry.
+    // count here, and would stand in the way of the retry. Unlike a person's
+    // answer in `handle_answer`, the note isn't read back.
     let marker =
         wait_question_markers(COMMAND, &[crate::decisions::questions::identity(&question)]);
     let holder_dir = backend.session_dir(&holder);
