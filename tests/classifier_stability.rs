@@ -1592,8 +1592,10 @@ fn a_held_record_keeps_its_time() {
     assert!(consulted <= time("instructions_delivered"));
 }
 
-#[test]
-fn a_trial_beside_a_finished_batch_is_still_paired() {
+/// A session in the batch state `plan`, whose one child has finished since the
+/// last tick. The next one completes the batch and goes on to `review`, with
+/// `verdict` on trial.
+fn at_a_finished_batch() -> Harness {
     let plan = r#"  plan:
     accepts:
       tasks: {type: tasks, required: true}
@@ -1637,15 +1639,18 @@ Finished.
     let tasks = r#"{"tasks": [{"name": "t1", "waits_on": []}]}"#;
     let out = next(&h, experimental(&h), Some(tasks));
     assert_eq!(state(&out), "plan", "{out}");
-    // The child finishes between two ticks of its parent, so the next one
-    // both completes the batch and stops at the question.
     let mut finish = h.koto();
     finish.args(["next", &format!("{WF}.t1"), "--no-cleanup"]);
     let finish = finish.args(["--with-data", r#"{"done": true}"#]);
     let out = finish.output().unwrap();
     assert!(out.status.success(), "{}", describe(&out));
     assert_eq!(state(&json_out(&out)), "finished");
+    h
+}
 
+#[test]
+fn a_trial_beside_a_finished_batch_is_still_paired() {
+    let h = at_a_finished_batch();
     let before = h.events().len();
     h.stub.push(proceed(0.95));
     let out = next(&h, experimental(&h), None);
@@ -2833,6 +2838,73 @@ fn a_held_trial_lock_costs_nothing_on_stable() {
     let h = harness(&tpl);
     run(&h);
     assert!(!h.trial_lock_path().exists(), "a stable run made the file");
+}
+
+/// A tick that starts in a batch state holds the lock on the session's log to
+/// its end, so also while a trial it comes to waits for the trial lock.
+#[cfg(unix)]
+#[test]
+fn a_batch_tick_goes_on_without_a_trial_whose_lock_is_held() {
+    let next_on = |h: &Harness, setting: &str| {
+        h.stub.push(proceed(0.95));
+        let mut cmd = h.koto_setting(setting);
+        cmd.args(["next", WF, "--no-cleanup"]);
+        cmd
+    };
+    let hold = |h: &Harness| try_lock(&h.trial_lock_path()).expect("nobody else has the lock");
+    let assert_no_trial = |h: &Harness| {
+        assert_eq!(h.stub.request_count(), 0);
+        assert!(h.consultations().is_empty(), "{:?}", h.consultations());
+        assert_eq!(h.events_of("batch_finalized").len(), 1);
+    };
+
+    // On `stable` a wait for the lock would outlast the test.
+    let h = at_a_finished_batch();
+    let _held = hold(&h);
+    let mut cmd = next_on(&h, "stable");
+    cmd.env(LIMIT, "600000");
+    let expected = json_out(&ends(cmd));
+    assert_eq!(state(&expected), "review", "{expected}");
+    assert_no_trial(&h);
+
+    // With koto's own limit, and only a bound for a tick that hangs.
+    let h = at_a_finished_batch();
+    let _held = hold(&h);
+    let mut cmd = next_on(&h, "experimental");
+    cmd.env_remove(LIMIT);
+    let started = Instant::now();
+    let out = ends(cmd);
+    let took = started.elapsed();
+    println!("the tick took {} ms", took.as_millis());
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(json_out(&out), expected);
+    assert!(took >= WAITED, "it took {} ms", took.as_millis());
+    assert_no_trial(&h);
+
+    // Without a holder the same tick records its trial.
+    let h = at_a_finished_batch();
+    let out = ends(next_on(&h, "experimental"));
+    assert_eq!(json_out(&out), expected);
+    assert_eq!(h.consultations().len(), 1);
+
+    // It holds the lock on the log while it waits, and asks once it has the
+    // trial lock. The test tries the log's lock only after the tick took it.
+    let h = at_a_finished_batch();
+    let held = hold(&h);
+    let mut cmd = next_on(&h, "experimental");
+    let mut child = cmd.stdout(Stdio::null()).spawn().unwrap();
+    let since = Instant::now();
+    // Not `states`, which can't read a line that is still being written.
+    while !h.raw_log().contains(r#""to":"review""#) {
+        assert!(since.elapsed() < HUNG, "the tick never came to `review`");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let log = try_lock(&h.state_path());
+    assert!(log.is_none(), "nothing holds the log's lock");
+    assert!(child.try_wait().unwrap().is_none(), "the tick waits");
+    drop(held);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(h.consultations().len(), 1);
 }
 
 /// `tpl` behind a state whose trial uses up its time waiting for the trial
