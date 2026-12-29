@@ -1029,8 +1029,9 @@ say; R87 to R93 only keep the sessions those rules depend on and ring the asker.
   session's answer, a settle, a withdrawal and a person's answer read as a remote session's are
   never returned, and a raiser's settle is never precedent in its own right. When the store no
   longer holds the question, because its raiser was removed, the element is the verified person
-  answer in effect on it by the same rule as while the raiser is there: a later `answered` person
-  answer to the same question that reads verified here and names it in its `basis` replaces it, and
+  answer in effect on it, leaving out an answer that was recorded in the raiser itself (R51), by
+  the same rule as while the raiser is there: a later `answered` person answer to the same
+  question that reads verified here and names it in its `basis` replaces it, and
   a reversal of the question stored in any session withdraws it. A citing entry of any other kind,
   or a person answer that reads as a remote session's, changes nothing. A reversal recorded in the
   raiser goes with the raiser. Retention keeps the session holding a replacing person answer that

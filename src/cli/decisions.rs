@@ -2644,7 +2644,10 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     }
     // Only an answer rings the raiser's wake: a settle or a withdrawal is
     // recorded by the raiser (or a session continuing it), which has
-    // nothing to be woken for.
+    // nothing to be woken for. An answer given in the anchor that asked
+    // rings that anchor too: every recorded answer rings, so a caller
+    // needs no rule of its own, and a wake that finds nothing new costs
+    // one read.
     if outcome == "answered" {
         ring_asker(backend, name);
     }

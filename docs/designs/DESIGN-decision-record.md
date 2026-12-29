@@ -169,7 +169,8 @@ Two reserved areas in each session, plus one held empty:
   included.
 - `koto/aimed/<target-session-id>/<id>`: every decision aimed at another session's decision: each
   `reverse`, each replacement whose `basis` names a reversal (R22's clearing path), and each
-  `answer` to another session's question (R50, R51), and each `readdress` that passes a question
+  `answer` to another session's question, or a person's to the session's own, given in the anchor
+  that asked or entered through a program (R50, R51), and each `readdress` that passes a question
   up (R55, R56), the raiser's own pass-ups included. The target is the original deciding session,
   addressed by its header `session_id`.
 - `koto/packs/`: reserved, guarded and empty, so a bulk listing format can be added later without
@@ -1207,7 +1208,8 @@ the entry in effect by `resolve` when the store holds the question, and otherwis
 `gone_question_answer`: the verified person answer in effect (`person_in_effect`), since a
 question gone with its raiser took its settles and withdrawals with it, unless a reversal of the
 question is still stored (`index.winner_of` on its identity) or another of its answers still
-readable names that answer in its `basis`. The element is kept when that entry is an `answered` answer by a
+readable names that answer in its `basis`. An answer recorded in the raiser itself is left out: it
+went with the raiser, and a copy of it doesn't count. The element is kept when that entry is an `answered` answer by a
 person decider that this host verifies, of the handle asked for, and either the session it was
 recorded in or the question's raiser (while the store holds it, matched by session id) is in the
 chain. The label is the question's while it is held, otherwise the copy on the answer; `--label`
@@ -1237,7 +1239,8 @@ and nothing then withdraws the answer. The session holding a replacing answer th
 is a keeper under the retention rules above, and a removal of it without `--force` is refused, so
 the replacement outlives the raiser unless that session is forced out. Once it is, nothing readable
 says the first answer was replaced, and it reads as in effect again: neither read can see what the
-store no longer holds.
+store no longer holds. A person's answer recorded in the raiser itself goes with the raiser, and a
+copy of it left elsewhere doesn't stand for the question.
 `show` reads such a question the way it did while the raiser was there, with reason
 `question_gone`, the one reason carried on an entry that counts: the answer precedent returns is
 `counted` and `governs`, and a verified person answer it replaced is `counted` and not `governs`.

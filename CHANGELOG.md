@@ -1074,8 +1074,10 @@ to `0.9.x`).
   other answers. A session's own answer is still refused there, and so is every
   `answered` answer whose `--in` names a workflow session that asked. When the
   anchor is removed, its answer goes with it: a copy left elsewhere doesn't
-  stand for the question. `koto decisions answer --help` says when `--in` may
-  name the asking session.
+  stand for the question. The message that keeps a session for a person's answer
+  to its own question no longer says that the answer was entered through a
+  program, not even when it was. `koto decisions answer --help` says when `--in`
+  may name the asking session.
 - **An unfinished last line no longer stops every later write to a session
   ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
   that was killed, or ran out of room, while it wrote an event could leave
