@@ -2042,7 +2042,8 @@ mod tests {
         };
         let b = body("cp", "000000000001", "judgment", session_decider("cp"), &[]);
         let bytes = serde_json::to_vec(&b).unwrap();
-        let read = |session: &str, header: Option<&str>| {
+        let absorbing = |session: &str, header: Option<&str>, absorbed: &[(&str, &str)]| {
+            let pair = |(name, id): &(&str, &str)| (name.to_string(), id.to_string());
             let listing = Listing {
                 found: vec![Found {
                     area: Area::Decisions,
@@ -2053,7 +2054,7 @@ mod tests {
             };
             let own = OwnIds {
                 header: header.map(str::to_string),
-                absorbed: Vec::new(),
+                absorbed: absorbed.iter().map(pair).collect(),
                 imported: None,
             };
             match read_listed_owned(session, listing, || own).remove(0) {
@@ -2061,12 +2062,25 @@ mod tests {
                 Entry::Unreadable { reason, .. } => Err(reason),
             }
         };
+        let read = |session: &str, header| absorbing(session, header, &[]);
         assert_eq!(read("cp", Some("cp-id")), Ok(()));
         assert_eq!(read("cp_r1", Some("cp-id")), Ok(()));
         let err = read("cp", Some("another-id")).unwrap_err();
         assert!(err.contains("session id isn't the session's"), "{err}");
         assert_eq!(read("cp", None), Ok(()));
         let err = read("cp_r1", None).unwrap_err();
+        assert!(err.contains("names another session"), "{err}");
+
+        // A session a replace took over counts by its id too, since it may
+        // have been moved aside before; its name alone makes nothing one's own.
+        for name in ["cp", "cp_r1"] {
+            let pair = [(name, "cp-id")];
+            assert_eq!(absorbing("cp_r1", Some("new-id"), &pair), Ok(()));
+            assert_eq!(absorbing("cp_r1", None, &pair), Ok(()));
+        }
+        let err = absorbing("cp_r1", Some("new-id"), &[("cp", "old-id")]).unwrap_err();
+        assert!(err.contains("session id isn't the session's"), "{err}");
+        let err = absorbing("cp_r1", None, &[("cp", "old-id")]).unwrap_err();
         assert!(err.contains("names another session"), "{err}");
     }
 

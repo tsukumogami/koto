@@ -1061,6 +1061,16 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A run moved aside and then replaced keeps its decisions
+  ([koto#1482](https://github.com/tsukumogami/koto/issues/1482)).** After
+  `koto init --replace-terminal` moved a run to another name and
+  `koto session replace` replaced it there, `koto decisions raised` and
+  `koto decisions history` no longer found its questions and answers,
+  `koto decisions list` showed its records as unreadable, and
+  `koto session cleanup` refused it because it couldn't read them. They now
+  read as before the replace, and the listings of open questions count them
+  again. Nothing stored changes, so a run already in this state reads right
+  too. A record of another session with the same name is still refused.
 - **A restarted session records the machine it was restarted on
   ([koto#1457](https://github.com/tsukumogami/koto/issues/1457)).** A session
   started by `koto session replace <name> --restart` recorded no machine name,

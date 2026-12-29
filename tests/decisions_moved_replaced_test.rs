@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use fleet_home::*;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const STRANGER: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -163,17 +164,22 @@ impl Desk {
         questions.map(of).collect()
     }
 
-    /// What the owner's listing at the anchor couldn't read. It is the one
-    /// that names it.
-    fn unread(&self) -> Vec<Value> {
+    /// The owner's listing at the anchor: the questions, and what it couldn't
+    /// read. It reads the records on its own, apart from [`Desk::open`].
+    fn owners(&self) -> (Vec<String>, Vec<Value>) {
         let args = ["decisions", "open", "--person", "owner", "--at"];
-        unread(&self.ok(&[&args[..], &[&self.anchor, "--format", "v1"]].concat())).clone()
+        let read = self.ok(&[&args[..], &[&self.anchor, "--format", "v1"]].concat());
+        let of = |i: &Value| i["identity"].as_str().unwrap().to_string();
+        let items = read["items"].as_array().unwrap().iter().map(of).collect();
+        (items, unread(&read).clone())
     }
 
-    /// [`Desk::open`], with nothing unread.
+    /// The open questions, which both listings agree on, with nothing unread.
     fn open_questions(&self) -> Vec<String> {
-        assert_eq!(self.unread(), Vec::<Value>::new());
-        self.open()
+        let (items, unread) = self.owners();
+        assert_eq!(unread, Vec::<Value>::new());
+        assert_eq!(items, self.open());
+        items
     }
 
     fn koto_area(&self, session: &str) -> PathBuf {
@@ -239,6 +245,47 @@ fn a_question_of_a_run_moved_aside_and_replaced_reads_as_before_the_replace() {
     }
 }
 
+/// `history` finds the content stored with a question at the successor too,
+/// after one move aside and after two.
+#[test]
+fn the_content_stored_with_a_question_is_found_at_the_successor() {
+    for backend in ["cloud", "local"] {
+        for moves in [1, 2] {
+            let desk = Desk::new(backend);
+            desk.init("w");
+            let options = json!([
+                {"label": "left", "description": "d", "reason": "r"},
+                {"label": "right", "description": "d", "reason": "r"},
+            ]);
+            let content = json!({
+                "context": "c", "problem": "p", "question": "which way?", "options": options,
+            });
+            let content = serde_json::to_vec(&content).unwrap();
+            let file = desk.home.ws.join("content.json");
+            std::fs::write(&file, &content).unwrap();
+            let packet = format!("packet=sha256:{}", hex::encode(Sha256::digest(&content)));
+            let to = format!("recipient=session:{}", desk.anchor);
+            let kind = ["--kind", "escalate", "--outcome", "escalated"];
+            let said = ["--subject", "question=which-way", "--subject", &to];
+            let text = ["--subject", "text=which way?", "--subject", &packet];
+            let asked = desk.record("w", &[&kind[..], &said, &text].concat());
+            let write = ["decisions", "content", "write", "w", id_of(&asked)];
+            desk.ok(&[&write[..], &["--file", file.to_str().unwrap()]].concat());
+            desk.answer("w", &asked, &desk.anchor, "left");
+            desk.finish("w");
+            let mut name = "w".to_string();
+            for _ in 0..moves {
+                desk.move_aside(&name);
+                name.push_str("_r1");
+            }
+            let before = desk.history(&asked);
+            assert_eq!(before["question"]["content_stored"], true, "{before}");
+            desk.replace(&name, &[]);
+            assert_eq!(desk.history(&asked), before, "{backend}, {moves}");
+        }
+    }
+}
+
 #[test]
 fn a_run_moved_aside_twice_and_replaced_keeps_its_decisions() {
     let desk = Desk::new("cloud");
@@ -254,30 +301,43 @@ fn a_run_moved_aside_twice_and_replaced_keeps_its_decisions() {
     assert_eq!(desk.listed_as("w_r1_r1", &judged), decided);
 }
 
-/// Under its own name, under another one, and replaced twice.
+/// Under the name it was moved to, under another one, and with a new log.
 #[test]
 fn a_decision_that_is_no_question_is_kept_too() {
-    for replaces in [
-        &[&[][..]][..],
-        &[&["--as", "next"]],
-        &[&["--restart"]],
-        &[&[], &[]],
+    for (extra, name) in [
+        (&[][..], "w_r1"),
+        (&["--as", "next"], "next"),
+        (&["--restart"], "w_r1"),
     ] {
         let desk = Desk::new("cloud");
         let (asked, judged) = moved(&desk);
         let before = desk.listed_as("w_r1", &judged);
-        let mut name = "w_r1";
-        for extra in replaces {
-            desk.replace(name, extra);
-            name = match extra {
-                ["--as", new] => new,
-                _ => name,
-            };
-        }
-        let after = desk.listed_as(name, &judged);
-        assert_eq!(after, before, "{replaces:?}");
+        desk.replace("w_r1", extra);
+        assert_eq!(desk.listed_as(name, &judged), before, "{extra:?}");
         settled(&desk, name, &asked);
     }
+}
+
+/// The successor can be replaced and moved aside again, since nothing it
+/// holds is unreadable. It holds no question: an answered one refuses both,
+/// moved aside or not.
+#[test]
+fn a_run_moved_aside_and_replaced_can_be_replaced_and_moved_aside_again() {
+    let desk = Desk::new("cloud");
+    desk.init("w");
+    let judged = desk.judge("w");
+    desk.finish("w");
+    desk.move_aside("w");
+    let before = desk.listed("w_r1");
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0]["id"], id_of(&judged));
+
+    desk.replace("w_r1", &[]);
+    assert_eq!(desk.listed("w_r1"), before);
+    desk.replace("w_r1", &[]);
+    assert_eq!(desk.listed("w_r1"), before);
+    desk.move_aside("w_r1");
+    assert_eq!(desk.listed("w_r1_r1"), before);
 }
 
 /// The run closed a question another run had asked it. The close counts as it
@@ -361,7 +421,8 @@ fn an_entry_of_another_session_with_the_same_name_stays_refused() {
                 out.stdout
             );
             assert_eq!(desk.open(), [theirs.as_str()], "{what}");
-            let named = desk.unread();
+            let (items, named) = desk.owners();
+            assert_eq!(items, [theirs.as_str()], "{what}");
             assert_eq!(named.len(), 1, "{what}: {named:?}");
             let part = named[0]["part"].as_str().unwrap();
             assert!(part.contains("000000000777"), "{what}: {named:?}");
@@ -407,5 +468,12 @@ fn an_import_moved_aside_and_replaced_keeps_what_it_brought_and_what_it_asked() 
 
     desk.replace("w_r1", &[]);
     settled(&desk, "w_r1", &asked);
-    assert_eq!(desk.listed("w_r1"), before);
+    // The successor lists the answer it was given beside them.
+    let (answers, after): (Vec<Value>, Vec<Value>) = desk
+        .listed("w_r1")
+        .into_iter()
+        .partition(|d| d["decision"]["kind"] == "answer");
+    assert_eq!(after, before);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert_eq!(answers[0]["counted"], true, "{answers:?}");
 }
