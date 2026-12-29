@@ -170,9 +170,9 @@ Two reserved areas in each session, plus one held empty:
 - `koto/aimed/<target-session-id>/<id>`: every decision aimed at another session's decision: each
   `reverse`, each replacement whose `basis` names a reversal (R22's clearing path), and each
   `answer` to another session's question, or a person's to the session's own, given in the anchor
-  that asked or entered through a program (R50, R51), and each `readdress` that passes a question
-  up (R55, R56), the raiser's own pass-ups included. The target is the original deciding session,
-  addressed by its header `session_id`.
+  that asked or entered through a program (R50, R51), the raiser's own settle or withdrawal, and
+  each `readdress` that passes a question up (R55, R56), the raiser's own pass-ups included. The
+  target is the original deciding session, addressed by its header `session_id`.
 - `koto/packs/`: reserved, guarded and empty, so a bulk listing format can be added later without
   moving a key.
 
@@ -1328,10 +1328,10 @@ the command (`CLAUDE_CODE_SESSION_ID`, R47). When the answering koto session's r
 holds the harness session koto last saw driving it (written when the session was created, and on
 any later command run with a different driver), the two must agree. For an answer in the anchor
 that asked, the question is which conversation the anchor was opened for, and the anchor's log says
-that. The recorded driver says which harness session koto last saw at work there, and there is none
-when the start hook opened the anchor. So the log takes its place: it has to name the harness
-session as one the anchor was opened for (`anchor::opened_for`), and the rest of the check runs
-unchanged. koto then looks one directory
+that. The recorded driver says which harness session koto last saw at work there, and an anchor the
+start hook opened has none until a later command records one. So the log takes its place: it has to
+name the harness session as one the anchor was opened for (`anchor::opened_for`), and the rest of
+the check runs unchanged. koto then looks one directory
 below `.claude/projects/` in the effective user's home, read from the account database
 (`getpwuid_r` on the effective uid) and never from `$HOME`, for exactly one regular
 `<harness>.jsonl` that isn't itself a symbolic link, and requires the record's canonical path to

@@ -2236,9 +2236,9 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // it saw one: the command's own must be the same. In the asking anchor
     // the question is which conversation the anchor was opened for, and its
     // log says that. The recorded driver says which harness session koto
-    // last saw at work there, and there is none when the start hook opened
-    // the anchor. So the log takes its place there ([`check_opened_for`]);
-    // the rest of the check runs unchanged.
+    // last saw at work there, and an anchor the start hook opened has none
+    // until a later command records one. So the log takes its place there
+    // ([`check_opened_for`]); the rest of the check runs unchanged.
     let recorded_driver = || {
         let read = || crate::telemetry::sidecar::read(&backend.session_dir(&answerer));
         (!in_the_asker).then(read).flatten().and_then(|s| s.driver)
