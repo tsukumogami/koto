@@ -2691,7 +2691,7 @@ pub fn list_rows(
             if with_state {
                 let id = row["id"].as_str().unwrap_or_default().to_string();
                 if remote_only(&id) {
-                    for key in ["state", "status", "failure", "finished_at"] {
+                    for key in ["state", "state_title", "status", "failure", "finished_at"] {
                         row[key] = serde_json::Value::Null;
                     }
                 } else {
@@ -2706,6 +2706,7 @@ pub fn list_rows(
                         inspect(&base, &id, &mut cache)
                     };
                     row["state"] = serde_json::json!(seen.state);
+                    row["state_title"] = serde_json::json!(seen.state_title);
                     row["status"] = serde_json::json!(seen.status);
                     row["failure"] = serde_json::json!(seen.failure);
                     row["finished_at"] = serde_json::json!(seen.finished_at);

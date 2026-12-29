@@ -576,7 +576,7 @@ fn step_entries(r: &Value) -> Vec<(String, String)> {
         .iter()
         .map(|e| {
             let keys: Vec<&String> = e.as_object().unwrap().keys().collect();
-            assert_eq!(keys, vec!["entered_at", "state"], "{e}");
+            assert_eq!(keys, vec!["entered_at", "state", "state_title"], "{e}");
             (
                 e["state"].as_str().unwrap().to_string(),
                 e["entered_at"].as_str().unwrap().to_string(),

@@ -2207,6 +2207,7 @@ mod tests {
             session_id: Some("id-1".to_string()),
             execution_dir: None,
             state: "done".to_string(),
+            state_title: None,
             status: finished::STATUS_TERMINAL.to_string(),
             failure: false,
             result: None,

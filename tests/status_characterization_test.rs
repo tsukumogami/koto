@@ -137,6 +137,7 @@ fn mid_run_status_json_is_pinned_exactly() {
     let expected = serde_json::json!({
         "name": "wf",
         "current_state": "gather",
+        "state_title": null,
         "template_path": "<template_path>",
         "template_hash": hash,
         "is_terminal": false,
@@ -212,6 +213,7 @@ fn terminal_status_json_is_pinned_exactly() {
     let expected = serde_json::json!({
         "name": "wf",
         "current_state": "done",
+        "state_title": null,
         "template_path": "<template_path>",
         "template_hash": hash,
         "is_terminal": true,
@@ -301,6 +303,7 @@ fn a_current_state_missing_from_the_template_answers_minimally() {
     let expected = serde_json::json!({
         "name": "wf",
         "current_state": "ghost",
+        "state_title": null,
         "template_path": "<template_path>",
         "template_hash": hash,
         "is_terminal": false,

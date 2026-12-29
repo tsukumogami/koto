@@ -674,8 +674,10 @@ koto status <name>
 **Output (JSON):**
 
 ```json
-{"name":"my-workflow","current_state":"assess","template_path":".koto/plan.template.json","template_hash":"a1b2c3...","is_terminal":false}
+{"name":"my-workflow","current_state":"assess","state_title":"Assess the request","template_path":".koto/plan.template.json","template_hash":"a1b2c3...","is_terminal":false}
 ```
+
+`state_title` is the readable name the session's template gives `current_state`, and `null` when it gives none. It's for display: every command takes the state's name. The other reads that carry `state_title` ([session list](#session-list) and [session workflows](#session-workflows)) follow the same rule. Titles come from the template the session was opened with, so a session opened before its template gained titles shows `null`.
 
 When `is_terminal` is `false`, the response also carries the current state's `directive`, `details`, and `expects` -- the same content `koto next` would show for that state, substituted through the identical pipeline so the text matches byte-for-byte. This is the retrieval to reach for when an agent has lost track of a state's instructions: it always returns them in full, independent of whatever delivery state `koto next` is tracking (see the `--full` note above), and calling it appends nothing and records no delivery. `directive`/`details`/`expects` are absent together when `is_terminal` is `true`; `details` is also absent on its own when the current state declares no details content.
 
@@ -704,10 +706,10 @@ It still carries the `directive` and `expects` of the state it was cancelled in,
 **A session koto removed.** koto removes a lone session at its success terminal (unless the tick passed `--no-cleanup`), and a replace of a released parent (`koto init --attach-live --replace-terminal`) removes its kept terminal children. Before either removal it writes a finished record, so `koto status` on that name still answers, exit 0:
 
 ```json
-{"name":"deploy","current_state":"done","is_terminal":true,"result":{"status":"success","summary":"completed at done"},"removed":true,"finished_at":"2026-10-11T23:44:36.123Z","session_id":"<session-id>","execution_dir":"/work/project"}
+{"name":"deploy","current_state":"done","state_title":null,"is_terminal":true,"result":{"status":"success","summary":"completed at done"},"removed":true,"finished_at":"2026-10-11T23:44:36.123Z","session_id":"<session-id>","execution_dir":"/work/project"}
 ```
 
-`current_state`, `is_terminal` and `result` mean what they mean for a kept terminal session, so the same run kept with `--no-cleanup` answers the same three. The answer isn't a superset of a kept session's, though: with no session left to read, it has no `template_path`, `template_hash`, `batch` or `leg`. A child that had been cancelled before its parent removed it answers with its cancel state, a null `result` and `"status": "cancelled"`. A child another run replaced keeps `replaced_by` in its record and answers with it, so the name still says where the work went; the field is absent from records written before it existed, and from every record of a run that wasn't replaced. A result too large for the record (over 64 KiB) keeps its `status` and `summary`, and the answer carries `"result_truncated": true`. A session removed by a person (`koto session cleanup`, `koto cancel --cleanup`) leaves no record. When those verbs remove a session, they also delete a record a crash left beside it, written just before a removal that never happened. A session whose removal failed keeps no record either, since koto deletes it again. So a name that never existed, a name a person removed, and a name whose record was pruned all answer `not found`, exit 2. Creating a session under the name deletes its record. The record keeps the session's whole result, including any payload its terminal state's result map carries, in a file only the user can read (mode 0600), until the name is reused or `koto session prune` removes it.
+`current_state`, `state_title`, `is_terminal` and `result` mean what they mean for a kept terminal session, so the same run kept with `--no-cleanup` answers the same four. The record keeps the title, so it's still there once the template is gone; a record an older koto wrote has none, and `state_title` is `null`. The answer isn't a superset of a kept session's, though: with no session left to read, it has no `template_path`, `template_hash`, `batch` or `leg`. A child that had been cancelled before its parent removed it answers with its cancel state, a null `result` and `"status": "cancelled"`. A child another run replaced keeps `replaced_by` in its record and answers with it, so the name still says where the work went; the field is absent from records written before it existed, and from every record of a run that wasn't replaced. A result too large for the record (over 64 KiB) keeps its `status` and `summary`, and the answer carries `"result_truncated": true`. A session removed by a person (`koto session cleanup`, `koto cancel --cleanup`) leaves no record. When those verbs remove a session, they also delete a record a crash left beside it, written just before a removal that never happened. A session whose removal failed keeps no record either, since koto deletes it again. So a name that never existed, a name a person removed, and a name whose record was pruned all answer `not found`, exit 2. Creating a session under the name deletes its record. The record keeps the session's whole result, including any payload its terminal state's result map carries, in a file only the user can read (mode 0600), until the name is reused or `koto session prune` removes it.
 
 ### wait
 
@@ -879,7 +881,7 @@ A row for a session koto keeps for its own bookkeeping also carries `kind`: `anc
 A session on this machine whose directory or header can't be read has no row. Each one gets a line on stderr, `warning: the directory of session <name> can't be read, so it isn't listed` (or `the header of`), and the rest are still listed. `koto workflows` warns the same way. Under the cloud backend, one that has a copy in the bucket is listed from there, with no line.
 
 **Optional flags:**
-- `--state` -- Add where each session stands: `state` (the current state's name), `status` (`running`, `terminal`, `cancelled` or `unreadable`), `failure` (`true` for a terminal declared `failure: true`) and `finished_at` (the time of the last event in its log, which for a finished session is when it finished). This reads every session's log, where the plain listing reads only headers. A session is `cancelled` when its log records a cancellation that no later transition or rewind follows, and `unreadable` when its log or template can't be read; `state` is `null` for an unreadable session. All four are `null` on a remote-only placeholder row.
+- `--state` -- Add where each session stands: `state` (the current state's name), `state_title` (the readable name its template gives that state, or `null`), `status` (`running`, `terminal`, `cancelled` or `unreadable`), `failure` (`true` for a terminal declared `failure: true`) and `finished_at` (the time of the last event in its log, which for a finished session is when it finished). This reads every session's log, where the plain listing reads only headers. A session is `cancelled` when its log records a cancellation that no later transition or rewind follows, and `unreadable` when its log or template can't be read; `state` is `null` for an unreadable session. All four are `null` on a remote-only placeholder row.
 - `--execution-dir <dir>` -- List only the sessions whose execution directory is `<dir>` or lies under it, compared by whole path components: `/work/a` matches `/work/a` and `/work/a/b`, not `/work/ab`. `<dir>` is resolved (symlinks included) when it exists on this machine and compared as given otherwise, and a trailing slash makes no difference; `/` matches every session that records an execution directory, and a session that records none matches no filter. Implies `--state`, and the output becomes an object:
 
 ```json
@@ -894,6 +896,7 @@ A session on this machine whose directory or header can't be read has no row. Ea
       "execution_dir": "/work/repo",
       "session_id": "<session-id>",
       "state": "done",
+      "state_title": null,
       "status": "terminal",
       "failure": false,
       "finished_at": "2026-10-11T23:50:02.410Z"
@@ -910,14 +913,14 @@ A session on this machine whose directory or header can't be read has no row. Ea
 "steps": {
   "complete": true,
   "entries": [
-    {"state": "plan", "entered_at": "2026-12-13T14:00:01.123Z"},
-    {"state": "implement", "entered_at": "2026-12-13T14:05:40.002Z"},
-    {"state": "plan", "entered_at": "2026-12-13T14:20:11.917Z"}
+    {"state": "plan", "state_title": "Write the plan", "entered_at": "2026-12-13T14:00:01.123Z"},
+    {"state": "implement", "state_title": null, "entered_at": "2026-12-13T14:05:40.002Z"},
+    {"state": "plan", "state_title": "Write the plan", "entered_at": "2026-12-13T14:20:11.917Z"}
   ]
 }
 ```
 
-Each `transitioned`, `directed_transition` and `rewound` event in the log is one entry: the initial state through the transition `koto init` writes, and a state entered again by a loop or a rewind once more each time. `entered_at` is that event's timestamp as the log records it, the same form as `finished_at`; evidence, context writes and gate checks never add an entry or move a time. On a readable session the last entry is the row's `state`.
+Each `transitioned`, `directed_transition` and `rewound` event in the log is one entry: the initial state through the transition `koto init` writes, and a state entered again by a loop or a rewind once more each time. `entered_at` is that event's timestamp as the log records it, the same form as `finished_at`; evidence, context writes and gate checks never add an entry or move a time. On a readable session the last entry is the row's `state`. `state_title` is the title the session's template gives that state; it's `null` when the template gives none, no longer has the state, or can't be read.
 
 `complete` is `false` when part of the log can't be read, with `reason` naming where the read stopped, and `entries` holds what was read before it, which may be nothing: `truncated_tail` for a final line cut short (the row is still read, as `--state` always has), `malformed_event` for a line before the last that isn't an event, and `sequence_gap` for an event out of sequence (both of which leave the row `unreadable`, as before). A session whose log can't be read at all is `unreadable` with `"steps": {"complete": false, "reason": "unreadable", "entries": []}`. `reason` is absent when `complete` is `true`.
 
@@ -1364,14 +1367,15 @@ The read starts at the anchor `koto session anchor open` made for `<id>` (`ancho
  "current": "deploy",
  "workflows": [{"name": "deploy", "session_id": "5a1c0f6e-...", "anchor": "anchor-1f3c",
                 "first_held_at": "2026-11-30T09:12:00Z", "read": "ok", "unreadable": [],
-                "current_state": "verify", "terminal": false, "finished_at": null,
-                "transitions": [{"from": null, "to": "plan", "at": "2026-11-30T09:12:00.120Z", "kind": "ordinary"},
-                                {"from": "plan", "to": "verify", "at": "2026-11-30T09:20:41.003Z", "kind": "ordinary"}],
+                "current_state": "verify", "state_title": "Verify the deploy", "terminal": false, "finished_at": null,
+                "transitions": [{"from": null, "to": "plan", "at": "2026-11-30T09:12:00.120Z", "kind": "ordinary", "state_title": null},
+                                {"from": "plan", "to": "verify", "at": "2026-11-30T09:20:41.003Z", "kind": "ordinary", "state_title": "Verify the deploy"}],
                 "position": {"state": "with_total", "n": 2, "m": 5}}]}
 ```
 
 - `store` says what the read listed and read. It's `local` on the local backend, the sessions directory on this host. Under the cloud backend it's `bucket`: anchors, holds, links and logs come from the bucket itself, under the workspace prefix of the directory the command runs in, so workflows another host ticked show as the bucket has them. A program that links the reader crate and reads the cloud backend's local copy gets `local_mirror`, which can trail the bucket. On either backend the template and a removed workflow's finished record are this host's own files.
-- `transitions` is every state change the workflow's log holds, in order, with `at` exactly as the log records it. `kind` is `ordinary` (the initial entry, an evidence or gate transition, a skip), `directed` (`koto next --to`) or `rewind` (`koto rewind`).
+- `transitions` is every state change the workflow's log holds, in order, with `at` exactly as the log records it. `kind` is `ordinary` (the initial entry, an evidence or gate transition, a skip), `directed` (`koto next --to`) or `rewind` (`koto rewind`). `state_title` is the title the workflow's template gives `to`.
+- `state_title` on the workflow is the title of `current_state`. Both are `null` when the template gives none or can't be read. A removed workflow's comes from its finished record.
 - `position` is `with_total` when the template is one fixed path from its initial state to a single terminal and the workflow is on it: state `n` of `m`. Otherwise it's `without_total`, with `n` the number of states on the route the workflow took (a rewind cuts the route back), or `unknown`, with both null, when the template or the log can't be read.
 - `read` is `ok`, `partial` when something couldn't be read (`unreadable` names it: `template`, `log` or `link`), or `removed` when the workflow's state file is gone and only the anchor's pointer is left. A partial entry carries whatever still read: with only the template missing, its state and transitions are there and its position is `unknown`.
 - The template is read only from koto's template cache, the one `koto init` compiles into, or from the session's own copy under its content hash, which an inline or imported session keeps. A log that records a template path anywhere else, or one with `..` in it, gets `template` unreadable; that path is never opened and never printed.

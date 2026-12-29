@@ -519,6 +519,8 @@ pub struct FinishedRecord {
     pub session_id: Option<String>,
     /// The state it was in when it was removed.
     pub state: String,
+    /// That state's title, when the record kept one.
+    pub state_title: Option<String>,
     pub finished_at: String,
 }
 
@@ -791,6 +793,10 @@ pub struct WorkflowEntry {
     /// For a removed workflow, the state its finished record kept, when
     /// that record names the session the pointer held.
     pub current_state: Option<String>,
+    /// The title the workflow's template gives `current_state`, or for a
+    /// removed workflow the one its finished record kept. Null when there is
+    /// none or the template can't be read.
+    pub state_title: Option<String>,
     pub terminal: Option<bool>,
     /// When a removed workflow finished, from the finished record koto
     /// keeps of it, when that record names the session the pointer held.
@@ -859,6 +865,7 @@ impl WorkflowEntry {
             read: ReadState::Ok,
             unreadable: Vec::new(),
             current_state: None,
+            state_title: None,
             terminal: None,
             finished_at: None,
             transitions: None,
@@ -1197,6 +1204,7 @@ fn workflow_entry(
         read: ReadState::Ok,
         unreadable: Vec::new(),
         current_state: None,
+        state_title: None,
         terminal: None,
         finished_at: None,
         transitions: None,
@@ -1205,7 +1213,7 @@ fn workflow_entry(
     match log {
         Err(_) => unreadable.push(Part::Log),
         Ok(log) => {
-            let moves = workflow_view::transitions(&log.events);
+            let mut moves = workflow_view::transitions(&log.events);
             let current = workflow_view::current_state(&moves).map(str::to_string);
             let template =
                 template_path(&log.events).and_then(|path| src.template(name, path, budget).ok());
@@ -1217,6 +1225,13 @@ fn workflow_entry(
                 _ => None,
             };
             entry.position = workflow_view::position(template.as_ref(), &moves);
+            if let Some(t) = &template {
+                let title = |state: &str| t.state_title(state).map(str::to_string);
+                for m in &mut moves {
+                    m.state_title = title(&m.to);
+                }
+                entry.state_title = current.as_deref().and_then(title);
+            }
             // A pointer written for an earlier session of this name: the
             // workflow was removed and created again since, so its first
             // hold is its own creation, after everything held before it.
@@ -1271,6 +1286,7 @@ fn removed(
         read: ReadState::Removed,
         unreadable: Vec::new(),
         current_state: record.map(|r| r.state.clone()),
+        state_title: record.and_then(|r| r.state_title.clone()),
         terminal: record.map(|_| true),
         finished_at: record.map(|r| r.finished_at.clone()),
         transitions: None,
@@ -1509,6 +1525,7 @@ mod tests {
             name: name.into(),
             session_id: Some(session_id.into()),
             state: state.into(),
+            state_title: None,
             finished_at: "2026-12-01T10:30:00.002Z".into(),
         }
     }
@@ -1518,6 +1535,7 @@ mod tests {
             terminal,
             failure: false,
             targets: target.into_iter().map(String::from).collect(),
+            title: None,
         };
         PathTemplate {
             initial_state: "a".into(),
@@ -2500,6 +2518,7 @@ mod tests {
                     "read",
                     "unreadable",
                     "current_state",
+                    "state_title",
                     "terminal",
                     "finished_at",
                     "transitions",
