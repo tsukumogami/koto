@@ -2479,19 +2479,19 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
     // published: a line naming no stored answer reads as nothing, while an
-    // answer published without its line would read remote here for good.
+    // answer published without its line would read remote here for good. So
+    // an answer whose note fails is refused, unless its signature counts.
     let session_dir = backend.session_dir(&answerer);
     let written_by = crate::decisions::route::writer_anchor(backend, &answerer);
-    let mut note_error: Option<std::io::Error> = None;
     let mut note = |body: &DecisionBody| -> Result<(), DecisionError> {
-        if body.prompt.is_some() {
-            note_error = koto_home
-                .as_deref()
-                .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
-                .and_then(|home| prompt::note_verified_here(home, &session_dir, &answerer, body))
-                .err();
+        if body.prompt.is_none() {
+            return Ok(());
         }
-        Ok(())
+        koto_home
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
+            .and_then(|home| prompt::note_verified_here(home, &session_dir, &answerer, body))
+            .or_else(|why| counts_without_note(backend, name, &question, &answerer, body, &why))
     };
     // The machine key that signs a person's answer the prompt check passed.
     // With none, the answer goes unsigned and says why; every other machine
@@ -2620,28 +2620,27 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             written_by: Some(written_by.clone()),
         })
     };
-    let written = store::write_in_with(
+    let written = match store::write_in_with(
         backend,
         &answerer,
         &Area::Aimed(target.id.clone()),
         build,
         &mut note,
-    )
-    .unwrap_or_else(|e| {
-        drop(marker.take());
-        refuse(COMMAND, &e)
-    });
+    ) {
+        Ok(written) => written,
+        Err(e) => {
+            // The refusal ends the process, so nothing is dropped after it.
+            drop(marker.take());
+            drop(typed_marker);
+            drop(need_marker);
+            refuse(COMMAND, &e)
+        }
+    };
     if let Some(m) = marker.take() {
         m.keep();
     }
     drop(typed_marker);
     drop(need_marker);
-    if let Some(e) = note_error {
-        eprintln!(
-            "warning: the answer is recorded, but this host couldn't note that it checked \
-             the prompt, so it reads as a remote session's answer here: {e}"
-        );
-    }
     // Only an answer rings the raiser's wake: a settle or a withdrawal is
     // recorded by the raiser (or a session continuing it), which has
     // nothing to be woken for. An answer given in the anchor that asked
@@ -2659,8 +2658,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         "status": "in-effect",
         "question": crate::decisions::questions::identity(&question),
     });
+    // A person's answer says how it reads here, as the program route's
+    // output does, so the caller needn't read it back.
+    if written.prompt.is_some() {
+        let index = answer_index(backend, name, &question, &answerer, &written.basis);
+        attest::add_settled(&mut out, &index, backend, &written);
+    }
     // A settle by option says which option and meaning it recorded, as the
-    // program route's output does; every other answer's shape is unchanged.
+    // program route's output does.
     if outcome == "settled" {
         for field in ["option", "meaning"] {
             if let Some(v) = written.subject.get(field) {
@@ -2671,6 +2676,41 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     out["decision"] = serde_json::to_value(&written)?;
     super::write_contract::emit_value(&out);
     Ok(())
+}
+
+/// Whether `answer`, a person's answer to `question` about to be written in
+/// `holder`, counts here though this host couldn't note that it checked it
+/// (`why`). It does when its signature reads verified here, the one other
+/// thing a read goes by ([`attest::person_verified`]); the refusal
+/// otherwise, since an answer that never counts would leave the question
+/// open while the same evidence can't be given again. It names no field:
+/// nothing is wrong with the command.
+fn counts_without_note(
+    backend: &Backend,
+    name: &str,
+    question: &DecisionBody,
+    holder: &str,
+    answer: &DecisionBody,
+    why: &std::io::Error,
+) -> Result<(), DecisionError> {
+    use crate::decisions::questions;
+    if attest::verdict(backend, answer, Some(question)).verified() {
+        return Ok(());
+    }
+    // A person's answer is also taken on a question that is closed.
+    let index = answer_index(backend, name, question, holder, &answer.basis);
+    let still = if questions::is_open(&index, &questions::Runs::new(backend), question) {
+        " and the question is still open"
+    } else {
+        ""
+    };
+    Err(DecisionError::new(
+        "decision_write_failed",
+        format!(
+            "koto couldn't confirm on this host that it checked the person's answer, so nothing \
+             was written{still}: {why}"
+        ),
+    ))
 }
 
 /// `labels`, quoted, for a refusal's message. A character a reader can't

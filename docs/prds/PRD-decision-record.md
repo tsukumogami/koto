@@ -593,8 +593,9 @@ to an id-shaped value, and both say so.
   isn't an `escalate`, has an untyped recipient or doesn't read `in-effect` (a reversed question
   takes no answer), an `answered` answer given in the asking session itself, unless that session is
   an anchor and the answer is a person's (R51), a person's answer that
-  fails R62 to R67, and an entry R76 refuses; each refusal writes nothing and exits 2, except
-  R76's `replacement_unreadable`, which exits 3. An answer is never reversed: a `reverse` aimed
+  fails R62 to R67 or that koto can't confirm it checked (R68), and an entry R76 refuses; each
+  refusal writes nothing and exits 2, except R68's `decision_write_failed` and R76's
+  `replacement_unreadable`, which exit 3. An answer is never reversed: a `reverse` aimed
   at one is refused and recorded as `refused` (R18).
   `koto decisions record` doesn't take the `answer` kind; `koto decisions answer` records it.
 - **R51.** An answer is recorded in the session it is given in, beside the reversals that session
@@ -737,7 +738,10 @@ to an id-shaped value, and both say so.
   prints the stored body, whose mark is not the reading. Reading never opens the harness record, so
   a record removed later doesn't change the reading. `koto session import` carries the decision
   areas and the content area, every body the source recorded itself byte for byte, and the copy
-  reads a carried body as its own.
+  reads a carried body as its own. When koto can't confirm on the answering host that it checked
+  the answer, so that the answer wouldn't count there, it records nothing and refuses with
+  `decision_write_failed` and the reason. The same evidence can then be given again while it
+  still passes the checks. An answer it records comes back with its `settled_by` and its reading.
 - **R69.** An `escalate` may carry `packet=sha256:<64 lowercase hex digits>`, the hash of the
   question's content. `koto decisions content write <session> <id> --file <path>` stores that
   content once under the asking session's `koto/packets/<id>`: at most 16 KiB, refused when its
