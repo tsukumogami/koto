@@ -120,7 +120,7 @@ states:
 - Write it the way a step list does: "Run the tests", not "Running the tests". The same words stand in a header while the state is current and in a list once it's over, and there is no second wording for a finished state.
 - It's for display only. Transitions, gates, evidence and every `koto` command use the state's name, and a title there is not recognized.
 - koto gives it out as `state_title`, always beside the state's name: in `koto status`, `koto session list --state` and `--steps`, and `koto session workflows --json`. The value is `null` for a state without a title. In Claude Code's `/workflows` screen the title replaces the words koto makes from the state's name.
-- The compiler refuses a title that is empty, longer than 60 characters, or holds a line break or a character a reader can't see (control, bidirectional and zero-width characters), and names the state. Quote a title that holds a colon followed by a space, as YAML requires.
+- The compiler refuses a title that is empty, longer than 60 characters, or holds a line break, a tab or a character a reader can't see (such as a control, bidirectional, zero-width or blank filler character), and names the state. Quote a title that holds a colon followed by a space, as YAML requires, or a space followed by `#`: without quotes YAML reads the rest as a comment, so `title: Fix it #12` compiles as "Fix it" and nothing warns you.
 - `{{VAR}}` in a title is not substituted; it shows as written.
 - A running session keeps the template it was opened with, so titles added to a template show only in sessions opened afterwards.
 - koto 0.65.0 and earlier refuse a template with `title`. Add titles once every machine that compiles the template has a later koto.

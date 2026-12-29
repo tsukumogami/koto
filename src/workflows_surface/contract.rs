@@ -23,6 +23,11 @@ use serde::Serialize;
 /// Contract version of the koto-namespaced projection block. The shape
 /// fixture pins this; later features that add fields bump it.
 ///
+/// It goes with [`TITLED_CONTRACT_VERSION`], which has taken 7. The next field
+/// takes 8 or later for both kinds of entry: 7 here would claim a
+/// `phaseStates` the entry lacks, and a bump of this one alone would leave an
+/// entry with titles at 7.
+///
 /// Version 2 adds the additive `phases` and `workflowProgress`
 /// fields and wrote a gate-blocked session's top-level `status` as `blocked`;
 /// version 5 replaces that word (see below). Version 1's fields remain a valid

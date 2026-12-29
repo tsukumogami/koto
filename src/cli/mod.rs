@@ -793,8 +793,8 @@ pub enum SessionCommand {
     /// List all sessions as JSON
     ///
     /// Each row carries the session's execution directory and session id.
-    /// `--state` adds where each session stands (`state`, `status`,
-    /// `failure`, `finished_at`), which reads every session's log.
+    /// `--state` adds where each session stands (`state`, `state_title`,
+    /// `status`, `failure`, `finished_at`), which reads every session's log.
     List {
         /// Only sessions whose execution directory is this directory or lies
         /// under it, compared by whole path components. Implies `--state`,

@@ -2,8 +2,9 @@
 //! outputs that hand them out beside the state's name.
 //!
 //! Every case drives the built `koto` in a scratch home. A state without a
-//! title reads `state_title: null` in every output, so a program tells it
-//! from an older koto, whose output has no such field.
+//! title reads `state_title: null` in `koto status`, `koto session list` and
+//! `koto session workflows`, so a program tells it from an older koto, whose
+//! output has no such field.
 
 #![cfg(unix)]
 
@@ -322,10 +323,72 @@ fn a_bad_title_is_refused_at_compile_naming_the_state() {
     }
 }
 
+/// Compile [`TITLED`] with `title: <yaml>`, which must be refused with
+/// `wants` in the message, beside the state's name. Returns what is wrong.
+fn not_refused(yaml: &str, wants: &str) -> Option<String> {
+    let (_env, out) = compile_with(yaml);
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    let refused = !out.status.success() && text.contains(wants) && text.contains("collect");
+    (!refused).then(|| format!("title: {yaml} wants {wants:?}, got {}", text.trim()))
+}
+
+#[test]
+fn a_character_that_draws_nothing_is_refused_alone_and_inside_a_word() {
+    let unseen = [
+        0x00AD, 0x034F, 0x115F, 0x1160, 0x180E, 0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,
+        0x2800, 0x3164, 0xFFA0, 0xFFF9, 0xFFFA, 0xFFFB,
+    ];
+    let wrong: Vec<String> = unseen
+        .iter()
+        .flat_map(|c| {
+            let wants = format!("U+{c:04X}, which a reader can't see");
+            [
+                not_refused(&format!(r#""\u{c:04X}""#), &wants),
+                not_refused(&format!(r#""re\u{c:04X}port""#), &wants),
+            ]
+        })
+        .flatten()
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_tab_and_a_line_break_inside_a_title_are_refused() {
+    let wrong: Vec<String> = [
+        (r#""two\twords""#, "U+0009, which a reader can't see"),
+        (r#""two\nlines""#, "U+000A, a line break"),
+    ]
+    .iter()
+    .filter_map(|(yaml, wants)| not_refused(yaml, wants))
+    .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Emoji are written with variation selectors, so a title may hold them, but
+/// one that holds nothing else shows nothing.
+#[test]
+fn a_title_of_only_variation_selectors_is_empty() {
+    let wrong: Vec<String> = [r#""\uFE0F""#, r#"" \uFE00 \uFE0F ""#]
+        .iter()
+        .filter_map(|yaml| not_refused(yaml, "title is empty"))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn a_title_of_60_characters_is_kept_as_written() {
     // Characters, not bytes: each of these takes two.
-    let title = "\u{e9}".repeat(60);
+    assert_kept(&"\u{e9}".repeat(60));
+}
+
+#[test]
+fn an_emoji_with_its_variation_selector_is_kept_as_written() {
+    assert_kept("Ship it \u{2708}\u{FE0F}");
+}
+
+/// `title` compiles and stands in the compiled template unchanged.
+fn assert_kept(title: &str) {
     let (_env, out) = compile_with(&format!("\"{title}\""));
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
@@ -334,7 +397,7 @@ fn a_title_of_60_characters_is_kept_as_written() {
         String::from_utf8_lossy(&out.stderr)
     );
     let compiled = read_json(Path::new(text.trim()));
-    assert_eq!(compiled["states"]["collect"]["title"], title.as_str());
+    assert_eq!(compiled["states"]["collect"]["title"], title);
 }
 
 // ===== The outputs =====

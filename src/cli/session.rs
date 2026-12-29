@@ -2606,9 +2606,9 @@ pub fn handle_dir(backend: &dyn SessionBackend, name: &str) -> Result<()> {
 /// [`crate::cli::session_inventory::under_dir`]); it implies `with_state` and
 /// wraps the rows as `{"sessions": [...], "excluded_remote_only": N}`, where N
 /// counts the cloud backend's remote-only rows, which have no header to
-/// match. `with_state` adds each row's `state`, `status`, `failure` and
-/// `finished_at` from one inspection per session; the filter runs on the
-/// header first, so only matching rows are inspected. `with_steps` (given
+/// match. `with_state` adds each row's `state`, `state_title`,
+/// `status`, `failure` and `finished_at` from one inspection per session; the
+/// filter runs on the header first, so only matching rows are inspected. `with_steps` (given
 /// only with `execution_dir`) adds each non-anchor row's `steps`, read with
 /// its state from one read of its log.
 pub fn handle_list(
