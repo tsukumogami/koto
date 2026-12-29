@@ -20,9 +20,9 @@ pub mod project;
 pub mod retention;
 
 pub use contract::{
-    gate_name_display, workflow_filename, HoldingKey, Holdings, Phase, ProgressNode, RenderStatus,
-    ScreenStatus, WorkflowFile, CONTRACT_VERSION, GATE_NAME_CAP, HOLDINGS_KEY_CAP,
-    HOLDINGS_STORE_CAP,
+    gate_name_display, workflow_filename, HoldingKey, Holdings, Phase, PhaseState, ProgressNode,
+    RenderStatus, ScreenStatus, WorkflowFile, CONTRACT_VERSION, GATE_NAME_CAP, HOLDINGS_KEY_CAP,
+    HOLDINGS_STORE_CAP, TITLED_CONTRACT_VERSION,
 };
 pub use discover::{
     is_explicit_location, publish_explicit_location, publish_location, resolve_publish_location,

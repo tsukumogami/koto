@@ -113,6 +113,38 @@ struct SourceState {
     /// declared".
     #[serde(default)]
     wait: Option<Vec<SourceWaitItem>>,
+    /// The state's readable name. Kept as a YAML value, with `title:` and
+    /// nothing after it kept apart from no `title:` at all, so an empty one
+    /// and one that isn't text are refused naming the state.
+    #[serde(default, deserialize_with = "given_value")]
+    title: Option<serde_yaml_ng::Value>,
+}
+
+/// A field that is there, whatever its value: `Some(Null)` for a key with
+/// nothing after it, which an `Option` alone reads as absent.
+fn given_value<'de, D>(deserializer: D) -> Result<Option<serde_yaml_ng::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_yaml_ng::Value::deserialize(deserializer).map(Some)
+}
+
+/// A state's `title:` as text. What the text may hold is checked with the
+/// rest of the compiled template ([`super::title`]).
+fn compile_title(
+    state_name: &str,
+    value: &Option<serde_yaml_ng::Value>,
+) -> anyhow::Result<Option<String>> {
+    match value {
+        None => Ok(None),
+        Some(serde_yaml_ng::Value::String(title)) => Ok(Some(title.clone())),
+        Some(serde_yaml_ng::Value::Null) => Err(anyhow!(super::title::empty_title(state_name))),
+        Some(_) => Err(anyhow!(
+            "state {:?}: title must be text\n  \
+             remedy: put the title in quotes",
+            state_name
+        )),
+    }
 }
 
 /// YAML front-matter view of one `wait:` item: its kind, every target field
@@ -910,6 +942,7 @@ pub fn compile(source_path: &Path, strict: bool) -> anyhow::Result<CompiledTempl
         };
 
         let wait = compile_wait(state_name, source_state.terminal, &source_state.wait)?;
+        let title = compile_title(state_name, &source_state.title)?;
 
         compiled_states.insert(
             state_name.clone(),
@@ -930,6 +963,7 @@ pub fn compile(source_path: &Path, strict: bool) -> anyhow::Result<CompiledTempl
                 clear_on_entry: source_state.clear_on_entry.clone().unwrap_or_default(),
                 directive_rules,
                 wait,
+                title,
             },
         );
     }

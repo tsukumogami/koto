@@ -7,6 +7,7 @@ pub mod decider_check;
 pub use koto_session_reader::template::result_map;
 #[cfg(test)]
 mod result_map_compile_tests;
+pub mod title;
 pub mod types;
 mod validate;
 pub mod variables;

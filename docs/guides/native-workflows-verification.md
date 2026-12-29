@@ -9,7 +9,8 @@ guard that checks a Claude Code release against the conventions koto relies
 on, the rendered smoke check a maintainer runs against a real Claude Code, and
 the manual live-TUI check.
 
-The entry file is at contract version 6. Its top-level `status` uses only the
+The entry file is at contract version 6, or 7 when its template gives states
+titles. Its top-level `status` uses only the
 words Claude Code's screen knows (`running`, `completed`, `failed`, and
 `killed` on an entry the retention sweep found stale; see "Stale entries"
 below); it never reads `blocked`. koto's own classification (`running`, `blocked`, `completed`

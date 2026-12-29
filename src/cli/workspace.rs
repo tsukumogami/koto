@@ -2358,6 +2358,51 @@ mod tests {
         assert!(t.copy_path("parent", "child", &sid, &id).exists());
     }
 
+    /// A cancelled child whose compiled template is gone leaves its record:
+    /// the template only gives the state's title, so the title is all that
+    /// is missing. `koto init --replace-terminal` keeps such a child before
+    /// it sweeps, so only the sweep itself shows this.
+    #[cfg(unix)]
+    #[test]
+    fn sweep_records_a_cancelled_child_whose_template_is_gone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sessions = tmp.path().join("sessions");
+        let backend = crate::session::local::LocalBackend::with_base_dir(sessions.clone());
+        let at = "2026-01-01T00:00:00.000Z";
+        linked_session(&backend, "parent", "id-p", at, None);
+        linked_session(
+            &backend,
+            "child",
+            "id-c",
+            at,
+            Some(("parent", Some("id-p"))),
+        );
+        let gone = tmp.path().join("gone.json");
+        for event in [
+            serde_json::json!({"type": "workflow_initialized",
+                "payload": {"template_path": gone, "variables": {}}}),
+            serde_json::json!({"type": "transitioned",
+                "payload": {"from": null, "to": "collect", "condition_type": "auto"}}),
+            serde_json::json!({"type": "workflow_cancelled",
+                "payload": {"state": "collect", "reason": "not needed"}}),
+        ] {
+            let mut line = event;
+            line["seq"] = serde_json::json!(1);
+            line["timestamp"] = serde_json::json!(at);
+            let event: crate::engine::types::Event = serde_json::from_value(line).unwrap();
+            backend.append_event("child", &event.payload, at).unwrap();
+        }
+
+        assert!(sweep_terminal_descendants(&backend, &backend, "parent").is_empty());
+        assert!(!backend.exists("child"));
+        let record = crate::session::finished::read(&sessions, "child")
+            .unwrap()
+            .expect("the removed child has no record");
+        assert_eq!(record.status, "cancelled");
+        assert_eq!(record.state, "collect");
+        assert_eq!(record.state_title, None);
+    }
+
     /// Prune removes descendants in reverse, deepest first, which is only
     /// correct if every session is listed after its parent.
     #[test]
