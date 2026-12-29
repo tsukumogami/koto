@@ -109,6 +109,48 @@ impl Desk {
         self.record(session, &[&kind[..], &said].concat())
     }
 
+    /// Ask `question` in `session` with its content stored beside it, of
+    /// `to`, a recipient as `koto decisions record` takes it. An ask of the
+    /// owner cites the attempt that couldn't decide it.
+    fn ask_with_content(&self, session: &str, question: &str, to: &str) -> String {
+        let options = json!([
+            {"label": "left", "description": "d", "reason": "r"},
+            {"label": "right", "description": "d", "reason": "r"},
+        ]);
+        let content = json!({
+            "context": "c", "problem": "p", "question": "which way?", "options": options,
+        });
+        let content = serde_json::to_vec(&content).unwrap();
+        let file = self.home.ws.join("content.json");
+        std::fs::write(&file, &content).unwrap();
+        let what = [
+            "--subject",
+            "what=which way",
+            "--subject",
+            "result=undecided",
+        ];
+        let kind = ["--kind", "judgment", "--outcome", "settled"];
+        let tried = self.record(session, &[&kind[..], &what].concat());
+        let basis = format!("{session}:{}", id_of(&tried));
+        let q = format!("question={question}");
+        let packet = format!("packet=sha256:{}", hex::encode(Sha256::digest(&content)));
+        let to = format!("recipient={to}");
+        let kind = [
+            "--kind",
+            "escalate",
+            "--outcome",
+            "escalated",
+            "--basis",
+            &basis,
+        ];
+        let said = ["--subject", &q, "--subject", "text=which way?"];
+        let more = ["--subject", &to, "--subject", &packet];
+        let asked = self.record(session, &[&kind[..], &said, &more].concat());
+        let write = ["decisions", "content", "write", session, id_of(&asked)];
+        self.ok(&[&write[..], &["--file", file.to_str().unwrap()]].concat());
+        asked
+    }
+
     /// A decision of `session` that is no question.
     fn judge(&self, session: &str) -> String {
         let kind = ["--kind", "judgment", "--outcome", "settled"];
@@ -182,6 +224,17 @@ impl Desk {
         items
     }
 
+    /// All that both listings have for each open question, less its age.
+    fn listings(&self) -> (Value, Value) {
+        let here = self.ok(&["decisions", "open", "--at", &self.anchor]);
+        let args = ["decisions", "open", "--person", "owner", "--at"];
+        let mut owners = self.ok(&[&args[..], &[&self.anchor, "--format", "v1"]].concat());
+        for item in owners["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("age_seconds").unwrap();
+        }
+        (here["questions"].clone(), owners["items"].clone())
+    }
+
     fn koto_area(&self, session: &str) -> PathBuf {
         let sessions = self.home.home.join(".koto/sessions");
         sessions.join(session).join("ctx/koto")
@@ -253,24 +306,8 @@ fn the_content_stored_with_a_question_is_found_at_the_successor() {
         for moves in [1, 2] {
             let desk = Desk::new(backend);
             desk.init("w");
-            let options = json!([
-                {"label": "left", "description": "d", "reason": "r"},
-                {"label": "right", "description": "d", "reason": "r"},
-            ]);
-            let content = json!({
-                "context": "c", "problem": "p", "question": "which way?", "options": options,
-            });
-            let content = serde_json::to_vec(&content).unwrap();
-            let file = desk.home.ws.join("content.json");
-            std::fs::write(&file, &content).unwrap();
-            let packet = format!("packet=sha256:{}", hex::encode(Sha256::digest(&content)));
-            let to = format!("recipient=session:{}", desk.anchor);
-            let kind = ["--kind", "escalate", "--outcome", "escalated"];
-            let said = ["--subject", "question=which-way", "--subject", &to];
-            let text = ["--subject", "text=which way?", "--subject", &packet];
-            let asked = desk.record("w", &[&kind[..], &said, &text].concat());
-            let write = ["decisions", "content", "write", "w", id_of(&asked)];
-            desk.ok(&[&write[..], &["--file", file.to_str().unwrap()]].concat());
+            let to = format!("session:{}", desk.anchor);
+            let asked = desk.ask_with_content("w", "which-way", &to);
             desk.answer("w", &asked, &desk.anchor, "left");
             desk.finish("w");
             let mut name = "w".to_string();
@@ -340,35 +377,69 @@ fn a_run_moved_aside_and_replaced_can_be_replaced_and_moved_aside_again() {
     assert_eq!(desk.listed("w_r1_r1"), before);
 }
 
-/// The run closed a question another run had asked it. The close counts as it
-/// did before the replace.
+/// The run closed another run's question, in one of four ways. The question
+/// reads after the replace as after the move aside alone, in `history` and in
+/// both open listings. A mooted one isn't listed. The owner's listing keeps
+/// one settled on their intent and one carried, each named as such.
 #[test]
 fn a_close_the_run_made_of_another_runs_question_still_counts() {
+    let why = ["--reason", "the plan changed"];
+    let words = ["--words", "yes", "--source-link", "x"];
+    for (command, of, how, standing) in [
+        ("moot", "w", &why[..], "moot"),
+        ("moot", "owner", &why, "moot"),
+        ("settle-on-intent", "owner", &words, "settled-on-intent"),
+        ("carry", "owner", &why, "carried"),
+    ] {
+        for backend in ["cloud", "local"] {
+            let what = format!("{command}, asked of {of}, {backend}");
+            let desk = Desk::new(backend);
+            desk.init("w");
+            desk.init("x");
+            let asked = match of {
+                "owner" => desk.ask_with_content("x", "which-way", "person:owner"),
+                run => desk.ask("x", "which-way", run),
+            };
+            let to = format!("anchor:{}", desk.anchor);
+            let to = match command {
+                "carry" => vec!["--to", &to],
+                _ => Vec::new(),
+            };
+            let close = ["decisions", command, "x", id_of(&asked), "--in", "w"];
+            desk.ok(&[&close[..], &["--by", "session"], how, &to].concat());
+            desk.finish("w");
+            desk.move_aside("w");
+            let (history, listed) = (desk.history(&asked), desk.listings());
+            assert_eq!(history["standing"], standing, "{what}");
+            let items = listed.1.as_array().unwrap();
+            let kinds: Vec<&str> = items.iter().map(|i| i["kind"].as_str().unwrap()).collect();
+            let kept = Vec::from_iter((standing != "moot").then_some(standing));
+            assert_eq!(kinds, kept, "{what}: {items:?}");
+            assert_eq!(desk.owners().1, Vec::<Value>::new(), "{what}");
+
+            desk.replace("w_r1", &[]);
+            assert_eq!(desk.history(&asked), history, "{what}");
+            assert_eq!(desk.listings(), listed, "{what}");
+        }
+    }
+}
+
+/// `koto session cleanup` can read what the run recorded, so it removes a
+/// run that holds nothing of a question.
+#[test]
+fn a_run_moved_aside_and_replaced_can_be_cleaned_up() {
     for backend in ["cloud", "local"] {
         let desk = Desk::new(backend);
         desk.init("w");
-        desk.init("x");
-        let asked = desk.ask("x", "which-way", "w");
-        let moot = ["decisions", "moot", "x", id_of(&asked), "--in", "w"];
-        let why = ["--by", "session", "--reason", "the plan changed"];
-        desk.ok(&[&moot[..], &why].concat());
+        desk.judge("w");
         desk.finish("w");
         desk.move_aside("w");
-        let closed = |when: &str| {
-            assert_eq!(
-                desk.history(&asked)["standing"],
-                "moot",
-                "{backend}, {when}"
-            );
-            assert_eq!(
-                desk.open_questions(),
-                Vec::<String>::new(),
-                "{backend}, {when}"
-            );
-        };
-        closed("after the move aside");
         desk.replace("w_r1", &[]);
-        closed("after the replace");
+        assert!(desk.koto_area("w_r1").exists());
+        let out = desk.run(&["session", "cleanup", "w_r1"]);
+        let said = format!("{backend}: {}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.code, Some(0), "{said}");
+        assert!(!desk.koto_area("w_r1").exists(), "{said}");
     }
 }
 
