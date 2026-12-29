@@ -798,12 +798,14 @@ which a `withdrawn` entry may leave out. `koto decisions answer` writes `answere
 `--outcome` says otherwise. Its `target` is the
 question's identity: `{"name", "id": <asking session id>, "decision": <question id>}`. It is written
 to `koto/aimed/<asking session id>/<id>` in the answering session, the area that already holds
-reversals, so nothing is written in the asker's session and the answerer needs no standing over
-it. `koto decisions answer` reads the question through the local store by the asking session's
+reversals, so an answer given in another session writes nothing in the asker's and needs no
+standing over it. The asker's own session takes one `answered` answer through `--in`: a person's,
+when that session is an anchor, since the person answers in the conversation that asked them.
+`koto decisions answer` reads the question through the local store by the asking session's
 name, refuses with `decision_not_found` when it isn't there and with `invalid_decision` (field
 `id`) when it isn't an `escalate`, has an untyped recipient or doesn't read `in-effect`, and
-refuses an answer `--in` the asking session and a person's answer that fails the checks below,
-all before any write. Under the cloud backend a person's answer is recorded only in the koto
+refuses any other answer `--in` the asking session and a person's answer that fails the checks
+below, all before any write. Under the cloud backend a person's answer is recorded only in the koto
 home where the asking session runs: `src/cli/answer_place.rs` finds that out before the
 question is read, since the copy here may be old, and refuses with `session_elsewhere` or
 `session_place_unread`. A file in the asker's decision directory whose name isn't a decision id is passed over. An answer read back in `koto/decisions/` is unreadable,
@@ -1160,8 +1162,8 @@ refuses, a `readdress`
 and `koto decisions record` ring nothing. A person's answer rings exactly as a session's does,
 once the answer and its verified-answer note (`koto-verified-here`) are written. Ringing never fails the answer, which is already written:
 with no koto root, an unwritable wakes directory, or a symbolic link, directory or FIFO at the path,
-the command warns once on stderr, leaves the path as it was and exits 0 (R91, R92). Nothing is
-written in the asker's session, so R51 still holds.
+the command warns once on stderr, leaves the path as it was and exits 0 (R91, R92). Ringing
+writes nothing in the asker's session, so R51 still holds.
 
 **What the reads cost.** `cargo test --release --test questions_cost` builds, under a temporary
 directory, a store of 1,000 sessions in dispatcher chains at least three deep with 200 open
@@ -1321,7 +1323,9 @@ collision would still have to pass the text and option checks.
 **Finding the record.** The pointer names a harness session; koto accepts only the one running
 the command (`CLAUDE_CODE_SESSION_ID`, R47). When the answering koto session's run-journal sidecar
 holds the harness session koto last saw driving it (written when the session was created, and on
-any later command run with a different driver), the two must agree. koto then looks one directory
+any later command run with a different driver), the two must agree. For an answer in the anchor
+that asked, the anchor's log decides instead: it has to name the harness session as one the anchor
+was opened for (`anchor::opened_for`). koto then looks one directory
 below `.claude/projects/` in the effective user's home, read from the account database
 (`getpwuid_r` on the effective uid) and never from `$HOME`, for exactly one regular
 `<harness>.jsonl` that isn't itself a symbolic link, and requires the record's canonical path to

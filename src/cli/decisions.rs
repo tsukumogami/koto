@@ -1648,9 +1648,10 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
         .multiple(false)
 ))]
 pub struct AnswerArgs {
-    /// The session the answer is given in. The answer is recorded there,
-    /// never in the question's session. Not given with --program, whose
-    /// answer is recorded in the raiser
+    /// The session the answer is given in, where it is recorded. For a
+    /// person's answer only, it may name the asking session when it is an anchor;
+    /// any other answer in the question's own session is refused. Not given with
+    /// --program, whose answer is recorded in the raiser
     #[arg(
         long = "in",
         value_name = "SESSION",
@@ -1743,11 +1744,46 @@ pub struct AnswerArgs {
     pub tool_call: Option<String>,
 }
 
+/// Refuse a person's answer in `anchor`, which asked, unless the anchor was
+/// opened for `harness`, the agent session its evidence is from. `field` is
+/// the evidence's flag and `what` names the evidence.
+fn check_opened_for(
+    backend: &Backend,
+    anchor: &str,
+    harness: &str,
+    field: &str,
+    what: &str,
+) -> std::result::Result<(), DecisionError> {
+    use crate::session::anchor::{opened_for, OpenedFor};
+    match opened_for(backend, anchor, harness) {
+        OpenedFor::It => Ok(()),
+        OpenedFor::Others => Err(DecisionError {
+            code: codes::PROMPT_UNVERIFIED,
+            field: Some(field.to_string()),
+            message: format!(
+                "{what} is from an agent session that '{anchor}' wasn't opened for, so the \
+                 answer can't be recorded there: record it with `--in` naming that agent \
+                 session's own anchor"
+            ),
+            lock_held: None,
+            details: Vec::new(),
+        }),
+        OpenedFor::Unknown => Err(DecisionError::invalid(
+            "in",
+            format!(
+                "koto can't tell from the log of '{anchor}' which agent sessions it was opened \
+                 for, so it can't confirm that the answer was given there"
+            ),
+        )),
+    }
+}
+
 /// `koto decisions answer <session> <id> --in <session> --text <text>`:
 /// record an `answer` to the escalation `id` raised in `name`, in the
-/// answering session's `koto/aimed/<raiser's session id>/`. Every check
-/// runs before anything is written, and a refusal writes nothing in
-/// either session.
+/// answering session's `koto/aimed/<raiser's session id>/`. The answering
+/// session is another one than `name`, except for a person's answer when
+/// `name` is an anchor. Every check runs before anything is written, and a
+/// refusal writes nothing in either session.
 pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) -> Result<()> {
     const COMMAND: &str = "decisions answer";
     if !crate::decisions::is_decision_id(id) {
@@ -1779,7 +1815,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &DecisionError::invalid("outcome", "--outcome takes answered, settled or withdrawn"),
         );
     }
-    if !closing_own && answerer == name {
+    let person = args.by.as_deref().is_some_and(|b| b.starts_with("person:"));
+    let in_the_asker = !closing_own && answerer == name;
+    // An agent session that drives no workflow has only its anchor, so the
+    // person it asked there answers there too.
+    if in_the_asker && !(person && crate::session::anchor::is_anchor(backend, name)) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -1800,7 +1840,6 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         )
         .exit();
     }
-    let person = args.by.as_deref().is_some_and(|b| b.starts_with("person:"));
     if closing_own && person {
         refuse(
             COMMAND,
@@ -2016,7 +2055,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     };
 
     // The question, read from the asker's own copy with no lock and no
-    // pull: nothing in the asker's session is touched.
+    // pull: reading it touches nothing in the asker's session.
     // An unreadable file whose name isn't a decision id (a stray file in
     // the directory) is no candidate for the id asked for.
     let entries = crate::decisions::read::read_session_with(backend, name, false);
@@ -2190,6 +2229,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         decision: id.to_string(),
     };
 
+    // The harness session koto last saw driving the answering session, when
+    // it saw one: the command's own must be the same. In the asking anchor
+    // its log decides instead ([`check_opened_for`]).
+    let recorded_driver = || {
+        let read = || crate::telemetry::sidecar::read(&backend.session_dir(&answerer));
+        (!in_the_asker).then(read).flatten().and_then(|s| s.driver)
+    };
+
     // A person's answer: check the prompt against the harness's record and
     // take the answer text from the call's result.
     let verified = pointer.as_ref().map(|pointer| {
@@ -2206,10 +2253,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             fail(prompt::Check::CallPositionReused);
         }
         let root = prompt::projects_root();
-        // The harness session koto last saw driving the answering session,
-        // when it saw one: the command's own must be the same.
-        let recorded =
-            crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let recorded = recorded_driver();
         let text = prompt::verify(
             root.as_deref(),
             observed.harness.as_deref(),
@@ -2218,6 +2262,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &expected,
         )
         .unwrap_or_else(|c| fail(c));
+        if in_the_asker {
+            let what = format!("the question-prompt evidence {}", pointer.display());
+            check_opened_for(backend, name, &pointer.harness, "prompt", &what)
+                .unwrap_or_else(|e| refuse(COMMAND, &e));
+        }
         if text.trim().is_empty() || text.len() > body::MAX_REASON_BYTES {
             refuse(
                 COMMAND,
@@ -2246,8 +2295,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             fail(typed::Check::Reused);
         }
         let root = prompt::projects_root();
-        let recorded =
-            crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let recorded = recorded_driver();
         let identity = crate::decisions::questions::identity(&question);
         let found = typed::verify(
             root.as_deref(),
@@ -2260,6 +2308,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             std::time::SystemTime::now(),
         )
         .unwrap_or_else(|c| fail(c));
+        if in_the_asker {
+            let what = format!("the typed-turn evidence {}", t.display());
+            check_opened_for(backend, name, &t.harness, "typed", &what)
+                .unwrap_or_else(|e| refuse(COMMAND, &e));
+        }
         if typed::holds_secret(&found.text) {
             fail(typed::Check::Secret);
         }

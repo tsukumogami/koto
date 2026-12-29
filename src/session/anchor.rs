@@ -303,6 +303,47 @@ pub fn started_events<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> Ve
         .unwrap_or_default()
 }
 
+/// What an anchor's log says of an agent session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenedFor {
+    /// The anchor was opened for it.
+    It,
+    /// The anchor was only opened for others.
+    Others,
+    /// The log can't be read, or names no agent session in the lines that
+    /// can, or a line that can't be read may name this one.
+    Unknown,
+}
+
+/// Whether `anchor`'s log names `harness` as an agent session it was opened
+/// or continued for.
+pub fn opened_for<S: SessionBackend + ?Sized>(store: &S, anchor: &str, harness: &str) -> OpenedFor {
+    let Ok(log) = std::fs::read(state_path(store, anchor)) else {
+        return OpenedFor::Unknown;
+    };
+    let (mut others, mut unread) = (false, false);
+    let lines = log.split(|b| *b == b'\n').skip(1);
+    for line in lines.filter(|l| !l.is_empty()) {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+            unread = true;
+            continue;
+        };
+        if event["type"] != ANCHOR_STARTED {
+            continue;
+        }
+        match event["payload"]["harness_session"].as_str() {
+            Some(named) if named == harness => return OpenedFor::It,
+            Some(named) if !named.is_empty() => others = true,
+            _ => unread = true,
+        }
+    }
+    if others && !unread {
+        OpenedFor::Others
+    } else {
+        OpenedFor::Unknown
+    }
+}
+
 /// The predecessor `anchor`'s own `anchor_started` recorded when it was
 /// created, with the reason it was opened.
 pub fn recorded_predecessor<S: SessionBackend + ?Sized>(

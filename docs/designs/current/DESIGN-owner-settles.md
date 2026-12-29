@@ -171,7 +171,8 @@ The settlement goes into the aimed area of the raiser's own session, or of
 the newest session continuing it when a supersede has fenced the raiser,
 where the raiser's own `settled` and `withdrawn` already go. The rule that
 an `answered` answer is never recorded in the asker's session is relaxed
-for this route only. The entry
+for this route. (A person's prompt or typed answer may be recorded there
+too since, when the asker is an anchor.) The entry
 is an `answer` with outcome `answered`, aimed at the need, carrying the
 option label, the meaning copied from the need, the time koto took, and
 decider `Person{handle, surface: "program", program: "<name>", link: none,
@@ -462,7 +463,7 @@ already exists.
   one change. The refusal at the top of the handler is skipped for this
   branch. `holds_of` records no hold of the holder on itself: the holder is
   kept by the person-answer hold the counted answer now gives it.
-  `gone_question_answer` treats a program answer recorded in the raiser as
+  `gone_question_answer` treats a person's answer recorded in the raiser as
   it treats a reversal the raiser records, which goes with the raiser.
 - **Person decider field** (reader crate `decisions/decider.rs`).
   `Decider::Person` gains `program: Option<String>`, skipped when absent;

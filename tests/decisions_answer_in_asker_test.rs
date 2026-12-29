@@ -72,6 +72,15 @@ const REFUSAL: &str = "an answer is recorded in the session it is given in, neve
 /// What the owner types in reply.
 const REPLY: &str = "the first one, please";
 
+/// How the owner gives an answer.
+#[derive(Debug, Clone, Copy)]
+enum Way {
+    Prompt,
+    Typed,
+}
+
+const WAYS: [Way; 2] = [Way::Prompt, Way::Typed];
+
 struct Env {
     _records: fx::Records,
     _tmp: TempDir,
@@ -269,6 +278,32 @@ impl Env {
         self.answer(harness, ask, &rest)
     }
 
+    /// The owner answers `ask` in `way` in harness session `harness`.
+    fn by(&self, way: Way, harness: &str, ask: &Ask) -> Out {
+        match way {
+            Way::Prompt => self.by_prompt(harness, ask),
+            Way::Typed => self.by_typing(harness, ask, &digest(REPLY)),
+        }
+    }
+
+    /// The anchor of this test's agent session, opened as the start hook
+    /// opens it: koto's environment names no agent session.
+    fn open_by_hook(&self, source: &str) -> String {
+        let harness = format!("--harness-session={}", fx::harness());
+        let source = format!("--source={source}");
+        let key = "--observed-key=key-1";
+        let args = ["session", "anchor", "open", &harness, &source, key];
+        let out = self.ok_in(&self.asker(), None, &args);
+        let name = out.stdout.lines().find_map(|l| l.strip_prefix("anchor="));
+        name.unwrap().to_string()
+    }
+
+    /// The log of `session`.
+    fn log(&self, session: &str) -> PathBuf {
+        let name = koto::session::state_file_name(session);
+        self.root.join("sessions").join(session).join(name)
+    }
+
     /// Every file of the koto home and of the sessions.
     fn everything(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut all = BTreeMap::new();
@@ -325,7 +360,10 @@ impl Env {
         let args = ["decisions", "precedent", "--person", "owner"];
         let found = self.ok(&[&args[..], &["--chain", at]].concat()).json();
         let answers = found["answers"].as_array().unwrap();
-        answers.iter().map(|a| a["question"].to_string()).collect()
+        answers
+            .iter()
+            .map(|a| a["identity"].as_str().unwrap().to_string())
+            .collect()
     }
 }
 
@@ -383,6 +421,34 @@ fn assert_not_for_the_asker(refusal: &Value, what: &str) {
     assert_eq!(refusal, &expected, "{what}");
 }
 
+/// Either way of answering from another agent session is refused, with what
+/// to do instead. Other programs read the code and field.
+fn assert_refused_from_another_session(env: &Env, ask: &Ask) {
+    let other = fx::other_harness();
+    for (way, field, evidence) in [
+        (Way::Prompt, "prompt", format!("{other}/{}/1", fx::CALL)),
+        (Way::Typed, "typed", format!("{other}/P2")),
+    ] {
+        let refusal = env.refused(ask, field, || env.by(way, &other, ask));
+        let what = match way {
+            Way::Prompt => "question-prompt",
+            Way::Typed => "typed-turn",
+        };
+        let expected = json!({
+            "code": "prompt_unverified",
+            "command": "decisions answer",
+            "error": format!(
+                "the {what} evidence {evidence} is from an agent session that '{}' wasn't opened \
+                 for, so the answer can't be recorded there: record it with `--in` naming that \
+                 agent session's own anchor",
+                ask.session
+            ),
+            "field": field,
+        });
+        assert_eq!(refusal, expected);
+    }
+}
+
 #[test]
 fn a_prompt_answer_in_the_asking_anchor_is_recorded_and_closes_the_question() {
     let env = Env::new();
@@ -413,14 +479,14 @@ fn a_persons_answer_there_without_evidence_that_passes_writes_nothing() {
     assert_eq!(refusal["code"], "invalid_decision", "{refusal}");
     assert_ne!(refusal["field"], "in", "{refusal}");
 
-    let refusal = env.refused(&ask, "a prompt the person dismissed", || {
+    let refusal = env.refused(&ask, "a prompt that showed other options", || {
         let lines = fx::lines("denied");
         fx::install(&me, &fx::render(&lines, &me, &[&ask.header]));
         let prompt = format!("{me}/{}/1", fx::CALL);
         env.answer(&me, &ask, &["--by", OWNER, "--prompt", &prompt])
     });
     let error = refusal["error"].as_str().unwrap();
-    assert!(error.contains("'result' check"), "{error}");
+    assert!(error.contains("'options' check"), "{error}");
 
     let refusal = env.refused(&ask, "a reply with another digest", || {
         env.by_typing(&me, &ask, &digest("something else"))
@@ -429,22 +495,127 @@ fn a_persons_answer_there_without_evidence_that_passes_writes_nothing() {
     assert!(error.contains("'digest' check"), "{error}");
 }
 
-/// The person answered in some other agent session than the one the anchor
-/// belongs to.
 #[test]
-fn evidence_from_another_agent_session_is_refused_and_writes_nothing() {
+fn evidence_from_an_agent_session_the_anchor_wasnt_opened_for_is_refused() {
     let env = Env::new();
     let ask = env.raise(&env.anchor(None), OWNER);
-    let other = fx::other_harness();
-    let refusals = [
-        env.refused(&ask, "a prompt", || env.by_prompt(&other, &ask)),
-        env.refused(&ask, "a typed reply", || {
-            env.by_typing(&other, &ask, &digest(REPLY))
-        }),
-    ];
-    for refusal in refusals {
-        let error = refusal["error"].as_str().unwrap();
-        assert!(error.contains("'session' check"), "{error}");
+    assert_refused_from_another_session(&env, &ask);
+}
+
+/// The anchor is opened as the start hook does it, with no agent session in
+/// koto's environment.
+#[test]
+fn evidence_from_another_agent_session_is_refused_in_an_anchor_the_hook_opened() {
+    let env = Env::new();
+    let ask = env.raise(&env.open_by_hook("startup"), OWNER);
+    assert_refused_from_another_session(&env, &ask);
+}
+
+#[test]
+fn an_answer_is_recorded_after_a_compaction_and_after_a_resume_in_the_same_anchor() {
+    for source in ["compact", "resume"] {
+        for way in WAYS {
+            let env = Env::new();
+            let anchor = env.open_by_hook("startup");
+            let ask = env.raise(&anchor, OWNER);
+            assert_eq!(env.open_by_hook(source), anchor);
+            let out = env.by(way, &fx::harness(), &ask);
+            assert_recorded_in_the_asker(&env, &ask, &out);
+        }
+    }
+}
+
+#[test]
+fn an_answer_is_recorded_in_the_anchor_a_resume_opened_after_the_first_was_closed() {
+    for way in WAYS {
+        let env = Env::new();
+        let first = env.open_by_hook("startup");
+        let harness = format!("--harness-session={}", fx::harness());
+        env.ok(&["session", "anchor", "close", &harness, "--key=key-1"]);
+        let second = env.open_by_hook("resume");
+        assert_eq!(second, format!("{first}-s2"));
+        let ask = env.raise(&second, OWNER);
+        let out = env.by(way, &fx::harness(), &ask);
+        assert_recorded_in_the_asker(&env, &ask, &out);
+    }
+}
+
+/// The anchor stays its own conversation's, whoever else writes there.
+#[test]
+fn a_context_key_from_another_agent_session_changes_nothing() {
+    for way in WAYS {
+        let env = Env::new();
+        let ask = env.raise(&env.open_by_hook("startup"), OWNER);
+        let note = env.root.join("note");
+        std::fs::write(&note, "note").unwrap();
+        let args = ["context", "add", &ask.session, "note", "--from-file"];
+        let args = [&args[..], &[note.to_str().unwrap()]].concat();
+        env.ok_in(&env.lead(), Some(&fx::other_harness()), &args);
+
+        assert_refused_from_another_session(&env, &ask);
+        let out = env.by(way, &fx::harness(), &ask);
+        assert_recorded_in_the_asker(&env, &ask, &out);
+    }
+}
+
+/// A question in an anchor whose log has `opened` made of the line that says
+/// whose the anchor is.
+fn asked_with_the_line(opened: impl Fn(&str) -> String) -> (Env, Ask) {
+    let env = Env::new();
+    let ask = env.raise(&env.open_by_hook("startup"), OWNER);
+    let log = env.log(&ask.session);
+    let whole = std::fs::read_to_string(&log).unwrap();
+    let mut lines = whole.lines();
+    let line = lines.find(|l| l.contains("anchor_started")).unwrap();
+    std::fs::write(&log, whole.replace(line, &opened(line))).unwrap();
+    (env, ask)
+}
+
+/// A line whose write was cut off.
+const CUT: &str = "{\"seq\":";
+
+#[test]
+fn an_answer_is_refused_when_the_anchors_log_doesnt_say_whose_it_is() {
+    assert_doesnt_say("it names nobody", |line| line.replace(&fx::harness(), ""));
+    assert_doesnt_say("the line is cut", |line| line[..line.len() / 2].to_string());
+    assert_doesnt_say("a cut line beside another's", |line| {
+        let other = line.replace(&fx::harness(), &fx::other_harness());
+        assert_ne!(other, line);
+        format!("{other}\n{CUT}")
+    });
+}
+
+/// Neither way of answering is taken in an anchor whose log has `opened`
+/// made of the line that says whose the anchor is.
+fn assert_doesnt_say(what: &str, opened: impl Fn(&str) -> String) {
+    for way in WAYS {
+        let (env, ask) = asked_with_the_line(&opened);
+        let refusal = env.refused(&ask, what, || env.by(way, &fx::harness(), &ask));
+        let error = format!(
+            "koto can't tell from the log of '{}' which agent sessions it was opened for, so it \
+             can't confirm that the answer was given there",
+            ask.session
+        );
+        let expected = json!({
+            "code": "invalid_decision",
+            "command": "decisions answer",
+            "error": error,
+            "field": "in",
+        });
+        assert_eq!(refusal, expected, "{what}, {way:?}");
+    }
+}
+
+#[test]
+fn an_answer_is_recorded_after_a_write_to_the_anchors_log_was_cut_off() {
+    for way in WAYS {
+        let env = Env::new();
+        let ask = env.raise(&env.open_by_hook("startup"), OWNER);
+        let log = env.log(&ask.session);
+        let whole = std::fs::read_to_string(&log).unwrap();
+        std::fs::write(&log, whole + CUT).unwrap();
+        let out = env.by(way, &fx::harness(), &ask);
+        assert_recorded_in_the_asker(&env, &ask, &out);
     }
 }
 
@@ -526,18 +697,20 @@ fn cleanup_keeps_the_asking_anchor_until_forced_and_a_surviving_copy_doesnt_stan
     let out = env.by_prompt(&fx::harness(), &ask);
     assert_eq!(out.code, 0, "{}", out.all());
     let answer = out.json()["id"].as_str().unwrap().to_string();
-    let precedent = json!(ask.identity).to_string();
-    assert_eq!(env.precedents("lead"), [precedent]);
+    assert_eq!(env.precedents("lead"), [ask.identity.as_str()]);
 
     let before = env.everything();
     let out = env.run_in(&env.root, None, &["session", "cleanup", &ask.session]);
     assert_eq!(out.code, 2, "{}", out.all());
-    let refusal = out.json();
+    let refusal = &out.json()["error"];
     assert_eq!(refusal["code"], "holds_question", "{refusal}");
-    let error = refusal["error"].as_str().unwrap();
-    assert!(error.contains(&answer), "{error}");
-    assert!(error.contains(&ask.identity), "{error}");
-    assert!(!error.contains("program"), "{error}");
+    let sid = ask.identity.split('/').next().unwrap();
+    let holds = format!(
+        "it holds the person's answer {sid}/{answer} to its own question {}",
+        ask.identity
+    );
+    let message = refusal["message"].as_str().unwrap();
+    assert!(message.contains(&holds), "{message}");
     assert_eq!(env.everything(), before);
 
     let session = env.root.join("sessions").join(&ask.session);

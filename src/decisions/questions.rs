@@ -1228,9 +1228,9 @@ pub struct Hold {
 
 impl Hold {
     /// Whether this is a [`Held::PersonAnswer`] the question's own raiser
-    /// holds: the answer's session id is the question's. Only the program
-    /// route records a person's answer in the raiser itself; every other
-    /// answer sits in the session it was given in.
+    /// holds: the answer's session id is the question's. It was entered
+    /// through a program, or given in the anchor that asked; every other
+    /// answer sits in another session, the one it was given in.
     pub fn own_question(&self) -> bool {
         let sid = |s: &str| s.split('/').next().map(str::to_string);
         self.held == Held::PersonAnswer
@@ -1261,8 +1261,7 @@ impl Hold {
         }
         match &self.answer {
             Some(a) if self.own_question() => format!(
-                "holds the person's answer {}, entered through a program, to its own question \
-                 {identity}",
+                "holds the person's answer {} to its own question {identity}",
                 sanitize(a)
             ),
             Some(a) => format!(
@@ -1419,8 +1418,9 @@ pub fn raised_open(index: &Index, runs: &Runs, session: &str) -> Vec<String> {
 /// nothing once that session is gone, whatever now carries its name.
 ///
 /// A person's answer a program entered is recorded in the raiser itself
-/// (or the newest session continuing it), the one entry aimed at a
-/// question that sits in the asker's own aimed area and isn't the raiser's
+/// (or the newest session continuing it), and one given in the anchor that
+/// asked is recorded in that anchor: the entries aimed at a
+/// question that sit in the asker's own aimed area and aren't the raiser's
 /// settle or withdrawal. Counted, it holds the raiser as
 /// [`Held::PersonAnswer`] with the raiser as its own `raiser`
 /// ([`Hold::own_question`]): no hold of the holder on itself apart from
