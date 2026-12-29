@@ -133,7 +133,8 @@ The read family named below is the one defined in
 `docs/designs/DESIGN-koto-holder-and-reports-reads.md`: its exit table, its
 stderr error object `{"error", "command", "unknown": [...]}`, its limits
 (hops, requests, objects per holder, object bytes) and its stop values
-(`hop_cap`, `request_budget`, `broken_hop`, `pointers_predate_record`). Where
+(`hop_cap`, `request_budget`, `broken_hop`, `pointers_predate_record`, and
+`truncated_tail`, which only `session workflows` gives). Where
 a requirement leaves a choice to the design, the design states it once and
 every criterion below that depends on it tests the one stated outcome.
 

@@ -264,14 +264,26 @@ impl ChainSource for LocalDirSource {
     }
 
     fn log(&self, name: &str, budget: &Budget) -> Result<Option<SessionLog>, ReadError> {
+        Ok(self.log_and_tail(name, budget)?.map(|(log, _)| log))
+    }
+
+    fn log_and_tail(
+        &self,
+        name: &str,
+        budget: &Budget,
+    ) -> Result<Option<(SessionLog, bool)>, ReadError> {
         let Some(left) = budget.open() else {
             return Err(ReadError::over_budget(name));
         };
         let within = STATE_LOG_READ_CAP.min(left);
         match read_session_events_capped(self, name, within) {
-            Ok((header, events, len)) => {
-                budget.read(len);
-                Ok(Some(SessionLog { header, events }))
+            Ok(read) => {
+                budget.read(read.len);
+                let log = SessionLog {
+                    header: read.header,
+                    events: read.events,
+                };
+                Ok(Some((log, read.tail_dropped)))
             }
             Err(e) if e.category == SessionReadCategory::NotFound => Ok(None),
             Err(e)

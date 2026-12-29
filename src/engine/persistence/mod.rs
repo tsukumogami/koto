@@ -17,23 +17,28 @@ use crate::engine::errors::EngineError;
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
 
 mod append;
+mod state_lock;
+mod tail_cut;
 
-#[cfg(debug_assertions)]
-pub(crate) use append::held_state_locks;
+#[cfg(test)]
+pub(crate) use append::full_disk;
 pub use append::{
     append_event, append_event_idempotent, append_event_idempotent_in, append_event_in,
     append_header, append_header_line, append_supersede_fence, fsync_wake_preconditions,
     hold_log_lock, idempotency_hash, replace_log_bytes, serialize_header_line, session_superseded,
     state_log_busy, superseded_at, superseded_fields, with_held_log_lock, with_log_replace_lock,
-    AppendOutcome, FenceOutcome, HeldLogLock, SessionSupersededError, StateLogBusy,
+    AppendOutcome, FenceOutcome, HeldLogLock, SessionSupersededError, StateLogBusy, TailCut,
     APPEND_LOCK_FILE, FENCE_LOCK_WAIT, LOG_REPLACE_LOCK_WAIT,
 };
 pub(crate) use append::{
-    append_event_tracked, append_event_tracked_held, hold_log_lock_blocking, AppendFailed,
-    CommitInfo, LogLeft,
+    append_event_tracked, append_event_tracked_held, cut_unfinished_line, has_unfinished_line,
+    hold_log_lock_blocking, rewrite_log_header, unfinished_line, AppendFailed, CommitInfo, LogLeft,
+    LogNotRead,
 };
 #[cfg(all(test, unix))]
 pub(crate) use append::{hold_append_lock, hold_append_lock_for};
+pub(crate) use state_lock::{try_lock as try_lock_state, StateLock};
+pub(crate) use tail_cut::{whole_lines, TailCutFailed, WholeLines};
 
 // The read half lives in koto-session-reader; the write half above uses it
 // through `use super::*`.
@@ -1142,15 +1147,14 @@ mod tests {
         assert_eq!(backups(dir.path()).len(), 1);
     }
 
-    /// A genuinely truncated last line behaves as it always has: the
-    /// append is refused with the same message and nothing is touched.
+    /// A last line that has its newline and doesn't parse is a finished one:
+    /// the append is refused and nothing is touched.
     #[test]
-    fn append_still_refuses_a_truncated_last_line_and_touches_nothing() {
+    fn append_refuses_a_finished_line_that_does_not_parse_and_touches_nothing() {
         let dir = TempDir::new().unwrap();
         let full = line(&intent(2, "b"));
         for tail in [
             format!("{}\n", &full[..full.len() / 2]),
-            full[..full.len() - 1].to_string(),
             // A complete event followed by the start of another.
             format!("{}{}\n", full, &full[..10]),
         ] {

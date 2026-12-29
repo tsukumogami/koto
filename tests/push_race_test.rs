@@ -425,6 +425,39 @@ fn a_last_copy_that_holds_the_whole_push_ends_it_as_done() {
     }
 }
 
+/// The copy holds some or all of the push's events, and an unfinished line
+/// after them. That line is no event the push lacks.
+#[test]
+fn a_copy_that_ends_in_an_unfinished_line_is_replaced() {
+    let r = Race::new();
+    for events in [r.older(1, 1), r.local_log()] {
+        r.put_bucket_log(&[events, b"{\"seq\":9,\"type\":\"caf".to_vec()].concat());
+        owed::mark(&r.root.join("home/.koto/sessions/s"), OwedClass::StateLog).unwrap();
+        let out = r.flush();
+        assert_no_conflict(&out);
+        assert!(out.status.success(), "{}", describe(&out));
+        assert_eq!(r.bucket_log(), Some(r.local_log()));
+        assert!(!r.owes_log(), "{:?}", r.owed());
+    }
+}
+
+/// A copy with every event of the push and an unfinished line after them isn't
+/// the log this machine has: the push stays owed, and the next one replaces it.
+#[test]
+fn a_last_copy_with_an_unfinished_line_leaves_the_push_owed() {
+    let r = Race::new();
+    let torn = [r.local_log(), b"{\"seq\":9,\"type\":\"caf".to_vec()].concat();
+    r.put_bucket_log(&r.older(1, 1));
+    r.after_each_look(&until_the_last_look(&r, Some(torn)));
+    let out = r.flush();
+    assert_no_conflict(&out);
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+    assert!(r.owes_log(), "{:?}", r.owed());
+    let next = r.flush();
+    assert!(next.status.success(), "{}", describe(&next));
+    assert_eq!(r.bucket_log(), Some(r.local_log()));
+}
+
 #[test]
 fn a_copy_gone_at_the_last_look_leaves_the_push_owed() {
     let r = Race::new();

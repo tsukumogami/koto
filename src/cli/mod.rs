@@ -1320,7 +1320,9 @@ pub enum SessionCommand {
     /// (the sessions continuing it, theirs, and so on) is anchored outside
     /// it. Terminal and cancelled sessions don't need it, and a session
     /// anchored above PATH doesn't count. A session under PATH that can't
-    /// be read, or whose continues relation can't be read, keeps it.
+    /// be read, or whose continues relation can't be read, keeps it, and so
+    /// does one whose log is missing a piece, until `koto next` on it has
+    /// shown where.
     ///
     /// Exits 0 when PATH isn't needed, 1 when it is, printing one line of
     /// at most 200 bytes naming the session whose name sorts first and why,
@@ -4102,8 +4104,18 @@ fn run_command(app: App) -> Result<()> {
                     // batch, what earlier commands left owed, and the
                     // optional classes. While anything at all is still owed
                     // the flush fails, exit 3, naming it.
+                    //
+                    // An unfinished last line of the log is cut between the
+                    // batch, whose push leaves it out, and the settle, which
+                    // sends the log with the cut's mark. A cut that fails,
+                    // one that waits for the bucket's answer, and a log that
+                    // can't be read don't keep the rest from going up.
                     let owed_before = backend.owed(&name);
                     let was_open = backend.flush_window(&name);
+                    let cut = match &was_open {
+                        Ok(_) => backend.cut_unfinished_line(&name),
+                        Err(_) => Ok(None),
+                    };
                     let settled = match &was_open {
                         Ok(_) => backend.settle_owed(&name),
                         Err(_) => Ok(()),
@@ -4112,22 +4124,76 @@ fn run_command(app: App) -> Result<()> {
                         backend.settle_optional(&name);
                     }
                     let left = backend.owed(&name);
-                    let failed = was_open.as_ref().err().or(settled.as_ref().err());
+                    let not_compared = cut
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<crate::session::cloud::TailNotCompared>());
+                    // The answer names an uncut line and an unreadable log
+                    // by itself, so a push that failed too is the failure it
+                    // reports.
+                    let kept_by = cut.as_ref().err().and_then(write_contract::local_reason);
+                    let stays = cut
+                        .as_ref()
+                        .err()
+                        .filter(|e| {
+                            not_compared.is_some()
+                                || kept_by.is_some()
+                                || e.is::<crate::engine::persistence::LogNotRead>()
+                        })
+                        .map(|e| match crate::engine::persistence::state_log_busy(e) {
+                            Some(busy) => format!("the log's unfinished line stays: {busy}"),
+                            None => e.to_string(),
+                        });
+                    let failed = was_open
+                        .as_ref()
+                        .err()
+                        .or(cut.as_ref().err().filter(|_| stays.is_none()))
+                        .or(settled.as_ref().err());
                     if !left.is_empty() {
-                        write_contract::exit_owed(&backend, &name, failed, &left);
+                        let tail = match (&cut, stays) {
+                            (_, Some(why)) => write_contract::Tail::Stays(why, kept_by),
+                            (Ok(Some(cut)), _) => write_contract::Tail::Cut(*cut),
+                            _ => write_contract::Tail::Whole,
+                        };
+                        write_contract::exit_owed(&backend, &name, failed, tail, &left);
+                    }
+                    if let Some(e) = not_compared {
+                        exit_with_error_code(
+                            serde_json::json!({
+                                "error": e.to_string(),
+                                "command": "session flush",
+                            }),
+                            EXIT_INFRASTRUCTURE,
+                        );
                     }
                     // A refusal that left nothing owed (the session
                     // imported elsewhere, say) is reported as it is.
                     let was_open = was_open?;
+                    let cut = cut?;
+                    if let (Some(cut), Err(e)) = (cut, &settled) {
+                        // The cut stands, and nothing owed is left to name
+                        // it beside.
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "error": format!("{e:#}"),
+                                "command": "session flush",
+                                "tail_cut": cut,
+                            })
+                        );
+                        crate::exit::exit(report_own_error(e));
+                    }
                     settled?;
-                    let flushed = was_open || !owed_before.is_empty();
-                    println!(
-                        "{}",
-                        serde_json::to_string(&serde_json::json!({
-                            "name": name,
-                            "flushed": flushed
-                        }))?
-                    );
+                    let pushed_cut =
+                        cut.is_some() && matches!(backend, crate::session::Backend::Cloud(_));
+                    let mut answer = serde_json::json!({
+                        "name": name,
+                        "flushed": was_open || !owed_before.is_empty() || pushed_cut
+                    });
+                    if let Some(cut) = cut {
+                        answer["tail_cut"] = serde_json::to_value(cut)?;
+                    }
+                    println!("{answer}");
                     Ok(())
                 }
                 SessionCommand::Recover {} => session::handle_recover(&backend),
@@ -6441,6 +6507,14 @@ fn finish_terminal_tick(
                 forget_finished_record(backend, name);
                 print(None);
             }
+            Ok(crate::session::pin::Removal::KeptByLostPiece) => {
+                eprintln!(
+                    "warning: session {name} is {}",
+                    crate::session::lost_piece::kept_text(name)
+                );
+                forget_finished_record(backend, name);
+                print(Some(next_types::RetentionReason::TailCut));
+            }
             Err(e) => {
                 // The tick's own write is confirmed, so a removal that
                 // failed doesn't fail it: it exits 0 and reports the
@@ -6618,6 +6692,9 @@ pub(crate) mod finished_record_hooks {
 ///    `koto session prune` reclaims the session once its hierarchy is
 ///    released. Anything it can't read answers "edge" and keeps.
 /// 4. `--no-cleanup` keeps any other terminal.
+/// 5. A log that is missing a piece keeps it: one this tick's answer shows,
+///    whose `log_tail_seen` event is written only after this, or one the tick
+///    cut off itself and leaves to the next `koto next` to show.
 ///
 /// Otherwise the session is removed, as it always was: a lone session pays
 /// one header-level pass for the check, and the removal itself goes through
@@ -6717,6 +6794,10 @@ fn terminal_retention(
         (Some(next_types::RetentionReason::Hierarchy), guard)
     } else if no_cleanup {
         (Some(next_types::RetentionReason::NoCleanup), guard)
+    } else if crate::session::lost_piece::missing_in(
+        &session_dir.join(crate::session::state_file_name(name)),
+    ) {
+        (Some(next_types::RetentionReason::TailCut), guard)
     } else {
         let guard = guard_removal(backend, name);
         if kept_by(&guard).is_some() {
@@ -7999,6 +8080,32 @@ fn handle_next(
     #[cfg(unix)]
     hold_tick_lock(backend, &name);
 
+    // A log that ends in an unfinished line is cut now, not by the tick's
+    // first event, so that this answer can show it. A cloud session whose
+    // bucket copy can't be looked at first is left to that event. The marks
+    // are taken here, once: a line cut later in the tick, one its own command
+    // left, is for the next `koto next` to show.
+    let mut own_cut = None;
+    let state_path = backend
+        .session_dir(&name)
+        .join(crate::session::state_file_name(&name));
+    if crate::engine::persistence::has_unfinished_line(&state_path).unwrap_or(false) {
+        match backend.cut_unfinished_line(&name) {
+            Ok(cut) => own_cut = cut.map(|c| c.after_seq),
+            Err(e)
+                if e.downcast_ref::<crate::session::cloud::TailNotCompared>()
+                    .is_some() => {}
+            Err(e) => eprintln!("warning: the unfinished last line of the log stays: {e:#}"),
+        }
+        if let Ok(read) = backend.read_events_local(&name) {
+            (header, events) = read;
+        }
+    }
+    let lost = crate::session::lost_piece::unseen(&events);
+    crate::session::lost_piece::warn(&name, &lost, own_cut);
+    let own = lost.iter().find(|piece| Some(piece.after_seq) == own_cut);
+    crate::session::lost_piece::note_own_cut(own.copied());
+
     if events.is_empty() {
         let ne = NextError {
             code: NextErrorCode::PersistenceError,
@@ -8031,8 +8138,13 @@ fn handle_next(
             message: "workflow has been cancelled".to_string(),
             details: vec![],
         };
-        let json = serde_json::json!({"error": err});
-        exit_with_error_code(json, err.code.exit_code());
+        // The one refusal that shows a missing piece and counts as having
+        // shown it: no `koto next` on a cancelled run gets any further.
+        let mut json = serde_json::Map::new();
+        json.insert("error".to_string(), serde_json::json!(err));
+        crate::session::lost_piece::attach(&mut json, &lost);
+        crate::session::lost_piece::record_seen(backend, &name, &lost);
+        exit_with_error_code(serde_json::Value::Object(json), err.code.exit_code());
     }
 
     // Detect the unclaimed-needs-agent case BEFORE derive_machine_state.
@@ -9147,7 +9259,11 @@ fn handle_next(
                     questions: Option<serde_json::Value>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     command_env_notice: Option<&'a str>,
+                    #[serde(flatten)]
+                    lost: serde_json::Map<String, serde_json::Value>,
                 }
+                let mut shown = serde_json::Map::new();
+                crate::session::lost_piece::attach(&mut shown, &lost);
                 let out = DirectedResponse {
                     resp: &resp,
                     reserved_actions: crate::cli::retry::synthesize_reserved_actions(
@@ -9155,6 +9271,7 @@ fn handle_next(
                     ),
                     questions: crate::decisions::questions::report(backend, &name),
                     command_env_notice: command_env_notice.as_deref(),
+                    lost: shown,
                 };
                 let printed = serde_json::to_string(&out)?;
                 // The rules the directive carries, recorded before
@@ -9196,6 +9313,7 @@ fn handle_next(
                         );
                     }
                 }
+                crate::session::lost_piece::record_seen(backend, &name, &lost);
                 journal_response(journal_root, backend, &name, &resp);
                 // The answer goes out through the output check, once the
                 // tick's writes are pushed.
@@ -10954,6 +11072,7 @@ fn handle_next(
                     serde_json::Value::String(notice.clone()),
                 );
             }
+            crate::session::lost_piece::attach(&mut envelope, &lost);
 
             // Issue #17: attach `batch.phase` and (on terminal
             // responses) `batch_final_view` from the most recent
@@ -11136,6 +11255,7 @@ fn handle_next(
                     );
                 }
             }
+            crate::session::lost_piece::record_seen(backend, &name, &lost);
             journal_response(journal_root, backend, &name, &resp);
             // The answer goes out through the output check, once the
             // tick's writes are pushed.
@@ -12623,6 +12743,11 @@ fn handle_cancel(
     // them so the caller has the same visibility regardless of --cleanup.
     let live = cleanup.then(|| session::live_members(backend, sessions_base, name));
     let cleaned = if cleanup {
+        let missing = crate::session::lost_piece::describe_in(
+            &backend
+                .session_dir(name)
+                .join(crate::session::state_file_name(name)),
+        );
         match crate::session::pin::remove_guarded(backend, name) {
             Ok(crate::session::pin::Removal::Kept(guard)) => {
                 // Pinned since the check above: the cancel stands, the
@@ -12639,11 +12764,15 @@ fn handle_cancel(
                 // finished record, including one a crash left behind.
                 #[cfg(unix)]
                 forget_finished_record(backend, name);
+                crate::session::lost_piece::warn_removed(name, &missing);
                 true
             }
-            // An explicit removal: the relation never stops it, so the
-            // guard never answers this.
-            Ok(crate::session::pin::Removal::KeptByRelation(_)) => false,
+            // An explicit removal: neither the relation nor a missing piece
+            // of the log stops it, so the guard never answers these.
+            Ok(
+                crate::session::pin::Removal::KeptByRelation(_)
+                | crate::session::pin::Removal::KeptByLostPiece,
+            ) => false,
             Err(e) => {
                 // The cancel event is already persisted; surface the
                 // cleanup failure without rolling back.

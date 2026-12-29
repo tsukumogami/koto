@@ -1137,12 +1137,19 @@ pub fn run_batch_scheduler_with(
             // answer. It then stays Running, so the tasks behind it stay
             // blocked, and nothing about it is stored: the next tick asks
             // again. A stale skip marker isn't asked about: kept, it would
-            // count as skipped while its task still has to run.
+            // count as skipped while its task still has to run. A log that is
+            // missing a piece doesn't keep the child either: only a `koto next`
+            // on it could show the piece, and this child isn't to go on. The
+            // removal says on stderr what was missing.
+            let mut missing = Vec::new();
             if matches!(target, RespawnTarget::SkipMarker) {
                 if let Some(why) = kept_for(backend, &child_name) {
                     kept.insert(task.name.clone(), why);
                     continue;
                 }
+                let log = crate::session::state_file_name(&child_name);
+                let log = backend.session_dir(&child_name).join(log);
+                missing = crate::session::lost_piece::describe_in(&log);
             }
             if let Err(e) = backend.cleanup(&child_name) {
                 errored.push(TaskSpawnError::new(
@@ -1159,6 +1166,7 @@ pub fn run_batch_scheduler_with(
                 classifications.insert(task.name.clone(), TaskClassification::Failure);
                 continue;
             }
+            crate::session::lost_piece::warn_removed(&child_name, &missing);
             // Drop the stale on-disk snapshot so downstream
             // ready_to_drive computation uses the post-respawn view.
             snapshots.remove(task.name.as_str());

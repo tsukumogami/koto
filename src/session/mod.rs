@@ -22,6 +22,7 @@ pub mod inventory;
 pub(crate) mod lineage;
 pub mod links;
 pub mod local;
+pub(crate) mod lost_piece;
 pub mod mode;
 pub mod name_index;
 pub mod needed;
@@ -694,21 +695,16 @@ pub struct PrefixRead {
 /// mechanism, so a crash between acquisition and drop cannot strand
 /// the parent state file.
 ///
-/// The guard owns the open `File`. Callers should hold it for the
-/// duration of the critical section and let it drop at the end of
-/// scope; there is no explicit `release` method because the guard's
-/// entire job is to tie the lock lifetime to the Rust scope.
+/// Callers should hold it for the duration of the critical section and
+/// let it drop at the end of scope; there is no explicit `release` method
+/// because the guard's entire job is to tie the lock lifetime to the Rust
+/// scope.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct SessionLock {
-    // The field is intentionally read-only and unused outside the
-    // Drop impl: its sole purpose is to keep the file descriptor open
-    // so the kernel-level flock remains held.
-    _file: std::fs::File,
-    // Debug builds record the holder so an idempotent append on the same
-    // thread and file panics instead of deadlocking (see `lock_state_file`).
-    #[cfg(debug_assertions)]
-    _held: crate::engine::persistence::held_state_locks::Held,
+    // Never read: it holds the lock until it is dropped, and lets a write of
+    // the same thread know whose lock it meets.
+    _lock: crate::engine::persistence::StateLock,
 }
 
 /// Non-Unix fallback. koto does not support Windows today; this stub
@@ -1424,6 +1420,19 @@ impl Backend {
         match self {
             Backend::Local(_) => Ok(false),
             Backend::Cloud(b) => b.flush_window(id),
+        }
+    }
+
+    /// Cut the unfinished last line off `id`'s log and leave its mark, for
+    /// `koto session flush` and for the start of every `koto next`; `None` when
+    /// it has none. The cloud backend looks at the bucket's copy first.
+    pub fn cut_unfinished_line(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::engine::persistence::TailCut>> {
+        match self {
+            Backend::Local(b) => b.cut_unfinished_line(id),
+            Backend::Cloud(b) => b.cut_unfinished_line(id),
         }
     }
 
