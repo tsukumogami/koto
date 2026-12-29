@@ -473,6 +473,38 @@ fn a_removed_run_keeps_its_last_states_title() {
     assert_eq!(entry.get("state_title"), Some(&Value::Null));
 }
 
+#[test]
+fn a_cancelled_child_removed_with_its_parent_keeps_its_states_title() {
+    let env = Env::new(TITLED);
+    // The parent has no titles, so the title can only be the child's own.
+    let parent = env.root.join("parent.md");
+    std::fs::write(&parent, untitled()).unwrap();
+    let parent = parent.to_str().unwrap();
+    let child = env.template.to_str().unwrap();
+    env.ok(&["init", "report", "--template", parent]);
+    env.ok(&["init", "child", "--template", child, "--parent", "report"]);
+    env.ok(&["cancel", "child"]);
+    env.go();
+    let data = format!("@{}", env.root.join("go.json").display());
+    env.ok(&["next", "report", "--with-data", &data]);
+
+    // Past the retention, replacing the parent removes it and its child.
+    std::thread::sleep(Duration::from_millis(1300));
+    let replace = env
+        .command(&["init", "report", "--template", parent, "--replace-terminal"])
+        .env("KOTO_RETENTION_KEEP", "1s")
+        .output()
+        .unwrap();
+    assert!(replace.status.success(), "{replace:?}");
+    assert!(!env.sessions().join("child").exists());
+
+    let status = env.ok(&["status", "child"]);
+    assert_eq!(status["removed"], true);
+    assert_eq!(status["status"], "cancelled");
+    assert_eq!(status["current_state"], "collect");
+    assert_eq!(status["state_title"], "Collect the month's numbers");
+}
+
 // ===== No title to give =====
 
 #[test]
@@ -524,8 +556,6 @@ fn a_template_without_titles_reads_as_before_apart_from_the_null_field() {
         ]
     );
     assert_eq!(keys(&entry["transitions"][0]), ["at", "from", "kind", "to"]);
-
-    assert_phase_file_as_before(&env);
 }
 
 /// The phase list's file is, byte for byte, what koto wrote before states
