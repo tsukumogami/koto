@@ -595,6 +595,82 @@ fn init_answers_soon_when_the_bucket_never_answers_for_the_pointer() {
     assert!(took < Duration::from_secs(20), "it took {took:?}");
 }
 
+/// The version floor is raised above this koto after init's own writes and
+/// before its pointer, which is the only write it refuses. The session is
+/// there, so init answers as for any refused pointer. Lowered again, the floor
+/// lets the link after the answer through, and init exits 0. Left in place, it
+/// refuses the link, and init has answered by the time it ends with exit 3.
+#[test]
+fn a_floor_raised_just_before_the_pointer_leaves_it_owed_and_the_answer_printed() {
+    const FLOOR: &str = "koto-floor.";
+    const RAISED: &str = "koto-floor.v1.999.0.0";
+    for lowered in [true, false] {
+        let p = pair();
+        // See a_slow_lookup_of_the_anchor_leaves_the_pointer_its_own_time: the
+        // lookup is then the last request before the pointer.
+        assert_ok(&init(&p.b, "first", &p.child, &[]));
+        let lookup = anchor_to_look_up(&p);
+        // What init's own writes heard of the floor is out of date by the end
+        // of the lookup, so the pointer asks. What the pointer heard isn't,
+        // when the link goes up.
+        let slow = Duration::from_secs(3);
+        p.s3.hold("LIST", &lookup, slow);
+        p.s3.put_after("LIST", &lookup, RAISED, b"{}");
+        p.s3.hold_after(("LIST", &lookup), "LIST", FLOOR, slow);
+        p.s3.clear_requests();
+        let template = template(&p.b);
+        let env = [
+            ("KOTO_ANCHOR", p.child.as_str()),
+            ("KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS", "2"),
+        ];
+        let child =
+            p.b.command_env(&env, &["init", "lane", "--template", &template])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+        // The pointer's own question has been handled and waits for its reply.
+        let asked_after_lookup = || {
+            let requests = p.s3.requests();
+            let of = |r: &fake_s3::Request, prefix: &str| r.list_prefix.as_deref() == Some(prefix);
+            requests
+                .iter()
+                .position(|r| of(r, &lookup))
+                .is_some_and(|at| requests[at..].iter().any(|r| of(r, FLOOR)))
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !asked_after_lookup() {
+            assert!(Instant::now() < deadline, "the pointer asked for no floor");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if lowered {
+            p.s3.remove(RAISED);
+        }
+        let o = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(o.stdout).unwrap();
+        let stderr = String::from_utf8(o.stderr).unwrap();
+
+        let answer: Value = serde_json::from_str(&stdout).expect(&stdout);
+        assert_eq!(answer["name"], "lane", "lowered {lowered}: {answer}");
+        assert_eq!(answer["pointer_owed"]["anchor"], p.child.as_str());
+        let reason = answer["pointer_owed"]["reason"].as_str().unwrap();
+        assert!(reason.contains("version_floor_unmet"), "{reason}");
+        assert!(stderr.contains("warning"), "{stderr}");
+        let code = if lowered { 0 } else { 3 };
+        assert_eq!(o.status.code(), Some(code), "{stderr}");
+        let link_is_there = p.s3.object(&link(&p.b, &p.child, "lane")).is_some();
+        assert_eq!(link_is_there, lowered, "{stderr}");
+
+        // The session is there, and the next tick sends what is missing.
+        assert_ok(&p.b.run(&["status", "lane"]));
+        p.s3.remove(RAISED);
+        let anew = [ALWAYS, ("KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS", "0")];
+        assert_ok(&tick(&p.b, "lane", &p.child, &anew));
+        assert!(p.s3.object(&link(&p.b, &p.child, "lane")).is_some());
+        assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
+    }
+}
+
 /// The held-by link of `workflow` of `home` to `anchor`, in the bucket.
 fn link(home: &Home, anchor: &str, workflow: &str) -> String {
     let p = workspace_prefix(&home.ws);
@@ -753,16 +829,8 @@ fn a_link_that_cannot_be_written_here_does_not_stop_the_pointer() {
     assert!(p.s3.object(&pointer(&p.b, &p.child, "lane")).is_some());
 }
 
-/// Attaching to a session another home works on leaves that home's copy in
-/// step with the bucket, also while the bucket is slow to take the link: the
-/// attach writes nothing of it here before it is sent.
-#[test]
-fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
-    let p = pair();
-    let template = template(&p.b);
-    assert_ok(&p.b.run(&["init", "lane", "--template", &template]));
-    assert_ok(&p.b.run(&["next", "lane", "--no-cleanup"]));
-    // A second home of the same workspace, on a host of its own.
+/// A second home of home B's workspace, on a host of its own.
+fn second_home(p: &Pair) -> Home {
     let mut c = Home::new(&p.s3, "machine-c");
     c.ws = p.b.ws.clone();
     c.cache = p.b.cache.clone();
@@ -772,6 +840,19 @@ fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
         "[machine]\nid = \"id-of-c\"\n",
     )
     .unwrap();
+    c
+}
+
+/// Attaching to a session another home works on leaves that home's copy in
+/// step with the bucket, also while the bucket is slow to take the link: the
+/// attach writes nothing of it here before it is sent.
+#[test]
+fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
+    let p = pair();
+    let template = template(&p.b);
+    assert_ok(&p.b.run(&["init", "lane", "--template", &template]));
+    assert_ok(&p.b.run(&["next", "lane", "--no-cleanup"]));
+    let c = second_home(&p);
 
     let key = link(&p.b, &p.child, "lane");
     p.s3.hold("PUT", &key, Duration::from_secs(8));
@@ -797,6 +878,62 @@ fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
     let out = c.run(&["next", "lane", "--no-cleanup", "--with-data", go]);
     assert_ok(&out);
     assert_eq!(out.json()["state"], "done", "{}", out.stdout);
+}
+
+/// `koto init --supersede` run a second time finds the successor there, and
+/// another home may be working on it. So it holds it as an attach does: it
+/// writes no link here that isn't sent at once, also while the bucket is slow
+/// to take the pointer.
+#[test]
+fn a_repeated_supersede_does_not_stop_another_home_of_the_successor() {
+    let p = pair();
+    let template = template(&p.b);
+    let supersede = [
+        "init",
+        "after",
+        "--template",
+        template.as_str(),
+        "--continues",
+        "plain",
+        "--supersede",
+    ];
+    assert_ok(&p.b.run(&["init", "plain", "--template", &template]));
+    assert_ok(&p.b.run(&supersede));
+    let c = second_home(&p);
+
+    let key = pointer(&p.b, &p.child, "after");
+    p.s3.hold("PUT", &key, Duration::from_secs(4));
+    let again =
+        p.b.command_env(&[("KOTO_ANCHOR", &p.child)], &supersede)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while p.s3.object(&key).is_none() {
+        assert!(Instant::now() < deadline, "no pointer was sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The other home finishes the successor while the pointer is held up.
+    let go = r#"{"go":"yes"}"#;
+    let out = c.run(&["next", "after", "--no-cleanup", "--with-data", go]);
+    assert_ok(&out);
+    assert_eq!(out.json()["state"], "done", "{}", out.stdout);
+    let o = again.wait_with_output().unwrap();
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(0), "{stderr}");
+    assert_eq!(stderr, "");
+    let answer: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(answer["outcome"], "unchanged", "{answer}");
+    assert!(answer.get("pointer_owed").is_none(), "{answer}");
+
+    // Both homes still agree on it.
+    assert!(p.s3.object(&link(&p.b, &p.child, "after")).is_some());
+    for home in [&p.b, &c] {
+        let out = home.run(&["status", "after"]);
+        assert_ok(&out);
+        assert_eq!(out.json()["current_state"], "done", "{}", out.stdout);
+    }
 }
 
 /// An attach has printed its answer by the time it sends the pointer, and no

@@ -498,8 +498,12 @@ fn closes_a_loop(backend: &Backend, succ: &str, pred: &str) -> bool {
 }
 
 /// Run `koto init --supersede`. Prints one JSON object on success; every
-/// refusal prints its error and exits.
-pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
+/// refusal prints its error and exits. Returns whether the successor was
+/// there before, from an earlier run of the command: another home may be
+/// working on it, so the caller holds it as one it attached to
+/// ([`super::session_anchor::hold_after_attach`]), and the answer names no
+/// pointer.
+pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<bool> {
     let SupersedeArgs { name, pred, .. } = *args;
     if let Err(msg) = crate::discover::validate_workflow_name(name) {
         refuse(
@@ -820,9 +824,11 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
     if let Some(answer) = out.as_object_mut() {
         crate::session::lost_piece::attach(answer, &lost);
     }
-    super::session_anchor::point_from_env(backend, name, &mut out, true);
+    if !succ_exists {
+        super::session_anchor::point_from_env(backend, name, &mut out, true);
+    }
     println!("{}", serde_json::to_string(&out)?);
-    Ok(())
+    Ok(succ_exists)
 }
 
 /// Step 2 on the local backend: take `pred`'s `ctx/manifest.lock`, read

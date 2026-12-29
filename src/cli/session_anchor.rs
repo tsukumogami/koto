@@ -526,8 +526,10 @@ pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
     }
 }
 
-/// [`hold_after_init`] for a live session `koto init --attach-live` joined:
-/// link and pointer are both written after the answer, which names neither.
+/// [`hold_after_init`] for a session that was there before the command: one
+/// `koto init --attach-live` joined, or the successor an earlier run of the
+/// same `koto init --supersede` created. Link and pointer are both written
+/// after the answer, which names neither.
 /// Another home may be working on that session, so nothing goes into this
 /// home's copy of it that isn't pushed at once: written ahead of its push,
 /// the link would leave the two copies in conflict. The bucket has the time
@@ -607,6 +609,11 @@ fn hold_and_point<'a>(
 /// command that fails it ends here, as it would at the answer.
 /// `answered_at_exit` is for one whose check comes at its end, `koto init
 /// --supersede`.
+///
+/// The bucket's version floor can be raised between those writes and the
+/// pointer. A refusal only the pointer met leaves it owed like any other, and
+/// neither takes the answer's place nor ends the command with exit 3. One that
+/// the command's own writes met before stays.
 pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
     store: &S,
     session: &str,
@@ -623,11 +630,15 @@ pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
         super::write_contract::finish_quiet();
     }
     let _older = crate::session::store_context::push_older_writes();
+    let refused_before = crate::session::floor::refusal_noted();
     let Some((live, Err(e))) = anchor::point(cloud, session, &name) else {
         return;
     };
     if !anchor::bucket_refused(&e) {
         return;
+    }
+    if !refused_before {
+        cloud.drop_floor_refusal();
     }
     let reason = format!("{e:#}");
     holds_check::make_due(cloud, &live);

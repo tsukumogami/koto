@@ -38,8 +38,9 @@
 //! time is left. The order is the same each time, so while failing ones use
 //! the time up, the closed anchors behind them wait. The caller prints one
 //! line about the failed ones on stderr ([`Unsettled`]) and goes on. All of
-//! it ends [`TIME_LIMIT`] after it began, and what is still missing then is
-//! written by the next ones.
+//! it ends [`TIME_LIMIT`] after it began, or later by the lookup of an anchor
+//! whose header records no prefix (up to 10 seconds), and what is still
+//! missing then is written by the next ones.
 //!
 //! It fails a command in one case: its writes ask for the bucket's version
 //! floor like any other, so it can be the first to learn that the floor was

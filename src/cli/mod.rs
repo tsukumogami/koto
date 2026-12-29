@@ -3479,7 +3479,7 @@ fn run_command(app: App) -> Result<()> {
                     init_entry::usage_error("koto init --supersede requires --template <path>")
                 });
                 let execution_dir = execution_dir.map(canonical_dir);
-                init_supersede::run(
+                let was_there = init_supersede::run(
                     &backend,
                     &init_supersede::SupersedeArgs {
                         name: &name,
@@ -3494,7 +3494,11 @@ fn run_command(app: App) -> Result<()> {
                         expect_state: expect_state.as_deref(),
                     },
                 )?;
-                session_anchor::hold_after_init(&backend, &name);
+                if was_there {
+                    session_anchor::hold_after_attach(&backend, &name);
+                } else {
+                    session_anchor::hold_after_init(&backend, &name);
+                }
                 return Ok(());
             }
             // Resolve `--execution-dir` once, before either init path:

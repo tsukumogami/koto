@@ -203,7 +203,8 @@ a later anchor of its family; then it is that later anchor. So:
   writes each missing one under the closed anchor
   (`src/session/holds_check.rs`). `hold()` links a session to the anchor the
   tick names as well, so one first ticked under the closed anchor's name gets
-  a pointer there too.
+  a pointer there too, while the successor still has that anchor on its list
+  of those to compare.
 - A closed anchor with no successor is the live anchor, so it gets the
   pointer beside the activity event it already receives. The read still
   lists a workflow first held there, and its `complete` stays honest.

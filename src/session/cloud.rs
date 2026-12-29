@@ -2318,6 +2318,17 @@ impl CloudBackend {
         Ok(true)
     }
 
+    /// Take back a refusal of the bucket's version floor that only a holds
+    /// pointer met: the command's answer names the pointer instead. A write
+    /// after it asks for the floor again, and a refusal it meets counts.
+    pub(crate) fn drop_floor_refusal(&self) {
+        if crate::session::floor::drop_refusal() {
+            if let Some(guard) = self.bucket.floor_guard() {
+                guard.drop_answer();
+            }
+        }
+    }
+
     /// How long a listing made on this host stands in for a new one
     /// (`session.cloud.check_window_secs`).
     pub(crate) fn check_window(&self) -> std::time::Duration {

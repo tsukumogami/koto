@@ -469,6 +469,12 @@ impl FloorGuard {
         answer
     }
 
+    /// Let go of the answer this process holds, so that the next write asks
+    /// the memo or the bucket anew.
+    pub(crate) fn drop_answer(&self) {
+        *self.held.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// What the memo says, and how old it is, whatever its age. `None`
     /// when there's no entry, or its time is in the future.
     pub fn memo_answer(&self) -> Option<(FloorAnswer, Duration)> {
@@ -761,6 +767,20 @@ pub fn note_refusal(refusal: &FloorRefusal) {
     if noted.refusal.is_none() {
         noted.refusal = Some(refusal.clone());
     }
+}
+
+/// Whether the gate has refused a write of this process that no answer took.
+pub(crate) fn refusal_noted() -> bool {
+    let noted = noted().lock().unwrap_or_else(|e| e.into_inner());
+    noted.refusal.is_some()
+}
+
+/// Drop the noted refusal, for a caller that names the write it met itself.
+/// It must have seen none before that write ([`refusal_noted`]). Says whether
+/// there was one.
+pub(crate) fn drop_refusal() -> bool {
+    let mut noted = noted().lock().unwrap_or_else(|e| e.into_inner());
+    noted.refusal.take().is_some()
 }
 
 /// The first refusal the gate made, taken, when this process's command is

@@ -1145,8 +1145,9 @@ to `0.9.x`).
   new session in its JSON as `pointer_owed` when the bucket refused it. For
   that it waits for the bucket before it prints: when the bucket doesn't
   answer, the JSON comes up to 5 seconds later than before, though the whole
-  command ends sooner. An init that attaches to a running session prints first,
-  as before, and only warns on stderr. `koto next` waits 5 seconds at most for
+  command ends sooner. An init that attaches to a running session, and a
+  repeated `koto init --supersede` that finds its successor there, print first,
+  as before, and only warn on stderr. `koto next` waits 5 seconds at most for
   the pointer of its own session, then warns, and a later one writes it. Under
   `--offline` nothing is compared.
   After the update, old questions that are still open can show up at the top
