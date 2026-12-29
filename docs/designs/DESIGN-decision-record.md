@@ -1428,9 +1428,11 @@ errs toward less trust.
 **The refusal.** Every check failure is `prompt_unverified` on field `prompt`, naming the pointer
 and the check. A prompt that ended without an answer to the question is `prompt_unanswered` on the
 same field: a caller may keep a pick koto couldn't verify, and here there is none. In the anchor
-that asked, a log that doesn't say which harness sessions the anchor was opened for is
-`agent_session_unknown` on field `in`, apart from the `invalid_decision` on `in` that refuses any
-other answer in the asking session. No record text is echoed, since the record holds the person's whole conversation.
+that asked, evidence from a harness session the anchor wasn't opened for is `prompt_unverified` on
+the evidence's field and names no check, and a log that doesn't say which harness sessions the
+anchor was opened for is `agent_session_unknown` on field `in`, apart from the `invalid_decision`
+on `in` that refuses any other answer in the asking session. No record text is echoed, since the
+record holds the person's whole conversation.
 
 #### Alternatives Considered
 

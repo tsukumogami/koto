@@ -670,7 +670,9 @@ pub fn wait_marker(
 /// harness session `observed`, against the record under `root`, and return
 /// the answer text the call's result holds for the pointer's position.
 /// `recorded` is the harness session koto last recorded driving the
-/// answering koto session, when it holds one; it must be `observed`.
+/// answering koto session, when it holds one; it must be `observed`. For an
+/// answer in the anchor that asked it is `None`, and the caller checks the
+/// anchor's log instead.
 pub fn verify(
     root: Option<&Path>,
     observed: Option<&str>,

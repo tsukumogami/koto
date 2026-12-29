@@ -316,7 +316,8 @@ pub enum OpenedFor {
 }
 
 /// Whether `anchor`'s log names `harness` as an agent session it was opened
-/// or continued for.
+/// or continued for. [`started_events`] can't tell: it skips the lines it
+/// can't read, and one of those may name `harness`.
 pub fn opened_for<S: SessionBackend + ?Sized>(store: &S, anchor: &str, harness: &str) -> OpenedFor {
     let Ok(log) = std::fs::read(state_path(store, anchor)) else {
         return OpenedFor::Unknown;
