@@ -1072,10 +1072,10 @@ to `0.9.x`).
   it is, the answer is refused with `agent_session_unknown`. Under the cloud
   backend it goes through the same check of where the asking session runs as a person's
   other answers. A session's own answer is still refused there, and so is every
-  `answered` answer in a workflow session that asked. When the anchor is
-  removed, its answer goes with it: a copy left elsewhere doesn't stand for the
-  question. `koto decisions answer --help` says when `--in` may name the asking
-  session.
+  `answered` answer whose `--in` names a workflow session that asked. When the
+  anchor is removed, its answer goes with it: a copy left elsewhere doesn't
+  stand for the question. `koto decisions answer --help` says when `--in` may
+  name the asking session.
 - **An unfinished last line no longer stops every later write to a session
   ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
   that was killed, or ran out of room, while it wrote an event could leave

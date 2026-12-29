@@ -804,8 +804,8 @@ when that session is an anchor, since the person answers in the conversation tha
 `koto decisions answer` reads the question through the local store by the asking session's
 name, refuses with `decision_not_found` when it isn't there and with `invalid_decision` (field
 `id`) when it isn't an `escalate`, has an untyped recipient or doesn't read `in-effect`, and
-refuses any other answer `--in` the asking session and a person's answer that fails the checks
-below, all before any write. Under the cloud backend a person's answer is recorded only in the koto
+refuses any other `answered` answer `--in` the asking session and a person's answer that fails the
+checks below, all before any write. Under the cloud backend a person's answer is recorded only in the koto
 home where the asking session runs: `src/cli/answer_place.rs` finds that out before the
 question is read, since the copy here may be old, and refuses with `session_elsewhere` or
 `session_place_unread`. A file in the asker's decision directory whose name isn't a decision id is passed over. An answer read back in `koto/decisions/` is unreadable,
@@ -1324,8 +1324,11 @@ collision would still have to pass the text and option checks.
 the command (`CLAUDE_CODE_SESSION_ID`, R47). When the answering koto session's run-journal sidecar
 holds the harness session koto last saw driving it (written when the session was created, and on
 any later command run with a different driver), the two must agree. For an answer in the anchor
-that asked, the anchor's log decides instead: it has to name the harness session as one the anchor
-was opened for (`anchor::opened_for`). koto then looks one directory
+that asked, the question is which conversation the anchor was opened for, and the anchor's log says
+that. The recorded driver says which harness session koto last saw at work there, and there is none
+when the start hook opened the anchor. So the log takes its place: it has to name the harness
+session as one the anchor was opened for (`anchor::opened_for`), and the rest of the check runs
+unchanged. koto then looks one directory
 below `.claude/projects/` in the effective user's home, read from the account database
 (`getpwuid_r` on the effective uid) and never from `$HOME`, for exactly one regular
 `<harness>.jsonl` that isn't itself a symbolic link, and requires the record's canonical path to

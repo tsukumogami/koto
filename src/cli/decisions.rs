@@ -1650,8 +1650,8 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
 pub struct AnswerArgs {
     /// The session the answer is given in, where it is recorded. For a
     /// person's answer only, it may name the asking session when it is an anchor;
-    /// any other answer in the question's own session is refused. Not given with
-    /// --program, whose answer is recorded in the raiser
+    /// any other `answered` answer in the question's own session is refused. Not
+    /// given with --program, whose answer is recorded in the raiser
     #[arg(
         long = "in",
         value_name = "SESSION",
@@ -2234,7 +2234,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
 
     // The harness session koto last saw driving the answering session, when
     // it saw one: the command's own must be the same. In the asking anchor
-    // its log decides instead ([`check_opened_for`]).
+    // the question is which conversation the anchor was opened for, and its
+    // log says that. The recorded driver says which harness session koto
+    // last saw at work there, and there is none when the start hook opened
+    // the anchor. So the log takes its place there ([`check_opened_for`]);
+    // the rest of the check runs unchanged.
     let recorded_driver = || {
         let read = || crate::telemetry::sidecar::read(&backend.session_dir(&answerer));
         (!in_the_asker).then(read).flatten().and_then(|s| s.driver)

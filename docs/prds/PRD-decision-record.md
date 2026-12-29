@@ -602,11 +602,12 @@ to an id-shaped value, and both say so.
   agent session that drives no workflow has only its anchor, and a person it asks answers in the
   same conversation, so a person's answer may be given in the asking session when that session is
   an anchor. R62 to R67 apply to it, with one difference: in R63 the anchor's own log takes the
-  place of the recorded driver. The log has to name the evidence's harness session as one the
-  anchor was opened for; when it names none, or can't be read, the answer is refused (R71). When
-  the anchor is removed, the answer in it goes too: a copy that survives doesn't stand for the
-  question. An asking session that isn't an anchor takes no `answered` answer through `--in`, and
-  no asking session takes a session's.
+  place of the recorded driver, since the log says which conversation the anchor was opened for.
+  The log has to name the evidence's harness session as one the anchor was opened for; when it
+  names none, can't be read, or has a damaged line that may hide the one asked about, the answer
+  is refused (R71). When the anchor is removed, the answer in it goes too: a copy that survives
+  doesn't stand for the question. An asking session that isn't an anchor takes no `answered`
+  answer through `--in`, and no asking session takes a session's.
 - **R52.** `koto decisions open --person <handle>` lists every question in this host's store whose
   recipient is that person and that is open. It takes no session argument and makes no chain test:
   a question is listed whether or not its session has a parent, an anchor or any link. Each entry
