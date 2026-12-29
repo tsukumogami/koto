@@ -564,46 +564,46 @@ fn a_failed_index_listing_changes_nothing_on_an_undeclared_bucket() {
         }),
     ];
 
-    std::thread::scope(|scope| {
-        for (label, fault) in faults {
-            scope.spawn(move || {
-                let s3 = FakeS3::start(BUCKET);
-                let first = Host::new(&s3);
-                let second = Host::new(&s3);
-                let a = first.dir("a");
-                first.init(&a);
-                let mut others = plant_prefixes(&s3, 10);
-                plant_state(&s3, &others[6], OLD);
-                others.push(prefix_of(&a));
-                let dir = second.dir("elsewhere");
-                fault(&s3);
-                s3.clear_requests();
+    // One fault at a time: each has a bucket and hosts of its own, so faults
+    // side by side share nothing and only add threads (koto#1307). The three
+    // lookups of a fault stay side by side: they share a host and a bucket, so
+    // this is where one koto could disturb another.
+    for (label, fault) in faults {
+        let s3 = FakeS3::start(BUCKET);
+        let first = Host::new(&s3);
+        let second = Host::new(&s3);
+        let a = first.dir("a");
+        first.init(&a);
+        let mut others = plant_prefixes(&s3, 10);
+        plant_state(&s3, &others[6], OLD);
+        others.push(prefix_of(&a));
+        let dir = second.dir("elsewhere");
+        fault(&s3);
+        s3.clear_requests();
 
-                let outs: Vec<(&str, Out)> = std::thread::scope(|inner| {
-                    let runs: Vec<_> = [GHOST, OLD, WF]
-                        .into_iter()
-                        .map(|name| {
-                            let (second, dir) = (&second, &dir);
-                            inner.spawn(move || (name, second.exists(dir, name)))
-                        })
-                        .collect();
-                    runs.into_iter().map(|r| r.join().unwrap()).collect()
-                });
-                for (name, out) in &outs {
-                    assert!(
-                        !out.stdout.contains("can't tell"),
-                        "{label}, {name}: {}",
-                        out.describe()
-                    );
-                    match *name {
-                        GHOST => assert_absent(out),
-                        _ => assert_unlocated(out, "context exists", name, "no_local_copy"),
-                    }
-                }
-                assert_swept(&s3, &others, GHOST);
-            });
+        let outs: Vec<(&str, Out)> = std::thread::scope(|scope| {
+            let runs: Vec<_> = [GHOST, OLD, WF]
+                .into_iter()
+                .map(|name| {
+                    let (second, dir) = (&second, &dir);
+                    scope.spawn(move || (name, second.exists(dir, name)))
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (name, out) in &outs {
+            assert!(
+                !out.stdout.contains("can't tell"),
+                "{label}, {name}: {}",
+                out.describe()
+            );
+            match *name {
+                GHOST => assert_absent(out),
+                _ => assert_unlocated(out, "context exists", name, "no_local_copy"),
+            }
         }
-    });
+        assert_swept(&s3, &others, GHOST);
+    }
 }
 
 /// A failed top-level listing is "can't tell" even when the index names

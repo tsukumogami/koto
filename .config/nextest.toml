@@ -25,6 +25,28 @@ path = "junit.xml"
 # sit under `default` because every profile, `ci` included, inherits them, so
 # local and CI runs serialize the same tests.
 [test-groups]
+wide-lookups = { max-threads = 1 }
+
+# These tests conflict with each other over the number of processes and
+# threads a user may have. Each makes a lookup ask 64 or more workspace
+# prefixes, so koto uses its full HELD_ELSEWHERE_FANOUT (src/session/cloud.rs):
+# 64 workers, and for each a request thread, the HTTP client's timeout thread
+# and a thread in the fake bucket. Alone, each test peaked at 263 to 284 in
+# all, and several side by side pass 600; a machine with a low limit then
+# refuses a new thread or process (koto#1307). A new or renamed test whose
+# lookup asks that many prefixes must be named here; nothing adds it by itself.
+[[profile.default.overrides]]
+filter = '''
+binary(=cloud_index_lookup_test) & (
+    test(=a_missing_name_on_a_degraded_declared_bucket_asks_a_bounded_number_of_listings)
+    | test(=a_name_with_more_entries_than_the_cap_falls_back_to_the_sweep)
+    | test(=a_slow_sweep_prints_the_index_audit_hint)
+    | test(=a_sweep_cut_at_the_deadline_is_cant_tell_never_not_found)
+    | test(=a_sweep_cut_at_the_deadline_is_timed_out_on_an_undeclared_bucket)
+    | test(=k_leftover_entries_on_a_declared_bucket_cost_k_confirming_listings_in_two_waves)
+)
+'''
+test-group = 'wide-lookups'
 
 # This test prints the peak number of zombies it saw, and nextest hides what a
 # passing test prints. Showing it lets a peak that creeps toward the bound be
