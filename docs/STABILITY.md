@@ -425,13 +425,17 @@ The records it reads, promised as the items above are:
    anchor whose header has `holds_recorded: true` records a pointer for
    every workflow held while it is its family's live anchor. A workflow
    held through it after it closed and a successor opened has its pointer
-   under that successor, and the closed anchor is left as it was.
+   under that successor. Under the cloud backend koto can still write a
+   pointer under the closed anchor later, for a workflow with a held-by
+   link to it whose pointer the bucket lacks there.
 2. **Holds pointers.** A file `<anchor dir>/ctx/koto/holds/<W>` says the
    anchor held workflow `<W>`. Its body is a JSON object with `v`,
    `holder_session_id` and `at`, at most 4 KiB. In the bucket the key
-   adds the writer's workspace prefix, `<anchor's prefix>/<anchor>/ctx/koto/holds/<writer's prefix>/<W>`;
-   the bucket read follows only a pointer its own workspace prefix wrote,
-   and counts any other entry in `refused` without reading under it.
+   adds a workspace prefix, `<anchor's prefix>/<anchor>/ctx/koto/holds/<Wp>/<W>`.
+   `<Wp>` is the prefix `<W>`'s header records, or that of the directory
+   the writer ran in when the header records none. The bucket read follows
+   only a pointer whose `<Wp>` is its own workspace prefix, and counts any
+   other entry in `refused` without reading under it.
 3. **Held-by links.** A file
    `<workflow dir>/ctx/koto/links/held-by/<anchor>` whose body's
    `session` names that anchor bears a pointer out. A pointer without one

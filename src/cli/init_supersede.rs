@@ -499,7 +499,7 @@ fn closes_a_loop(backend: &Backend, succ: &str, pred: &str) -> bool {
 
 /// Run `koto init --supersede`. Prints one JSON object on success; every
 /// refusal prints its error and exits. Returns whether the successor was
-/// there before, from an earlier run of the command: another home may be
+/// there already, so that this run didn't create it: another home may be
 /// working on it, so the caller holds it as one it attached to
 /// ([`super::session_anchor::hold_after_attach`]), and the answer names no
 /// pointer.
@@ -685,7 +685,11 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<bool> {
 
     // 3. Create, unless an earlier run already did.
     let mut environment_report = None;
-    if !backend.exists(name) {
+    // Asked again, and this answer decides the order of the holds below:
+    // `succ_exists` can be a lookup that failed, or another home has made the
+    // successor since.
+    let was_there = backend.exists(name);
+    if !was_there {
         let (_, report) = super::create_session(
             backend,
             name,
@@ -824,11 +828,11 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<bool> {
     if let Some(answer) = out.as_object_mut() {
         crate::session::lost_piece::attach(answer, &lost);
     }
-    if !succ_exists {
+    if !was_there {
         super::session_anchor::point_from_env(backend, name, &mut out, true);
     }
     println!("{}", serde_json::to_string(&out)?);
-    Ok(succ_exists)
+    Ok(was_there)
 }
 
 /// Step 2 on the local backend: take `pred`'s `ctx/manifest.lock`, read

@@ -1189,16 +1189,23 @@ session and are never accepted as a credential.
   states, logged transition times and positions in one call that opens a
   dozen objects for a typical session, where today it would scan the whole
   store at several seconds a call.
-- The pointer self-heals. Because `hold()` checks on every tick, a lost or
-  never-written pointer comes back the next time the workflow ticks, and
-  pre-release workflows need no migration step.
+- The pointer self-heals. Because `hold()` checks on every tick, a pointer
+  this host never wrote comes the next time the workflow ticks, and
+  pre-release workflows need no migration step. One the bucket lost is
+  written again by a comparison under the anchor, which is due ten minutes
+  after the last complete one.
 - A total is shown only when it's the fixed path's length, and the route
   depth moves back on a rewind, so neither number ever runs ahead of the
   workflow.
 - The family gets one contract: the four open points are settled for every
   entry point, not just this one, and the types the forward-read design
   named are sketched in one place.
-- No existing command's output or exit code changes.
+- The read and the pointer a tick writes changed no existing command's
+  output or exit code. What came later for a pointer the bucket refused or
+  lost does: `koto init` can answer with `pointer_owed`, `koto next` and
+  `koto session anchor open` can warn on stderr, and a command whose
+  comparison is the first to meet a version floor above this koto ends with
+  exit 3.
 
 ### Negative
 

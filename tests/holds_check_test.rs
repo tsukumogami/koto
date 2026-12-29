@@ -831,13 +831,18 @@ fn a_link_that_cannot_be_written_here_does_not_stop_the_pointer() {
 
 /// A second home of home B's workspace, on a host of its own.
 fn second_home(p: &Pair) -> Home {
-    let mut c = Home::new(&p.s3, "machine-c");
+    home_beside_b(p, "machine-c", "id-of-c")
+}
+
+/// A home of its own, named `machine`, in home B's workspace.
+fn home_beside_b(p: &Pair, machine: &str, id: &str) -> Home {
+    let mut c = Home::new(&p.s3, machine);
     c.ws = p.b.ws.clone();
     c.cache = p.b.cache.clone();
     std::fs::create_dir_all(c.home.join(".koto")).unwrap();
     std::fs::write(
         c.home.join(".koto/config.toml"),
-        "[machine]\nid = \"id-of-c\"\n",
+        format!("[machine]\nid = \"{id}\"\n"),
     )
     .unwrap();
     c
@@ -880,6 +885,19 @@ fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
     assert_eq!(out.json()["state"], "done", "{}", out.stdout);
 }
 
+/// The command that makes `after` supersede `plain`.
+fn supersede(template: &str) -> [&str; 7] {
+    [
+        "init",
+        "after",
+        "--template",
+        template,
+        "--continues",
+        "plain",
+        "--supersede",
+    ]
+}
+
 /// `koto init --supersede` run a second time finds the successor there, and
 /// another home may be working on it. So it holds it as an attach does: it
 /// writes no link here that isn't sent at once, also while the bucket is slow
@@ -888,23 +906,57 @@ fn an_attach_with_a_slow_link_does_not_stop_another_home_of_the_session() {
 fn a_repeated_supersede_does_not_stop_another_home_of_the_successor() {
     let p = pair();
     let template = template(&p.b);
-    let supersede = [
-        "init",
-        "after",
-        "--template",
-        template.as_str(),
-        "--continues",
-        "plain",
-        "--supersede",
-    ];
     assert_ok(&p.b.run(&["init", "plain", "--template", &template]));
-    assert_ok(&p.b.run(&supersede));
+    assert_ok(&p.b.run(&supersede(&template)));
     let c = second_home(&p);
+    let stderr = repeat_while_another_home_finishes(&p, &c, &template);
+    assert_eq!(stderr, "");
+}
 
+/// The same when the repeat's first look for the successor gets no answer and
+/// only the one before the create finds it. A third home made it, so this one
+/// has no copy that would answer the first look. The maker isn't the home that
+/// ticks it either: a home that already has a copy can be refused a tick after
+/// another home's write, whatever the repeat does.
+#[test]
+fn a_repeated_supersede_that_finds_the_successor_late_does_not_stop_its_home() {
+    let p = pair();
+    let template = template(&p.b);
+    assert_ok(&p.b.run(&["init", "plain", "--template", &template]));
+    let maker = home_beside_b(&p, "machine-d", "id-of-d");
+    assert_ok(&maker.run(&supersede(&template)));
+    let c = second_home(&p);
+    let state = format!("{}/after/koto-after.state.jsonl", workspace_prefix(&p.b.ws));
+    assert!(p.s3.object(&state).is_some());
+    p.s3.clear_requests();
+    // One look: rust-s3 asks a second time by itself.
+    p.s3.fail_times("HEAD", &state, 503, 2);
+    let stderr = repeat_while_another_home_finishes(&p, &c, &template);
+    // The failed look is said, and nothing else.
+    assert!(
+        stderr.starts_with("koto: checking whether the bucket holds session 'after' failed"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let looks =
+        p.s3.requests()
+            .iter()
+            .filter(|r| r.method == "HEAD" && r.key == state)
+            .count();
+    assert!(
+        looks > 2,
+        "{looks} requests: no look came after the failed one"
+    );
+}
+
+/// Home B supersedes `plain` with `after` again under an anchor. While its
+/// pointer is held up, home `c` finishes `after`. Both must succeed and agree
+/// on the session afterwards. Returns what the repeat said on stderr.
+fn repeat_while_another_home_finishes(p: &Pair, c: &Home, template: &str) -> String {
     let key = pointer(&p.b, &p.child, "after");
     p.s3.hold("PUT", &key, Duration::from_secs(4));
     let again =
-        p.b.command_env(&[("KOTO_ANCHOR", &p.child)], &supersede)
+        p.b.command_env(&[("KOTO_ANCHOR", &p.child)], &supersede(template))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -922,18 +974,18 @@ fn a_repeated_supersede_does_not_stop_another_home_of_the_successor() {
     let o = again.wait_with_output().unwrap();
     let stderr = String::from_utf8(o.stderr).unwrap();
     assert_eq!(o.status.code(), Some(0), "{stderr}");
-    assert_eq!(stderr, "");
     let answer: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(answer["outcome"], "unchanged", "{answer}");
     assert!(answer.get("pointer_owed").is_none(), "{answer}");
 
     // Both homes still agree on it.
     assert!(p.s3.object(&link(&p.b, &p.child, "after")).is_some());
-    for home in [&p.b, &c] {
+    for home in [&p.b, c] {
         let out = home.run(&["status", "after"]);
         assert_ok(&out);
         assert_eq!(out.json()["current_state"], "done", "{}", out.stdout);
     }
+    stderr
 }
 
 /// An attach has printed its answer by the time it sends the pointer, and no
