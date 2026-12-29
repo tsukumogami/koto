@@ -407,6 +407,17 @@ mod tests {
         assert_eq!(last_step(&log), found(A, "a"));
     }
 
+    /// A repair of this home's copy, and the note that somebody saw it, move
+    /// no session, whatever home a line of them names.
+    #[test]
+    fn a_repaired_copy_doesnt_move_the_session() {
+        let step = line("transitioned", Some((A, "a")));
+        let cut = line("log_tail_cut", Some((B, "b")));
+        let seen = line("log_tail_seen", Some((B, "b")));
+        assert_eq!(last_step(&log(&[step.clone(), cut.clone()])), found(A, "a"));
+        assert_eq!(last_step(&log(&[step, cut, seen])), found(A, "a"));
+    }
+
     /// A part of a log may start inside a line, and what is left of that line
     /// can read as an event of its own.
     #[test]

@@ -151,6 +151,12 @@ pub fn check_id_log(name: &str, state_path: &Path) -> Result<(), SessionIdChange
     check_id(name, state_path, &line)
 }
 
+/// Whether `e` refused a write because its session's name went to another
+/// session since this process read it.
+pub(crate) fn session_id_changed(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<SessionIdChanged>())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

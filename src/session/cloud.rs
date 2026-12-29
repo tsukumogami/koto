@@ -30,11 +30,12 @@ use s3::{Bucket, Region};
 
 use crate::config::CloudConfig;
 use crate::engine::atomic_fs::StagedFile;
-use crate::engine::persistence::LogLeft;
+use crate::engine::persistence::{whole_lines, AppendFailed, LogLeft, WholeLines};
 use crate::engine::reentrancy;
 use crate::session::batch::{self, BatchLock, Journal, Pending};
 use crate::session::context::{is_host_local_key, is_pin_record_key, ContextStore};
-use crate::session::context_event::ContextEventFailed;
+use crate::session::context_event::{refused_before_append, ContextEventFailed};
+use crate::session::id_check::session_id_changed;
 use crate::session::local::{repo_id, LocalBackend};
 use crate::session::name_index;
 use crate::session::object_names;
@@ -2790,10 +2791,12 @@ impl CloudBackend {
     /// - A copy that can't be fetched fails the push with an error that says
     ///   so, since nothing is known about how the two logs stand.
     ///
+    /// Only the copy's whole lines count, whatever part of an event it ends
+    /// in.
+    ///
     /// After [`STATE_PUT_TRIES`] refused PUTs whose copies never diverged, a
-    /// last copy with the same header and events as `data` ends the push as
-    /// done; otherwise it fails as [`PushReason::Unreachable`] and stays
-    /// owed.
+    /// last copy that is `data` byte for byte ends the push as done; otherwise
+    /// it fails as [`PushReason::Unreachable`] and stays owed.
     ///
     /// `stamped` is the state ETag this host had recorded synced. A caller
     /// that reads the local log reads the stamp first: read after the bytes, a stamp another process on this host
@@ -2833,9 +2836,12 @@ impl CloudBackend {
         let mut tries = 1;
         while sent.as_ref().is_err_and(is_precondition_failed) {
             // The copy moved, or appeared, since this host last saw it.
-            let current = self.fetch_state_with_etag(&key)?;
+            let current = self
+                .fetch_state_with_etag(&key)?
+                .map(|(remote, etag)| (whole_lines(remote), etag));
             let last = tries == STATE_PUT_TRIES;
-            if let Some((remote, _)) = &current {
+            if let Some((copy, _)) = &current {
+                let remote = &copy.data;
                 // The push holds every event the copy has: more of them, or
                 // the same under a header this host rewrote. Another
                 // session's copy under the name (a re-created session) is
@@ -2844,7 +2850,7 @@ impl CloudBackend {
                 // session written over.
                 let order = state_log::compare(data, remote);
                 if order == state_log::LogOrder::RemoteExtends
-                    || (last && order == state_log::LogOrder::Same)
+                    || (last && order == state_log::LogOrder::Same && !copy.left_out)
                 {
                     // The bucket already holds every event of this push,
                     // most often with more after them: another process
@@ -2947,10 +2953,12 @@ impl CloudBackend {
         if self.probes.read_only || !summary_owed(&dir) {
             return;
         }
-        let Ok(data) = std::fs::read(dir.join(state_file_name(id))) else {
+        let Ok(log) = std::fs::read(dir.join(state_file_name(id))) else {
             clear_summary_owed(&dir);
             return;
         };
+        // The stamp is of what a push sent.
+        let data = whole_lines(log).data;
         let Some(stamp) = self.stamp(id).filter(|s| s.matches(&data)) else {
             return;
         };
@@ -3333,13 +3341,28 @@ impl CloudBackend {
         let dir = self.local.session_dir(id);
         let seen = owed::pending(&dir, OwedClass::StateLog);
         let stamped = self.stamp(id).and_then(|s| s.state_etag);
-        let data = std::fs::read(&state_path)
-            .with_context(|| format!("reading local state file: {}", state_path.display()))?;
+        let log = self.log_to_push(id)?;
         self.carry_pin_records(id);
         self.settle_owed_manifest(id);
-        self.put_state_stamped(id, &data, stamped)
-            .inspect(|()| owed::confirm(&dir, OwedClass::StateLog, seen))
-            .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))
+        self.put_state_stamped(id, &log.data, stamped)
+            .inspect_err(|_| owed::mark_failed(&dir, OwedClass::StateLog))?;
+        // A log that wasn't owed when this push began gets no mark for a line
+        // left out: its writer may have finished and pushed it by now.
+        match seen {
+            Some(_) if log.left_out => owed::keep_log(&dir, seen),
+            _ => owed::confirm(&dir, OwedClass::StateLog, seen),
+        }
+        Ok(())
+    }
+
+    /// What a push sends of `id`'s local log: its whole lines. Every push
+    /// reads the log here. A line left out isn't in the bucket, so the push
+    /// doesn't confirm the log.
+    fn log_to_push(&self, id: &str) -> anyhow::Result<WholeLines> {
+        let path = self.local.session_dir(id).join(state_file_name(id));
+        let log = std::fs::read(&path)
+            .with_context(|| format!("reading local state file: {}", path.display()))?;
+        Ok(whole_lines(log))
     }
 
     /// `e`, the error a push of `id` failed with, carrying its typed
@@ -3781,8 +3804,13 @@ impl CloudBackend {
         // lock: an append landing after the comparison read the log would
         // otherwise be dropped by the replacement (koto#239). The copy goes
         // in by temp file and rename, so no reader finds the log truncated.
+        // Only whole lines count on either side: a part of an event the
+        // bucket's copy ends in never comes here.
+        let remote = whole_lines(response.bytes().to_vec()).data;
         let replace = || {
-            refuse_cross_import_pull(id, &state_path, response.bytes())?;
+            refuse_cross_import_pull(id, &state_path, &remote)?;
+            let mut pulled = remote.clone();
+            let mut replaced = None;
             // The fetched copy replaces the local log only when it holds
             // every local event (koto#477). Another directory's copy, or
             // one pushed before this host's last append went up, may lack
@@ -3791,7 +3819,9 @@ impl CloudBackend {
             // copy that holds events the local log lacks as well refuses
             // rather than drop either side.
             if let Ok(local) = std::fs::read(&state_path) {
-                let keep_local = match state_log::compare(&local, response.bytes()) {
+                let whole = whole_lines(local.clone()).data;
+                let order = state_log::compare(&whole, &remote);
+                let keep_local = match order {
                     state_log::LogOrder::Same
                     | state_log::LogOrder::RemoteExtends
                     | state_log::LogOrder::Unrelated => false,
@@ -3799,7 +3829,7 @@ impl CloudBackend {
                     // bucket's header is newer only when the local file
                     // is still what this host last synced under this key.
                     state_log::LogOrder::HeaderOnly => {
-                        !self.stamp(id).is_some_and(|s| s.matches(&local))
+                        !self.stamp(id).is_some_and(|s| s.matches(&whole))
                     }
                     state_log::LogOrder::LocalExtends => true,
                     state_log::LogOrder::Diverged => {
@@ -3807,25 +3837,42 @@ impl CloudBackend {
                             id,
                             &key,
                             "the pull was refused",
-                            &local,
-                            response.bytes(),
+                            &whole,
+                            &remote,
                         ))
                     }
                 };
                 if keep_local {
-                    self.record_synced(id, Some(&remote_etag), response.bytes(), false);
+                    self.record_synced(id, Some(&remote_etag), &remote, false);
                     return Ok(());
                 }
+                // Over the same events, an unfinished line here stays: the
+                // next write cuts it and records the cut.
+                if matches!(
+                    order,
+                    state_log::LogOrder::Same | state_log::LogOrder::HeaderOnly
+                ) {
+                    pulled.extend_from_slice(&local[whole.len()..]);
+                }
+                replaced = Some((local, whole));
             }
-            crate::engine::persistence::replace_log_bytes(&state_path, response.bytes())
-                .with_context(|| {
+            crate::engine::persistence::replace_log_bytes(&state_path, &pulled).with_context(
+                || {
                     format!(
                         "cloud sync: failed to write the pulled state of session '{}' to {}",
                         id,
                         state_path.display()
                     )
-                })?;
-            self.record_synced(id, Some(&remote_etag), response.bytes(), false);
+                },
+            )?;
+            if let Some((local, whole)) = replaced {
+                say_lost_part(id, &local, &whole, &remote);
+            }
+            // A log here that ends in the same part still holds it.
+            if pulled != response.bytes().as_ref() {
+                say_left_out(id, response.bytes(), &remote);
+            }
+            self.record_synced(id, Some(&remote_etag), &remote, false);
             Ok(())
         };
         // A host that never held the session has no directory for it yet,
@@ -5618,23 +5665,15 @@ impl CloudBackend {
         timestamp: &str,
         held: crate::engine::persistence::HeldLogLock,
     ) -> anyhow::Result<()> {
-        let journal = self.commit_logged_held(id, payload, timestamp, held, &mut None)?;
+        let begun = self.begin_logged(id)?;
+        let journal = self.commit_logged_held(id, payload, timestamp, held, begun.batch)?;
         self.push_logged(id, journal)
     }
 
-    /// [`CloudBackend::append_logged_held`] up to its push: the event is in
-    /// the log and its after-commit steps ran. Returns the batch it went
-    /// into, for [`CloudBackend::push_logged`]. An error means the event's
-    /// line didn't go in whole, or wasn't synced. `made` gets the mark that
-    /// says the log is owed when this call made it.
-    fn commit_logged_held(
-        &self,
-        id: &str,
-        payload: &crate::engine::types::EventPayload,
-        timestamp: &str,
-        held: crate::engine::persistence::HeldLogLock,
-        made: &mut Option<u64>,
-    ) -> anyhow::Result<Option<Journal>> {
+    /// What comes before an append to `id`'s log, under its append lock: the
+    /// batch the append goes into is opened, when it goes into one, and the
+    /// log is marked owed. An error means the log is as it was.
+    fn begin_logged(&self, id: &str) -> anyhow::Result<BegunAppend> {
         self.refuse_if_read_only(&format!("appending to the log of '{}'", id))?;
         // Opening the batch runs the version check, which refuses a
         // conflict before anything of this write lands or is marked owed.
@@ -5643,11 +5682,32 @@ impl CloudBackend {
         } else {
             None
         };
-        *made = self.mark_log_owed(id)?;
+        let made = self.mark_log_owed(id)?;
+        Ok(BegunAppend { batch, made })
+    }
+
+    /// [`CloudBackend::append_logged_held`] from [`CloudBackend::begin_logged`],
+    /// which opened `batch`, up to its push: the event is in the log and its
+    /// after-commit steps ran. Returns the batch it went into, for
+    /// [`CloudBackend::push_logged`]. An error means the event's line didn't
+    /// go in whole, or wasn't synced.
+    fn commit_logged_held(
+        &self,
+        id: &str,
+        payload: &crate::engine::types::EventPayload,
+        timestamp: &str,
+        held: crate::engine::persistence::HeldLogLock,
+        batch: Option<(Journal, BatchLock)>,
+    ) -> anyhow::Result<Option<Journal>> {
         // Releases `held` once the line is in, before the after-commit
         // steps and the push.
         let commit = self.commit_noted_event(id, held, payload, timestamp)?;
-        let journal = batch.map(|(journal, _lock)| journal);
+        let journal = batch.map(|(journal, lock)| {
+            // The after-commit steps take the append lock, which goes before
+            // the batch lock.
+            drop(lock);
+            journal
+        });
         self.local.after_commit(id, payload, &commit);
         Ok(journal)
     }
@@ -5665,9 +5725,12 @@ impl CloudBackend {
     /// [`CloudBackend::mark_log_owed`] just marked. An append refused before
     /// its line went in, by a fence, another session under the name or
     /// another store, wrote nothing, and neither did one that failed with the
-    /// log as it was: its note is taken back, so the command answers with the
-    /// error. A log that changed may hold the line or part of it, and keeps
-    /// the note. The log stays marked, which costs a push.
+    /// log as it was or says that nothing of the event is there: its note is
+    /// taken back, so the command answers with the error. A repair of the
+    /// log's end is no write of the event. Any other log that changed may
+    /// hold the line or part of it, and keeps the note. The log stays marked,
+    /// which costs a push; only [`CloudBackend::add_context_steps`] takes back
+    /// the mark it made.
     fn commit_noted_event(
         &self,
         id: &str,
@@ -5681,7 +5744,10 @@ impl CloudBackend {
         self.local
             .commit_event_held(id, held, payload, timestamp)
             .inspect_err(|e| {
-                if refused_before_append(e) || unchanged_since(&log, before) {
+                let nothing_there = e
+                    .downcast_ref::<AppendFailed>()
+                    .is_some_and(|f| matches!(f.left, LogLeft::Appendable | LogLeft::Unappendable));
+                if refused_before_append(e) || nothing_there || unchanged_since(&log, before) {
                     take_back_own_write(&self.local.session_dir(id));
                 }
             })
@@ -5803,28 +5869,28 @@ impl CloudBackend {
         let log = self.local.state_path(id);
         // Nobody else appends while `held` is.
         let before = file_stamp(&log);
-        let mut made = None;
+        let begun = self.begin_logged(id).map_err(|e| {
+            if refused_before_append(&e) || is_hard_sync_error(&e) {
+                return e;
+            }
+            ContextEventFailed::not_begun(id, event, e)
+        })?;
         let journal = self
-            .commit_logged_held(id, event, timestamp, held, &mut made)
+            .commit_logged_held(id, event, timestamp, held, begun.batch)
             .map_err(|e| {
-                if refused_before_append(&e) || is_hard_sync_error(&e) {
-                    return e;
-                }
                 let e = ContextEventFailed::wrap(id, event, e);
-                // The log's push is owed only for what this add put there. A
-                // flush can't write the event, and it would send the bucket
-                // a line that isn't whole.
+                // The log's push is owed for what this add put there, which
+                // can be a repair of the log's end without the event: a cut,
+                // a split or a newline.
                 let owes_nothing = e
                     .downcast_ref::<ContextEventFailed>()
                     .is_some_and(|f| match f.left {
-                        LogLeft::Whole => false,
-                        LogLeft::Unfinished => true,
-                        LogLeft::Appendable | LogLeft::Unappendable => {
-                            unchanged_since(&log, before)
-                        }
+                        Some(LogLeft::Whole | LogLeft::Unfinished) => false,
+                        Some(LogLeft::Appendable) => taken_back_since(&log, before),
+                        Some(LogLeft::Unappendable) | None => unchanged_since(&log, before),
                     });
                 if owes_nothing {
-                    owed::confirm(&self.local.session_dir(id), OwedClass::StateLog, made);
+                    owed::confirm(&self.local.session_dir(id), OwedClass::StateLog, begun.made);
                 }
                 e
             })?;
@@ -6052,6 +6118,63 @@ impl CloudBackend {
         Ok(was_open)
     }
 
+    /// Cut the unfinished last line off `id`'s log (`koto session flush`, and
+    /// `koto next` before it looks at the log), and mark the log owed for the
+    /// push that follows. `None` when it has none, which sends no request.
+    ///
+    /// The bucket's copy comes first: when it holds more events, among them
+    /// perhaps the very one this host has part of, the pull takes that copy
+    /// and leaves nothing to cut. When that copy can't be looked at, nothing
+    /// is cut ([`TailNotCompared`]): it may hold an event with the seq the
+    /// mark would get, which is a conflict a person has to settle, and
+    /// neither caller has an event yet that needs the cut now. An append does,
+    /// and cuts without an answer: `koto next` goes on after the refusal and
+    /// leaves the line to its first event.
+    pub(crate) fn cut_unfinished_line(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<crate::engine::persistence::TailCut>> {
+        use crate::engine::persistence;
+
+        let path = self.local.state_path(id);
+        if !persistence::has_unfinished_line(&path)? {
+            return Ok(None);
+        }
+        self.refuse_if_read_only(&format!("cutting the log of '{}'", id))?;
+        self.check_not_migrated_to_write(id)?;
+        // The pull leaves the bucket alone for a session this process writes
+        // with no request, and for a command a tick on it runs.
+        if offline(id) || reentrancy::runs_inside_tick_of(id) {
+            return Err(anyhow::Error::new(TailNotCompared::new(id)));
+        }
+        // It also goes on with this host's copy after a listing that failed.
+        // It asks for no other listing than this one, whose failure stops the
+        // cut.
+        self.probe_for(id, false)
+            .map_err(|e| e.context(TailNotCompared::new(id)))?;
+        self.pull_state(id, None)?;
+        let held = persistence::hold_log_lock(&path, persistence::LOG_REPLACE_LOCK_WAIT)?;
+        // Its writer may have finished the line by now, or the pull brought
+        // it whole.
+        if !persistence::has_unfinished_line(&path)? {
+            return Ok(None);
+        }
+        // Another process opened a batch since the flush closed the last
+        // one, and with a batch open the pull fetches nothing. A batch the
+        // pull pushed itself is closed by now: that push went up only over
+        // the copy this host last synced, which holds nothing more.
+        if self.journal(id).is_open() {
+            return Err(anyhow::Error::new(TailNotCompared::new(id)));
+        }
+        let dir = self.local.session_dir(id);
+        // Before the cut, so a process stopped after it leaves the log listed.
+        let made = owed::mark_new(&dir, OwedClass::StateLog)
+            .map_err(|e| persistence::TailCutFailed::before(&path, &e))?;
+        // A cut that fails leaves the log as it was, and nothing new to push.
+        persistence::cut_unfinished_line(&held, &path)
+            .inspect_err(|_| owed::confirm(&dir, OwedClass::StateLog, made))
+    }
+
     /// Push what an earlier command left owed of `id`
     /// ([`crate::session::owed::owed`]) before this one writes
     /// (DESIGN-koto-cloud-write-integrity, Decision 3), in the order a push
@@ -6158,14 +6281,17 @@ impl CloudBackend {
                     .map_err(|e| self.push_failed(id, e))?;
             }
         }
-        let left = owed::owed(&dir);
+        let left = owed::owed_here(&dir);
         if owed::any_required(&left) {
             let failure = PushFailure::Owed {
                 reason: PushReason::Unreachable,
                 owed: left,
             };
             crate::session::store_context::note_push_failure(id, &failure);
-            return Err(self.typed_failure(failure, "the bucket didn't confirm every object"));
+            return Err(anyhow::Error::new(FailedPush {
+                failure,
+                cause: anyhow::Error::new(StillOwed),
+            }));
         }
         Ok(())
     }
@@ -6342,11 +6468,14 @@ impl CloudBackend {
         let state_path = self.local.session_dir(id).join(state_file_name(id));
         if state_path.exists() {
             let stamped = self.stamp(id).and_then(|s| s.state_etag);
-            let data = std::fs::read(&state_path)
-                .with_context(|| format!("reading local state file: {}", state_path.display()))?;
-            self.put_state_stamped(id, &data, stamped)
+            let log = self.log_to_push(id)?;
+            self.put_state_stamped(id, &log.data, stamped)
                 .inspect_err(|_| owed::mark_failed(&session_dir, OwedClass::StateLog))?;
-            owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
+            if log.left_out {
+                owed::keep_log(&session_dir, log_seen);
+            } else {
+                owed::confirm(&session_dir, OwedClass::StateLog, log_seen);
+            }
         }
         // Marked synced here only once the bucket took the record.
         self.confirm_version(id)?;
@@ -6527,11 +6656,12 @@ impl CloudBackend {
         let machine_id = get_or_create_machine_id()?;
         let new_version = resolved_version(&local, &remote, &machine_id);
 
+        let mut log_left_out = false;
         match keep {
             "local" => {
                 // Force-upload entire local session to S3.
                 new_version.save(&local_path)?;
-                self.force_push_session(id)?;
+                log_left_out = self.force_push_session(id)?;
             }
             "remote" => {
                 // Download entire remote session to local.
@@ -6549,7 +6679,11 @@ impl CloudBackend {
         // leaves the batch, and its marker, for the next flush.
         self.discard_batch(id)?;
         for (class, mark) in seen {
-            owed::confirm(&dir, class, mark);
+            if class == OwedClass::StateLog && log_left_out {
+                owed::keep_log(&dir, mark);
+            } else {
+                owed::confirm(&dir, class, mark);
+            }
         }
         Ok(())
     }
@@ -6561,12 +6695,13 @@ impl CloudBackend {
     /// so the whole copy goes up the way `--keep local` sends it. A session
     /// another host imported is refused. The whole-session push fails on a
     /// failed or refused state upload, and this checks once more that the
-    /// bucket ends up with the local state file byte for byte.
+    /// bucket ends up with the local state file's whole lines byte for byte.
     pub fn adopt_local_copy(&self, id: &str) -> anyhow::Result<()> {
         self.check_not_migrated_to_write(id)?;
         self.resolve_conflict(id, "local")?;
         let local = self
             .read_local_state_bytes(id)
+            .map(|log| whole_lines(log).data)
             .ok_or_else(|| anyhow::anyhow!("session '{id}' has no local state file"))?;
         match self.fetch_remote_state_bytes(id)? {
             Some(remote) if remote == local => Ok(()),
@@ -6690,6 +6825,11 @@ impl CloudBackend {
     /// * `"accept-local"` — push local over remote.
     /// * `"skip"` — return `ChildResolution::Skipped` without touching
     ///   either side.
+    ///
+    /// Only the whole lines of both logs count. A part of an event that the
+    /// bucket's copy ends in never comes here, and `auto` pushes over a copy
+    /// that lacks nothing else. One that the log here ends in stays for the
+    /// next write to cut, unless the bucket's copy replaces the log.
     pub fn reconcile_child(&self, id: &str, policy: &str) -> ChildResolution {
         let local = self.read_local_state_bytes(id);
 
@@ -6712,7 +6852,16 @@ impl CloudBackend {
                 };
             }
         };
-        let decision = Self::classify_reconciliation(local.as_deref(), remote.as_deref(), policy);
+        let whole = local.clone().map(|log| whole_lines(log).data);
+        let remote = remote.map(whole_lines);
+        let mut decision = Self::classify_reconciliation(
+            whole.as_deref(),
+            remote.as_ref().map(|copy| copy.data.as_slice()),
+            policy,
+        );
+        if decision == ChildResolution::Identical && remote.as_ref().is_some_and(|r| r.left_out) {
+            decision = ChildResolution::AcceptedLocal;
+        }
 
         // Execute the classified action. `classify_reconciliation`
         // returned the *intent*; this block performs the matching I/O.
@@ -6724,8 +6873,13 @@ impl CloudBackend {
             | ChildResolution::Conflict
             | ChildResolution::Errored { .. } => decision,
             ChildResolution::AcceptedRemote => match remote {
-                Some(bytes) => match self.write_local_state_bytes(id, &bytes) {
-                    Ok(()) => ChildResolution::AcceptedRemote,
+                Some(copy) => match self.write_local_state_bytes(id, &copy.data) {
+                    Ok(()) => {
+                        if let (Some(local), Some(whole)) = (&local, &whole) {
+                            say_lost_part(id, local, whole, &copy.data);
+                        }
+                        ChildResolution::AcceptedRemote
+                    }
                     Err(e) => ChildResolution::Errored {
                         message: format!("failed to write local state: {}", e),
                     },
@@ -6736,7 +6890,7 @@ impl CloudBackend {
                 },
             },
             ChildResolution::AcceptedLocal => match self.push_local_state_bytes(id) {
-                Ok(()) => ChildResolution::AcceptedLocal,
+                Ok(_) => ChildResolution::AcceptedLocal,
                 Err(e) => ChildResolution::Errored {
                     message: format!("failed to push local state: {}", e),
                 },
@@ -6764,11 +6918,12 @@ impl CloudBackend {
     /// surfaces a `Result` so the caller can distinguish success from
     /// silent failure — `session resolve --children` needs the typed
     /// outcome to report `accepted-local` vs `errored` per child.
-    fn push_local_state_bytes(&self, id: &str) -> anyhow::Result<()> {
-        let path = self.local.session_dir(id).join(state_file_name(id));
-        let data = std::fs::read(&path)
-            .with_context(|| format!("reading local state file: {}", path.display()))?;
-        self.put_state_over(id, &data)
+    ///
+    /// Returns whether the log ends in an unfinished line, which stays here.
+    fn push_local_state_bytes(&self, id: &str) -> anyhow::Result<bool> {
+        let log = self.log_to_push(id)?;
+        self.put_state_over(id, &log.data)?;
+        Ok(log.left_out)
     }
 
     /// Return true if cloud sync is available for callers that want to
@@ -6795,7 +6950,9 @@ impl CloudBackend {
     /// state file and `version.json` (`koto session resolve --keep local`).
     /// A state upload that fails, or that [`CloudBackend::put_state_over`]
     /// refuses, fails the push with `version.json` not sent.
-    fn force_push_session(&self, id: &str) -> anyhow::Result<()> {
+    ///
+    /// Returns what [`CloudBackend::push_local_state_bytes`] does.
+    fn force_push_session(&self, id: &str) -> anyhow::Result<bool> {
         let session_dir = self.local.session_dir(id);
         if !session_dir.exists() {
             anyhow::bail!(
@@ -6916,7 +7073,7 @@ impl CloudBackend {
         // resolve before `version.json` goes up, so the bucket isn't left
         // with this host's version over a copy that isn't this host's. The
         // context keys and the manifest are already up by then.
-        self.push_local_state_bytes(id)?;
+        let left_out = self.push_local_state_bytes(id)?;
 
         self.push_version(id)?;
 
@@ -6937,7 +7094,7 @@ impl CloudBackend {
                 keys.join(", "),
             );
         }
-        Ok(())
+        Ok(left_out)
     }
 
     /// Download the entire remote session from S3 to local.
@@ -6950,6 +7107,8 @@ impl CloudBackend {
     /// a copy that reads as the bucket's while missing part of it, and the
     /// resolve that follows would record it settled. A context write made
     /// here during the fetch refuses the pull too, with nothing written.
+    ///
+    /// Of the bucket's log, only the whole lines come.
     fn force_pull_session(&self, id: &str) -> anyhow::Result<()> {
         let session_dir = self.local.session_dir(id);
         let manifest_before = self.local.manifest_bytes(id)?;
@@ -6957,7 +7116,9 @@ impl CloudBackend {
 
         let state_key = self.state_key(id);
         let state: Option<Vec<u8>> = match self.bucket.get_object(&state_key) {
-            Ok(response) if response.status_code() == 200 => Some(response.bytes().to_vec()),
+            Ok(response) if response.status_code() == 200 => {
+                Some(whole_lines(response.bytes().to_vec()).data)
+            }
             Ok(response) if response.status_code() == 404 => None,
             Err(e) if is_not_found(&e) => None,
             Ok(_) | Err(_) => {
@@ -7083,6 +7244,33 @@ impl CloudBackend {
                 None => Ok(()),
             }
         })
+    }
+}
+
+/// Say on stderr that the log of `id` here, `local` with the whole lines
+/// `whole`, ended in a part of an event that the bucket's copy `remote` doesn't
+/// have, or that is too short to tell, when that copy replaces it. Nothing of
+/// its content is printed.
+fn say_lost_part(id: &str, local: &[u8], whole: &[u8], remote: &[u8]) {
+    if let Some((bytes, after)) = state_log::lost_part(local, whole, remote) {
+        eprintln!(
+            "warning: the log of session '{id}' on this host ended in an unfinished line, \
+             {bytes} bytes after event {after}, which the bucket's copy may not have; that copy \
+             holds more events and replaced the log"
+        );
+    }
+}
+
+/// Say on stderr that `copy`, the bucket's log of `id`, ended in a part of an
+/// event after its whole lines `whole`, the ones this host took. Only a pull
+/// says it: the first one after a resolve fetches the copy again.
+fn say_left_out(id: &str, copy: &[u8], whole: &[u8]) {
+    if let Some((bytes, after)) = state_log::lost_part(copy, whole, whole) {
+        eprintln!(
+            "warning: the bucket's copy of the log of session '{id}' ended in an unfinished line, \
+             {bytes} bytes after event {after}, which was left out here; check whether the last \
+             command on the host that wrote it did its work"
+        );
     }
 }
 
@@ -8501,6 +8689,14 @@ impl CloudBackend {
             }
         }
     }
+}
+
+/// What [`CloudBackend::begin_logged`] did before an append.
+struct BegunAppend {
+    /// The batch the append goes into, with its lock, when it goes into one.
+    batch: Option<(Journal, BatchLock)>,
+    /// The mark that says the log is owed, when this append made it.
+    made: Option<u64>,
 }
 
 /// What a context write recorded on this host before it wrote, so that
@@ -10980,6 +11176,53 @@ impl std::fmt::Display for ListingFailed {
 
 impl std::error::Error for ListingFailed {}
 
+/// Every push of a settle was confirmed, and a required class is owed all the
+/// same: the log for an unfinished line the push left out, or what another
+/// process has written since.
+#[derive(Debug)]
+struct StillOwed;
+
+impl std::fmt::Display for StillOwed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cloud sync: the bucket didn't confirm every object")
+    }
+}
+
+impl std::error::Error for StillOwed {}
+
+/// The unfinished last line of a session's log was left in place, because the
+/// bucket's copy couldn't be looked at first
+/// ([`CloudBackend::cut_unfinished_line`]). The log is as it was. `koto session
+/// flush` reports it; `koto next` recognises it by this type and goes on
+/// without a word. Its message is fixed text: nothing the bucket or the
+/// endpoint said is in it.
+#[derive(Debug)]
+pub(crate) struct TailNotCompared {
+    session: String,
+}
+
+impl TailNotCompared {
+    fn new(session: &str) -> Self {
+        TailNotCompared {
+            session: session.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for TailNotCompared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the log of session '{0}' ends in an unfinished line, which wasn't cut because the \
+             bucket couldn't be asked for a longer copy; the log is as it was, so run `koto \
+             session flush {0}` again later",
+            self.session
+        )
+    }
+}
+
+impl std::error::Error for TailNotCompared {}
+
 /// A listing of `prefix`, split at `delimiter` when there is one, asked up
 /// to [`LIST_ATTEMPTS`] times while it fails with a
 /// [transient](is_transient) error, waiting [`LIST_BACKOFF`], doubled each
@@ -11794,20 +12037,13 @@ fn unchanged_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)
     before.is_some() && file_stamp(path) == before
 }
 
-/// Whether `e` refused an append before its line went in: the log holds a
-/// fence, or its header names another session or another store. Any other
-/// failure of an append may have left the line there.
-pub(super) fn refused_before_append(e: &anyhow::Error) -> bool {
-    crate::engine::persistence::session_superseded(e).is_some()
-        || crate::session::store_context::store_mismatch(e).is_some()
-        || session_id_changed(e)
-}
-
-/// Whether `e` refused a write because its session's name went to another
-/// session since this process read it.
-fn session_id_changed(e: &anyhow::Error) -> bool {
-    e.chain()
-        .any(|c| c.is::<crate::session::id_check::SessionIdChanged>())
+/// Whether the log at `path`, to which nobody else has written since `before`
+/// was read from it ([`file_stamp`]), holds the same bytes again: an append
+/// that failed took back what it wrote, which leaves another time. Any repair
+/// of the log's end makes it longer or puts another file there.
+fn taken_back_since(path: &Path, before: Option<(u64, std::time::SystemTime, u64)>) -> bool {
+    let place = |stamp: Option<(u64, _, u64)>| stamp.map(|(len, _, inode)| (len, inode));
+    before.is_some() && place(file_stamp(path)) == place(before)
 }
 
 /// Whether a sync failure must stop the command rather than warn: the
@@ -11878,6 +12114,12 @@ pub enum PushReason {
     /// so no request was made and a later flush can't change it: a compiled
     /// template that doesn't match the session's record.
     Refused,
+    /// Another koto process on this host held the session's log or its version
+    /// record past the wait. Only `koto session flush` gives it.
+    ConcurrentAccess,
+    /// The log's unfinished last line couldn't be cut off on this host, so the
+    /// log stays owed. Only `koto session flush` gives it.
+    LocalFailure,
 }
 
 impl PushReason {
@@ -11976,6 +12218,14 @@ pub struct FailedPush {
     cause: anyhow::Error,
 }
 
+impl FailedPush {
+    /// Whether no push failed: each was confirmed, and something is owed all
+    /// the same.
+    pub(crate) fn only_still_owed(&self) -> bool {
+        self.cause.is::<StillOwed>()
+    }
+}
+
 impl std::fmt::Display for FailedPush {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The cause's own message only: its causes follow through
@@ -12025,8 +12275,17 @@ impl std::error::Error for BucketRequestFailed {}
 /// release build never does.
 const PUSH_FAULT_ENV: &str = "KOTO_TEST_PUSH_FAULT";
 
+/// A debug build's stop point ([`crate::test_hold`]) at the same place, for a
+/// push that goes on.
+const PUSH_HOLD_ENV: &str = "KOTO_TEST_PUSH_HOLD";
+
 /// Stop here when [`PUSH_FAULT_ENV`] is `before_push`: no destructor runs.
+/// The command's first push waits here when [`PUSH_HOLD_ENV`] names a file.
 fn crash_before_push() {
+    static HELD: std::sync::Once = std::sync::Once::new();
+    if let Some(file) = crate::test_hold::file_in(PUSH_HOLD_ENV) {
+        HELD.call_once(|| crate::test_hold::wait_at(&file, ""));
+    }
     if cfg!(debug_assertions) && std::env::var(PUSH_FAULT_ENV).as_deref() == Ok("before_push") {
         eprintln!("{}: stopping before the push", PUSH_FAULT_ENV);
         crate::exit::crash(86);
@@ -13900,6 +14159,66 @@ mod tests {
             ),
             ("GET", false),
             "the read made no GET of the state file it pushed"
+        );
+    }
+
+    /// What goes up after a header rewrite is the log as it was cut: whole
+    /// lines and the mark.
+    #[test]
+    fn rewrite_header_pushes_no_unfinished_last_line() {
+        let tmp = TempDir::new().unwrap();
+        let mut torn = seed_session(tmp.path(), "wf", None);
+        torn.extend_from_slice(br#"{"seq":1,"times"#);
+        let state = tmp.path().join("wf").join(state_file_name("wf"));
+        fs::write(&state, torn).unwrap();
+        let endpoint = serve(Vec::new());
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+
+        backend
+            .rewrite_header("wf", &|mut h| {
+                h.execution_dir = Some(tmp.path().join("anchor"));
+                h
+            })
+            .unwrap();
+
+        let pushed = endpoint
+            .last_put(&state_key_suffix("wf"))
+            .expect("the rewrite pushed the state file");
+        assert_eq!(pushed, fs::read(&state).unwrap());
+        let pushed = String::from_utf8(pushed).unwrap();
+        assert!(pushed.ends_with('\n'), "{pushed}");
+        let lines: Vec<&str> = pushed.lines().collect();
+        assert_eq!(lines.len(), 2, "{pushed}");
+        let mark: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(mark["type"], "log_tail_cut");
+        assert_eq!(mark["payload"]["bytes"], 15);
+        assert_eq!(mark["payload"]["after_seq"], 0);
+    }
+
+    /// While a batch another process opened holds the session's writes, the
+    /// pull fetches nothing, so the cut a flush makes waits: the log is as it
+    /// was and nothing more is owed for it.
+    #[test]
+    fn a_flush_cuts_nothing_beside_another_writers_open_batch() {
+        let tmp = TempDir::new().unwrap();
+        let mut torn = seed_session(tmp.path(), "wf", None);
+        torn.extend_from_slice(br#"{"seq":1,"times"#);
+        let state = tmp.path().join("wf").join(state_file_name("wf"));
+        fs::write(&state, &torn).unwrap();
+        let endpoint = serve(Vec::new());
+        let other = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        drop(other.open_batch("wf").unwrap().unwrap());
+        let backend = cloud_backend_at(tmp.path(), endpoint.url.clone());
+        let _guard = backend.defer_writes_to("wf");
+        let owed = owed::pending(&tmp.path().join("wf"), OwedClass::StateLog);
+
+        let e = backend.cut_unfinished_line("wf").unwrap_err();
+
+        assert!(e.downcast_ref::<TailNotCompared>().is_some(), "{e:#}");
+        assert_eq!(fs::read(&state).unwrap(), torn);
+        assert_eq!(
+            owed::pending(&tmp.path().join("wf"), OwedClass::StateLog),
+            owed
         );
     }
 

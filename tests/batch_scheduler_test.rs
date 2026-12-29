@@ -1009,6 +1009,59 @@ fn scenario_19_running_child_respawns_as_skip_marker_after_upstream_fails() {
     );
 }
 
+/// A running child that a skip marker replaces takes its log with it, so the
+/// tick says on stderr what that log was missing: a line cut off earlier, or
+/// one nobody has cut yet. It says nothing when nothing is missing, and the
+/// child is replaced either way.
+#[test]
+fn a_skip_marker_over_a_child_whose_log_is_missing_a_piece_says_so() {
+    for (tail, cut) in [
+        ("", false),
+        (r#"{"seq":9,"ti"#, false),
+        (r#"{"seq":9"#, true),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let template = write_skip_aware_templates(dir);
+        let template = template.to_str().unwrap();
+        assert!(run_koto(dir, &["init", "parent", "--template", template]).0);
+        let tasks = serde_json::json!({
+            "tasks": [
+                {"name": "A", "waits_on": [], "vars": {}},
+                {"name": "B", "waits_on": ["A"], "vars": {}},
+            ]
+        });
+        run_koto(dir, &["next", "parent", "--with-data", &tasks.to_string()]);
+        drive_skip_child_to_done(dir, "parent.A");
+        run_koto(dir, &["next", "parent"]);
+
+        let log = child_state_path(dir, "parent.B");
+        let mut torn = std::fs::read_to_string(&log).unwrap();
+        torn.push_str(tail);
+        std::fs::write(&log, torn).unwrap();
+        if cut {
+            assert!(run_koto(dir, &["session", "flush", "parent.B"]).0);
+        }
+        rewind_in_place(dir, "parent", "A");
+        drive_skip_child_to_fail(dir, "parent.A");
+
+        let (_, json, stderr) = run_koto(dir, &["next", "parent"]);
+        assert_eq!(
+            json["scheduler"]["reclassified_this_tick"], true,
+            "{json:#}\n{stderr}"
+        );
+        let after = std::fs::read_to_string(&log).unwrap();
+        assert!(after.contains("skipped_via_upstream_failure"), "{after}");
+        let said: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.contains("log of session 'parent.B', now removed, was missing a piece"))
+            .collect();
+        assert_eq!(said.len(), usize::from(!tail.is_empty()), "{stderr}");
+        let bytes = format!("{} bytes", tail.len());
+        assert!(said.iter().all(|l| l.contains(&bytes)), "{stderr}");
+    }
+}
+
 // ---- Issue #16 integration tests -----------------------------------
 //
 // Covered:

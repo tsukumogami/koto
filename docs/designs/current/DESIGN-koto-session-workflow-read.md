@@ -332,7 +332,7 @@ their pointers when it was removed; an anchor that is only continued keeps
 the header it had. The read reads each anchor's header anyway (to check its
 kind), so the mark costs nothing to read. An anchor without it reads
 `"holds": "predates_record"`, and the answer carries `complete: false` and
-`stop: "pointers_predate_record"` unless a limit stopped the walk first.
+`stop: "pointers_predate_record"` unless another stop goes first.
 For a family whose anchors were all created under the release, the stop is
 null and nothing is flagged.
 
@@ -494,8 +494,14 @@ future time can't pin a workflow as current; the transitions list still
 prints them byte for byte. `current` is null when every workflow is
 terminal or unreadable, and null when the stop is `hop_cap` or
 `request_budget`, since a limit means the true current one might not have
-been read. Under `pointers_predate_record` or `broken_hop` the walk read
-everything it could reach, so `current` is the pick among those workflows.
+been read. Under `pointers_predate_record`, `broken_hop` or `truncated_tail`
+the walk read everything it could reach, so `current` is the pick among those
+workflows.
+
+`truncated_tail` says the log of an anchor of the family, or of a workflow
+the answer lists, ends in a line that isn't a whole event, so what that line
+recorded is in no entry. A limit or a `broken_hop` wins over it, and it wins
+over `pointers_predate_record`.
 
 A workflow that's gone from the store is listed with `"read": "removed"`,
 never current. When the host's finished record for its name exists and its
@@ -764,7 +770,7 @@ pub const MAX_OBJECT_BYTES: usize = 4 * 1024;        // == MAX_LINK_BODY_BYTES
 pub enum StoreKind { Local, LocalMirror, Bucket }
 pub enum LinkKind { Continues, DispatchedBy, HeldBy }
 pub enum PointerArea { ContinuedBy, Dispatched, Holds }   // Holds is new
-pub enum Stop { HopCap, RequestBudget, BrokenHop, PointersPredateRecord }
+pub enum Stop { HopCap, RequestBudget, BrokenHop, PointersPredateRecord, TruncatedTail }
 
 pub struct Limits {
     pub hops: usize,                // 1024
@@ -909,7 +915,7 @@ stable shape; the JSON is.
 
 | Exit | Meaning for `session workflows` |
 |------|---------------------------------|
-| 0 | Printed, including an empty list and a `hop_cap`, `request_budget`, `broken_hop` or `pointers_predate_record` stop |
+| 0 | Printed, including an empty list and a `hop_cap`, `request_budget`, `broken_hop`, `truncated_tail` or `pointers_predate_record` stop |
 | 2 | Malformed id, no id, an unknown flag |
 | 3 | The store or its layout marker can't be read, or an anchor of the family's header, event log or holds listing can't be read |
 | 4 | `anchor-<ID>` doesn't exist as an anchor |

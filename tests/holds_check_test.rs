@@ -554,6 +554,34 @@ fn every_way_through_init_still_prints_its_answer_when_the_pointer_is_refused() 
     );
 }
 
+/// A supersede whose predecessor lost a line, with the pointer refused, names
+/// both in its answer and on stderr. The lost line comes first: the pointer
+/// can wait for the bucket, and a command killed then has said it.
+#[test]
+fn a_supersede_names_a_lost_line_and_a_refused_pointer() {
+    let p = pair();
+    assert_ok(&init(&p.b, "plain", &p.child, &[]));
+    let log = p.b.home.join(".koto/sessions/plain/koto-plain.state.jsonl");
+    let half = br#"{"seq":9,"timestamp":"2026-12-27T00:00:"#;
+    let mut file = std::fs::OpenOptions::new().append(true).open(log).unwrap();
+    file.write_all(half).unwrap();
+    drop(file);
+    assert_ok(&p.b.run_env(&[], &["session", "flush", "plain"]));
+
+    p.s3.fail("PUT", &pointer(&p.b, &p.child, "after"), 403);
+    let out = p.b.continues_run(&p.child, "after", "plain");
+    assert_ok(&out);
+    let answer = out.json();
+    assert_eq!(answer["outcome"], "superseded", "{answer}");
+    assert_eq!(answer["tail_cut"]["bytes"], half.len(), "{answer}");
+    assert_eq!(answer["pointer_owed"]["anchor"], p.child.as_str());
+    let owed = told(&out);
+    assert_eq!(owed.len(), 1, "{}", out.stderr);
+    let lost = out.stderr.find("unfinished").expect(&out.stderr);
+    let pointer = out.stderr.find(owed[0]).unwrap();
+    assert!(lost < pointer, "{}", out.stderr);
+}
+
 #[test]
 fn init_answers_soon_when_the_bucket_never_answers_for_the_pointer() {
     let p = pair();

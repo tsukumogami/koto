@@ -918,6 +918,69 @@ fn changed_question_content_fails_the_digest() {
     assert_ne!(r["reading"], "verified", "{r}");
 }
 
+/// The run that asked was moved aside and then replaced (koto#1482). The
+/// signed answer reads as it does after the replace alone: verified, and not
+/// once the question no longer names the content that was signed.
+#[test]
+fn a_signed_answer_reads_after_a_move_aside_and_a_replace_as_after_the_replace() {
+    let _records = fx::Records::new();
+    for changed in [false, true] {
+        let readings = [false, true].map(|moved| {
+            let (s, _) = trusted_scene();
+            let floor = "koto-floor.v1.0.1.0";
+            s.s3.put(floor, b"");
+            let day = std::time::Duration::from_secs(24 * 60 * 60);
+            let yesterday = std::time::SystemTime::now() - day;
+            s.s3.set_last_modified(floor, yesterday);
+            let env = [
+                ("KOTO_ANCHOR", s.worker.as_str()),
+                ("KOTO_TEST_REPLACE_FLOOR", "0.1.0"),
+            ];
+            let run = |args: &[&str]| {
+                let o = s.b.run_env(&env, args);
+                assert_eq!(o.code, Some(0), "{args:?}\n{}\n{}", o.stdout, o.stderr);
+            };
+            s.b.held("w", &s.worker);
+            let (identity, header) = raise_person(&s.b, "w", "which-way");
+            let answer = person_answer(&s.b, "w", &identity, &header, "ans");
+            run(&["next", "w", "--no-cleanup"]);
+            let mut name = "w";
+            if moved {
+                let template = s.b.ws.join("work.md");
+                let init = ["init", "w", "--template", template.to_str().unwrap()];
+                run(&[&init[..], &["--replace-terminal"]].concat());
+                name = "w_r1";
+            }
+            run(&["session", "replace", name]);
+            if changed {
+                let at = s.b.home.join(".koto/sessions").join(name);
+                let file = at.join("ctx/koto/decisions").join(id_of(&identity));
+                let mut q: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                q["subject"]["packet"] = json!(format!("sha256:{}", "1".repeat(64)));
+                std::fs::write(&file, serde_json::to_vec(&q).unwrap()).unwrap();
+            }
+            let h = history(&s.b, &identity);
+            let shown =
+                s.b.ok(&["decisions", "show", "ans", answer["id"].as_str().unwrap()]);
+            json!({
+                "standing": h["standing"],
+                "reading": h["answer"]["reading"],
+                "stored": h["question"]["content_stored"],
+                "attestation": shown["attestation"],
+            })
+        });
+        let [replaced, moved] = readings;
+        assert_eq!(moved, replaced);
+        let expected = if changed {
+            ("open", "unverified")
+        } else {
+            ("answered", "verified")
+        };
+        assert_eq!(moved["standing"], expected.0, "{moved}");
+        assert_eq!(moved["attestation"]["reading"], expected.1, "{moved}");
+    }
+}
+
 #[test]
 fn the_highest_sequence_wins_and_a_newer_timestamp_doesnt_displace_it() {
     let _records = fx::Records::new();

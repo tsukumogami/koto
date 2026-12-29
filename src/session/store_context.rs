@@ -253,6 +253,40 @@ pub fn noted_push_failure(session: &str) -> Option<NotedPush> {
     with_noted(|map| map.get(session).copied())
 }
 
+/// Each session directory whose log this process pushed without its
+/// unfinished last line, with the mark that keeps the log owed for that line.
+type LeftOutMap = std::collections::HashMap<std::path::PathBuf, u64>;
+
+#[cfg(not(test))]
+fn with_left_out<R>(f: impl FnOnce(&mut LeftOutMap) -> R) -> R {
+    // Process-wide: a push can run on a worker thread of the write.
+    static LEFT_OUT: std::sync::Mutex<Option<LeftOutMap>> = std::sync::Mutex::new(None);
+    let mut guard = LEFT_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    f(guard.get_or_insert_with(LeftOutMap::new))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_LEFT_OUT: std::cell::RefCell<LeftOutMap> =
+        std::cell::RefCell::new(LeftOutMap::new());
+}
+
+#[cfg(test)]
+fn with_left_out<R>(f: impl FnOnce(&mut LeftOutMap) -> R) -> R {
+    TEST_LEFT_OUT.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// Note that a push of the log in `dir` sent all but its unfinished last line,
+/// for which the log stays owed under `mark`.
+pub fn note_line_left_out(dir: &std::path::Path, mark: u64) {
+    with_left_out(|map| map.insert(dir.to_path_buf(), mark));
+}
+
+/// The mark this process noted last for `dir` ([`note_line_left_out`]).
+pub fn line_left_out(dir: &std::path::Path) -> Option<u64> {
+    with_left_out(|map| map.get(dir).copied())
+}
+
 /// What this process wrote on its own account, for the check on a command's
 /// error path (`cli::write_contract`): what a session owes the bucket says
 /// that somebody's write isn't pushed, and only this says whether the

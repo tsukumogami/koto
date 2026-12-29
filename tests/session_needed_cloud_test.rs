@@ -443,6 +443,114 @@ fn a_session_imported_away_releases_the_path() {
     assert_eq!(h.needed_read_only(&h.w1).0, 1);
 }
 
+/// v1's log is missing a piece, marked or not cut yet, and v1 was imported
+/// into host 2's workspace, where its copy goes on: `koto next` refuses here,
+/// so nothing could lift the mark, and the path is free. That takes the
+/// migration marker. While it can't be read, or the bucket gives no answer,
+/// the path stays needed, and so it does for a session that was only
+/// continued elsewhere. An open question keeps the path, imported or not.
+#[test]
+fn a_session_missing_a_piece_releases_the_path_only_once_imported_away() {
+    const HALF: &[u8] = br#"{"seq":9,"timestamp":"2026-12-27T00:00:"#;
+    for cut in [true, false] {
+        let h = Hosts::new();
+        h.init(1, &h.w1, "v1", &[]);
+        let log = h.koto_home(1).join("sessions/v1/koto-v1.state.jsonl");
+        let tear = || {
+            let mut torn = std::fs::read(&log).unwrap();
+            torn.extend_from_slice(HALF);
+            std::fs::write(&log, torn).unwrap();
+        };
+        if cut {
+            tear();
+            h.ok(1, &h.w1, &["session", "flush", "v1"]);
+        }
+        let w1 = h.w1.to_str().unwrap().to_string();
+        let import = ["session", "import", "v1", "--from", &w1, "--trust-template"];
+        h.ok(2, &h.w2, &import);
+        if !cut {
+            tear();
+        }
+        let flags: [&[&str]; 2] = [&[], &["--owner-ended"]];
+        let free = (0, "not needed".to_string());
+        let assert_kept = |why: &str| {
+            for flags in flags {
+                let (code, line) = h.needed_read_only_with(&h.w1, flags);
+                assert_eq!(code, 1, "{why}, {flags:?}: {line}");
+                assert!(line.contains("missing a piece"), "{why}: {line}");
+            }
+        };
+        for flags in flags {
+            assert_eq!(h.needed_read_only_with(&h.w1, flags), free, "{flags:?}");
+        }
+
+        let marker = format!("{}/v1/migrated.json", prefix_of(&h.w1));
+        h.s3.fail("GET", &marker, 500);
+        assert_kept("the marker can't be read");
+        h.s3.clear_faults();
+        h.s3.fail_all(500);
+        assert_kept("the bucket gives no answer");
+        h.s3.clear_faults();
+
+        // What is left is what a run continued elsewhere has.
+        let kept = h.s3.object(&marker).unwrap();
+        h.s3.remove(&marker);
+        assert_kept("no marker");
+        h.s3.put(&marker, &kept);
+        assert_eq!(h.needed_read_only(&h.w1), free);
+    }
+}
+
+#[test]
+fn an_open_question_keeps_the_path_of_a_session_imported_away() {
+    let h = Hosts::new();
+    h.init(1, &h.w1, "v1", &[]);
+    let need = h.root.join("need.json");
+    let asked = serde_json::json!({
+        "need_kind": "action",
+        "context": "The release is cut from main tonight.",
+        "problem": "The new default changes every user's cache path.",
+        "options": [
+            {"label": "yes", "meaning": "done", "reason": "The migration note covers it."},
+            {"label": "no", "meaning": "declined", "reason": "Users would lose their caches."}
+        ]
+    });
+    std::fs::write(&need, asked.to_string()).unwrap();
+    let raise = [
+        "decisions",
+        "record",
+        "v1",
+        "--kind",
+        "escalate",
+        "--outcome",
+        "escalated",
+        "--subject",
+        "question=Ship the new cache default?",
+        "--subject",
+        "text=cache default",
+        "--subject",
+        "recipient=person:owner",
+        "--need-file",
+        need.to_str().unwrap(),
+        "--by",
+        "session",
+    ];
+    h.ok(1, &h.w1, &raise);
+    let log = h.koto_home(1).join("sessions/v1/koto-v1.state.jsonl");
+    let mut torn = std::fs::read(&log).unwrap();
+    torn.extend_from_slice(b"{\"seq\":9,\"ti");
+    std::fs::write(&log, torn).unwrap();
+    h.ok(1, &h.w1, &["session", "flush", "v1"]);
+    let before = h.needed_read_only(&h.w1);
+    assert_eq!(before.0, 1, "{}", before.1);
+    assert!(!before.1.contains("missing a piece"), "{}", before.1);
+
+    let w1 = h.w1.to_str().unwrap().to_string();
+    let import = ["session", "import", "v1", "--from", &w1, "--trust-template"];
+    h.ok(2, &h.w2, &import);
+    assert_eq!(h.needed_read_only(&h.w1), before);
+}
+
 /// How many running sessions the concurrency cases put under one path: more
 /// than the six a serial walk answers in time, and more than one round of
 /// the eight walks a call runs at once.

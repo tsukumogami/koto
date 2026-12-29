@@ -251,6 +251,30 @@ pub fn mark_new(dir: &Path, class: OwedClass) -> anyhow::Result<Option<u64>> {
     Ok(made)
 }
 
+/// Keep the state log of the session in `dir` owed after a push that sent its
+/// whole lines and left out the unfinished one at its end, and note that for
+/// this command ([`owed_here`]). `seen` is the mark the log carried when the
+/// push began. A log owed through its open batch only carries none, and gets
+/// one, since the batch closes. A mark somebody set since is left alone.
+///
+/// A mark that can't be written is a warning, as [`mark_failed`]'s is.
+pub fn keep_log(dir: &Path, seen: Option<u64>) {
+    let kept = match seen {
+        Some(mark) => mark,
+        None => {
+            let mark = fresh_mark();
+            let marked = change(dir, |record| {
+                record.owed.entry(OwedClass::StateLog).or_insert(mark);
+            });
+            if let Err(e) = marked {
+                eprintln!("warning: cloud sync: recording what the bucket is owed failed: {e:#}");
+            }
+            mark
+        }
+    };
+    crate::session::store_context::note_line_left_out(dir, kept);
+}
+
 /// [`mark`] after a push that failed, which has its own error to report: a
 /// record that can't be written is a warning.
 pub fn mark_failed(dir: &Path, class: OwedClass) {
@@ -383,11 +407,27 @@ pub fn any_required(owed: &[OwedObject]) -> bool {
 /// `version_record` is listed whenever any other required class is, since
 /// the version record describes them.
 pub fn owed(dir: &Path) -> Vec<OwedObject> {
+    owed_beside(dir, None)
+}
+
+/// [`owed`] for the answer of the command that asks: without the state log
+/// when all that keeps it owed is an unfinished last line this command's push
+/// left out. Every event was whole and went up, this command's own among them.
+/// The line is another command's, which pushes it once it is written, or was
+/// left by one that was killed, and stays owed for the next. A log somebody
+/// marked since the push is listed.
+pub fn owed_here(dir: &Path) -> Vec<OwedObject> {
+    owed_beside(dir, crate::session::store_context::line_left_out(dir))
+}
+
+/// [`owed`] without the state log while its mark is `set_aside`.
+fn owed_beside(dir: &Path, set_aside: Option<u64>) -> Vec<OwedObject> {
     use crate::session::sync_stamp::{summary_owed, OwedKeys};
     let mut all: std::collections::BTreeSet<OwedObject> = Record::load_or_all_required(dir)
         .owed
-        .into_keys()
-        .map(OwedObject::class)
+        .into_iter()
+        .filter(|(class, mark)| *class != OwedClass::StateLog || Some(*mark) != set_aside)
+        .map(|(class, _)| OwedObject::class(class))
         .collect();
     match OwedKeys::load(dir) {
         Ok(keys) => all.extend(keys.keys.keys().map(|k| OwedObject::context(k))),
@@ -495,6 +535,53 @@ mod tests {
         mark(dir.path(), OwedClass::StateLog).unwrap();
         confirm(dir.path(), OwedClass::StateLog, None);
         assert!(!classes(dir.path()).is_empty());
+    }
+
+    /// A log kept owed for a line left out is on the list for everybody, and
+    /// off it for the command that left the line out, until somebody marks the
+    /// log again.
+    #[test]
+    fn a_log_kept_for_a_line_left_out_is_set_aside_until_it_is_marked_again() {
+        let log = OwedObject::class(OwedClass::StateLog);
+        for marked_before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            if marked_before {
+                mark(dir, OwedClass::StateLog).unwrap();
+            }
+            let seen = pending(dir, OwedClass::StateLog);
+            assert_eq!(seen.is_some(), marked_before);
+            keep_log(dir, seen);
+            assert!(owed(dir).contains(&log));
+            assert!(owed_here(dir).is_empty());
+            if marked_before {
+                assert_eq!(pending(dir, OwedClass::StateLog), seen);
+            }
+            // What else is owed is listed, the version record with it.
+            mark(dir, OwedClass::Template).unwrap();
+            assert_eq!(
+                owed_here(dir),
+                [OwedClass::Template, OwedClass::VersionRecord].map(OwedObject::class)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            mark(dir, OwedClass::StateLog).unwrap();
+            assert!(owed_here(dir).contains(&log));
+        }
+    }
+
+    /// Another command's mark made while a batch's push ran stays that one's
+    /// to clear, and isn't set aside.
+    #[test]
+    fn a_log_kept_without_a_mark_leaves_a_later_one_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        mark(dir.path(), OwedClass::StateLog).unwrap();
+        let theirs = pending(dir.path(), OwedClass::StateLog);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        keep_log(dir.path(), None);
+        assert_eq!(pending(dir.path(), OwedClass::StateLog), theirs);
+        assert_eq!(owed_here(dir.path()), owed(dir.path()));
+        confirm(dir.path(), OwedClass::StateLog, theirs);
+        assert!(owed(dir.path()).is_empty());
     }
 
     #[test]

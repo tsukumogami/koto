@@ -488,6 +488,9 @@ cut by `requests`, `bytes` or `pointers_per_holder` stops with
 no `current`. A
 `ChainSource` counts each object it opens against the `Budget` it is
 handed; embedding crates that implement the trait take on that duty.
+Its method `log_and_tail` also says whether a log ends in a line that
+isn't a whole event, which gives the stop `truncated_tail`. A source that
+doesn't implement it keeps the default, which never says so.
 
 ### Reading a succession chain and a session's reports
 

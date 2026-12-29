@@ -134,8 +134,8 @@ fn a_truncated_last_line_is_refused() {
 }
 
 #[test]
-fn a_truncated_last_line_fails_a_write_with_the_same_error() {
-    let log = truncated_log();
+fn a_last_line_that_does_not_parse_fails_a_write_with_the_same_error() {
+    let log = truncated_log() + "\n";
     let planned = plan_append::<StateFileHeader>(&log, Path::new(LOG))
         .unwrap_err()
         .to_string();
