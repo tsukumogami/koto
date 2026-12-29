@@ -99,6 +99,40 @@ fn a_cut_that_can_not_be_written_changes_nothing() {
     assert_same_log(&s.log(), &torn, &describe(&out));
 }
 
+/// The folder is opened to sync the log's new name, and one this user can't
+/// read can't be. The new log is in place by then, so the command still
+/// succeeds, its event is there once, and stderr names what a power loss could
+/// undo.
+#[test]
+fn a_cut_whose_folder_can_not_be_synced_stands_and_warns() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid takes no arguments and can't fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root can read every folder");
+        return;
+    }
+    for (args, added) in [(ADD, 1), (&["session", "flush", "s"][..], 0)] {
+        let s = Session::new(false);
+        s.end_in(HALF);
+        let folder = s.log_path().parent().unwrap().to_path_buf();
+        let mode = |m| std::fs::set_permissions(&folder, PermissionsExt::from_mode(m)).unwrap();
+        mode(0o300);
+        let out = s.koto(args);
+        mode(0o700);
+        assert!(out.status.success(), "{args:?}: {}", describe(&out));
+        assert_eq!(of_type(&s.log(), "log_tail_cut").len(), 1);
+        assert_eq!(of_type(&s.log(), "context_added").len(), added);
+        let said = stderr(&out);
+        assert_eq!(said.matches("after a power loss").count(), 1, "{said}");
+
+        // With a folder that can be synced there is nothing to warn of.
+        s.end_in(HALF);
+        let said = stderr(&s.ok(args));
+        assert!(said.contains("were cut off"), "{said}");
+        assert!(!said.contains("power loss"), "{said}");
+    }
+}
+
 /// A write that fails part way takes back exactly its own bytes. Its error
 /// says the event is missing, so no mark is needed.
 #[test]

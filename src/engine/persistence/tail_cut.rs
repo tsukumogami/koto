@@ -172,7 +172,12 @@ impl From<TailCutFailed> for AppendFailed {
 /// thread that holds it, the new file is locked before it is the log and stays
 /// so until that lock ends ([`state_lock`]).
 ///
-/// Every failure leaves the log as it was.
+/// The folder is synced too, so that a power loss can't bring the old log back
+/// and take with it the event the caller adds next and reports as written.
+///
+/// Every error returned leaves the log as it was. A folder that can't be synced
+/// isn't one: the new log is in place by then, and a caller told of a failure
+/// would write its event a second time. stderr says so instead.
 pub(super) fn cut(
     path: &Path,
     lock: &AppendLock,
@@ -199,6 +204,8 @@ pub(super) fn cut(
         |e: &dyn std::fmt::Display| refused(format!("that failed, and the log is as it was: {e}"));
 
     let own = state_lock::held_by_this_thread(path);
+    // Holds the lock of the old log's file until this function returns, so
+    // nobody else can take it before the rename.
     let _not_ours = match own {
         Some(_) => None,
         None => match state_lock::try_lock_file(path).map_err(|e| failed(&e))? {
@@ -246,13 +253,55 @@ pub(super) fn cut(
     if let Some((id, file)) = carried {
         state_lock::carry(id, file);
     }
+    let unsynced = unsynced(path, sync_folder(path));
     eprintln!(
         "warning: {} ended in an unfinished line: {bytes} bytes after the event with seq \
          {after_seq} were cut off, and a {} event says so in their place",
         path.display(),
         mark.event_type
     );
+    if let Some(warning) = unsynced {
+        eprintln!("{warning}");
+    }
     Ok(())
+}
+
+/// Flush the folder of the log at `path`, which holds the name the rename
+/// changed, to the device.
+fn sync_folder(path: &Path) -> std::io::Result<()> {
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    std::fs::File::open(folder)?.sync_all()
+}
+
+/// What a file system that can't sync a folder at all answers. EINVAL is
+/// fsync(2)'s own code for it, and EBADF comes from one that wants a descriptor
+/// open for writing, which a folder never has. ENOTSUP (EOPNOTSUPP on Linux)
+/// and ENOTTY come from macOS's F_FULLFSYNC on network volumes.
+const NO_FOLDER_SYNC: [i32; 5] = [
+    libc::EINVAL,
+    libc::EBADF,
+    libc::ENOTSUP,
+    libc::EOPNOTSUPP,
+    libc::ENOTTY,
+];
+
+/// The warning for a cut whose folder wasn't synced, if it is worth one. On a
+/// file system that can't do it, every cut would warn and nobody could help it.
+fn unsynced(path: &Path, synced: std::io::Result<()>) -> Option<String> {
+    let e = synced.err()?;
+    if e.raw_os_error()
+        .is_some_and(|code| NO_FOLDER_SYNC.contains(&code))
+    {
+        return None;
+    }
+    Some(format!(
+        "warning: the folder of {} couldn't be synced to the disk: {e}. What was written is in \
+         place, but after a power loss the log from before the cut can come back, without it",
+        path.display()
+    ))
 }
 
 /// Why a log whose file somebody else has locked isn't cut. A command a tick
@@ -393,6 +442,43 @@ mod tests {
         assert!(taken());
         drop(tick);
         assert!(!taken());
+    }
+
+    /// Syncing a folder works on the file system the tests run on, macOS's own
+    /// flush included, after a cut there.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_a_cut_log_can_be_synced_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("koto-wf.state.jsonl");
+        std::fs::write(&path, format!("{HEADER}\n{}\n{{\"seq\":2,", event(1))).unwrap();
+        let payload = EventPayload::ContextRemoved {
+            key: "k".to_string(),
+            writer: None,
+        };
+        assert_eq!(super::super::append_event(&path, &payload, "t").unwrap(), 3);
+        let synced = sync_folder(&path);
+        println!("sync of {}: {synced:?}", dir.path().display());
+        synced.unwrap();
+        // A bare file name is in the folder koto runs in.
+        sync_folder(Path::new("koto-wf.state.jsonl")).unwrap();
+    }
+
+    /// A failure is worth a warning; a file system that has no such sync isn't.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_real_failure_of_the_folders_sync_warns() {
+        let warned = |code| {
+            let failed = Err(std::io::Error::from_raw_os_error(code));
+            unsynced(Path::new("log"), failed).is_some()
+        };
+        for code in [libc::EIO, libc::ENOSPC, libc::EDQUOT, libc::EACCES] {
+            assert!(warned(code), "{code}");
+        }
+        for code in NO_FOLDER_SYNC {
+            assert!(!warned(code), "{code}");
+        }
+        assert_eq!(unsynced(Path::new("log"), Ok(())), None);
     }
 
     /// A finished line is never cut, and a log whose finished lines can't be

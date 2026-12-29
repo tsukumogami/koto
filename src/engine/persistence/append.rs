@@ -1203,8 +1203,9 @@ pub(crate) fn hold_log_lock_blocking(path: &Path) -> HeldLogLock {
 
 /// Replace the log at `path` with `bytes`: written to a temp file beside it,
 /// synced, then renamed over it, so a reader never finds it truncated or
-/// half written, and a write that fails leaves the log as it was. Call it
-/// under [`with_log_replace_lock`].
+/// half written, and a write that fails leaves the log as it was. The folder
+/// isn't synced: after a power loss the log can be the one that was replaced.
+/// Call it under [`with_log_replace_lock`].
 pub fn replace_log_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     publish_log(stage_log(path, bytes)?, path)
 }
@@ -1226,7 +1227,8 @@ pub(super) fn stage_log(path: &Path, bytes: &[u8]) -> anyhow::Result<StagedFile>
         .map_err(|e| anyhow::anyhow!("failed to write {}: {}", tmp.display(), e))
 }
 
-/// The second half of [`replace_log_bytes`]: the rename.
+/// The second half of [`replace_log_bytes`]: the rename, without a sync of the
+/// folder. [`tail_cut::cut`] makes that itself, since it warns when it fails.
 pub(super) fn publish_log(staged: StagedFile, path: &Path) -> anyhow::Result<()> {
     staged.publish().map_err(|e| {
         anyhow::anyhow!(
