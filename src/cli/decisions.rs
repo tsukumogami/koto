@@ -1768,13 +1768,16 @@ fn check_opened_for(
             lock_held: None,
             details: Vec::new(),
         }),
-        OpenedFor::Unknown => Err(DecisionError::invalid(
-            "in",
-            format!(
+        OpenedFor::Unknown => Err(DecisionError {
+            code: codes::AGENT_SESSION_UNKNOWN,
+            field: Some("in".to_string()),
+            message: format!(
                 "koto can't tell from the log of '{anchor}' which agent sessions it was opened \
                  for, so it can't confirm that the answer was given there"
             ),
-        )),
+            lock_held: None,
+            details: Vec::new(),
+        }),
     }
 }
 

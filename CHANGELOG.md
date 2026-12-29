@@ -1069,8 +1069,8 @@ to `0.9.x`).
   open. It now takes one given with `--prompt` or `--typed`, and only from the
   conversation the anchor was opened for: evidence from another agent session
   is refused with `prompt_unverified`. When the anchor's log doesn't say whose
-  it is, the answer is refused with `invalid_decision`. Under the cloud backend
-  it goes through the same check of where the asking session runs as a person's
+  it is, the answer is refused with `agent_session_unknown`. Under the cloud
+  backend it goes through the same check of where the asking session runs as a person's
   other answers. A session's own answer is still refused there, and so is every
   `answered` answer in a workflow session that asked. When the anchor is
   removed, its answer goes with it: a copy left elsewhere doesn't stand for the

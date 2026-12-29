@@ -597,7 +597,7 @@ fn assert_doesnt_say(what: &str, opened: impl Fn(&str) -> String) {
             ask.session
         );
         let expected = json!({
-            "code": "invalid_decision",
+            "code": "agent_session_unknown",
             "command": "decisions answer",
             "error": error,
             "field": "in",

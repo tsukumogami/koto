@@ -603,8 +603,8 @@ to an id-shaped value, and both say so.
   same conversation, so a person's answer may be given in the asking session when that session is
   an anchor. R62 to R67 apply to it, with one difference: in R63 the anchor's own log takes the
   place of the recorded driver. The log has to name the evidence's harness session as one the
-  anchor was opened for; when it names none, or can't be read, the answer is refused. When the
-  anchor is removed, the answer in it goes too: a copy that survives doesn't stand for the
+  anchor was opened for; when it names none, or can't be read, the answer is refused (R71). When
+  the anchor is removed, the answer in it goes too: a copy that survives doesn't stand for the
   question. An asking session that isn't an anchor takes no `answered` answer through `--in`, and
   no asking session takes a session's.
 - **R52.** `koto decisions open --person <handle>` lists every question in this host's store whose
@@ -749,7 +749,10 @@ to an id-shaped value, and both say so.
   `call`, `tool`, `position`, `identity`, `question-text`, `options`, `result`, `sidechain`,
   `time`, `shape`, `call-position-reused` or `content`). A prompt that ended without an answer to
   the question has code `prompt_unanswered` instead, and its message says the question is still
-  open. No text from the record appears in koto's output.
+  open. In the anchor that asked (R51), evidence from a harness session the anchor wasn't opened
+  for has code `prompt_unverified` and a message saying where to record the answer, and an anchor
+  whose log doesn't say which harness sessions it was opened for has code `agent_session_unknown`,
+  field `in`. No text from the record appears in koto's output.
 
 **Which entries count and which is in effect**
 
