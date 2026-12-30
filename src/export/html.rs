@@ -112,6 +112,7 @@ mod tests {
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
                 wait: Vec::new(),
+                title: None,
             },
         );
         states.insert(
@@ -137,6 +138,7 @@ mod tests {
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
                 wait: Vec::new(),
+                title: None,
             },
         );
         states.insert(
@@ -162,6 +164,7 @@ mod tests {
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
                 wait: Vec::new(),
+                title: None,
             },
         );
         states.insert(
@@ -183,6 +186,7 @@ mod tests {
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
                 wait: Vec::new(),
+                title: None,
             },
         );
 
@@ -286,6 +290,7 @@ mod tests {
                 clear_on_entry: Vec::new(),
                 directive_rules: Vec::new(),
                 wait: Vec::new(),
+                title: None,
             },
         );
         let t = CompiledTemplate {

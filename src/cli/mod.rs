@@ -794,8 +794,8 @@ pub enum SessionCommand {
     /// List all sessions as JSON
     ///
     /// Each row carries the session's execution directory and session id.
-    /// `--state` adds where each session stands (`state`, `status`,
-    /// `failure`, `finished_at`), which reads every session's log.
+    /// `--state` adds where each session stands (`state`, `state_title`,
+    /// `status`, `failure`, `finished_at`), which reads every session's log.
     List {
         /// Only sessions whose execution directory is this directory or lies
         /// under it, compared by whole path components. Implies `--state`,
@@ -803,9 +803,9 @@ pub enum SessionCommand {
         #[arg(long = "execution-dir", value_name = "DIR")]
         execution_dir: Option<String>,
 
-        /// Add each session's state, status (`running`, `terminal`,
-        /// `cancelled` or `unreadable`), failure flag and the time of its last
-        /// event.
+        /// Add each session's state, the state's title (`state_title`, null
+        /// without one), status (`running`, `terminal`, `cancelled` or
+        /// `unreadable`), failure flag and the time of its last event.
         #[arg(long)]
         state: bool,
 
@@ -1814,9 +1814,10 @@ pub enum DecisionsSubcommand {
         reversal: decisions::ReverseArgs,
     },
     /// Answer an escalation, by its session name and id, recording the
-    /// answer in the session named by `--in`. Nothing is written in the
-    /// question's session, except by `--program`: a person's choice entered
-    /// through a program, recorded in the raiser or its newest successor
+    /// answer in the session named by `--in`. Of the `answered` answers, only
+    /// a person's is written in the question's own session: given there when
+    /// that is an anchor, or by `--program`, a choice entered through a program
+    /// and recorded in the raiser or its newest successor
     Answer {
         /// The question's session name
         name: String,
@@ -6463,6 +6464,7 @@ fn finish_terminal_tick(
                 session_id: Some(header.session_id.clone()).filter(|id| !id.is_empty()),
                 execution_dir: header.execution_dir.clone(),
                 state: final_state.to_string(),
+                state_title: compiled.state_title(final_state).map(str::to_string),
                 status: crate::session::finished::STATUS_TERMINAL.to_string(),
                 failure: compiled.states.get(final_state).is_some_and(|s| s.failure),
                 result: serde_json::to_value(result).ok(),
@@ -6601,11 +6603,22 @@ pub(crate) fn finished_record_for_child(
     let replaced_by = crate::engine::persistence::superseded_by(&events)
         .filter(|fence| fence.replaced)
         .map(|fence| fence.by);
+    // A cancelled child needs the template only for its state's title, so one
+    // that can't be read costs it the title and not the record.
+    let machine = derive_machine_state(&header, &events, &backend.session_dir(name));
+    let compiled: Option<CompiledTemplate> = machine
+        .as_ref()
+        .and_then(|m| std::fs::read(&m.template_path).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
     let base = |state: String, status: &str, failure: bool, result| FinishedRecord {
         v: RECORD_VERSION,
         name: name.to_string(),
         session_id: Some(header.session_id.clone()).filter(|id| !id.is_empty()),
         execution_dir: header.execution_dir.clone(),
+        state_title: compiled
+            .as_ref()
+            .and_then(|t| t.state_title(&state))
+            .map(str::to_string),
         state,
         status: status.to_string(),
         failure,
@@ -6623,18 +6636,16 @@ pub(crate) fn finished_record_for_child(
     if let Some(state) = cancelled_in {
         return Some(base(state, STATUS_CANCELLED, false, None));
     }
-    let machine = derive_machine_state(&header, &events, &backend.session_dir(name))?;
-    let compiled: CompiledTemplate =
-        serde_json::from_slice(&std::fs::read(&machine.template_path).ok()?).ok()?;
-    let final_state = machine.current_state;
-    let failure = compiled.states.get(&final_state).is_some_and(|s| s.failure);
+    let template = compiled.as_ref()?;
+    let final_state = machine?.current_state;
+    let failure = template.states.get(&final_state).is_some_and(|s| s.failure);
     let result = crate::engine::terminal_result::recorded_result_for_current_arrival(&events)
         .unwrap_or_else(|| {
             resolve_terminal_result(
                 backend,
                 context_store,
                 name,
-                &compiled,
+                template,
                 &final_state,
                 &events,
             )
@@ -11869,6 +11880,7 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
                 let mut response = serde_json::json!({
                     "name": name,
                     "current_state": record.state,
+                    "state_title": record.state_title,
                     "is_terminal": true,
                     "result": record.result,
                     "removed": true,
@@ -11990,6 +12002,7 @@ fn handle_status(backend: &Backend, name: &str) -> Result<()> {
     let mut response = serde_json::json!({
         "name": name,
         "current_state": machine_state.current_state,
+        "state_title": current_template_state.and_then(|s| s.title.as_deref()),
         "template_path": machine_state.template_path,
         "template_hash": machine_state.template_hash,
         "is_terminal": is_terminal,

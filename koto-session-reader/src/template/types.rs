@@ -51,7 +51,8 @@ pub struct CompiledTemplate {
 
 /// The part of a compiled template the fixed-path rule reads
 /// (`crate::chain::workflow_view::fixed_path`): `initial_state`, and per
-/// state `terminal`, `failure` and each transition's `target`.
+/// state `terminal`, `failure` and each transition's `target`. It also
+/// carries each state's `title`, which the read shows beside the state.
 ///
 /// Every other field is ignored at every level, known to this build or
 /// not, so a newer koto's additive template change leaves the read correct.
@@ -69,6 +70,12 @@ impl PathTemplate {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice(bytes).ok()
     }
+
+    /// The title the template gives `state`; `None` when it gives none or
+    /// has no such state.
+    pub fn state_title(&self, state: &str) -> Option<&str> {
+        self.states.get(state)?.title.as_deref()
+    }
 }
 
 /// One state of a [`PathTemplate`]. A missing `terminal` or `failure` is
@@ -80,6 +87,9 @@ pub struct PathState {
     pub failure: bool,
     /// Each transition's `target`, in template order, repeats kept.
     pub targets: Vec<String>,
+    /// The state's readable name, when the template gives one. A `title`
+    /// that isn't text reads as none, so it never costs the fixed path.
+    pub title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +100,8 @@ struct PathStateFields {
     failure: bool,
     #[serde(default)]
     transitions: Vec<PathTransitionFields>,
+    #[serde(default)]
+    title: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +115,7 @@ impl From<PathStateFields> for PathState {
             terminal: fields.terminal,
             failure: fields.failure,
             targets: fields.transitions.into_iter().map(|t| t.target).collect(),
+            title: fields.title.as_str().map(str::to_string),
         }
     }
 }
@@ -301,6 +314,14 @@ pub struct TemplateState {
     /// declare it keeps its template hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait: Vec<WaitItemSpec>,
+    /// The state's readable name, shown beside its own name and never in
+    /// its place. Display only: transitions, gates, evidence and commands
+    /// use the state's name.
+    ///
+    /// Omitted from the compiled JSON when the template gives none, so a
+    /// template that doesn't declare it keeps its template hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// One item of a state's `wait:` marker, as compiled.
@@ -1163,6 +1184,12 @@ pub fn when_value_matches_answer(value: &serde_json::Value, answer: &str) -> boo
 }
 
 impl CompiledTemplate {
+    /// The title the template gives `state`; `None` when it gives none or
+    /// has no such state.
+    pub fn state_title(&self, state: &str) -> Option<&str> {
+        self.states.get(state)?.title.as_deref()
+    }
+
     /// Every `capture_stdout_as` name in the template, mapped to the state
     /// that delivers it.
     ///

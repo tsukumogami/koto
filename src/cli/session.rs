@@ -2606,11 +2606,11 @@ pub fn handle_dir(backend: &dyn SessionBackend, name: &str) -> Result<()> {
 /// [`crate::cli::session_inventory::under_dir`]); it implies `with_state` and
 /// wraps the rows as `{"sessions": [...], "excluded_remote_only": N}`, where N
 /// counts the cloud backend's remote-only rows, which have no header to
-/// match. `with_state` adds each row's `state`, `status`, `failure` and
-/// `finished_at` from one inspection per session; the filter runs on the
-/// header first, so only matching rows are inspected. `with_steps` (given
-/// only with `execution_dir`) adds each non-anchor row's `steps`, read with
-/// its state from one read of its log.
+/// match. `with_state` adds each row's `state`, `state_title`, `status`,
+/// `failure` and `finished_at` from one inspection per session; the filter
+/// runs on the header first, so only matching rows are inspected.
+/// `with_steps` (given only with `execution_dir`) adds each non-anchor row's
+/// `steps`, read with its state from one read of its log.
 pub fn handle_list(
     backend: &Backend,
     execution_dir: Option<&str>,
@@ -2691,7 +2691,7 @@ pub fn list_rows(
             if with_state {
                 let id = row["id"].as_str().unwrap_or_default().to_string();
                 if remote_only(&id) {
-                    for key in ["state", "status", "failure", "finished_at"] {
+                    for key in ["state", "state_title", "status", "failure", "finished_at"] {
                         row[key] = serde_json::Value::Null;
                     }
                 } else {
@@ -2706,6 +2706,7 @@ pub fn list_rows(
                         inspect(&base, &id, &mut cache)
                     };
                     row["state"] = serde_json::json!(seen.state);
+                    row["state_title"] = serde_json::json!(seen.state_title);
                     row["status"] = serde_json::json!(seen.status);
                     row["failure"] = serde_json::json!(seen.failure);
                     row["finished_at"] = serde_json::json!(seen.finished_at);

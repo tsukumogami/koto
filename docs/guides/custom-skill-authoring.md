@@ -59,6 +59,7 @@ A few things to note about this template:
 
 - **Frontmatter** declares the machine structure: states, transitions, gates, variables.
 - **Body sections** (`## awakening`, `## eternal`) contain directive text. When the agent calls `koto next`, it gets the directive for the current state, with variables interpolated.
+- **Titles** are optional. A state can carry `title: Write the greeting`, a readable name of at most 60 characters that koto shows beside the state's own name. Write it as a step list does, "Run the tests" and not "Running the tests". koto 0.65.0 and earlier refuse a template with `title`.
 - **Gates** are conditions that must be satisfied before a transition. The `context-exists` type checks whether a key exists in the content store. The `command` type runs a shell command and checks the exit code.
 - **Variables** are interpolated at runtime using `{{VARIABLE_NAME}}` syntax. The agent supplies them via `--var KEY=VALUE` on `koto init`.
 

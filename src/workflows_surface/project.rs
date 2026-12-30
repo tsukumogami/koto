@@ -149,8 +149,12 @@ pub struct StateOutcome {
 pub struct PhaseEntry {
     /// The koto state name.
     pub state: String,
-    /// The human-readable phase label.
+    /// The human-readable phase label: the template's title for the state,
+    /// or words made from the state's name when the template gives none.
     pub title: String,
+    /// The template's title for the state; `None` says that `title` is
+    /// koto's own wording.
+    pub state_title: Option<String>,
     /// Done / active / upcoming relative to the current state.
     pub status: PhaseStatus,
     /// The state's directive text from the compiled template.
@@ -334,10 +338,14 @@ fn build_phase_entries(
                 .map(|s| s.directive.clone())
                 .unwrap_or_default();
             let outcome = outcomes.get(&state).cloned().unwrap_or_default();
-            let title = humanize_state(&state);
+            let state_title = template.state_title(&state).map(str::to_string);
+            let title = state_title
+                .clone()
+                .unwrap_or_else(|| humanize_state(&state));
             PhaseEntry {
                 state,
                 title,
+                state_title,
                 status,
                 directive,
                 outcome,

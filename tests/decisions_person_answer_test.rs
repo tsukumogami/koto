@@ -2013,7 +2013,7 @@ fn a_host_identity_others_may_write_seals_nothing() {
     std::fs::set_permissions(&host_id, std::fs::Permissions::from_mode(0o620)).unwrap();
     let shown = env.ok(&["decisions", "show", ANSWERER, &first]).json();
     assert_eq!(shown["reading"], "a remote session's answer");
-    // A new answer is recorded, with the warning, and reads remote.
+    // A new answer would read remote too, so it isn't recorded.
     let call = "toolu_ZQXMARKERmode";
     let lines = fx::with_call(&fx::lines("accepted"), call);
     let q = env.raise_shown(&lines, 1);
@@ -2028,13 +2028,12 @@ fn a_host_identity_others_may_write_seals_nothing() {
         Some(&pointer(&fx::harness(), call, 1)),
         None,
     );
-    assert_eq!(out.code, 0, "{}", out.all());
-    assert!(out
-        .all()
-        .contains("reads as a remote session's answer here"));
-    let id = out.json()["id"].as_str().unwrap().to_string();
-    let shown = env.ok(&["decisions", "show", ANSWERER, &id]).json();
-    assert_eq!(shown["reading"], "a remote session's answer");
+    assert_eq!(out.code, 3, "{}", out.all());
+    let refusal = out.json();
+    assert_eq!(refusal["code"], "decision_write_failed", "{refusal}");
+    let error = refusal["error"].as_str().unwrap();
+    assert!(error.ends_with("others may write it"), "{error}");
+    assert_eq!(env.entries(), 1);
 }
 
 #[test]

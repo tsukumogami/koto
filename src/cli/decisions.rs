@@ -1648,9 +1648,10 @@ pub fn handle_reverse(backend: &Backend, name: &str, id: &str, args: ReverseArgs
         .multiple(false)
 ))]
 pub struct AnswerArgs {
-    /// The session the answer is given in. The answer is recorded there,
-    /// never in the question's session. Not given with --program, whose
-    /// answer is recorded in the raiser
+    /// The session the answer is given in, where it is recorded. For a
+    /// person's answer only, it may name the asking session when it is an anchor;
+    /// any other `answered` answer in the question's own session is refused. Not
+    /// given with --program, whose answer is recorded in the raiser
     #[arg(
         long = "in",
         value_name = "SESSION",
@@ -1743,11 +1744,49 @@ pub struct AnswerArgs {
     pub tool_call: Option<String>,
 }
 
+/// Refuse a person's answer in `anchor`, which asked, unless the anchor was
+/// opened for `harness`, the agent session its evidence is from. `field` is
+/// the evidence's flag and `what` names the evidence.
+fn check_opened_for(
+    backend: &Backend,
+    anchor: &str,
+    harness: &str,
+    field: &str,
+    what: &str,
+) -> std::result::Result<(), DecisionError> {
+    use crate::session::anchor::{opened_for, OpenedFor};
+    match opened_for(backend, anchor, harness) {
+        OpenedFor::It => Ok(()),
+        OpenedFor::Others => Err(DecisionError {
+            code: codes::PROMPT_UNVERIFIED,
+            field: Some(field.to_string()),
+            message: format!(
+                "{what} is from an agent session that '{anchor}' wasn't opened for, so the \
+                 answer can't be recorded there: record it with `--in` naming that agent \
+                 session's own anchor"
+            ),
+            lock_held: None,
+            details: Vec::new(),
+        }),
+        OpenedFor::Unknown => Err(DecisionError {
+            code: codes::AGENT_SESSION_UNKNOWN,
+            field: Some("in".to_string()),
+            message: format!(
+                "koto can't tell from the log of '{anchor}' which agent sessions it was opened \
+                 for, so it can't confirm that the answer was given there"
+            ),
+            lock_held: None,
+            details: Vec::new(),
+        }),
+    }
+}
+
 /// `koto decisions answer <session> <id> --in <session> --text <text>`:
 /// record an `answer` to the escalation `id` raised in `name`, in the
-/// answering session's `koto/aimed/<raiser's session id>/`. Every check
-/// runs before anything is written, and a refusal writes nothing in
-/// either session.
+/// answering session's `koto/aimed/<raiser's session id>/`. The answering
+/// session is another one than `name`, except for a person's answer when
+/// `name` is an anchor. Every check runs before anything is written, and a
+/// refusal writes nothing in either session.
 pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) -> Result<()> {
     const COMMAND: &str = "decisions answer";
     if !crate::decisions::is_decision_id(id) {
@@ -1779,7 +1818,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &DecisionError::invalid("outcome", "--outcome takes answered, settled or withdrawn"),
         );
     }
-    if !closing_own && answerer == name {
+    let person = args.by.as_deref().is_some_and(|b| b.starts_with("person:"));
+    let in_the_asker = !closing_own && answerer == name;
+    // An agent session that drives no workflow has only its anchor, so the
+    // person it asked there answers there too.
+    if in_the_asker && !(person && crate::session::anchor::is_anchor(backend, name)) {
         refuse(
             COMMAND,
             &DecisionError::invalid(
@@ -1800,7 +1843,6 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         )
         .exit();
     }
-    let person = args.by.as_deref().is_some_and(|b| b.starts_with("person:"));
     if closing_own && person {
         refuse(
             COMMAND,
@@ -2016,7 +2058,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     };
 
     // The question, read from the asker's own copy with no lock and no
-    // pull: nothing in the asker's session is touched.
+    // pull: reading it touches nothing in the asker's session.
     // An unreadable file whose name isn't a decision id (a stray file in
     // the directory) is no candidate for the id asked for.
     let entries = crate::decisions::read::read_session_with(backend, name, false);
@@ -2190,6 +2232,18 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         decision: id.to_string(),
     };
 
+    // The harness session koto last saw driving the answering session, when
+    // it saw one: the command's own must be the same. In the asking anchor
+    // the question is which conversation the anchor was opened for, and its
+    // log says that. The recorded driver says which harness session koto
+    // last saw at work there, and an anchor the start hook opened has none
+    // until a later command records one. So the log takes its place there
+    // ([`check_opened_for`]); the rest of the check runs unchanged.
+    let recorded_driver = || {
+        let read = || crate::telemetry::sidecar::read(&backend.session_dir(&answerer));
+        (!in_the_asker).then(read).flatten().and_then(|s| s.driver)
+    };
+
     // A person's answer: check the prompt against the harness's record and
     // take the answer text from the call's result.
     let verified = pointer.as_ref().map(|pointer| {
@@ -2206,10 +2260,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             fail(prompt::Check::CallPositionReused);
         }
         let root = prompt::projects_root();
-        // The harness session koto last saw driving the answering session,
-        // when it saw one: the command's own must be the same.
-        let recorded =
-            crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let recorded = recorded_driver();
         let text = prompt::verify(
             root.as_deref(),
             observed.harness.as_deref(),
@@ -2218,6 +2269,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             &expected,
         )
         .unwrap_or_else(|c| fail(c));
+        if in_the_asker {
+            let what = format!("the question-prompt evidence {}", pointer.display());
+            check_opened_for(backend, name, &pointer.harness, "prompt", &what)
+                .unwrap_or_else(|e| refuse(COMMAND, &e));
+        }
         if text.trim().is_empty() || text.len() > body::MAX_REASON_BYTES {
             refuse(
                 COMMAND,
@@ -2246,8 +2302,7 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             fail(typed::Check::Reused);
         }
         let root = prompt::projects_root();
-        let recorded =
-            crate::telemetry::sidecar::read(&backend.session_dir(&answerer)).and_then(|s| s.driver);
+        let recorded = recorded_driver();
         let identity = crate::decisions::questions::identity(&question);
         let found = typed::verify(
             root.as_deref(),
@@ -2260,6 +2315,11 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             std::time::SystemTime::now(),
         )
         .unwrap_or_else(|c| fail(c));
+        if in_the_asker {
+            let what = format!("the typed-turn evidence {}", t.display());
+            check_opened_for(backend, name, &t.harness, "typed", &what)
+                .unwrap_or_else(|e| refuse(COMMAND, &e));
+        }
         if typed::holds_secret(&found.text) {
             fail(typed::Check::Secret);
         }
@@ -2419,32 +2479,37 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     // sealed to this host and this answer, so only this host's copy of the
     // session reads the mark verified. The note goes in before the answer is
     // published: a line naming no stored answer reads as nothing, while an
-    // answer published without its line would read remote here for good.
+    // answer published without its line would read remote here for good. So
+    // an answer whose note fails, or can't be read back as a later read would
+    // read it, is refused, unless its signature counts.
     let session_dir = backend.session_dir(&answerer);
     let written_by = crate::decisions::route::writer_anchor(backend, &answerer);
-    let mut note_error: Option<std::io::Error> = None;
     let mut note = |body: &DecisionBody| -> Result<(), DecisionError> {
-        if body.prompt.is_some() {
-            note_error = koto_home
-                .as_deref()
-                .ok_or_else(|| std::io::Error::other("the koto root can't be resolved"))
-                .and_then(|home| prompt::note_verified_here(home, &session_dir, &answerer, body))
-                .err();
+        if body.prompt.is_none() {
+            return Ok(());
         }
-        Ok(())
+        let failed = std::io::Error::other;
+        koto_home
+            .as_deref()
+            .ok_or_else(|| failed("the koto root can't be resolved"))
+            .and_then(|home| {
+                prompt::note_verified_here(home, &session_dir, &answerer, body)?;
+                prompt::verified_here(Some(home), &session_dir, &answerer, body)
+                    .then_some(())
+                    .ok_or_else(|| failed("the confirmation couldn't be read back"))
+            })
+            .or_else(|why| counts_without_note(backend, name, &question, &answerer, body, &why))
     };
     // The machine key that signs a person's answer the prompt check passed.
     // With none, the answer goes unsigned and says why; every other machine
     // then reads it unverified.
+    let mut key_unusable = None;
     let signing = verified
         .as_ref()
         .map(|_| match koto_home.as_deref().map(attest::load_key) {
             Some(attest::KeyState::Ready(k)) => Ok(k),
             Some(attest::KeyState::Unusable(why)) => {
-                eprintln!(
-                    "warning: this machine's signing key can't be used ({why}), so the answer \
-                     is recorded unsigned and reads unverified on other machines"
-                );
+                key_unusable = Some(why);
                 Err(attest::reasons::KEY_UNUSABLE)
             }
             Some(attest::KeyState::Missing) | None => Err(attest::reasons::NO_KEY),
@@ -2560,31 +2625,40 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
             written_by: Some(written_by.clone()),
         })
     };
-    let written = store::write_in_with(
+    let written = match store::write_in_with(
         backend,
         &answerer,
         &Area::Aimed(target.id.clone()),
         build,
         &mut note,
-    )
-    .unwrap_or_else(|e| {
-        drop(marker.take());
-        refuse(COMMAND, &e)
-    });
+    ) {
+        Ok(written) => written,
+        Err(e) => {
+            // The refusal ends the process, so nothing is dropped after it.
+            drop(marker.take());
+            drop(typed_marker);
+            drop(need_marker);
+            refuse(COMMAND, &e)
+        }
+    };
     if let Some(m) = marker.take() {
         m.keep();
     }
     drop(typed_marker);
     drop(need_marker);
-    if let Some(e) = note_error {
+    // Said once the answer is stored: a refusal records none.
+    if let Some(why) = key_unusable {
         eprintln!(
-            "warning: the answer is recorded, but this host couldn't note that it checked \
-             the prompt, so it reads as a remote session's answer here: {e}"
+            "warning: this machine's signing key can't be used ({why}), so the answer is \
+             recorded unsigned and reads unverified on other machines"
         );
     }
     // Only an answer rings the raiser's wake: a settle or a withdrawal is
     // recorded by the raiser (or a session continuing it), which has
-    // nothing to be woken for.
+    // nothing to be woken for. An answer given in the anchor that asked
+    // rings that anchor too: every recorded answer rings, so a caller
+    // needs no rule of its own, and a wake that finds nothing new costs
+    // one read.
     if outcome == "answered" {
         ring_asker(backend, name);
     }
@@ -2596,8 +2670,14 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
         "status": "in-effect",
         "question": crate::decisions::questions::identity(&question),
     });
+    // A person's answer says how it reads here, as the program route's
+    // output does, so the caller needn't read it back.
+    if written.prompt.is_some() {
+        let index = answer_index(backend, name, &question, &answerer, &written.basis);
+        attest::add_settled(&mut out, &index, backend, &written);
+    }
     // A settle by option says which option and meaning it recorded, as the
-    // program route's output does; every other answer's shape is unchanged.
+    // program route's output does.
     if outcome == "settled" {
         for field in ["option", "meaning"] {
             if let Some(v) = written.subject.get(field) {
@@ -2608,6 +2688,42 @@ pub fn handle_answer(backend: &Backend, name: &str, id: &str, args: AnswerArgs) 
     out["decision"] = serde_json::to_value(&written)?;
     super::write_contract::emit_value(&out);
     Ok(())
+}
+
+/// Whether `answer`, a person's answer to `question` about to be written in
+/// `holder`, counts here though this host couldn't note that it checked it
+/// (`why`). It does when its signature reads verified here: a read goes by
+/// the signature alone for a signed answer, and by the note only for an
+/// unsigned one ([`attest::person_verified`]). The refusal otherwise, since
+/// an answer that never counts would leave the question open while the same
+/// evidence can't be given again. It names no field: nothing is wrong with
+/// the command.
+fn counts_without_note(
+    backend: &Backend,
+    name: &str,
+    question: &DecisionBody,
+    holder: &str,
+    answer: &DecisionBody,
+    why: &std::io::Error,
+) -> Result<(), DecisionError> {
+    use crate::decisions::questions;
+    if attest::verdict(backend, answer, Some(question)).verified() {
+        return Ok(());
+    }
+    // A person's answer is also taken on a question that is closed.
+    let index = answer_index(backend, name, question, holder, &answer.basis);
+    let still = if questions::is_open(&index, &questions::Runs::new(backend), question) {
+        " and the question is still open"
+    } else {
+        ""
+    };
+    Err(DecisionError::new(
+        "decision_write_failed",
+        format!(
+            "koto couldn't confirm on this host that it checked the person's answer, so nothing \
+             was written{still}: {why}"
+        ),
+    ))
 }
 
 /// `labels`, quoted, for a refusal's message. A character a reader can't
@@ -3047,7 +3163,8 @@ pub fn handle_program_answer(
     // 8. The marker, then the holder's lock; the need re-checked under
     // both. The note goes in before the answer is published, and a note
     // that fails publishes nothing: an unnoted program answer would never
-    // count here, and would stand in the way of the retry.
+    // count here, and would stand in the way of the retry. Unlike a person's
+    // answer in `handle_answer`, the note isn't read back.
     let marker =
         wait_question_markers(COMMAND, &[crate::decisions::questions::identity(&question)]);
     let holder_dir = backend.session_dir(&holder);

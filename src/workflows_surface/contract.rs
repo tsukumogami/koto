@@ -23,6 +23,11 @@ use serde::Serialize;
 /// Contract version of the koto-namespaced projection block. The shape
 /// fixture pins this; later features that add fields bump it.
 ///
+/// It goes with [`TITLED_CONTRACT_VERSION`], which has taken 7. The next field
+/// takes 8 or later for both kinds of entry: 7 here would claim a
+/// `phaseStates` the entry lacks, and a bump of this one alone would leave an
+/// entry with titles at 7.
+///
 /// Version 2 adds the additive `phases` and `workflowProgress`
 /// fields and wrote a gate-blocked session's top-level `status` as `blocked`;
 /// version 5 replaces that word (see below). Version 1's fields remain a valid
@@ -43,10 +48,18 @@ use serde::Serialize;
 /// (`src/workflows_surface/retention.rs`) rewrites an entry still `running`
 /// whose last write is more than two hours old as `killed`, appends
 /// `· no activity since <time>` to its `summary`, records that last write as
-/// `staleSince`, and sets `contractVersion` to 6 whatever version wrote the
-/// rest of the entry. The session's next commit writes the entry from its
+/// `staleSince`, and raises an older `contractVersion` to 6 whatever version
+/// wrote the rest of the entry. The session's next commit writes the entry from its
 /// projection again, without either.
 pub const CONTRACT_VERSION: u32 = 6;
+
+/// Contract version of an entry whose template gives a state a title.
+///
+/// Version 7 adds `koto.phaseStates`, which names the state behind each of
+/// `phases` and the template's title for it. Only an entry that carries the
+/// field says 7; every other entry is written as version 6 writes it, so a
+/// session whose template has no titles gives out what it did before.
+pub const TITLED_CONTRACT_VERSION: u32 = 7;
 
 /// Longest gate name, in raw characters, written into a step's `error` or a
 /// blocked `summary` before the cut marker. The name is cut before it is
@@ -163,7 +176,8 @@ pub(crate) fn cut_escaped(escaped: &str, cap: usize) -> (String, bool) {
 /// the active phase, its progress marker).
 #[derive(Debug, Clone, Serialize)]
 pub struct Phase {
-    /// Human-readable phase label (the humanized state name).
+    /// Human-readable phase label: the template's title for the state, or
+    /// the humanized state name. `koto.phaseStates` says which.
     pub title: String,
     /// Subtitle line: outcome for completed phases, progress marker otherwise.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -191,7 +205,7 @@ pub enum ProgressNode {
     WorkflowAgent {
         /// 1-based step index.
         index: u32,
-        /// Step label (the humanized state name).
+        /// Step label: the phase's title.
         label: String,
         /// 1-based index of the phase this step belongs to.
         #[serde(rename = "phaseIndex")]
@@ -260,6 +274,17 @@ pub const HOLDINGS_KEY_CAP: usize = 50;
 /// marker.
 pub const HOLDINGS_STORE_CAP: usize = 64;
 
+/// The state behind one of `phases` (contract v7), at the same index.
+#[derive(Debug, Clone, Serialize)]
+pub struct PhaseState {
+    /// The state's name, as transitions and commands use it.
+    pub state: String,
+    /// The template's title for the state; null when it gives none, and the
+    /// phase's `title` is then koto's own wording.
+    #[serde(rename = "stateTitle")]
+    pub state_title: Option<String>,
+}
+
 /// koto-namespaced identification and extension block. Nested under the `koto`
 /// key so it never clashes with Claude Code's own top-level fields.
 #[derive(Debug, Clone, Serialize)]
@@ -272,7 +297,8 @@ pub struct KotoBlock {
     /// The current state, or `None` if the session never advanced.
     #[serde(rename = "currentState")]
     pub current_state: Option<String>,
-    /// The file-contract version (see [`CONTRACT_VERSION`]).
+    /// The file-contract version (see [`CONTRACT_VERSION`] and
+    /// [`TITLED_CONTRACT_VERSION`]).
     #[serde(rename = "contractVersion")]
     pub contract_version: u32,
     /// koto's own classification (contract v5): `running`, `blocked`,
@@ -288,6 +314,10 @@ pub struct KotoBlock {
     /// projected one; omitted when absent.
     #[serde(rename = "staleSince", skip_serializing_if = "Option::is_none")]
     pub stale_since: Option<u64>,
+    /// The state behind each of `phases`, in the same order (contract v7).
+    /// Omitted when the template gives no state a title.
+    #[serde(rename = "phaseStates", skip_serializing_if = "Vec::is_empty")]
+    pub phase_states: Vec<PhaseState>,
 }
 
 /// The file koto writes as `koto-<session-uuid>.json`.
@@ -376,6 +406,7 @@ impl WorkflowFile {
                 status,
                 holdings: None,
                 stale_since: None,
+                phase_states: Vec::new(),
             },
         }
     }
@@ -416,6 +447,16 @@ impl WorkflowFile {
     pub fn with_detail(mut self, phases: Vec<Phase>, workflow_progress: Vec<ProgressNode>) -> Self {
         self.phases = phases;
         self.workflow_progress = workflow_progress;
+        self
+    }
+
+    /// Name the state behind each phase, when the template gives at least
+    /// one of them a title (contract v7); otherwise the entry stays as it is.
+    pub fn with_phase_states(mut self, states: Vec<PhaseState>) -> Self {
+        if states.iter().any(|s| s.state_title.is_some()) {
+            self.koto.phase_states = states;
+            self.koto.contract_version = TITLED_CONTRACT_VERSION;
+        }
         self
     }
 

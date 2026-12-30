@@ -23,8 +23,8 @@ use crate::session::local::LocalBackend;
 use crate::session::SessionBackend;
 
 use super::contract::{
-    cut_escaped, gate_name_display, workflow_filename, Phase, ProgressNode, RenderStatus,
-    WorkflowFile,
+    cut_escaped, gate_name_display, workflow_filename, Phase, PhaseState, ProgressNode,
+    RenderStatus, WorkflowFile,
 };
 use super::discover;
 use super::project::{self, PhaseEntry, PhaseStatus, StateOutcome};
@@ -165,6 +165,7 @@ fn try_materialize(
         start_time,
     )
     .with_detail(phases, progress)
+    .with_phase_states(phase_states(&enriched.phases))
     .with_holdings(enriched.holdings.clone());
     // The summary names the gate even when the template can't be read and
     // there is no phase list to carry a Blocked step.
@@ -256,7 +257,7 @@ fn active_step(
 ///
 /// Every string here comes from the template or the event log and is drawn by
 /// Claude Code's own screen, so each is escaped exactly once on its way in:
-/// the title (a humanized state name) here, the directive in [`preview`], and
+/// the title (the template's, or a humanized state name) here, the directive in [`preview`], and
 /// the gate name and evidence keys in [`outcome_line`], whose line is already
 /// escaped by the time [`phase_detail`] and [`cap_preview`] cut it.
 fn build_detail(phases: &[PhaseEntry], active: &ActiveStep) -> (Vec<Phase>, Vec<ProgressNode>) {
@@ -298,6 +299,20 @@ fn build_detail(phases: &[PhaseEntry], active: &ActiveStep) -> (Vec<Phase>, Vec<
     }
 
     (out_phases, progress)
+}
+
+/// The state behind each phase, in the order of [`build_detail`]'s phases,
+/// escaped and capped like every other string of the entry.
+fn phase_states(phases: &[PhaseEntry]) -> Vec<PhaseState> {
+    use crate::session_view::{sanitize_capped, FACT_CAP};
+    let shown = |s: &str| sanitize_capped(s, FACT_CAP).into_string();
+    phases
+        .iter()
+        .map(|entry| PhaseState {
+            state: shown(&entry.state),
+            state_title: entry.state_title.as_deref().map(shown),
+        })
+        .collect()
 }
 
 /// The subtitle line for a phase in the `phases` array. A phase's own gate or

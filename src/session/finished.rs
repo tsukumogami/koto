@@ -52,6 +52,12 @@ pub struct FinishedRecord {
     /// The state the session ended in: its terminal state, or the state it
     /// was cancelled in.
     pub state: String,
+    /// The title the session's template gave that state. The template may
+    /// be gone once the session is, so the record keeps it. Absent when
+    /// there is none, so such a record reads and writes as it always has,
+    /// and a record written before the field existed parses with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_title: Option<String>,
     /// `terminal` or `cancelled`.
     pub status: String,
     pub failure: bool,
@@ -262,6 +268,7 @@ mod tests {
             session_id: Some("id-1".to_string()),
             execution_dir: Some(PathBuf::from("/work/project")),
             state: "done".to_string(),
+            state_title: None,
             status: STATUS_TERMINAL.to_string(),
             failure: false,
             result: Some(serde_json::json!({"status": "success", "summary": "done"})),

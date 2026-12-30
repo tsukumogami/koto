@@ -161,6 +161,9 @@ pub mod codes {
     /// The question prompt a person's answer cites ended without an answer
     /// to the question, which is still open.
     pub const PROMPT_UNANSWERED: &str = "prompt_unanswered";
+    /// A person's answer in the anchor that asked was refused because the
+    /// anchor's log doesn't say which agent sessions it was opened for.
+    pub const AGENT_SESSION_UNKNOWN: &str = "agent_session_unknown";
     /// A raise or pass-up was refused because the recording session's
     /// children pointer is owed and the bucket answers: the next koto
     /// command run in the session writes it.
