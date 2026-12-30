@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::Subcommand;
 
-use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, Source};
+use crate::session::anchor::{self, AnchorRefusal, Observe, OpenRequest, PointerWait, Source};
+use crate::session::cloud::CloudBackend;
+use crate::session::holds_check::{self, Unsettled};
 use crate::session::{fleet, Backend, SessionBackend};
 
 /// The `koto session anchor` verbs.
@@ -42,7 +44,16 @@ pub enum AnchorCommand {
     /// dispatcher writes a children pointer under the dispatcher,
     /// `<prefix>/<dispatcher>/ctx/koto/dispatched/<own prefix>/<anchor>`,
     /// create-only. A pointer that can't be written warns on stderr and
-    /// never fails the open.
+    /// never fails the open. An open, once it has printed, also writes again
+    /// the holds pointers the bucket is missing for the sessions the anchor
+    /// holds in this home, and those of the anchors before it until all of
+    /// them are there. It does so at most every 10 minutes once that was
+    /// complete, and not under `--offline`. It takes 5 seconds at most, plus
+    /// up to 10 to look up an anchor that records no workspace prefix. One
+    /// that fails warns on stderr. The exit code stays 0, unless this is the
+    /// first write to learn that the bucket's version floor was raised above
+    /// this koto or can't be read: the open then exits 3 with its answer
+    /// already printed.
     ///
     /// Runs under the anchor's lock and never reads `KOTO_ANCHOR`. Prints
     /// `anchor=<name>`, `opened=new|continued|reopened|successor` and
@@ -264,13 +275,21 @@ pub fn handle(backend: &Backend, command: AnchorCommand) -> Result<()> {
                     println!("prefix={prefix}");
                 }
             }
+            // The open is done and printed. Uploads it still owes settle its
+            // exit code here, so a repair that fails changes neither, but
+            // for a refusal by the bucket's version floor: the check after
+            // the command sees one that a repair is the first to meet.
+            if let Some(code) = super::write_contract::after_run() {
+                crate::exit::exit(code);
+            }
             if outcome.opened == anchor::Opened::Continued {
-                // The open is done and printed. Its exit code is settled
-                // here too, so a repair that fails changes neither.
-                if let Some(code) = super::write_contract::after_run() {
-                    crate::exit::exit(code);
-                }
                 repair_dispatcher_link(backend, &outcome.anchor);
+            }
+            if let Backend::Cloud(c) = backend {
+                // For a new anchor too: a successor compares what the one
+                // before it holds, and one created again after its removal
+                // what still links to its name.
+                warn_unsettled(holds_check::run(c, &outcome.anchor));
             }
             Ok(())
         }
@@ -485,12 +504,174 @@ fn fail(verb: &str, e: anyhow::Error) -> ! {
 /// [`anchor::hold`] writes. A variable that is unset or names no anchor
 /// does nothing and prints nothing; a write that fails warns on stderr and
 /// never fails the command.
-pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
-    let Some(name) = anchor::anchor_from_env() else {
+///
+/// `koto init` calls this once it has printed its answer about a session it
+/// created ([`hold_after_attach`] is for one it attached to). On the cloud
+/// backend that answer spoke of the holds pointer already
+/// ([`point_from_env`]), and this uploads the links that one left on this
+/// host's disk; on the local one links and pointer are written here.
+pub(crate) fn hold_after_init(backend: &Backend, session: &str) {
+    let Some(name) = holding_anchor(backend, session) else {
         return;
     };
-    if !backend.exists(session) {
+    // It answers for the link written into the session, not for what else
+    // this pushes.
+    let _older = crate::session::store_context::push_older_writes();
+    let held = match backend.as_cloud() {
+        Some(_) => anchor::hold_but_point(backend, session, &name, "init"),
+        None => anchor::hold(backend, session, &name, "init"),
+    };
+    if let Err(e) = held {
+        warn_unheld(session, &name, &e);
+    }
+}
+
+/// [`hold_after_init`] for a session that was there before the command: one
+/// `koto init --attach-live` joined, or the successor an earlier run of the
+/// same `koto init --supersede` created. Link and pointer are both written
+/// after the answer, which names neither.
+/// Another home may be working on that session, so nothing goes into this
+/// home's copy of it that isn't pushed at once: written ahead of its push,
+/// the link would leave the two copies in conflict. The bucket has the time
+/// of any other request to take the pointer, since the answer is out and no
+/// tick may follow soon. A pointer it refused is a warning, and the anchor's
+/// next comparison writes it.
+pub(crate) fn hold_after_attach(backend: &Backend, session: &str) {
+    hold_and_point(backend, session, "init", PointerWait::Full);
+}
+
+/// [`hold_and_point`] for a tick, and then the comparison of what the live
+/// anchor holds here with its pointers in the bucket, when one is due
+/// ([`holds_check`]). A tick whose own pointer the bucket refused leaves the
+/// comparison to the next one. One whose pointer failed for another reason
+/// says nothing, as before, and still compares. The tick's answer comes after
+/// this, so the bucket has only [`anchor::POINTER_WAIT`] to take the pointer.
+pub(crate) fn hold_from_tick(backend: &Backend, session: &str) {
+    if let Some((cloud, live)) = hold_and_point(backend, session, "next", PointerWait::Short) {
+        warn_unsettled(holds_check::run(cloud, &live));
+    }
+}
+
+/// Hold `session` with its links first and its holds pointer after them, and
+/// say on stderr when the bucket refused the pointer or didn't take it within
+/// `wait`. Returns the live anchor
+/// a comparison can follow for, on the cloud backend: none after a refusal,
+/// which leaves one due instead.
+fn hold_and_point<'a>(
+    backend: &'a Backend,
+    session: &str,
+    command: &str,
+    wait: PointerWait,
+) -> Option<(&'a CloudBackend, String)> {
+    let name = holding_anchor(backend, session)?;
+    let held = {
+        // The command doesn't answer for the pointer this pushes to the
+        // bucket. It does for the link written into the session.
+        let _older = crate::session::store_context::push_older_writes();
+        anchor::hold_waiting(backend, session, &name, command, wait)
+    };
+    let held = match held {
+        Ok(held) => held,
+        Err(e) => {
+            warn_unheld(session, &name, &e);
+            return None;
+        }
+    };
+    let cloud = backend.as_cloud()?;
+    let (live, _) = anchor::holder(backend, session, &name)?;
+    match held.pointer_owed {
+        Some(reason) => {
+            holds_check::make_due(cloud, &live);
+            // Whoever asked for no request knows that nothing went up.
+            if !crate::session::store_context::offline() {
+                warn_pointer_owed(session, &live, &reason);
+            }
+            None
+        }
+        None => Some((cloud, live)),
+    }
+}
+
+/// Write the holds pointer of the session `koto init` just created, before
+/// the command prints `out`, and name it there as `pointer_owed` (`anchor`,
+/// `reason`) when the bucket didn't take it: until it is written, a read in
+/// another home doesn't find the session. A pointer that failed for another
+/// reason isn't named: no later answer of the bucket brings it, only a repair
+/// of this home's holds folder, if anything. It waits at most
+/// [`anchor::POINTER_WAIT`] for the bucket to take the pointer, after the
+/// lookup of an anchor whose header records no prefix (up to 10 seconds),
+/// and never fails the command.
+///
+/// The session's held-by link is put on this host's disk before the pointer
+/// goes up, and [`hold_after_init`] uploads it after the answer. So the
+/// answer's own check, whether the bucket has what the command wrote
+/// ([`super::write_contract`]), is made here, before the link is owed. A
+/// command that fails it ends here, as it would at the answer.
+/// `answered_at_exit` is for one whose check comes at its end, `koto init
+/// --supersede`.
+///
+/// The bucket's version floor can be raised between those writes and the
+/// pointer. A refusal only the pointer met leaves it owed like any other, and
+/// neither takes the answer's place nor ends the command with exit 3. One that
+/// the command's own writes met before stays.
+pub(crate) fn point_from_env<S: SessionBackend + ?Sized>(
+    store: &S,
+    session: &str,
+    out: &mut serde_json::Value,
+    answered_at_exit: bool,
+) {
+    let (Some(cloud), Some(name)) = (store.as_cloud(), anchor::anchor_from_env()) else {
         return;
+    };
+    if anchor::outside_workspace(cloud, session, &name).is_some() {
+        return;
+    }
+    if !answered_at_exit {
+        super::write_contract::finish_quiet();
+    }
+    let _older = crate::session::store_context::push_older_writes();
+    let refused_before = crate::session::floor::refusal_noted();
+    let Some((live, Err(e))) = anchor::point(cloud, session, &name) else {
+        return;
+    };
+    if !anchor::bucket_refused(&e) {
+        return;
+    }
+    if !refused_before {
+        cloud.drop_floor_refusal();
+    }
+    let reason = format!("{e:#}");
+    holds_check::make_due(cloud, &live);
+    warn_pointer_owed(session, &live, &reason);
+    out["pointer_owed"] = serde_json::json!({"anchor": live, "reason": reason});
+}
+
+/// Say on stderr what a comparison left unsettled.
+fn warn_unsettled(unsettled: Option<Unsettled>) {
+    if let Some(unsettled) = unsettled {
+        eprintln!("warning: {unsettled}");
+    }
+}
+
+fn warn_unheld(session: &str, anchor: &str, e: &anyhow::Error) {
+    eprintln!("warning: could not record that '{session}' is held by anchor '{anchor}': {e:#}");
+}
+
+fn warn_pointer_owed(session: &str, anchor: &str, reason: &str) {
+    eprintln!(
+        "warning: could not write the pointer that lets a read on another machine find \
+         '{session}' under anchor '{anchor}': {reason}; koto writes it at the next `koto next` \
+         under the anchor, or when the anchor is opened"
+    );
+}
+
+/// The anchor `KOTO_ANCHOR` names, when there is one and `session` is a
+/// session here. One that runs outside the anchor's workspace isn't held by
+/// it: that prints a warning and is `None`.
+fn holding_anchor(backend: &Backend, session: &str) -> Option<String> {
+    let name = anchor::anchor_from_env()?;
+    if !backend.exists(session) {
+        return None;
     }
     if anchor::is_anchor(backend, &name) && name != session {
         if let Some((workspace, dir)) = anchor::outside_workspace(backend, session, &name) {
@@ -502,13 +683,8 @@ pub(crate) fn hold_from_env(backend: &Backend, session: &str, command: &str) {
                 dir.display(),
                 workspace.display()
             );
-            return;
+            return None;
         }
     }
-    // The command doesn't answer for the pointer this pushes to the bucket.
-    // It does for the link written into the session.
-    let _older = crate::session::store_context::push_older_writes();
-    if let Err(e) = anchor::hold(backend, session, &name, command) {
-        eprintln!("warning: could not record that '{session}' is held by anchor '{name}': {e:#}");
-    }
+    Some(name)
 }

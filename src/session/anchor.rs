@@ -36,6 +36,7 @@ use crate::engine::types::{
     generate_session_id, iso8601_at, now_iso8601, AnchorActivity, AnchorOrigin, AnchorStarted,
     Event, EventPayload, OriginUnrecorded, SessionKind, StateFileHeader, ANCHOR_STARTED,
 };
+use crate::session::cloud::CloudBackend;
 use crate::session::context::ContextStore;
 use crate::session::context_log::{added_event, append_to_session_best_effort, WRITER_KOTO};
 use crate::session::links::{self, LinkHints, LinkKind};
@@ -237,7 +238,7 @@ pub fn idle_period() -> Duration {
 // ---------------------------------------------------------------------
 
 /// The sessions directory `store` keeps its sessions in.
-fn base_dir<S: SessionBackend + ?Sized>(store: &S) -> PathBuf {
+pub(crate) fn base_dir<S: SessionBackend + ?Sized>(store: &S) -> PathBuf {
     let probe = store.session_dir("x");
     probe.parent().map(Path::to_path_buf).unwrap_or(probe)
 }
@@ -354,6 +355,59 @@ pub fn recorded_predecessor<S: SessionBackend + ?Sized>(
     started_events(store, anchor)
         .into_iter()
         .find_map(|s| s.predecessor.map(|p| (p, s.reason)))
+}
+
+/// What this host's copy of an anchor's log says about the anchor before it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// There is no log of that name here.
+    NotHere,
+    /// The log can't be read, or not as far as the event that opened the
+    /// anchor, or that event names something that is no session name: it
+    /// isn't known which one came before, if any.
+    Unknown,
+    /// It succeeded none.
+    First,
+    After(String),
+}
+
+/// The anchor `anchor` succeeded, by the first `anchor_started` of its log.
+/// That is the event the anchor was created with, and no later one names a
+/// predecessor: only a continue appends one ([`open_locked`]).
+/// [`recorded_predecessor`] says `None` for a log that can't be read as
+/// well, where this one tells the two apart.
+pub(crate) fn before<S: SessionBackend + ?Sized>(store: &S, anchor: &str) -> Before {
+    if crate::discover::validate_workflow_name(anchor).is_err() {
+        return Before::NotHere;
+    }
+    let file = match std::fs::File::open(state_path(store, anchor)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Before::NotHere,
+        Err(_) => return Before::Unknown,
+    };
+    for line in std::io::BufReader::new(file).lines().skip(1) {
+        let Ok(event) = line
+            .map_err(drop)
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(&line).map_err(drop))
+        else {
+            return Before::Unknown;
+        };
+        if event["type"] != ANCHOR_STARTED {
+            continue;
+        }
+        let Ok(started) = serde_json::from_value::<AnchorStarted>(event["payload"].clone()) else {
+            return Before::Unknown;
+        };
+        return match started.predecessor {
+            None => Before::First,
+            // The caller builds a path from the name.
+            Some(name) if crate::discover::validate_workflow_name(&name).is_err() => {
+                Before::Unknown
+            }
+            Some(name) => Before::After(name),
+        };
+    }
+    Before::Unknown
 }
 
 /// Whether `anchor` was migrated: its log holds a `session_imported`
@@ -2113,6 +2167,11 @@ pub struct HoldOutcome {
     /// event. It is `None` when the live anchor already had the pointer or
     /// the write failed ([`ensure_holds_pointer`]).
     pub pointer: Option<String>,
+    /// Why the bucket didn't take the holds pointer under the live anchor.
+    /// `--offline` counts too: then nothing was sent. One that couldn't be
+    /// written for another reason isn't owed: waiting for the bucket doesn't
+    /// help there ([`bucket_refused`]).
+    pub pointer_owed: Option<String>,
 }
 
 /// The anchor `KOTO_ANCHOR` names, when it is set to a session name.
@@ -2174,17 +2233,80 @@ pub fn outside_workspace<S: SessionBackend + ?Sized>(
 /// nothing.
 ///
 /// A failed link fails the call, as it always has; a failed pointer write
-/// doesn't, and prints nothing: the next call finds the pointer missing and
-/// writes it then.
+/// doesn't: when the bucket didn't take it, the outcome says why
+/// ([`HoldOutcome::pointer_owed`]), and the next call finds the pointer
+/// missing and writes it then. The bucket has [`POINTER_WAIT`] to take it.
 pub fn hold<S: ContextStore + SessionBackend>(
     store: &S,
     session: &str,
     anchor: &str,
     command: &str,
 ) -> anyhow::Result<HoldOutcome> {
-    let mut outcome = HoldOutcome::default();
+    hold_waiting(store, session, anchor, command, PointerWait::Short)
+}
+
+/// [`hold`], with as long as `wait` says for the bucket to take the pointer.
+pub(crate) fn hold_waiting<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+    command: &str,
+    wait: PointerWait,
+) -> anyhow::Result<HoldOutcome> {
+    hold_parts(store, session, anchor, command, Some(wait))
+}
+
+/// [`hold`] without its pointer, for a command that wrote that one, and the
+/// links on this host, before it printed its answer ([`point`]): it sends
+/// the links to the bucket.
+pub fn hold_but_point<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+    command: &str,
+) -> anyhow::Result<HoldOutcome> {
+    hold_parts(store, session, anchor, command, None)
+}
+
+/// The holds pointer [`hold`] writes: the live anchor's name and what became
+/// of the write, `None` when `hold` would write nothing.
+///
+/// The held-by links go to this host's disk before it, with no request. A
+/// caller stopped while the bucket takes the pointer then leaves a session
+/// this home lists under the anchor, and the next comparison
+/// ([`crate::session::holds_check`]) writes its pointer. A link that can't
+/// be written doesn't stop the pointer: [`hold_but_point`] tries it again
+/// and reports it.
+pub fn point(
+    store: &CloudBackend,
+    session: &str,
+    anchor: &str,
+) -> Option<(String, anyhow::Result<PointerWrite>)> {
+    let (live, session_id) = holder(store, session, anchor)?;
+    for peer in held_by(anchor, &live) {
+        let hints = LinkHints::for_peer(store, peer);
+        let _ = links::write_link_here(store, session, LinkKind::HeldBy, peer, &hints);
+    }
+    let written = ensure_holds_pointer(store, &live, session, &session_id);
+    Some((live, written))
+}
+
+/// The anchors a session gets a held-by link to: the one its command ran
+/// under, and the live one, when that is another.
+fn held_by<'a>(anchor: &'a str, live: &'a str) -> impl Iterator<Item = &'a str> {
+    std::iter::once(anchor).chain((live != anchor).then_some(live))
+}
+
+/// The live anchor `session` is held through when a command runs under
+/// `anchor` ([`hold`]), and the session id its header records; `None` when
+/// `anchor` isn't an anchor or `session` is one of koto's own.
+pub fn holder<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+) -> Option<(String, String)> {
     if anchor == session || !is_anchor(store, anchor) {
-        return Ok(outcome);
+        return None;
     }
     // One header read serves the kind check and the pointer's session id.
     let header = local_header(store, session);
@@ -2192,33 +2314,85 @@ pub fn hold<S: ContextStore + SessionBackend>(
         .as_ref()
         .is_some_and(|h| h.session_kind().is_koto_owned())
     {
-        return Ok(outcome);
+        return None;
     }
-    let session_id = header.map(|h| h.session_id).unwrap_or_default();
-    let link = |peer: &str, outcome: &mut HoldOutcome| -> anyhow::Result<()> {
-        let hints = LinkHints::for_peer(store, peer);
-        if links::write_link(store, session, LinkKind::HeldBy, peer, &hints)?.written() {
-            outcome.linked.push(peer.to_string());
-        }
-        Ok(())
-    };
-    link(anchor, &mut outcome)?;
-    // The activity goes to the anchor that is still alive. A closed anchor's
-    // agent session ended, and the session whose shells still name it now
-    // lives in its family's later anchor: that is the running agent
-    // session's own anchor, and writing there leaves the closed one as it
-    // is.
+    // The activity and the pointer go to the anchor that is still alive. A
+    // closed anchor's agent session ended, and the session whose shells
+    // still name it now lives in its family's later anchor: that is the
+    // running agent session's own anchor, and writing there leaves the
+    // closed one as it is.
     let mut live = anchor.to_string();
     if close_check(store, anchor).is_closed() {
         let current = current_of_family(store, family_base(anchor));
-        if current != anchor && current != session {
-            link(&current, &mut outcome)?;
+        if current != session {
             live = current;
         }
     }
+    Some((live, header.map(|h| h.session_id).unwrap_or_default()))
+}
+
+/// The workspace prefix `name`'s local header says the bucket keeps it
+/// under; `None` when it has no readable header, or one that records no
+/// prefix of the shape koto derives.
+pub(crate) fn recorded_prefix<S: SessionBackend + ?Sized>(store: &S, name: &str) -> Option<String> {
+    local_header(store, name)?
+        .origin?
+        .store
+        .prefix
+        .filter(|p| crate::session::continues_bucket::is_workspace_prefix(p))
+}
+
+/// Where `bucket` keeps the session `name`, by its local header: its prefix
+/// there and its session id. `None` when it has no readable header, is one
+/// of koto's own, records another bucket or no prefix, or has no session id
+/// a holds pointer can record.
+pub(crate) fn bucket_identity<S: SessionBackend + ?Sized>(
+    store: &S,
+    name: &str,
+    bucket: &str,
+) -> Option<(String, String)> {
+    use crate::session::continues_bucket::{is_session_id, is_workspace_prefix};
+
+    let header = local_header(store, name)?;
+    if header.session_kind().is_koto_owned() || !is_session_id(&header.session_id) {
+        return None;
+    }
+    let at = header.origin?.store;
+    if at.bucket.is_some_and(|b| b != bucket) {
+        return None;
+    }
+    let prefix = at.prefix.filter(|p| is_workspace_prefix(p))?;
+    Some((prefix, header.session_id))
+}
+
+/// `pointer` is the wait for the pointer, `None` to write none.
+fn hold_parts<S: ContextStore + SessionBackend>(
+    store: &S,
+    session: &str,
+    anchor: &str,
+    command: &str,
+    pointer: Option<PointerWait>,
+) -> anyhow::Result<HoldOutcome> {
+    let mut outcome = HoldOutcome::default();
+    let Some((live, session_id)) = holder(store, session, anchor) else {
+        return Ok(outcome);
+    };
+    for peer in held_by(anchor, &live) {
+        let hints = LinkHints::for_peer(store, peer);
+        if links::write_link(store, session, LinkKind::HeldBy, peer, &hints)?.written() {
+            outcome.linked.push(peer.to_string());
+        } else if let Some(cloud) = store.as_cloud().filter(|_| pointer.is_none()) {
+            cloud.push_link(session, &links::link_key(LinkKind::HeldBy, peer))?;
+        }
+    }
     // The pointer goes where the activity goes, and nowhere else.
-    if let Ok(PointerWrite::Written) = ensure_holds_pointer(store, &live, session, &session_id) {
-        outcome.pointer = Some(live.clone());
+    if let Some(wait) = pointer {
+        match ensure_pointer_within(store, &live, session, &session_id, wait) {
+            Ok(PointerWrite::Written) => outcome.pointer = Some(live.clone()),
+            Ok(PointerWrite::Present | PointerWrite::Lost) => {}
+            Err(e) if bucket_refused(&e) => outcome.pointer_owed = Some(format!("{e:#}")),
+            Err(_) => {}
+        }
     }
     if record_activity(
         store,
@@ -2263,6 +2437,49 @@ pub enum PointerWrite {
     Lost,
 }
 
+/// The bucket doesn't have a holds pointer yet: it refused the pointer or
+/// didn't answer in time, koto couldn't look up where it goes, or `--offline`
+/// was given and nothing was sent. Most writes that fail any other way fail
+/// the same way again: for good when the session has no session id, and until
+/// somebody repairs it when this home's holds directory can't be used, a
+/// symlink for example. A [`PointerSent`] one needs no second write to the
+/// bucket.
+#[derive(Debug)]
+pub(crate) struct PointerRefused(String);
+
+impl PointerRefused {
+    /// `why` is kept on one line, as the warnings that carry it are.
+    pub(crate) fn new(why: &str) -> Self {
+        Self(crate::session::holds_check::one_line(why))
+    }
+}
+
+impl std::fmt::Display for PointerRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PointerRefused {}
+
+/// Whether a holds pointer failed on the bucket, a lookup of its place there
+/// included, or was held back by `--offline` ([`PointerRefused`]), so that
+/// writing it again later can succeed.
+pub(crate) fn bucket_refused(e: &anyhow::Error) -> bool {
+    e.is::<PointerRefused>()
+}
+
+/// The context of a [`write_holds_pointer`] that failed only once the bucket
+/// had taken the pointer: what's missing is this home's copy of it.
+#[derive(Debug)]
+pub(crate) struct PointerSent;
+
+impl std::fmt::Display for PointerSent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the bucket has the pointer, but this home's copy couldn't be written")
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The existence checks and publishes [`ensure_holds_pointer`] made on
@@ -2290,18 +2507,31 @@ fn count_holds_io(checks: usize, writes: usize) {
 /// pointer is first PUT to the bucket at
 /// `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`, and only once the bucket
 /// confirms it is the same body written to the mirror, so the next tick's
-/// check finds it without a request; a failed PUT writes no mirror copy and
-/// the next tick tries again. The mirror keeps the pointer at the flat
-/// local path, the one a read of the mirror lists.
+/// check finds it without a request; a failed PUT, or one the bucket
+/// doesn't answer in time, writes no mirror copy and the next tick tries
+/// again. The time is [`POINTER_WAIT`] here; [`hold_waiting`] takes it from
+/// its caller. The mirror keeps the pointer at the flat local
+/// path, the one a read of the mirror lists. It says nothing about a
+/// pointer the bucket lost since: [`crate::session::holds_check`] does.
 ///
 /// Nothing here appends to the anchor's log or touches its manifest, so its
-/// activity throttle and its context are as they were. The caller drops
-/// every error.
+/// activity throttle and its context are as they were.
 pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
     store: &S,
     anchor: &str,
     workflow: &str,
     session_id: &str,
+) -> anyhow::Result<PointerWrite> {
+    ensure_pointer_within(store, anchor, workflow, session_id, PointerWait::Short)
+}
+
+/// [`ensure_holds_pointer`], with as long as `wait` says for the bucket.
+fn ensure_pointer_within<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    workflow: &str,
+    session_id: &str,
+    wait: PointerWait,
 ) -> anyhow::Result<PointerWrite> {
     anyhow::ensure!(
         crate::discover::validate_workflow_name(anchor).is_ok()
@@ -2312,8 +2542,7 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         crate::session::continues_bucket::is_session_id(session_id),
         "'{workflow}' has no session id a holds pointer can record"
     );
-    let base = base_dir(store);
-    let path = base
+    let path = base_dir(store)
         .join(anchor)
         .join("ctx")
         .join(HOLDS_AREA)
@@ -2324,7 +2553,57 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let at = now_iso8601();
+    write_holds_pointer(store, anchor, workflow, session_id, PointerPut::Own(wait))
+}
+
+/// How long a command that still has to answer waits for the bucket to take
+/// one holds pointer, once it knows where the pointer goes: a tick, and a
+/// `koto init` that creates a session ([`PointerWait::Short`]). A pointer
+/// that didn't go up is written again later.
+pub const POINTER_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the bucket has to take a command's own holds pointer. The
+/// command says which, since it knows whether its answer is still to come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerWait {
+    /// [`POINTER_WAIT`]: the answer comes after the pointer.
+    Short,
+    /// As long as any other request to the bucket: the answer is out, so
+    /// nobody waits for it, and no later command may come to write the
+    /// pointer.
+    Full,
+}
+
+/// How [`write_holds_pointer`] puts a pointer in the bucket.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PointerPut {
+    /// A command's own session: over whatever is there. The bucket's time to
+    /// take it starts after the lookup an anchor may need that records no
+    /// prefix.
+    Own(PointerWait),
+    /// One a listing didn't show, by `until`, and only where still none is.
+    /// Another home may have written it since, for a newer session of that
+    /// name, and what this home knows of the name can be older.
+    Missing { until: std::time::Instant },
+}
+
+/// Write the pointer [`ensure_holds_pointer`] describes without looking for
+/// one first: to the bucket, on the cloud backend, as `put` says, and then
+/// here. When the bucket turns out to have one, nothing is written here
+/// either, since that one can name another session; a copy already here
+/// stays as it is. Both are [`PointerWrite::Lost`]. A pointer written
+/// again keeps its time ([`held_since`]). A failure after the bucket took it
+/// is a [`PointerSent`]. The names and the session id are the caller's to
+/// check.
+pub(crate) fn write_holds_pointer<S: SessionBackend + ?Sized>(
+    store: &S,
+    anchor: &str,
+    workflow: &str,
+    session_id: &str,
+    put: PointerPut,
+) -> anyhow::Result<PointerWrite> {
+    let base = base_dir(store);
+    let at = held_since(&base, anchor, workflow, session_id).unwrap_or_else(now_iso8601);
     let body = serde_json::to_vec(&HoldsPointer {
         v: 1,
         holder_session_id: session_id,
@@ -2332,12 +2611,43 @@ pub fn ensure_holds_pointer<S: SessionBackend + ?Sized>(
     })?;
     count_holds_io(0, 1);
     // The bucket's copy goes up only once the local holds directory is open,
-    // so an anchor whose directory is gone or whose holds area is a symlink
-    // costs no request on any tick.
-    publish_holds_pointer(&base, anchor, workflow, &body, || match store.as_cloud() {
-        Some(cloud) => cloud.put_holds_pointer(anchor, workflow, &body),
-        None => Ok(()),
-    })
+    // so this write sends nothing for an anchor whose directory is gone or
+    // whose holds area is a symlink. The comparison still lists the anchor's
+    // pointers, once per check window while one is missing.
+    let sent = std::cell::Cell::new(None);
+    let published = publish_holds_pointer(&base, anchor, workflow, &body, || {
+        if let Some(cloud) = store.as_cloud() {
+            sent.set(Some(cloud.put_holds_pointer(anchor, workflow, &body, put)?));
+        }
+        // An error here is what keeps this home from getting a copy.
+        anyhow::ensure!(sent.get() != Some(false), "the bucket has a pointer there");
+        Ok(())
+    });
+    match (published, sent.get()) {
+        (Err(_), Some(false)) => Ok(PointerWrite::Lost),
+        (Err(e), Some(true)) => Err(e.context(PointerSent)),
+        (published, _) => published,
+    }
+}
+
+/// Since when `anchor` holds `workflow`, by this home's files: its copy of
+/// the pointer, when that names the same session, and otherwise the
+/// workflow's held-by link. A read shows this time and sorts by it, so a
+/// pointer written again must not make the session look newer.
+fn held_since(base: &Path, anchor: &str, workflow: &str, session_id: &str) -> Option<String> {
+    let read = |session: &str, key: &str| -> Option<serde_json::Value> {
+        let path = base.join(session).join("ctx").join(key);
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    let time = |body: serde_json::Value| -> Option<String> {
+        let at = body["at"].as_str()?;
+        crate::engine::wake::parse_rfc3339_millis(at)?;
+        Some(at.to_string())
+    };
+    read(anchor, &format!("{HOLDS_AREA}/{workflow}"))
+        .filter(|copy| copy["holder_session_id"] == session_id)
+        .and_then(time)
+        .or_else(|| time(read(workflow, &links::link_key(LinkKind::HeldBy, anchor))?))
 }
 
 /// Publish `body` as `<base>/<anchor>/ctx/koto/holds/<workflow>`, never

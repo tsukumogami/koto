@@ -345,6 +345,8 @@ Neither object ever names `--offline` or `--allow-store-mismatch`, and you shoul
 
 ## pointer_owed
 
+This is the refusal with `"code":"pointer_owed"`. The field `pointer_owed` in the answer of `koto init` is about another pointer, the new session's holds pointer: init succeeded, koto writes the pointer later, and there's nothing to run for it.
+
 Under the cloud backend, an anchor created with a dispatcher writes a children pointer under that dispatcher so the dispatcher's fleet read (`koto decisions open --person <handle> --at <position>`) can reach it. When that write fails, the anchor's open still succeeds and the pointer is left owed. While it is owed and the bucket answers, a raise (`koto decisions record --kind escalate`) or a pass-up (`koto decisions readdress`) recorded in the anchor, or in a workflow it holds, is refused so the question isn't raised where nobody above can see it. Flat shape, exit 2, nothing written:
 
 ```json

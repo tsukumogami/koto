@@ -40,7 +40,9 @@
 //! still running: only a command whose writes are create-only, and owed
 //! until they're seen to land, may set an end time. Once set it can't be
 //! moved or lifted, and it cuts off every later request of the backend, so
-//! a command that does more bucket work afterwards mustn't set one.
+//! a command that does more bucket work afterwards mustn't set one. A part
+//! of a command that must not hold up the rest asks through a copy with an
+//! end time of its own instead ([`GatedBucket::ending_at`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
@@ -66,7 +68,8 @@ pub struct GatedBucket {
     /// a handle a test builds on a raw bucket.
     floor: Option<Arc<FloorGuard>>,
     /// When koto stops waiting for this handle's requests, once set. Every
-    /// clone and copy shares it, one made before it was set included.
+    /// clone shares it, one made before it was set included. A copy from
+    /// [`GatedBucket::ending_at`] has its own.
     until: Arc<OnceLock<Instant>>,
 }
 
@@ -80,13 +83,9 @@ struct CutOff {
 impl std::fmt::Display for CutOff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.sent {
-            write!(f, "{} had no answer by the command's deadline", self.what)
+            write!(f, "{} had no answer in the time koto waits", self.what)
         } else {
-            write!(
-                f,
-                "{} wasn't sent: the command's deadline had passed",
-                self.what
-            )
+            write!(f, "{} wasn't sent: the time for it had passed", self.what)
         }
     }
 }
@@ -103,8 +102,11 @@ fn cut_off(method: &str, key: &str, sent: bool) -> S3Error {
     ))
 }
 
-/// Whether the handle's end time ([`GatedBucket::end_requests_at`]) is why
-/// a request failed. Asking again can't help: no later request is started.
+/// Whether the handle's end time is why a request failed. Asking again on
+/// that handle can't help, since it starts no later request. After
+/// [`GatedBucket::end_requests_at`] that holds for the whole command. After
+/// [`GatedBucket::ending_at`] it holds for the copy alone, and the handle it
+/// was made from can ask again.
 pub(crate) fn is_cut_off(e: &S3Error) -> bool {
     match e {
         S3Error::Io(io) => io.get_ref().is_some_and(|inner| inner.is::<CutOff>()),
@@ -247,14 +249,34 @@ impl GatedBucket {
         }
     }
 
-    /// Stop waiting for every request of this handle, its clones and its
-    /// copies at `until`, and start none after it. The first end time set
-    /// stands. A request it ends fails with an error [`is_cut_off`] accepts.
+    /// Stop waiting for every request of this handle and its clones at
+    /// `until`, and start none after it. The first end time set stands, and
+    /// a copy [`GatedBucket::ending_at`] made before this keeps its own. A
+    /// request it ends fails with an error [`is_cut_off`] accepts.
     ///
     /// A write koto stopped waiting for may still land: the module docs say
     /// which commands may set this.
     pub(crate) fn end_requests_at(&self, until: Instant) {
         let _ = self.until.set(until);
+    }
+
+    /// A copy whose requests end at `until`, gated the same way, while this
+    /// handle's own go on as before. An end time already set on this handle
+    /// stands for the copy too when it is the earlier one.
+    ///
+    /// For a write that may land after koto stopped waiting without harm: a
+    /// holds pointer says the same whichever attempt writes it.
+    ///
+    /// The listing of the version floor before that write ends at `until`
+    /// too. Cut off there, the write isn't sent, and this handle's next one
+    /// asks for the floor anew.
+    pub(crate) fn ending_at(&self, until: Instant) -> GatedBucket {
+        let until = self.until.get().map_or(until, |set| until.min(*set));
+        Self {
+            inner: self.inner.clone(),
+            floor: self.floor.clone(),
+            until: Arc::new(OnceLock::from(until)),
+        }
     }
 
     /// Whether the end time, if one is set, has passed.
@@ -1067,6 +1089,23 @@ mod tests {
         for copy in &copies {
             assert!(is_cut_off(&copy.get_object("k").unwrap_err()));
         }
+    }
+
+    /// The floor's listing never answers a write that ends soon. The write
+    /// isn't sent, and the next one asks for the floor again.
+    #[test]
+    fn a_floor_listing_cut_off_at_one_writes_end_time_is_no_answer_for_the_next() {
+        use crate::session::floor::{FloorAnswer, FLOOR_WINDOW};
+        let (bucket, taken) = silent();
+        let guard = Arc::new(FloorGuard::detached(None, FLOOR_WINDOW));
+        let bucket = bucket.with_floor(Arc::clone(&guard));
+        let soon = bucket.ending_at(Instant::now() + Duration::from_millis(300));
+        let e = soon.put_object("k", b"v").unwrap_err();
+        assert!(is_cut_off(&e), "{e}");
+        assert!(e.to_string().contains("wasn't sent"), "{e}");
+        // The listing alone.
+        assert_eq!(taken.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.answer(|| Ok((vec![], false))), FloorAnswer::None);
     }
 
     #[test]

@@ -1171,6 +1171,28 @@ to `0.9.x`).
   a cancelled child today goes on at the parent's next `koto next`. A
   `children-complete` gate on children started without a batch counts a
   cancelled child as failed too.
+- **More questions raised in another koto home are listed
+  ([koto#1442](https://github.com/tsukumogami/koto/issues/1442)).**
+  `koto decisions open --person <handle> --at <position>` missed a session
+  held by another home in two cases. It didn't read below a workflow it had
+  reached through its anchor, so an anchor dispatched from there was left out
+  with all it holds. And a session's holds pointer that the bucket refused, or
+  lost later, was not written again. `koto next` under an anchor and
+  `koto session anchor open` now compare the sessions the anchor holds in this
+  home with the pointers in the bucket and write the missing ones, those of
+  the closed anchors before it included. `koto init` names the pointer of a
+  new session in its JSON as `pointer_owed` when the bucket refused it. For
+  that it waits for the bucket before it prints: when the bucket doesn't
+  answer, the JSON comes up to 5 seconds later than before, though the whole
+  command ends sooner. An init that attaches to a running session, and a
+  repeated `koto init --supersede` that finds its successor there, print first,
+  as before, and only warn on stderr. `koto next` waits 5 seconds at most for
+  the pointer of its own session, then warns, and a later one writes it. Under
+  `--offline` nothing is compared.
+  After the update, old questions that are still open can show up at the top
+  all at once.
+  A home where koto no longer runs writes no pointer; the guide says how to
+  check there.
 - **A `koto context add` that couldn't write its event says so
   ([koto#1340](https://github.com/tsukumogami/koto/issues/1340)).** Under the
   cloud backend, an add that stored its content and couldn't write the

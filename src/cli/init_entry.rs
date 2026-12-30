@@ -534,8 +534,9 @@ pub(crate) struct InitArgs<'a> {
     pub legacy_environment: bool,
 }
 
-/// Run `koto init` with `--vars-file` or any entry flag.
-pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) -> Result<()> {
+/// Run `koto init` with `--vars-file` or any entry flag. Returns whether it
+/// attached to a live session, rather than creating one.
+pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) -> Result<bool> {
     let name = args.name;
     if let Err(msg) = crate::discover::validate_workflow_name(name) {
         refuse(
@@ -566,7 +567,8 @@ pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) ->
     // exit 3, before anything is written: read as "absent", it would
     // create a second session beside one the bucket may hold (koto#667).
     if !super::exists_or_refuse(backend, name, "init") {
-        return create(backend, args, entry, &mut cache, &compiled, &hash, None);
+        create(backend, args, entry, &mut cache, &compiled, &hash, None)?;
+        return Ok(false);
     }
 
     if !entry.attach_live && !entry.replace_terminal {
@@ -610,7 +612,8 @@ pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) ->
                 &compiled,
                 &hash,
                 Some(existing),
-            )
+            )?;
+            Ok(false)
         }
         (Some(state), _, false) => refuse(
             entry,
@@ -624,7 +627,10 @@ pub(crate) fn run(backend: &Backend, args: &InitArgs<'_>, entry: &EntryFlags) ->
             )
             .with_field("state", state.as_str()),
         ),
-        (None, true, _) => attach(backend, args, entry, &compiled, &hash, &pairs, existing),
+        (None, true, _) => {
+            attach(backend, args, entry, &compiled, &hash, &pairs, existing)?;
+            Ok(true)
+        }
         (None, false, _) => refuse(
             entry,
             Refusal::new(
@@ -1065,6 +1071,7 @@ fn create(
     if let Some((target, written)) = leg {
         out["leg"] = leg_json(target, written);
     }
+    super::session_anchor::point_from_env(backend, name, &mut out, false);
     super::write_contract::emit_value(&out);
     Ok(())
 }

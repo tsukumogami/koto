@@ -392,6 +392,37 @@ pub(super) fn refuse_name_taken(name: &str, pred: &str) -> ! {
     )
 }
 
+/// Refuse unless the session `name`, which only the look after the fence
+/// found, is the successor `fence` names, by its session id. Another home can
+/// have created that one from the same fence. Nothing has gone into the
+/// session yet. An id that can't be read settles neither, so it's refused as
+/// such.
+fn check_found_late(backend: &Backend, name: &str, pred: &str, fence: &SupersedeFence) {
+    let (code, message, exit) = match backend.read_header(name) {
+        Ok(header) if header.session_id == fence.by_session_id => return,
+        Ok(_) => (
+            "session_exists",
+            format!(
+                "--supersede: session '{name}' already exists, and it isn't the one that \
+                 supersedes '{pred}'. '{pred}' is fenced, and its log names '{name}' as the \
+                 session that supersedes it, under another session id"
+            ),
+            super::EXIT_CALLER_ERROR,
+        ),
+        Err(e) => (
+            "persistence_error",
+            format!(
+                "--supersede: '{pred}' is fenced for '{name}', and a session '{name}' exists, but \
+                 its session id couldn't be read, so koto can't tell whether it is the one that \
+                 supersedes '{pred}': {e:#}. Run the same command again"
+            ),
+            super::EXIT_INFRASTRUCTURE,
+        ),
+    };
+    crate::session::store_context::error_names_own_writes();
+    refuse(code, message, exit, serde_json::json!({"fenced": pred}))
+}
+
 /// The refusal for a predecessor another session already superseded.
 fn refuse_superseded_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> ! {
     // The loser of a race to fence PRED meets the winner's fence here: a
@@ -498,8 +529,12 @@ fn closes_a_loop(backend: &Backend, succ: &str, pred: &str) -> bool {
 }
 
 /// Run `koto init --supersede`. Prints one JSON object on success; every
-/// refusal prints its error and exits.
-pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
+/// refusal prints its error and exits. Returns whether the successor was
+/// there already, so that this run didn't create it: another home may be
+/// working on it, so the caller holds it as one it attached to
+/// ([`super::session_anchor::hold_after_attach`]), and the answer names no
+/// pointer.
+pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<bool> {
     let SupersedeArgs { name, pred, .. } = *args;
     if let Err(msg) = crate::discover::validate_workflow_name(name) {
         refuse(
@@ -681,7 +716,11 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
 
     // 3. Create, unless an earlier run already did.
     let mut environment_report = None;
-    if !backend.exists(name) {
+    // Asked again, and this answer decides the order of the holds below:
+    // `succ_exists` can be a lookup that failed, or another home has made the
+    // successor since.
+    let was_there = backend.exists(name);
+    if !was_there {
         let (_, report) = super::create_session(
             backend,
             name,
@@ -697,6 +736,10 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
         )?;
         environment_report = report;
     } else {
+        // The first look compared the session it found.
+        if !succ_exists {
+            check_found_late(backend, name, pred, &fence);
+        }
         // A crash between the create and the relation leaves it owed; a
         // relation already held changes nothing.
         super::session::record_continues_at_init(backend, name, &target);
@@ -820,8 +863,11 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<()> {
     if let Some(answer) = out.as_object_mut() {
         crate::session::lost_piece::attach(answer, &lost);
     }
+    if !was_there {
+        super::session_anchor::point_from_env(backend, name, &mut out, true);
+    }
     println!("{}", serde_json::to_string(&out)?);
-    Ok(())
+    Ok(was_there)
 }
 
 /// Step 2 on the local backend: take `pred`'s `ctx/manifest.lock`, read

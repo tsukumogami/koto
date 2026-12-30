@@ -3480,7 +3480,7 @@ fn run_command(app: App) -> Result<()> {
                     init_entry::usage_error("koto init --supersede requires --template <path>")
                 });
                 let execution_dir = execution_dir.map(canonical_dir);
-                init_supersede::run(
+                let was_there = init_supersede::run(
                     &backend,
                     &init_supersede::SupersedeArgs {
                         name: &name,
@@ -3495,7 +3495,11 @@ fn run_command(app: App) -> Result<()> {
                         expect_state: expect_state.as_deref(),
                     },
                 )?;
-                session_anchor::hold_from_env(&backend, &name, "init");
+                if was_there {
+                    session_anchor::hold_after_attach(&backend, &name);
+                } else {
+                    session_anchor::hold_after_init(&backend, &name);
+                }
                 return Ok(());
             }
             // Resolve `--execution-dir` once, before either init path:
@@ -3559,7 +3563,7 @@ fn run_command(app: App) -> Result<()> {
                 if let Some(dispatcher) = &dispatched_by {
                     session::record_dispatched_by(&backend, &name, dispatcher);
                 }
-                session_anchor::hold_from_env(&backend, &name, "init");
+                session_anchor::hold_after_init(&backend, &name);
                 Ok(())
             } else {
                 let template = template.unwrap_or_else(|| {
@@ -3597,14 +3601,17 @@ fn run_command(app: App) -> Result<()> {
                         legacy_environment,
                         dispatched_by.as_deref(),
                     )
+                    .map(|()| false)
                 };
                 // The agent session that ran this init holds the session
                 // it opened: a held-by link to `KOTO_ANCHOR`, when that
                 // names an anchor.
-                if result.is_ok() {
-                    session_anchor::hold_from_env(&backend, &name, "init");
+                if result? {
+                    session_anchor::hold_after_attach(&backend, &name);
+                } else {
+                    session_anchor::hold_after_init(&backend, &name);
                 }
-                result
+                Ok(())
             }
         }
         Command::Next {
@@ -5233,6 +5240,7 @@ fn handle_init(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
+    session_anchor::point_from_env(backend, name, &mut out, false);
     write_contract::emit_value(&out);
     Ok(())
 }
@@ -5611,6 +5619,7 @@ fn handle_init_inline(
         "state": initial_state
     });
     add_environment_report(&mut out, environment_report.as_ref());
+    session_anchor::point_from_env(backend, name, &mut out, false);
     write_contract::emit_value(&out);
     Ok(())
 }
@@ -8303,7 +8312,7 @@ fn handle_next(
     // `KOTO_ANCHOR`, when that names an anchor (`anchor::hold` writes
     // nothing into an anchor or close session, which were refused above).
     // With `KOTO_ANCHOR` unset this reads nothing at all.
-    session_anchor::hold_from_env(backend, &name, "next");
+    session_anchor::hold_from_tick(backend, &name);
     // The id minted for this tick, written for its commands.
     backend.begin_tick(&name);
     // A back-reference its continues relation still owes goes up before
