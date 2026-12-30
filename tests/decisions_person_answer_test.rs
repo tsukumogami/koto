@@ -2121,3 +2121,132 @@ fn a_prompt_answer_is_refused_when_a_withdrawal_lands_before_its_write() {
     refused_as_withdrawn(&prompt, &withdrawal.json());
     assert_eq!(history["answer"]["outcome"], "withdrawn", "{history}");
 }
+
+/// A user entry of the harness session, with `labels` on it.
+fn message(labels: Value) -> String {
+    let mut entry = json!({
+        "type": "user",
+        "isSidechain": false,
+        "sessionId": fx::harness(),
+        "timestamp": fx::now(),
+        "message": {"role": "user", "content": "go on"},
+    });
+    for (key, value) in labels.as_object().unwrap() {
+        entry[key] = value.clone();
+    }
+    entry.to_string()
+}
+
+/// A message whose prompt source is `source`.
+fn from(source: &str) -> String {
+    message(json!({"promptSource": source}))
+}
+
+/// The surface stored for the accepted card's answer when its record holds
+/// the lines `before` ahead of the call and `between` ahead of the result.
+fn surface_of_card(before: &[String], between: &[String]) -> String {
+    let env = Env::new();
+    let lines = fx::lines("accepted");
+    let q = env.raise_shown(&lines, 1);
+    let card = fx::render(&lines, &fx::harness(), &[&q.header]);
+    let (call, result) = card.trim_end().split_once('\n').unwrap();
+    let rows = [before, &[call.to_string()], between, &[result.to_string()]];
+    fx::install(&fx::harness(), &(rows.concat().join("\n") + "\n"));
+    let pointer = pointer(&fx::harness(), fx::CALL, 1);
+    let harness = fx::harness();
+    let out = env.answer(&q, Some(&harness), "person:owner", Some(&pointer), None);
+    assert_eq!(out.code, 0, "{before:?} {between:?}: {}", out.all());
+    let answer = out.json();
+    let surface = answer["decision"]["decider"]["surface"].clone();
+    let id = answer["id"].as_str().unwrap();
+    let shown = env.ok(&["decisions", "show", ANSWERER, id]).json();
+    assert_eq!(shown["decision"]["decider"]["surface"], surface);
+    surface.as_str().unwrap().to_string()
+}
+
+/// A card's own lines carry no label, so the last message before it with a
+/// prompt source koto knows says whether a program hosts the session.
+#[test]
+fn a_cards_surface_follows_the_last_labelled_message_before_it() {
+    let sdk = || from("sdk");
+    let typed = || from("typed");
+    for (what, before, surface) in [
+        ("a hosted session", vec![sdk()], "hosted"),
+        ("a host after a terminal", vec![typed(), sdk()], "hosted"),
+        (
+            "another session's message through the host",
+            vec![
+                typed(),
+                message(json!({
+                    "promptSource": "sdk",
+                    "turnOrigin": "peer",
+                    "origin": {"kind": "peer"},
+                })),
+            ],
+            "hosted",
+        ),
+        ("typed", vec![sdk(), typed()], "terminal"),
+        ("queued", vec![sdk(), from("queued")], "terminal"),
+        (
+            "an accepted suggestion",
+            vec![sdk(), from("suggestion_accepted")],
+            "terminal",
+        ),
+        ("no message", vec![], "terminal"),
+        (
+            "no known label",
+            vec![from("system"), message(json!({}))],
+            "terminal",
+        ),
+    ] {
+        assert_eq!(surface_of_card(&before, &[]), surface, "{what}");
+    }
+}
+
+/// Lines that say nothing about the host are passed over, and none of them
+/// refuses the answer.
+#[test]
+fn a_cards_surface_passes_over_lines_that_show_no_host() {
+    let passed_over = [
+        ("no label", message(json!({}))),
+        ("a null label", message(json!({"promptSource": null}))),
+        (
+            "a label of another type",
+            message(json!({"promptSource": 7})),
+        ),
+        ("an unknown label", from("system")),
+        (
+            "a line that isn't JSON",
+            "{\"promptSource\":\"typed\"".to_string(),
+        ),
+    ];
+    for (what, line) in passed_over {
+        let before = [from("sdk"), line];
+        assert_eq!(surface_of_card(&before, &[]), "hosted", "{what}");
+    }
+    let subagent = |source: &str| message(json!({"promptSource": source, "isSidechain": true}));
+    let before = [from("sdk"), subagent("typed")];
+    assert_eq!(surface_of_card(&before, &[]), "hosted");
+    let before = [from("typed"), subagent("sdk")];
+    assert_eq!(surface_of_card(&before, &[]), "terminal");
+    // Quoted in a message, or on a line that is no user entry, it's no label.
+    let quoted = json!({"message": {"role": "user", "content": {"promptSource": "sdk"}}});
+    let other = json!({"type": "attachment", "promptSource": "sdk"});
+    let before = [from("typed"), message(quoted), message(other)];
+    assert_eq!(surface_of_card(&before, &[]), "terminal");
+}
+
+/// "Before the card" is the order of the record's lines: a later line counts
+/// for nothing, whatever its time.
+#[test]
+fn a_cards_surface_goes_by_the_order_of_the_lines() {
+    let at = |source: &str, time: &str| message(json!({"promptSource": source, "timestamp": time}));
+    let before = [
+        at("typed", "2099-01-01T00:00:00.000Z"),
+        at("sdk", "2001-01-01T00:00:00.000Z"),
+    ];
+    assert_eq!(surface_of_card(&before, &[]), "hosted");
+    let after = [at("sdk", "2001-01-01T00:00:00.000Z")];
+    assert_eq!(surface_of_card(&[from("typed")], &after), "terminal");
+    assert_eq!(surface_of_card(&[], &after), "terminal");
+}

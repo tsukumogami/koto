@@ -28,7 +28,8 @@ pub const SIGNAL_HARNESS: &str = "harness";
 /// The agent signal a store-held anchor gives ([`Observed::agent_signal`]).
 pub const SIGNAL_ANCHOR: &str = "anchor";
 
-/// The surfaces a person decision can be entered through.
+/// The surfaces `--surface` takes. koto writes two more itself, `program` and
+/// `hosted`, and refuses both here.
 pub const SURFACES: [&str; 3] = ["terminal", "forge", "relay"];
 
 pub use koto_session_reader::decisions::decider::{
@@ -370,14 +371,17 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_surface_flag_refuses_the_program_surface() {
-        let flags = Flags {
-            by: Some("person:dana".to_string()),
-            surface: Some(koto_session_reader::decisions::decider::PROGRAM_SURFACE.to_string()),
-            ..Flags::default()
-        };
-        let err = resolve("w", &flags, &observed(None, None)).unwrap_err();
-        assert_eq!(err.code, codes::INVALID_DECISION);
+    fn the_shared_surface_flag_refuses_the_surfaces_only_koto_writes() {
+        use koto_session_reader::decisions::decider::{HOSTED_SURFACE, PROGRAM_SURFACE};
+        for surface in [HOSTED_SURFACE, PROGRAM_SURFACE] {
+            let flags = Flags {
+                by: Some("person:dana".to_string()),
+                surface: Some(surface.to_string()),
+                ..Flags::default()
+            };
+            let err = resolve("w", &flags, &observed(None, None)).unwrap_err();
+            assert_eq!(err.code, codes::INVALID_DECISION, "{surface}");
+        }
     }
 
     #[test]

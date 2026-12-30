@@ -259,8 +259,13 @@ decision records has to match the driver id koto hands a gate, so a gate can che
     started, or `unknown`. koto takes the agent from `KOTO_AGENT_ID` (`observed`, set by koto's own
     harness hook from what the harness reports) or from `--agent` (`handed`), records `unknown`
     when neither gives one, and never fills in `main` on its own.
-  - `person`: a handle the surface supplied, the surface (`terminal`, `forge`, `relay`), an
-    optional link to the original, and the session that entered it.
+  - `person`: a handle the surface supplied, the surface, an optional link to the original, and the
+    session that entered it. A caller names the surface as `terminal`, `forge` or `relay`. koto
+    alone writes two more and refuses them from a caller: `program`, for an answer a program entered
+    for the person, and `hosted`, for a question-prompt or typed answer given in a session whose
+    harness record shows that another program hosts it. A record that doesn't show one gives
+    `terminal`. Nothing koto decides depends on `hosted`: such an answer reads, counts and closes as
+    one from a terminal does.
   - `check`: the name of an automated check, such as koto's grader, and the session that ran it.
 - **R8.** koto stores a person's handle as an opaque string. It has no user table, account,
   login, registration or credential for any decider, and never requires one to record or read a

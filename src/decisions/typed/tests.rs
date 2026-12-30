@@ -412,6 +412,7 @@ fn a_reader_without_the_typed_field_parses_the_prompt() {
         at: AT.to_string(),
         text: REPLY.to_string(),
         replied: String::new(),
+        hosted: false,
     });
     let v = serde_json::to_value(&stored).unwrap();
     assert_eq!(v["typed"]["text"], REPLY);

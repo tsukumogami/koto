@@ -1216,6 +1216,14 @@ to `0.9.x`).
   questions on the same card that were answered are still recorded. A result
   with no entry for the question moves from `prompt_unverified` to the new
   code. `koto owner trust` refuses such a prompt with `owner_turn_required`.
+- **An answer given in a hosted session is no longer stored as given in a
+  terminal ([koto#1343](https://github.com/tsukumogami/koto/issues/1343)).**
+  When the harness's record shows that another program hosts the session,
+  `koto decisions answer` with `--typed` or `--prompt` now stores the person's
+  answer with surface `hosted`. A record that doesn't show it still gives
+  `terminal`. Such an answer reads, counts and closes the question as before,
+  an older koto reads it too, and answers already stored don't change. Only
+  koto writes the value: `--surface` refuses it, as it refuses `program`.
 - **A parent no longer removes a running batch child that holds an open
   question ([koto#1364](https://github.com/tsukumogami/koto/issues/1364)).**
   When a task that a running child waits on failed or was skipped, the

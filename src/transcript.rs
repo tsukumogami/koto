@@ -10,6 +10,25 @@
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
+
+/// The prompt sources a captured record shows on text a person entered:
+/// typed, typed while a turn ran, and an accepted suggestion.
+pub(crate) const TYPED_PROMPT_SOURCES: [&str; 3] = ["typed", "queued", "suggestion_accepted"];
+
+/// The prompt source of a message the program hosting the session handed in.
+pub(crate) const HOSTED_PROMPT_SOURCE: &str = "sdk";
+
+/// Whether `entry`'s prompt source shows a program hosting the session:
+/// `None` when it has none, or one koto doesn't know.
+pub(crate) fn source_hosted(entry: &Value) -> Option<bool> {
+    match entry.get("promptSource")?.as_str()? {
+        HOSTED_PROMPT_SOURCE => Some(true),
+        s if TYPED_PROMPT_SOURCES.contains(&s) => Some(false),
+        _ => None,
+    }
+}
+
 /// Open `path` for reading without following a final symlink, and only
 /// when it is a regular file.
 pub(crate) fn open_plain(path: &Path) -> Option<std::fs::File> {

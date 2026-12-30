@@ -12,6 +12,11 @@ pub const MAX_HANDLE_BYTES: usize = 256;
 /// refuses it.
 pub const PROGRAM_SURFACE: &str = "program";
 
+/// The surface of a person's answer whose harness record shows that a program
+/// hosts the session it was given in. Only koto's own read of the record
+/// writes it; the shared `--surface` flag refuses it.
+pub const HOSTED_SURFACE: &str = "hosted";
+
 /// Where an identity value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

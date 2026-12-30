@@ -22,12 +22,13 @@
 //! set, so the check is as strong as the user's control of their own
 //! processes and home.
 //!
-//! The record's format is observed, not a documented contract: the fields
-//! read here are listed in [`FIELDS_READ`], each with its path in a captured
-//! record, and a record in any other shape is refused rather than guessed
-//! at. No refusal message carries text from the record: each names the
-//! pointer the caller handed in and the one check that failed, or says that
-//! the prompt ended without an answer.
+//! The record's format is observed, not a documented contract: the fields a
+//! check reads are listed in [`FIELDS_READ`], and a record without one that
+//! isn't optional is refused rather than guessed at. Where the card was shown
+//! is no check: a record that doesn't say reads as a terminal's. No refusal
+//! message carries text from the record: each names the pointer the caller
+//! handed in and the one check that failed, or says that the prompt ended
+//! without an answer.
 
 use std::path::{Path, PathBuf};
 
@@ -42,7 +43,7 @@ pub use koto_session_reader::decisions::prompt::{note_line, seal, Prompt, TypedT
 // person-turn check, and are imported back so this module reads as before.
 pub use crate::transcript::{account_home, projects_root};
 pub(crate) use crate::transcript::{find_record, open_plain};
-use crate::transcript::{BoundedLines, LineError};
+use crate::transcript::{source_hosted, BoundedLines, LineError};
 
 /// The harness's question-prompt tool.
 pub const QUESTION_TOOL: &str = "AskUserQuestion";
@@ -58,10 +59,13 @@ pub const REMOTE_READING: &str = "a remote session's answer";
 /// question tool shows.
 pub const TAG_HEX: usize = 11;
 
-/// The record fields koto reads, as paths into a captured record: the call
-/// line first, then the result line. `[]` steps into an array; `{q}` is the
-/// question text, the key of the answers and annotations maps. A path marked optional may be
-/// absent from an accepted record.
+/// The record fields the checks read, as paths into a record: the call line
+/// first, then the result line. `[]` steps into an array; `{q}` is the
+/// question text, the key of the answers and annotations maps. A path marked
+/// optional may be absent from an accepted record. A test finds every other
+/// path in a captured record. Two optional ones, `unanswered` and
+/// `afkTimeoutMs`, are in none, so nothing notices if the harness renames
+/// them.
 pub const FIELDS_READ: &[(&str, bool)] = &[
     ("call: type", false),
     ("call: sessionId", false),
@@ -675,9 +679,20 @@ pub fn wait_marker(
     }
 }
 
+/// The person's pick as koto found it in the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    /// The answer text the call's result holds for the pointer's position.
+    pub text: String,
+    /// Whether the record shows, before the call, that a program hosts the
+    /// session ([`read_call`]). The surface of the answer follows it; no
+    /// check does.
+    pub hosted: bool,
+}
+
 /// Check `pointer` for a person's answer recorded by a command running in
 /// harness session `observed`, against the record under `root`, and return
-/// the answer text the call's result holds for the pointer's position.
+/// the person's pick at the pointer's position.
 /// `recorded` is the harness session koto last recorded driving the
 /// answering koto session, when it holds one; it must be `observed`. For an
 /// answer in the anchor that asked it is `None`, and the caller checks the
@@ -688,7 +703,7 @@ pub fn verify(
     recorded: Option<&str>,
     pointer: &Pointer,
     expected: &Expected,
-) -> Result<String, Check> {
+) -> Result<Picked, Check> {
     if observed != Some(pointer.harness.as_str()) {
         return Err(Check::Session);
     }
@@ -696,7 +711,11 @@ pub fn verify(
         return Err(Check::Session);
     }
     let record = find_record(root.ok_or(Check::Record)?, &pointer.harness).ok_or(Check::Record)?;
-    let (call, result) = read_call(&record, &pointer.call)?;
+    let Lines {
+        call,
+        result,
+        hosted,
+    } = read_call(&record, &pointer.call)?;
     let call = call.ok_or(Check::Call)?;
     if call.get("sessionId").and_then(Value::as_str) != Some(pointer.harness.as_str()) {
         return Err(if call.get("sessionId").is_some_and(Value::is_string) {
@@ -816,7 +835,10 @@ pub fn verify(
         Some(Value::String(a)) if a == NO_PREFERENCE && !labels.contains(&NO_PREFERENCE) => {
             Err(Check::Unanswered)
         }
-        Some(Value::String(a)) => marked.map(|_| a.clone()),
+        Some(Value::String(a)) => marked.map(|_| Picked {
+            text: a.clone(),
+            hosted,
+        }),
         Some(_) => Err(Check::Shape),
     }
 }
@@ -879,13 +901,24 @@ fn main_line(line: &Value) -> Result<(), Check> {
     }
 }
 
+/// What [`read_call`] finds in a record.
+struct Lines {
+    call: Option<Value>,
+    result: Option<Value>,
+    hosted: bool,
+}
+
 /// Stream the record line by line and return the line holding the call
 /// and the line holding its result. Only lines that mention the call id
-/// are parsed. The `shape` check fails on such a line that isn't valid
+/// are checked. The `shape` check fails on such a line that isn't valid
 /// JSON, on a second line holding the call or a second holding its
 /// result, on a result that comes before its call, and on a line or a
 /// record past [`MAX_RECORD_LINE_BYTES`] or [`MAX_RECORD_BYTES`].
-fn read_call(path: &Path, call: &str) -> Result<(Option<Value>, Option<Value>), Check> {
+///
+/// `hosted` comes from the same pass: neither line says where the card was
+/// shown, so it's what the last message before the call says, in the order
+/// of the lines, of those [`message_hosted`] knows. It's `false` without one.
+fn read_call(path: &Path, call: &str) -> Result<Lines, Check> {
     use std::io::Read;
     let file = open_plain(path).ok_or(Check::Record)?;
     if file.metadata().map_err(|_| Check::Record)?.len() > MAX_RECORD_BYTES {
@@ -897,6 +930,7 @@ fn read_call(path: &Path, call: &str) -> Result<(Option<Value>, Option<Value>), 
     let mut line = Vec::new();
     let mut total: u64 = 0;
     let (mut found_call, mut found_result) = (None, None);
+    let mut hosted = false;
     loop {
         let n = match reader.next_into(&mut line) {
             Ok(n) => n,
@@ -909,6 +943,9 @@ fn read_call(path: &Path, call: &str) -> Result<(Option<Value>, Option<Value>), 
         total += n as u64;
         if total > MAX_RECORD_BYTES {
             return Err(Check::Shape);
+        }
+        if found_call.is_none() {
+            hosted = message_hosted(&line).unwrap_or(hosted);
         }
         if !line.windows(needle.len()).any(|w| w == needle) {
             continue;
@@ -926,7 +963,27 @@ fn read_call(path: &Path, call: &str) -> Result<(Option<Value>, Option<Value>), 
             found_result = Some(value);
         }
     }
-    Ok((found_call, found_result))
+    Ok(Lines {
+        call: found_call,
+        result: found_result,
+        hosted,
+    })
+}
+
+/// Whether the message on `line` came through a program hosting the session.
+/// `None` for a line that doesn't say: one that isn't a user entry of the
+/// session's own conversation, can't be read, or has no prompt source koto
+/// knows.
+fn message_hosted(line: &[u8]) -> Option<bool> {
+    const LABEL: &[u8] = b"\"promptSource\"";
+    if !line.windows(LABEL.len()).any(|w| w == LABEL) {
+        return None;
+    }
+    let entry: Value = serde_json::from_slice(line).ok()?;
+    if entry.get("type")?.as_str()? != "user" || entry.get("isSidechain")? != &Value::Bool(false) {
+        return None;
+    }
+    source_hosted(&entry)
 }
 
 /// The `tool_use` content item with id `call` in an assistant line.
