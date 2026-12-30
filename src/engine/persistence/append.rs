@@ -961,7 +961,8 @@ pub fn append_event_idempotent_in<H: LogHeader>(
 // - A context write or removal that isn't batched holds `version.lock` when it
 //   takes the manifest lock, unless its thread holds that already. This wait
 //   has no bound of its own, but whoever holds the manifest lock gives up on
-//   `version.lock` after `VERSION_LOCK_WAIT`.
+//   `version.lock` after `VERSION_LOCK_WAIT`. The holder can also be waiting for
+//   `cloud-batch.lock`, and that wait has no limit.
 
 /// File name of the per-log append lock, a sidecar in the log's directory.
 /// It holds no data.

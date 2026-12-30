@@ -2730,7 +2730,10 @@ model to answer a state's declared fields instead of stopping for the agent's
 evidence. It appears only for users with an API key whose settings let koto ask, only on
 states whose template declares a `decider` block, and at most once per visit to
 a state. A question whose `stability` the user's setting leaves to the agent
-isn't in it, and a state with no other question gets no event.
+isn't in it, and a state with no other question gets no event. With
+`classifier.stability` at `experimental`, `koto next` also asks the questions
+that aren't `stable`, on trial, but no session store keeps what the classifier
+said to them yet, so this koto writes an event only for `stable` questions.
 
 ```json
 {
@@ -2741,7 +2744,7 @@ isn't in it, and a state with no other question gets no event.
     "provider": "jev",
     "model": "jev-1.2.3",
     "input_sha256": "3b1f...e09a",
-    "outcome": "not_applied",
+    "outcome": "applied",
     "latency_ms": 212,
     "directive_bytes": 318,
     "endpoint_origin": "default",
@@ -2751,13 +2754,14 @@ isn't in it, and a state with no other question gets no event.
     "fields": {
       "verdict": {
         "declaration_hash": "9c2d...71f0",
-        "modes": {"proceed": "shadow", "exit": "never"},
+        "modes": {"proceed": "auto", "exit": "never"},
         "probabilities": {"proceed": 0.95, "exit": 0.03, "unclear": 0.02},
         "winning": "proceed",
         "confidence": 0.95,
         "threshold": 0.9,
         "at_threshold": true,
-        "outcome": "shadow"
+        "outcome": "qualified",
+        "stability": "stable"
       }
     }
   }
@@ -2801,10 +2805,11 @@ outlives the session log; see `docs/workspace-layout.md`.
 #### `decider_checked`
 
 Records one consultation of one criterion of a `decider-check` gate: koto
-asked an opted-in decider whether an extracted slice of the agent's work
+asked the decider whether an extracted slice of the agent's work
 meets a closed criterion (docs/designs/current/DESIGN-koto-decider-checks.md). It
-appears only for users who opted in, only on states whose template declares
-a decider check, and immediately before that gate's `gate_evaluated`. A
+appears only for users with an API key whose settings let koto ask, only on
+states whose template declares a decider check with a `stable` criterion, and
+immediately before that gate's `gate_evaluated`. A
 verdict reused from earlier in the same visit, for an unchanged slice,
 appends none.
 
@@ -2887,8 +2892,9 @@ no verdict this evaluation, for any `reason` an `unanswered`
 `decider_checked` can carry, and no answer the agent recorded applies to
 it (docs/designs/current/DESIGN-decider-fallback.md). It appears after the
 evaluation's `decider_checked` events and before the gate's
-`gate_evaluated`, in criterion declaration order, in veto and in shadow
-mode. An evaluation whose criterion takes a recorded agent answer appends
+`gate_evaluated`, in criterion declaration order. Only a `stable` criterion is
+handed over, so `mode` is `veto`; an event with `shadow` comes from an older
+koto. An evaluation whose criterion takes a recorded agent answer appends
 none for that criterion. A criterion still waiting is evaluated again on
 every `koto next`, so each evaluation that hands it over again appends
 another.

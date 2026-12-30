@@ -1985,7 +1985,7 @@ fn an_answer_of_pass_with_no_decider_is_refused_and_recorded_as_refused() {
 /// koto alone writes the surfaces `hosted` and `program`.
 #[test]
 fn an_answer_takes_no_surface_only_koto_writes() {
-    let h = harness(&check_template(&criterion("r", "veto")), SLICE);
+    let h = harness(&check_template(&criterion("r", "stable")), SLICE);
     h.stub.push(Reply::status(401));
     run(&h, "auto");
     let before = h.events().len();
