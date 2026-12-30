@@ -265,7 +265,7 @@ A run an older koto closed as replaced by another run carries the same fence, ma
 | `stale_state` | 2 | `--expect-state` names a state `<pred>` isn't in. The body carries `expected` and `actual`. |
 | `self` | 2 | `<succ>` and `<pred>` are the same session. |
 | `cycle` | 2 | `<succ>` exists and `<pred>` already descends from it, through continues relations or supersede fences. |
-| `session_exists` | 2 | `<succ>` exists and no earlier run of this command opened it. When another command created `<succ>` while this one ran, `<pred>` is already fenced and its log names `<succ>`: the message says so, and the body carries `fenced`, the name of `<pred>`. |
+| `session_exists` | 2 | `<succ>` exists and no earlier run of this command opened it. When another command created `<succ>` while this one ran, `<pred>` is already fenced and its log names `<succ>`: the message says so, and the body carries `fenced`, the name of `<pred>`. The same holds when koto finds `<succ>` only after the fence, with another session id than `<pred>`'s log names. |
 | `invalid_fence` | 2 | `<pred>`'s log already holds a fence naming a session or session id koto doesn't accept. |
 | `invalid_usage` | 2 | `--supersede` with `--parent`, `--from-stdin`, `--attach-live`, `--replace-terminal` or `--koto-leg`, or a `--carry` prefix under `koto/`. `--carry` and `--expect-state` require `--supersede`, and `--continues` and `--supersede` each require the other. |
 | `fence_unavailable` | 3 | `<pred>`'s context manifest or log stayed locked by another writer for 10 seconds, or, under the cloud backend, its decisions couldn't be listed, or the bucket refused or failed the fence's conditional push, can't write conditionally, or holds no copy of `<pred>`. Run the command again. |

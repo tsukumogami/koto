@@ -949,6 +949,121 @@ fn a_repeated_supersede_that_finds_the_successor_late_does_not_stop_its_home() {
     );
 }
 
+/// Home B supersedes `plain` with `after`, and its first look for `after` gets
+/// no answer. The bucket holds an `after` of another home, which `prepare`
+/// sets up. The command must end with `exit` and `code` and put nothing into
+/// that session. Returns its answer.
+#[track_caller]
+fn refused_at_the_second_look(prepare: impl Fn(&Pair, &str), exit: i32, code: &str) -> Value {
+    let p = pair();
+    let template = template(&p.b);
+    assert_ok(&p.b.run(&["init", "plain", "--template", &template]));
+    prepare(&p, &template);
+    let own = format!("{}/after/", workspace_prefix(&p.b.ws));
+    let state = format!("{own}koto-after.state.jsonl");
+    let there = || -> Vec<(String, Option<Vec<u8>>)> {
+        let keys = p.s3.keys_under(&own).into_iter();
+        keys.map(|k| (k.clone(), p.s3.object(&k))).collect()
+    };
+    let before = there();
+    assert!(before.iter().any(|(k, _)| *k == state), "no session there");
+    // One look: rust-s3 asks a second time by itself.
+    p.s3.fail_times("HEAD", &state, 503, 2);
+    let out =
+        p.b.run_env(&[("KOTO_ANCHOR", &p.child)], &supersede(&template));
+    assert_eq!(out.code, Some(exit), "{}\n{}", out.stdout, out.stderr);
+    let answer = out.json();
+    assert_eq!(answer["code"], code, "{answer}");
+    assert!(there() == before, "the other session was written into");
+    let holds = p.s3.object(&pointer(&p.b, &p.child, "after"));
+    assert!(holds.is_none(), "a pointer names the other session");
+    answer
+}
+
+/// A session of the successor's name that only the second look finds isn't
+/// the successor when its session id isn't the one the fence names. This run
+/// wrote the fence.
+#[test]
+fn a_supersede_that_finds_another_session_late_writes_nothing_into_it() {
+    let another = |p: &Pair, template: &str| {
+        let maker = home_beside_b(p, "machine-d", "id-of-d");
+        assert_ok(&maker.run(&["init", "after", "--template", template]));
+    };
+    let answer = refused_at_the_second_look(another, 2, "session_exists");
+    assert_eq!(answer["fenced"], "plain", "{answer}");
+}
+
+/// The same when an earlier run wrote the fence: its successor is gone, and
+/// another session has the name.
+#[test]
+fn a_repeated_supersede_that_finds_another_session_late_writes_nothing_into_it() {
+    let another = |p: &Pair, template: &str| {
+        let maker = home_beside_b(p, "machine-d", "id-of-d");
+        assert_ok(&maker.run(&supersede(template)));
+        let own = format!("{}/after/", workspace_prefix(&p.b.ws));
+        for key in p.s3.keys_under(&own) {
+            p.s3.remove(&key);
+        }
+        let other = home_beside_b(p, "machine-e", "id-of-e");
+        assert_ok(&other.run(&["init", "after", "--template", template]));
+    };
+    let answer = refused_at_the_second_look(another, 2, "session_exists");
+    assert_eq!(answer["fenced"], "plain", "{answer}");
+}
+
+/// A session id that can't be read settles nothing: the session is neither
+/// taken for the successor nor called another one.
+#[test]
+fn a_supersede_that_cannot_read_a_late_found_session_writes_nothing_into_it() {
+    let unreadable = |p: &Pair, template: &str| {
+        let maker = home_beside_b(p, "machine-d", "id-of-d");
+        assert_ok(&maker.run(&supersede(template)));
+        let state = format!("{}/after/koto-after.state.jsonl", workspace_prefix(&p.b.ws));
+        p.s3.fail("GET", &state, 403);
+    };
+    let answer = refused_at_the_second_look(unreadable, 3, "persistence_error");
+    let error = answer["error"].as_str().unwrap();
+    assert!(error.contains("session id couldn't be read"), "{error}");
+}
+
+/// The successor can be there at the second look although this run wrote the
+/// fence: while it still waits for the fence's answer, another home runs the
+/// same command and creates the session that fence names. Both succeed.
+#[test]
+fn a_supersede_that_finds_its_successor_late_goes_on() {
+    let p = pair();
+    let template = template(&p.b);
+    assert_ok(&p.b.run(&["init", "plain", "--template", &template]));
+    let ws = workspace_prefix(&p.b.ws);
+    let plain = format!("{ws}/plain/koto-plain.state.jsonl");
+    let unfenced = p.s3.object(&plain).unwrap();
+    p.s3.hold("PUT", &plain, Duration::from_secs(8));
+    let mut first =
+        p.b.command_env(&[("KOTO_ANCHOR", &p.child)], &supersede(&template))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while p.s3.object(&plain).unwrap() == unfenced {
+        assert!(Instant::now() < deadline, "no fence was sent");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let other = home_beside_b(&p, "machine-d", "id-of-d");
+    let out = other.run(&supersede(&template));
+    assert_ok(&out);
+    assert_eq!(out.json()["outcome"], "unchanged", "{}", out.stdout);
+    assert!(first.try_wait().unwrap().is_none(), "the first was over");
+
+    let o = first.wait_with_output().unwrap();
+    let stderr = String::from_utf8(o.stderr).unwrap();
+    let stdout = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(o.status.code(), Some(0), "{stdout}\n{stderr}");
+    let answer: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(answer["outcome"], "superseded", "{answer}");
+    assert!(p.s3.object(&pointer(&p.b, &p.child, "after")).is_some());
+}
+
 /// Home B supersedes `plain` with `after` again under an anchor. While its
 /// pointer is held up, home `c` finishes `after`. Both must succeed and agree
 /// on the session afterwards. Returns what the repeat said on stderr.

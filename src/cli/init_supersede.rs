@@ -392,6 +392,37 @@ pub(super) fn refuse_name_taken(name: &str, pred: &str) -> ! {
     )
 }
 
+/// Refuse unless the session `name`, which only the look after the fence
+/// found, is the successor `fence` names, by its session id. Another home can
+/// have created that one from the same fence. Nothing has gone into the
+/// session yet. An id that can't be read settles neither, so it's refused as
+/// such.
+fn check_found_late(backend: &Backend, name: &str, pred: &str, fence: &SupersedeFence) {
+    let (code, message, exit) = match backend.read_header(name) {
+        Ok(header) if header.session_id == fence.by_session_id => return,
+        Ok(_) => (
+            "session_exists",
+            format!(
+                "--supersede: session '{name}' already exists, and it isn't the one that \
+                 supersedes '{pred}'. '{pred}' is fenced, and its log names '{name}' as the \
+                 session that supersedes it, under another session id"
+            ),
+            super::EXIT_CALLER_ERROR,
+        ),
+        Err(e) => (
+            "persistence_error",
+            format!(
+                "--supersede: '{pred}' is fenced for '{name}', and a session '{name}' exists, but \
+                 its session id couldn't be read, so koto can't tell whether it is the one that \
+                 supersedes '{pred}': {e:#}. Run the same command again"
+            ),
+            super::EXIT_INFRASTRUCTURE,
+        ),
+    };
+    crate::session::store_context::error_names_own_writes();
+    refuse(code, message, exit, serde_json::json!({"fenced": pred}))
+}
+
 /// The refusal for a predecessor another session already superseded.
 fn refuse_superseded_by(backend: &Backend, pred: &str, fence: &SupersedeFence) -> ! {
     // The loser of a race to fence PRED meets the winner's fence here: a
@@ -705,6 +736,10 @@ pub(crate) fn run(backend: &Backend, args: &SupersedeArgs<'_>) -> Result<bool> {
         )?;
         environment_report = report;
     } else {
+        // The first look compared the session it found.
+        if !succ_exists {
+            check_found_late(backend, name, pred, &fence);
+        }
         // A crash between the create and the relation leaves it owed; a
         // relation already held changes nothing.
         super::session::record_continues_at_init(backend, name, &target);
