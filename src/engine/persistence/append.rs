@@ -937,11 +937,13 @@ pub fn append_event_idempotent_in<H: LogHeader>(
 }
 
 // Lock order. A process holding more than one of a session's locks takes
-// them in this order, never the reverse: the state-file lock a batch tick
-// holds, `classifier-trial.lock`, `environment.lock` or `decider.lock`, the
-// context manifest lock (`ctx/manifest.lock`), the append lock below, then
-// `cloud-batch.lock`. A lock held for a whole tick, if one is added, goes
-// before all of them.
+// them in this order, and the reverse only in the places named below:
+// `tick.lock`, which `koto next` holds to its end, the state-file lock a
+// batch tick holds, `classifier-trial.lock`, `environment.lock` or
+// `decider.lock`, the context manifest lock (`ctx/manifest.lock`), the append
+// lock below, `cloud-batch.lock`, then `version.lock`. `cloud-owed.lock` and
+// `cloud-ctx-owed.lock` come after all of them: each is held only while its
+// small record is rewritten, and no other lock is taken under it.
 //
 // Two places try the state-file lock with the append lock held, the reverse
 // of that order: the cut of an unfinished last line, and `lock_state_file`
@@ -949,10 +951,17 @@ pub fn append_event_idempotent_in<H: LogHeader>(
 // `run_batch_scheduler_with` also tries the state-file lock, and may do so
 // with `classifier-trial.lock` held. It doesn't wait for it either.
 //
-// One place waits against the order: a flush holds `cloud-batch.lock` when
-// `carry_indexed` waits for the manifest lock. `CARRY_MANIFEST_WAIT` bounds
-// that wait. A pull under the append lock gets there too, but its thread
-// already holds the manifest lock, so it doesn't wait.
+// Two places wait against the order, both for the manifest lock:
+//
+// - A flush holds `cloud-batch.lock` and `version.lock` when `carry_indexed`
+//   waits, once for each of its two records. `CARRY_MANIFEST_WAIT` bounds each
+//   wait, so both together take about 4 seconds at most. A pull under the
+//   append lock gets there too, but its thread already holds the manifest
+//   lock, so it doesn't wait.
+// - A context write or removal that isn't batched holds `version.lock` when it
+//   takes the manifest lock, unless its thread holds that already. This wait
+//   has no bound of its own, but whoever holds the manifest lock gives up on
+//   `version.lock` after `VERSION_LOCK_WAIT`.
 
 /// File name of the per-log append lock, a sidecar in the log's directory.
 /// It holds no data.

@@ -2808,6 +2808,36 @@ fn ends(mut cmd: Command) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// A koto that runs beside the test. It's ended with the test, so also when an
+/// assertion fails.
+#[cfg(unix)]
+struct Beside(std::process::Child);
+
+#[cfg(unix)]
+impl Beside {
+    fn runs(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+
+    /// Waits for its end, but not for one that hangs.
+    fn succeeds(&mut self) -> bool {
+        let since = Instant::now();
+        while self.runs() {
+            assert!(since.elapsed() < HUNG, "koto next still waits");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.0.wait().unwrap().success()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Beside {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn wait_for_file(path: &Path) {
     let since = Instant::now();
     while !path.exists() {
@@ -2892,7 +2922,7 @@ fn a_batch_tick_goes_on_without_a_trial_whose_lock_is_held() {
     let h = at_a_finished_batch();
     let held = hold(&h);
     let mut cmd = next_on(&h, "experimental");
-    let mut child = cmd.stdout(Stdio::null()).spawn().unwrap();
+    let mut koto = Beside(cmd.stdout(Stdio::null()).spawn().unwrap());
     let since = Instant::now();
     // Not `states`, which can't read a line that is still being written.
     while !h.raw_log().contains(r#""to":"review""#) {
@@ -2901,9 +2931,9 @@ fn a_batch_tick_goes_on_without_a_trial_whose_lock_is_held() {
     }
     let log = try_lock(&h.state_path());
     assert!(log.is_none(), "nothing holds the log's lock");
-    assert!(child.try_wait().unwrap().is_none(), "the tick waits");
+    assert!(koto.runs(), "the tick waits");
     drop(held);
-    assert!(child.wait().unwrap().success());
+    assert!(koto.succeeds());
     assert_eq!(h.consultations().len(), 1);
 }
 
