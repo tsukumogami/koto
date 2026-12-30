@@ -1397,7 +1397,9 @@ or others may write it. When an answer is recorded, koto appends
 beside `ctx/` rather than in it, so no manifest lists it and no sync, pull or import carries it. The
 line is written inside the write's critical section, after the body is built and before it is
 published: a process stopped between the two leaves a line naming no stored answer, which reads as
-nothing, instead of a stored answer that reads remote on its own host for good. The
+nothing, instead of a stored answer that reads remote on its own host for good. For the same
+reason an answer koto can't confirm it checked isn't published: it is refused with
+`decision_write_failed`, unless its attestation reads verified here. The
 seal is SHA-256 over the host identity, the session directory's name and the SHA-256 of the stored
 answer body. A read looks in the directory of the session it read the answer from, never one a
 field of the body names, and shows `verified` only when that note holds the answer's sealed line.

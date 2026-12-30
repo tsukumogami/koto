@@ -5,6 +5,9 @@
 //! answer when it comes with evidence koto can check, and nobody else's. A
 //! workflow session that asked takes no answer itself.
 //!
+//! The last part is about a person's answer koto can't confirm it checked,
+//! there and in another session (issue 1489).
+//!
 //! Every test runs the real binary with `HOME`, `KOTO_HOME` and
 //! `KOTO_SESSIONS_BASE` in its own temporary directory. The harness records
 //! are made up and sit under the stand-in account home
@@ -107,6 +110,9 @@ impl Out {
 /// A question and what a prompt that puts it to the owner names it by.
 struct Ask {
     session: String,
+    /// The session it is answered in: the one that asked, unless a test
+    /// names another.
+    given_in: String,
     id: String,
     identity: String,
     header: String,
@@ -237,17 +243,18 @@ impl Env {
         let wrote = self.ok(&[&args[..], &["--file", file]].concat()).json();
         Ask {
             session: session.to_string(),
+            given_in: session.to_string(),
             identity: format!("{sid}/{id}"),
             header: wrote["prompt_header"].as_str().unwrap().to_string(),
             id,
         }
     }
 
-    /// Answer `ask` in the session that asked it, in harness session
-    /// `harness`, with `rest`.
+    /// Answer `ask` in [`Ask::given_in`], in harness session `harness`,
+    /// with `rest`.
     fn answer(&self, harness: &str, ask: &Ask, rest: &[&str]) -> Out {
         let args = ["decisions", "answer", &ask.session, &ask.id];
-        let args = [&args[..], &["--in", &ask.session], rest].concat();
+        let args = [&args[..], &["--in", &ask.given_in], rest].concat();
         self.run_in(&self.asker(), Some(harness), &args)
     }
 
@@ -256,6 +263,11 @@ impl Env {
     fn by_prompt(&self, harness: &str, ask: &Ask) -> Out {
         let lines = fx::lines("accepted");
         fx::install(harness, &fx::render(&lines, harness, &[&ask.header]));
+        self.cite_prompt(harness, ask)
+    }
+
+    /// Answer `ask` citing the prompt `harness`'s record holds.
+    fn cite_prompt(&self, harness: &str, ask: &Ask) -> Out {
         let prompt = format!("{harness}/{}/1", fx::CALL);
         self.answer(harness, ask, &["--by", OWNER, "--prompt", &prompt])
     }
@@ -272,6 +284,12 @@ impl Env {
         ];
         let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
         fx::install(harness, &record.concat());
+        self.cite_reply(harness, ask, digest)
+    }
+
+    /// Answer `ask` citing the reply `harness`'s record holds.
+    fn cite_reply(&self, harness: &str, ask: &Ask, digest: &str) -> Out {
+        let (_, labels) = fx::shown(&fx::lines("accepted"), 1);
         let typed = format!("{harness}/P2");
         let rest = ["--by", OWNER, "--typed", &typed, "--digest", digest];
         let rest = [&rest[..], &["--option", &labels[0]]].concat();
@@ -283,6 +301,14 @@ impl Env {
         match way {
             Way::Prompt => self.by_prompt(harness, ask),
             Way::Typed => self.by_typing(harness, ask, &digest(REPLY)),
+        }
+    }
+
+    /// The command [`Env::by`] ran once more: the owner did nothing new.
+    fn again(&self, way: Way, harness: &str, ask: &Ask) -> Out {
+        match way {
+            Way::Prompt => self.cite_prompt(harness, ask),
+            Way::Typed => self.cite_reply(harness, ask, &digest(REPLY)),
         }
     }
 
@@ -321,15 +347,41 @@ impl Env {
         all
     }
 
+    /// The files that aren't as they were at `before`.
+    fn changed_since(&self, before: &BTreeMap<PathBuf, Vec<u8>>) -> Vec<PathBuf> {
+        let after = self.everything();
+        let mut names: Vec<_> = before.keys().chain(after.keys()).cloned().collect();
+        names.retain(|name| before.get(name) != after.get(name));
+        names
+    }
+
     /// What `attempt` is refused with. It wrote nothing, and `ask` is still
     /// open.
     fn refused(&self, ask: &Ask, what: &str, attempt: impl FnOnce() -> Out) -> Value {
+        self.refused_with(2, ask, what, attempt)
+    }
+
+    /// [`Env::refused`], with exit code `code`.
+    fn refused_with(
+        &self,
+        code: i32,
+        ask: &Ask,
+        what: &str,
+        attempt: impl FnOnce() -> Out,
+    ) -> Value {
         let before = self.everything();
         let out = attempt();
-        assert_eq!(out.code, 2, "{what}: {}", out.all());
-        let after = self.everything();
-        let mut names: Vec<_> = before.keys().chain(after.keys()).collect();
-        names.retain(|name| before.get(*name) != after.get(*name));
+        assert_eq!(out.code, code, "{what}: {}", out.all());
+        let mut names = self.changed_since(&before);
+        if code == 3 {
+            // Made once, when an answer has passed the checks: this host's
+            // identity and the session's lock, neither of which holds one.
+            let identity = self.root.join("home").join("host-id");
+            names.retain(|name| {
+                let made_once = *name == identity || name.ends_with("ctx/manifest.lock");
+                !made_once || before.contains_key(name)
+            });
+        }
         assert!(names.is_empty(), "{what} wrote {names:?}: {}", out.all());
         assert_eq!(self.history(ask)["open"], true, "{what}");
         out.json()
@@ -395,13 +447,19 @@ fn digest(text: &str) -> String {
 /// `out` recorded the owner's answer to `ask` in the session that asked, it
 /// reads `verified` there, and the question is open no more.
 fn assert_recorded_in_the_asker(env: &Env, ask: &Ask, out: &Out) {
+    assert_eq!(ask.given_in, ask.session);
+    assert_recorded(env, ask, out);
+}
+
+/// The same in the session `ask` is answered in.
+fn assert_recorded(env: &Env, ask: &Ask, out: &Out) {
     assert_eq!(out.code, 0, "{}", out.all());
     let answer = out.json();
     let decision = &answer["decision"];
-    assert_eq!(decision["session"]["name"], ask.session.as_str());
+    assert_eq!(decision["session"]["name"], ask.given_in.as_str());
     assert_eq!(decision["decider"]["kind"], "person");
     let id = answer["id"].as_str().unwrap();
-    let shown = env.ok(&["decisions", "show", &ask.session, id]).json();
+    let shown = env.ok(&["decisions", "show", &ask.given_in, id]).json();
     assert_eq!(shown["reading"], "verified", "{shown}");
     let history = env.history(ask);
     assert_eq!(history["open"], false, "{history}");
@@ -750,4 +808,280 @@ fn the_in_help_says_when_it_may_name_the_asking_session() {
     let line = help.lines().find(|l| l.contains(phrase));
     let line = line.unwrap_or_else(|| panic!("no line says '{phrase}':\n{help}"));
     assert!(line.contains("a person's answer"), "{line}");
+}
+
+// ===== An answer koto can't confirm it checked =====
+
+/// Another agent session's anchor, to answer in.
+fn another_anchor(env: &Env) -> String {
+    let harness = format!("--harness-session={}", fx::other_harness());
+    let args = ["session", "anchor", "open", &harness, "--source=startup"];
+    let out = env.ok_in(&env.lead(), Some(&fx::other_harness()), &args);
+    let name = out.stdout.lines().find_map(|l| l.strip_prefix("anchor="));
+    name.unwrap().to_string()
+}
+
+/// A question to the owner and the agent session that gives its answer: the
+/// asking one, or, with `elsewhere`, another.
+fn asked_and_answered_by(env: &Env, elsewhere: bool) -> (Ask, String) {
+    let mut ask = env.raise(&env.anchor(None), OWNER);
+    if !elsewhere {
+        return (ask, fx::harness());
+    }
+    ask.given_in = another_anchor(env);
+    (ask, fx::other_harness())
+}
+
+/// Where koto notes, for the answers in the session `ask` is answered in,
+/// that it checked them on this host.
+fn note(env: &Env, ask: &Ask) -> PathBuf {
+    let session = env.root.join("sessions").join(&ask.given_in);
+    session.join("koto-verified-here")
+}
+
+/// A key to sign the owner's answers with on this host.
+fn sign_answers(env: &Env) {
+    use std::os::unix::fs::PermissionsExt;
+    let owner = env.root.join("home").join("owner");
+    std::fs::create_dir_all(&owner).unwrap();
+    std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key = owner.join("signing-key");
+    std::fs::write(&key, "5a".repeat(32)).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The whole refusal of an answer koto couldn't confirm, its note being a
+/// folder: `so` is what it says of the store.
+fn assert_unconfirmed(refusal: &Value, so: &str, what: &str) {
+    let reason = std::io::Error::from_raw_os_error(libc::EISDIR);
+    assert_unconfirmed_for(refusal, so, &reason.to_string(), what);
+}
+
+/// The same for another `reason`. It names no field, since no argument is
+/// wrong.
+fn assert_unconfirmed_for(refusal: &Value, so: &str, reason: &str, what: &str) {
+    let expected = json!({
+        "code": "decision_write_failed",
+        "command": "decisions answer",
+        "error": format!(
+            "koto couldn't confirm on this host that it checked the person's answer, so {so}: \
+             {reason}"
+        ),
+    });
+    assert_eq!(refusal, &expected, "{what}");
+}
+
+#[test]
+fn an_answer_koto_cant_confirm_is_refused_and_can_be_given_again() {
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let what = format!("{way:?}, elsewhere: {elsewhere}");
+            let env = Env::new();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            std::fs::create_dir(note(&env, &ask)).unwrap();
+
+            let refusal = env.refused_with(3, &ask, &what, || env.by(way, &harness, &ask));
+            let so = "nothing was written and the question is still open";
+            assert_unconfirmed(&refusal, so, &what);
+            assert_eq!(env.waiting_on_the_owner(), 1, "{what}");
+
+            std::fs::remove_dir(note(&env, &ask)).unwrap();
+            let out = env.again(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+        }
+    }
+}
+
+/// On a question with no options on its record a person's later pick
+/// replaces the earlier one, so koto takes it though the question is closed.
+#[test]
+fn a_later_answer_koto_cant_confirm_leaves_the_earlier_one_in_effect() {
+    let env = Env::new();
+    let (mut ask, harness) = asked_and_answered_by(&env, false);
+    let first = env.by_prompt(&harness, &ask);
+    assert_recorded(&env, &ask, &first);
+
+    ask.given_in = another_anchor(&env);
+    std::fs::create_dir(note(&env, &ask)).unwrap();
+    let before = env.everything();
+    let out = env.by_prompt(&fx::other_harness(), &ask);
+    assert_eq!(out.code, 3, "{}", out.all());
+    assert_unconfirmed(&out.json(), "nothing was written", "a later answer");
+    // The session's lock is made for its first write and holds no answer.
+    let mut names = env.changed_since(&before);
+    names.retain(|name| !name.ends_with("ctx/manifest.lock"));
+    assert!(names.is_empty(), "{names:?}");
+    assert_eq!(env.history(&ask)["answer"]["id"], first.json()["id"]);
+}
+
+/// A signed answer counts by its signature, so it is recorded, with nothing
+/// said against it.
+#[test]
+fn a_signed_answer_is_recorded_when_koto_cant_note_that_it_checked_it() {
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let env = Env::new();
+            sign_answers(&env);
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            std::fs::create_dir(note(&env, &ask)).unwrap();
+            let out = env.by(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+            assert_eq!(out.stderr, "", "{way:?}, elsewhere: {elsewhere}");
+        }
+    }
+}
+
+/// With a key koto won't use the answer goes unsigned, so nothing else makes
+/// it count.
+#[test]
+fn an_answer_a_key_koto_wont_use_left_unsigned_is_refused_too() {
+    use std::os::unix::fs::PermissionsExt;
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let what = format!("{way:?}, elsewhere: {elsewhere}");
+            let env = Env::new();
+            sign_answers(&env);
+            let key = env.root.join("home/owner/signing-key");
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            std::fs::create_dir(note(&env, &ask)).unwrap();
+
+            let mut said = String::new();
+            let refusal = env.refused_with(3, &ask, &what, || {
+                let out = env.by(way, &harness, &ask);
+                said.clone_from(&out.stderr);
+                out
+            });
+            let so = "nothing was written and the question is still open";
+            assert_unconfirmed(&refusal, so, &what);
+            assert_eq!(said, "", "{what}");
+
+            std::fs::remove_dir(note(&env, &ask)).unwrap();
+            let out = env.again(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+            assert_eq!(out.json()["decision"]["unsigned"], "key_unusable", "{what}");
+            let warning = "so the answer is recorded unsigned";
+            assert!(out.stderr.contains(warning), "{what}: {}", out.stderr);
+        }
+    }
+}
+
+/// A note whose last line has no end, as a write cut short leaves it, takes
+/// the next answer's line on a line of its own.
+#[test]
+fn an_answer_counts_after_a_note_that_was_cut_short() {
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let env = Env::new();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            std::fs::write(note(&env, &ask), "5a5a").unwrap();
+            let out = env.by(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+            assert_eq!(out.json()["reading"], "verified");
+            let noted = std::fs::read_to_string(note(&env, &ask)).unwrap();
+            assert_eq!(noted.lines().next(), Some("5a5a"), "{noted}");
+            assert_eq!(noted.lines().count(), 2, "{noted}");
+        }
+    }
+}
+
+/// koto reads the note back. In a note longer than it reads, the write
+/// succeeds and the answer would never count.
+#[test]
+fn an_answer_whose_note_koto_cant_read_back_is_refused() {
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let what = format!("{way:?}, elsewhere: {elsewhere}");
+            let env = Env::new();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            let note = note(&env, &ask);
+            // Just past the 1 MiB koto reads of it.
+            std::fs::write(&note, "x\n".repeat((1 << 19) + 1)).unwrap();
+
+            let before = env.everything();
+            let out = env.by(way, &harness, &ask);
+            assert_eq!(out.code, 3, "{what}: {}", out.all());
+            let so = "nothing was written and the question is still open";
+            let reason = "the confirmation couldn't be read back";
+            assert_unconfirmed_for(&out.json(), so, reason, &what);
+            // Its line in the note names no stored answer.
+            let made = ["koto-verified-here", "host-id", "manifest.lock"];
+            let mut names = env.changed_since(&before);
+            names.retain(|name| !made.iter().any(|m| name.ends_with(m)));
+            assert!(names.is_empty(), "{what} wrote {names:?}");
+            assert_eq!(env.history(&ask)["open"], true, "{what}");
+
+            std::fs::remove_file(&note).unwrap();
+            let out = env.again(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+        }
+    }
+}
+
+/// The other order: koto confirmed the answer and then couldn't write it.
+#[test]
+fn an_answer_that_couldnt_be_written_can_be_given_again() {
+    use std::os::unix::fs::PermissionsExt;
+    for way in WAYS {
+        for elsewhere in [false, true] {
+            let what = format!("{way:?}, elsewhere: {elsewhere}");
+            let env = Env::new();
+            let (ask, harness) = asked_and_answered_by(&env, elsewhere);
+            let session = env.root.join("sessions").join(&ask.given_in);
+            let asker = ask.identity.split('/').next().unwrap();
+            let answers = session.join("ctx/koto/aimed").join(asker);
+            std::fs::create_dir_all(&answers).unwrap();
+            let mode = |mode| {
+                let mode = std::fs::Permissions::from_mode(mode);
+                std::fs::set_permissions(&answers, mode).unwrap();
+            };
+            mode(0o500);
+            let out = env.by(way, &harness, &ask);
+            mode(0o700);
+            assert_eq!(out.code, 3, "{what}: {}", out.all());
+            assert_eq!(out.json()["code"], "decision_write_failed", "{what}");
+            let noted = std::fs::read_to_string(note(&env, &ask)).unwrap();
+            assert_eq!(noted.lines().count(), 1, "{what}");
+            assert_eq!(env.history(&ask)["open"], true, "{what}");
+
+            let out = env.again(way, &harness, &ask);
+            assert_recorded(&env, &ask, &out);
+        }
+    }
+}
+
+/// Who settled the question, and how the answer reads here, stand in the
+/// output of a person's answer alone.
+#[test]
+fn the_output_says_how_a_persons_answer_reads() {
+    let fields = |out: &Out| {
+        let out = out.json();
+        let mut keys: Vec<_> = out.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys.join(" ")
+    };
+    for way in WAYS {
+        let env = Env::new();
+        let (ask, harness) = asked_and_answered_by(&env, false);
+        let out = env.by(way, &harness, &ask);
+        let expected = "decision id question reading session settled_by status v";
+        assert_eq!(fields(&out), expected, "{way:?}");
+        let out = out.json();
+        assert_eq!(out["settled_by"], "person", "{way:?}");
+        assert_eq!(out["reading"], "verified", "{way:?}");
+        assert_eq!(out["status"], "in-effect", "{way:?}");
+    }
+    let env = Env::new();
+    let (ask, harness) = asked_and_answered_by(&env, false);
+    let rest = [
+        "--by",
+        "session",
+        "--outcome",
+        "withdrawn",
+        "--reason",
+        "moot",
+    ];
+    let out = env.answer(&harness, &ask, &rest);
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(fields(&out), "decision id question session status v");
 }

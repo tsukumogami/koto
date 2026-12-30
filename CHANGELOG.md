@@ -1091,6 +1091,15 @@ to `0.9.x`).
   to its own question no longer says that the answer was entered through a
   program, not even when it was. `koto decisions answer --help` says when `--in`
   may name the asking session.
+- **`koto decisions answer` no longer reports a person's answer as recorded when it
+  won't count ([koto#1489](https://github.com/tsukumogami/koto/issues/1489)).** When
+  koto can't confirm on this machine that it checked a person's answer, it now
+  records nothing and exits 3 with `decision_write_failed` and the reason, where it
+  used to print `in-effect` with a warning on stderr. Once the cause is fixed, the
+  same answer can be given again; a typed reply has to be typed again if a later
+  turn has started or 15 minutes have passed. The output of a person's recorded
+  answer now has `settled_by` and `reading`, as an answer through a program already
+  had.
 - **An unfinished last line no longer stops every later write to a session
   ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
   that was killed, or ran out of room, while it wrote an event could leave

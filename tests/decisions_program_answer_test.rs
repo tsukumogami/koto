@@ -702,6 +702,99 @@ fn a_program_answers_an_ask_raised_by_a_session_with_a_workflow() {
     assert_eq!(h["answer"]["settled_by"], "person-program", "{h}");
 }
 
+/// Other programs read both outputs of this form, so each is pinned whole.
+#[test]
+fn the_whole_output_and_the_whole_refusal_of_a_program_answer() {
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let q = env.raise(RAISER, "Ship the default?", "ship", &attempt);
+    let note = env.sessions().join(RAISER).join("koto-verified-here");
+    std::fs::create_dir(&note).unwrap();
+    let before = snapshot_dir(&env.sessions());
+    let out = env.program(&q, "no");
+    assert_eq!(out.code, 3, "{}", out.all());
+    let reason = std::io::Error::from_raw_os_error(libc::EISDIR);
+    let expected = json!({
+        "code": "decision_write_failed",
+        "command": "decisions answer",
+        "error": format!(
+            "this host couldn't note the program's answer, so nothing was written: {reason}"
+        ),
+    });
+    assert_eq!(out.json(), expected);
+    let after = snapshot_dir(&env.sessions());
+    let changed: Vec<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|p| before.get(*p) != after.get(*p))
+        .collect();
+    assert!(changed.is_empty(), "{changed:?}");
+
+    std::fs::remove_dir(&note).unwrap();
+    let out = env.program(&q, "no");
+    assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
+    let out = out.json();
+    let id = out["id"].as_str().unwrap();
+    let mut decision = env.show(RAISER, id)["decision"].clone();
+    // A read adds how the answer reads here; the output has it beside.
+    if let Some(d) = decision.as_object_mut() {
+        d.remove("reading");
+    }
+    let expected = json!({
+        "decision": decision,
+        "id": id,
+        "meaning": "declined",
+        "option": "no",
+        "program": PROGRAM,
+        "question": q.identity(),
+        "reading": "program",
+        "session": RAISER,
+        "settled_by": "person-program",
+        "status": "in-effect",
+        "v": 1,
+    });
+    assert_eq!(out, expected);
+}
+
+/// koto reads the note before it adds to it, so one it may only write is
+/// refused as one it can't write is.
+#[test]
+fn a_program_answer_is_refused_when_koto_may_write_the_note_but_not_read_it() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root reads it all the same.
+    // SAFETY: a plain syscall with no arguments.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let env = Env::new();
+    let attempt = env.attempt(RAISER);
+    let q = env.raise(RAISER, "Ship the default?", "ship", &attempt);
+    let note = env.sessions().join(RAISER).join("koto-verified-here");
+    std::fs::write(&note, "").unwrap();
+    let mode = |mode| {
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let before = snapshot_dir(&env.sessions());
+    mode(0o200);
+    let out = env.program(&q, "no");
+    mode(0o600);
+    assert_eq!(out.code, 3, "{}", out.all());
+    let reason = std::io::Error::from_raw_os_error(libc::EACCES);
+    let expected = json!({
+        "code": "decision_write_failed",
+        "command": "decisions answer",
+        "error": format!(
+            "this host couldn't note the program's answer, so nothing was written: {reason}"
+        ),
+    });
+    assert_eq!(out.json(), expected);
+    assert_eq!(snapshot_dir(&env.sessions()), before);
+
+    let out = env.program(&q, "no");
+    assert_eq!(out.code, 0, "{}", out.all());
+    assert_eq!(out.json()["reading"], "program");
+}
+
 #[test]
 fn a_program_answers_an_action_need_of_a_session_with_no_workflow() {
     let env = Env::new();

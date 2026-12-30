@@ -2107,4 +2107,51 @@ mod tests {
         assert!(reads("cp_r1"));
         assert!(reads("cp"), "a rename undone reads as it did");
     }
+
+    /// A note koto finished is only added to. One cut short keeps its piece
+    /// on a line of its own, and the lines before and after it are read.
+    #[test]
+    fn a_note_cut_short_hides_no_other() {
+        use crate::decisions::prompt::{
+            carry_verified_here, note_verified_here, verified_here, VERIFIED_HERE_FILE,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("koto");
+        let dir = tmp.path().join("cp_r1");
+        let area = dir.join("ctx/koto/decisions");
+        std::fs::create_dir_all(&area).unwrap();
+        let note = dir.join(VERIFIED_HERE_FILE);
+        let answers = ["000000000001", "000000000002", "000000000003"]
+            .map(|id| body("cp", id, "judgment", session_decider("cp"), &[]));
+        // The line koto writes for each, in a file of its own.
+        let lines = answers.each_ref().map(|b| {
+            std::fs::write(area.join(&b.id), serde_json::to_vec(b).unwrap()).unwrap();
+            std::fs::write(&note, "").unwrap();
+            note_verified_here(&home, &dir, "cp", b).unwrap();
+            std::fs::read_to_string(&note).unwrap()
+        });
+        assert!(lines.iter().all(|l| l.find('\n') == Some(l.len() - 1)));
+        let noted = || std::fs::read_to_string(&note).unwrap();
+        let reads = |name: &str| {
+            let read = |b| verified_here(Some(&home), &dir, name, b);
+            answers.each_ref().map(read)
+        };
+
+        std::fs::remove_file(&note).unwrap();
+        note_verified_here(&home, &dir, "cp", &answers[0]).unwrap();
+        note_verified_here(&home, &dir, "cp", &answers[1]).unwrap();
+        assert_eq!(noted(), lines[..2].concat());
+
+        let piece = &lines[1][..lines[1].len() / 2];
+        std::fs::write(&note, format!("{}{piece}", lines[0])).unwrap();
+        assert_eq!(reads("cp"), [true, false, false]);
+        note_verified_here(&home, &dir, "cp", &answers[2]).unwrap();
+        assert_eq!(noted(), format!("{}{piece}\n{}", lines[0], lines[2]));
+        assert_eq!(reads("cp"), [true, false, true]);
+
+        std::fs::write(&note, format!("{}{}{piece}", lines[0], lines[2])).unwrap();
+        carry_verified_here(&home, &dir, "cp", "cp_r1").unwrap();
+        assert_eq!(reads("cp_r1"), [true, false, true]);
+        assert_eq!(reads("cp"), [true, false, true]);
+    }
 }
