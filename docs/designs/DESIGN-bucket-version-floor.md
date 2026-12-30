@@ -220,7 +220,9 @@ What each answer means for a write:
   version guard takes today. Pushes are withheld, the write stays on this
   host and owed, nothing is sent, and the command ends `push_owed`, exit 3.
   A stale memo never stands in for a failed read. One attempt per command,
-  so the failing-tick cap of twice nine requests holds.
+  so the failing-tick cap of twice nine requests holds. A listing cut off
+  by the end time of a holds pointer's write doesn't count as that attempt:
+  the pointer isn't sent, and the command's next write asks once more.
 
 #### Alternatives Considered
 

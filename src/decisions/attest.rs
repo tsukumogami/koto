@@ -880,7 +880,7 @@ pub fn owner_turn(
         &change.expected(machine),
     )
     .map_err(TurnRefusal::Check)?;
-    if picked != ALLOW {
+    if picked.text != ALLOW {
         return Err(TurnRefusal::Declined);
     }
     // A marker left by an earlier change is never taken over: the change it

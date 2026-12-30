@@ -25,6 +25,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::session::cloud::CloudBackend;
 use crate::session::context::ContextStore;
 use crate::session::context_log::{
     added_event, append_to_session_best_effort, WRITER_AGENT, WRITER_KOTO,
@@ -413,6 +414,37 @@ pub fn write_link_via<S>(
 where
     S: ContextStore + SessionBackend,
 {
+    write_link_seen(store, store, session, kind, peer, hints, via)
+}
+
+/// [`write_link`] into this host's copy of `session` alone: it sends no
+/// request, and leaves the link and its event owed for
+/// [`CloudBackend::push_link`], or for the next command on the session.
+pub(crate) fn write_link_here(
+    cloud: &CloudBackend,
+    session: &str,
+    kind: LinkKind,
+    peer: &str,
+    hints: &LinkHints,
+) -> anyhow::Result<LinkWrite> {
+    let _held = crate::session::store_context::hold_requests_for(session);
+    write_link_seen(cloud, cloud.local(), session, kind, peer, hints, None)
+}
+
+/// [`write_link_via`], looking for the link in `seen`.
+fn write_link_seen<S, L>(
+    store: &S,
+    seen: &L,
+    session: &str,
+    kind: LinkKind,
+    peer: &str,
+    hints: &LinkHints,
+    via: Option<&str>,
+) -> anyhow::Result<LinkWrite>
+where
+    S: ContextStore + SessionBackend,
+    L: ContextStore + SessionBackend,
+{
     validate_peer(kind, peer)?;
     if peer == session {
         return Err(InvalidPeerError {
@@ -421,7 +453,7 @@ where
         }
         .into());
     }
-    if !store.exists(session) {
+    if !seen.exists(session) {
         anyhow::bail!("session '{}' does not exist", session);
     }
 
@@ -431,12 +463,12 @@ where
     // listing shows, and [`read_links`] and the origin read go by the
     // listing. A manifest that can't be read says nothing against the file.
     let unlisted = || {
-        store.meta(session, &key).is_none()
-            && store
+        seen.meta(session, &key).is_none()
+            && seen
                 .list_keys(session, Some(&key))
                 .is_ok_and(|keys| !keys.contains(&key))
     };
-    if store.ctx_exists(session, &key) && !unlisted() {
+    if seen.ctx_exists(session, &key) && !unlisted() {
         return Ok(LinkWrite::Unchanged);
     }
 

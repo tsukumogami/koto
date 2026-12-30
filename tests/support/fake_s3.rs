@@ -28,6 +28,7 @@
 //! would.
 //! [`FakeS3::hold`] holds one request's reply after handling it, so a test
 //! can stop the command waiting on it at that exact point.
+//! [`FakeS3::hold_after`] does so only from another request on.
 //! [`FakeS3::stall`] holds every matching request's reply, so a request
 //! asked again stalls too.
 //! [`FakeS3::gather`] answers none of a set of requests until all of them are
@@ -40,7 +41,8 @@
 //! stored object's ETag isn't the one named, or an object is there for
 //! `If-None-Match: *`, it answers 412 PreconditionFailed and stores nothing.
 //! [`FakeS3::ignore_if_none_match`] makes it store such a PUT anyway, as a
-//! bucket that doesn't support conditional writes would.
+//! bucket that doesn't support conditional writes would, and
+//! [`FakeS3::refuse_if_none_match`] makes it answer 501.
 //! A GET with `Range: bytes=<first>-<last>` is answered 206 with only those
 //! bytes (416 when the range starts past the end), and a listing asked with
 //! `encoding-type=url` is answered with its keys URL-encoded, as S3 does.
@@ -216,6 +218,8 @@ struct State {
     ended: Vec<(String, bool)>,
     /// Store a PUT whatever its `If-None-Match` says.
     ignore_if_none_match: bool,
+    /// Answer 501 to a PUT with an `If-None-Match`.
+    refuse_if_none_match: bool,
     shutdown: bool,
 }
 
@@ -514,6 +518,11 @@ impl FakeS3 {
         });
     }
 
+    /// Undo every [`FakeS3::stall`]. A reply already held stays held.
+    pub fn clear_stalls(&self) {
+        lock(&self.state).stalls.clear();
+    }
+
     /// Answer no `method` request for any of `keys` until there has been one
     /// for each of them; every one after that is answered at once. `method`
     /// `LIST` takes prefixes as `keys`. A command that sends them one after
@@ -543,6 +552,12 @@ impl FakeS3 {
         lock(&self.state).ignore_if_none_match = true;
     }
 
+    /// Answer every PUT that carries an `If-None-Match` header with 501 and
+    /// store nothing, as a bucket that says it has no conditional writes.
+    pub fn refuse_if_none_match(&self) {
+        lock(&self.state).refuse_if_none_match = true;
+    }
+
     /// Hold every reply for `latency` before sending it, as a bucket across
     /// a network would. Zero, the default, answers at once.
     pub fn set_latency(&self, latency: Duration) {
@@ -565,6 +580,8 @@ enum TurnAct {
     /// Answer every later request of the same method for the key with this
     /// status.
     Fail(u16),
+    /// Hold the reply to the next request this names.
+    Hold(Hold),
 }
 
 /// See [`FakeS3::put_in_turn`] and [`FakeS3::fail_later`].
@@ -599,6 +616,18 @@ impl FakeS3 {
     /// one after another.
     pub fn fail_later(&self, method: &str, key: &str, status: u16, handled: usize) {
         self.push_turn(method, key, handled, TurnAct::Fail(status));
+    }
+
+    /// [`FakeS3::hold`] for `method` and `key`, set up only once the next
+    /// request that `after` names, a method and a key, has been handled. The
+    /// requests for `key` before that one are answered as usual.
+    pub fn hold_after(&self, after: (&str, &str), method: &str, key: &str, duration: Duration) {
+        let hold = Hold {
+            method: method.to_string(),
+            key: key.to_string(),
+            duration,
+        };
+        self.push_turn(after.0, after.1, 1, TurnAct::Hold(hold));
     }
 
     fn push_turn(&self, method: &str, key: &str, left: usize, act: TurnAct) {
@@ -647,6 +676,7 @@ fn take_turns(req: &Incoming, bucket: &str, state: &Mutex<State>) {
                 garble: false,
                 remaining: None,
             }),
+            TurnAct::Hold(hold) => st.holds.push(hold),
         }
     }
 }
@@ -1133,6 +1163,9 @@ fn answer_as(req: &Incoming, bucket: &str, state: &Mutex<State>, seq: u64) -> Re
             },
         },
         "PUT" => {
+            if st.refuse_if_none_match && req.if_none_match.is_some() {
+                return Reply::error(501, "NotImplemented", "no conditional writes here");
+            }
             let current = st.objects.get(&key).map(|bytes| etag(bytes));
             let unquote = |t: &str| t.trim().trim_matches('"').to_string();
             let failed = match (&req.if_match, &req.if_none_match) {

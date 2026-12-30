@@ -331,6 +331,53 @@ fn workflows_are_reached_through_each_anchors_holds_pointers() {
 }
 
 #[test]
+fn an_anchor_a_held_workflow_dispatched_is_reached_with_what_it_holds() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant_held(&m, PA, "boss", PA, "anchor-a");
+    plant(&m, PB, "anchor-b", PA, "boss");
+    plant_held(&m, PB, "lane", PB, "anchor-b");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a", "boss", "anchor-b", "lane"]);
+    assert_eq!(tree.nodes[2].depth, 1);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
+fn a_held_workflow_whose_children_cant_be_listed_is_named_unread() {
+    let m = Mem {
+        failing: vec![dispatched_root(PA, "boss")],
+        ..Mem::default()
+    };
+    plant_state(&m, PA, "anchor-a", None);
+    plant_held(&m, PA, "boss", PA, "anchor-a");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    assert_eq!(names(&tree), vec!["anchor-a", "boss"]);
+    assert_eq!(tree.unread.len(), 1, "{:?}", tree.unread);
+    assert_eq!(tree.unread[0].part, format!("children of {PA}/boss"));
+}
+
+#[test]
+fn a_session_reached_on_two_ways_or_in_a_circle_is_visited_once() {
+    let m = Mem::default();
+    plant_state(&m, PA, "anchor-a", None);
+    plant_held(&m, PA, "boss", PA, "anchor-a");
+    plant(&m, PB, "anchor-b", PA, "boss");
+    // The anchor the run dispatched holds that same run too.
+    plant_holds_pointer(&m, PB, "anchor-b", PA, "boss");
+    m.put(&format!("{PA}/boss/ctx/koto/links/held-by/anchor-b"), b"{}");
+    // Both anchors hold one more workflow.
+    plant_held(&m, PB, "lane", PB, "anchor-b");
+    plant_holds_pointer(&m, PA, "anchor-a", PB, "lane");
+    m.put(&format!("{PB}/lane/ctx/koto/links/held-by/anchor-a"), b"{}");
+    let tree = walk(&m, root(PA, "anchor-a"));
+    let mut seen = names(&tree);
+    seen.sort();
+    assert_eq!(seen, vec!["anchor-a", "anchor-b", "boss", "lane"]);
+    assert!(tree.unread.is_empty(), "{:?}", tree.unread);
+}
+
+#[test]
 fn a_holds_pointer_the_workflow_doesnt_back_is_ignored() {
     let m = Mem::default();
     plant_state(&m, PA, "anchor-a", None);

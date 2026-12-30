@@ -2216,25 +2216,74 @@ impl CloudBackend {
 
     /// PUT the holds pointer `body` naming `workflow` under anchor
     /// `anchor`, at `<Ap>/<anchor>/ctx/koto/holds/<Wp>/<workflow>`: `Ap` is
-    /// the anchor's home, `Wp` this directory's prefix, so two workspaces
-    /// sharing an anchor name keep their pointers apart. Fails unless the
-    /// bucket confirms it. The key is built from checked parts only. The
-    /// object sits outside the anchor's manifest, as the pin record does,
-    /// so no sync copies it back or counts it as context.
+    /// the anchor's home, `Wp` the prefix the workflow's header records, so
+    /// two workspaces sharing an anchor name keep their pointers apart. A
+    /// header that records none was written by an older koto, and this
+    /// directory's prefix stands in. Fails unless the bucket confirms the
+    /// write in the time `put` gives it; a failure of the bucket's, a lookup
+    /// of `Ap` that failed included, is a
+    /// [`PointerRefused`](crate::session::anchor::PointerRefused).
+    ///
+    /// `Ok(false)` when `put` is [`PointerPut::Missing`] and the bucket has a
+    /// pointer there by now, which stays as it is. A bucket that answers 501
+    /// to the condition gets the write without it, as a push of the state
+    /// does.
+    ///
+    /// [`PointerPut::Missing`]: crate::session::anchor::PointerPut::Missing
+    ///
+    /// The key is built from checked parts only. The object sits outside the
+    /// anchor's manifest, as the pin record does, so no sync copies it back
+    /// or counts it as context.
     pub(crate) fn put_holds_pointer(
         &self,
         anchor: &str,
         workflow: &str,
         body: &[u8],
-    ) -> anyhow::Result<()> {
+        put: crate::session::anchor::PointerPut,
+    ) -> anyhow::Result<bool> {
+        use crate::session::anchor::{PointerPut, PointerRefused, PointerWait, POINTER_WAIT};
         use crate::session::continues_bucket::is_workspace_prefix;
         use crate::session::validate::validate_session_id;
 
         self.refuse_if_read_only("writing a holds pointer")?;
-        let anchor_prefix = self.home(anchor);
+        // Before the lookup below, which may ask the bucket.
+        if crate::session::store_context::offline() {
+            return Err(PointerRefused::new(
+                "--offline was given, so the pointer wasn't sent to the bucket",
+            )
+            .into());
+        }
+        // Not cut short by `put`'s time: a lookup that ran out of time is
+        // remembered, and the activity event a tick writes next would then
+        // go under this directory's prefix. One that failed leaves the
+        // pointer owed: this directory's prefix would be a guess, a read may
+        // not find the pointer there, and a later lookup can still answer.
+        // One that answered, but with no copy or with two, has nothing more
+        // to say later, so this directory's prefix stands in.
+        let anchor_prefix =
+            match self.home_within(anchor, std::time::Duration::MAX, std::time::Duration::MAX) {
+                // This directory's prefix too when no copy was found.
+                Ok(Some((prefix, _))) => prefix,
+                // Two copies, neither known to be the anchor's.
+                Ok(None) => self.prefix.clone(),
+                Err(e) => {
+                    return Err(
+                        PointerRefused::new(&format!("looking up the anchor failed: {e}")).into(),
+                    )
+                }
+            };
+        let bucket = match put {
+            PointerPut::Own(PointerWait::Full) => self.bucket.clone(),
+            PointerPut::Own(PointerWait::Short) => self
+                .bucket
+                .ending_at(std::time::Instant::now() + POINTER_WAIT),
+            PointerPut::Missing { until } => self.bucket.ending_at(until),
+        };
+        let workflow_prefix = crate::session::anchor::recorded_prefix(&self.local, workflow)
+            .unwrap_or_else(|| self.prefix.clone());
         anyhow::ensure!(
             is_workspace_prefix(&anchor_prefix)
-                && is_workspace_prefix(&self.prefix)
+                && is_workspace_prefix(&workflow_prefix)
                 && validate_session_id(anchor).is_ok()
                 && validate_session_id(workflow).is_ok(),
             "the holds pointer for '{workflow}' under '{anchor}' can't be built: a prefix or a \
@@ -2243,12 +2292,47 @@ impl CloudBackend {
         let key = format!(
             "{anchor_prefix}/{anchor}/ctx/{}/{}/{workflow}",
             crate::session::anchor::HOLDS_AREA,
-            self.prefix
+            workflow_prefix
         );
-        self.bucket.put_object(&key, body).map_err(|e| {
-            anyhow::anyhow!("PUT {key} failed: {}", without_url_userinfo(&e.to_string()))
+        let sent = match put {
+            PointerPut::Own(_) => bucket.put_object(&key, body),
+            PointerPut::Missing { .. } => {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(
+                    http::header::IF_NONE_MATCH,
+                    http::HeaderValue::from_static("*"),
+                );
+                match bucket.put_object_with_headers(&key, body, Some(headers)) {
+                    Err(e) if is_precondition_failed(&e) => return Ok(false),
+                    Err(S3Error::HttpFailWithBody(501, _)) => bucket.put_object(&key, body),
+                    sent => sent,
+                }
+            }
+        };
+        sent.map_err(|e| {
+            PointerRefused::new(&format!(
+                "PUT {key} failed: {}",
+                without_url_userinfo(&e.to_string())
+            ))
         })?;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Take back a refusal of the bucket's version floor that only a holds
+    /// pointer met: the command's answer names the pointer instead. A write
+    /// after it asks for the floor again, and a refusal it meets counts.
+    pub(crate) fn drop_floor_refusal(&self) {
+        if crate::session::floor::drop_refusal() {
+            if let Some(guard) = self.bucket.floor_guard() {
+                guard.drop_answer();
+            }
+        }
+    }
+
+    /// How long a listing made on this host stands in for a new one
+    /// (`session.cloud.check_window_secs`).
+    pub(crate) fn check_window(&self) -> std::time::Duration {
+        self.probes.window
     }
 
     /// Whether `id`'s home is this directory's own prefix
@@ -8203,6 +8287,20 @@ impl CloudBackend {
             eprintln!("warning: {e:#}");
         }
         Ok(())
+    }
+
+    /// Push the link at `key`, and the log that names it, when
+    /// [`crate::session::links::write_link_here`] left it owed: the requests
+    /// and the warnings are those of a link written and pushed at once.
+    pub(crate) fn push_link(&self, session: &str, key: &str) -> anyhow::Result<()> {
+        let owed = sync_stamp::OwedKeys::load(&self.local.session_dir(session))?;
+        if !owed.keys.contains_key(key) {
+            return Ok(());
+        }
+        if let KeyPush::Failed(e) = self.store_key(session, key, None)? {
+            eprintln!("warning: {e:#}");
+        }
+        discard_owed(self.push_state_after_write(session))
     }
 
     /// [`CloudBackend::add_as`] for `koto context add`: an upload the

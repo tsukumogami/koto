@@ -1982,6 +1982,42 @@ fn an_answer_of_pass_with_no_decider_is_refused_and_recorded_as_refused() {
     assert_eq!(defaulted[0]["kind"], "gate-pass");
 }
 
+/// koto alone writes the surfaces `hosted` and `program`.
+#[test]
+fn an_answer_takes_no_surface_only_koto_writes() {
+    let h = harness(&check_template(&criterion("r", "veto")), SLICE);
+    h.stub.push(Reply::status(401));
+    run(&h, "auto");
+    let before = h.events().len();
+    for surface in ["hosted", "program"] {
+        for word in ["pass", "fail"] {
+            let out = answer_cmd(
+                &h,
+                &[
+                    WF,
+                    "--gate",
+                    "comments",
+                    "--criterion",
+                    "r",
+                    "--answer",
+                    word,
+                    "--by",
+                    "person:dana",
+                    "--surface",
+                    surface,
+                ],
+            );
+            assert_refused(&h, before, &out, "invalid_decision");
+            let message = json_out(&out)["error"]["message"].to_string();
+            assert!(
+                message.contains("--surface takes terminal, forge or relay"),
+                "{message}"
+            );
+        }
+    }
+    assert!(listed(&h, &[]).is_empty());
+}
+
 #[test]
 fn an_answer_stopped_after_its_event_is_repaired_by_the_next_tick() {
     let h = harness(&check_template(&criterion("r", "stable")), SLICE);

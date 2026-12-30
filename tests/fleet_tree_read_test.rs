@@ -222,6 +222,70 @@ fn a_run_held_by_the_position_on_this_host_is_listed_too() {
 }
 
 #[test]
+fn an_anchor_a_held_run_dispatched_is_read_with_the_sessions_it_holds() {
+    let p = pair();
+    p.a.held("boss", &p.top);
+    let mid = p.b.child_of("mid", "boss", &p.a, &p.s3);
+    p.b.held("lane", &mid);
+    let own = p.b.ask(&mid, "mid-q", "person:owner");
+    let held = p.b.ask("lane", "lane-q", "person:owner");
+    p.s3.clear_requests();
+    let read = p.a.fleet_read(&p.top);
+    let ids = identities(&read);
+    assert!(
+        ids.contains(&held),
+        "The read at the anchor above the held run lists the question of a session that the \
+         dispatched anchor holds. This one doesn't: {read}"
+    );
+    assert!(ids.contains(&own), "{read}");
+    assert!(unread(&read).is_empty(), "{read}");
+    // What a held run costs: for a run whose copy is here, the one listing
+    // that checks the copy names the children under it too. For any other,
+    // one listing of its children beside those of its decisions.
+    let of = |home: &Home, run: &str| {
+        let root = format!("{}/{run}/", prefix_of(&p.s3, home, run));
+        let asked = p.s3.requests().into_iter().filter_map(|r| r.list_prefix);
+        let mut parts: Vec<String> = asked
+            .filter_map(|l| Some(l.strip_prefix(&root)?.to_string()))
+            .collect();
+        parts.sort();
+        parts
+    };
+    assert_eq!(of(&p.a, "boss"), [""]);
+    assert_eq!(
+        of(&p.b, "lane"),
+        [
+            "ctx/koto/aimed/",
+            "ctx/koto/copies/",
+            "ctx/koto/decisions/",
+            "ctx/koto/dispatched/",
+            "ctx/koto/packs/"
+        ]
+    );
+}
+
+#[test]
+fn below_a_held_run_in_one_home_each_question_is_listed_once() {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Home::new(&s3, "machine-a");
+    let top = a.anchor("top", &[]);
+    a.held("boss", &top);
+    let mid = a.child_of("mid", "boss", &a, &s3);
+    a.held("lane", &mid);
+    let mut asked = vec![
+        a.ask("boss", "boss-q", "person:owner"),
+        a.ask(&mid, "mid-q", "person:owner"),
+        a.ask("lane", "lane-q", "person:owner"),
+    ];
+    let read = a.fleet_read(&top);
+    let mut listed = identities(&read);
+    asked.sort();
+    listed.sort();
+    assert_eq!(listed, asked, "{read}");
+    assert!(unread(&read).is_empty(), "{read}");
+}
+
+#[test]
 fn a_sibling_root_does_not_list_the_childs_question() {
     let p = pair();
     p.b.ask(&p.child, "which-way", "person:owner");

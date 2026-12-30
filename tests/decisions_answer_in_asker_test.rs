@@ -275,15 +275,7 @@ impl Env {
     /// The owner answers `ask` by typing [`REPLY`] in harness session
     /// `harness`; `digest` is of the reply the command claims.
     fn by_typing(&self, harness: &str, ask: &Ask, digest: &str) -> Out {
-        let (_, labels) = fx::shown(&fx::lines("accepted"), 1);
-        let asking = format!("Waiting on you: {}. {}?", ask.header, labels.join(" or "));
-        let record = [
-            turn(harness, 1, "the brief"),
-            said(harness, &asking),
-            turn(harness, 2, REPLY),
-        ];
-        let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
-        fx::install(harness, &record.concat());
+        fx::install(harness, &typed_record(harness, ask, TERMINAL));
         self.cite_reply(harness, ask, digest)
     }
 
@@ -419,15 +411,35 @@ impl Env {
     }
 }
 
-/// A turn a person typed, as the harness records it.
-fn turn(harness: &str, index: u64, text: &str) -> Value {
+/// The prompt source the harness records for a message typed in a terminal.
+const TERMINAL: &str = "typed";
+/// The one it records for a message that came through a program.
+const HOSTED: &str = "sdk";
+
+/// The record of harness session `harness` in which the owner types
+/// [`REPLY`] to `ask`, their messages from the prompt source `source`.
+fn typed_record(harness: &str, ask: &Ask, source: &str) -> String {
+    let (_, labels) = fx::shown(&fx::lines("accepted"), 1);
+    let asking = format!("Waiting on you: {}. {}?", ask.header, labels.join(" or "));
+    let record = [
+        turn(harness, 1, "the brief", source),
+        said(harness, &asking),
+        turn(harness, 2, REPLY, source),
+    ];
+    let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
+    record.concat()
+}
+
+/// A turn a person typed, as the harness records it when the message came
+/// from the prompt source `source`.
+fn turn(harness: &str, index: u64, text: &str, source: &str) -> Value {
     json!({
         "type": "user", "isSidechain": false, "sessionId": harness,
         "promptId": format!("P{index}"), "turnPromptId": format!("P{index}"),
         "turnPosition": {"promptIndex": index, "turnIndex": index},
         "timestamp": fx::now(),
         "message": {"role": "user", "content": text},
-        "turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": "typed",
+        "turnOrigin": "human", "origin": {"kind": "human"}, "promptSource": source,
     })
 }
 
@@ -523,6 +535,37 @@ fn a_typed_answer_in_the_asking_anchor_is_recorded_and_closes_the_question() {
     assert_eq!(env.waiting_on_the_owner(), 1);
     let out = env.by_typing(&fx::harness(), &ask, &digest(REPLY));
     assert_recorded_in_the_asker(&env, &ask, &out);
+}
+
+/// `out` recorded the owner's answer to `ask` as given in a session a
+/// program hosts, and nothing in it says a terminal.
+fn assert_recorded_as_hosted(env: &Env, ask: &Ask, out: &Out) {
+    assert_recorded_in_the_asker(env, ask, out);
+    let surface = &out.json()["decision"]["decider"]["surface"];
+    assert_eq!(surface, "hosted", "{}", out.all());
+    assert!(!out.all().contains("terminal"), "{}", out.all());
+}
+
+#[test]
+fn a_prompt_answer_in_the_asking_anchor_of_a_hosted_session_is_stored_as_hosted() {
+    let env = Env::new();
+    let ask = env.raise(&env.anchor(None), OWNER);
+    let me = fx::harness();
+    let card = fx::render(&fx::lines("accepted"), &me, &[&ask.header]);
+    let before = turn(&me, 1, "the brief", HOSTED);
+    fx::install(&me, &format!("{before}\n{card}"));
+    let out = env.cite_prompt(&me, &ask);
+    assert_recorded_as_hosted(&env, &ask, &out);
+}
+
+#[test]
+fn a_typed_answer_in_the_asking_anchor_of_a_hosted_session_is_stored_as_hosted() {
+    let env = Env::new();
+    let ask = env.raise(&env.anchor(None), OWNER);
+    let me = fx::harness();
+    fx::install(&me, &typed_record(&me, &ask, HOSTED));
+    let out = env.cite_reply(&me, &ask, &digest(REPLY));
+    assert_recorded_as_hosted(&env, &ask, &out);
 }
 
 #[test]
