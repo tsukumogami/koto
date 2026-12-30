@@ -16,7 +16,7 @@ mod fleet_home;
 #[path = "support/koto_command.rs"]
 mod koto_command;
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -1026,6 +1026,21 @@ fn a_supersede_that_cannot_read_a_late_found_session_writes_nothing_into_it() {
     assert!(error.contains("session id couldn't be read"), "{error}");
 }
 
+/// A key only the test writes, to end a [`FakeS3::gather`] by hand.
+const RELEASE: &str = "release";
+
+/// Write [`RELEASE`] by a request, since a gather counts only those.
+fn release(s3: &FakeS3) {
+    let endpoint = s3.endpoint();
+    let (host, id) = endpoint["http://".len()..].split_once('/').unwrap();
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    let put = format!("PUT /{id}/{}/{RELEASE} HTTP/1.1\r\n", s3.bucket());
+    write!(stream, "{put}Content-Length: 0\r\n\r\n").unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+}
+
 /// The successor can be there at the second look although this run wrote the
 /// fence: while it still waits for the fence's answer, another home runs the
 /// same command and creates the session that fence names. Both succeed.
@@ -1037,7 +1052,8 @@ fn a_supersede_that_finds_its_successor_late_goes_on() {
     let ws = workspace_prefix(&p.b.ws);
     let plain = format!("{ws}/plain/koto-plain.state.jsonl");
     let unfenced = p.s3.object(&plain).unwrap();
-    p.s3.hold("PUT", &plain, Duration::from_secs(8));
+    // The fence's answer waits until the other home is through.
+    p.s3.gather("PUT", &[plain.clone(), RELEASE.to_string()]);
     let mut first =
         p.b.command_env(&[("KOTO_ANCHOR", &p.child)], &supersede(&template))
             .stdout(Stdio::piped())
@@ -1054,6 +1070,7 @@ fn a_supersede_that_finds_its_successor_late_goes_on() {
     assert_ok(&out);
     assert_eq!(out.json()["outcome"], "unchanged", "{}", out.stdout);
     assert!(first.try_wait().unwrap().is_none(), "the first was over");
+    release(&p.s3);
 
     let o = first.wait_with_output().unwrap();
     let stderr = String::from_utf8(o.stderr).unwrap();
