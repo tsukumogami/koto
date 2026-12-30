@@ -1353,14 +1353,15 @@ without the harness variable has no driver, and the sidecar is a file the user c
 
 **Reading the record.** Lines are read with a 16 MiB cap on each and 1 GiB in all, and a record
 past either fails `shape`, so a huge line can't exhaust memory. Only lines containing the quoted
-call id are parsed. The whole record is scanned: the call and its result must each appear on
+call id are checked. The whole record is scanned: the call and its result must each appear on
 exactly one line, the result after the call, or the record is ambiguous and fails `shape`. Both
 lines must carry `isSidechain: false`; a side conversation's call or result fails `sidechain`,
 since a subagent's prompt isn't the session's own. The call's `timestamp` must be no earlier than
 the question's `time`: a prompt opened before the question existed can't have shown it, and that
 fails `time`.
 
-**What koto reads.** `prompt::FIELDS_READ` lists every path koto reads from a record: from the
+**What koto reads.** `prompt::FIELDS_READ` lists every path the checks read from a record; the
+label under "Where the card was shown" below is no check and isn't in it. The list holds, from the
 call, `isSidechain`, `timestamp`, the tool name, the call id, and each question's `question`,
 `header` and option `label`; from the result, `isSidechain`, the tool-use id, `is_error`,
 `toolUseResult.answers`, the optional `toolUseResult.annotations`' `unanswered` and
