@@ -793,10 +793,12 @@ pub struct NameListing { pub names: Vec<String>, pub complete: bool }
 pub struct LinkRecord { pub v: u32, pub peer: String,
     pub peer_session_id: Option<String>, pub at: Option<String> }  // a held-by link body
 pub struct FinishedRecord { pub name: String, pub session_id: String,
-    pub state: String, pub finished_at: String }  // the fields this read uses
+    pub state: String, pub state_title: Option<String>,
+    pub finished_at: String }       // the fields this read uses
 pub struct PathTemplate { pub initial_state: String,
     pub states: BTreeMap<String, PathState> }
-pub struct PathState { pub terminal: bool, pub failure: bool,
+pub struct PathState { pub title: Option<String>,
+    pub terminal: bool, pub failure: bool,
     pub targets: Vec<String> }      // transitions[].target, in template order
 pub struct StateChange { pub kind: MoveKind, pub from: Option<String>,
     pub to: String, pub at: String }

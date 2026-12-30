@@ -418,8 +418,9 @@ fn utc_minute(t: SystemTime) -> String {
 /// Three changes and a version: the top-level `status` becomes `killed`, the
 /// `summary` gains ` · no activity since <YYYY-MM-DD HH:MM UTC>`, the `koto`
 /// block gains `staleSince` (the last write in epoch milliseconds), and
-/// `koto.contractVersion` becomes [`CONTRACT_VERSION`], since the entry now
-/// carries a version-6 field whatever version wrote the rest. Everything else
+/// `koto.contractVersion` becomes at least [`CONTRACT_VERSION`], since the entry
+/// now carries a version-6 field whatever version wrote the rest; an entry that
+/// carries a later version's fields keeps its own. Everything else
 /// is kept, `koto.status` included: koto's last classification of the
 /// session's log still stands, as the log hasn't changed.
 ///
@@ -454,7 +455,10 @@ pub fn reconciled(entry: &Value, last_write: SystemTime) -> Value {
     );
     if let Some(koto) = object.get_mut("koto").and_then(Value::as_object_mut) {
         koto.insert("staleSince".to_string(), Value::from(millis(last_write)));
-        koto.insert("contractVersion".to_string(), Value::from(CONTRACT_VERSION));
+        // An entry that carries a later version's fields keeps its version.
+        let written = koto.get("contractVersion").and_then(Value::as_u64);
+        let version = written.unwrap_or(0).max(u64::from(CONTRACT_VERSION));
+        koto.insert("contractVersion".to_string(), Value::from(version));
     }
     value
 }

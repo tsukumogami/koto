@@ -1,0 +1,81 @@
+{
+  "id": "koto-<id>",
+  "name": "Collect the numbers.",
+  "workflowName": "Collect the numbers.",
+  "summary": "koto · report · check_totals",
+  "status": "running",
+  "startTime": 0,
+  "phases": [
+    {
+      "title": "Collect",
+      "detail": "evidence: go"
+    },
+    {
+      "title": "Check totals",
+      "detail": "in progress"
+    },
+    {
+      "title": "Finished"
+    }
+  ],
+  "workflowProgress": [
+    {
+      "type": "workflow_phase",
+      "index": 1,
+      "title": "Collect"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 1,
+      "label": "Collect",
+      "phaseIndex": 1,
+      "phaseTitle": "Collect",
+      "state": "done",
+      "promptPreview": "Collect the numbers.",
+      "resultPreview": "evidence: go"
+    },
+    {
+      "type": "workflow_phase",
+      "index": 2,
+      "title": "Check totals"
+    },
+    {
+      "type": "workflow_agent",
+      "index": 2,
+      "label": "Check totals",
+      "phaseIndex": 2,
+      "phaseTitle": "Check totals",
+      "state": "progress",
+      "promptPreview": "Check them."
+    },
+    {
+      "type": "workflow_phase",
+      "index": 3,
+      "title": "Finished"
+    }
+  ],
+  "koto": {
+    "sessionId": "<id>",
+    "workflow": "report",
+    "currentState": "check_totals",
+    "contractVersion": 6,
+    "status": "running",
+    "holdings": {
+      "keyCount": 2,
+      "totalBytes": 0,
+      "keys": [
+        {
+          "key": "koto/links/held-by/anchor-h1",
+          "size": 0
+        },
+        {
+          "key": "workflows/publish-location",
+          "size": 0
+        }
+      ],
+      "keysTruncated": false,
+      "anchor": "<root>/work",
+      "store": "local"
+    }
+  }
+}

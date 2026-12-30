@@ -419,8 +419,9 @@ pub struct Found {
 /// harness session `observed` at `now`, against the record under `root`,
 /// and return the turn's time and typed text. `recorded` is the harness
 /// session koto last recorded driving the answering koto session, when it
-/// holds one; `identity` is the question's and `asked` is when it was
-/// raised.
+/// holds one. For an answer in the anchor that asked it is `None`, and the
+/// caller checks the anchor's log instead. `identity` is the question's and
+/// `asked` is when it was raised.
 #[allow(clippy::too_many_arguments)]
 pub fn verify(
     root: Option<&Path>,

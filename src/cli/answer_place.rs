@@ -22,9 +22,11 @@ use crate::decisions::decider::Observed;
 use crate::decisions::place::Doubt;
 use crate::decisions::place_read::{look_up, Course, Followed, Found, Outcome, Unread};
 use crate::decisions::{codes, is_decision_id, DecisionError};
+use crate::engine::persistence::read_header;
 use crate::home_id::{self, HomeId};
 use crate::session::cloud::CloudBackend;
 use crate::session::remote_feed::FailureClass;
+use crate::session::state_file_name;
 
 /// How long after the command started a refusal has to be out at the latest.
 const LIMIT: Duration = Duration::from_secs(6);
@@ -49,6 +51,11 @@ pub(super) fn refuse_if_elsewhere(command: &Command, started: Instant) {
         return;
     };
     if !is_a_persons(name, id, answer) {
+        return;
+    }
+    // Only an anchor takes an answer to its own question. A workflow session
+    // refuses one in every koto home, so there is nothing to look up.
+    if answer.in_session.as_deref() == Some(name) && is_a_workflow_session(name) {
         return;
     }
     // `--allow-store-mismatch` keeps a write on this host, where nothing says
@@ -86,9 +93,21 @@ fn is_a_persons(name: &str, id: &str, answer: &AnswerArgs) -> bool {
             .by
             .as_deref()
             .is_some_and(|by| by.starts_with("person:"))
-        && answer.in_session.as_deref() != Some(name)
         && is_decision_id(id)
         && crate::discover::validate_workflow_name(name).is_ok()
+}
+
+/// Whether the copy of `name` here says that it is a workflow session. False
+/// for an anchor, and when koto can't tell.
+fn is_a_workflow_session(name: &str) -> bool {
+    super::session::needed_store().is_ok_and(|(sessions, _)| says_workflow(&sessions, name))
+}
+
+/// [`is_a_workflow_session`] in the store kept at `sessions`. A kind this
+/// build doesn't know leaves it open.
+fn says_workflow(sessions: &Path, name: &str) -> bool {
+    let log = sessions.join(name).join(state_file_name(name));
+    read_header(&log).is_ok_and(|header| header.kind.is_none())
 }
 
 /// What a refusal says of this koto home's own id.
@@ -965,6 +984,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_header_that_says_so_is_a_workflow_sessions() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let says = |name: &str, header: &str| {
+            std::fs::create_dir(sessions.path().join(name)).unwrap();
+            let log = sessions.path().join(name).join(state_file_name(name));
+            std::fs::write(log, format!("{header}\n")).unwrap();
+            says_workflow(sessions.path(), name)
+        };
+        let header = |kind: &str| {
+            format!(
+                r#"{{"schema_version":1,"workflow":"s","template_hash":"h","created_at":"2026-01-01T00:00:00Z"{kind}}}"#
+            )
+        };
+        assert!(says("workflow", &header("")));
+        assert!(!says("anchor", &header(r#","kind":"anchor""#)));
+        assert!(!says("unknown", &header(r#","kind":"a-later-kind""#)));
+        assert!(!says("damaged", "{"));
+        assert!(!says_workflow(sessions.path(), "missing"));
+    }
+
+    #[test]
     fn only_a_persons_answer_is_checked() {
         let answer = |by: Option<&str>, outcome: &str, given_in: Option<&str>| AnswerArgs {
             by: by.map(str::to_string),
@@ -980,7 +1020,7 @@ mod tests {
         assert!(!checked(&answer(None, "answered", Some("t"))));
         assert!(!checked(&answer(None, "settled", Some("s"))));
         assert!(!checked(&answer(None, "withdrawn", Some("s"))));
-        assert!(!checked(&answer(person, "answered", Some("s"))));
+        assert!(checked(&answer(person, "answered", Some("s"))));
         for outcome in ["settled", "withdrawn"] {
             assert!(!checked(&answer(person, outcome, Some("t"))), "{outcome}");
         }

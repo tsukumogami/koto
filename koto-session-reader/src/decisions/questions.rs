@@ -957,8 +957,9 @@ fn person_in_effect_by<'i>(
 /// other kind, a session's answer, or a person answer that reads as a
 /// remote session's changes nothing.
 ///
-/// A program answer recorded in the raiser itself (its session id is the
-/// question's) went with the raiser, as the raiser's settles do, so no copy
+/// An answer recorded in the raiser itself (its session id is the
+/// question's), through a program or given in the anchor that asked, went
+/// with the raiser, as the raiser's settles do, so no copy
 /// of one that survives (an imported or hand-copied directory) stands for
 /// the gone question. One recorded in a session continuing the raiser has
 /// another session id and still counts.
@@ -977,7 +978,7 @@ pub fn gone_question_answer<'i>(
         return None;
     }
     person_in_effect_by(index, backend, session_id, id, |a| {
-        !(is_program_answer(a) && a.session.id == session_id)
+        a.session.id != session_id
     })
 }
 
@@ -1663,11 +1664,25 @@ mod tests {
         }
     }
 
-    /// A program answer to the gone raiser's need, held in `holder` with
+    /// [`program_answer`] given to a question prompt instead.
+    fn prompt_answer() -> DecisionBody {
+        let mut answer = program_answer();
+        let Decider::Person {
+            surface, program, ..
+        } = &mut answer.decider
+        else {
+            panic!("a person's answer");
+        };
+        *surface = "prompt".into();
+        *program = None;
+        answer.prompt = Some(a_prompt());
+        answer
+    }
+
+    /// `answer`, to the gone raiser's need, held in `holder` with
     /// session id `holder_id`, noted there, read with no raiser in the
     /// store: whether it stands for the gone question.
-    fn stands_for_gone(holder: &str, holder_id: &str) -> bool {
-        let mut answer = program_answer();
+    fn stands_for_gone(mut answer: DecisionBody, holder: &str, holder_id: &str) -> bool {
         answer.session.name = holder.to_string();
         answer.session.id = holder_id.to_string();
         let target = answer.target.clone().unwrap();
@@ -1690,15 +1705,27 @@ mod tests {
         // A copy of the raiser's own directory survives under its name: the
         // answer's session id is the question's, so it went with the raiser.
         assert!(!stands_for_gone(
+            program_answer(),
             "raiser",
             "ec7edc9b-977e-4de4-8350-4be248384024"
         ));
         // Recorded in a session continuing the raiser: another session id,
         // and it still stands.
         assert!(stands_for_gone(
+            program_answer(),
             "successor",
             "5b0f4c55-3c4e-4d5b-9b5e-6a3e0c7f9a21"
         ));
+    }
+
+    #[test]
+    fn a_prompt_answer_recorded_in_the_gone_raiser_does_not_stand_for_it() {
+        // Given in the anchor that asked: it went with the anchor.
+        let gone = "ec7edc9b-977e-4de4-8350-4be248384024";
+        assert!(!stands_for_gone(prompt_answer(), "raiser", gone));
+        // Given in any other session, it still stands.
+        let other = "5b0f4c55-3c4e-4d5b-9b5e-6a3e0c7f9a21";
+        assert!(stands_for_gone(prompt_answer(), "answerer", other));
     }
 
     #[test]

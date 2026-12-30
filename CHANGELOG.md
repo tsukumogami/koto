@@ -228,6 +228,19 @@ to `0.9.x`).
 
 ### Added
 
+- **A template can give a state a readable title
+  ([koto#1485](https://github.com/tsukumogami/koto/issues/1485)).** A state's
+  optional `title`, at most 60 characters, is shown beside the state's name
+  and never in its place. `koto status`, `koto session list --state` and
+  `--steps`, and `koto session workflows --json` carry it as `state_title`,
+  `null` for a state without one, and a removed session's finished record
+  keeps it. In Claude Code's `/workflows` screen the title replaces the words
+  koto makes from the state's name; such an entry is at contract version 7 and
+  names each phase's state and title in `koto.phaseStates`. Titles are for
+  display only: transitions, gates, evidence and commands use the state's
+  name. A session already open keeps the template it was opened with and shows
+  none. koto 0.65.0 and earlier refuse a template with `title`. koto's own
+  templates don't use it yet.
 - **The change file says when a question changed
   ([koto#1310](https://github.com/tsukumogami/koto/issues/1310)).** After a
   question is raised, answered, withdrawn, settled, passed on or copied to
@@ -1061,6 +1074,32 @@ to `0.9.x`).
 
 ### Fixed
 
+- **A person's answer can be recorded in the anchor that asked
+  ([koto#1282](https://github.com/tsukumogami/koto/issues/1282)).** An agent
+  session that drives no workflow asks a person in its anchor, and the person
+  answers in the same conversation. `koto decisions answer <anchor> <id> --in
+  <anchor> --by person:<handle>` refused that answer, so the question stayed
+  open. It now takes one given with `--prompt` or `--typed`, and only from the
+  conversation the anchor was opened for: evidence from another agent session
+  is refused with `prompt_unverified`. When the anchor's log doesn't say whose
+  it is, the answer is refused with `agent_session_unknown`. Under the cloud
+  backend it goes through the same check of where the asking session runs as a person's
+  other answers. A session's own answer is still refused there, and so is every
+  `answered` answer whose `--in` names a workflow session that asked. When the
+  anchor is removed, its answer goes with it: a copy left elsewhere doesn't
+  stand for the question. The message that keeps a session for a person's answer
+  to its own question no longer says that the answer was entered through a
+  program, not even when it was. `koto decisions answer --help` says when `--in`
+  may name the asking session.
+- **`koto decisions answer` no longer reports a person's answer as recorded when it
+  won't count ([koto#1489](https://github.com/tsukumogami/koto/issues/1489)).** When
+  koto can't confirm on this machine that it checked a person's answer, it now
+  records nothing and exits 3 with `decision_write_failed` and the reason, where it
+  used to print `in-effect` with a warning on stderr. Once the cause is fixed, the
+  same answer can be given again; a typed reply has to be typed again if a later
+  turn has started or 15 minutes have passed. The output of a person's recorded
+  answer now has `settled_by` and `reading`, as an answer through a program already
+  had.
 - **An unfinished last line no longer stops every later write to a session
   ([koto#1368](https://github.com/tsukumogami/koto/issues/1368)).** A koto
   that was killed, or ran out of room, while it wrote an event could leave

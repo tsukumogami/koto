@@ -624,6 +624,37 @@ fn the_hint_join_never_replaces_the_name_match() {
     ));
 }
 
+// ===== whose an anchor is =====
+
+/// A line that can't be read counts only when no other line names the agent
+/// session.
+#[test]
+fn an_anchors_log_says_which_agent_sessions_it_was_opened_for() {
+    let (_tmp, b) = backend();
+    let anchor = open_with(&b, req("one", Source::Startup)).anchor;
+    let read = |harness: &str| opened_for(&b, &anchor, harness);
+    assert_eq!(read("one"), OpenedFor::It);
+    assert_eq!(read("two"), OpenedFor::Others);
+    assert_eq!(read("on"), OpenedFor::Others);
+
+    let log = state_path(&b, &anchor);
+    let whole = std::fs::read_to_string(&log).unwrap();
+    let (header, events) = whole.split_once('\n').unwrap();
+    for damaged in [
+        format!("{header}\n{{\"seq\":\n{events}"),
+        format!("{whole}{{\"seq\":\n"),
+    ] {
+        std::fs::write(&log, damaged).unwrap();
+        assert_eq!(read("one"), OpenedFor::It);
+        assert_eq!(read("two"), OpenedFor::Unknown);
+    }
+    // The header alone names nobody, whatever it says.
+    std::fs::write(&log, format!("{header}\n")).unwrap();
+    assert_eq!(read("one"), OpenedFor::Unknown);
+    std::fs::remove_file(&log).unwrap();
+    assert_eq!(read("one"), OpenedFor::Unknown);
+}
+
 // ===== /clear =====
 
 fn token(start: u64) -> String {

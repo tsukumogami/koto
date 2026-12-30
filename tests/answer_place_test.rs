@@ -304,11 +304,20 @@ impl Host {
 
     /// The owner answers `ask` here in `way`, with koto's own `flags`.
     fn answer_with(&self, ask: &Ask, way: Way, flags: &[&str]) -> Out {
+        self.answer_in(&self.answerer(), ask, way, flags)
+    }
+
+    /// [`Host::answer_with`], given in the session `answerer`.
+    fn answer_in(&self, answerer: &str, ask: &Ask, way: Way, flags: &[&str]) -> Out {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        // Each answer has a harness session of its own.
-        let harness = format!("{}-{n}", fx::harness());
-        let answerer = self.answerer();
+        // Each answer has a harness session of its own, but for one given in
+        // the anchor that asked, which is that harness session's.
+        let harness = if answerer == ask.session {
+            fx::harness()
+        } else {
+            format!("{}-{n}", fx::harness())
+        };
         let lines = fx::lines("accepted");
         let (_, labels) = fx::shown(&lines, 1);
         let reply = format!("{}, please", labels[0]);
@@ -320,7 +329,7 @@ impl Host {
             Way::Program => args.extend(["--program", "owner-app", "--option", "yes"]),
             Way::Prompt => {
                 fx::install(&harness, &fx::render(&lines, &harness, &[&ask.header]));
-                args.extend(["--in", &answerer, "--prompt", &prompt]);
+                args.extend(["--in", answerer, "--prompt", &prompt]);
             }
             Way::Typed | Way::Stated => {
                 let asking = format!(
@@ -337,7 +346,7 @@ impl Host {
                 }
                 let record: Vec<String> = record.iter().map(|l| format!("{l}\n")).collect();
                 fx::install(&harness, &record.concat());
-                args.extend(["--in", &answerer, "--typed", &typed, "--digest", &digest]);
+                args.extend(["--in", answerer, "--typed", &typed, "--digest", &digest]);
                 args.extend(["--option", &labels[0]]);
             }
         }
@@ -363,8 +372,23 @@ impl Host {
     /// The answer is refused, and nothing changes here or in the store. The
     /// refusal says nothing of a push the session may owe.
     fn refuses(&self, s3: &FakeS3, ask: &Ask, way: Way, flags: &[&str]) -> (Option<i32>, Value) {
+        self.refuses_with(s3, way, flags, || self.answer_with(ask, way, flags))
+    }
+
+    /// [`Host::refuses`], for an answer given in the session that asked.
+    fn refuses_in_the_asker(&self, s3: &FakeS3, ask: &Ask, way: Way) -> (Option<i32>, Value) {
+        self.refuses_with(s3, way, &[], || self.answer_in(&ask.session, ask, way, &[]))
+    }
+
+    fn refuses_with(
+        &self,
+        s3: &FakeS3,
+        way: Way,
+        flags: &[&str],
+        answer: impl FnOnce() -> Out,
+    ) -> (Option<i32>, Value) {
         let before = self.everything(s3);
-        let out = self.answer_with(ask, way, flags);
+        let out = answer();
         assert_ne!(out.code, Some(0), "{way:?} {flags:?}: {}", out.stdout);
         let after = self.everything(s3);
         let mut names: Vec<_> = before.keys().chain(after.keys()).collect();
@@ -1309,6 +1333,98 @@ fn a_resumed_agent_session_runs_where_it_was_resumed() {
     for (ask, way) in second.iter().zip(WAYS) {
         a.records(ask, way);
     }
+}
+
+/// The ways that name the session an answer is given in.
+const GIVEN_IN: [Way; 2] = [Way::Prompt, Way::Typed];
+
+/// An agent session's anchor on `a` with a question open for each way in
+/// [`GIVEN_IN`], and `b` works on the same sessions with a copy of it.
+fn asking_anchor() -> (Scene, String) {
+    let s3 = FakeS3::start(BUCKET);
+    let a = Host::new(&s3, "a");
+    let b = a.beside(&s3, "b");
+    for host in [&a, &b] {
+        host.init(&host.answerer());
+    }
+    let anchor = a.open_anchor(&fx::harness(), "startup");
+    let asks = GIVEN_IN.map(|way| a.raise_in(&anchor, way)).into();
+    b.take(&anchor);
+    let scene = Scene {
+        _records: fx::Records::new(),
+        s3,
+        a,
+        b,
+        asks,
+    };
+    (scene, anchor)
+}
+
+/// An answer given in the anchor that asked is recorded in the home where
+/// the agent session runs.
+#[test]
+fn an_answer_in_the_asking_anchor_is_recorded_where_it_runs() {
+    let (s, anchor) = asking_anchor();
+    s.a.take(&anchor);
+    assert_eq!(s.a.open_anchor(&fx::harness(), "resume"), anchor);
+    for (ask, way) in s.asks.iter().zip(GIVEN_IN) {
+        let out = s.a.answer_in(&anchor, ask, way, &[]);
+        assert_eq!(out.code, Some(0), "{way:?}\n{}\n{}", out.stdout, out.stderr);
+        assert_eq!(out.json()["session"], anchor.as_str(), "{way:?}");
+    }
+}
+
+/// A home that only holds a copy of the anchor that asked records no answer
+/// in it.
+#[test]
+fn an_answer_in_a_copy_of_the_asking_anchor_is_refused_and_writes_nothing() {
+    let (s, anchor) = asking_anchor();
+    for (ask, way) in s.asks.iter().zip(GIVEN_IN) {
+        let (code, refusal) = s.b.refuses_in_the_asker(&s.s3, ask, way);
+        assert_eq!(refusal["code"], "session_elsewhere", "{way:?}: {refusal}");
+        assert_eq!(code, Some(2), "{refusal}");
+        assert_eq!(refusal["session"], anchor.as_str(), "{refusal}");
+        assert_eq!(refusal["machine"], "a", "{refusal}");
+    }
+}
+
+/// When koto can't read where the anchor that asked runs, it records no
+/// answer in it, on the anchor's own machine either.
+#[test]
+fn an_answer_in_the_asking_anchor_is_refused_while_its_place_cant_be_read() {
+    let (s, anchor) = asking_anchor();
+    for (status, reason) in [(403, "denied"), (503, "throttled"), (500, "unreachable")] {
+        s.s3.fail_all(status);
+        for host in [&s.a, &s.b] {
+            for (ask, way) in s.asks.iter().zip(GIVEN_IN) {
+                let (code, refusal) = host.refuses_in_the_asker(&s.s3, ask, way);
+                let what = format!("{way:?}: {refusal}");
+                assert_eq!(refusal["code"], "session_place_unread", "{what}");
+                assert_eq!(code, Some(3), "{what}");
+                assert_eq!(refusal["session"], anchor.as_str(), "{what}");
+                assert_eq!(refusal["reason"], reason, "{what}");
+            }
+        }
+        s.s3.clear_faults();
+    }
+}
+
+/// A workflow session that asked takes no person's answer in any home, and
+/// nothing is looked up for it: the store turns every request away.
+#[test]
+fn an_answer_in_the_asking_workflow_session_is_refused_without_a_lookup() {
+    let s = scene();
+    s.s3.fail_all(500);
+    for host in [&s.a, &s.b] {
+        for (ask, way) in s.asks.iter().zip(GIVEN_IN) {
+            let out = host.answer_in(RAISER, ask, way, &[]);
+            let refusal = out.json();
+            assert_eq!(refusal["code"], "invalid_decision", "{way:?}: {refusal}");
+            assert_eq!(refusal["field"], "in", "{refusal}");
+            assert_eq!(out.code, Some(2), "{refusal}");
+        }
+    }
+    s.s3.clear_faults();
 }
 
 const CHILD: &str = r#"---

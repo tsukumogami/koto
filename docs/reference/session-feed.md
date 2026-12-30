@@ -3965,15 +3965,44 @@ don't apply. Every string the screen draws that comes from the template or
 the event log (`summary`, `workflowName`, phase `title` and `detail`, step
 `label` and `phaseTitle`, the step's `error`, `promptPreview` and
 `resultPreview`) passes the shared sanitizer, so control and bidi characters
-appear as visible `\u{XXXX}` escapes. A gate name, and the state name in a
+appear as visible `\u{XXXX}` escapes. So do both strings of a
+`koto.phaseStates` entry. A gate name, and the state name in a
 failed step's `error`, is cut at 128 characters with the cut marker. A gate's captured output never reaches the
 file. `koto.workflow` and `koto.currentState` are the exception: they are
 written unescaped, as the session records them. Claude Code 2.1.314 doesn't
 draw them, but a reader of the file must treat them as untrusted text.
 
+### State titles
+
+A template can give a state a readable `title`. A phase whose state has one
+shows it as the phase's `title`, and as the step's `label` and `phaseTitle`,
+where koto otherwise shows words made from the state's name.
+
+An entry whose template titles at least one listed state is written at
+contract version 7 and carries `koto.phaseStates`: one `{state, stateTitle}`
+object for each of `phases`, in the same order. `state` is the state's name as
+transitions and commands use it. `stateTitle` is the template's title, or
+`null` when it gives none, and the phase's `title` is then koto's own wording.
+An entry whose template titles none of them has no `phaseStates` and stays at
+version 6, with the content it had before titles existed.
+
+```json
+"phases": [
+  {"title": "Collect the month's numbers", "detail": "..."},
+  {"title": "Check totals", "detail": "..."}
+],
+"koto": {
+  "contractVersion": 7,
+  "phaseStates": [
+    {"state": "collect", "stateTitle": "Collect the month's numbers"},
+    {"state": "check_totals", "stateTitle": null}
+  ]
+}
+```
+
 ### Retention and stale entries
 
-Contract version 6 (the current version, `koto.contractVersion: 6`) adds
+Contract version 6 (the version of every entry without state titles) adds
 what koto writes into an entry it didn't project. Every write into a
 `/workflows` directory ends with a sweep of that directory, which keeps at
 most 10 koto entries (oldest `startTime` first among finished ones; live
@@ -4005,8 +4034,11 @@ fields and leaves every other field as it was:
 - **`koto.staleSince`** is the last write in epoch milliseconds. koto's
   projection never writes it, so its presence marks a reconciled entry.
 
-`koto.contractVersion` is set to 6 on the rewrite, whatever version wrote the
-rest of the entry, since the entry now carries a version-6 field.
+`koto.contractVersion` is raised to 6 on the rewrite when an older version
+wrote the rest of the entry, since the entry now carries a version-6 field. An
+entry at version 7 stays at 7. koto 0.65.0 and earlier set 6 on every entry
+they rewrite and leave `phaseStates` in place, so look for the field rather
+than the version.
 `koto.status` keeps koto's last classification of the session (`running` or
 `blocked`): the session's log hasn't changed. A reconciled entry is finished
 from then on, so the bound removes it in `startTime` order like any other.

@@ -34,6 +34,10 @@ pub struct Transition {
     pub from: Option<String>,
     /// The state entered.
     pub to: String,
+    /// The title the workflow's template gives `to`; null when it gives
+    /// none, has no such state or can't be read. [`transitions`] sees only
+    /// the log and leaves it null.
+    pub state_title: Option<String>,
     /// The event's `timestamp`, byte for byte as the log holds it.
     pub at: String,
     pub kind: MoveKind,
@@ -94,6 +98,7 @@ pub fn transitions(events: &[Event]) -> Vec<Transition> {
             Some(Transition {
                 from,
                 to,
+                state_title: None,
                 at: event.timestamp.clone(),
                 kind,
             })
