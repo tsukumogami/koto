@@ -1099,3 +1099,28 @@ fn a_look_whose_listing_is_cut_off_is_an_error() {
     });
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A session's log is fetched after the listing that names it. When it's
+/// removed between the two it isn't there, and when the fetch fails it
+/// couldn't be read.
+#[test]
+fn a_log_that_is_listed_can_be_gone_or_unreadable_when_it_is_fetched() {
+    let read = |set_up: fn(&Elsewhere, &str)| {
+        let far = Elsewhere::new();
+        let key = far.state_key("anchor-far");
+        set_up(&far, &key);
+        let found = far.read().map(|seen| seen.is_some());
+        assert_ne!(far.gets(&key), 0, "the log was never fetched: {found:?}");
+        (found, key)
+    };
+
+    let (gone, _) = read(|far, key| far.s3.remove_after("LIST", key, key));
+    assert_eq!(gone, Ok(false), "removed after the listing");
+
+    let (failed, key) = read(|far, key| far.s3.fail("GET", key, 500));
+    let why = format!("reading {key} from the bucket failed: ");
+    assert!(
+        matches!(&failed, Err(e) if e.starts_with(&why)),
+        "the fetch failed: {failed:?}"
+    );
+}

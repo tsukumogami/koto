@@ -1066,7 +1066,9 @@ fn get<B: FleetBucket>(bucket: &B, key: &str, max: usize) -> Result<Option<Vec<u
         .map_err(|e| format!("reading {key} from the bucket failed: {e}"))
 }
 
-/// Whether the bucket holds an object at exactly `key`, from one listing.
+/// Whether the bucket holds an object at exactly `key`, from one listing. A
+/// listing that ends before its last page isn't noticed here and can read as
+/// "not there"; [`is_there`] makes it an error.
 fn is_listed<B: FleetBucket + ?Sized>(bucket: &B, key: &str) -> Result<bool, String> {
     let listed = bucket
         .fleet_list_within(key, REQUEST_WAIT)
