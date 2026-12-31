@@ -132,9 +132,9 @@ impl Deadlines {
     /// counted from the walk's start: half of what the listing left of the
     /// caller's deadline, which leaves the other half to answer in, naming
     /// the raisers it didn't look for, before the command's own deadline
-    /// ends the read with nothing. A session read under way is waited for, four
-    /// requests of 3 s at most, so when the bucket stalls in one, only a
-    /// deadline of about 120 s or more leaves enough for it. `None`
+    /// ends the read with nothing. A session read under way is waited for, five
+    /// requests of 3 s at most, so when the bucket is that slow for each, only
+    /// a deadline of about 150 s or more leaves enough for it. `None`
     /// under [`DEADLINES`], when no caller asked for more.
     fn lookups(&self) -> Option<Duration> {
         (self.listing > DEADLINES.listing).then(|| self.listing + self.listing / 8)

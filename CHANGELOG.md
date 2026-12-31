@@ -1465,6 +1465,16 @@ to `0.9.x`).
   missing object. koto now looks for each with a listing, and fetches only a
   close marker that is there. A listing that fails is a failed read, not an
   open anchor.
+- **koto no longer waits a second or more for each session it looks for in the
+  bucket and doesn't find
+  ([koto#1308](https://github.com/tsukumogami/koto/issues/1308)).** Under the
+  cloud backend, commands that follow a question up the session tree, such as
+  `koto decisions open`, looked for a session by fetching its log. The S3
+  client waits a second before it asks again for a missing object, so each
+  session that is gone cost at least that. koto now looks with a listing, and
+  fetches a log only when it needs one that is there. A listing that fails or
+  ends early is a failed read, not a session that isn't there. A session that
+  is read from the bucket costs one more request than before.
 - **A session outside the tree costs `koto decisions open` no request to the
   bucket ([koto#1259](https://github.com/tsukumogami/koto/issues/1259)).**
   Under the cloud backend, a read with `--person` and `--at` listed the bucket
