@@ -970,3 +970,132 @@ fn an_anchor_elsewhere_is_unreadable_when_a_close_listing_fails() {
         );
     }
 }
+
+/// One of the looks for an object that is often absent: the key it asks
+/// about, and whether it took the object as being there.
+struct Look {
+    what: &'static str,
+    key: String,
+    found: fn(&Elsewhere) -> Result<bool, String>,
+}
+
+const OWN: &str = crate::session::cloud::test_support::PREFIX;
+
+/// The looks, with everything they pass on the way there in place and the
+/// object itself absent.
+fn looks(far: &Elsewhere) -> Vec<Look> {
+    far.s3.remove(&far.state_key("anchor-far"));
+    let named_by = continues_bucket::pointer_key(PREFIX, "anchor-far", PREFIX, "next");
+    far.s3.put(&named_by, b"{}");
+    vec![
+        Look {
+            what: "a session's log",
+            key: far.state_key("anchor-far"),
+            found: |far| Ok(far.read()?.is_some()),
+        },
+        Look {
+            what: "a session by its name",
+            key: format!("{OWN}/gone/{}", state_file_name("gone")),
+            found: |far| {
+                let found = StoreReads::new(&far.backend).locate("gone", &[])?;
+                Ok(found == Some(Place::new(OWN, "gone")))
+            },
+        },
+        Look {
+            what: "a successor's relation",
+            key: format!(
+                "{PREFIX}/next/ctx/{}",
+                links::link_key(LinkKind::Continues, "anchor-far")
+            ),
+            found: |far| {
+                let next = StoreReads::new(&far.backend).successors(&far.anchor)?;
+                Ok(next == [p("next")])
+            },
+        },
+    ]
+}
+
+impl Elsewhere {
+    /// How many GETs of exactly `key` the bucket answered.
+    fn gets(&self, key: &str) -> usize {
+        let requests = self.s3.requests();
+        let of_key = |r: &&fake_s3::Request| r.method == "GET" && r.key == key;
+        requests
+            .iter()
+            .filter(|r| r.list_prefix.is_none())
+            .filter(of_key)
+            .count()
+    }
+}
+
+/// Every look that `wrong` has something to say about, one line each.
+fn wrong_looks(wrong: impl Fn(&Elsewhere, &Look) -> Option<String>) -> Vec<String> {
+    let far = Elsewhere::new();
+    looks(&far)
+        .iter()
+        .filter_map(|look| Some(format!("{}: {}", look.what, wrong(&far, look)?)))
+        .collect()
+}
+
+#[test]
+fn a_look_finds_an_object_that_is_there() {
+    let wrong = wrong_looks(|far, look| {
+        let body = match look.what {
+            "a session's log" => serde_json::json!({
+                "schema_version": 1, "workflow": "anchor-far", "template_hash": "x",
+                "created_at": "2026-12-01T00:00:00.000Z", "session_id": "sid-far",
+                "kind": "anchor",
+            })
+            .to_string(),
+            _ => "{}".to_string(),
+        };
+        far.s3.put(&look.key, format!("{body}\n").as_bytes());
+        let found = (look.found)(far);
+        (found != Ok(true)).then(|| format!("{found:?}"))
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The S3 client asks again for an absent object after a second, so an
+/// absent object is looked for in a listing and never fetched (koto#1308).
+/// A longer key that starts the same isn't the object.
+#[test]
+fn a_look_for_an_absent_object_fetches_nothing() {
+    let wrong = wrong_looks(|far, look| {
+        far.s3.put(&format!("{}.other", look.key), b"x");
+        let found = (look.found)(far);
+        let gets = far.gets(&look.key);
+        (found != Ok(false) || gets != 0).then(|| format!("{found:?} after {gets} GETs"))
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_look_whose_listing_fails_is_an_error() {
+    let wrong = wrong_looks(|far, look| {
+        far.s3.fail("LIST", &look.key, 500);
+        let found = (look.found)(far);
+        let why = format!("listing {} in the bucket failed: ", look.key);
+        let said = matches!(&found, Err(e) if e.starts_with(&why));
+        (!said).then(|| format!("{found:?}"))
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_look_whose_listing_is_cut_off_is_an_error() {
+    let wrong = wrong_looks(|far, look| {
+        // More than one page of longer keys, or there is nothing to cut.
+        for n in 0..=1000 {
+            far.s3.put(&format!("{}.{n:04}", look.key), b"x");
+        }
+        far.s3.end_listing(&look.key, true);
+        let found = (look.found)(far);
+        let why = format!(
+            "listing {} in the bucket failed: the listing ended before its last page",
+            look.key
+        );
+        (found != Err(why)).then(|| format!("{found:?}"))
+    });
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

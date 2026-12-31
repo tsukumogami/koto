@@ -761,6 +761,9 @@ impl<'a> StoreReads<'a> {
             place.name,
             state_file_name(&place.name)
         );
+        if !is_there(cloud, &state)? {
+            return Ok(None);
+        }
         let Some(log) = get(cloud, &state, MAX_STATE_BYTES)? else {
             return Ok(None);
         };
@@ -885,7 +888,7 @@ impl<'a> StoreReads<'a> {
                     p.name,
                     links::link_key(LinkKind::Continues, &pred.name)
                 );
-                if get(cloud, &relation, links::MAX_LINK_BODY_BYTES)?.is_some() {
+                if is_there(cloud, &relation)? {
                     out.push(Place::new(p.prefix, p.name));
                 }
             }
@@ -925,7 +928,7 @@ impl<'a> StoreReads<'a> {
             }
             go_on()?;
             let state = format!("{prefix}/{name}/{}", state_file_name(name));
-            if get(cloud, &state, 1)?.is_some() {
+            if is_there(cloud, &state)? {
                 return Ok(Some(Place::new(prefix, name)));
             }
         }
@@ -1067,6 +1070,16 @@ fn get<B: FleetBucket>(bucket: &B, key: &str, max: usize) -> Result<Option<Vec<u
 fn is_listed<B: FleetBucket + ?Sized>(bucket: &B, key: &str) -> Result<bool, String> {
     let listed = bucket
         .fleet_list_within(key, REQUEST_WAIT)
+        .map_err(|e| format!("listing {key} in the bucket failed: {e}"))?;
+    Ok(listed.iter().any(|l| l.key == key))
+}
+
+/// Whether the bucket holds an object at exactly `key`, asked for by listing
+/// it, as [`get_if_listed`] does and for the same reason. A listing that ends
+/// before its last page is an error too, never an object that isn't there.
+fn is_there(cloud: &crate::session::cloud::CloudBackend, key: &str) -> Result<bool, String> {
+    let listed = cloud
+        .list_whole_within(key, REQUEST_WAIT)
         .map_err(|e| format!("listing {key} in the bucket failed: {e}"))?;
     Ok(listed.iter().any(|l| l.key == key))
 }
