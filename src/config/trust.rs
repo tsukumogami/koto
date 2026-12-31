@@ -447,8 +447,9 @@ impl ProjectConfigState {
     }
 
     /// The stderr lines for this state: a note when the file was ignored,
-    /// and a warning per key a trusted file may not set. The decider's own
-    /// keys are left out; `merge_decider` warns about those.
+    /// and a warning per key a trusted file may not set. The `decider` and
+    /// `classifier` keys are left out: `merge_decider` and the parsers of
+    /// those tables warn about them.
     pub fn messages(&self) -> Vec<String> {
         let path = project_config_path();
         let mut out = Vec::new();
@@ -468,7 +469,9 @@ impl ProjectConfigState {
             )),
             _ => {}
         }
-        for key in self.dropped.iter().filter(|k| !k.starts_with("decider.")) {
+        let warned_elsewhere =
+            |key: &str| matches!(key.split('.').next(), Some("decider" | "classifier"));
+        for key in self.dropped.iter().filter(|k| !warned_elsewhere(k)) {
             out.push(format!(
                 "warning: project config: {key} is ignored in project config (set it in user \
                  config with `koto config set --user`{})",

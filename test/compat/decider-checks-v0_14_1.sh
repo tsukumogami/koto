@@ -10,10 +10,12 @@
 #
 # Session: the new build drives fixtures-decider-checks/decider-checks.md
 # against the loopback stub (decider_stub.py answering "fail" and reporting
-# 50 input and 2 output tokens), opted in at `auto`. The veto criterion
+# 50 input and 2 output tokens), on the setting `stable`. The stable criterion
 # blocks review, the check is overridden, and the session moves on to work, a
-# state with no decider check whose field the routing decider answers in
-# shadow, so its `decider_consulted` carries the answer's tokens and model. A
+# state with no decider check whose stable question is asked too. The stub
+# answers a boolean question with 0.5, under every threshold, so the answer is
+# recorded and the agent still decides, and its `decider_consulted` carries the
+# answer's tokens and model. A
 # second session, nv, points at an endpoint nothing listens on: the criterion
 # gets no verdict, so it falls back to the agent. Its gate is pending with the
 # criterion under output.awaiting and a decider_fallback event, and review
@@ -28,7 +30,7 @@
 # tallies.
 #
 # A third session, un, drives fixtures-decider-checks/decider-units.md: a
-# veto check in unit mode (`units: jsonl`, with `unit_document`,
+# stable check in unit mode (`units: jsonl`, with `unit_document`,
 # `unit_section`, and a criterion declaring `summary` and `rule_text`) over
 # two units, under its own home so its ledger stands apart. The stub fails
 # ac-1, and ac-2 is over `max_bytes`, so it falls back to the agent. The
@@ -258,11 +260,12 @@ ENDPOINT="http://127.0.0.1:$(cat "$SCRATCH/port")/v1/systemone"
 # decider settings or sessions-base override.
 koto_in() {
   (cd "$WORK_DIR" && env -u KOTO_DECIDER -u KOTO_DECIDER_API_KEY -u KOTO_DECIDER_ENDPOINT \
-    -u KOTO_SESSIONS_BASE HOME="$HOME_DIR" "$@")
+    -u KOTO_CLASSIFIER_STABILITY -u KOTO_SESSIONS_BASE HOME="$HOME_DIR" "$@")
 }
-# The new build, opted in at auto against the stub.
+# The new build on the setting stable, against the stub.
 new_koto() {
-  (cd "$WORK_DIR" && env -u KOTO_SESSIONS_BASE HOME="$HOME_DIR" KOTO_DECIDER=auto \
+  (cd "$WORK_DIR" && env -u KOTO_SESSIONS_BASE -u KOTO_DECIDER HOME="$HOME_DIR" \
+    KOTO_CLASSIFIER_STABILITY=stable \
     KOTO_DECIDER_API_KEY="$KEY" KOTO_DECIDER_ENDPOINT="$ENDPOINT" "$KOTO_NEW_BIN" "$@")
 }
 floor_koto() { koto_in "$KOTO_FLOOR_BIN" "$@"; }
@@ -280,7 +283,7 @@ new_next() {
 
 new_koto init wf --template "$WORK_DIR/decider-checks.md" >/dev/null 2>"$SCRATCH/init.err" \
   || fail "session: koto init failed: $(cat "$SCRATCH/init.err")"
-new_next "the veto criterion fails and blocks review" review
+new_next "the stable criterion fails and blocks review" review
 # A fixed harness session, so the override (a gate pass) has an
 # established decider.
 out="$(CLAUDE_CODE_SESSION_ID=0f0e0d0c-1111-4222-8333-444455556666 \
@@ -296,7 +299,8 @@ LOG_FILE="$(find "$HOME_DIR" "$WORK_DIR" -name 'koto-wf.state.jsonl' -type f | h
 # The no-verdict session: nothing listens on the discard port, so both
 # attempts fail to connect.
 nv_koto() {
-  (cd "$WORK_DIR" && env -u KOTO_SESSIONS_BASE HOME="$HOME_DIR" KOTO_DECIDER=auto \
+  (cd "$WORK_DIR" && env -u KOTO_SESSIONS_BASE -u KOTO_DECIDER HOME="$HOME_DIR" \
+    KOTO_CLASSIFIER_STABILITY=stable \
     KOTO_DECIDER_API_KEY="$KEY" KOTO_DECIDER_ENDPOINT="http://127.0.0.1:9/v1/systemone" \
     "$KOTO_NEW_BIN" "$@")
 }
@@ -329,9 +333,10 @@ in_dir() {
   local home="$1" work="$2"
   shift 2
   (cd "$work" && env -u KOTO_DECIDER -u KOTO_DECIDER_API_KEY -u KOTO_DECIDER_ENDPOINT \
-    -u KOTO_SESSIONS_BASE HOME="$home" "$@")
+    -u KOTO_CLASSIFIER_STABILITY -u KOTO_SESSIONS_BASE HOME="$home" "$@")
 }
-# stub_in HOME WORK BIN ARGS...: the same, opted in at auto against the stub.
+# stub_in HOME WORK BIN ARGS...: the same, opted in against the stub. The old
+# auto is what v0.14.1 knows, and the new build takes it for stable.
 stub_in() {
   local home="$1" work="$2"
   shift 2

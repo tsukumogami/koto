@@ -269,9 +269,9 @@ fn every_script_that_runs_koto_clears_its_settings_first() {
             wrong.push(format!("{path} is in EXEMPT but not in scope"));
         }
     }
-    // The seven scripts of test/compat alone make this many. Fewer means the
+    // The eight scripts of test/compat alone make this many. Fewer means the
     // search for scripts, or for the word koto, is broken.
-    assert!(checked >= 7, "only {checked} scripts were checked");
+    assert!(checked >= 8, "only {checked} scripts were checked");
     assert!(
         wrong.is_empty(),
         "these scripts can run koto with the caller's KOTO_HOME and KOTO_SESSION_* \
@@ -444,7 +444,9 @@ fn run_script(run: &Run, text: &str) -> Outcome {
     }
     let bash = system_tool("bash").expect("bash is installed");
     // The stand-in answers `version` as the release the script asks for, and
-    // refuses everything else, so a script ends soon after its first calls.
+    // refuses everything else, so a script ends soon after its first calls. A
+    // script that takes several releases (FLOOR_VERSIONS) gets 0.0.0 and ends
+    // at its version check, so only its `version` calls are seen here.
     let version = regex::Regex::new(r#"(?m)^FLOOR_VERSION="([0-9.]+)""#)
         .unwrap()
         .captures(text)

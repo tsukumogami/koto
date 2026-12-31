@@ -1,7 +1,7 @@
 ---
 name: compat-decider-units
 version: "1.0"
-description: A unit-mode veto decider check the compat job fails on one unit, hands one unit to the agent, delivers the rule for, overrides, and leaves behind.
+description: A unit-mode stable decider check the compat job fails on one unit, hands one unit to the agent, delivers the rule for, overrides, and leaves behind.
 initial_state: review
 variables:
   WORK_NOTE:
@@ -25,7 +25,7 @@ states:
             pass: "It names one observable outcome a tester can check."
             fail: "It needs judgment, or names no observable outcome."
             escape: "It isn't an acceptance criterion."
-            mode: veto
+            stability: stable
             summary: "State one observable outcome per criterion."
             rule_text: "Each acceptance criterion names one observable outcome a tester can check without judgment."
     transitions:
@@ -37,8 +37,9 @@ states:
         required: true
         description: Is the work finished?
         decider:
+          stability: stable
           answers:
-            true: {description: "The work is finished."}
+            true: {description: "The work is finished.", mode: never}
             false: {description: "More work remains."}
           inputs:
             - {var: WORK_NOTE, label: note}
@@ -46,6 +47,9 @@ states:
       - target: done
         when:
           finished: true
+      - target: work
+        when:
+          finished: false
   done:
     terminal: true
 ---

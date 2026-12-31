@@ -546,6 +546,30 @@ states:
   through koto's capture redactor before anything reads it. Print the narrow
   text a criterion judges, never whole files: the redactor replaces known
   credentials, not a secret that happens to be in the text.
+
+  With `classifier.stability` set to `experimental`, koto also runs the
+  command of a check that has no criterion marked `stability: stable`. Write
+  such a command so that it only reads: what it prints is graded, and nothing
+  else it does belongs to the run. A background process it leaves runs on when
+  the command ends in time. One that keeps the command's output open stops it
+  from ending in time. Everything one `koto next` does on trial shares about two
+  seconds, and a command still running when they are up is ended, even if its
+  `timeout` is longer. When koto ends the command, it ends its processes too,
+  within these limits:
+
+  - On macOS koto ends only the command's own process group, so a process that
+    has left the group can go on running after the limit.
+  - On Linux, a command whose processes leave its group and keep starting new
+    ones faster than koto can look may leave some of them behind; the result
+    says so, unless koto had other processes below it before the command
+    started. Those can be left over from an earlier command in the same koto
+    process that koto couldn't fully end.
+  - On Linux, exited processes that an experimental check's extraction command
+    leaves without a parent keep their place in the process table until the
+    command is over, about two seconds at most, and a few until `koto next`
+    ends. If a process limit is reached during that time, the command, and
+    anything else under the same limit, can't start new processes until koto
+    has cleared them.
 - `max_bytes` (1 to 8,192, default 2,560) bounds the redacted slice. A slice
   over it is never truncated: nothing is sent, the criterion is
   unanswered, and it falls back to the agent (see [When the decider can't

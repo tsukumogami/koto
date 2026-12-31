@@ -61,6 +61,64 @@ use self::local::LocalBackend;
 
 use crate::engine::types::{Event, EventPayload, StateFileHeader};
 
+/// A record made before the event it goes into the log with, kept in memory
+/// until then. See [`SessionBackend::append_event_with`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldRecord {
+    pub payload: EventPayload,
+    /// When it was made.
+    pub timestamp: String,
+    /// The seq of the event that began the visit it belongs to, for a store
+    /// that checks the visit before it writes: a `context_read` names none.
+    pub visit_seq: u64,
+}
+
+/// What became of one [`HeldRecord`].
+#[derive(Debug)]
+pub enum HeldOutcome {
+    Written,
+    /// The backend has no way to write it.
+    Dropped,
+    Failed(anyhow::Error),
+}
+
+/// The answer of [`SessionBackend::append_event_with`].
+#[derive(Debug)]
+pub struct AppendedWith {
+    /// The event's own result.
+    pub event: anyhow::Result<()>,
+    /// One outcome for each held record, in the order given.
+    pub held: Vec<HeldOutcome>,
+}
+
+/// Append the event through `append`, and before it each of `held` when
+/// `write` is set.
+pub(crate) fn append_with(
+    append: impl Fn(&EventPayload, &str) -> anyhow::Result<()>,
+    payload: &EventPayload,
+    timestamp: &str,
+    held: &[HeldRecord],
+    write: bool,
+) -> AppendedWith {
+    let one = |record: &HeldRecord| match write {
+        false => HeldOutcome::Dropped,
+        true => match append(&record.payload, &record.timestamp) {
+            Ok(()) => HeldOutcome::Written,
+            Err(e) => HeldOutcome::Failed(e),
+        },
+    };
+    let held = held.iter().map(one).collect();
+    let event = append(payload, timestamp);
+    AppendedWith { event, held }
+}
+
+/// Whether a debug build was told to write held records with plain appends,
+/// for tests of what comes after. A release build never does.
+fn test_writes_held_records() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("KOTO_TEST_HELD_RECORDS").is_some_and(|v| v == "append")
+}
+
 /// Typed error for session-scoped operations.
 ///
 /// Introduced primarily so callers of `SessionBackend::init_state_file`
@@ -931,6 +989,28 @@ pub trait SessionBackend: Send + Sync {
         self.append_event(id, payload, timestamp)
     }
 
+    /// # Stability: additive-only
+    ///
+    /// Append an event as [`append_event`](Self::append_event) does, with the
+    /// records held for it: each goes into the log just before the event,
+    /// with the time it was made. With none held this is `append_event`.
+    ///
+    /// The answer has the event's own result and says for each record whether
+    /// it was written, dropped or failed. A record never keeps the event from
+    /// being appended. This body drops every record, except in a debug build
+    /// told to write them (`test_writes_held_records`): a backend that can
+    /// write them safely has its own.
+    fn append_event_with(
+        &self,
+        id: &str,
+        payload: &EventPayload,
+        timestamp: &str,
+        held: &[HeldRecord],
+    ) -> AppendedWith {
+        let append = |p: &EventPayload, t: &str| self.append_event(id, p, t);
+        append_with(append, payload, timestamp, held, test_writes_held_records())
+    }
+
     /// Atomically create a session's state file with the given header and
     /// initial events.
     ///
@@ -986,8 +1066,10 @@ pub trait SessionBackend: Send + Sync {
     /// For a backend with no remote half this is [`read_events`]. A
     /// backend that pulls before reading (`CloudBackend`) overrides it to
     /// read only the local file, so a caller holding a lock (the decider's
-    /// per-session `decider.lock`) never puts a network round trip inside
-    /// it.
+    /// per-session `decider.lock`) can read the log without a network round
+    /// trip. A trial's `classifier-trial.lock` is another matter: `koto next`
+    /// keeps it until the trial's records are handed over, and what it reads
+    /// in between goes through [`read_events`].
     ///
     /// [`read_events`]: SessionBackend::read_events
     fn read_events_local(&self, id: &str) -> anyhow::Result<(StateFileHeader, Vec<Event>)> {
@@ -1666,6 +1748,19 @@ impl SessionBackend for Backend {
         }
     }
 
+    fn append_event_with(
+        &self,
+        id: &str,
+        payload: &EventPayload,
+        timestamp: &str,
+        held: &[HeldRecord],
+    ) -> AppendedWith {
+        match self {
+            Backend::Local(b) => b.append_event_with(id, payload, timestamp, held),
+            Backend::Cloud(b) => b.append_event_with(id, payload, timestamp, held),
+        }
+    }
+
     fn add_context_locked(
         &self,
         id: &str,
@@ -1905,6 +2000,13 @@ impl ContextStore for Backend {
         }
     }
 
+    fn get_local(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Backend::Local(b) => b.get_local(session, key),
+            Backend::Cloud(b) => b.get_local(session, key),
+        }
+    }
+
     fn ctx_exists(&self, session: &str, key: &str) -> bool {
         match self {
             Backend::Local(b) => b.ctx_exists(session, key),
@@ -1931,6 +2033,60 @@ impl ContextStore for Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_event_with_reports_each_record_and_the_event() {
+        let removed = |key: &str| EventPayload::ContextRemoved {
+            key: key.to_string(),
+            writer: None,
+        };
+        let held = ["one", "refused", "two"].map(|key| HeldRecord {
+            payload: removed(key),
+            timestamp: format!("time of {key}"),
+            visit_seq: 2,
+        });
+        let run = |event: &str, write: bool| {
+            let log = std::cell::RefCell::new(Vec::new());
+            let append = |p: &EventPayload, t: &str| {
+                let EventPayload::ContextRemoved { key, .. } = p else {
+                    unreachable!()
+                };
+                log.borrow_mut().push((key.clone(), t.to_string()));
+                anyhow::ensure!(key != "refused" && key != "bad event", "no room for {key}");
+                Ok(())
+            };
+            let done = append_with(append, &removed(event), "now", &held, write);
+            let outcomes: Vec<String> = done
+                .held
+                .iter()
+                .map(|o| match o {
+                    HeldOutcome::Failed(e) => e.to_string(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            let event = done.event.map_err(|e| e.to_string());
+            (event, outcomes, log.into_inner())
+        };
+        let entry = |key: &str, time: &str| (key.to_string(), time.to_string());
+        for (event, result) in [
+            ("event", Ok(())),
+            ("bad event", Err("no room for bad event".to_string())),
+        ] {
+            let (got, outcomes, log) = run(event, true);
+            assert_eq!(got, result);
+            assert_eq!(outcomes, ["Written", "no room for refused", "Written"]);
+            let mut expected = ["one", "refused", "two"]
+                .map(|key| entry(key, &format!("time of {key}")))
+                .to_vec();
+            expected.push(entry(event, "now"));
+            assert_eq!(log, expected);
+
+            let (got, outcomes, log) = run(event, false);
+            assert_eq!(got, result);
+            assert_eq!(outcomes, ["Dropped"; 3]);
+            assert_eq!(log, [entry(event, "now")]);
+        }
+    }
 
     /// A name that isn't a session's gives a path in the sessions folder
     /// that no file call takes, never one outside it.

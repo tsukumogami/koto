@@ -3,13 +3,15 @@
 //! `handle_next` builds one only when `DeciderSettings::opted_in()` holds.
 //! For each consultation the port:
 //!
-//! 1. takes a non-blocking `flock` on `<session_dir>/decider.lock` (never
-//!    the state file, which `_batch_lock` and the append path already lock);
+//! 1. takes a non-blocking `flock` on `<session_dir>/decider.lock`, or for a
+//!    question on trial on `classifier-trial.lock`, trying again while the
+//!    trials have time (never the state file, which `_batch_lock` and the
+//!    append path already lock);
 //! 2. re-reads the local log through `SessionBackend::read_events_local`,
-//!    so no network round trip happens under the lock, and keeps the
+//!    so these reads of the log make no network round trip, and keeps the
 //!    header's `session_id`;
 //! 3. derives the visit's seq and re-checks for a prior consultation;
-//! 4. assembles each declared input from the context store or the
+//! 4. assembles each input of the fields asked from the context store or the
 //!    variable bindings, within its byte budget, into [`AssembledInputs`];
 //! 5. builds the request from those with `build_request` (the fixture
 //!    runner in `koto decider report` enters at the same seam), then calls
@@ -17,12 +19,17 @@
 //!
 //! 6. after the call returns, still under the lock, re-reads the log the
 //!    same way and marks the consultation `superseded` if the session left
-//!    the visit or it now holds evidence for a declared field, so the
+//!    the visit or it now holds evidence for a field that was asked, so the
 //!    engine records it as `not_applied` and applies nothing.
 //!
 //! When the engine reports the `decider_consulted` append through
 //! [`DeciderPort::recorded`], the port writes the ledger's `consulted`
-//! record, still under the lock.
+//! record, still under the lock. The engine appends nothing for a question
+//! on trial: the port passes its records and the trial lock on to a
+//! [`TrialHolder`], which outlives the port, keeps that lock until the
+//! records went out with a later event, and writes the ledger's record then.
+//! What `koto next` reads in between can go to the bucket on a cloud-backed
+//! session, under the trial lock and never under `decider.lock`.
 //!
 //! Any failure before the provider call (lock, read, left the state,
 //! already consulted) is a [`ConsultReply::Skipped`], which the engine
@@ -36,6 +43,8 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use crate::cli::check_evaluator::{CliCheckEvaluator, ConsultBudget, Resolve};
+use crate::cli::trial::TrialHolder;
 use crate::decider::ledger::{append_or_warn, LedgerRecord};
 use crate::decider::record::{ConsultationOutcome, UnavailableInput, UnavailableReason};
 use crate::decider::request::{build_request, AssembledInputs, DeclaredField};
@@ -46,22 +55,27 @@ use crate::engine::decider::{
 };
 use crate::engine::persistence::instructions_delivered_this_window;
 use crate::engine::substitute::bindings_from_events;
-use crate::engine::types::{Event, EventPayload};
+use crate::engine::types::{now_iso8601, Event, EventPayload};
 use crate::session::context::ContextStore;
 use crate::session::context_log::{ContextReadRecord, READER_DECIDER};
-use crate::session::SessionBackend;
+use crate::session::{HeldRecord, SessionBackend};
 use crate::template::decider::DeciderInputSource;
 use crate::template::types::TemplateState;
 
 /// File name of the per-session consultation lock. It holds no data.
 pub const DECIDER_LOCK_FILE: &str = "decider.lock";
 
+/// File name of the lock a trial takes in place of [`DECIDER_LOCK_FILE`], so
+/// that no stable use ever finds a trial in its way. It holds no data.
+pub const TRIAL_LOCK_FILE: &str = "classifier-trial.lock";
+
 /// Renders a template string the way `koto next` renders a directive:
 /// runtime names, then the tick's overlay, then the log's bindings.
 pub type Render<'a> = Box<dyn Fn(&str) -> String + 'a>;
 
 /// `decider.lock`, held for the length of one consultation (or one decider
-/// check's criteria). Closing the file releases the `flock`.
+/// check's criteria), or `classifier-trial.lock`, held until a trial's records
+/// are handed over. Closing the file releases the `flock`.
 pub struct LockHold {
     _file: File,
 }
@@ -69,8 +83,18 @@ pub struct LockHold {
 /// Take `<session_dir>/decider.lock` without waiting. `None` on contention
 /// or any error. The routing decider's port and the check evaluator both
 /// take it through here.
-#[cfg(unix)]
 pub fn try_decider_lock(session_dir: &Path) -> Option<LockHold> {
+    try_lock_file(&session_dir.join(DECIDER_LOCK_FILE))
+}
+
+/// Take `<session_dir>/classifier-trial.lock` the same way. A process may
+/// take `decider.lock` while it holds this one, never the other way round.
+pub fn try_trial_lock(session_dir: &Path) -> Option<LockHold> {
+    try_lock_file(&session_dir.join(TRIAL_LOCK_FILE))
+}
+
+#[cfg(unix)]
+fn try_lock_file(path: &Path) -> Option<LockHold> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
@@ -80,7 +104,7 @@ pub fn try_decider_lock(session_dir: &Path) -> Option<LockHold> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(session_dir.join(DECIDER_LOCK_FILE))
+        .open(path)
         .ok()?;
     // SAFETY: `fd` is borrowed from `file`, which outlives the call.
     let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -92,7 +116,7 @@ pub fn try_decider_lock(session_dir: &Path) -> Option<LockHold> {
 
 /// No `flock` off Unix: the lock is never taken.
 #[cfg(not(unix))]
-pub fn try_decider_lock(_session_dir: &Path) -> Option<LockHold> {
+fn try_lock_file(_path: &Path) -> Option<LockHold> {
     let _ = OpenOptions::new;
     None
 }
@@ -110,10 +134,15 @@ pub struct CliDeciderPort<'a> {
     recorded: usize,
     ledger_root: Option<PathBuf>,
     /// The per-call consultation cap shared with decider checks, when set.
-    budget: Option<crate::cli::check_evaluator::ConsultBudget>,
+    budget: Option<ConsultBudget>,
     /// `context_read` events for the context inputs the last consultation
     /// read, until the engine takes them.
-    pending_reads: Vec<EventPayload>,
+    pending_reads: Vec<HeldRecord>,
+    /// Where the records of a question on trial go, and what holds the trials'
+    /// lock and budget; without one no such question is asked.
+    trials: Option<&'a TrialHolder>,
+    /// What grades the checks on trial, and substitutes one of them.
+    checks: Option<(&'a CliCheckEvaluator<'a>, Resolve<'a>)>,
 }
 
 impl<'a> CliDeciderPort<'a> {
@@ -142,11 +171,13 @@ impl<'a> CliDeciderPort<'a> {
             ledger_root: None,
             budget: None,
             pending_reads: Vec::new(),
+            trials: None,
+            checks: None,
         }
     }
 
     /// Share the per-call consultation cap with decider checks.
-    pub fn with_budget(mut self, budget: crate::cli::check_evaluator::ConsultBudget) -> Self {
+    pub fn with_budget(mut self, budget: ConsultBudget) -> Self {
         self.budget = Some(budget);
         self
     }
@@ -156,6 +187,24 @@ impl<'a> CliDeciderPort<'a> {
     /// then produces a warning instead of a line.
     pub fn with_ledger_root(mut self, koto_root: Option<PathBuf>) -> Self {
         self.ledger_root = koto_root;
+        self
+    }
+
+    /// Ask questions on trial under the lock and budget of `trials`, and give
+    /// it their records.
+    pub fn with_trials(mut self, trials: &'a TrialHolder) -> Self {
+        self.trials = Some(trials);
+        self
+    }
+
+    /// Grade the checks on trial with `evaluator`, under what
+    /// [`with_trials`](Self::with_trials) was given.
+    pub(crate) fn with_checks(
+        mut self,
+        evaluator: Option<&'a CliCheckEvaluator<'a>>,
+        resolve: Resolve<'a>,
+    ) -> Self {
+        self.checks = evaluator.map(|e| (e, resolve));
         self
     }
 
@@ -170,10 +219,23 @@ impl<'a> CliDeciderPort<'a> {
         self.recorded
     }
 
-    /// Take `decider.lock` without waiting. `None` on contention or any
-    /// error: a loser never waits and never consults.
-    fn try_lock(&self) -> Option<LockHold> {
-        try_decider_lock(&self.backend.session_dir(&self.session))
+    /// Take `decider.lock` without waiting, or for a question on `trial` the
+    /// trials' lock, for which it waits while the trials have time. `None` on
+    /// contention or any error: a loser never consults.
+    fn try_lock(&self, trial: bool) -> Option<VisitGuard> {
+        let dir = self.backend.session_dir(&self.session);
+        if trial {
+            return self.trials?.lock(&dir).map(VisitGuard::new);
+        }
+        try_decider_lock(&dir).map(VisitGuard::new)
+    }
+
+    /// The budget of calls a question draws from: trials have their own.
+    fn budget(&self, trial: bool) -> Option<&ConsultBudget> {
+        match trial {
+            true => self.trials.map(TrialHolder::budget),
+            false => self.budget.as_ref(),
+        }
     }
 
     /// Byte length of the directive and details the opted-out `koto next`
@@ -204,16 +266,17 @@ impl<'a> CliDeciderPort<'a> {
     ///
     /// Each context input read is pushed onto `reads`, including one that
     /// found the key absent, so it can be logged whether or not assembly
-    /// went on to succeed.
+    /// went on to succeed. On trial only this machine's copy is read, so a key
+    /// that only a remote store has is absent.
     fn assemble_inputs(
         &self,
-        fields: &[DeclaredField<'_>],
+        req: &ConsultRequest<'_>,
         events: &[Event],
         reads: &mut Vec<ContextReadRecord>,
     ) -> Result<AssembledInputs, UnavailableInput> {
         let bindings = bindings_from_events(events);
         let mut out = AssembledInputs::new();
-        for field in fields {
+        for field in req.fields {
             for input in &field.decider.inputs {
                 if out.contains(&input.label) {
                     continue;
@@ -228,7 +291,10 @@ impl<'a> CliDeciderPort<'a> {
                 let content = match &input.source {
                     DeciderInputSource::Context(raw_key) => {
                         let key = (self.render)(raw_key);
-                        let fetched = self.context_store.get(&self.session, &key);
+                        let fetched = match req.trial {
+                            true => self.context_store.get_local(&self.session, &key),
+                            false => self.context_store.get(&self.session, &key),
+                        };
                         reads.extend(ContextReadRecord::content(&key, fetched.as_deref().ok()));
                         let bytes =
                             fetched.map_err(|_| unavailable(UnavailableReason::Unset, None))?;
@@ -312,13 +378,25 @@ pub fn input_sha256(inputs: &[LabelledInput]) -> String {
     hex::encode(h.finalize())
 }
 
+/// The declared fields of `accepts` that `consultation` asked about. A state
+/// can declare another one that the user's setting left to the agent, and an
+/// answer to that one pairs with nothing.
+fn asked_fields<'a>(
+    accepts: &'a BTreeMap<String, crate::template::types::FieldSchema>,
+    consultation: &crate::decider::DeciderConsultation,
+) -> Vec<DeclaredField<'a>> {
+    let mut fields = crate::decider::declared_fields(accepts);
+    fields.retain(|f| consultation.fields.contains_key(f.name));
+    fields
+}
+
 /// The ledger's `answered` record for evidence the agent just submitted on
 /// `state`, or `None` when there's nothing to pair it with.
 ///
 /// `events` is the log before the submission. A record is due when the
 /// current visit to `state` holds a `decider_consulted` event whose outcome
-/// isn't `applied`, and the submission carries at least one field with a
-/// `decider` block. Only those fields go in `values`. Nothing here reads
+/// isn't `applied`, and the submission carries at least one field that
+/// consultation asked about. Only those fields go in `values`. Nothing here reads
 /// the decider settings: an answer is recorded even when the user has
 /// since turned the decider off.
 pub fn answered_record(
@@ -333,7 +411,7 @@ pub fn answered_record(
     if consultation.outcome == ConsultationOutcome::Applied {
         return None;
     }
-    let values: BTreeMap<String, serde_json::Value> = crate::decider::declared_fields(accepts)
+    let values: BTreeMap<String, serde_json::Value> = asked_fields(accepts, consultation)
         .iter()
         .filter_map(|f| {
             submitted
@@ -359,8 +437,8 @@ pub fn answered_record(
 /// `events` is the log before the `directed_transition` was appended. A
 /// record is due when the visit being left holds a `decider_consulted`
 /// event whose outcome isn't `applied` -- the same visits an `answered`
-/// record would pair with -- and the agent hasn't already answered a
-/// declared field in `accepts` on it. A visit that was answered and then
+/// record would pair with -- and the agent hasn't already answered a field
+/// it asked about. A visit that was answered and then
 /// left with `--to` (the answer matched no transition) is already a paired
 /// observation; an exit on top of it isn't an answer withheld. A `--to`
 /// naming the state the session is already in isn't one either: it begins a
@@ -384,7 +462,7 @@ pub fn directed_exit_record(
         return None;
     }
     let declared = accepts
-        .map(crate::decider::declared_fields)
+        .map(|a| asked_fields(a, consultation))
         .unwrap_or_default();
     if !visit_still_open(events, state, consultation.visit_seq, &declared) {
         return None;
@@ -404,7 +482,9 @@ impl DeciderPort for CliDeciderPort<'_> {
     }
 
     fn consult(&mut self, req: &ConsultRequest<'_>) -> ConsultReply {
-        let Some(lock) = self.try_lock() else {
+        let trials = self.trials.filter(|_| req.trial);
+        let _span = trials.map(|t| t.span(false));
+        let Some(guard) = self.try_lock(req.trial) else {
             return ConsultReply::Skipped;
         };
         let Ok((header, events)) = self.backend.read_events_local(&self.session) else {
@@ -419,14 +499,18 @@ impl DeciderPort for CliDeciderPort<'_> {
             return ConsultReply::Skipped;
         }
 
-        let guard = VisitGuard::new(lock);
         let directive_bytes = self.directive_bytes(req.state, req.template_state, &events);
 
         let mut reads = Vec::new();
-        let assembled = self.assemble_inputs(req.fields, &events, &mut reads);
+        let assembled = self.assemble_inputs(req, &events, &mut reads);
+        let read_at = now_iso8601();
         self.pending_reads = reads
             .into_iter()
-            .map(|r| r.into_event(READER_DECIDER, req.state, None))
+            .map(|r| HeldRecord {
+                payload: r.into_event(READER_DECIDER, req.state, None),
+                timestamp: read_at.clone(),
+                visit_seq: start.seq,
+            })
             .collect();
         let request = match assembled {
             Err(input) => Err(Some(input)),
@@ -448,19 +532,27 @@ impl DeciderPort for CliDeciderPort<'_> {
         };
         let sha = input_sha256(&request.inputs);
 
-        // The per-call cap is shared with decider checks; a slot is taken
-        // only for a request about to be sent.
-        if let Some(budget) = &self.budget {
+        // The per-call cap is shared with decider checks of the same kind; a
+        // slot is taken only for a request about to be sent.
+        if trials.is_some_and(|t| !t.may_call()) {
+            return ConsultReply::Skipped;
+        }
+        if let Some(budget) = self.budget(req.trial) {
             if !budget.try_take() {
                 return ConsultReply::Skipped;
             }
         }
         // Queued session records go out before the provider is called, and
         // before the clock starts, so the latency recorded is the
-        // provider's alone.
-        crate::telemetry::flush();
+        // provider's alone. A trial doesn't wait for that either.
+        if trials.is_none() {
+            crate::telemetry::flush();
+        }
         let started = Instant::now();
-        let answer = self.decider.decide(&request);
+        let answer = match trials {
+            Some(t) => self.decider.decide_within(&request, t.time_left()),
+            None => self.decider.decide(&request),
+        };
         let latency_ms = started.elapsed().as_millis() as u64;
         let result = match answer {
             Ok(response) => ConsultResult::Answered(response),
@@ -468,7 +560,7 @@ impl DeciderPort for CliDeciderPort<'_> {
         };
         // The call ran without the state file locked, so an agent's
         // `koto next --with-data` may have moved the session meanwhile.
-        // Still under `decider.lock`, look again before anything applies.
+        // Still under the lock, look again before anything applies.
         let superseded = !self.still_open(req, start.seq);
         self.consulted(
             start.seq,
@@ -494,8 +586,20 @@ impl DeciderPort for CliDeciderPort<'_> {
         append_or_warn(self.ledger_root.as_deref(), &record);
     }
 
-    fn take_context_reads(&mut self) -> Vec<EventPayload> {
+    fn take_context_reads(&mut self) -> Vec<HeldRecord> {
         std::mem::take(&mut self.pending_reads)
+    }
+
+    fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {
+        if let Some(trials) = self.trials {
+            trials.hold(records, self.session_id.clone(), guard);
+        }
+    }
+
+    fn trial_checks(&mut self, state: &str, question_follows: bool) {
+        if let (Some(trials), Some((evaluator, resolve))) = (self.trials, &self.checks) {
+            evaluator.grade_trials(state, trials, resolve, question_follows);
+        }
     }
 }
 
@@ -531,6 +635,7 @@ mod tests {
     use crate::template::types::CompiledTemplate;
     use std::io::Write as _;
     use std::sync::Arc;
+    use std::time::Duration;
 
     struct Shared(Arc<ScriptedDecider>);
 
@@ -560,9 +665,10 @@ states:
         required: true
         description: Clear?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Yes.", mode: shadow}
-            exit: {description: "No.", mode: shadow}
+            proceed: {description: "Yes.", mode: never}
+            exit: {description: "No."}
           escape: {value: unclear, description: "Unknown."}
           inputs:
             - {var: PLAN_DOC, label: plan_path}
@@ -570,7 +676,7 @@ states:
       - target: done
         when:
           verdict: proceed
-      - target: done
+      - target: review
         when:
           verdict: exit
   done:
@@ -700,7 +806,7 @@ d
     fn default_endpoint_settings() -> crate::config::resolve::DeciderSettings {
         let mut cfg = DeciderConfig::default();
         apply_decider_env(&mut cfg, |k| match k {
-            "KOTO_DECIDER" => Some("shadow".to_string()),
+            "KOTO_CLASSIFIER_STABILITY" => Some("stable".to_string()),
             "KOTO_DECIDER_API_KEY" => Some("k".to_string()),
             _ => None,
         });
@@ -722,12 +828,17 @@ d
     }
 
     fn consult(p: &mut CliDeciderPort<'_>, tpl: &CompiledTemplate) -> ConsultReply {
+        consult_as(p, tpl, false)
+    }
+
+    fn consult_as(p: &mut CliDeciderPort<'_>, tpl: &CompiledTemplate, trial: bool) -> ConsultReply {
         let ts = &tpl.states["review"];
         let fields = declared_fields(ts.accepts.as_ref().unwrap());
         p.consult(&ConsultRequest {
             state: "review",
             template_state: ts,
             fields: &fields,
+            trial,
         })
     }
 
@@ -754,8 +865,11 @@ d
         }
     }
 
+    /// A limit nothing here gets to.
+    const HUNG: Duration = Duration::from_secs(60);
+
     /// Flush point: a consultation sends what is queued before the
-    /// provider is called.
+    /// provider is called. One on trial doesn't.
     #[cfg(unix)]
     #[test]
     fn decider_flush_precedes_provider_call() {
@@ -767,6 +881,7 @@ d
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let tpl = compiled();
         let settings = default_endpoint_settings();
+        let trials = TrialHolder::new(None, HUNG);
         let mut p = CliDeciderPort::new(
             &backend,
             &backend,
@@ -779,10 +894,14 @@ d
             settings.endpoint_origin(),
             Box::new(|s: &str| s.to_string()),
             false,
-        );
+        )
+        .with_trials(&trials);
         sink.queue(3);
-        assert!(matches!(consult(&mut p, &tpl), ConsultReply::Consulted(_)));
-        assert_eq!(*seen.lock().unwrap(), vec![3]);
+        for trial in [true, false] {
+            let reply = consult_as(&mut p, &tpl, trial);
+            assert!(matches!(reply, ConsultReply::Consulted(_)));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![0, 3]);
     }
 
     #[test]
@@ -931,6 +1050,58 @@ d
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         assert_eq!(decider.calls(), 1);
         drop(held);
+    }
+
+    /// Neither kind of question finds the other's lock or budget in its way.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_on_trial_shares_no_lock_and_no_call_with_a_stable_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = session(tmp.path(), "s");
+        let tpl = compiled();
+        let decider = Arc::new(ScriptedDecider::new());
+        for _ in 0..4 {
+            decider.push_answer(answer());
+        }
+        let asked = |reply: &ConsultReply| matches!(reply, ConsultReply::Consulted(_));
+        // With no time a taken lock is tried once.
+        let limits = [HUNG, Duration::ZERO, HUNG];
+        let [mine, others, later] = limits.map(|limit| TrialHolder::new(None, limit));
+        let calls = ConsultBudget::new();
+        let mut p = port(&backend, &decider)
+            .with_budget(calls.clone())
+            .with_trials(&mine);
+        let mut other = port(&backend, &decider).with_trials(&others);
+
+        // Each kind is asked while the other's lock is held.
+        let on_trial = consult_as(&mut p, &tpl, true);
+        assert!(asked(&on_trial));
+        assert_eq!((mine.budget().used(), calls.used()), (1, 0));
+        let stable = consult(&mut other, &tpl);
+        assert!(asked(&stable), "a trial holds only its own lock");
+        assert!(!asked(&consult_as(&mut other, &tpl, true)), "taken");
+        assert_eq!(others.budget().used(), 0);
+        drop(on_trial);
+        let mut other = port(&backend, &decider).with_trials(&later);
+        let on_trial = consult_as(&mut other, &tpl, true);
+        assert!(asked(&on_trial), "beside a stable use's lock");
+        drop((on_trial, stable));
+
+        // One kind's budget is spent, and only the other is asked.
+        while mine.budget().try_take() {}
+        assert!(!asked(&consult_as(&mut p, &tpl, true)));
+        // A process another test starts can share the lock just dropped until
+        // its program runs. A question that finds it taken costs no call.
+        let since = std::time::Instant::now();
+        while !asked(&consult(&mut p, &tpl)) {
+            let waited = since.elapsed();
+            assert!(waited < HUNG, "not asked in {waited:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(calls.used(), 1);
+        while calls.try_take() {}
+        assert!(!asked(&consult(&mut p, &tpl)));
+        assert_eq!(decider.calls(), 4);
     }
 
     #[test]
@@ -1107,7 +1278,11 @@ d
             latency_ms: 0,
             directive_bytes: 0,
             endpoint_origin: SettingOrigin::Default,
-            fields: BTreeMap::new(),
+            fields: [(
+                "verdict".to_string(),
+                crate::decider::FieldConsultation::unevaluated("h".to_string(), BTreeMap::new()),
+            )]
+            .into(),
             input_tokens: None,
             output_tokens: None,
             unread_usage_attempts: 0,
@@ -1219,5 +1394,19 @@ d
         assert_eq!(v["visit_seq"], 1);
         assert_eq!(v["values"], serde_json::json!({"verdict": "exit"}));
         assert!(v["session_id"].is_null());
+
+        // A declared field the consultation didn't ask about: the user's
+        // setting left it to the agent, so its answer pairs with nothing.
+        let EventPayload::DeciderConsulted(mut c) =
+            consultation_at(1, crate::decider::ConsultationOutcome::NotApplied)
+        else {
+            unreachable!()
+        };
+        let asked = c.fields.remove("verdict").unwrap();
+        c.fields.insert("size".to_string(), asked);
+        let events = vec![entry(1), event(2, EventPayload::DeciderConsulted(c))];
+        assert!(
+            answered_record("wf", Some("u"), &events, "review", &accepts, &submitted).is_none()
+        );
     }
 }

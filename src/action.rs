@@ -16,7 +16,7 @@ use wait_timeout::ChildExt;
 
 use crate::redact::{redact_capture, RedactedText, Redactor};
 
-const DEFAULT_TIMEOUT_SECS: u64 = 30;
+pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 /// Maximum number of bytes retained from each of stdout and stderr (64 KB).
 ///
@@ -678,6 +678,381 @@ pub fn run_shell_command(
     }
 }
 
+/// How often [`run_shell_command_within`] looks at its command, and the pause
+/// between two looks while it ends one.
+const LIMIT_POLL: Duration = Duration::from_millis(5);
+
+/// The pause between two readings of `/proc` while a limited command runs.
+const LIMIT_LOOK_EVERY: Duration = Duration::from_millis(20);
+
+/// How long after SIGTERM a command past its limit gets SIGKILL.
+const LIMIT_KILL_AFTER: Duration = Duration::from_millis(50);
+
+/// How long ending a command past its limit may take, and how long koto then
+/// waits at most for its output readers and for killed processes to be gone.
+const LIMIT_END_WAIT: Duration = Duration::from_millis(100);
+
+/// Kept free of the 200 ms after the limit, for what follows the last wait: a
+/// sleep that ends late and the redaction of the output.
+const LIMIT_SPARE: Duration = Duration::from_millis(20);
+
+/// What limited commands past their limit left below koto: processes that had
+/// not exited, or were not reaped, when koto stopped waiting. By pid and start
+/// time, so that a pid used again is never taken for one of them. The next
+/// limited command drops the entries whose process is gone. The others aren't
+/// something that was there before it: it reaps them, and ends them with its
+/// own when it runs past its limit too.
+static LEFT_BEHIND: Mutex<Vec<(i32, u64)>> = Mutex::new(Vec::new());
+
+/// Run `command` for at most `limit`. When the limit passes, end its process
+/// group and, on Linux, every process started for it since, with SIGTERM and,
+/// 50 ms later, SIGKILL. The aim is to return within 200 ms after the limit; on
+/// a machine that is busy or runs very many processes it can take longer.
+///
+/// The limit has also passed when the command has exited and a process it left
+/// still holds its output open: that is a [`FailureKind::TimedOut`] too. A
+/// command that ends in time gives what [`run_shell_command`] gives, and a
+/// background process it leaves runs on.
+///
+/// On Linux a command whose processes keep leaving its group, starting the next
+/// one and exiting can be faster than koto. Then a process of it can run on, or
+/// stay unreaped until koto ends. The note says that something was still
+/// present, but only when nothing else was below koto before the command:
+/// otherwise such a process can't be told from somebody else's.
+///
+/// A killed process can also take longer to exit than koto waits. The note says
+/// so, and the next call takes care of it, see [`LEFT_BEHIND`].
+///
+/// On Linux koto is a child subreaper meanwhile, so a process that left the
+/// group and lost its parent becomes koto's child and is found below it.
+/// [`CommandProcesses`] says which processes count as the command's. On macOS
+/// only the group is reached.
+///
+/// Unlike [`run_shell_command`] it doesn't send the queued session records
+/// first, since that can take longer than the limit. Start no other process
+/// from another thread meanwhile: it can be taken for the command's.
+pub fn run_shell_command_within(
+    command: &str,
+    working_dir: &Path,
+    limit: Duration,
+    env: &CommandEnv,
+) -> CommandOutput {
+    // The limit counts from here, the first reading of `/proc` included;
+    // `started` below is for the duration that is reported.
+    let called = std::time::Instant::now();
+    #[cfg(target_os = "linux")]
+    let _adopting = Adopting::start();
+    let mut left_behind = LEFT_BEHIND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let others = read_processes().map(|all| others_below(&all, &mut left_behind));
+
+    let mut cmd = shell_command(command, working_dir, env);
+    let started = std::time::Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return spawn_failure(&e, started),
+    };
+    // As in `run_shell_command`: what it writes can't be seen from here.
+    crate::session::store_context::note_command_started();
+
+    // With nothing below koto at the start, whatever is there later is the
+    // command's or was left behind by an earlier one, so nothing has to be
+    // remembered while it runs.
+    let mut processes = CommandProcesses {
+        command: child.id() as i32,
+        others,
+        seen: left_behind.clone(),
+    };
+    let retain = env.redactor.retention(MAX_ACTION_OUTPUT_BYTES);
+    let stdout_reader = child.stdout.take().map(|pipe| spawn_reader(pipe, retain));
+    let stderr_reader = child.stderr.take().map(|pipe| spawn_reader(pipe, retain));
+    let streams_ended = || {
+        let mut readers = [&stdout_reader, &stderr_reader].into_iter().flatten();
+        readers.all(|reader| reader.thread.is_finished())
+    };
+
+    let mut looked: Option<std::time::Instant> = None;
+    let in_time = loop {
+        match has_exited(processes.command) {
+            Err(e) => break Err(e),
+            Ok(true) if streams_ended() => break Ok(true),
+            Ok(_) if called.elapsed() >= limit => break Ok(false),
+            Ok(_) => {}
+        }
+        if others == Some(true) && looked.is_none_or(|at| at.elapsed() >= LIMIT_LOOK_EVERY) {
+            processes.look();
+            looked = Some(std::time::Instant::now());
+        }
+        std::thread::sleep(LIMIT_POLL.min(limit.saturating_sub(called.elapsed())));
+    };
+    let past = !matches!(in_time, Ok(true));
+    if past {
+        processes.end();
+    }
+    let duration_ms = elapsed_ms(started);
+    // Remembers what to reap. For a command that ended in time with nothing
+    // below koto before, it's the only reading there is. After the last signal
+    // a new process, also one that has exited, tells that more can come, and
+    // so may a reading that fails where the first one worked.
+    let known = processes.seen.len();
+    let failed = processes.read().is_none() && others.is_some();
+    let more = past && (failed || processes.seen.len() > known);
+
+    // Slow looks at `/proc` come out of this wait, not on top of it. It's for
+    // the readers, and for what has just been killed to be gone.
+    let returns_by = limit.saturating_add(2 * LIMIT_END_WAIT - LIMIT_SPARE);
+    let drain = LIMIT_END_WAIT.min(returns_by.saturating_sub(called.elapsed()));
+    let ended = std::time::Instant::now();
+    while (!streams_ended() || (past && processes.running())) && ended.elapsed() < drain {
+        std::thread::sleep(LIMIT_POLL.min(drain));
+    }
+    let some_left = more || (past && processes.running());
+
+    // Nothing asks for the command's group by its id any more, so it may go.
+    let status = child.try_wait();
+    processes.reap();
+    // What a command that ended in time leaves may live on, so it isn't added.
+    if past {
+        left_behind = processes.seen;
+    }
+    left_behind.retain(|id| Process::read(id.0).is_some_and(|p| p.id() == *id));
+    *LEFT_BEHIND.lock().unwrap_or_else(PoisonError::into_inner) = left_behind;
+
+    let (exit_code, failure_kind, note) = match in_time.and_then(|yes| Ok((yes, status?))) {
+        Ok((true, Some(status))) => {
+            let exit_code = status.code().unwrap_or(1);
+            let kind = (exit_code != 0).then_some(FailureKind::NonzeroExit);
+            (exit_code, kind, None)
+        }
+        Ok(_) => {
+            let note = format!("command timed out after {} ms", limit.as_millis());
+            (-1, Some(FailureKind::TimedOut), Some(note))
+        }
+        Err(e) => {
+            let note = format!("error waiting for command: {e}");
+            (-1, Some(FailureKind::WaitFailed), Some(note))
+        }
+    };
+    let killed = note.is_some();
+    // A reader that is still blocked is left behind without its capture.
+    let take = |reader: Option<Reader>| match reader {
+        Some(reader) => deliver(&reader.slot, killed, &env.redactor),
+        None => (RedactedText::default(), false),
+    };
+    let (stdout, stdout_truncated) = take(stdout_reader);
+    let (mut stderr, stderr_truncated) = take(stderr_reader);
+    if let Some(mut note) = note {
+        if some_left {
+            note.push_str("; some of its processes were still present after the kill");
+        }
+        stderr = append_note(stderr, note);
+    }
+    CommandOutput {
+        exit_code,
+        stdout,
+        stderr,
+        failure_kind,
+        stdout_truncated,
+        stderr_truncated,
+        truncated: stdout_truncated || stderr_truncated,
+        stderr_ends_with_note: killed,
+        duration_ms,
+    }
+}
+
+/// Makes this process a child subreaper until it is dropped, then puts back
+/// what was set before: koto goes on after the command, and a process that is
+/// orphaned later isn't its business.
+#[cfg(target_os = "linux")]
+struct Adopting(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl Adopting {
+    fn start() -> Self {
+        let mut before: libc::c_int = 0;
+        // SAFETY: prctl writes this process's setting to `before`.
+        unsafe { libc::prctl(libc::PR_GET_CHILD_SUBREAPER, &mut before) };
+        Self::set(1);
+        Self(before)
+    }
+
+    fn set(value: libc::c_int) {
+        // SAFETY: prctl with PR_SET_CHILD_SUBREAPER only changes this process.
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_CHILD_SUBREAPER,
+                value as libc::c_ulong,
+                0,
+                0,
+                0,
+            )
+        };
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Adopting {
+    fn drop(&mut self) {
+        Self::set(self.0);
+    }
+}
+
+/// Whether this process's child `pid` has exited, without reaping it: as long
+/// as it isn't reaped, no other process or group can get its id.
+fn has_exited(pid: i32) -> std::io::Result<bool> {
+    // SAFETY: an all-zero siginfo_t is valid for waitid to fill.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: waitid on the one child, which WNOWAIT leaves waitable.
+    if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid filled `info`, or left si_pid zero while the child runs.
+    Ok(unsafe { info.si_pid() } == pid)
+}
+
+/// Which of the processes below koto belong to one limited command.
+///
+/// With nothing below koto before the command, everything there is the
+/// command's. Otherwise these are, each with everything below it: what is in
+/// the command's group, whoever its parent is, and a child of koto that is the
+/// command or was seen to be the command's earlier. Any other child of koto is
+/// left alone, and so is what is found only below it. Such a child
+/// was there before, or is an orphan koto adopted that may come from one that
+/// was, and an orphan of the command that was never seen as the command's can
+/// outlive the limit that way. A process that was there before needs no list
+/// of its own: it stays below such a child or, when its parent exits, becomes
+/// one.
+struct CommandProcesses {
+    /// The command's pid, which is also its group's id.
+    command: i32,
+    /// Whether koto had other processes below it before the command, without
+    /// those in [`LEFT_BEHIND`]. One that had exited but wasn't reaped counts:
+    /// its status is its owner's. `None`
+    /// where `/proc` can't be read: then only the group is looked at.
+    others: Option<bool>,
+    /// The command's processes that any look has found, and before them those
+    /// that earlier commands left behind.
+    seen: Vec<(i32, u64)>,
+}
+
+impl CommandProcesses {
+    /// Read `/proc` and remember what is the command's now.
+    fn read(&mut self) -> Option<Vec<Process>> {
+        let others = self.others?;
+        let me = std::process::id() as i32;
+        let all = read_processes()?;
+        let group = all.iter().filter(|p| p.pgid == self.command);
+        // The command's pid counts for itself: it may have changed its group.
+        let ours = below_this_process(&all, group.copied().collect(), |p| {
+            !others || p.ppid != me || p.pid == self.command || self.seen.contains(&p.id())
+        });
+        for p in &ours {
+            if !self.seen.contains(&p.id()) {
+                self.seen.push(p.id());
+            }
+        }
+        Some(ours)
+    }
+
+    /// Whether any of the command's processes runs, and the pids of those
+    /// outside its group. One that has exited and only waits to be reaped
+    /// doesn't count. When `/proc` could be read before and can't be now, one
+    /// may run.
+    fn look(&mut self) -> (bool, Vec<i32>) {
+        let Some(mut ours) = self.read() else {
+            return (self.others.is_some() || self.running(), Vec::new());
+        };
+        ours.retain(|p| !p.exited);
+        let outside = ours.iter().filter(|p| p.pgid != self.command);
+        (!ours.is_empty(), outside.map(|p| p.pid).collect())
+    }
+
+    /// Whether any process that a look has found still runs. It needs no new
+    /// reading of all of `/proc`. The command itself must not be reaped yet.
+    fn running(&self) -> bool {
+        if self.others.is_none() {
+            // Without `/proc` an exited process can't be told apart, but
+            // macOS refuses a signal to a group that has no other.
+            // SAFETY: signal 0 only checks that the group can be signalled.
+            return unsafe { libc::killpg(self.command, 0) } == 0;
+        }
+        let now = |id: &(i32, u64)| Process::read(id.0).filter(|p| p.id() == *id);
+        self.seen.iter().filter_map(now).any(|p| !p.exited)
+    }
+
+    /// End the command's processes: signal them until they are gone, for
+    /// [`LIMIT_END_WAIT`] at most. Whether they are is for the caller to find
+    /// out: [`Self::running`] tells it of those a look has found, and one more
+    /// reading shows new ones. The command itself must not be reaped yet.
+    ///
+    /// SIGTERM goes out once, to what the first look found: a second one would
+    /// hit the `rm` that a trap has just started. A process that appears later
+    /// gets SIGKILL only, from [`LIMIT_KILL_AFTER`] on. The last look at
+    /// [`LIMIT_END_WAIT`] sends SIGKILL, even when it's the first and nothing
+    /// got SIGTERM.
+    ///
+    /// One reading of `/proc` isn't a snapshot, so only two looks in a row that
+    /// find nothing count. A new process that has already exited is something: a
+    /// chain in which each process starts the next and exits can be faster than
+    /// a look, which then finds only what is left of it.
+    fn end(&mut self) {
+        // The first look comes before SIGTERM: a parent that ends on it would
+        // leave an orphan nobody had seen.
+        let started = std::time::Instant::now();
+        let mut asked: Option<std::time::Instant> = None;
+        let mut found_nothing = 0;
+        loop {
+            let known = self.seen.len();
+            let (some_left, outside) = self.look();
+            let new = self.seen.len() > known;
+            let out_of_time = started.elapsed() >= LIMIT_END_WAIT;
+            let signal = match asked {
+                // The last look, which a slow `/proc` can make the first.
+                _ if out_of_time => libc::SIGKILL,
+                None => libc::SIGTERM,
+                Some(at) if at.elapsed() >= LIMIT_KILL_AFTER => libc::SIGKILL,
+                Some(_) => 0,
+            };
+            // SAFETY: a signal, or with 0 only a check, to processes just seen
+            // that were started for the command, and to its group. The id is
+            // the group's own as long as the command isn't reaped; only where
+            // koto inherited an ignored SIGCHLD does the kernel reap it.
+            unsafe {
+                libc::killpg(self.command, signal);
+                for pid in outside {
+                    libc::kill(pid, signal);
+                }
+            }
+            asked.get_or_insert_with(std::time::Instant::now);
+            found_nothing = if some_left || new {
+                0
+            } else {
+                found_nothing + 1
+            };
+            if found_nothing == 2 || out_of_time {
+                return;
+            }
+            std::thread::sleep(LIMIT_POLL);
+        }
+    }
+
+    /// Reap, by pid, the command's processes that koto adopted and that have
+    /// exited. Any other child's status is left for its owner.
+    fn reap(&self) {
+        let me = std::process::id() as i32;
+        for id in &self.seen {
+            let now = Process::read(id.0);
+            if now.is_some_and(|p| p.id() == *id && p.exited && p.ppid == me) {
+                // SAFETY: waitpid with WNOHANG on one exited child.
+                unsafe { libc::waitpid(id.0, std::ptr::null_mut(), libc::WNOHANG) };
+            }
+        }
+    }
+}
+
 /// How long a background run's processes get between TERM and KILL
 /// (DESIGN-host-resource-pools.md, "The runner").
 pub const BACKGROUND_KILL_GRACE: Duration = Duration::from_secs(2);
@@ -977,58 +1352,93 @@ fn reap_adopted(command: i32) {
     let _ = command;
 }
 
+/// One process as `/proc/<pid>/stat` shows it.
+#[derive(Clone, Copy)]
+struct Process {
+    pid: i32,
+    ppid: i32,
+    pgid: i32,
+    /// When it started, in clock ticks since boot. A pid can be used again,
+    /// but not with the same start time.
+    start: u64,
+    /// It has exited, with all its threads, and waits to be reaped. One whose
+    /// first thread has exited while another runs shows the same state.
+    exited: bool,
+}
+
+impl Process {
+    fn id(&self) -> (i32, u64) {
+        (self.pid, self.start)
+    }
+
+    fn read(pid: i32) -> Option<Self> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `pid (comm) state ppid pgrp ...`: comm may hold spaces and
+        // parentheses, so the fields are read after the last `)`. The number
+        // of threads is field 20, the eighteenth from there, and the start time
+        // field 22.
+        let fields: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+        let threads: u32 = fields.get(17)?.parse().ok()?;
+        Some(Self {
+            pid,
+            ppid: fields.get(1)?.parse().ok()?,
+            pgid: fields.get(2)?.parse().ok()?,
+            start: fields.get(19)?.parse().ok()?,
+            exited: matches!(fields[0], "Z" | "X") && threads <= 1,
+        })
+    }
+}
+
+/// Every process of this machine, read one after the other, so not a
+/// snapshot. `None` where there is no `/proc` (macOS) or it can't be listed.
+fn read_processes() -> Option<Vec<Process>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let pids = std::fs::read_dir("/proc").ok()?.flatten();
+    let pids = pids.filter_map(|entry| entry.file_name().to_str()?.parse().ok());
+    Some(pids.filter_map(Process::read).collect())
+}
+
+/// The processes below this one by parent links, without any that `admit`
+/// refuses and without what is found only below a refused one. The walk starts
+/// from `found` too: those are in the result unasked, with what is below them.
+fn below_this_process(
+    all: &[Process],
+    mut found: Vec<Process>,
+    admit: impl Fn(&Process) -> bool,
+) -> Vec<Process> {
+    let me = std::process::id() as i32;
+    let mut frontier: Vec<i32> = found.iter().map(|p| p.pid).collect();
+    frontier.push(me);
+    while let Some(parent) = frontier.pop() {
+        for p in all.iter().filter(|p| p.ppid == parent && p.pid != me) {
+            if !found.iter().any(|f| f.pid == p.pid) && admit(p) {
+                found.push(*p);
+                frontier.push(p.pid);
+            }
+        }
+    }
+    found
+}
+
+/// Whether anything is below this process that isn't in `left_behind`. Drops the
+/// entries of `left_behind` that aren't below it any more, so what another
+/// process has reaped or adopted, and every pid that is in use again.
+fn others_below(all: &[Process], left_behind: &mut Vec<(i32, u64)>) -> bool {
+    let below = below_this_process(all, Vec::new(), |_| true);
+    left_behind.retain(|id| below.iter().any(|p| p.id() == *id));
+    !below_this_process(all, Vec::new(), |p| !left_behind.contains(&p.id())).is_empty()
+}
+
 /// The live (not zombie) processes descending from this one, found in
 /// `/proc` by parent links. Empty where there is no `/proc` (macOS), where
 /// the runner relies on the command's process group alone.
 pub fn descendants() -> Vec<i32> {
-    #[cfg(target_os = "linux")]
-    {
-        let me = std::process::id() as i32;
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        let mut parent_of: Vec<(i32, i32)> = Vec::new();
-        for entry in dir.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<i32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            // `pid (comm) state ppid ...`: comm may hold spaces and
-            // parentheses, so the fields are read after the last `)`.
-            let Some(rest) = stat.rfind(')').map(|i| &stat[i + 1..]) else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let state = fields.next().unwrap_or("");
-            let Some(ppid) = fields.next().and_then(|p| p.parse::<i32>().ok()) else {
-                continue;
-            };
-            if state != "Z" && state != "X" {
-                parent_of.push((pid, ppid));
-            }
-        }
-        let mut found = Vec::new();
-        let mut frontier = vec![me];
-        while let Some(parent) = frontier.pop() {
-            for &(pid, ppid) in &parent_of {
-                if ppid == parent && pid != me && !found.contains(&pid) {
-                    found.push(pid);
-                    frontier.push(pid);
-                }
-            }
-        }
-        found
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Vec::new()
-    }
+    let mut all = read_processes().unwrap_or_default();
+    all.retain(|p| !p.exited);
+    let below = below_this_process(&all, Vec::new(), |_| true);
+    below.iter().map(|p| p.pid).collect()
 }
 
 #[cfg(test)]
@@ -1490,5 +1900,115 @@ mod tests {
         assert!(!wrote(dir.path()), "never started");
         run_shell_command("exit 1", dir.path(), 5, &CommandEnv::inherit());
         assert!(wrote(dir.path()));
+    }
+
+    /// Kills what a test in a process of its own still has below it.
+    #[cfg(target_os = "linux")]
+    struct EndsChildren;
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EndsChildren {
+        fn drop(&mut self) {
+            for pid in descendants() {
+                // SAFETY: SIGKILL to a process below this one, which runs
+                // nothing but that test.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// `Some` in a process that runs the test `name` only. If not, starts
+    /// one and expects it to pass. `run_shell_command_within` takes what is
+    /// below its process for the command's, so the children of the tests that
+    /// run beside this one would be ended or change the result.
+    #[cfg(target_os = "linux")]
+    fn alone(name: &str) -> Option<EndsChildren> {
+        if std::env::var_os("ACTION_TEST_ALONE").is_some() {
+            return Some(EndsChildren);
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("action::tests::{name}"), "--nocapture"])
+            .env("ACTION_TEST_ALONE", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        None
+    }
+
+    /// A child of this process and its entry in [`LEFT_BEHIND`]. It ends by
+    /// itself after 20 seconds at most.
+    #[cfg(target_os = "linux")]
+    fn child(script: &str) -> (std::process::Child, (i32, u64)) {
+        let child = Command::new("sh").args(["-c", script]).spawn().unwrap();
+        let id = Process::read(child.id() as i32).unwrap().id();
+        if script.starts_with("exit") {
+            while !has_exited(id.0).unwrap() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        (child, id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn within(command: &str, limit_ms: u64) -> Vec<(i32, u64)> {
+        let limit = Duration::from_millis(limit_ms);
+        run_shell_command_within(command, Path::new("/"), limit, &CommandEnv::inherit());
+        LEFT_BEHIND.lock().unwrap().clone()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn what_a_command_left_behind_is_the_next_ones_to_end() {
+        let Some(_guard) = alone("what_a_command_left_behind_is_the_next_ones_to_end") else {
+            return;
+        };
+        let there = |id: (i32, u64)| Process::read(id.0).is_some_and(|p| p.id() == id);
+        // Only a zombie is below this process, so what leaves the command's
+        // group is still known to be the command's.
+        let (_zombie, zombie) = child("exit 0");
+        assert_eq!(descendants(), [0; 0], "a zombie doesn't count");
+        *LEFT_BEHIND.lock().unwrap() = vec![zombie];
+        let left = within(
+            "for i in 1 2 3; do (setsid sleep 19.5 &); done; sleep 20",
+            1000,
+        );
+        assert_eq!(descendants(), [0; 0], "the three that left the group");
+        assert!(!there(zombie) && left.is_empty(), "{left:?}");
+
+        // Beside a server, a command that ends in time ends nothing, and what
+        // it leaves isn't listed. One past its limit ends what is listed.
+        let (mut server, server_id) = child("exec sleep 20");
+        let (_late, late) = child("exec sleep 20");
+        *LEFT_BEHIND.lock().unwrap() = vec![late];
+        let left = within("sleep 20 > /dev/null 2>&1 &", 10_000);
+        assert_eq!((left, descendants().len()), (vec![late], 3));
+        let left = within("sleep 20", 500);
+        assert!(!there(late) && left.is_empty(), "{left:?}");
+        assert!(there(server_id) && server.try_wait().unwrap().is_none());
+        assert_eq!(
+            descendants().len(),
+            2,
+            "the server and the background process"
+        );
+    }
+
+    /// The pid is in use again: the entry has another start time.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_pid_that_is_used_again_is_somebody_elses() {
+        let Some(_guard) = alone("a_pid_that_is_used_again_is_somebody_elses") else {
+            return;
+        };
+        let (mut server, (pid, start)) = child("exec sleep 20");
+        let (mut ended, (ended_pid, ended_start)) = child("exit 5");
+        let listed = vec![(pid, start - 1), (ended_pid, ended_start - 1)];
+        let mut entries = listed.clone();
+        assert!(others_below(&read_processes().unwrap(), &mut entries));
+        assert!(entries.is_empty(), "{entries:?}");
+        *LEFT_BEHIND.lock().unwrap() = listed;
+        within("sleep 20", 500);
+        assert!(server.try_wait().unwrap().is_none(), "it isn't signalled");
+        assert_eq!(ended.wait().unwrap().code(), Some(5), "nor reaped");
     }
 }

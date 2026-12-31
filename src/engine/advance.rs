@@ -1944,6 +1944,11 @@ where
                 }
             }
 
+            if let Some(port) = decider.as_deref_mut() {
+                let question_follows = port.policy().asks_on_trial(template_state);
+                port.trial_checks(&state, question_follows);
+            }
+
             // Build the gates sub-map: {"gate_name": output, ...}
             // This is injected into the evidence regardless of pass/fail so that
             // when clauses referencing gates.* can route based on gate output.
@@ -2009,6 +2014,10 @@ where
                 failed_gate_results = Some(gate_results);
                 // Fall through to transition resolution with gate_failed=true.
             }
+        } else if let Some(port) = decider.as_deref_mut() {
+            // The checks on trial aren't among the gates.
+            let question_follows = port.policy().asks_on_trial(template_state);
+            port.trial_checks(&state, question_follows);
         }
 
         // Evidence assembly (shared by steps 7 and 8)
@@ -2938,6 +2947,7 @@ mod tests {
                     values: vec![],
                     description: String::new(),
                     decider: None,
+                    classifier: None,
                 },
             );
         }

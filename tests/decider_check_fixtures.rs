@@ -3,8 +3,8 @@
 //!
 //! `tests/fixtures/decider_checks/comment-reason.md` and
 //! `acceptance-criteria.md` ship their criteria in shadow; these tests also
-//! run veto variants of them (the same file with `mode: veto`) through every
-//! outcome of the PRD's outcome table.
+//! run stable variants of them (the same file with `stability: stable`)
+//! through every outcome of the PRD's outcome table.
 
 #[path = "support/decider_stub.rs"]
 mod decider_stub;
@@ -62,8 +62,8 @@ fn repo_harness(template: &str, path: &str, before: &str, after: &str) -> Harnes
     h
 }
 
-fn run(h: &Harness, mode: &str) -> Value {
-    let mut cmd = h.koto_mode(mode);
+fn run(h: &Harness, setting: &str) -> Value {
+    let mut cmd = h.koto_setting(setting);
     cmd.args(["next", WF, "--no-cleanup"]);
     let out = cmd.output().unwrap();
     assert!(out.status.success(), "{}", describe(&out));
@@ -110,13 +110,13 @@ fn both_fixtures_compile_with_their_criteria_in_shadow() {
         assert!(spec
             .criteria
             .iter()
-            .all(|c| c.mode == koto::template::decider_check::CheckMode::Shadow));
+            .all(|c| c.mode == Some(koto::template::decider_check::CheckMode::Shadow)));
     }
 }
 
-/// Every row of the outcome table for one veto fixture.
+/// Every row of the outcome table for one fixture made stable.
 fn outcome_rows(name: &str, rule_id: &str, path: &str, before: &str, after: &str, needle: &str) {
-    let veto = fixture(name).replace("mode: shadow", "mode: veto");
+    let stable = fixture(name).replace("mode: shadow", "stability: stable");
     let rows: Vec<(Reply, &str, bool)> = vec![
         (choice(rule_id, 0.02, 0.95, 0.03), "fail", true),
         (choice(rule_id, 0.95, 0.02, 0.03), "pass", false),
@@ -126,9 +126,9 @@ fn outcome_rows(name: &str, rule_id: &str, path: &str, before: &str, after: &str
         (Reply::status(401), "unanswered", true),
     ];
     for (reply, outcome, blocks) in rows {
-        let h = repo_harness(&veto, path, before, after);
+        let h = repo_harness(&stable, path, before, after);
         h.stub.push(reply);
-        let out = run(&h, "auto");
+        let out = run(&h, "stable");
         assert_eq!(
             out["action"] == "gate_blocked",
             blocks,
@@ -158,8 +158,8 @@ fn outcome_rows(name: &str, rule_id: &str, path: &str, before: &str, after: &str
     }
 
     // No change: nothing to grade, nothing sent, nothing blocked.
-    let h = repo_harness(&veto, path, before, before);
-    let out = run(&h, "auto");
+    let h = repo_harness(&stable, path, before, before);
+    let out = run(&h, "stable");
     assert_eq!(out["state"], "done", "{}", out);
     assert_eq!(h.stub.request_count(), 0);
     assert_eq!(checks(&h)[0]["outcome"], "not_graded");
@@ -197,8 +197,9 @@ fn the_shipped_shadow_fixtures_never_block() {
         CODE_BEFORE,
         CODE_AFTER,
     );
+    h.user_config(LONGEST_TIMEOUT);
     h.stub.push(choice("comment_reason", 0.02, 0.95, 0.03));
-    let out = run(&h, "auto");
+    let out = run(&h, "experimental");
     assert_eq!(out["state"], "done", "{}", out);
     assert_eq!(checks(&h)[0]["outcome"], "fail");
     assert_eq!(checks(&h)[0]["mode"], "shadow");

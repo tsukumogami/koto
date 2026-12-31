@@ -388,6 +388,7 @@ mod tests {
 
     fn field(values: &[&str]) -> FieldConsultation {
         FieldConsultation {
+            stability: None,
             declaration_hash: "d".repeat(64),
             modes: values
                 .iter()
@@ -459,6 +460,7 @@ mod tests {
             endpoint_origin: Some(SettingOrigin::Default),
             unit: None,
             unit_labels: None,
+            stability: None,
         }
     }
 
@@ -493,6 +495,25 @@ mod tests {
         assert_eq!(read.malformed, 0);
         assert_eq!(read.unknown_kind, 0);
         assert_eq!(read.records, vec![checked, overridden]);
+    }
+
+    #[test]
+    fn a_checked_line_holds_the_level_its_criterion_names() {
+        use crate::template::decider::Stability;
+        for (level, written) in [
+            (Some(Stability::Stable), Some("stable")),
+            (Some(Stability::Experimental), Some("experimental")),
+            (None, None),
+        ] {
+            let mut c = check("ref");
+            c.stability = level;
+            let rec = LedgerRecord::checked("wf", Some("sid"), c);
+            let line = render_line(&rec).unwrap() + "\n";
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(v.get("stability").and_then(|s| s.as_str()), written);
+            let read = crate::decider::report::parse_ledger(line.as_bytes());
+            assert_eq!(read.records, vec![rec]);
+        }
     }
 
     #[test]

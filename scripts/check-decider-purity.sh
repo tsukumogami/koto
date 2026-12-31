@@ -2,11 +2,11 @@
 # Check the structural rules of the decider modules that the compiler can't.
 # The decider lives in two places: koto's src/decider/ (the provider, the
 # ledger and build_decider) and koto-session-reader/src/decider/ (the
-# provider-neutral types, request, evaluate, record and check files, which
+# provider-neutral types, request, evaluate, record, stability and check files, which
 # koto re-exports). "The decider directories" below means both.
 #
 #  1. The provider-neutral files (types.rs, request.rs, evaluate.rs,
-#     record.rs, under koto-session-reader/src/decider/) do no I/O: they import nothing from std::net, std::fs, std::thread,
+#     record.rs, stability.rs, under koto-session-reader/src/decider/) do no I/O: they import nothing from std::net, std::fs, std::thread,
 #     std::time::Instant or SystemTime, or attohttpc. They also never
 #     mention Jev's wire vocabulary (the strings noul, criteria, "choice").
 #  2. build_decider gates on DeciderSettings::opted_in() and nothing else:
@@ -61,7 +61,7 @@ strip_tests() {
 
 # --- Rule 1: purity of the provider-neutral files --------------------------
 
-for name in types.rs request.rs evaluate.rs record.rs; do
+for name in types.rs request.rs evaluate.rs record.rs stability.rs; do
     f="$READER_DIR/$name"
     rel="koto-session-reader/src/decider/$name"
     if [ ! -f "$f" ]; then

@@ -42,13 +42,17 @@ pub const OUTLINE: &str = "OUTLINE-7f3a: add a --dry-run flag to the sync comman
 /// Default of the `PLAN_DOC` variable.
 pub const PLAN_DOC: &str = "docs/plan-7c1e.md";
 
+/// The provider's longest limit, for a test that needs its answer however
+/// slow the machine is.
+pub const LONGEST_TIMEOUT: &str = "[decider]\ntimeout_ms = 10000\n";
+
 /// Session name every harness uses.
 pub const WF: &str = "wf";
 
-/// The standard template. `review` declares `verdict` (`proceed` in
-/// `PMODE`, `exit` in `EMODE`) with an outline input from the context
-/// store and the `PLAN_DOC` variable; `gather` gates on the outline and
-/// auto-advances into `review` once it exists.
+/// The standard template. `review` declares the stable question `verdict`
+/// with an outline input from the context store and the `PLAN_DOC` variable;
+/// `gather` gates on the outline and auto-advances into `review` once it
+/// exists. [`standard`] fills in which of the two answers may act.
 pub const STANDARD: &str = r#"---
 name: consult
 version: "1.0"
@@ -75,9 +79,10 @@ states:
         required: true
         description: Is the outline item clear enough to implement?
         decider:
+          stability: stable
           answers:
-            proceed: {description: "Names a concrete change with checkable criteria.", mode: PMODE}
-            exit: {description: "Vague, contradictory, or needs design first.", mode: EMODE}
+            proceed: {description: "Names a concrete change with checkable criteria."PMODE}
+            exit: {description: "Vague, contradictory, or needs design first."EMODE}
           escape: {value: unclear, description: "Missing, truncated, or unjudgeable."}
           inputs:
             - {context: outline.md, label: outline_item}
@@ -140,11 +145,17 @@ Rethink the item.
 Finished.
 "#;
 
-/// [`STANDARD`] with both modes filled in.
+/// [`STANDARD`], each answer in the mode it's evaluated in when the question
+/// is asked: `auto` for one that acts, `never` for one that is only recorded.
 pub fn standard(proceed_mode: &str, exit_mode: &str) -> String {
+    let declared = |mode: &str| match mode {
+        "auto" => "",
+        "never" => ", mode: never",
+        other => panic!("an answer of a stable question is never in {other}"),
+    };
     STANDARD
-        .replace("PMODE", proceed_mode)
-        .replace("EMODE", exit_mode)
+        .replace("PMODE", declared(proceed_mode))
+        .replace("EMODE", declared(exit_mode))
 }
 
 /// A Jev answer to the `verdict` question.
@@ -209,6 +220,11 @@ impl Harness {
         self.session_dir().join("decider.lock")
     }
 
+    /// The lock that only uses on trial take.
+    pub fn trial_lock_path(&self) -> PathBuf {
+        self.session_dir().join("classifier-trial.lock")
+    }
+
     /// Write `~/.koto/config.toml` for this harness's HOME.
     pub fn user_config(&self, body: &str) {
         let d = self.home().join(".koto");
@@ -225,9 +241,15 @@ impl Harness {
         project_trust::trust(&self.home().join(".koto"), &self.dir);
     }
 
-    /// A `koto` command with no decider env set at all.
+    /// A `koto` command with no decider env set at all. A debug build keeps
+    /// the records of a trial, which no session store can do yet; a test
+    /// about their absence removes the variable. It also gives the trials a
+    /// minute, so that none goes unasked because the machine is slow; a test
+    /// about their limit sets another or removes it.
     pub fn koto(&self) -> Command {
         let mut cmd = crate::koto_command::koto_std();
+        cmd.env("KOTO_TEST_HELD_RECORDS", "append");
+        cmd.env("KOTO_TEST_TRIAL_LIMIT_MS", "60000");
         cmd.env_remove("CLAUDE_CODE_SESSION_ID");
         cmd.current_dir(&self.dir);
         cmd.env("HOME", self.home());
@@ -235,6 +257,7 @@ impl Harness {
         cmd.env_remove("AWS_ACCESS_KEY_ID");
         cmd.env_remove("AWS_SECRET_ACCESS_KEY");
         cmd.env_remove("KOTO_DECIDER");
+        cmd.env_remove("KOTO_CLASSIFIER_STABILITY");
         cmd.env_remove("KOTO_DECIDER_API_KEY");
         cmd.env_remove("KOTO_DECIDER_ENDPOINT");
         // Template commands that call `koto` reach this build.
@@ -245,6 +268,15 @@ impl Harness {
         cmd
     }
 
+    /// A `koto` command with only the key and the endpoint, pointed at the
+    /// stub: no setting says how far the classifier may go.
+    pub fn koto_key(&self) -> Command {
+        let mut cmd = self.koto();
+        cmd.env("KOTO_DECIDER_API_KEY", KEY);
+        cmd.env("KOTO_DECIDER_ENDPOINT", self.stub.url());
+        cmd
+    }
+
     /// A `koto` command with `KOTO_DECIDER=mode` and the key and endpoint
     /// from the environment, pointed at the stub.
     pub fn koto_mode(&self, mode: &str) -> Command {
@@ -252,6 +284,14 @@ impl Harness {
         cmd.env("KOTO_DECIDER", mode);
         cmd.env("KOTO_DECIDER_API_KEY", KEY);
         cmd.env("KOTO_DECIDER_ENDPOINT", self.stub.url());
+        cmd
+    }
+
+    /// A `koto` command with the key and endpoint, pointed at the stub, and
+    /// `KOTO_CLASSIFIER_STABILITY=setting`.
+    pub fn koto_setting(&self, setting: &str) -> Command {
+        let mut cmd = self.koto_key();
+        cmd.env("KOTO_CLASSIFIER_STABILITY", setting);
         cmd
     }
 
@@ -390,4 +430,170 @@ pub fn produce_applied_session_log(dir: &Path) -> PathBuf {
         types
     );
     h.state_path()
+}
+
+// ---------------------------------------------------------------------------
+// templates whose uses may name a stability level
+// ---------------------------------------------------------------------------
+
+/// A template: `states` is the YAML of its states before the terminal
+/// `finished`, and every name in `names` gets a directive.
+pub fn template(initial: &str, states: &str, names: &[&str]) -> String {
+    let mut out = format!(
+        "---\nname: stability\nversion: \"1.0\"\ninitial_state: {initial}\nvariables:\n  \
+         PLAN_DOC:\n    description: Plan path\n    default: docs/plan-7c1e.md\nstates:\n\
+         {states}  finished:\n    terminal: true\n---\n"
+    );
+    for name in names.iter().chain(&["finished"]) {
+        out.push_str(&format!("\n## {name}\n\nDirective of {name}.\n"));
+    }
+    out
+}
+
+/// A `level` line at `indent`, or nothing for a use that names none.
+pub fn level(indent: &str, level: Option<&str>) -> String {
+    level.map_or(String::new(), |l| format!("{indent}stability: {l}\n"))
+}
+
+/// The field `verdict`; `proceed` carries `proceed_mode` when given.
+pub fn verdict_field(stability: Option<&str>, proceed_mode: &str) -> String {
+    format!(
+        r#"      verdict:
+        type: enum
+        values: [proceed, stop]
+        required: true
+        description: Is the change ready?
+        decider:
+{}          answers:
+            proceed: {{description: "The change is ready."{proceed_mode}}}
+            stop: {{description: "The change isn't ready.", mode: never}}
+          escape: {{value: unclear, description: "Can't tell."}}
+          inputs:
+            - {{var: PLAN_DOC, label: plan_path}}
+"#,
+        level("          ", stability)
+    )
+}
+
+/// The field `size`, with `mode` on both answers when given.
+pub fn size_field(stability: Option<&str>, mode: &str) -> String {
+    format!(
+        r#"      size:
+        type: enum
+        values: [small, large]
+        required: true
+        description: How big is the change?
+        decider:
+{}          answers:
+            small: {{description: "One file, one idea."{mode}}}
+            large: {{description: "Several parts that need a plan."{mode}}}
+          escape: {{value: unclear, description: "Can't tell."}}
+          inputs:
+            - {{var: PLAN_DOC, label: plan_path}}
+"#,
+        level("          ", stability)
+    )
+}
+
+pub fn criterion(id: &str, stability: Option<&str>) -> String {
+    format!(
+        r#"          {id}:
+            rule_ref: "https://example.org/rules/{id}"
+            question: "Is the text good on {id}?"
+            pass: "It is."
+            fail: "It isn't."
+            escape: "Can't tell."
+{}"#,
+        level("            ", stability)
+    )
+}
+
+/// The state `name`, with a check over `slice.txt` that marks each
+/// extraction in `extracted.txt`, moving on to `finished`. `gates` holds the
+/// YAML of any gate beside the check, and `when` what the transition tests.
+pub fn check_state(name: &str, (gates, when): (&str, &str), criteria: &str) -> String {
+    format!(
+        r#"  {name}:
+    gates:
+{gates}      comments:
+        type: decider-check
+        command: "echo x >> extracted.txt; cat slice.txt"
+        label: comments
+        criteria:
+{criteria}    transitions:
+      - target: finished
+{when}"#
+    )
+}
+
+/// A template whose one state holds `fields`; `verdict: proceed` moves on.
+pub fn one_state(fields: &str) -> String {
+    let states = format!(
+        r#"  review:
+    accepts:
+{fields}    transitions:
+      - target: work
+        when: {{verdict: proceed}}
+      - target: rework
+        when: {{verdict: stop}}
+{OTHER_STATES}"#
+    );
+    template("review", &states, &["review", "work", "rework"])
+}
+
+/// Two states that wait for the agent, for a question to route to.
+pub const OTHER_STATES: &str = r#"  work:
+    accepts:
+      done: {type: boolean, required: true, description: Done?}
+    transitions:
+      - target: finished
+        when: {done: true}
+  rework:
+    accepts:
+      again: {type: boolean, required: true, description: Again?}
+    transitions:
+      - target: review
+        when: {again: true}
+"#;
+
+/// The stand-in's answer to a two-value question: `first` at `p`.
+pub fn choice(field: &str, first: (&str, f64), second: &str) -> Value {
+    json!({field: {"type": "choice", "choice": first.0,
+        "probabilities": {first.0: first.1, second: 0.99 - first.1, "unclear": 0.01}}})
+}
+
+/// A confident `verdict` on one criterion.
+pub fn graded(verdict: &str) -> Value {
+    let mut p = json!({"pass": 0.02, "fail": 0.02, "unclear": 0.02});
+    p[verdict] = json!(0.96);
+    json!({"type": "choice", "choice": verdict, "probabilities": p})
+}
+
+pub fn write_slice(h: &Harness) {
+    std::fs::write(h.dir.join("slice.txt"), "// add a and b\n").unwrap();
+}
+
+/// Whether the check's command ran.
+pub fn extracted(h: &Harness) -> bool {
+    h.dir.join("extracted.txt").exists()
+}
+
+pub fn state(out: &Value) -> &str {
+    out["state"].as_str().unwrap_or_default()
+}
+
+/// The names of the questions each request asked.
+pub fn asked(h: &Harness) -> Vec<Vec<String>> {
+    h.stub
+        .requests()
+        .iter()
+        .map(|r| {
+            r.json()["questions"]
+                .as_object()
+                .unwrap_or_else(|| panic!("no questions: {}", r.body_str()))
+                .keys()
+                .cloned()
+                .collect()
+        })
+        .collect()
 }

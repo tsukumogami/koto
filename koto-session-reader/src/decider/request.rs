@@ -23,7 +23,7 @@ pub enum DeclaredKind<'a> {
     Boolean,
 }
 
-/// One `accepts` field that carries a `decider` block.
+/// One `accepts` field that carries a classifier question.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DeclaredField<'a> {
     pub name: &'a str,
@@ -36,10 +36,10 @@ pub struct DeclaredField<'a> {
 
 impl<'a> DeclaredField<'a> {
     /// View a compiled field as a declaration. `None` when the field has no
-    /// `decider` block or isn't an `enum` or `boolean` (the compiler
+    /// classifier question or isn't an `enum` or `boolean` (the compiler
     /// rejects a block on any other type).
     pub fn from_schema(name: &'a str, schema: &'a FieldSchema) -> Option<Self> {
-        let decider = schema.decider.as_ref()?;
+        let decider = schema.question()?;
         let kind = match schema.field_type.as_str() {
             "enum" => DeclaredKind::Enum {
                 values: &schema.values,
@@ -302,8 +302,9 @@ pub(crate) mod test_fixtures {
     pub fn answer(description: &str, mode: DeciderMode, threshold: f64) -> DeciderAnswer {
         DeciderAnswer {
             description: description.to_string(),
-            mode,
+            mode: Some(mode),
             threshold,
+            never: false,
         }
     }
 
@@ -333,7 +334,9 @@ pub(crate) mod test_fixtures {
             // Deliberately not alphabetical, to prove `values` order wins.
             values: vec!["proceed".to_string(), "exit".to_string()],
             description: "Is the item clear enough to implement?".to_string(),
+            classifier: None,
             decider: Some(FieldDecider {
+                stability: None,
                 answers,
                 escape: Some(DeciderEscape {
                     value: "unclear".to_string(),
@@ -360,7 +363,9 @@ pub(crate) mod test_fixtures {
             required: true,
             values: vec![],
             description: "The change is ready to merge.".to_string(),
+            classifier: None,
             decider: Some(FieldDecider {
+                stability: None,
                 answers,
                 escape: None,
                 inputs: vec![input("plan", "plan.md"), input("diff_stat", "diff.txt")],
@@ -449,6 +454,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let fields = declared_fields(&accepts);

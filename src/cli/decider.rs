@@ -7,9 +7,10 @@
 //! compile cache), and reads the fixture file. It writes no ledger line,
 //! no session event, and no file of any kind, and it never changes a mode.
 //!
-//! Whether a fixture run may send anything is decided by
+//! A fixture run may send something only when
 //! [`crate::decider::build_decider`], which asks
-//! `DeciderSettings::opted_in()` and nothing else.
+//! `DeciderSettings::opted_in()`, returns a client. It judges a question of
+//! any level, on `stable` and on `experimental` alike.
 //!
 //! Exit codes: 0 when the report printed (whether or not any value is
 //! eligible); 2 for a caller problem (not opted in, a bad template, state,
@@ -26,8 +27,7 @@ use crate::decider::report::{
     JudgeInput, LedgerRead, Report, ReportOptions,
 };
 use crate::decider::request::{declared_fields, DeclaredField};
-use crate::decider::{build_decider, EffectiveModes};
-use crate::engine::decider::DeciderPolicy;
+use crate::decider::{build_decider, declared_mode, EffectiveModes};
 use crate::template::decider::declaration_hash;
 
 use super::{EXIT_CALLER_ERROR, EXIT_INFRASTRUCTURE};
@@ -202,19 +202,22 @@ fn fixture_run(
     for w in &warnings {
         eprintln!("warning: {}", w);
     }
+    // A question is judged whatever its level, since the run is the user's
+    // own request, but not when the user's setting is `none`.
     let Some(decider) = build_decider(&settings) else {
         fail(
             EXIT_CALLER_ERROR,
-            "fixture runs need an opted-in decider: set KOTO_DECIDER (or decider.mode in \
-             ~/.koto/config.toml) to shadow or auto, provide an API key, and use an endpoint \
-             from the key's own layer or the default; nothing was sent",
+            "fixture runs need an opted-in decider: set KOTO_CLASSIFIER_STABILITY to stable or \
+             experimental, remove an off or shadow from KOTO_DECIDER and decider.mode, provide \
+             an API key, and use an endpoint from the key's own layer or the default; nothing \
+             was sent",
         );
     };
 
-    let policy = DeciderPolicy::from_settings(&settings);
     let mut modes = EffectiveModes::new();
     for (value, answer) in &field.decider.answers {
-        modes.set(field.name, value.as_str(), policy.mode_for(answer.mode));
+        let mode = declared_mode(field.decider.stability, answer);
+        modes.set(field.name, value.as_str(), mode);
     }
 
     let results = run_fixtures(decider.as_ref(), &field, &modes, &cases).unwrap_or_else(|e| {

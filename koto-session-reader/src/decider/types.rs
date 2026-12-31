@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,11 +51,12 @@ impl fmt::Debug for ApiKey {
     }
 }
 
-/// The user's global decider mode, ordered `Off < Shadow < Auto`.
+/// A value of the older setting, `decider.mode` or `KOTO_DECIDER`, ordered
+/// `Off < Shadow < Auto`.
 ///
-/// The effective global mode is the minimum of the user-level mode (env
-/// or user config) and the project mode, so a repository can only lower
-/// it. `never` is a template-only mode and is not a valid global mode.
+/// No use is asked by it any more. koto reads it as a
+/// [`super::stability::ClassifierSetting`]: `auto` is `stable`, and the other
+/// two are `none`. `never` is a template-only mode and isn't a value here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GlobalMode {
@@ -129,6 +131,17 @@ pub trait Decider {
 
     /// Ask the provider to answer `req`.
     fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, DeciderError>;
+
+    /// [`decide`](Self::decide) in at most `limit`, or in the implementation's
+    /// own time when that is shorter. The default is `decide`, for one that
+    /// waits for nothing.
+    fn decide_within(
+        &self,
+        req: &DecisionRequest,
+        _limit: Duration,
+    ) -> Result<DecisionResponse, DeciderError> {
+        self.decide(req)
+    }
 }
 
 /// One consultation: every declared field of a state, plus the labelled

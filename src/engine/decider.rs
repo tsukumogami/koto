@@ -3,9 +3,10 @@
 //! When a state with a `decider` declaration would stop for evidence, the
 //! loop asks a [`DeciderPort`] whether an opted-in decider can answer
 //! instead (DESIGN-jev-decision-offload.md, Decision 2). This module holds
-//! the port interface, the per-value mode rule ([`effective_mode`]), the
-//! visit boundary ([`visit_start_index`], [`prior_consultation`]), and the
-//! pure decision of whether an answer applies.
+//! the port interface, the choice of each value's mode
+//! ([`DeciderPolicy::mode_for`]), the visit boundary ([`visit_start_index`],
+//! [`prior_consultation`]), and the pure decision of whether an answer
+//! applies.
 //!
 //! Nothing here does file or network I/O. Locking, reading the log under
 //! the lock, assembling inputs, and calling the provider belong to the
@@ -22,17 +23,18 @@ use crate::decider::record::{
     ConsultationOutcome, DeciderConsultation, FieldConsultation, UnavailableInput,
 };
 use crate::decider::request::{declared_fields, DeclaredField};
-use crate::decider::types::{
-    DeciderError, DecisionResponse, GlobalMode, SettingOrigin, UsageTally,
-};
+use crate::decider::stability::{answer_mode, use_policy, ClassifierSetting, UsePolicy};
+use crate::decider::types::{DeciderError, DecisionResponse, SettingOrigin, UsageTally};
 use crate::engine::advance::{conditional_match_indices, AdvanceError};
 use crate::engine::evidence::validate_evidence;
 use crate::engine::persistence::{any_entry_index, derive_state_from_log};
-use crate::engine::types::{Event, EventPayload};
-use crate::template::decider::{declaration_hash, DeciderMode};
+use crate::engine::types::{now_iso8601, Event, EventPayload};
+use crate::session::HeldRecord;
+use crate::template::decider::{declaration_hash, DeciderAnswer, DeciderMode, FieldDecider};
 use crate::template::types::{CompiledTemplate, TemplateState};
 
-/// Most consultations one `koto next` makes. Consultations that ended at
+/// Most consultations one `koto next` makes for stable uses, and again for
+/// those on trial, which have a count of their own. Consultations that ended at
 /// `input_unavailable` or `error` count; a [`ConsultReply::Skipped`] doesn't.
 pub const MAX_CONSULTATIONS_PER_CALL: usize = 4;
 
@@ -46,75 +48,43 @@ const UNKNOWN_MODEL: &str = "unknown";
 // Modes
 // ---------------------------------------------------------------------------
 
-/// The mode of one declared value after every layer has had its say.
-///
-/// The minimum of the user mode, the project mode (absent means no project
-/// limit), and the template's per-value mode, in the order
-/// `off < shadow < auto`. A template `never` ranks as `shadow` for deciding
-/// whether to consult, and is returned as [`DeciderMode::Never`] whenever
-/// the result isn't `off`, so it is recorded as `never` and never applied.
-///
-/// This is the only definition of the rule. Config, the CLI, and the
-/// decider module call it rather than re-deriving a mode.
-pub fn effective_mode(
-    user: GlobalMode,
-    project: Option<GlobalMode>,
-    template: DeciderMode,
-) -> DeciderMode {
-    fn rank_global(m: GlobalMode) -> u8 {
-        match m {
-            GlobalMode::Off => 0,
-            GlobalMode::Shadow => 1,
-            GlobalMode::Auto => 2,
-        }
-    }
-    let template_rank = match template {
-        DeciderMode::Off => 0,
-        DeciderMode::Shadow | DeciderMode::Never => 1,
-        DeciderMode::Auto => 2,
-    };
-    let rank = rank_global(user)
-        .min(project.map_or(2, rank_global))
-        .min(template_rank);
-    match (rank, template) {
-        (0, _) => DeciderMode::Off,
-        (_, DeciderMode::Never) => DeciderMode::Never,
-        (1, _) => DeciderMode::Shadow,
-        _ => DeciderMode::Auto,
-    }
-}
-
-/// The effective global mode: [`effective_mode`] with no template limit,
-/// as a [`GlobalMode`]. What `resolve_decider` reports as the user's mode
-/// after the project minimum.
-pub fn effective_global_mode(user: GlobalMode, project: Option<GlobalMode>) -> GlobalMode {
-    match effective_mode(user, project, DeciderMode::Auto) {
-        DeciderMode::Off => GlobalMode::Off,
-        DeciderMode::Shadow | DeciderMode::Never => GlobalMode::Shadow,
-        DeciderMode::Auto => GlobalMode::Auto,
-    }
-}
-
-/// The user and project modes a port consults under.
+/// The setting a port consults under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeciderPolicy {
-    /// `KOTO_DECIDER` or user `decider.mode`.
-    pub user: GlobalMode,
-    /// Project `decider.mode`; `None` when the project sets none.
-    pub project: Option<GlobalMode>,
+    /// How far koto may go with a use.
+    pub setting: ClassifierSetting,
 }
 
 impl DeciderPolicy {
     pub fn from_settings(settings: &DeciderSettings) -> Self {
         DeciderPolicy {
-            user: settings.user_mode(),
-            project: settings.project_mode(),
+            setting: settings.classifier(),
         }
     }
 
-    /// [`effective_mode`] for a template value under this policy.
-    pub fn mode_for(&self, template: DeciderMode) -> DeciderMode {
-        effective_mode(self.user, self.project, template)
+    /// The mode `answer`, one of `question`'s, is evaluated in.
+    pub fn mode_for(&self, question: &FieldDecider, answer: &DeciderAnswer) -> DeciderMode {
+        answer_mode(use_policy(self.setting, question.stability), answer)
+    }
+
+    /// Whether a run asks `question` at all: not when the setting rules it
+    /// out, and not when every one of its answers is `off`.
+    fn asks(&self, question: &FieldDecider) -> bool {
+        let mut answers = question.answers.values();
+        answers.any(|a| self.mode_for(question, a) != DeciderMode::Off)
+    }
+
+    /// Whether `question` is on trial: asked and recorded, while the agent
+    /// decides.
+    fn on_trial(&self, question: &FieldDecider) -> bool {
+        use_policy(self.setting, question.stability) == UsePolicy::Record
+    }
+
+    /// Whether `state` has a question that a stop there would ask on trial.
+    pub(crate) fn asks_on_trial(&self, state: &TemplateState) -> bool {
+        let fields = state.accepts.as_ref().map(declared_fields);
+        let mut fields = fields.iter().flatten();
+        fields.any(|f| self.asks(f.decider) && self.on_trial(f.decider))
     }
 }
 
@@ -122,9 +92,11 @@ impl DeciderPolicy {
 // The port
 // ---------------------------------------------------------------------------
 
-/// Holds whatever serializes a consultation (the CLI's `decider.lock`)
+/// Holds whatever serializes a consultation (the CLI's `decider.lock`, or
+/// for a question on trial its `classifier-trial.lock`)
 /// until the engine drops it. The engine drops it only after appending
-/// `decider_consulted`, any decider evidence, and the `transitioned` event.
+/// `decider_consulted`, any decider evidence, and the `transitioned` event,
+/// or gives it to [`DeciderPort::hold_trial`] with a trial's records.
 pub struct VisitGuard {
     _held: Option<Box<dyn std::any::Any>>,
 }
@@ -155,8 +127,11 @@ pub struct ConsultRequest<'a> {
     /// The state that would stop for evidence.
     pub state: &'a str,
     pub template_state: &'a TemplateState,
-    /// The state's declared fields, in declaration order.
+    /// The fields to ask about, in declaration order.
     pub fields: &'a [DeclaredField<'a>],
+    /// Whether the fields are on trial. A trial shares no lock and no budget
+    /// with a use that may act.
+    pub trial: bool,
 }
 
 /// What the provider call produced.
@@ -191,8 +166,8 @@ pub struct Consultation {
     /// The visit moved on while the provider call was in flight: the
     /// port's re-read after the call (still under the lock) found the
     /// session out of the state, in a later visit to it, or holding
-    /// evidence for a declared field. The consultation is still recorded,
-    /// once, but never applied.
+    /// evidence for a field that was asked. The consultation is still
+    /// recorded, once, but never applied.
     pub superseded: bool,
     pub guard: VisitGuard,
 }
@@ -214,23 +189,41 @@ pub enum ConsultReply {
 /// when `DeciderSettings::opted_in()` holds, so a tick with no port makes
 /// no consultation, takes no lock, and makes no network call.
 pub trait DeciderPort {
-    /// The user and project modes to consult under.
+    /// The settings to consult under.
     fn policy(&self) -> &DeciderPolicy;
 
     /// Consult for the visit `req` names, or say why not.
     fn consult(&mut self, req: &ConsultRequest<'_>) -> ConsultReply;
 
-    /// Called exactly once after each `decider_consulted` event is durably
-    /// appended, while the visit's guard is still held.
+    /// Called exactly once after each `decider_consulted` event the engine
+    /// durably appends, while the visit's guard is still held.
     fn recorded(&mut self, _event: &EventPayload) {}
 
     /// The `context_read` events for the context inputs the last
     /// [`consult`](Self::consult) read, taken (so a second call returns
-    /// none). The engine appends them, best-effort, just before that
-    /// consultation's `decider_consulted`. The default reads nothing.
-    fn take_context_reads(&mut self) -> Vec<EventPayload> {
+    /// none), with the time the reads were done. The engine appends them,
+    /// best-effort, just before that consultation's `decider_consulted`, or
+    /// passes them to [`hold_trial`](Self::hold_trial) with it. The default
+    /// reads nothing.
+    fn take_context_reads(&mut self) -> Vec<HeldRecord> {
         Vec::new()
     }
+
+    /// Keep the records of a question on trial, in the order they belong in
+    /// the log, and the visit's guard with them. The engine appends nothing
+    /// for a trial and doesn't call [`recorded`](Self::recorded): the
+    /// records go out with the first event appended after this through the
+    /// port's holder, which for a question is one after the loop.
+    /// The default loses them and lets go of the guard.
+    fn hold_trial(&mut self, _records: Vec<HeldRecord>, _guard: VisitGuard) {}
+
+    /// Grade what is on trial among the checks of `state`. Called once for
+    /// each state the loop reaches, after its gates were evaluated and logged
+    /// and before the engine decides what blocks. It gives nothing back: a
+    /// trial changes neither the gates' results nor what blocks.
+    /// `question_follows` says whether the state has a question on trial too,
+    /// which shares the trials' time with them. The default does nothing.
+    fn trial_checks(&mut self, _state: &str, _question_follows: bool) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -334,8 +327,8 @@ pub(crate) struct StopContext<'a> {
 pub(crate) enum StopOutcome {
     /// No consultation was recorded; stop as an opted-out user would.
     NotConsulted,
-    /// A consultation was recorded but not applied; stop as an opted-out
-    /// user would.
+    /// A consultation was made but not applied: its record is appended, or
+    /// held for a question on trial. Stop as an opted-out user would.
     NotApplied,
     /// Decider evidence was appended; take the transition to `target`, then
     /// drop `guard`. `edge` is the index of the matched transition and
@@ -361,19 +354,21 @@ fn field_modes(
                 .decider
                 .answers
                 .iter()
-                .map(|(value, answer)| (value.clone(), policy.mode_for(answer.mode)))
+                .map(|(value, answer)| (value.clone(), policy.mode_for(f.decider, answer)))
                 .collect();
             (f.name.to_string(), modes)
         })
         .collect()
 }
 
-/// Consult at a stop, if this stop is eligible, and record the result.
+/// Consult at a stop, if this stop is eligible, and record the result; for a
+/// question on trial, hand the record to the port and append nothing.
 ///
 /// Eligible means: the state accepts evidence and declares at least one
-/// field, its gates passed, the call is under its cap, some declared value
-/// isn't `off`, and the agent's evidence holds no declared field. The port
-/// then decides whether this visit has already been consulted.
+/// field the settings let koto ask about, its gates passed, the call is
+/// under its cap, and the agent's evidence holds none of those fields. A
+/// field that isn't asked is left to the agent as if it declared no question.
+/// The port then decides whether this visit has already been consulted.
 pub(crate) fn consult_at_stop<F>(
     port: &mut dyn DeciderPort,
     ctx: &StopContext<'_>,
@@ -389,7 +384,8 @@ where
     if ctx.gates_failed || *consultations >= MAX_CONSULTATIONS_PER_CALL {
         return Ok(StopOutcome::NotConsulted);
     }
-    let fields = declared_fields(accepts);
+    let mut fields = declared_fields(accepts);
+    fields.retain(|f| port.policy().asks(f.decider));
     if fields.is_empty()
         || fields
             .iter()
@@ -398,18 +394,15 @@ where
         return Ok(StopOutcome::NotConsulted);
     }
     let modes = field_modes(port.policy(), &fields);
-    if modes
-        .values()
-        .flat_map(|m| m.values())
-        .all(|m| *m == DeciderMode::Off)
-    {
-        return Ok(StopOutcome::NotConsulted);
-    }
+    // The compiler refuses a stable question beside one of another kind, and
+    // an experimental and an unnamed one have the same policy: one is all.
+    let trial = fields.iter().any(|f| port.policy().on_trial(f.decider));
 
     let consultation = match port.consult(&ConsultRequest {
         state: ctx.state,
         template_state: ctx.template_state,
         fields: &fields,
+        trial,
     }) {
         ConsultReply::Skipped => return Ok(StopOutcome::NotConsulted),
         ConsultReply::Consulted(c) => *c,
@@ -438,7 +431,8 @@ where
             .map(|f| {
                 (
                     f.name.to_string(),
-                    FieldConsultation::unevaluated(hashes[f.name].clone(), modes[f.name].clone()),
+                    FieldConsultation::unevaluated(hashes[f.name].clone(), modes[f.name].clone())
+                        .at_level(f.decider.stability),
                 )
             })
             .collect()
@@ -488,7 +482,8 @@ where
                                     hashes[f.name].clone(),
                                     modes[f.name].clone(),
                                     eval,
-                                ),
+                                )
+                                .at_level(f.decider.stability),
                             )
                         })
                         .collect();
@@ -507,8 +502,9 @@ where
     };
 
     // A visit that moved on during the call keeps its record but never
-    // gets the answer applied.
-    if superseded {
+    // gets the answer applied. Neither does a trial, whatever its answers'
+    // modes are.
+    if superseded || trial {
         apply = None;
         if outcome == ConsultationOutcome::Applied {
             outcome = ConsultationOutcome::NotApplied;
@@ -535,8 +531,18 @@ where
         input_bytes: unavailable.and_then(|u| u.bytes),
     });
     // The inputs the consultation read come just before it, best-effort.
-    for read in port.take_context_reads() {
-        crate::session::context_log::append_best_effort(&read, |p| append_event(p));
+    let mut records = port.take_context_reads();
+    if trial {
+        records.push(HeldRecord {
+            payload,
+            timestamp: now_iso8601(),
+            visit_seq,
+        });
+        port.hold_trial(records, guard);
+        return Ok(StopOutcome::NotApplied);
+    }
+    for read in records {
+        crate::session::context_log::append_best_effort(&read.payload, |p| append_event(p));
     }
     // A failed append falls back to the opted-out stop: the decider never
     // turns a tick into an error.
@@ -625,46 +631,32 @@ mod tests {
     use super::*;
     use crate::decider::types::ErrorClass;
     use crate::engine::types::Event;
-
-    // -- effective_mode ---------------------------------------------------
-
-    use DeciderMode as D;
-    use GlobalMode as G;
+    use crate::template::decider::Stability;
 
     #[test]
-    fn per_value_mode_is_the_minimum_of_the_three() {
-        // User lowest.
-        assert_eq!(effective_mode(G::Shadow, Some(G::Auto), D::Auto), D::Shadow);
-        assert_eq!(effective_mode(G::Off, Some(G::Auto), D::Auto), D::Off);
-        // Project lowest.
-        assert_eq!(effective_mode(G::Auto, Some(G::Shadow), D::Auto), D::Shadow);
-        assert_eq!(effective_mode(G::Auto, Some(G::Off), D::Auto), D::Off);
-        // Template lowest.
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Shadow), D::Shadow);
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Off), D::Off);
-        // All auto, and no project limit.
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Auto), D::Auto);
-        assert_eq!(effective_mode(G::Auto, None, D::Auto), D::Auto);
-    }
-
-    #[test]
-    fn never_is_consulted_as_shadow_and_recorded_as_never() {
-        // Under user and project auto: consulted (not off), recorded never.
-        assert_eq!(effective_mode(G::Auto, Some(G::Auto), D::Never), D::Never);
-        assert_eq!(effective_mode(G::Auto, None, D::Never), D::Never);
-        assert_eq!(effective_mode(G::Shadow, None, D::Never), D::Never);
-        // Off anywhere still wins.
-        assert_eq!(effective_mode(G::Off, None, D::Never), D::Off);
-        assert_eq!(effective_mode(G::Auto, Some(G::Off), D::Never), D::Off);
-    }
-
-    #[test]
-    fn effective_global_mode_is_the_user_project_minimum() {
-        assert_eq!(effective_global_mode(G::Auto, None), G::Auto);
-        assert_eq!(effective_global_mode(G::Auto, Some(G::Shadow)), G::Shadow);
-        assert_eq!(effective_global_mode(G::Shadow, Some(G::Auto)), G::Shadow);
-        assert_eq!(effective_global_mode(G::Auto, Some(G::Off)), G::Off);
-        assert_eq!(effective_global_mode(G::Off, Some(G::Auto)), G::Off);
+    fn a_values_mode_follows_the_setting_the_level_and_never() {
+        use ClassifierSetting as S;
+        use DeciderMode as D;
+        let tpl = chain_with(&[("s1", "last")], true, "");
+        let field = &tpl.states["s1"].accepts.as_ref().unwrap()["verdict"];
+        let mut question = field.question().unwrap().clone();
+        // `go` is marked never and `hold` isn't.
+        for (setting, level, go, hold) in [
+            (S::None, Some(Stability::Stable), D::Off, D::Off),
+            (S::Stable, Some(Stability::Stable), D::Never, D::Auto),
+            (S::Experimental, Some(Stability::Stable), D::Never, D::Auto),
+            (S::Stable, None, D::Off, D::Off),
+            (S::Experimental, None, D::Never, D::Shadow),
+        ] {
+            question.stability = level;
+            let policy = DeciderPolicy { setting };
+            let mode = |v: &str| policy.mode_for(&question, &question.answers[v]);
+            assert_eq!(
+                (mode("go"), mode("hold")),
+                (go, hold),
+                "{setting:?} {level:?}"
+            );
+        }
     }
 
     // -- visit boundary ---------------------------------------------------
@@ -895,12 +887,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("compile: {:#}\n{}", e, src))
     }
 
-    const DECIDER: &str = r#"{answers: {go: {description: "Yes.", mode: GO_MODE}, hold: {description: "No.", mode: auto}}, escape: {value: unclear, description: "Unknown."}, inputs: [{var: NOTE, label: note}]}"#;
+    const DECIDER: &str = r#"{stability: stable, answers: {go: {description: "Yes."GO_NEVER}, hold: {description: "No."}}, escape: {value: unclear, description: "Unknown."}, inputs: [{var: NOTE, label: note}]}"#;
 
-    /// Declared states `(name, go_target)`, each with `verdict` (`go` in
-    /// `go_mode`, `hold` in auto) routing `go` to its target and `hold` to
+    fn decider(go_never: bool) -> String {
+        DECIDER.replace("GO_NEVER", if go_never { ", mode: never" } else { "" })
+    }
+
+    /// Declared states `(name, go_target)`, each with a stable `verdict` (`go`
+    /// marked never when `go_never`) routing `go` to its target and `hold` to
     /// `parked`. `last` and `parked` are undeclared, non-terminal stops.
-    fn chain_with(states: &[(&str, &str)], go_mode: &str, gates: &str) -> CompiledTemplate {
+    fn chain_with(states: &[(&str, &str)], go_never: bool, gates: &str) -> CompiledTemplate {
         let mut src = format!(
             "---\nname: chain\nversion: \"1.0\"\ninitial_state: {}\nvariables:\n  NOTE:\n    description: n\n    default: x\nstates:\n",
             states[0].0
@@ -908,7 +904,7 @@ mod tests {
         for (name, target) in states {
             src.push_str(&format!(
                 "  {name}:\n{gates}    accepts:\n      verdict:\n        type: enum\n        values: [go, hold]\n        required: true\n        description: \"Go on?\"\n        decider: {decider}\n    transitions:\n      - target: {target}\n        when:\n          verdict: go\n      - target: parked\n        when:\n          verdict: hold\n",
-                decider = DECIDER.replace("GO_MODE", go_mode),
+                decider = decider(go_never),
             ));
         }
         src.push_str(
@@ -922,7 +918,7 @@ mod tests {
     }
 
     fn chain(states: &[(&str, &str)]) -> CompiledTemplate {
-        chain_with(states, "auto", "")
+        chain_with(states, false, "")
     }
 
     enum Scripted {
@@ -945,6 +941,10 @@ mod tests {
         /// Report every consultation as superseded (the visit moved on
         /// during the call).
         superseded: bool,
+        /// What each `hold_trial` was given.
+        held: Vec<(Vec<HeldRecord>, VisitGuard)>,
+        /// Whether a question follows, as each `trial_checks` was told.
+        follows: Vec<bool>,
     }
 
     struct DropProbe {
@@ -960,22 +960,20 @@ mod tests {
 
     impl FakePort {
         fn new(replies: Vec<Scripted>) -> Self {
-            Self::with_policy(replies, GlobalMode::Auto, None)
+            Self::with_setting(replies, ClassifierSetting::Stable)
         }
 
-        fn with_policy(
-            replies: Vec<Scripted>,
-            user: GlobalMode,
-            project: Option<GlobalMode>,
-        ) -> Self {
+        fn with_setting(replies: Vec<Scripted>, setting: ClassifierSetting) -> Self {
             FakePort {
-                policy: DeciderPolicy { user, project },
+                policy: DeciderPolicy { setting },
                 replies: replies.into(),
                 calls: 0,
                 appended: Rc::new(Cell::new(0)),
                 drops: Rc::new(RefCell::new(Vec::new())),
                 recorded: Vec::new(),
                 superseded: false,
+                held: Vec::new(),
+                follows: Vec::new(),
             }
         }
     }
@@ -1037,6 +1035,14 @@ mod tests {
             assert!(matches!(event, EventPayload::DeciderConsulted(_)));
             self.recorded
                 .push((self.appended.get(), self.drops.borrow().len()));
+        }
+
+        fn hold_trial(&mut self, records: Vec<HeldRecord>, guard: VisitGuard) {
+            self.held.push((records, guard));
+        }
+
+        fn trial_checks(&mut self, _state: &str, question_follows: bool) {
+            self.follows.push(question_follows);
         }
     }
 
@@ -1111,7 +1117,7 @@ mod tests {
     fn value_routed_decider() -> CompiledTemplate {
         let src = format!(
             "---\nname: vr\nversion: \"1.0\"\ninitial_state: s1\nvariables:\n  NOTE:\n    description: n\n    default: x\n  MODE:\n    description: m\n    values: [auto, interactive]\n    default: interactive\nstates:\n  s1:\n    accepts:\n      verdict:\n        type: enum\n        values: [go, hold]\n        required: true\n        description: \"Go on?\"\n        decider: {decider}\n    transitions:\n      - target: last\n        when:\n          verdict: go\n          vars.MODE: auto\n      - target: parked\n        when:\n          verdict: go\n          vars.MODE: interactive\n      - target: parked\n        when:\n          verdict: hold\n  parked:\n    accepts:\n      ok:\n        type: boolean\n        required: true\n        description: ok\n    transitions:\n      - target: done\n        when:\n          ok: true\n  last:\n    accepts:\n      ok:\n        type: boolean\n        required: true\n        description: ok\n    transitions:\n      - target: done\n        when:\n          ok: true\n  done:\n    terminal: true\n---\n\n## s1\n\ns\n\n## parked\n\np\n\n## last\n\nl\n\n## done\n\nd\n",
-            decider = DECIDER.replace("GO_MODE", "auto"),
+            decider = decider(false),
         );
         compile_src(&src)
     }
@@ -1350,7 +1356,7 @@ mod tests {
     fn a_failed_gate_skips_the_consultation() {
         let tpl = chain_with(
             &[("s1", "last")],
-            "auto",
+            false,
             "    gates:\n      ci:\n        type: command\n        command: \"true\"\n",
         );
         let mut port = FakePort::new(vec![]);
@@ -1367,9 +1373,9 @@ mod tests {
     }
 
     #[test]
-    fn all_values_off_skips_the_consultation() {
+    fn the_setting_none_skips_the_consultation() {
         let tpl = chain(&[("s1", "last")]);
-        let mut port = FakePort::with_policy(vec![], GlobalMode::Auto, Some(GlobalMode::Off));
+        let mut port = FakePort::with_setting(vec![], ClassifierSetting::None);
         let (r, _) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
         assert_eq!(port.calls, 0);
         assert!(is_evidence_required(&r));
@@ -1489,7 +1495,7 @@ mod tests {
 
     #[test]
     fn never_is_consulted_recorded_and_not_applied() {
-        let tpl = chain_with(&[("s1", "last")], "never", "");
+        let tpl = chain_with(&[("s1", "last")], true, "");
         let mut port = FakePort::new(vec![GO]);
         let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
         assert_eq!(port.calls, 1);
@@ -1504,20 +1510,88 @@ mod tests {
         );
     }
 
+    /// One state whose question is experimental: named so, or without a level
+    /// and then with `auto` on every answer.
+    fn experimental(level: Option<Stability>) -> CompiledTemplate {
+        let mut tpl = chain(&[("s1", "last")]);
+        let accepts = tpl.states.get_mut("s1").unwrap().accepts.as_mut().unwrap();
+        let field = accepts.get_mut("verdict").unwrap();
+        let mut question = field.classifier.take().unwrap();
+        question.stability = level;
+        for answer in question.answers.values_mut() {
+            answer.mode = level.is_none().then_some(DeciderMode::Auto);
+        }
+        match level {
+            None => field.decider = Some(question),
+            Some(_) => field.classifier = Some(question),
+        }
+        tpl
+    }
+
     #[test]
-    fn project_shadow_or_user_shadow_is_not_applied() {
-        let tpl = chain(&[("s1", "last")]);
-        for (user, project) in [
-            (GlobalMode::Auto, Some(GlobalMode::Shadow)),
-            (GlobalMode::Shadow, Some(GlobalMode::Auto)),
+    fn an_experimental_question_is_asked_only_on_experimental() {
+        for level in [None, Some(Stability::Experimental)] {
+            let tpl = experimental(level);
+            for (setting, calls) in [
+                (ClassifierSetting::None, 0),
+                (ClassifierSetting::Stable, 0),
+                (ClassifierSetting::Experimental, 1),
+            ] {
+                let mut port = FakePort::with_setting(vec![GO], setting);
+                let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
+                assert_eq!(port.calls, calls, "{:?} on {:?}", level, setting);
+                assert_eq!(r.final_state, "s1");
+                assert!(events.is_empty());
+            }
+        }
+    }
+
+    /// The time itself is the holder's: here the checks are told of the question.
+    #[test]
+    fn a_states_checks_leave_500_ms_for_its_question() {
+        let gates = "    gates:\n      notes: {type: context-exists, key: notes.md}\n";
+        let stable = || chain(&[("s1", "last")]);
+        let mut gated = chain_with(&[("s1", "last")], false, gates);
+        gated.states.get_mut("s1").unwrap().accepts =
+            experimental(None).states["s1"].accepts.clone();
+        let named = || experimental(Some(Stability::Experimental));
+        use ClassifierSetting::{Experimental, Stable};
+        for (case, tpl, start, setting, follows) in [
+            ("on trial", named(), "s1", Experimental, true),
+            ("unnamed", experimental(None), "s1", Experimental, true),
+            ("after gates", gated, "s1", Experimental, true),
+            ("left out by the setting", named(), "s1", Stable, false),
+            ("a stable one", stable(), "s1", Experimental, false),
+            ("none", stable(), "last", Experimental, false),
         ] {
-            let mut port = FakePort::with_policy(vec![GO], user, project);
+            let mut port = FakePort::with_setting(vec![Scripted::Skip], setting);
+            run(&tpl, start, BTreeMap::new(), Some(&mut port), false);
+            assert_eq!(port.follows, [follows], "{case}");
+        }
+    }
+
+    #[test]
+    fn a_trial_is_held_and_never_applied() {
+        for level in [None, Some(Stability::Experimental)] {
+            let tpl = experimental(level);
+            let mut port = FakePort::with_setting(vec![GO], ClassifierSetting::Experimental);
             let (r, events) = run(&tpl, "s1", BTreeMap::new(), Some(&mut port), false);
-            assert_eq!(port.calls, 1);
-            assert_eq!(r.final_state, "s1");
-            let c = consultation(&events);
-            assert_eq!(c.outcome, ConsultationOutcome::NotApplied);
-            assert_eq!(c.fields["verdict"].modes["go"], DeciderMode::Shadow);
+            assert_eq!(port.calls, 1, "{level:?}");
+            assert_eq!(r.final_state, "s1", "{level:?}: the answer was applied");
+            assert_eq!(names(&events), Vec::<&str>::new(), "{level:?}");
+            assert!(port.recorded.is_empty(), "{level:?}");
+            assert_eq!(port.held.len(), 1, "{level:?}");
+            let (records, guard) = port.held.pop().unwrap();
+            assert_eq!(records.len(), 1, "{level:?}");
+            assert_eq!(records[0].visit_seq, 1, "{level:?}");
+            let EventPayload::DeciderConsulted(c) = &records[0].payload else {
+                panic!("{level:?}: {:?}", records[0]);
+            };
+            assert_eq!(c.outcome, ConsultationOutcome::NotApplied, "{level:?}");
+            assert_eq!(c.fields["verdict"].winning.as_deref(), Some("go"));
+            assert!(port.drops.borrow().is_empty(), "{level:?}: guard let go");
+            drop(guard);
+            assert_eq!(port.drops.borrow().len(), 1, "{level:?}");
         }
     }
 

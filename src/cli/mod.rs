@@ -52,6 +52,7 @@ pub(crate) mod short_retention;
 mod sink_check;
 mod store_guard;
 pub mod task_spawn_error;
+pub mod trial;
 pub mod validate_feed;
 pub mod vars;
 #[cfg(test)]
@@ -7575,7 +7576,28 @@ struct TickGates<'a> {
 
 #[cfg(unix)]
 impl TickGates<'_> {
-    /// Substitute every field of `gates` ([`substitute_gate_fields`]), then
+    /// Substitute every field of `gates` ([`substitute_gate_fields`]).
+    fn substitute(
+        &self,
+        gates: &std::collections::BTreeMap<String, crate::template::types::Gate>,
+    ) -> std::result::Result<
+        std::collections::BTreeMap<String, crate::template::types::Gate>,
+        crate::engine::substitute::GateRefusal,
+    > {
+        substitute_gate_fields(
+            gates,
+            self.runtime_vars,
+            self.variables,
+            self.overlay,
+            self.capture_names,
+            CommandPlace {
+                start: self.execution_dir,
+                env: self.command_env,
+            },
+        )
+    }
+
+    /// [Substitute](Self::substitute) every field of `gates`, then
     /// evaluate them. A reference to an undelivered capture is refused
     /// before anything runs.
     fn evaluate(
@@ -7589,17 +7611,7 @@ impl TickGates<'_> {
         // Each criterion's declaration hash covers the command as the
         // template wrote it, so it is taken before substitution.
         let hashes = crate::cli::check_evaluator::declaration_hashes(gates);
-        let substituted = substitute_gate_fields(
-            gates,
-            self.runtime_vars,
-            self.variables,
-            self.overlay,
-            self.capture_names,
-            CommandPlace {
-                start: self.execution_dir,
-                env: self.command_env,
-            },
-        )?;
+        let substituted = self.substitute(gates)?;
         let check_eval = |name: &str, gate: &crate::template::types::Gate| {
             match self.checks {
                 Some(evaluator) => evaluator.evaluate(
@@ -8599,24 +8611,39 @@ fn handle_next(
         }
     };
 
-    // Decider checks (DESIGN-koto-decider-checks.md, Decision 4). A user who
-    // can't consult -- not opted in, or no provider could be built -- gets a
-    // view of the template with every decider check removed, for the whole
-    // tick, so the state behaves exactly as if none were declared. The view
-    // is built only when the template declares one.
+    // Someone whose key goes unused because the classifier is off is told so
+    // at the first state with a use. The view built next has no checks left on
+    // `none`, so those states are read from the whole template.
+    let unused_key = crate::cli::check_evaluator::UnusedKeyLine::new(
+        decider_settings.unused_key_line(),
+        &compiled,
+    );
+    unused_key.reached(&machine_state.current_state);
+
+    // Decider checks (DESIGN-koto-decider-checks.md, Decision 4). The tick
+    // runs on a view of the template that holds only the criteria the user's
+    // settings let act, and no check without one, so a state behaves exactly
+    // as if the rest weren't declared. Those to be asked on trial are kept
+    // apart, for the evaluator alone. A user who can't consult --
+    // not opted in, or no provider could be built -- keeps none. The view is
+    // built only when the template declares a check.
     let has_decider_checks = crate::cli::check_evaluator::declares_checks(&compiled);
     let check_provider = if has_decider_checks && decider_settings.opted_in() {
         crate::decider::build_decider(&decider_settings)
     } else {
         None
     };
-    let compiled = if has_decider_checks && check_provider.is_none() {
-        crate::cli::check_evaluator::without_checks(compiled)
+    let (compiled, trial_checks) = if has_decider_checks {
+        let setting = match check_provider {
+            Some(_) => decider_settings.classifier(),
+            None => crate::decider::ClassifierSetting::None,
+        };
+        crate::cli::check_evaluator::for_setting(compiled, setting)
     } else {
-        compiled
+        (compiled, Default::default())
     };
     // The per-call consultation cap, shared by the routing decider's port and
-    // the check evaluator.
+    // the check evaluator. What is asked on trial draws from the holder's own.
     let consult_budget = crate::cli::check_evaluator::ConsultBudget::new();
     // The per-call unit budget unit-mode checks draw from, apart from the
     // shared cap so units never spend the routing decider's allowance.
@@ -8755,10 +8782,6 @@ fn handle_next(
             backend,
             &name,
             provider,
-            crate::engine::decider::effective_global_mode(
-                decider_settings.user_mode(),
-                decider_settings.project_mode(),
-            ),
             decider_settings.endpoint_origin(),
             consult_budget.clone(),
             &execution_dir,
@@ -8766,6 +8789,7 @@ fn handle_next(
         )
         .with_ledger_root(ledger_root())
         .with_unit_budget(unit_budget)
+        .with_set_aside(trial_checks)
         // Every tick that consults waits for the lock; an evaluator built
         // without this tries it once.
         .with_lock_wait(crate::cli::check_evaluator::lock_wait_for(
@@ -9031,6 +9055,8 @@ fn handle_next(
             let json = serde_json::json!({"error": ne});
             exit_with_error_code(json, ne.code.exit_code());
         }
+
+        unused_key.reached(target);
 
         // Clear the target's `clear_on_entry` keys for this entry before the
         // response goes out, so a `koto context exists` right after `--to`
@@ -9310,8 +9336,7 @@ fn handle_next(
                     &overlay,
                 );
                 append_rule_deliveries(
-                    backend,
-                    &name,
+                    |payload, ts| backend.append_event(&name, payload, ts),
                     directive_deliveries(&compiled, &resp, &variables, &overlay),
                 );
                 // The delivery record is appended before the print -- see
@@ -9788,6 +9813,13 @@ fn handle_next(
     // point; a store write that fails here is answered from the log by any
     // read and stored by the next tick, so it is reported rather than
     // failing the tick.
+    //
+    // The holder keeps the records of what was asked on trial until the next
+    // event appended through it, in the loop or after it. An append that calls
+    // the backend itself, as the clearing below does, leaves them for a later
+    // one.
+    let trials =
+        crate::cli::trial::TrialHolder::new(ledger_root(), crate::cli::trial::trial_limit());
     let mut append_closure = |payload: &EventPayload| -> Result<(), String> {
         // The advance loop asks for a clearing by appending its event; the
         // clearing itself (re-derived from the persisted log, keys removed
@@ -9814,9 +9846,12 @@ fn handle_next(
             })?;
             return Ok(());
         }
-        backend
-            .append_event(&name, payload, &now_iso8601())
+        trials
+            .append(backend, &name, payload, &now_iso8601())
             .map_err(|e| e.to_string())?;
+        if let EventPayload::Transitioned { to, .. } = payload {
+            unused_key.reached(to);
+        }
         if let EventPayload::Transitioned {
             context_assignments: Some(assignments),
             ..
@@ -10382,6 +10417,11 @@ fn handle_next(
                 )
                 .with_ledger_root(ledger_root())
                 .with_budget(consult_budget.clone())
+                .with_trials(&trials)
+                .with_checks(
+                    check_evaluator.as_ref(),
+                    Box::new(|gates| tick_gates.substitute(gates).ok()),
+                )
             })
         } else {
             None
@@ -11006,7 +11046,7 @@ fn handle_next(
                         },
                         timestamp: ts.clone(),
                     };
-                    if let Err(e) = backend.append_event(&name, &payload, &ts) {
+                    if let Err(e) = trials.append(backend, &name, &payload, &ts) {
                         eprintln!("warning: failed to append SchedulerRan event: {}", e);
                     }
                 }
@@ -11243,8 +11283,7 @@ fn handle_next(
             // delivers them, after every check that ran this tick.
             let carried = directive_deliveries(&compiled, &resp, &variables, &overlay);
             append_rule_deliveries(
-                backend,
-                &name,
+                |payload, ts| trials.append(backend, &name, payload, ts),
                 rule_deliveries
                     .into_iter()
                     .chain(check_deliveries)
@@ -11268,7 +11307,7 @@ fn handle_next(
                     state: final_state.clone(),
                     details_included: Some(resp.carries_details()),
                 };
-                if let Err(e) = backend.append_event(&name, &payload, &ts) {
+                if let Err(e) = trials.append(backend, &name, &payload, &ts) {
                     eprintln!(
                         "warning: failed to append InstructionsDelivered event: {}",
                         e
@@ -11379,18 +11418,17 @@ fn journal_response(
     }
 }
 
-/// Append one `rule_delivered` event per delivery, in order. Called only
-/// after the response has printed, so a failed append is a warning: the
-/// delivery already happened and can't be taken back.
+/// Append one `rule_delivered` event per delivery, in order, with `append`,
+/// which takes the event and its time. Called just before the response
+/// prints. A failed append is only a warning and doesn't stop the command.
 #[cfg(unix)]
 fn append_rule_deliveries(
-    backend: &dyn SessionBackend,
-    name: &str,
+    append: impl Fn(&EventPayload, &str) -> anyhow::Result<()>,
     deliveries: impl IntoIterator<Item = crate::decider::check::RuleDelivered>,
 ) {
     for delivery in deliveries {
         let payload = EventPayload::RuleDelivered(delivery);
-        if let Err(e) = backend.append_event(name, &payload, &now_iso8601()) {
+        if let Err(e) = append(&payload, &now_iso8601()) {
             eprintln!("warning: failed to append RuleDelivered event: {}", e);
         }
     }

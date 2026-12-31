@@ -3,10 +3,9 @@
 //! bounded transport.
 //!
 //! Every test that reaches the stub resolves its settings in-process from
-//! an explicit user config and an explicit env map that names
-//! `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY`, and `KOTO_DECIDER_ENDPOINT`, so
-//! nothing depends on a developer's exported environment. No test talks to
-//! a real provider.
+//! an explicit user config and an explicit env map that names the setting,
+//! `KOTO_DECIDER_API_KEY`, and `KOTO_DECIDER_ENDPOINT`, so nothing depends on
+//! a developer's exported environment. No test talks to a real provider.
 
 #[path = "support/decider_stub.rs"]
 mod decider_stub;
@@ -56,8 +55,9 @@ fn resolve(user: &str, project: &str, env: &[(&str, &str)]) -> DeciderSettings {
     resolve_decider(&cfg).0
 }
 
-/// Env-layer settings: mode, key, and endpoint all from the env map.
-fn env_settings(mode: &str, endpoint: &str, timeout_ms: Option<u64>) -> DeciderSettings {
+/// Env-layer settings: `KOTO_CLASSIFIER_STABILITY`, key, and endpoint all
+/// from the env map.
+fn env_settings(setting: &str, endpoint: &str, timeout_ms: Option<u64>) -> DeciderSettings {
     let user = match timeout_ms {
         Some(ms) => format!("[decider]\ntimeout_ms = {}\n", ms),
         None => String::new(),
@@ -66,7 +66,7 @@ fn env_settings(mode: &str, endpoint: &str, timeout_ms: Option<u64>) -> DeciderS
         &user,
         "",
         &[
-            ("KOTO_DECIDER", mode),
+            ("KOTO_CLASSIFIER_STABILITY", setting),
             ("KOTO_DECIDER_API_KEY", KEY),
             ("KOTO_DECIDER_ENDPOINT", endpoint),
         ],
@@ -74,7 +74,7 @@ fn env_settings(mode: &str, endpoint: &str, timeout_ms: Option<u64>) -> DeciderS
 }
 
 fn client(stub: &DeciderStub) -> Box<dyn koto::decider::Decider> {
-    build_decider(&env_settings("shadow", &stub.url(), None)).expect("opted in")
+    build_decider(&env_settings("stable", &stub.url(), None)).expect("opted in")
 }
 
 // ---------------------------------------------------------------------------
@@ -84,7 +84,8 @@ fn client(stub: &DeciderStub) -> Box<dyn koto::decider::Decider> {
 fn answer(description: &str) -> DeciderAnswer {
     DeciderAnswer {
         description: description.to_string(),
-        mode: DeciderMode::Shadow,
+        mode: Some(DeciderMode::Shadow),
+        never: false,
         threshold: 0.9,
     }
 }
@@ -113,7 +114,9 @@ fn accepts() -> BTreeMap<String, FieldSchema> {
             required: true,
             values: vec!["proceed".to_string(), "exit".to_string()],
             description: "Is the item clear enough?".to_string(),
+            classifier: None,
             decider: Some(FieldDecider {
+                stability: None,
                 answers: enum_answers,
                 escape: Some(DeciderEscape {
                     value: "unclear".to_string(),
@@ -130,7 +133,9 @@ fn accepts() -> BTreeMap<String, FieldSchema> {
             required: true,
             values: vec![],
             description: "The change is ready to merge.".to_string(),
+            classifier: None,
             decider: Some(FieldDecider {
+                stability: None,
                 answers: bool_answers,
                 escape: None,
                 inputs: vec![input("plan"), input("diff_stat")],
@@ -187,10 +192,10 @@ fn class_of(reply: Reply) -> ErrorClass {
 fn user_key_with_env_only_endpoint_builds_nothing_and_sends_nothing() {
     let stub = DeciderStub::start();
     let settings = resolve(
-        &format!("[decider]\nmode = \"shadow\"\napi_key = \"{}\"\n", KEY),
+        &format!("[decider]\napi_key = \"{}\"\n", KEY),
         "",
         &[
-            ("KOTO_DECIDER", "shadow"),
+            ("KOTO_CLASSIFIER_STABILITY", "stable"),
             ("KOTO_DECIDER_API_KEY", ""),
             ("KOTO_DECIDER_ENDPOINT", &stub.url()),
         ],
@@ -217,9 +222,34 @@ fn project_off_lowers_a_user_auto_to_nothing() {
 #[test]
 fn same_layer_settings_build_a_jev_client() {
     let stub = DeciderStub::start();
-    for mode in ["shadow", "auto"] {
-        let env = env_settings(mode, &stub.url(), None);
-        assert_eq!(build_decider(&env).expect(mode).provider(), "jev");
+    for (setting, value) in [
+        ("KOTO_CLASSIFIER_STABILITY", "stable"),
+        ("KOTO_CLASSIFIER_STABILITY", "experimental"),
+        ("KOTO_DECIDER", "auto"),
+    ] {
+        let env = resolve(
+            "",
+            "",
+            &[
+                (setting, value),
+                ("KOTO_DECIDER_API_KEY", KEY),
+                ("KOTO_DECIDER_ENDPOINT", &stub.url()),
+            ],
+        );
+        assert_eq!(build_decider(&env).expect(value).provider(), "jev");
+    }
+    // An old `shadow`, in either place, builds no client.
+    for (mode, built) in [("shadow", false), ("auto", true)] {
+        let env = resolve(
+            "",
+            "",
+            &[
+                ("KOTO_DECIDER", mode),
+                ("KOTO_DECIDER_API_KEY", KEY),
+                ("KOTO_DECIDER_ENDPOINT", &stub.url()),
+            ],
+        );
+        assert_eq!(build_decider(&env).is_some(), built, "{}", mode);
 
         let user = resolve(
             &format!(
@@ -235,7 +265,8 @@ fn same_layer_settings_build_a_jev_client() {
                 ("KOTO_DECIDER_ENDPOINT", ""),
             ],
         );
-        assert_eq!(build_decider(&user).expect(mode).provider(), "jev");
+        let provider = build_decider(&user).map(|d| d.provider().to_string());
+        assert_eq!(provider.as_deref(), built.then_some("jev"), "{}", mode);
     }
     assert_eq!(stub.request_count(), 0, "building sends nothing");
 }
@@ -265,7 +296,7 @@ fn client_keeps_the_endpoint_it_was_built_with() {
 fn client_uses_the_configured_timeout() {
     let stub = DeciderStub::start();
     stub.push(Reply::json(&good_answer()).delay(Duration::from_secs(10)));
-    let decider = build_decider(&env_settings("shadow", &stub.url(), Some(300))).unwrap();
+    let decider = build_decider(&env_settings("stable", &stub.url(), Some(300))).unwrap();
     let start = Instant::now();
     let err = decider.decide(&request()).unwrap_err();
     assert_eq!(err.class, ErrorClass::Timeout);
@@ -624,10 +655,10 @@ fn errors_carry_no_key_body_or_userinfo() {
         stub.port(),
         decider_stub::STUB_PATH
     );
-    assert!(build_decider(&env_settings("shadow", &with_userinfo, None)).is_none());
+    assert!(build_decider(&env_settings("stable", &with_userinfo, None)).is_none());
     assert_eq!(stub.request_count(), 0);
     // Transport failures too.
-    let err = build_decider(&env_settings("shadow", &closed_url(), None))
+    let err = build_decider(&env_settings("stable", &closed_url(), None))
         .unwrap()
         .decide(&request())
         .unwrap_err();
@@ -703,7 +734,7 @@ fn http_401_prints_one_fixed_stderr_line() {
 /// Raw transport call. The endpoint and key still come from settings
 /// resolved from an explicit env map, like every other stub test.
 fn post(url: &str, budget: Duration) -> Result<(u16, Vec<u8>), DeciderError> {
-    let settings = env_settings("shadow", url, None);
+    let settings = env_settings("stable", url, None);
     let endpoint: &Url = settings.endpoint().expect("loopback endpoint accepted");
     let key: &ApiKey = settings.api_key().expect("key");
     post_json_with_deadline(endpoint, key, b"{}".to_vec(), budget)

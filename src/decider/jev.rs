@@ -97,9 +97,18 @@ impl Decider for JevDecider {
     }
 
     fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, DeciderError> {
+        self.decide_within(req, self.timeout)
+    }
+
+    fn decide_within(
+        &self,
+        req: &DecisionRequest,
+        limit: Duration,
+    ) -> Result<DecisionResponse, DeciderError> {
         let body = encode_request(req)?;
+        let limit = limit.min(self.timeout);
         let (status, bytes) =
-            post_json_with_deadline(&self.endpoint, &self.key, body.into_bytes(), self.timeout)?;
+            post_json_with_deadline(&self.endpoint, &self.key, body.into_bytes(), limit)?;
         if !(200..300).contains(&status) {
             if let Some(line) = auth_failure_notice(status) {
                 eprintln!("{}", line);
@@ -592,6 +601,24 @@ mod tests {
         assert!(auth_failure_notice(401).unwrap().contains("HTTP 401"));
         assert!(auth_failure_notice(403).unwrap().contains("HTTP 403"));
         assert!(auth_failure_notice(500).is_none());
+    }
+
+    /// Against a listener that takes the connection and never answers. The
+    /// longer limit is past the guard, so only the shorter one can end a call.
+    #[test]
+    fn a_call_ends_by_the_shorter_of_its_two_limits() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/", silent.local_addr().unwrap());
+        let endpoint = Url::parse(&endpoint).unwrap();
+        let (guard, long) = (Duration::from_secs(60), Duration::from_secs(600));
+        let short = Duration::from_millis(100);
+        for (timeout, limit) in [(long, short), (short, long)] {
+            let decider = JevDecider::new(endpoint.clone(), ApiKey::new("k"), timeout);
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(decider.decide_within(&request(), limit)));
+            let answer = ended.recv_timeout(guard).expect("the call never ended");
+            assert_eq!(answer.unwrap_err().class, ErrorClass::Timeout);
+        }
     }
 
     #[test]

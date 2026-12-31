@@ -430,6 +430,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -500,6 +501,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -549,6 +551,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -653,6 +656,7 @@ mod tests {
                 ],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -729,6 +733,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -773,6 +778,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -829,6 +835,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 

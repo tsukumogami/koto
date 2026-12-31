@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Loopback decider stub for test/compat/decider-v0_12_2.sh.
+"""Loopback decider stub for the scripts beside it in test/compat.
 
 Binds 127.0.0.1 on an ephemeral port, writes the port to --port-file, and
 answers every POST in Jev's wire shape. It never opens a connection of its
@@ -8,9 +8,15 @@ own. A request whose Authorization header isn't "Bearer <--key>" gets 401.
 Choice questions are answered with the criterion named by --choice (or the
 first criterion when that one wasn't offered) at probability 0.95, the rest
 sharing 0.05. Proposition ("noul") questions are answered with 0.5, which
-no threshold accepts. Each request's path and question names are appended
-to --log as one JSON line. Every answer carries `"usage": {}` (unreadable),
-or, with --usage IN,OUT, those input and output token counts.
+no threshold accepts. Every answer carries `"usage": {}` (unreadable), or,
+with --usage IN,OUT, those input and output token counts.
+
+Every POST it can read to the end is appended to --log as one JSON line
+before it is answered, a refused one too. So an empty log means that no whole
+POST reached it. The line holds `path`,
+`status` (200, 401 for a wrong key, 400 for a body it can't answer),
+`questions` (the sorted question names, empty when the body can't be read)
+and `body`, the text as it came. The key is never written.
 """
 
 import argparse
@@ -70,18 +76,28 @@ def main():
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
-            if self.headers.get("Authorization") != "Bearer " + args.key:
-                self.reply(401, {"error": "bad key"})
-                return
+            questions, answers = {}, None
             try:
                 questions = json.loads(raw)["questions"]
                 answers = {name: answer(q, args.choice) for name, q in questions.items()}
-            except (ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
-                self.reply(400, {"error": "bad request"})
-                return
+            except (AttributeError, ValueError, KeyError, TypeError, IndexError, ZeroDivisionError):
+                pass
+            if self.headers.get("Authorization") != "Bearer " + args.key:
+                status, body = 401, {"error": "bad key"}
+            elif answers is None:
+                status, body = 400, {"error": "bad request"}
+            else:
+                status = 200
+                body = {"model": "compat-stub-1.0.0", "answers": answers, "usage": usage}
+            line = {
+                "path": self.path,
+                "status": status,
+                "questions": sorted(questions) if isinstance(questions, dict) else [],
+                "body": raw.decode("utf-8", "replace"),
+            }
             with open(args.log, "a") as log:
-                log.write(json.dumps({"path": self.path, "questions": sorted(questions)}) + "\n")
-            self.reply(200, {"model": "compat-stub-1.0.0", "answers": answers, "usage": usage})
+                log.write(json.dumps(line) + "\n")
+            self.reply(status, body)
 
         def log_message(self, fmt, *a):
             pass

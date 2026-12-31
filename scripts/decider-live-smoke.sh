@@ -4,7 +4,7 @@
 #
 # Each test/decider-live/<state>.<field>.jsonl runs through
 # `koto decider report --fixtures` against test/decider-live/smoke.md, on the
-# default endpoint, in shadow mode, under a throwaway HOME so no ledger or user
+# default endpoint, on the setting `stable`, under a throwaway HOME so no ledger or user
 # config outside the run is read or written. A fixture file fails the check
 # when:
 #   - koto exits non-zero (a refused connection or a rejected key does this);
@@ -39,7 +39,9 @@ fi
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 export HOME="$scratch"
-export KOTO_DECIDER=shadow
+# An old KOTO_DECIDER=off or shadow would turn the classifier off again.
+unset KOTO_DECIDER
+export KOTO_CLASSIFIER_STABILITY=stable
 
 shopt -s nullglob
 files=("$DIR"/*.jsonl)

@@ -46,6 +46,7 @@ use super::evaluate::{evaluate, EffectiveModes, FieldEvaluation, FieldOutcome};
 use super::ledger::{AnsweredRecord, ConsultedRecord, DirectedExitRecord, LedgerRecord};
 use super::record::{ConsultationOutcome, FieldConsultation};
 use super::request::{build_request, AssembledInputs, DeclaredField, DeclaredKind};
+use super::stability::declared_mode;
 use super::types::{Decider, DeciderError, ErrorClass, SettingOrigin};
 
 /// Fixture cases each declared value needs.
@@ -1383,11 +1384,16 @@ pub fn judge(input: &JudgeInput<'_>, results: Vec<CaseResult>) -> FixtureReport 
                 .map(|c| c.detail.clone())
                 .collect();
             let eligible = reasons.is_empty();
+            // What the author wrote. Without a level that is the answer's own
+            // mode, even though a run no longer follows it.
             let template_mode = field
                 .decider
                 .answers
                 .get(v)
-                .map_or(DeciderMode::DEFAULT, |a| a.mode);
+                .map_or(DeciderMode::DEFAULT, |a| match field.decider.stability {
+                    Some(level) => declared_mode(Some(level), a),
+                    None => a.mode.unwrap_or(DeciderMode::DEFAULT),
+                });
             FixtureValue {
                 value: v.clone(),
                 template_mode,
@@ -1758,6 +1764,7 @@ mod tests {
             (_, None, _) => Some(FieldOutcome::Escape),
         };
         let fc = FieldConsultation {
+            stability: None,
             declaration_hash: "h1".to_string(),
             modes: modes(false),
             probabilities: BTreeMap::new(),

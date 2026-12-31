@@ -16,12 +16,12 @@
 # instead, so `run v0.23.0` sets that too.
 #
 # The releases, and how each is verified before it runs:
-#   v0.12.2, v0.14.1, v0.38.0  through install.sh, fetched at the commit the
-#                              tag points to and checked against a recorded
-#                              SHA-256 (the script is the same in all three).
-#   v0.23.0                    the release binary itself, checked against the
-#                              SHA-256 in tests/fixtures/koto-v0.23.0.sha256
-#                              (the release's checksums.txt).
+#   v0.12.2, v0.13.0, v0.14.1, v0.38.0, v0.59.1, v0.63.0
+#            through install.sh, fetched at the commit the tag points to and
+#            checked against a recorded SHA-256 (the script is the same in all
+#            six; compare a new one with `git show <tag>:install.sh`).
+#   v0.23.0  the release binary itself, checked against the SHA-256 in
+#            tests/fixtures/koto-v0.23.0.sha256 (the release's checksums.txt).
 #
 # `install` retries a failed fetch or checksum check through retry_download
 # (.github/actions/ci-download/retry-download.sh), so the job log names the
@@ -48,8 +48,11 @@ shift 2
 INSTALLER_SHA256=5f8c62f618f8181fa4b48e0e600e1208dddd1f0dab668a73e1b52ae7b52ba319
 case "$version" in
   v0.12.2) installer_commit=1ca8c980a1cbeb032cbb93e5e4e6405e240d8fd8 ;;
+  v0.13.0) installer_commit=b4db4518a841b683910cde7072bf541d8c2e659f ;;
   v0.14.1) installer_commit=8a84f91a59edc330e611640c115067daf51e7ff7 ;;
   v0.38.0) installer_commit=556f26dd27d54d2103ae676126663ef51164a9c4 ;;
+  v0.59.1) installer_commit=2dc473afb43482f42403122ec3fc8633286244da ;;
+  v0.63.0) installer_commit=5772269591b443b8f2bcb1810ef916ca68f8e06c ;;
   v0.23.0) installer_commit="" ;;
   *)
     echo "floor-koto: no pinned release $version" >&2

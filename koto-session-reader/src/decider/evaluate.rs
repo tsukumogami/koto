@@ -1,11 +1,10 @@
 //! Turn a provider's answer into per-field outcomes and, when every field
 //! qualifies, candidate evidence.
 //!
-//! Pure: no I/O and no settings. The caller supplies the effective mode of
-//! every declared value; this module never derives one. Thresholds and the
-//! template's per-value modes come from the compiled declaration, which has
-//! every default resolved, so nothing here hard-codes a threshold or a mode
-//! default.
+//! Pure: no I/O and no settings. The caller gives the fields that were asked
+//! and the effective mode of each of their values; this module never derives
+//! one. Thresholds come from the compiled declaration, which has every
+//! default resolved, so nothing here hard-codes a threshold.
 
 use std::collections::BTreeMap;
 
@@ -115,18 +114,18 @@ pub struct FieldEvaluation {
 /// The evaluation of one consultation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evaluation {
-    /// One entry per declared field, in the order given.
+    /// One entry per field asked, in the order given.
     pub fields: Vec<FieldEvaluation>,
     /// Evidence to submit, present only when every field is `qualified`:
     /// enum values as JSON strings, boolean values as JSON booleans.
     pub candidate: Option<Map<String, Value>>,
 }
 
-/// Evaluate `response` against the state's declared `fields`.
+/// Evaluate `response` against `fields`, the ones that were asked.
 ///
-/// `modes` holds the caller's effective mode for each declared value (see
-/// [`EffectiveModes`]). An answer missing for a declared field, or given
-/// for an undeclared one, is `mismatched`; an answer of the wrong kind is
+/// `modes` holds the caller's effective mode for each of their values (see
+/// [`EffectiveModes`]). An answer missing for a field that was asked, or
+/// given for any other, is `mismatched`; an answer of the wrong kind is
 /// `malformed`; probabilities are re-checked with the same rules the
 /// provider client applies, so a scripted or buggy provider can't slip an
 /// undeclared value through.
@@ -191,10 +190,10 @@ pub fn evaluate(
 }
 
 /// The outcome for a declared (non-escape) winner.
-fn classify(at_threshold: bool, template: DeciderMode, supplied: DeciderMode) -> FieldOutcome {
+fn classify(at_threshold: bool, never: bool, supplied: DeciderMode) -> FieldOutcome {
     if !at_threshold {
         FieldOutcome::BelowThreshold
-    } else if template == DeciderMode::Never || supplied == DeciderMode::Never {
+    } else if never || supplied == DeciderMode::Never {
         FieldOutcome::Never
     } else if supplied == DeciderMode::Auto {
         FieldOutcome::Qualified
@@ -267,7 +266,11 @@ fn evaluate_enum(
         confidence,
         threshold: Some(answer.threshold),
         at_threshold,
-        outcome: classify(at_threshold, answer.mode, modes.get(field.name, winner)),
+        outcome: classify(
+            at_threshold,
+            answer.is_never(),
+            modes.get(field.name, winner),
+        ),
     })
 }
 
@@ -313,7 +316,7 @@ fn evaluate_boolean(
         confidence,
         threshold: Some(answer.threshold),
         at_threshold: true,
-        outcome: classify(true, answer.mode, modes.get(field.name, value)),
+        outcome: classify(true, answer.is_never(), modes.get(field.name, value)),
     })
 }
 

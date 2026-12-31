@@ -93,8 +93,9 @@
 //!   consultation's `koto.seq` as `koto.decider.consulted_seq`.
 //! - `decider_answered`: one per consulted field an agent's
 //!   `evidence_submitted` holds, on a visit whose consultation wasn't
-//!   applied, with the field, the agent's answer (a declared value, or
-//!   `other`) and `koto.decider.consulted_seq` (see `paired`).
+//!   applied, with the field, the decider's answer as the consultation's
+//!   record has it, the agent's answer (a declared value, or `other`) and
+//!   `koto.decider.consulted_seq` (see `paired`).
 //! - `decider_checked`: one per `decider_checked` event (one criterion of a
 //!   decider check), with the gate as `koto.check`, the criterion's id as
 //!   `koto.rule.id` (digested like a rule id), the mode, outcome, reason,
@@ -113,6 +114,11 @@
 //!   `koto.unit.section`, the check's declared label or else the digest of
 //!   the printed value (see `with_unit`). A check without units writes none
 //!   of them.
+//!
+//!   All six decider kinds carry `koto.classifier.stability`, the use's
+//!   level: `stable`, or `experimental`, which a use whose author named no
+//!   level counts as (see `exported_level`). Only a `decider_check_answered`
+//!   whose fallback the log doesn't hold leaves it out.
 //! - `rule_delivered`: one per `rule_delivered` event (a failed criterion's
 //!   rule handed back in a `koto next` response, or a rule a command check
 //!   said it printed or refused), with the state, the gate as
@@ -391,6 +397,7 @@ use crate::engine::types::{now_iso8601, CheckEventFields, Event, EventPayload, S
 use crate::names::{digest, is_id, is_name, name_or_digest};
 use crate::session::lineage;
 use crate::session::SessionBackend;
+use crate::template::decider::Stability;
 
 pub(crate) use driver::driver;
 
@@ -1423,9 +1430,12 @@ fn relayed(payload: &EventPayload, relay: &Relay<'_>) -> Vec<Record> {
 ///
 /// A consultation of one field (every shipped template declares one per
 /// state) carries that field's answer keys itself (see [`with_field`]). One
-/// of several fields carries none, and a `decider_field` record per field
-/// follows it, keyed to it by `koto.decider.consulted_seq`, so the
-/// consultation's tokens and timings are still written once.
+/// of several fields carries only the level of these, and a `decider_field`
+/// record per field follows it, keyed to it by
+/// `koto.decider.consulted_seq`, so the consultation's tokens and timings
+/// are still written once. The several fields share one level, since a
+/// template that mixes stable questions with others in a state doesn't
+/// compile.
 fn decider_consulted(relay: &Relay<'_>, c: &crate::decider::DeciderConsultation) -> Vec<Record> {
     let consulted = relay
         .record("decider_consulted")
@@ -1456,7 +1466,13 @@ fn decider_consulted(relay: &Relay<'_>, c: &crate::decider::DeciderConsultation)
         let (field, fc) = c.fields.iter().next().expect("one field");
         return vec![with_field(consulted, c.outcome, field, fc)];
     }
-    let mut records = vec![consulted];
+    // `all` is true of no fields, and no fields aren't a stable use.
+    let all_stable = !c.fields.is_empty()
+        && c.fields
+            .values()
+            .all(|fc| fc.stability == Some(Stability::Stable));
+    let shared = all_stable.then_some(Stability::Stable);
+    let mut records = vec![consulted.name(STABILITY_FIELD, Some(exported_level(shared)))];
     for (field, fc) in &c.fields {
         records.push(with_field(
             relay
@@ -1469,6 +1485,29 @@ fn decider_consulted(relay: &Relay<'_>, c: &crate::decider::DeciderConsultation)
         ));
     }
     records
+}
+
+/// On all six decider kinds: the level of the use the record is about. An
+/// answer to a criterion has it only when the log holds the fallback.
+const STABILITY_FIELD: &str = "koto.classifier.stability";
+
+/// The exported level of a use whose author named `named`. An event leaves
+/// the level out when they named none, as an older koto's always does, and
+/// such a use counts as experimental.
+fn exported_level(named: Option<Stability>) -> &'static str {
+    named.unwrap_or(Stability::Experimental).as_str()
+}
+
+/// The decider's answer for a field, as every record that carries it has it:
+/// the report's own column, so the export and `koto decider report` never
+/// read one consultation two ways. It is a declared value or one of the
+/// report's fixed words, all of them name-shaped but a declared value outside
+/// the shape, which is digested.
+fn field_answer(
+    outcome: crate::decider::ConsultationOutcome,
+    fc: &crate::decider::FieldConsultation,
+) -> String {
+    name_or_digest(&crate::decider::report::ledger_column(outcome, fc))
 }
 
 /// One record per declared field of a consultation of several fields.
@@ -1486,7 +1525,8 @@ const CONSULTED_SEQ_FIELD: &str = "koto.decider.consulted_seq";
 const OTHER_ANSWER: &str = "other";
 
 /// `record` with one field's answer keys: the field's name, the decider's
-/// answer, the declared mode for it, and whether it met its threshold.
+/// answer, the declared mode for it, whether it met its threshold, and the
+/// question's level.
 ///
 /// The answer is the column `koto decider report` puts the field in: the
 /// winning declared value when it met its threshold (applied or not), and
@@ -1504,17 +1544,12 @@ fn with_field(
     field: &str,
     fc: &crate::decider::FieldConsultation,
 ) -> Record {
-    // The report's own column, so the export and `koto decider report`
-    // never read one consultation two ways. It is a declared value or one
-    // of the report's fixed words, all of them name-shaped but a declared
-    // value outside the shape, which is digested.
     let column = crate::decider::report::ledger_column(outcome, fc);
     // A threshold was met or missed only by a declared value that won: an
     // escape or no answer has none to report.
     let threshold_met = (column != crate::decider::report::COL_ESCAPE
         && column != crate::decider::report::COL_NO_ANSWER)
         .then_some(fc.at_threshold);
-    let answer = name_or_digest(&column);
     let declared_winner = fc.winning.as_deref().filter(|w| fc.modes.contains_key(*w));
     let mode = declared_winner
         .and_then(|w| fc.modes.get(w).copied())
@@ -1525,9 +1560,13 @@ fn with_field(
         });
     record
         .name("koto.decider.field", Some(name_or_digest(field).as_str()))
-        .name("koto.decider.answer", Some(answer.as_str()))
+        .name(
+            "koto.decider.answer",
+            Some(field_answer(outcome, fc).as_str()),
+        )
         .name("koto.decider.mode", mode.map(|m| m.as_str()))
         .opt_flag("koto.decider.threshold_met", threshold_met)
+        .name(STABILITY_FIELD, Some(exported_level(fc.stability)))
 }
 
 /// Whether a payload writes records that pair it with an earlier event in
@@ -1549,13 +1588,16 @@ fn pairs(payload: &EventPayload) -> bool {
 ///   applied writes one `decider_answered` per consulted field it holds:
 ///   the visits the ledger's `answered` record pairs. Each carries the
 ///   field, the agent's answer and `koto.decider.consulted_seq`, the
-///   consultation's `koto.seq`. The answer is the submitted value only when
-///   it is one of the field's declared values, read from the consultation's
-///   own record of them; any other value is written `other`.
+///   consultation's `koto.seq`. The agent's answer is the submitted value
+///   only when it is one of the field's declared values, read from the
+///   consultation's own record of them; any other value is written `other`.
+///   The decider's answer and the level come from the consultation too, the
+///   same as on its own record.
 /// - A `decider_check_answered` event writes a `decider_check_answered`
-///   with the gate, the criterion, the agent's answer, and the `seq` and
-///   reason of the `decider_fallback` it answers, the reason read from that
-///   event.
+///   with the gate, the criterion, the agent's answer, and the `seq`,
+///   reason and level of the `decider_fallback` it answers. The reason and
+///   the level are read from that event, and left out when the log doesn't
+///   hold it.
 ///
 /// Every other payload writes nothing, and so does one that finds nothing
 /// to pair with.
@@ -1577,14 +1619,19 @@ fn paired(payload: &EventPayload, relay: &Relay<'_>, prior_log: &str) -> Vec<Rec
                             .record(DECIDER_ANSWERED)
                             .name("koto.state", Some(state.as_str()))
                             .name("koto.decider.field", Some(name_or_digest(field).as_str()))
+                            .name(
+                                "koto.decider.answer",
+                                Some(field_answer(c.outcome, fc).as_str()),
+                            )
                             .name("koto.decider.agent_answer", Some(answer.as_str()))
-                            .int(CONSULTED_SEQ_FIELD, Some(consulted_seq)),
+                            .int(CONSULTED_SEQ_FIELD, Some(consulted_seq))
+                            .name(STABILITY_FIELD, Some(exported_level(fc.stability))),
                     )
                 })
                 .collect()
         }
         EventPayload::DeciderCheckAnswered(a) => {
-            let reason = pairing::fallback(prior_log, a.fallback_seq).map(|f| f.reason);
+            let fallback = pairing::fallback(prior_log, a.fallback_seq);
             let answered = relay
                 .record(DECIDER_CHECK_ANSWERED)
                 .name("koto.state", Some(a.state.as_str()))
@@ -1592,8 +1639,15 @@ fn paired(payload: &EventPayload, relay: &Relay<'_>, prior_log: &str) -> Vec<Rec
                 .name("koto.rule.id", Some(name_or_digest(&a.rule_id).as_str()));
             vec![with_unit(answered, a.unit.as_ref(), a.unit_labels.as_ref())
                 .name("koto.decider.answer", Some(a.answer.as_str()))
-                .name("koto.decider.reason", reason.map(|r| r.as_str()))
-                .int("koto.decider.fallback_seq", Some(a.fallback_seq))]
+                .name(
+                    "koto.decider.reason",
+                    fallback.as_ref().map(|f| f.reason.as_str()),
+                )
+                .int("koto.decider.fallback_seq", Some(a.fallback_seq))
+                .name(
+                    STABILITY_FIELD,
+                    fallback.as_ref().map(|f| exported_level(f.stability)),
+                )]
         }
         _ => Vec::new(),
     }
@@ -1677,7 +1731,8 @@ fn evidence_fields(
 
 /// A `decider_checked` record: one decider-check criterion's verdict, under
 /// its gate as `koto.check` and its id (or the id's digest) as
-/// `koto.rule.id`, with its unit for a unit-mode check (see [`with_unit`]).
+/// `koto.rule.id`, with its unit for a unit-mode check (see [`with_unit`])
+/// and its level.
 /// Like [`decider_consulted`], the event's own `visit_seq` isn't copied.
 ///
 /// The probabilities aren't copied either. The one exception is
@@ -1714,12 +1769,13 @@ fn decider_checked(relay: &Relay<'_>, c: &crate::decider::check::DeciderCheck) -
         .int("koto.decider.attempts", Some(u64::from(c.attempts)))
         .int("koto.decider.latency_ms", Some(c.latency_ms))
         .int("koto.decider.input_bytes", c.input_bytes)
+        .name(STABILITY_FIELD, Some(exported_level(c.stability)))
 }
 
 /// A `decider_fallback` record: one decider-check criterion handed to the
 /// agent (DESIGN-decider-fallback.md, Decision 4), under its gate as
 /// `koto.check` and its id (or the id's digest) as `koto.rule.id`, with its
-/// mode, the reason it got no verdict and the slice's size. Like
+/// mode, the reason it got no verdict, the slice's size and its level. Like
 /// [`decider_checked`], the event's own `visit_seq` isn't copied, and no
 /// hash, question or slice is; a unit-mode check's unit is written as
 /// [`with_unit`] writes it.
@@ -1733,6 +1789,7 @@ fn decider_fallback(relay: &Relay<'_>, f: &crate::decider::check::DeciderFallbac
         .name("koto.decider.mode", Some(f.mode.as_str()))
         .name("koto.decider.reason", Some(f.reason.as_str()))
         .int("koto.decider.input_bytes", f.input_bytes)
+        .name(STABILITY_FIELD, Some(exported_level(f.stability)))
 }
 
 /// A `check_evaluated` record's fields common to gates and default actions.

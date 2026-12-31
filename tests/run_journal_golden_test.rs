@@ -72,7 +72,7 @@ states:
             pass: "Every comment says why."
             fail: "A comment restates the code."
             escape: "No comment, or can't tell."
-            mode: veto
+            stability: stable
     transitions:
       - target: done
         when:

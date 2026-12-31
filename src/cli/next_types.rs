@@ -1411,7 +1411,7 @@ pub fn attach_rules(
         let units = cond["output"]["units"].as_array().cloned();
         let mut rules = Vec::new();
         for rule_id in failed {
-            let Some(criterion) = spec.criteria.iter().find(|c| c.rule_id == rule_id) else {
+            let Some(criterion) = spec.uses().find(|c| c.rule_id == rule_id) else {
                 continue;
             };
             let visit = attempts
@@ -1715,7 +1715,7 @@ pub fn derive_expects(state: &TemplateState) -> Option<ExpectsSchema> {
             // value. The answers map is keyed by exactly the field's values
             // (validation guarantees it), so the escape, which lives apart
             // from the answers, can't leak in.
-            let (description, value_descriptions) = match &schema.decider {
+            let (description, value_descriptions) = match schema.question() {
                 Some(decider) => (
                     Some(schema.description.clone()),
                     Some(
@@ -2570,6 +2570,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         accepts.insert(
@@ -2580,6 +2581,7 @@ mod tests {
                 values: vec![],
                 description: "Optional notes".to_string(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -2652,6 +2654,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -2939,6 +2942,7 @@ mod tests {
                 values: vec!["a".to_string(), "b".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
 
@@ -3142,6 +3146,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         accepts
@@ -3241,6 +3246,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let state = make_template_state(Some(accepts), vec![]);

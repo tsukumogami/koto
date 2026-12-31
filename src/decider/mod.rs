@@ -8,8 +8,8 @@
 //!
 //! Layout:
 //!
-//! - `types`, `request`, `evaluate`, `record`: pure and provider-neutral. The engine
-//!   depends only on these.
+//! - `types`, `request`, `evaluate`, `record`, `stability`: pure and
+//!   provider-neutral. The engine depends only on these.
 //! - `jev`, `http`: the Jev client and its bounded transport.
 //! - `ledger`: the append-only `_decider_ledger.jsonl` writers.
 //! - `report`: the ledger reader, the metrics, the fixture runner, and
@@ -23,7 +23,7 @@ pub mod jev;
 pub mod ledger;
 pub mod report;
 
-// `types`, `request`, `evaluate`, `record` and `check` live in
+// `types`, `request`, `evaluate`, `record`, `check` and `stability` live in
 // koto-session-reader, with the re-exports of their main items.
 pub use koto_session_reader::decider::*;
 
@@ -85,7 +85,7 @@ mod tests {
                 &[],
             ),
             settings(
-                "[decider]\nmode = \"shadow\"\napi_key = \"k\"\n",
+                "[decider]\nmode = \"auto\"\napi_key = \"k\"\n",
                 "",
                 &[("KOTO_DECIDER_ENDPOINT", "http://127.0.0.1:9/x")],
             ),
@@ -93,7 +93,7 @@ mod tests {
                 "",
                 "",
                 &[
-                    ("KOTO_DECIDER", "shadow"),
+                    ("KOTO_DECIDER", "auto"),
                     ("KOTO_DECIDER_API_KEY", "k"),
                     ("KOTO_DECIDER_ENDPOINT", "http://127.0.0.1:9/x"),
                 ],

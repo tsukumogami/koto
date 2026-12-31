@@ -147,6 +147,14 @@ pub trait ContextStore: Send + Sync {
     /// Retrieve content for the given key.
     fn get(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>>;
 
+    /// [`get`](Self::get) from this machine's copy alone, for a caller that
+    /// may not wait for a remote store. A key that only the remote store has
+    /// is an error, like an absent one. The default is `get`, for a store that
+    /// keeps one copy.
+    fn get_local(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.get(session, key)
+    }
+
     /// Check whether a key exists in the context store.
     ///
     /// A key that fails the grammar above is reported absent rather than as an

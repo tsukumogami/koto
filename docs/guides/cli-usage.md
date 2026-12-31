@@ -1973,11 +1973,11 @@ The `config` subcommand group reads and writes koto's configuration. koto looks 
 1. **User config** -- `~/.koto/config.toml` (`$KOTO_HOME/config.toml` when `KOTO_HOME` is set). Machine-specific settings and credentials.
 2. **Project config** -- `.koto/config.toml` in the current repository. Checked into version control and shared with collaborators.
 
-A key a trusted project file sets therefore replaces the user's value for it, and environment variables (`KOTO_SESSION_*`, `KOTO_RETENTION_*`, `KOTO_DECIDER*` and the others named below) replace both. Two exceptions: a project `decider.mode` can only lower the user's mode (see below), and keys outside the project allowlist, among them every `pools.*` and `background.*` key, are read from the user config alone, so a project can't change them at all.
+A key a trusted project file sets therefore replaces the user's value for it, and environment variables (`KOTO_SESSION_*`, `KOTO_RETENTION_*`, `KOTO_DECIDER*` and the others named below) replace both. Two exceptions: a project `classifier.stability` or `decider.mode` can only lower how far the classifier goes (see below), and keys outside the project allowlist, among them every `pools.*` and `background.*` key, are read from the user config alone, so a project can't change them at all.
 
 Project config applies only once you trust it. A `.koto/config.toml` koto hasn't been told to trust is ignored and not even read, and every command that loads config says so in one note on stderr. Run `koto config trust` in the directory to apply it. koto records the trust in `~/.koto/trust.toml` (`$KOTO_HOME/trust.toml` when `KOTO_HOME` is an absolute path), outside the repository, bound to that directory and to the file's exact contents. Any later change to the file, including one a `git pull` brings in, needs `koto config trust` again, and running it again shows what changed since the last time. A file you create or edit with `koto config set` or `koto config unset` is trusted as written, so you only trust a file yourself when someone else wrote it or you edited it by hand.
 
-Even a trusted project file sets only the keys on the project allowlist: `session.backend`, `session.cloud.endpoint`, `session.cloud.bucket`, `session.cloud.region`, `session.cloud.path_style`, `retention.keep`, `retention.idle_period`, `retention.stale_after` and `decider.mode`. Anything else in it is ignored with a warning that names the key, never its value. Credential keys like `session.cloud.access_key` and `session.cloud.secret_key`, and an endpoint with a user name or password in it, are among those, and `koto config set` refuses them in project config with an error.
+Even a trusted project file sets only the keys on the project allowlist: `session.backend`, `session.cloud.endpoint`, `session.cloud.bucket`, `session.cloud.region`, `session.cloud.path_style`, `retention.keep`, `retention.idle_period`, `retention.stale_after`, `classifier.stability` and `decider.mode`. Anything else in it is ignored with a warning that names the key, never its value. Credential keys like `session.cloud.access_key` and `session.cloud.secret_key`, and an endpoint with a user name or password in it, are among those, and `koto config set` refuses them in project config with an error.
 
 #### config get
 
@@ -2089,7 +2089,8 @@ The output says whether the directory's project config applied. With `--json` th
 | `retention.keep` | Duration (`90s`, `45m`, `12h`, `7d`) | `"7d"` | yes |
 | `retention.idle_period` | Duration | `"7d"` | yes |
 | `retention.stale_after` | Duration, longer than `retention.keep` | `"30d"` | yes |
-| `decider.mode` | `"off"`, `"shadow"`, `"auto"` | `"off"` | yes (can only lower the mode) |
+| `classifier.stability` | `"none"`, `"stable"`, `"experimental"` | `"stable"` | yes (can only lower the setting) |
+| `decider.mode` | `"off"`, `"shadow"`, `"auto"`; the older form of `classifier.stability` | -- | yes (can only lower the setting) |
 | `decider.api_key` | Decider API key | -- | no |
 | `decider.endpoint` | `https` URL of the decision call (plain `http` only for loopback) | `"https://api.typesafe.ai/v1/systemone"` | no |
 | `decider.timeout_ms` | Integer, 1 to 10000 | `2000` | no |
@@ -2106,7 +2107,33 @@ The `pools` and `background` keys size host resource pools and switch background
 
 Credential keys (`access_key`, `secret_key`) can also be provided through environment variables `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Environment variables take precedence over config file values.
 
-The `decider` keys opt a user in to consulting a decider on template fields that declare one. `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY`, and `KOTO_DECIDER_ENDPOINT` override `mode`, `api_key`, and `endpoint`. Unlike other keys, a project `decider.mode` doesn't replace the user's: the lower of the two applies, so a repository can turn the decider down but never on. koto ignores `api_key`, `endpoint`, and `timeout_ms` in project config with a warning. A key is sent only to an endpoint set in the same place (both env or both user config) or to the default, and `koto config get decider.api_key` prints `<set>`, never the key. A key must be printable ASCII: one holding a control character (a newline, say) or a non-ASCII character is ignored with a warning, and `koto config set` refuses it. A config file that won't parse is reported by path, line, and column only; koto never prints its content, since it can hold a key. See [decider-authoring.md](decider-authoring.md) for opting in, what a consultation sends, and how a template value is promoted.
+`classifier.stability` says how far koto may go with the questions and checks a template hands to the classifier. With an API key set, `stable`, the default, asks the uses whose template marks them `stability: stable`, and a confident answer acts. `none` asks nothing. `experimental` does the same for stable uses, and `koto next` also asks a question that is marked experimental or names no level, where the run stops for it. The agent still decides such a question: the states and responses are the ones it gets on `stable`, though `koto next` waits for the classifier's reply. In each state it reaches, `koto next` also runs the checks whose criteria are marked experimental or name no level, and asks those criteria. They never block, and the agent is never asked to answer one: here too the states and responses are the ones from `stable`, though `koto next` waits for the check's command and the classifier's replies. All that `experimental` adds to one `koto next` takes about two seconds at most. No session store keeps what the classifier said to such a question or criterion yet, so nothing is recorded about either, and each `koto next` in that state asks again. `KOTO_CLASSIFIER_STABILITY` overrides the user's value for one command. A project value doesn't replace the user's: the lower of the two applies, so a repository can turn the classifier down but never up.
+
+`decider.mode` and `KOTO_DECIDER` are the older form and still count: `auto` means `stable`, and `shadow` and `off` mean `none`.
+
+- In one file, `classifier.stability` replaces `decider.mode`. In the environment, `KOTO_CLASSIFIER_STABILITY` replaces `KOTO_DECIDER`, except that `KOTO_DECIDER=off` always turns the classifier off.
+- `KOTO_DECIDER` alone replaces a `decider.mode` in the user's file, but can only lower a `classifier.stability` there.
+- A project's `decider.mode = "auto"` lowers nothing.
+
+A value koto doesn't know counts as `none`, or `off` for the older form, with a warning on each `koto next` that names the variable or the file. An empty variable counts as unset. `koto config get classifier.stability` and `koto config list` show the setting in effect, whichever place it came from, while `koto config get decider.mode` still shows the older one.
+
+When a key is set and the result is `none`, `koto next` says so on standard error, once per command, at the first state it reaches that holds a question or a check for the classifier:
+
+```
+warning: decider.mode = "shadow" in user config now turns the classifier off, so its key isn't used; set classifier.stability to stable or experimental there to turn it on
+```
+
+The line names the variable or the file that turned the classifier off. What helps depends on the place:
+
+- In the user's file: `koto config set --user classifier.stability stable`.
+- In a project's file: `koto config set classifier.stability stable`. Your own setting can't lift it.
+- `KOTO_CLASSIFIER_STABILITY`: set it to `stable` or `experimental`.
+- `KOTO_DECIDER=shadow`: set `KOTO_CLASSIFIER_STABILITY` beside it.
+- `KOTO_DECIDER=off`, or a value there that koto doesn't know: remove the variable or change it to `auto`. No other setting helps while it's there.
+
+If a second place also turns the classifier off, the next command names that one. To keep the classifier off without the line, remove the key.
+
+`KOTO_DECIDER_API_KEY` and `KOTO_DECIDER_ENDPOINT` override `decider.api_key` and `decider.endpoint`. koto ignores `api_key`, `endpoint`, and `timeout_ms` in project config with a warning. A key is sent only to an endpoint set in the same place (both env or both user config) or to the default, and `koto config get decider.api_key` prints `<set>`, never the key. A key must be printable ASCII: one holding a control character (a newline, say) or a non-ASCII character is ignored with a warning, and `koto config set` refuses it. A config file that won't parse is reported by path, line, and column only; koto never prints its content, since it can hold a key. See [decider-authoring.md](decider-authoring.md) for opting in, what a consultation sends, and how a template value is promoted.
 
 The `retention` keys decide how long a finished hierarchy of sessions is kept (see [session hierarchy](#session-hierarchy)): `retention.keep` is how long after its release instant, `retention.idle_period` how long an anchor with no observed marker stays open after its last activity, and `retention.stale_after` how long after its last activity an observed anchor is reported stale. Each resolves `KOTO_RETENTION_KEEP`, `KOTO_RETENTION_IDLE_PERIOD` or `KOTO_RETENTION_STALE_AFTER` first, then a trusted project config, then user config, then the default, and `koto config list` prints where each came from (`# origin: retention.keep = env KOTO_RETENTION_KEEP`, or the `origins` object with `--json`). A value is a whole number followed by `s`, `m`, `h` or `d` and longer than zero, and `retention.stale_after` must be longer than `retention.keep`, so a stale report never comes before a release. `koto config set` refuses a malformed value; one that reaches a config file or the environment anyway is refused, naming the setting and where it came from, by the commands that judge retention. Loading the configuration never fails on these keys, and no tick fails on them: whether a tick keeps its session never depends on them, and the activity throttle of `init` and `next` reads `retention.idle_period` with a fallback to the default. They are outside the `KOTO_SESSION_*` family on purpose: koto passes that family to the commands a tick runs.
 
@@ -2784,7 +2811,7 @@ koto decider answer <name> --gate <check> --criterion <criterion id> --answer <p
 - `--criterion <criterion id>` -- The criterion's id.
 - `--answer <pass|fail|unclear>` -- Your judgment of your own work. `unclear` is the criterion's escape.
 
-The answer binds to the slice the check was judging when the criterion fell back, and decides that criterion on the next `koto next` of the same slice in the same visit: `pass` and `unclear` let it through, `fail` blocks in veto mode until the work changes or you answer again. If you change the work instead, the next `koto next` asks the decider about the new slice. The latest answer for a slice wins. The command never consults the decider and doesn't wait for the decider lock.
+The answer binds to the slice the check was judging when the criterion fell back, and decides that criterion on the next `koto next` of the same slice in the same visit: `pass` and `unclear` let it through, `fail` blocks until the work changes or you answer again. If you change the work instead, the next `koto next` asks the decider about the new slice. The latest answer for a slice wins. The command never consults the decider and doesn't wait for the decider lock.
 
 Prints `{"status":"recorded","gate":...,"criterion":...,"answer":...}` and exits 0. Refusals (`invalid_answer`, `unknown_criterion`, `no_fallback`) exit 2 with a typed code; see [error-codes.md](../reference/error-codes.md#decider-answer).
 
@@ -2885,7 +2912,7 @@ The header counts ledger lines, skipped malformed lines, lines of an unknown kin
 
 **Fixture file.** One JSON object per line with `inputs` (each declared input label mapped to its text), `expected` (a declared value, the escape, or a JSON `true`/`false` for a boolean field), and an optional `id`. Every line is checked before anything is sent: an unknown key, an undeclared `expected`, a missing or extra input label, or an input over its `max_bytes` stops the run with the line number. Each case goes through the same request building, provider client, and evaluation the runtime uses, and nothing it does is recorded.
 
-**Opt-in and network.** A fixture run needs an opted-in decider: an effective mode of `shadow` or `auto` (a project `.koto/config.toml` can only lower it), an API key, and an endpoint from the key's own layer or the default. Without that, the command says fixture runs need an opted-in decider and sends nothing. A refused connection or a rejected key stops the run. A timeout or an unusable answer on one case records that case as `no_answer` and the run continues.
+**Opt-in and network.** A fixture run needs an opted-in decider: a `classifier.stability` in effect of `stable` or `experimental` (a project `.koto/config.toml` can only lower it), an API key, and an endpoint from the key's own layer or the default. Without that, the command says fixture runs need an opted-in decider and sends nothing. A refused connection or a rejected key stops the run. A timeout or an unusable answer on one case records that case as `no_answer` and the run continues.
 
 **Eligibility conditions.** A value is `eligible` when all of these hold, and otherwise the output names each condition that failed:
 - at least 10 fixture cases labelled with the value (the escape needs none; a boolean needs 10 each for `true` and `false`);

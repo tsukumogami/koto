@@ -8862,8 +8862,9 @@ impl CloudBackend {
     }
 }
 
-/// Every method asks [`CloudBackend::check_not_migrated`] first, so a
-/// session imported elsewhere neither reads nor writes its keys here: the
+/// Every method but `get_local`, which sends no request at all, asks
+/// [`CloudBackend::check_not_migrated`] first, so a session imported
+/// elsewhere neither reads nor writes its keys here: the
 /// methods that return a `Result` refuse with `SessionMigrated`, while
 /// `ctx_exists` answers false and `meta` none, having no room for a
 /// reason. The answer is cached per session, so a command that touches
@@ -8926,6 +8927,10 @@ impl ContextStore for CloudBackend {
 
     fn get(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
         self.get_keyed(session, key, true)
+    }
+
+    fn get_local(&self, session: &str, key: &str) -> anyhow::Result<Vec<u8>> {
+        self.local.get(session, key)
     }
 
     /// A migrated session holds no key here: `false`. Callers that must

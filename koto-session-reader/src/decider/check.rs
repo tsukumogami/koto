@@ -11,14 +11,16 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::template::decider::Stability;
 use crate::template::decider_check::{
     CheckCriterion, CheckMode, ESCAPE_VALUE, FAIL_VALUE, PASS_VALUE,
 };
 
 use super::record::round_recorded;
+use super::stability::{use_policy, ClassifierSetting, UsePolicy};
 use super::types::{
     check_choice_probabilities, Answer, AnswerOption, DecisionRequest, DecisionResponse,
-    ErrorClass, GlobalMode, LabelledInput, Question, QuestionKind, SettingOrigin,
+    ErrorClass, LabelledInput, Question, QuestionKind, SettingOrigin,
 };
 
 /// Why a consultation produced no verdict. A checker fault, never a
@@ -202,14 +204,14 @@ impl RecordedOutcome {
     }
 }
 
-/// The mode a criterion acts in: `veto` only when the template says `veto`
-/// and the user's effective decider mode, after any project limit, is
-/// `auto`. Blocking is acting, and `shadow` means "consult and record, never
-/// act".
-pub fn effective_check_mode(template: CheckMode, effective_global: GlobalMode) -> CheckMode {
-    match (template, effective_global) {
-        (CheckMode::Veto, GlobalMode::Auto) => CheckMode::Veto,
-        _ => CheckMode::Shadow,
+/// The mode `criterion` is graded in. It reaches a grading only when the
+/// user's setting lets it be asked, and then a stable one blocks on a fail
+/// and an experimental one never does. One that names no level is
+/// experimental, whatever older mode it declares.
+pub fn criterion_mode(criterion: &CheckCriterion) -> CheckMode {
+    match use_policy(ClassifierSetting::Experimental, criterion.stability) {
+        UsePolicy::Act => CheckMode::Veto,
+        UsePolicy::Record | UsePolicy::NotAsked => CheckMode::Shadow,
     }
 }
 
@@ -352,7 +354,7 @@ pub struct DeciderCheck {
     pub rule_id: String,
     pub rule_ref: String,
     pub declaration_hash: String,
-    /// The effective mode: `veto` only under an effective global `auto`.
+    /// The effective mode, as [`criterion_mode`] gives it.
     pub mode: CheckMode,
     pub threshold: f64,
     pub outcome: RecordedOutcome,
@@ -393,6 +395,10 @@ pub struct DeciderCheck {
     /// any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_labels: Option<UnitLabels>,
+    /// The level the criterion's author named. Absent when they named none,
+    /// and on records an older koto wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
 }
 
 impl DeciderCheck {
@@ -470,6 +476,10 @@ pub struct DeciderFallback {
     /// any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_labels: Option<UnitLabels>,
+    /// The level the criterion's author named. Absent when they named none,
+    /// and on records an older koto wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<Stability>,
 }
 
 /// The agent's answer to one fallback: the payload of the
@@ -622,9 +632,10 @@ mod tests {
             fail: "A comment restates the code.".into(),
             escape: "No comment, or can't tell.".into(),
             threshold: 0.9,
-            mode: CheckMode::Veto,
+            mode: Some(CheckMode::Veto),
             summary: None,
             rule_text: None,
+            stability: None,
         }
     }
 
@@ -767,19 +778,19 @@ mod tests {
     }
 
     #[test]
-    fn veto_needs_an_effective_global_auto() {
-        assert_eq!(
-            effective_check_mode(CheckMode::Veto, GlobalMode::Auto),
-            CheckMode::Veto
-        );
-        assert_eq!(
-            effective_check_mode(CheckMode::Veto, GlobalMode::Shadow),
-            CheckMode::Shadow
-        );
-        assert_eq!(
-            effective_check_mode(CheckMode::Shadow, GlobalMode::Auto),
-            CheckMode::Shadow
-        );
+    fn only_a_stable_criterion_blocks_whatever_older_mode_it_declares() {
+        let graded = |stability, mode| {
+            criterion_mode(&CheckCriterion {
+                stability,
+                mode,
+                ..criterion()
+            })
+        };
+        let (veto, shadow) = (CheckMode::Veto, CheckMode::Shadow);
+        assert_eq!(graded(Some(Stability::Stable), None), veto);
+        assert_eq!(graded(Some(Stability::Experimental), None), shadow);
+        assert_eq!(graded(None, Some(veto)), shadow);
+        assert_eq!(graded(None, Some(shadow)), shadow);
     }
 
     #[test]
@@ -832,6 +843,7 @@ mod tests {
             input_bytes: None,
             unit: None,
             unit_labels: None,
+            stability: None,
         };
         let v = serde_json::to_value(&fb).unwrap();
         assert_eq!(v["reason"], "extraction_failed");
@@ -890,6 +902,7 @@ mod tests {
             endpoint_origin: Some(SettingOrigin::Default),
             unit: None,
             unit_labels: None,
+            stability: None,
         };
         let v = serde_json::to_value(&rec).unwrap();
         assert_eq!(v["outcome"], "unanswered");

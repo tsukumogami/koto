@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use regex::Regex;
 
-use super::decider::{DeciderInputSource, DeciderMode, FieldDecider, MAX_THRESHOLD, MIN_THRESHOLD};
+use super::decider::{
+    DeciderAnswer, DeciderInputSource, DeciderMode, FieldDecider, Stability, MAX_THRESHOLD,
+    MIN_THRESHOLD,
+};
 pub use super::validate::{PassEnvWarnings, ValidateTemplate, ValidateVocabulary};
 use super::validate::{ValidateRouting, ValidateSteps};
 
@@ -135,6 +138,77 @@ fn validate_capture_allow_empty(state_name: &str, state: &TemplateState) -> Resu
     }
 }
 
+/// The evidence koto writes for `answer` to a declared field: a boolean on a
+/// boolean field and a string on an enum, as `decider::evaluate` builds it.
+fn answer_as_evidence(schema: &FieldSchema, answer: &str) -> serde_json::Value {
+    match schema.field_type.as_str() {
+        "boolean" => serde_json::Value::Bool(answer == "true"),
+        _ => serde_json::Value::String(answer.to_string()),
+    }
+}
+
+/// Whether the `when` of `transition` leaves room for `evidence` in `field`.
+///
+/// An unconditional transition never does, because an answer doesn't act
+/// through one. A `when` that names the field is compared as the engine
+/// compares it, by type, so the text `"true"` doesn't accept the boolean
+/// `true`. One that doesn't name it accepts every answer: what else it tests
+/// is known only at run time. Accepting isn't enough to act: the transition
+/// must also break no floor rule, which the caller checks.
+fn accepts_answer(transition: &Transition, field: &str, evidence: &serde_json::Value) -> bool {
+    transition
+        .when
+        .as_ref()
+        .is_some_and(|when| when.get(field).is_none_or(|v| v == evidence))
+}
+
+/// The level rules over one state's questions (`E-CLASSIFIER-STABILITY`):
+/// each question's compiled form matches the key it is under, and a stable
+/// question shares its state with stable ones only, since one request
+/// carries every question koto asks on a state.
+fn validate_levels(
+    state_name: &str,
+    declared: &[(&String, &FieldSchema, &FieldDecider)],
+) -> Result<(), String> {
+    for (field_name, schema, decider) in declared {
+        let one_form = schema.decider.is_none() || schema.classifier.is_none();
+        let levelled = schema.classifier.is_some();
+        let consistent = decider.stability.is_some() == levelled
+            && decider
+                .answers
+                .values()
+                .all(|a| a.mode.is_none() == levelled && (levelled || !a.never));
+        if !(one_form && consistent) {
+            return Err(format!(
+                "E-CLASSIFIER-STABILITY: state {:?} field {:?}: a question carries either its \
+                 modes under decider or a stability under classifier\n  \
+                 remedy: compile the template again",
+                state_name, field_name
+            ));
+        }
+    }
+    let of = |stable: bool| {
+        declared
+            .iter()
+            .find(|(_, _, d)| (d.stability == Some(Stability::Stable)) == stable)
+    };
+    if let (Some((stable, _, _)), Some((other, _, d))) = (of(true), of(false)) {
+        return Err(format!(
+            "E-CLASSIFIER-STABILITY: state {:?}: field {:?} is stable and field {:?} {}; a state \
+             with a stable question holds only stable ones\n  \
+             remedy: give both the same stability, or move one to another state",
+            state_name,
+            stable,
+            other,
+            match d.stability {
+                Some(level) => format!("is {}", level.as_str()),
+                None => "names no stability".to_string(),
+            }
+        ));
+    }
+    Ok(())
+}
+
 /// The per-state decider-check rules: at most
 /// [`MAX_CRITERIA_PER_STATE`](super::decider_check::MAX_CRITERIA_PER_STATE)
 /// criteria across the state's checks, unit-mode caps within
@@ -154,7 +228,7 @@ fn validate_state_decider_checks(state_name: &str, state: &TemplateState) -> Res
     if checks.is_empty() {
         return Ok(());
     }
-    let total: usize = checks.iter().map(|(_, s)| s.criteria.len()).sum();
+    let total: usize = checks.iter().map(|(_, s)| s.uses().count()).sum();
     if total > MAX_CRITERIA_PER_STATE {
         return Err(format!(
             "E-DECIDER-CHECK-LIMIT: state {:?}: declares {} criteria across its decider checks; \
@@ -170,7 +244,7 @@ fn validate_state_decider_checks(state_name: &str, state: &TemplateState) -> Res
     super::decider_check::unit_caps(state_name, &named)?;
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for (gate_name, spec) in &checks {
-        for c in &spec.criteria {
+        for c in spec.uses() {
             if let Some(first) = seen.insert(c.rule_id.as_str(), gate_name.as_str()) {
                 return Err(format!(
                     "E-DECIDER-CHECK-DUPLICATE: state {:?} check {:?} criterion {:?}: the \
@@ -1339,7 +1413,8 @@ impl ValidateSteps for CompiledTemplate {
         Ok(())
     }
 
-    /// Validate every `decider` block on one state (`E-DECIDER-*`).
+    /// Validate every `decider` block on one state (`E-DECIDER-*`), and that
+    /// a stable question can do what its level says (`E-CLASSIFIER-*`).
     ///
     /// Runs ahead of evidence routing, so a `when` clause that routes on the
     /// escape value is reported as `E-DECIDER-ESCAPE-ROUTED` rather than as an
@@ -1356,11 +1431,12 @@ impl ValidateSteps for CompiledTemplate {
         };
         let declared: Vec<(&String, &FieldSchema, &FieldDecider)> = accepts
             .iter()
-            .filter_map(|(name, schema)| schema.decider.as_ref().map(|d| (name, schema, d)))
+            .filter_map(|(name, schema)| schema.question().map(|d| (name, schema, d)))
             .collect();
         if declared.is_empty() {
             return Ok(());
         }
+        validate_levels(state_name, &declared)?;
 
         // Context keys a gate anywhere in the template names. A declaration's
         // context input must be one of them: the compiler can't see what a
@@ -1659,7 +1735,7 @@ impl ValidateSteps for CompiledTemplate {
 
         // E-DECIDER-SIBLING-REQUIRED
         for (sibling, schema) in accepts {
-            if schema.required && schema.decider.is_none() {
+            if schema.required && schema.question().is_none() {
                 return Err(format!(
                     "E-DECIDER-SIBLING-REQUIRED: state {:?} field {:?}: the state declares a \
                      decider on {:?}, but {:?} is also required and has no decider, so a \
@@ -1670,7 +1746,7 @@ impl ValidateSteps for CompiledTemplate {
             }
         }
 
-        for (field_name, _, decider) in &declared {
+        for (field_name, schema, decider) in &declared {
             // E-DECIDER-ESCAPE-ROUTED
             if let Some(escape) = &decider.escape {
                 for transition in &state.transitions {
@@ -1691,11 +1767,33 @@ impl ValidateSteps for CompiledTemplate {
                 }
             }
 
-            // E-DECIDER-FLOOR
+            // E-CLASSIFIER-NEVER-ACTS, the whole question
+            let stable = decider.stability == Some(Stability::Stable);
+            if stable && decider.answers.values().all(DeciderAnswer::is_never) {
+                return Err(format!(
+                    "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?}: the question is stable, but \
+                     every answer is marked never, so none of them can act\n  \
+                     remedy: call the question experimental",
+                    state_name, field_name
+                ));
+            }
+
+            // E-DECIDER-FLOOR, then E-CLASSIFIER-NEVER-ACTS for one answer.
+            // Only what may act gets past the `match`: an `auto` answer, or a
+            // stable question's answer that isn't marked never.
             for (value, answer) in &decider.answers {
-                if answer.mode != DeciderMode::Auto {
-                    continue;
-                }
+                let (acting, remedy) = match decider.stability {
+                    None if answer.mode == Some(DeciderMode::Auto) => (
+                        "mode auto is",
+                        "set this value's mode to shadow or never; an auto answer",
+                    ),
+                    Some(Stability::Stable) if !answer.is_never() => (
+                        "a stable answer that may act is",
+                        "set this value's mode to never, or call the question experimental; an \
+                         answer that acts",
+                    ),
+                    _ => continue,
+                };
                 let violations = self.floor_violations(state_name, field_name, value);
                 if let Some(first) = violations.first() {
                     let all: Vec<String> = violations
@@ -1703,23 +1801,81 @@ impl ValidateSteps for CompiledTemplate {
                         .map(|v| format!("transition to {:?}: {}", v.target, v.kind.describe()))
                         .collect();
                     return Err(format!(
-                        "E-DECIDER-FLOOR: state {:?} field {:?} value {:?}: mode auto is not \
+                        "E-DECIDER-FLOOR: state {:?} field {:?} value {:?}: {} not \
                          allowed on the transition to {:?}: {}{}\n  \
-                         remedy: set this value's mode to shadow or never; an auto answer can't \
+                         remedy: {} can't \
                          route to a terminal state, to a state whose default_action requires \
                          confirmation, or along a when clause that tests a gate",
                         state_name,
                         field_name,
                         value,
+                        acting,
                         first.target,
                         first.kind.describe(),
                         if all.len() > 1 {
                             format!(" (all violations: {})", all.join("; "))
                         } else {
                             String::new()
-                        }
+                        },
+                        remedy
                     ));
                 }
+
+                // E-CLASSIFIER-NEVER-ACTS, one answer
+                if !stable {
+                    continue;
+                }
+                let evidence = answer_as_evidence(schema, value);
+                // For each transition that accepts the answer, the first floor
+                // rule it breaks. One that breaks a rule doesn't name the field
+                // here: E-DECIDER-FLOOR refused any that does.
+                let accepting: Vec<_> = state
+                    .transitions
+                    .iter()
+                    .filter(|t| accepts_answer(t, field_name, &evidence))
+                    .map(|t| (t, self.transition_floor_violations(t).into_iter().next()))
+                    .collect();
+                if accepting.iter().any(|(_, broken)| broken.is_none()) {
+                    continue;
+                }
+                if let Some((transition, Some(broken))) = accepting.first() {
+                    return Err(format!(
+                        "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?} value {:?}: the question \
+                         is stable, but every transition that accepts this answer breaks a safety \
+                         rule, so it can never act; on the first one, to {:?}, {}\n  \
+                         remedy: set this value's mode to never, give it a transition that breaks \
+                         no safety rule, or call the question experimental",
+                        state_name,
+                        field_name,
+                        value,
+                        transition.target,
+                        broken.describe()
+                    ));
+                }
+                // A `when` with the answer's text in another type looks
+                // right to its author, so say why it doesn't count.
+                let other_type = state
+                    .transitions
+                    .iter()
+                    .filter_map(|t| t.when.as_ref()?.get(*field_name))
+                    .find(|v| when_value_matches_answer(v, value))
+                    .map(|v| {
+                        let kind = if evidence.is_boolean() {
+                            "boolean"
+                        } else {
+                            "string"
+                        };
+                        format!("; the when value {} is not the {} {}", v, kind, evidence)
+                    })
+                    .unwrap_or_default();
+                return Err(format!(
+                    "E-CLASSIFIER-NEVER-ACTS: state {:?} field {:?} value {:?}: the question \
+                     is stable, but no transition with a when accepts this answer, so it can \
+                     never act{}\n  \
+                     remedy: set this value's mode to never, add a transition whose when \
+                     accepts it, or call the question experimental",
+                    state_name, field_name, value, other_type
+                ));
             }
         }
 
@@ -2735,6 +2891,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2910,6 +3067,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2937,6 +3095,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2964,6 +3123,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -2984,6 +3144,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3030,6 +3191,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         accepts.insert(
@@ -3040,6 +3202,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3101,6 +3264,7 @@ mod tests {
                 values: vec!["proceed".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3162,6 +3326,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3221,6 +3386,7 @@ mod tests {
                 values: vec!["proceed".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         accepts.insert(
@@ -3231,6 +3397,7 @@ mod tests {
                 values: vec!["high".to_string(), "low".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3271,6 +3438,7 @@ mod tests {
                 values: vec!["proceed".to_string(), "escalate".to_string()],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -3305,6 +3473,7 @@ mod tests {
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -4763,6 +4932,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5075,6 +5245,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5393,6 +5564,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5414,6 +5586,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -5515,6 +5688,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let mut gates: BTreeMap<String, Gate> = BTreeMap::new();
@@ -5712,6 +5886,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let mut gates2: BTreeMap<String, Gate> = BTreeMap::new();
@@ -6029,6 +6204,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         let failed = TemplateState {
@@ -6242,6 +6418,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);
@@ -6308,6 +6485,7 @@ command: "./check.sh"
                 values: vec![],
                 description: String::new(),
                 decider: None,
+                classifier: None,
             },
         );
         state.accepts = Some(accepts);

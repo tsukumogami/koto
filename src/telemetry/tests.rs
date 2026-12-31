@@ -2272,6 +2272,7 @@ fn a_response_skips_its_record_while_the_lock_is_held_with_rotation_on() {
 use crate::decider::check::{DeciderCheck, RecordedOutcome, UnansweredReason};
 use crate::decider::types::{ErrorClass, SettingOrigin};
 use crate::decider::{ConsultationOutcome, DeciderConsultation, FieldConsultation};
+use crate::template::decider::Stability;
 use crate::template::decider_check::CheckMode;
 
 /// The fields a decider or override kind may carry beyond [`RELAY_FIELDS`].
@@ -2296,6 +2297,7 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.answer",
             "koto.decider.mode",
             "koto.decider.threshold_met",
+            "koto.classifier.stability",
         ],
         "decider_field" => &[
             "koto.state",
@@ -2304,12 +2306,15 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.answer",
             "koto.decider.mode",
             "koto.decider.threshold_met",
+            "koto.classifier.stability",
         ],
         "decider_answered" => &[
             "koto.state",
             "koto.decider.field",
+            "koto.decider.answer",
             "koto.decider.agent_answer",
             "koto.decider.consulted_seq",
+            "koto.classifier.stability",
         ],
         "decider_check_answered" => &[
             "koto.state",
@@ -2321,6 +2326,7 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.answer",
             "koto.decider.reason",
             "koto.decider.fallback_seq",
+            "koto.classifier.stability",
         ],
         "decider_checked" => &[
             "koto.state",
@@ -2343,6 +2349,7 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.attempts",
             "koto.decider.latency_ms",
             "koto.decider.input_bytes",
+            "koto.classifier.stability",
         ],
         "decider_fallback" => &[
             "koto.state",
@@ -2354,6 +2361,7 @@ fn decider_kind_fields(kind: &str) -> &'static [&'static str] {
             "koto.decider.mode",
             "koto.decider.reason",
             "koto.decider.input_bytes",
+            "koto.classifier.stability",
         ],
         "rule_delivered" => &[
             "koto.state",
@@ -2414,6 +2422,7 @@ fn consultation() -> DeciderConsultation {
     fields.insert(
         "verdict".to_string(),
         FieldConsultation {
+            stability: None,
             declaration_hash: "PLANTED-DECLARATION-HASH".into(),
             modes: Default::default(),
             probabilities,
@@ -2481,6 +2490,7 @@ fn criterion_check(rule_id: &str) -> DeciderCheck {
         endpoint_origin: Some(SettingOrigin::Env),
         unit: None,
         unit_labels: None,
+        stability: None,
     }
 }
 
@@ -2783,7 +2793,8 @@ fn a_unit_mode_check_relays_the_units_digests_and_declared_labels() {
 }
 
 /// A unit-mode fallback and answer carry the three unit fields; the same
-/// events without a unit are written exactly as before units existed.
+/// events without a unit hold what they held before units existed, and the
+/// fallback its level.
 #[test]
 fn records_of_a_check_without_units_are_unchanged() {
     let lines = |payload: &EventPayload| -> Vec<serde_json::Value> {
@@ -2810,7 +2821,7 @@ fn records_of_a_check_without_units_are_unchanged() {
     for (payload, expected) in [
         (
             &fb,
-            r#"{"kind":"decider_fallback","koto.check":"comments","koto.decider.input_bytes":34,"koto.decider.mode":"veto","koto.decider.reason":"over_budget","koto.rule.id":"comment_reason","koto.run.id":"wf-id","koto.seq":7,"koto.session.id":"wf-id","koto.state":"a","koto.visit.seq":2,"session":"wf","v":1}"#,
+            r#"{"kind":"decider_fallback","koto.check":"comments","koto.decider.input_bytes":34,"koto.decider.mode":"veto","koto.decider.reason":"over_budget","koto.classifier.stability":"experimental","koto.rule.id":"comment_reason","koto.run.id":"wf-id","koto.seq":7,"koto.session.id":"wf-id","koto.state":"a","koto.visit.seq":2,"session":"wf","v":1}"#,
         ),
         (
             &answered,
@@ -3109,6 +3120,7 @@ fn answered_field(
     at_threshold: bool,
 ) -> FieldConsultation {
     FieldConsultation {
+        stability: None,
         declaration_hash: "PLANTED-DECLARATION-HASH".into(),
         modes: modes.iter().map(|(v, m)| (v.to_string(), *m)).collect(),
         probabilities: Default::default(),
@@ -3278,7 +3290,8 @@ fn a_consultation_of_several_fields_writes_one_decider_field_per_field() {
                 Some("proceed"),
                 Some(FieldOutcome::Shadow),
                 true,
-            ),
+            )
+            .at_level(Some(Stability::Experimental)),
         ),
         (
             "size",
@@ -3320,6 +3333,159 @@ fn a_consultation_of_several_fields_writes_one_decider_field_per_field() {
     assert_eq!(d[2]["koto.decider.field"], "verdict");
     assert_eq!(d[2]["koto.decider.answer"], "proceed");
     assert_eq!(d[2]["koto.decider.mode"], "shadow");
+    // `verdict` names the level and `size` names none, which counts as it.
+    for r in &d {
+        assert_eq!(r["koto.classifier.stability"], "experimental", "{r}");
+    }
+}
+
+/// `verdict` and `size`, both with an answer, at the levels given.
+fn two_fields(verdict: Option<Stability>, size: Option<Stability>) -> DeciderConsultation {
+    let field = |first, second, level| {
+        answered_field(
+            &[(first, SHADOW), (second, SHADOW)],
+            Some(first),
+            Some(FieldOutcome::Shadow),
+            true,
+        )
+        .at_level(level)
+    };
+    consultation_of(vec![
+        ("verdict", field("proceed", "exit", verdict)),
+        ("size", field("small", "large", size)),
+    ])
+}
+
+#[test]
+fn a_consultation_of_several_fields_is_stable_only_when_every_field_is() {
+    let (stable, experimental) = (Some(Stability::Stable), Some(Stability::Experimental));
+    for (verdict, size, expected) in [
+        (stable, stable, ["stable", "stable", "stable"]),
+        (None, None, ["experimental", "experimental", "experimental"]),
+        (
+            experimental,
+            None,
+            ["experimental", "experimental", "experimental"],
+        ),
+        // No template compiles to this one; each field still says its own.
+        (stable, None, ["experimental", "experimental", "stable"]),
+    ] {
+        let d = relayed_values(&EventPayload::DeciderConsulted(two_fields(verdict, size)));
+        assert_eq!(
+            kinds(&d),
+            vec!["decider_consulted", "decider_field", "decider_field"]
+        );
+        assert_eq!(d[1]["koto.decider.field"], "size");
+        assert_eq!(d[2]["koto.decider.field"], "verdict");
+        for (r, level) in d.iter().zip(expected) {
+            assert_eq!(r["koto.classifier.stability"], level, "{r}");
+        }
+        for absent in [
+            "koto.decider.field",
+            "koto.decider.answer",
+            "koto.decider.mode",
+            "koto.decider.threshold_met",
+        ] {
+            assert!(d[0].get(absent).is_none(), "{absent}: {}", d[0]);
+        }
+    }
+}
+
+#[test]
+fn a_consultation_of_no_field_is_not_stable() {
+    let d = relayed_values(&EventPayload::DeciderConsulted(consultation_of(vec![])));
+    assert_eq!(kinds(&d), vec!["decider_consulted"]);
+    assert_eq!(
+        d[0]["koto.classifier.stability"], "experimental",
+        "{}",
+        d[0]
+    );
+}
+
+#[test]
+fn an_answered_field_carries_the_consultations_answer_and_level() {
+    for (named, level) in [
+        (Some(Stability::Stable), "stable"),
+        (Some(Stability::Experimental), "experimental"),
+        (None, "experimental"),
+    ] {
+        let f = session_in_a();
+        commit_as(
+            &f,
+            None,
+            "wf",
+            &EventPayload::DeciderConsulted(two_fields(named, named)),
+        );
+        commit_as(
+            &f,
+            None,
+            "wf",
+            &agent_evidence(&[
+                ("verdict", serde_json::json!("exit")),
+                ("size", serde_json::json!("PLANTED")),
+            ]),
+        );
+        let d: Vec<serde_json::Value> = decider_records(&f.journal())
+            .into_iter()
+            .filter(|r| r["kind"] == "decider_answered")
+            .collect();
+        let told = |r: &serde_json::Value| {
+            [
+                "koto.decider.field",
+                "koto.decider.answer",
+                "koto.decider.agent_answer",
+                "koto.classifier.stability",
+            ]
+            .map(|k| r[k].as_str().unwrap_or("absent").to_string())
+        };
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(told(&d[0]), ["size", "small", "other", level]);
+        assert_eq!(told(&d[1]), ["verdict", "proceed", "exit", level]);
+    }
+}
+
+#[test]
+fn a_criterions_records_carry_its_level_and_an_unnamed_one_is_experimental() {
+    for (named, level) in [
+        (Some(Stability::Stable), "stable"),
+        (Some(Stability::Experimental), "experimental"),
+        (None, "experimental"),
+    ] {
+        let f = session_in_a();
+        let checked = DeciderCheck {
+            stability: named,
+            ..criterion_check("comment_reason")
+        };
+        let handed_over = DeciderFallback {
+            stability: named,
+            ..fallback("comment_reason")
+        };
+        for payload in [
+            EventPayload::DeciderChecked(checked),
+            EventPayload::DeciderFallback(handed_over),
+            check_answered(AgentAnswer::Pass, 4),
+            // An answer whose fallback the log doesn't hold.
+            check_answered(AgentAnswer::Pass, 99),
+        ] {
+            commit_as(&f, None, "wf", &payload);
+        }
+        let d = decider_records(&f.journal());
+        assert_eq!(
+            kinds(&d),
+            vec![
+                "decider_checked",
+                "decider_fallback",
+                "decider_check_answered",
+                "decider_check_answered"
+            ]
+        );
+        for r in &d[..3] {
+            assert_eq!(r["koto.classifier.stability"], level, "{r}");
+        }
+        for absent in ["koto.classifier.stability", "koto.decider.reason"] {
+            assert!(d[3].get(absent).is_none(), "{absent}: {}", d[3]);
+        }
+    }
 }
 
 #[test]
@@ -3667,6 +3833,7 @@ fn fallback_event(reason: UnansweredReason) -> EventPayload {
         input_bytes: Some(34),
         unit: None,
         unit_labels: None,
+        stability: None,
     })
 }
 
@@ -4891,6 +5058,7 @@ fn fallback(rule_id: &str) -> crate::decider::check::DeciderFallback {
         input_bytes: Some(2561),
         unit: None,
         unit_labels: None,
+        stability: None,
     }
 }
 
@@ -5753,6 +5921,7 @@ fn exported_fields_keep_declared_enums_digest_odd_ones_and_drop_free_text() {
         values: values.iter().map(|v| v.to_string()).collect(),
         description: String::new(),
         decider: None,
+        classifier: None,
     };
     let accepts: std::collections::BTreeMap<String, FieldSchema> = [
         (

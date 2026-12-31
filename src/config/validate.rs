@@ -2,7 +2,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use url::{Host, Url};
 
-use crate::decider::GlobalMode;
+use crate::decider::{ClassifierSetting, GlobalMode};
 
 /// Keys allowed in project config (.koto/config.toml): the keys
 /// `koto config set` writes there and the only keys `load_config` takes
@@ -19,6 +19,7 @@ pub const PROJECT_ALLOWLIST: &[&str] = &[
     "retention.idle_period",
     "retention.stale_after",
     "decider.mode",
+    "classifier.stability",
 ];
 
 /// Validate that a key is allowed in project config.
@@ -102,6 +103,7 @@ const KNOWN_KEYS: &[&str] = &[
     "decider.api_key",
     "decider.endpoint",
     "decider.timeout_ms",
+    "classifier.stability",
     "machine.name",
     "background.enabled",
     "background.max_timeout_secs",
@@ -114,6 +116,21 @@ const RESERVED_TABLE: &str = "request_store.recursion";
 
 /// The keys a `[pools.<name>]` table may set (PRD-host-resource-pools.md R5).
 const POOL_KEYS: &[&str] = &["size", "claim_secs", "lapse_secs", "wait_secs"];
+
+/// Whether `path` is a classifier setting written in a form that can't hold
+/// one: `decider` or `classifier` without being a table, or a table where
+/// `decider.mode` or `classifier.stability` should be. The parser of that
+/// table warns about it, and it counts as the lowest setting.
+fn is_misshapen_classifier_key(path: &[String]) -> bool {
+    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    matches!(
+        path[..],
+        ["decider"]
+            | ["classifier"]
+            | ["decider", "mode", _, ..]
+            | ["classifier", "stability", _, ..]
+    )
+}
 
 /// Whether `path` is a pool setting, `pools.<name>.<key>`, with a valid pool
 /// name and a known key. Pools are user config only, so a project file's
@@ -166,6 +183,11 @@ pub fn filter_project_layer(raw: &toml::Value) -> ProjectLayer {
         } else if reserved {
             if !dropped.iter().any(|k| k == RESERVED_TABLE) {
                 dropped.push(RESERVED_TABLE.to_string());
+            }
+        } else if is_misshapen_classifier_key(&path) {
+            let named = path[..path.len().min(2)].join(".");
+            if !dropped.contains(&named) {
+                dropped.push(named);
             }
         } else {
             unknown += 1;
@@ -402,6 +424,18 @@ pub fn validate_decider_mode_value(value: &str) -> Result<&'static str, String> 
         .ok_or_else(|| "decider.mode must be one of: off, shadow, auto".to_string())
 }
 
+/// Validate a `classifier.stability` value for `koto config set`.
+pub fn validate_classifier_stability_value(value: &str) -> Result<&'static str, String> {
+    ClassifierSetting::parse(value.trim())
+        .map(|s| s.as_str())
+        .ok_or_else(|| {
+            format!(
+                "classifier.stability must be one of: {}",
+                ClassifierSetting::NAMES.join(", ")
+            )
+        })
+}
+
 /// Validate a `decider.timeout_ms` value for `koto config set`.
 pub fn validate_decider_timeout_value(value: &str) -> Result<i64, String> {
     match value.trim().parse::<u64>() {
@@ -547,6 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn a_misshapen_classifier_setting_is_named_once_and_not_counted() {
+        for (text, name) in [
+            ("decider = 3\n", "decider"),
+            ("classifier = [\"none\"]\n", "classifier"),
+            ("[decider.mode]\na = 1\nb = 2\n", "decider.mode"),
+            ("[classifier.stability]\na = 1\n", "classifier.stability"),
+        ] {
+            let l = layer(text);
+            assert!(l.kept.as_table().unwrap().is_empty(), "{text}");
+            assert_eq!(l.dropped, [name], "{text}");
+            assert_eq!(l.unknown, 0, "{text}");
+        }
+    }
+
+    #[test]
     fn test_allowed_keys() {
         assert!(validate_project_key("session.backend").is_ok());
         assert!(validate_project_key("session.cloud.endpoint").is_ok());
@@ -554,6 +603,7 @@ mod tests {
         assert!(validate_project_key("session.cloud.region").is_ok());
         assert!(validate_project_key("session.cloud.path_style").is_ok());
         assert!(validate_project_key("decider.mode").is_ok());
+        assert!(validate_project_key("classifier.stability").is_ok());
     }
 
     #[test]
@@ -724,6 +774,19 @@ mod tests {
         let err = validate_decider_mode_value("never").unwrap_err();
         assert!(err.contains("template-only"), "{err}");
         assert!(validate_decider_mode_value("bogus").is_err());
+    }
+
+    #[test]
+    fn stability_value_checks() {
+        for name in ClassifierSetting::NAMES {
+            assert_eq!(validate_classifier_stability_value(name), Ok(name));
+        }
+        assert_eq!(validate_classifier_stability_value(" none "), Ok("none"));
+        for bad in ["", "Stable", "auto", "beta-7f"] {
+            let err = validate_classifier_stability_value(bad).unwrap_err();
+            assert!(err.contains("none, stable, experimental"), "{err}");
+            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+        }
     }
 
     #[test]

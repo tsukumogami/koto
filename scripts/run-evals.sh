@@ -533,7 +533,7 @@ case "${KOTO_DISPATCHER_ANCHOR-}" in '' | "$run_evals_anchor") ;; *) wrong KOTO_
 run_evals_others=$(PATH=/usr/bin:/bin LC_ALL=C awk 'BEGIN {
   for (name in ENVIRON) {
     if (ENVIRON[name] == "" || name == "KOTO_SESSION_BACKEND") continue
-    if (name !~ /^KOTO_(SESSION_|DECIDER|AUTHORITY$|DISPATCHER_PREFIX$)/) continue
+    if (name !~ /^KOTO_(SESSION_|DECIDER|CLASSIFIER_|AUTHORITY$|DISPATCHER_PREFIX$)/) continue
     if (name !~ /^[A-Z0-9_]+$/) name = "odd name"
     printf "%s%s", (found++ ? ", " : ""), name
   }
@@ -607,7 +607,7 @@ session_env() {
     KOTO_SESSION_CLOUD_REGION= KOTO_SESSION_CLOUD_PATH_STYLE=
     KOTO_SESSION_CLOUD_ACCESS_KEY= KOTO_SESSION_CLOUD_SECRET_KEY=
     KOTO_SESSION_CLOUD_CHECK_WINDOW_SECS= KOTO_SESSION_CLOUD_FLOOR_WINDOW_SECS=
-    KOTO_DECIDER= KOTO_DECIDER_API_KEY= KOTO_DECIDER_ENDPOINT=
+    KOTO_DECIDER= KOTO_DECIDER_API_KEY= KOTO_DECIDER_ENDPOINT= KOTO_CLASSIFIER_STABILITY=
     KOTO_ANCHOR= KOTO_DISPATCHER_ANCHOR= KOTO_DISPATCHER_PREFIX= KOTO_AUTHORITY=
     # Not a store, so the guard doesn't check it: where koto draws its pages.
     KOTO_WORKFLOWS_DIR=

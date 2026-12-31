@@ -1,10 +1,13 @@
 # release-suites.list - the suites of validate.yml's `release-suites` job
 #
 # One entry per job the `release-suites` job absorbed, named with that job's
-# former id, plus `release-test-binaries`, which only builds. The job's setup installs koto v0.12.2, v0.14.1 and v0.38.0, each
-# in its own directory, and builds the PR's koto and koto-session-list once in
-# release mode (KOTO_NEW_BIN, SESSION_LIST_BIN). `floor-koto.sh run <version>`
-# prints the old release's version and sets KOTO_FLOOR_BIN for the entry.
+# former id, plus `release-test-binaries`, which only builds, and
+# the `classifier-stability-compat` entries. The job's setup installs koto
+# v0.12.2, v0.14.1 and v0.38.0, each in its own directory, and builds the PR's
+# koto and koto-session-list once in release mode (KOTO_NEW_BIN,
+# SESSION_LIST_BIN). An entry that needs another old release installs it
+# itself. `floor-koto.sh run <version>` prints the old release's version and
+# sets KOTO_FLOOR_BIN for the entry.
 # No secret is needed by any entry, so forks can run them. Format
 # (scripts/ci/run-suites.sh has the full rules):
 #
@@ -50,6 +53,18 @@ check-lifecycle-compat-v0-14-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh
 # pool's only slot, and reads with `koto status` a session log holding all
 # five pool and background event types.
 pool-compat-v0-38-0 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.38.0 test/compat/pool-v0_38_0.sh && bash scripts/ci/floor-koto.sh run v0.38.0 test/compat/pool-v0_38_0.sh --self-test
+
+# None of these four older kotos asks a classifier use that names a stability
+# level: v0.12.2 drops a question's block, v0.13.0 refuses it, and both
+# refuse a template with a decider check, which they don't have;
+# v0.59.1 and v0.63.0 refuse both kinds of use for the level and go on with a
+# session the PR's koto started without asking them, against the loopback stub
+# (no provider). One entry per release, so each reports its own result. Of the
+# four, the job's setup installs only v0.12.2; the others install theirs first.
+classifier-stability-compat-v0-12-2 | pr,push | * | - | bash scripts/ci/floor-koto.sh run v0.12.2 test/compat/classifier-stability.sh && bash scripts/ci/floor-koto.sh run v0.12.2 test/compat/classifier-stability.sh --self-test
+classifier-stability-compat-v0-13-0 | pr,push | * | - | bash scripts/ci/floor-koto.sh install v0.13.0 && bash scripts/ci/floor-koto.sh run v0.13.0 test/compat/classifier-stability.sh && bash scripts/ci/floor-koto.sh run v0.13.0 test/compat/classifier-stability.sh --self-test
+classifier-stability-compat-v0-59-1 | pr,push | * | - | bash scripts/ci/floor-koto.sh install v0.59.1 && bash scripts/ci/floor-koto.sh run v0.59.1 test/compat/classifier-stability.sh && bash scripts/ci/floor-koto.sh run v0.59.1 test/compat/classifier-stability.sh --self-test
+classifier-stability-compat-v0-63-0 | pr,push | * | - | bash scripts/ci/floor-koto.sh install v0.63.0 && bash scripts/ci/floor-koto.sh run v0.63.0 test/compat/classifier-stability.sh && bash scripts/ci/floor-koto.sh run v0.63.0 test/compat/classifier-stability.sh --self-test
 
 # Not a suite of its own: builds the eight release test binaries the entries
 # below run, in one cargo invocation. Each links under LTO for minutes, and

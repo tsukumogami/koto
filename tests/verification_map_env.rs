@@ -13,8 +13,8 @@
 //!
 //! It also removes the calling session's identity and settings: every
 //! `HOST_SESSION_ENV` name (`CLAUDE_CODE_SESSION_ID`, `KOTO_WORKFLOWS_DIR`),
-//! the decider's `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY` and
-//! `KOTO_DECIDER_ENDPOINT`, and `KOTO_TICK_SESSION` and
+//! the decider's `KOTO_DECIDER`, `KOTO_DECIDER_API_KEY`,
+//! `KOTO_DECIDER_ENDPOINT` and `KOTO_CLASSIFIER_STABILITY`, and `KOTO_TICK_SESSION` and
 //! `KOTO_WORKFLOWS_HOST_SESSION`. A suite run from inside a Claude Code
 //! session inherits all of them, and hosted CI sets none.
 //!
@@ -202,8 +202,8 @@ fn the_check_refuses_a_set_anchor_or_authority_variable() {
 }
 
 /// The calling session's identity and settings the wrapper removes: every
-/// host-session name koto's library reads, the decider's mode, key and
-/// endpoint, and the tick and `/workflows` host-session names. Hosted CI
+/// host-session name koto's library reads, the decider's mode, key, endpoint
+/// and stability setting, and the tick and `/workflows` host-session names. Hosted CI
 /// sets none of them.
 fn host_names() -> Vec<&'static str> {
     let mut names = host_session::HOST_SESSION_ENV.to_vec();
@@ -211,6 +211,7 @@ fn host_names() -> Vec<&'static str> {
         "KOTO_DECIDER",
         "KOTO_DECIDER_API_KEY",
         "KOTO_DECIDER_ENDPOINT",
+        "KOTO_CLASSIFIER_STABILITY",
         "KOTO_TICK_SESSION",
         "KOTO_WORKFLOWS_HOST_SESSION",
     ]);
